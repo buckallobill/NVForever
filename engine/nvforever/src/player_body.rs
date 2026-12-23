@@ -768,7 +768,7 @@ fn weapon_parts_clip(clip: &Clip) -> Option<Clip> {
 }
 
 /// A loaded clip with what the body reads from it.
-struct ClipInfo {
+pub(crate) struct ClipInfo {
     path: String,
     clip: Arc<Clip>,
     keys: ClipKeys,
@@ -2414,6 +2414,11 @@ impl PlayerBody {
     /// (`death_cam.rs`): its root entity and the rig.
     pub fn third_rig(&self) -> Option<(Entity, crate::limbs::ActorRig)> {
         self.script_rig(false)
+    }
+
+    /// The clip the player's fingers close by on a grip, for the other bodies at one.
+    pub(crate) fn grip_clip(&mut self, ctx: &mut ActorCtx) -> Option<Arc<ClipInfo>> {
+        self.body.as_mut()?.third.clip(ctx, ride::GRIP_CLIP)
     }
 
     /// The first-person hands, while their arms were posed at a code-mod car's wheel.

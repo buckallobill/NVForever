@@ -523,6 +523,15 @@ pub struct RiderStyle {
     pub level: f32,
 }
 
+/// How a hand holds its grip. The default is a fist round it, the palm as the engine has it.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct GripHold {
+    /// How far the palm has turned with the grip, in the axes of [`RidePose::bike_frame`].
+    pub turn: Quat,
+    /// 0, fingers closed, to 1, straight.
+    pub open: f32,
+}
+
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RidePose {
@@ -547,6 +556,8 @@ pub struct RidePose {
     pub pitch: f32,
     pub left_ground: Option<(Vec3, f32)>,
     pub grips: [Option<Vec3>; 2],
+    /// How each hand holds its grip.
+    pub hands: [GripHold; 2],
     pub pegs: [Option<Vec3>; 2],
     /// Added torso lean in radians: `x` toward the right, `y` forward ([`SeatSway`]).
     pub sway: Vec2,

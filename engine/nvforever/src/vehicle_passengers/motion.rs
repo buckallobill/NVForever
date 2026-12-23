@@ -167,6 +167,8 @@ struct Travel {
     settling: bool,
     /// How far open the door stays once a turned-back body is in its seat.
     rest: f32,
+    /// Seconds until the body is where it is going.
+    left: f32,
     /// Which of the seat's own exits, as they were on leaving, the body takes, and whether it
     /// was seen there.
     out: Option<(Arc<Vec<SeatExit>>, usize, bool)>,
@@ -227,6 +229,14 @@ pub(crate) struct History {
     panels: HashMap<Entity, f32>,
     /// Doors a way out left open, and the seat it was: open for as long as that seat has exits.
     left: HashMap<Entity, (PanelOpen, f32, Seat)>,
+}
+
+impl History {
+    /// Seconds until `body` is where it is going, while it gets into or out of a seat.
+    pub(super) fn on_its_way(&self, body: Entity) -> Option<f32> {
+        let rider = self.riders.values().find(|r| r.pose.root == body)?;
+        rider.travel.as_ref().map(|t| t.left)
+    }
 }
 
 // Never feed a visual interpolation back into an animator, a sleeping part or physics.
@@ -562,7 +572,7 @@ pub(crate) fn draw(
                         let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: true,
-                            elapsed: 0.0, start_open, settling: false, rest: resting(key), out: None,
+                            elapsed: 0.0, start_open, settling: false, rest: resting(key), out: None, left: f32::INFINITY,
                         });
                     }
                 }
@@ -574,6 +584,7 @@ pub(crate) fn draw(
                             seat: key, vehicle, from: old.pose.clone(), entering: seat.is_some(),
                             elapsed: 0.0, start_open, rest: if seat.is_some() { resting(key) } else { 0.0 },
                             out: if seat.is_some() { None } else { state.motion.exits.get(&key).map(|e| (e.clone(), 0, false)) },
+                            left: f32::INFINITY,
                             // Only a body still on its way turns back; a door left
                             // swinging shut after it does not stop the next move.
                             settling: old.travel.as_ref().is_some_and(|t| t.settling || t.entering
@@ -659,6 +670,7 @@ pub(crate) fn draw(
                         let duration = if active.entering { r.enter }
                             else if active.settling || by_keys { r.leave }
                             else { r.leave + SHUT_AFTER };
+                        active.left = (if active.entering { r.enter } else { r.leave }) - active.elapsed;
                         if before < duration {
                             travel = Some(active);
                         } else if let (Some(e), Some((m, _))) = (r.panel.filter(|_| !active.settling), active.way_out()) {
@@ -804,7 +816,7 @@ mod tests {
         let exits = Arc::new(vec![SeatExit { pos: [90.0, 0.0, 0.0], through: None, motion: None, body: Vec::new(), door: None }]);
         let from = Pose { root: Entity::PLACEHOLDER, hip: Vec3::ZERO, joints: Vec::new(), thighs: [None; 2] };
         let mut t = Travel {
-            seat: (1, 0), vehicle: v, from, entering: false, elapsed: 0.0, start_open: 0.0, settling: false, rest: 0.0,
+            seat: (1, 0), vehicle: v, from, entering: false, elapsed: 0.0, start_open: 0.0, settling: false, rest: 0.0, left: f32::INFINITY,
             out: Some((exits.clone(), 0, false)),
         };
         assert_eq!(exit_at(v, &exits, Vec3::new(0.0, -140.0, 60.0)), None);

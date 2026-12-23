@@ -11,9 +11,10 @@
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::{ModelForward, ModelTransform};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{GripHold as AskedHold, ModelForward, ModelTransform};
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2d::{PartTransform, Phase2dBridge};
+use nvf_play::codemod_ride::GripHold;
 use nvf_play::player::Player;
 use nvf_play::vehicle_custom::BobbleSpring;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,9 @@ struct RenderedVehicle {
     velocity: Vec3,
     last_collider_pos: [f32; 3],
     track_speeds: Option<[f32; 2]>,
+    /// What its mod says of the driver's hands, and how they hold the grips now ([`turn_grips`]).
+    hold: Option<AskedHold>,
+    hands: [GripHold; 2],
 }
 
 fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
@@ -260,6 +264,76 @@ fn seat_feet(seat: usize, marker: impl Fn(&str) -> Option<Vec3>) -> [Option<Vec3
     })
 }
 
+/// The most a palm turns with its grip, wrist and forearm together: past that an arm would break.
+const PALM_TURN: f32 = 112.0_f32.to_radians();
+/// Where it starts to come back, so that a grip going on round has the palm straight again at
+/// half a turn and never thrown from one side to the other.
+const PALM_BACK: f32 = 135.0_f32.to_radians();
+/// Seconds a hand takes to open or close.
+const HAND_OPENS: f32 = 0.08;
+
+/// `turn` as far as a wrist follows it.
+fn wrist_turn(turn: Quat) -> Quat {
+    let turn = if turn.w < 0.0 { -turn } else { turn };
+    let (axis, angle) = turn.to_axis_angle();
+    let back = ((std::f32::consts::PI - angle) / (std::f32::consts::PI - PALM_BACK)).clamp(0.0, 1.0);
+    Quat::from_axis_angle(axis, angle.min(PALM_TURN) * back)
+}
+
+/// `hands` as a body facing along `seat` has them, from the vehicle's own axes.
+pub(crate) fn hands_from_seat(hands: [GripHold; 2], vehicle: Quat, seat: Quat) -> [GripHold; 2] {
+    let to_seat = seat.inverse() * vehicle;
+    hands.map(|h| if h.turn == Quat::IDENTITY {
+        h
+    } else {
+        GripHold { turn: to_seat * h.turn * to_seat.inverse(), ..h }
+    })
+}
+
+/// How far `marker` has turned in the vehicle from where its model has it, in the vehicle's axes.
+fn grip_turn(
+    rv: &RenderedVehicle, marker: Entity,
+    transforms: &Query<&Transform>, parents: &Query<&ChildOf>,
+) -> Option<Quat> {
+    let (mut now, mut at_rest) = (Quat::IDENTITY, Quat::IDENTITY);
+    let mut node = marker;
+    for _ in 0..=32 {
+        if node == rv.root {
+            let frame = chassis_frame(Quat::IDENTITY, rv.model_rot);
+            return Some(frame.inverse() * chassis_frame(now * at_rest.inverse(), rv.model_rot));
+        }
+        let drawn = transforms.get(node).ok()?.rotation;
+        let rest = rv.parts.values().find(|(e, _)| *e == node).map_or(drawn, |(_, t)| t.rotation);
+        (now, at_rest) = (drawn * now, rest * at_rest);
+        node = parents.get(node).ok()?.parent();
+    }
+    None
+}
+
+/// Where a mod has said how a driver's hands hold a vehicle, how they do so now. Kept with the
+/// vehicle: every body at its wheel, in either view, has the same hands.
+pub fn turn_grips(
+    time: Res<Time>,
+    mut state: ResMut<CodemodVehiclesRenderState>,
+    transforms: Query<&Transform>,
+    parents: Query<&ChildOf>,
+) {
+    let step = time.delta_secs() / HAND_OPENS;
+    for rv in state.vehicles.values_mut() {
+        if rv.hold.is_none() && rv.hands == <[GripHold; 2]>::default() {
+            continue;
+        }
+        let asked = rv.hold.unwrap_or(AskedHold { turn: false, open: [0.0; 2] });
+        for (side, node) in ["grip_l", "grip_r"].into_iter().enumerate() {
+            let turn = rv.parts.get(node).filter(|_| asked.turn)
+                .and_then(|&(marker, _)| grip_turn(rv, marker, &transforms, &parents))
+                .map_or(Quat::IDENTITY, wrist_turn);
+            let was = rv.hands[side].open;
+            rv.hands[side] = GripHold { turn, open: was + (asked.open[side] - was).clamp(-step, step) };
+        }
+    }
+}
+
 /// Tells the view moves where the cars are, so that a move into or out of one uses its side window.
 pub fn view_move_cars(
     ease: Option<ResMut<nvf_play::view_ease::ViewEase>>,
@@ -445,6 +519,8 @@ pub(crate) struct RenderedVehicleRef<'a> {
     pub parts: &'a BTreeMap<String, (Entity, Transform)>,
     pub model_rot: Quat,
     pub model_scale: f32,
+    /// How the driver's hands hold it, in the vehicle's own axes.
+    pub hands: [GripHold; 2],
 }
 
 impl CodemodVehiclesRenderState {
@@ -455,6 +531,7 @@ impl CodemodVehiclesRenderState {
             parts: &rv.parts,
             model_rot: rv.model_rot,
             model_scale: rv.model_scale,
+            hands: rv.hands,
         })
     }
 
@@ -482,6 +559,7 @@ impl CodemodVehiclesRenderState {
         };
         let up = bike_frame * Vec3::Z;
         // The place above is the car's; the body itself may face another way.
+        let car_frame = bike_frame;
         let bike_frame = seat_facing_name(seat_idx)
             .and_then(|name| rv.parts.get(name))
             .and_then(|&(entity, _)| place(entity))
@@ -507,6 +585,7 @@ impl CodemodVehiclesRenderState {
             bike_frame,
             eye: rider + up * 49.0,
             grips,
+            hands: hands_from_seat(rv.hands, car_frame, bike_frame),
             pegs,
             ..Default::default()
         })
@@ -723,6 +802,8 @@ pub fn drive_vehicles(
                     velocity: Vec3::ZERO,
                     last_collider_pos: item.pos,
                     track_speeds: None,
+                    hold: None,
+                    hands: Default::default(),
                 },
             );
         }
@@ -730,6 +811,7 @@ pub fn drive_vehicles(
         if let Some(rv) = state.vehicles.get_mut(&item.token) {
             let tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
             rv.track_speeds = item.track_speeds;
+            rv.hold = item.grips;
             if let Some(p4b) = p4b.as_deref() {
                 p4b.bind_vehicle_net(rv.ref_id, item.net);
                 p4b.update_bound_object_pose(rv.ref_id, item.pos);
@@ -1012,6 +1094,70 @@ mod tests {
             assert!((seat * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
             assert!((seat * Vec3::Z).distance(frame * Vec3::Z) < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_palm_turns_with_its_grip_as_far_as_a_wrist_goes_and_never_jumps() {
+        let turned = |deg: f32| wrist_turn(Quat::from_rotation_y(deg.to_radians()));
+        let seen = |deg: f32| {
+            let (axis, angle) = turned(deg).to_axis_angle();
+            angle.to_degrees() * axis.y
+        };
+        assert!((seen(40.0) - 40.0).abs() < 0.01 && (seen(-40.0) + 40.0).abs() < 0.01);
+        assert!((seen(112.0) - 112.0).abs() < 0.01 && (seen(130.0) - 112.0).abs() < 0.01);
+        // Once round and on, a degree at a time.
+        for deg in 0..720 {
+            let step = turned(deg as f32).angle_between(turned(deg as f32 + 1.0)).to_degrees();
+            assert!(step < 2.6, "{step} at {deg}");
+        }
+    }
+
+    #[test]
+    fn a_grip_under_the_wheel_turns_the_palm_only_where_its_mod_asks() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        let model_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        // The car faces some way of its own; the wheel leans back in it and has turned.
+        let yaw = Quat::from_rotation_y(0.8);
+        let column = Transform::from_xyz(0.5, 1.0, -0.4).with_rotation(Quat::from_rotation_z(0.4));
+        let grip = Transform::from_xyz(0.0, 0.0, 0.18).with_rotation(Quat::from_rotation_y(1.1));
+        let angle = 40.0_f32.to_radians();
+        let root = world.spawn(Transform::from_rotation(yaw * model_rot)).id();
+        let wheel = world.spawn((column.with_rotation(column.rotation * Quat::from_rotation_x(angle)), ChildOf(root))).id();
+        let marker = world.spawn((grip, ChildOf(wheel))).id();
+        let token = HandleToken::new(1).unwrap();
+        let mut state = CodemodVehiclesRenderState::default();
+        state.vehicles.insert(token, RenderedVehicle {
+            props: BTreeMap::new(), root, asset: String::new(),
+            parts: BTreeMap::from([("wheel".to_owned(), (wheel, column)), ("grip_l".to_owned(), (marker, grip))]),
+            model_rot, model_scale: 1.0, bobble: None, ref_id: 0, phys_id: 0, velocity: Vec3::ZERO,
+            last_collider_pos: [0.0; 3], track_speeds: None, hold: None, hands: Default::default(),
+        });
+        world.insert_resource(state);
+        let hands = |world: &World| world.resource::<CodemodVehiclesRenderState>().vehicles[&token].hands;
+        world.run_system_once(turn_grips).unwrap();
+        assert_eq!(hands(&world), <[GripHold; 2]>::default(), "nobody asked");
+
+        let ask = |world: &mut World, hold| {
+            world.resource_mut::<CodemodVehiclesRenderState>().vehicles.get_mut(&token).unwrap().hold = hold;
+        };
+        ask(&mut world, Some(AskedHold { turn: true, open: [0.0, 1.0] }));
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(HAND_OPENS * 0.5));
+        world.run_system_once(turn_grips).unwrap();
+        let [left, right] = hands(&world);
+        let axis = Vec3::from_array(nvf_play::space::to_game(model_rot * (column.rotation * Vec3::X)));
+        assert!(left.turn.angle_between(Quat::from_axis_angle(axis, angle)) < 1e-3, "{:?}", left.turn);
+        assert!(left.open == 0.0 && (right.open - 0.5).abs() < 1e-3, "{left:?} {right:?}");
+        assert_eq!(right.turn, Quat::IDENTITY, "no such node");
+        world.run_system_once(turn_grips).unwrap();
+        assert_eq!(hands(&world)[1].open, 1.0);
+        // The mod lets go of them.
+        ask(&mut world, None);
+        for _ in 0..3 {
+            world.run_system_once(turn_grips).unwrap();
+        }
+        assert_eq!(hands(&world), <[GripHold; 2]>::default());
     }
 
     #[test]

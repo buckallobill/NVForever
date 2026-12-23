@@ -40,6 +40,7 @@ pub(crate) struct OutgoingRiderPose(pub Option<RiderPose>);
 pub(crate) struct RiderPuppets {
     pub legs: HashSet<u32>,
     pub heads: HashSet<u32>,
+    pub arms: HashSet<u32>,
     active: bool,
 }
 
@@ -192,6 +193,9 @@ pub(crate) fn apply_rider_poses(
             if pose.controls_legs() { riding.legs.insert(actor); }
             if pose.bones().iter().any(|b| pose_bone_name(b.bone) == Some("Bip01 Head")) {
                 riding.heads.insert(actor);
+            }
+            if pose.bones().iter().any(|b| matches!(pose_bone_name(b.bone), Some("Bip01 L UpperArm" | "Bip01 R UpperArm"))) {
+                riding.arms.insert(actor);
             }
         }
     }

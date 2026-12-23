@@ -132,6 +132,8 @@ pub struct VehicleRenderItem {
     /// Ground speed of the left and right track in units a second; `None` for other drives.
     pub track_speeds: Option<[f32; 2]>,
     pub part_transforms: BTreeMap<String, PartTransform>,
+    /// How the driver's hands hold it, where its mod says (`vehicles.set-grips`).
+    pub grips: Option<fnv_codemod::phase2d::GripHold>,
     pub props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     pub driver_is_player: bool,
     pub has_driver: bool,
@@ -223,6 +225,7 @@ struct LiveVehicle {
     seat_motions: SeatMotions,
     seat_exits: SeatExits,
     seat_moves: SeatMoves,
+    grips: Option<fnv_codemod::phase2d::GripHold>,
     part_transforms: BTreeMap<String, PartTransform>,
     /// The last writes of the parts a mod writes, for drawing them between movement ticks.
     part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
@@ -443,6 +446,7 @@ impl LiveVehicle {
             seat_motions: SeatMotions::default(),
             seat_exits: SeatExits::default(),
             seat_moves: SeatMoves::default(),
+            grips: None,
             remote_riders: BTreeMap::new(),
             pivots: None,
             part_transforms: BTreeMap::new(),
@@ -937,6 +941,12 @@ impl Phase2dState {
                 }
             }
             Phase2dCommand::SetRideRise { token, rise } => self.set_ride_rise(owner, token, rise),
+            // Drawing only, so each side keeps its own.
+            Phase2dCommand::SetGrips { token, hold } => {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.grips = hold;
+                }
+            }
             Phase2dCommand::SetSeatMotion { token, seat, entering, motion } => {
                 self.set_seat_motion(owner, token, (seat, entering), motion);
             }
@@ -2072,6 +2082,7 @@ impl Phase2dBridge {
                     linear_vel: v.last_state.linear_vel,
                     track_speeds: v.track_speeds(),
                     part_transforms: v.part_transforms.clone(),
+                    grips: v.grips,
                     props: Arc::clone(&v.props),
                     driver_is_player,
                     has_driver,

@@ -1989,6 +1989,20 @@ impl vehicle_motion::Host for Data {
         Ok(())
     }
 
+    fn set_grips(&mut self, handle: super::v02::modifier_types::OwnedHandle, hold: Option<vehicle_motion::GripHold>)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let hold = hold.map(|h| crate::phase2d::GripHold { turn: h.turn, open: [h.open_left, h.open_right] });
+        if let Some(h) = &hold {
+            h.validate().map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetGrips { token, hold });
+        Ok(())
+    }
+
     fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
         -> Result<vehicle_motion::TrackSpeeds, types::Error>
     {

@@ -388,6 +388,23 @@ impl RideRise {
     }
 }
 
+/// How a driver's hands hold a vehicle's `grip_l` and `grip_r` nodes. Without one they hold
+/// where the nodes are, palms and fingers as the engine has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripHold {
+    /// The palms turn as far as the nodes have turned from where the model has them.
+    pub turn: bool,
+    /// Left and right: 0, fingers closed round the grip, to 1, straight.
+    pub open: [f32; 2],
+}
+
+impl GripHold {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.open.iter().all(|o| (0.0..=1.0).contains(o)) { return Err("a hand's opening must be 0 to 1"); }
+        Ok(())
+    }
+}
+
 /// What a [`SeatKey`] moves (API 0.4 `vehicle-motion`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatPart { Hips, Head, LeftHand, RightHand, LeftFoot, RightFoot, Turn, Door }
@@ -642,6 +659,11 @@ pub enum Phase2dCommand {
     SetRideRise {
         token: HandleToken,
         rise: Option<RideRise>,
+    },
+    /// How a driver's hands hold the vehicle's grips; `None`: as the engine has them.
+    SetGrips {
+        token: HandleToken,
+        hold: Option<GripHold>,
     },
     /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
     SetSeatMotion {

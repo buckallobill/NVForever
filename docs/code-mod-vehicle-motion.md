@@ -58,6 +58,28 @@ vehicle another player drives. In co-op `get_vehicle_state(handle).wheels` holds
 each wheel's `travel`, `spin_rad`, `slip`, `grounded` and `contact_pos` on a
 guest too. A wheel's `surface` always reads road there.
 
+## Hands on the wheel
+
+Whoever sits in seat 0 holds the model's `grip_l` and `grip_r` nodes: the local
+player, another player, a companion or an NPC. Put each at the middle of the
+palm on the rim, under the steering wheel's node, and they go round with it. A
+model without them, or with one, leaves the other arm to the sitting pose. A
+grip out of reach is reached for: the back comes forward and the arms do not
+stretch. A mod that poses the arms itself (`motion`) keeps them.
+
+`set_grips(handle, { turn = true, open_l = 0, open_r = 0 })` says how the hands
+hold them. With `turn` a palm turns as far as its node has turned from where
+the model has it, up to 112 degrees, shared between wrist and forearm. Past 135 it
+eases back and is straight again at 180. At rest it is as without it. `open_l` and `open_r` go from 0, fingers
+closed, to 1, straight. A change takes 0.08 seconds, and a value stays until
+the next call. `nil` gives
+the hands back. Each is off unless a mod sets it, and nothing is sent: in co-op
+every player's mod sets it for the vehicles it draws, from `get_steering`.
+
+To move a hand to another place on the rim, open it, move its node there with
+`set_part_transform`, lifted off the rim on the way, and close it. Turn the node
+back towards its place in the model as it goes, or the palm stays turned.
+
 ## Pivots
 
 Put an identity-oriented named glTF node at each hinge and put the geometry

@@ -1727,6 +1727,19 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .run_if(nvf_play::codemods::host_active)
             .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
     )
+    .add_systems(
+        PostUpdate,
+        vehicle_passengers::grips::hold
+            .after(vehicle_passengers::lock_seated_rigs)
+            .after(vehicle_passengers::motion::draw)
+            .after(nvf_assets::bone_overrides::BoneOverrideSystems::Apply)
+            .before(bevy::transform::TransformSystems::Propagate)
+            .run_if(nvf_play::codemods::host_active)
+            .run_if(resource_exists::<nvf_assets::actor::ActorParts>)
+            .run_if(resource_exists::<GameData>),
+    )
+    .init_resource::<vehicle_passengers::grips::Hands>()
+    .add_systems(First, vehicle_passengers::grips::restore)
     .init_resource::<vehicle_passengers::motion::History>()
     .add_systems(PreUpdate, vehicle_passengers::motion::restore)
     .add_systems(
@@ -1752,7 +1765,11 @@ fn register_codemod_asset_consumers(app: &mut App) {
             vehicle_dents::sync_vehicle_dents
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync),
+            codemod_vehicles::turn_grips
+                .after(codemod_vehicles::drive_vehicles)
+                .run_if(nvf_play::codemods::host_active),
             vehicle_passengers::drive_passengers
+                .after(codemod_vehicles::turn_grips)
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync)
                 .after(residents::drive)

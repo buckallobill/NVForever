@@ -3797,6 +3797,20 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_grips", lua.create_function(|lua, (v, hold): (Value, Option<Table>)| {
+            let hold = match hold {
+                Some(t) => Some(vehicle_motion::GripHold {
+                    turn: t.get::<Option<bool>>("turn")?.unwrap_or(false),
+                    open_left: t.get::<Option<f32>>("open_l")?.unwrap_or(0.0),
+                    open_right: t.get::<Option<f32>>("open_r")?.unwrap_or(0.0),
+                }),
+                None => None,
+            };
+            match vehicle_motion::set_grips(handle(&v)?, hold) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
             match vehicle_motion::remote_seat(handle(&v)?, peer) {
                 Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),

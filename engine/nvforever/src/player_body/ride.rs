@@ -567,6 +567,8 @@ struct RideFrame {
     motion: Life,
     /// Degrees a car's driver has come forward off the seat to reach the wheel.
     lean_in: f32,
+    /// How far a shoulder may be drawn out of its place to reach a grip, game units.
+    slack: f32,
 }
 
 /// How the rider is placed in the world: the direction they face and the model scale.
@@ -586,6 +588,9 @@ struct GripStyle {
     /// True when a clip drives the arm, so its elbow bias is kept.
     authored: bool,
     motion: Life,
+    /// How far the palm has turned with the grip, in the skeleton's space.
+    turn: Quat,
+    slack: f32,
 }
 
 /// One foot to plant on a peg: the leg bones, the toe bone name, the peg position
@@ -766,7 +771,7 @@ fn solve_arms(
             .normalize_or(bike * Vec3::X),
         _ => bike * Vec3::X,
     };
-    for ((arm, target), side) in arms.into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
+    for (((arm, target), held), side) in arms.into_iter().zip(pose.grips).zip(pose.hands).zip([-1.0, 1.0]) {
         let Some(arm) = arm else { continue };
         if let Some(grip) = target {
             // Rotate both the palm and its offset about the steered bar.
@@ -776,6 +781,8 @@ fn solve_arms(
                 first,
                 authored: clip.is_some(),
                 motion,
+                turn: if held.turn == Quat::IDENTITY { held.turn } else { bike * held.turn * bike.inverse() },
+                slack: frame.slack,
             };
             grip_arm(
                 a,
@@ -786,6 +793,7 @@ fn solve_arms(
                 style,
             );
             curl(a, hold, clip, hand_frame, side, motion.brake);
+            straighten_fingers(a, side, held.open);
         } else {
             let target = point(a, arm[0]) - inverse.transform_vector3(Vec3::Z * 50.0);
             reach(a, arm, target, elbow_pole(bike, side));
@@ -887,7 +895,7 @@ fn pose_third_body(
     root.rotation = banked * bind.inverse();
     let bike = root.rotation.inverse() * banked;
     let bind_posture = BindPosture::capture(a, pelvis);
-    let frame = RideFrame { pose, bike, motion, lean_in: 0.0 };
+    let frame = RideFrame { pose, bike, motion, lean_in: 0.0, slack: f32::INFINITY };
 
     // 1. Subtle base motion from the clip (35% on body, full curl on fingers).
     if let Some(clip) = clip {
@@ -958,6 +966,9 @@ fn pose_third_body(
     (true, check)
 }
 
+/// The fingers close round a grip as round a rifle.
+pub(super) const GRIP_CLIP: ClipKey = ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false);
+
 pub(super) fn pose(
     rig: &mut Rig,
     pose: RidePose,
@@ -970,7 +981,7 @@ pub(super) fn pose(
     static ON: std::sync::Once = std::sync::Once::new();
     ON.call_once(|| info!("mod ride: rider life on"));
     let motion = life(pose);
-    let hold = rig.clip(ctx, ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false));
+    let hold = rig.clip(ctx, GRIP_CLIP);
     let a = &mut rig.animator;
     // Start fresh each frame without advancing or replacing the on-foot layers.
     a.locals[..a.skel.locals.len()].copy_from_slice(&a.skel.locals);
@@ -1022,7 +1033,7 @@ pub(super) fn pose(
             pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
         let inverse = affine(root).inverse();
         let bike = root.rotation.inverse() * banked;
-        let frame = RideFrame { pose, bike, motion, lean_in: 0.0 };
+        let frame = RideFrame { pose, bike, motion, lean_in: 0.0, slack: f32::INFINITY };
         solve_arms(
             a,
             [Some(left), Some(right)],
@@ -1378,6 +1389,7 @@ fn plant_foot(
         bike,
         motion: Life::default(),
         lean_in: 0.0,
+        slack: f32::INFINITY,
     };
     plant_foot_with_clearance(
         a,
@@ -1440,13 +1452,15 @@ fn grip_arm(
     hand_frame: Quat,
     style: GripStyle,
 ) {
-    let GripStyle { side, first, authored, motion } = style;
+    let GripStyle { side, first, authored, motion, turn: palm_turn, slack } = style;
     let [s, e, h] = arm.map(|i| point(a, i));
     let hand = arm[2];
     let (length, local_basis_inv) = hand_geometry(a, hand, side);
     let forward = bike * Vec3::Y;
     let roll = hand_frame * bike.inverse();
-    let down = hand_frame * Vec3::new(-0.12 * side, 0.0, -1.0).normalize();
+    let unturned = hand_frame * Vec3::new(-0.12 * side, 0.0, -1.0).normalize();
+    // The palm goes round with the grip; the hand stays in line with the forearm.
+    let down = palm_turn * unturned;
     let wrist_for = |along: Vec3| {
         let palm = down
             .reject_from_normalized(along)
@@ -1464,7 +1478,10 @@ fn grip_arm(
     let clamp_shoulder = |a: &mut Animator, target: Vec3| {
         let cur_s = point(a, arm[0]);
         if first || target.distance(cur_s) > span {
-            let shift = target - cur_s - (target - cur_s).normalize_or(forward) * span;
+            let mut shift = target - cur_s - (target - cur_s).normalize_or(forward) * span;
+            if slack.is_finite() {
+                shift = (cur_s + shift - s).clamp_length_max(slack) + s - cur_s;
+            }
             if let Some(parent) = a.skel.parents[arm[0]] {
                 let local = a.model_space(parent).inverse().transform_vector3(shift);
                 a.locals[arm[0]].translation += local;
@@ -1500,10 +1517,83 @@ fn grip_arm(
         let forearm = (point(a, hand) - point(a, arm[1])).normalize_or(along);
         let along = (roll * forearm).normalize_or(forearm);
         let (_, palm) = wrist_for(along);
+        // A forearm rolls along its length, not all of it at the wrist.
+        let twist = ["Bip01 L ForeTwist", "Bip01 R ForeTwist"][usize::from(side > 0.0)];
+        if let Some(&twist) = a.skel.by_name.get(twist).filter(|_| palm_turn != Quat::IDENTITY) {
+            let was = unturned.reject_from_normalized(along).normalize_or(palm);
+            let angle = was.cross(palm).dot(along).atan2(was.dot(palm));
+            turn(a, twist, Quat::from_axis_angle(forearm, angle * 0.5));
+        }
         let desired = hand_basis(along, palm) * local_basis_inv;
         let current = model_rot(a, hand);
         turn(a, hand, desired * current.inverse());
     }
+}
+
+/// Lay the fingers of one hand `open` of the way (0 to 1) from how they are to straight, as
+/// the skeleton has them.
+fn straighten_fingers(a: &mut Animator, side: f32, open: f32) {
+    if open <= 0.0 {
+        return;
+    }
+    let prefix = if side < 0.0 { "Bip01 L " } else { "Bip01 R " };
+    let skel = a.skel.clone();
+    for (i, name) in skel.names.iter().enumerate() {
+        let digit = name.as_deref().and_then(|n| n.strip_prefix(prefix));
+        if digit.is_some_and(|d| d.starts_with("Finger") || d.starts_with("Thumb")) {
+            let local = &mut a.locals[i].rotation;
+            *local = local.slerp(skel.locals[i].rotation, open.min(1.0));
+        }
+    }
+}
+
+/// How far another body's shoulder gives to reach a grip: what a collar bone can do.
+const SHOULDER_GIVE: f32 = 0.06 * 70.0;
+
+/// Put the hands of a body that sits by its own clip on `pose`'s grips, with the arms the
+/// player's own body has there. `a` holds the body as it is posed now and `root` where it
+/// stands. The back comes forward by what the arms are short, the head stays up, and a grip out
+/// of reach is reached for, not stretched to. False for a skeleton without a person's arms.
+pub(crate) fn hold_grips(a: &mut Animator, root: Transform, pose: RidePose, hold: Option<&ClipInfo>) -> bool {
+    let arms = [
+        chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
+        chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
+    ];
+    let (Some(&pelvis), [Some(left), Some(right)]) = (a.skel.by_name.get("Bip01 Pelvis"), arms) else {
+        return false;
+    };
+    let bike = root.rotation.inverse() * pose.bike_frame;
+    let inverse = affine(root).inverse();
+    let grips = pose.grips.map(|g| g.map(|g| inverse.transform_point3(g)));
+    let find = |name: &str| a.skel.by_name.get(name).copied();
+    let back: Vec<usize> = ["Bip01 Spine", "Bip01 Spine1", "Bip01 Spine2"].into_iter().filter_map(find).collect();
+    let head = find("Bip01 Neck1").or_else(|| find("Bip01 Head"));
+    let mut leant = 0.0;
+    // The upper bones turn about points higher up than the hips, so the first time falls short.
+    for _ in 0..2 {
+        let more = lean_to_reach(a, pelvis, [left, right], grips, bike)
+            .min(TORSO_PITCH_REST - CAR_TORSO_PITCH - leant);
+        if more <= 0.0 || back.is_empty() {
+            break;
+        }
+        let step = Quat::from_axis_angle(bike * Vec3::X, -(more / back.len() as f32).to_radians());
+        for &bone in &back {
+            turn(a, bone, step);
+        }
+        leant += more;
+    }
+    if let Some(head) = head.filter(|_| leant > 0.0) {
+        turn(a, head, Quat::from_axis_angle(bike * Vec3::X, leant.to_radians()));
+    }
+    let held = [(left, grips[0], -1.0), (right, grips[1], 1.0)].map(|(arm, grip, side)| {
+        grip?;
+        // The curl is laid on straight fingers, whatever the clip does with them.
+        straighten_fingers(a, side, 1.0);
+        Some(arm)
+    });
+    let frame = RideFrame { pose, bike, motion: life(pose), lean_in: 0.0, slack: SHOULDER_GIVE };
+    solve_arms(a, held, frame, None, hold, inverse, false);
+    true
 }
 
 fn curl(
@@ -1633,6 +1723,8 @@ fn palms_reach_both_grips_with_elbows_out() {
             first: false,
             authored: false,
             motion: Life::default(),
+            turn: Quat::IDENTITY,
+            slack: f32::INFINITY,
         };
         grip_arm(&mut a, [1, 2, 3], grip, bike, bike, style);
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
@@ -1667,6 +1759,8 @@ fn palms_reach_both_grips_with_elbows_out() {
             first: false,
             authored: false,
             motion,
+            turn: Quat::IDENTITY,
+            slack: f32::INFINITY,
         };
         grip_arm(&mut a, [1, 2, 3], grip, bike, frame, style);
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
@@ -1678,6 +1772,89 @@ fn palms_reach_both_grips_with_elbows_out() {
         let delta = relaxed.angle_between(a.locals[4].rotation).to_degrees();
         assert!((delta - if side > 0.0 { BRAKE_CURL } else { 0.0 }).abs() < 0.1);
     }
+}
+
+/// Where the palm of a hand is, and which way it faces.
+#[cfg(test)]
+fn test_palm(a: &Animator, side: f32) -> (Vec3, Vec3) {
+    let s = if side < 0.0 { "L" } else { "R" };
+    let at = |n: &str| point(a, a.skel.by_name[&format!("Bip01 {s} {n}")]);
+    let (hand, index, little) = (at("Hand"), at("Finger1"), at("Finger4"));
+    let line = (index + little) * 0.5 - hand;
+    let along = line.normalize();
+    let palm = along.cross((little - index) * side).normalize();
+    (hand + along * (0.6 * line.length()) + palm * 3.0, palm)
+}
+
+#[test]
+fn a_body_on_its_own_clip_holds_the_grips_without_stretching() {
+    let skel = rider_test_skeleton();
+    let start = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; skel.locals.len()], None);
+    let root = Transform::from_xyz(300.0, -40.0, 12.0).with_rotation(Quat::from_rotation_z(0.9));
+    let at = |x: f32, y: f32, z: f32| Some(root.transform_point(Vec3::new(x, y, z)));
+    let bones = |a: &Animator| ["L", "R"].map(|s| {
+        ["UpperArm", "Forearm", "Hand"].map(|n| point(a, a.skel.by_name[&format!("Bip01 {s} {n}")]))
+    });
+    let seat = RidePose { bike_frame: root.rotation, ..default() };
+    // Within reach, a little short, and far out of it.
+    for (forward, reached) in [(36.0, true), (50.0, true), (110.0, false)] {
+        let mut a = Animator::new(skel.clone(), start.nodes.clone(), None);
+        let pose = RidePose { grips: [at(-14.0, forward, 92.0), at(14.0, forward, 92.0)], ..seat };
+        assert!(hold_grips(&mut a, root, pose, None));
+        for ([shoulder, elbow, hand], side) in bones(&a).into_iter().zip([-1.0, 1.0]) {
+            assert!((shoulder.distance(elbow) - 24.0).abs() < 0.01 && (elbow.distance(hand) - 22.0).abs() < 0.01);
+            let grip = pose.grips[usize::from(side > 0.0)].unwrap();
+            let off = root.transform_point(test_palm(&a, side).0).distance(grip);
+            assert!(!reached || off < 1.5, "{off} units off a grip {forward} ahead");
+        }
+        // Nothing but the shoulders is moved in its joint, and those by what a collar bone gives.
+        for (i, (now, own)) in a.locals.iter().zip(&start.locals).enumerate() {
+            let shift = now.translation.distance(own.translation);
+            assert!(shift < 1e-3 || (matches!(i, 10 | 16) && shift <= SHOULDER_GIVE + 1e-3), "{:?} {shift}", a.skel.names[i]);
+        }
+        let head = a.model_space(8).transform_vector3(Vec3::Z);
+        assert!(head.angle_between(Vec3::Z).to_degrees() < 1.0, "the head stays up: {head}");
+    }
+    // One grip: the other arm is the clip's.
+    let mut a = Animator::new(skel.clone(), start.nodes.clone(), None);
+    assert!(hold_grips(&mut a, root, RidePose { grips: [at(-14.0, 36.0, 92.0), None], ..seat }, None));
+    assert_eq!(a.locals[16..21], start.locals[16..21]);
+}
+
+#[test]
+fn a_palm_goes_round_with_its_grip_and_the_fingers_open() {
+    use nvf_play::codemod_ride::GripHold;
+    let skel = rider_test_skeleton();
+    let root = Transform::IDENTITY;
+    let grips = [Some(Vec3::new(-14.0, 36.0, 92.0)), Some(Vec3::new(14.0, 36.0, 92.0))];
+    let held = |hands: [GripHold; 2]| {
+        let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; skel.locals.len()], None);
+        assert!(hold_grips(&mut a, root, RidePose { bike_frame: Quat::IDENTITY, grips, hands, ..default() }, None));
+        a
+    };
+    let still = held(Default::default());
+    let mut last = [-1.0, 1.0].map(|side| test_palm(&still, side).1);
+    for deg in 1..=112 {
+        let turn = Quat::from_rotation_y((deg as f32).to_radians());
+        let a = held([GripHold { turn, open: 0.0 }; 2]);
+        for (i, side) in [-1.0, 1.0].into_iter().enumerate() {
+            let (at, palm) = test_palm(&a, side);
+            assert!(at.distance(grips[i].unwrap()) < 1.5, "{deg}: off the grip at {at}");
+            assert!(palm.angle_between(last[i]).to_degrees() < 4.0, "{deg}: jumped");
+            last[i] = palm;
+        }
+    }
+    for (i, side) in [-1.0, 1.0].into_iter().enumerate() {
+        let went = last[i].angle_between(test_palm(&still, side).1).to_degrees();
+        assert!((85.0..135.0).contains(&went), "{went}");
+    }
+    // The left hand's fingers (13, 14) straighten, the right's (19, 20) stay round the rim.
+    let bent = |a: &Animator, i: usize| a.locals[i].rotation.angle_between(skel.locals[i].rotation).to_degrees();
+    let a = held([GripHold { open: 1.0, ..default() }, GripHold::default()]);
+    assert!(bent(&a, 13) < 0.1 && bent(&a, 14) < 0.1);
+    assert!((bent(&a, 19) - 70.0).abs() < 0.1 && (bent(&still, 13) - 70.0).abs() < 0.1);
+    let half = held([GripHold { open: 0.5, ..default() }, GripHold::default()]);
+    assert!((bent(&half, 13) - 35.0).abs() < 0.5);
 }
 
 #[test]
@@ -2421,6 +2598,7 @@ fn weight_shift_bends_torso_forward_and_back_with_forward_tuck() {
                 bike: Quat::IDENTITY,
                 motion: life(pose),
                 lean_in: 0.0,
+                slack: f32::INFINITY,
             },
             RiderView { facing: Quat::IDENTITY, scale: 1.0 },
             Quat::IDENTITY,

@@ -15,6 +15,7 @@
 //!   assignments ride on `nvf_coop::net::PlayerState::vehicle_seats` so every client and
 //!   late joiner sees who sits where.
 
+pub(crate) mod grips;
 mod rig_collision;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -382,6 +383,8 @@ pub struct VehicleSeatedPose {
     pub bip01_z: f32,
     marker: Vec3,
     frame: Quat,
+    /// What the hands hold, at the wheel or the bars.
+    grips: Option<grips::SeatGrips>,
 }
 
 impl VehicleSeatedPose {
@@ -470,6 +473,8 @@ struct LiveSeatInfo {
     occupant: Option<u32>,
     /// The way a body in this seat faces, when its model says so ([`seat_facing_name`]).
     facing: Option<Quat>,
+    /// The driver's, on a model with grips.
+    grips: Option<grips::SeatGrips>,
 }
 
 #[derive(Clone, Debug)]
@@ -1168,8 +1173,14 @@ fn collect_live_vehicles(
                     Some(chassis_frame(root * turn, rv.model_rot))
                 });
 
+                let grips = rendered.as_ref().filter(|_| s.index == 0).and_then(|rv| {
+                    let hands = crate::codemod_vehicles::hands_from_seat(rv.hands, frame, facing.unwrap_or(frame));
+                    grips::SeatGrips::new(rv.root, ["grip_l", "grip_r"].map(|n| Some(rv.parts.get(n)?.0)), hands)
+                });
+
                 seats.push(LiveSeatInfo {
                     facing,
+                    grips,
                     index: s.index,
                     role: s.role,
                     seat_world_game,
@@ -1270,6 +1281,7 @@ fn collect_live_vehicles(
             seats: vec![
                 LiveSeatInfo {
                     facing: None,
+                    grips: grips::SeatGrips::new(root, [mesh.grip_l, mesh.grip_r], Default::default()),
                     index: 0,
                     role: SeatRole::Driver,
                     seat_world_game: rider_game,
@@ -1280,6 +1292,7 @@ fn collect_live_vehicles(
                 },
                 LiveSeatInfo {
                     facing: None,
+                    grips: None,
                     index: 1,
                     role: SeatRole::Passenger,
                     seat_world_game: pillion_game,
@@ -2994,6 +3007,7 @@ fn apply_seated_actor_poses(
     // Build `actor_ref -> (target_seat_pos_game, target_rot_game, heading)` for
     // every seated or entering actor (companions AND remote co-op players).
     let mut targets: HashMap<u32, ([f32; 3], Quat, f32, bool)> = HashMap::new();
+    let mut held: HashMap<u32, grips::SeatGrips> = HashMap::new();
 
     state.player_car_seat = None;
     for (&(vid, sidx), &occ) in &state.seats {
@@ -3047,6 +3061,9 @@ fn apply_seated_actor_poses(
             }
         }
         targets.insert(actor_ref, (pos, rot, heading, true));
+        if let Some(grips) = seat_info.grips {
+            held.insert(actor_ref, grips);
+        }
     }
 
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
@@ -3155,6 +3172,7 @@ fn apply_seated_actor_poses(
                 pose.elapsed += dt;
                 pose.marker = marker;
                 pose.frame = seat_rot;
+                pose.grips = held.get(&rig.reference).copied();
             } else {
                 let female = actor_p
                     .actor_world
@@ -3174,6 +3192,7 @@ fn apply_seated_actor_poses(
                         bip01_z: z,
                         marker,
                         frame: seat_rot,
+                        grips: held.get(&rig.reference).copied(),
                     },
                     BodyHeld,
                 ));

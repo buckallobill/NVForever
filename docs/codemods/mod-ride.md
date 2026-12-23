@@ -16,8 +16,9 @@ mounted. Node names are case-sensitive.
   axis and parent the moving front assembly under it. The bars turn up to
   25 degrees each way at 6 radians per second relative to the authored pose.
 - Optional `grip_l` and `grip_r` mark the rider's left and right grip centres.
-  Parent them under `steer` to move with the bars. The player rigs use their
-  world positions for hand IK. Targets beyond arm reach clamp to full extension.
+  Parent them under `steer` to move with the bars. The player rigs, and any
+  other body in the rider's seat, use their world positions for hand IK.
+  Targets beyond arm reach clamp to full extension.
 
 - Optional `wheel_f` and `wheel_r` pivot at the axles. Put the front pivot
   under `steer` and each wheel mesh under its pivot. The tyres roll around

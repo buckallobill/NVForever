@@ -899,6 +899,10 @@ declare vehicles: {
     -- How the ride is stood up when the player gets on while it lies on the ground, in seconds.
     -- None: upright at once.
     set_ride_rise: ((handle: OwnedHandle, rise: { wait: number, time: number }?) -> (boolean?, HostError?))?,
+    -- How a driver's hands hold the model's grip_l and grip_r nodes: turn has the palms turn with
+    -- them, open_l and open_r are 0 (fingers closed) to 1 (straight). Drawn on this side only.
+    -- None: palms and fingers as without it.
+    set_grips: ((handle: OwnedHandle, hold: { turn: boolean?, open_l: number?, open_r: number? }?) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,

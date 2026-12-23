@@ -852,6 +852,14 @@ interface vehicle-motion {
     record ride-rise { wait: f32, time: f32 }
     set-ride-rise: func(handle: owned-handle, rise: option<ride-rise>) -> result<_, error>;
 
+    // How a driver's hands hold this declared vehicle's `grip_l` and `grip_r` nodes. With `turn`
+    // the palms turn as far as those nodes have turned in the vehicle from where the model has
+    // them. `open-left` and `open-right` are 0, fingers closed round the grip, to 1, straight.
+    // For drawing only, so each side of a co-op game sets its own. `none`, as at first, keeps the
+    // palms and fingers as they are without it.
+    record grip-hold { turn: bool, open-left: f32, open-right: f32 }
+    set-grips: func(handle: owned-handle, hold: option<grip-hold>) -> result<_, error>;
+
     // What a key moves: a body part, how far the body has turned from its standing pose to
     // its seated one (`turn`), or how far open the seat's door is (`door`).
     enum seat-part { hips, head, left-hand, right-hand, left-foot, right-foot, turn, door }

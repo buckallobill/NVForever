@@ -198,6 +198,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetSeatExits { seat, exits, .. } => {
                     format!("seat-exits:{seat}:{:?}", exits.iter().map(|e| (e.pos[0], e.body.len())).collect::<Vec<_>>())
                 }
+                Phase2dCommand::SetGrips { hold, .. } => format!("grips:{:?}", hold.map(|h| (h.turn, h.open))),
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
@@ -504,6 +505,12 @@ function on_init()
     assert(vehicles.set_ride_rise(bike, {wait=0, time=0}) == nil)
     assert(vehicles.set_ride_rise(bike, {wait=-1, time=1}) == nil)
     assert(vehicles.set_ride_rise(bike, nil))
+    -- A driver's hands are a declared vehicle's.
+    assert(vehicles.set_grips(h, {turn=true, open_r=0.5}))
+    assert(vehicles.set_grips(h, {open_l=1.5}) == nil)
+    assert(vehicles.set_grips(h, {open_l=0/0}) == nil)
+    assert(vehicles.set_grips(bike, {turn=true}) == nil)
+    assert(vehicles.set_grips(h, nil))
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)
