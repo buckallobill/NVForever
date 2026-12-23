@@ -329,7 +329,9 @@ mod tests {
         assert!(moved);
         commands.entity(draw).insert(rig);
         world.flush();
-        app.world_mut().run_schedule(PostUpdate);
+        // Turning cloth off puts every draw back.
+        crate::cloth::set_enabled(app.world_mut(), true);
+        crate::cloth::set_enabled(app.world_mut(), false);
         assert_eq!(app.world().get::<Mesh3d>(draw).unwrap().0, source_mesh.0);
         assert!(app.world().get::<SkinnedMesh>(draw).is_none());
         assert!(app.world().get::<DynamicSkinnedMeshBounds>(draw).is_none());

@@ -410,19 +410,21 @@ function-prefix = "Chains_"
 fn cloth_example_replaces_its_registrations_on_reload() {
     let tmp = tempdir().unwrap();
     let source = include_str!("../../../../examples/codemods/cloth/main.luau");
-    let package = |script: &str| write_p5_package(
-        tmp.path(), "cloth", "0.4", r#""anim.rig""#, GuestKind::Luau, Some(script),
-    );
+    let package = |script: &str| {
+        let pkg = write_p5_package(tmp.path(), "cloth", "0.4", r#""anim.rig", "config""#, GuestKind::Luau, Some(script));
+        std::fs::write(tmp.path().join("CodeMods/cloth/config.toml"), include_str!("../../../../examples/codemods/cloth/config.toml")).unwrap();
+        pkg
+    };
     let (mut host, _, fixture) = run_pkg(tmp.path(), package(source));
     let mut game = fixture.game();
     let layer = host.cloth_layers().next().unwrap().clone();
-    assert_eq!(layer.paths.len(), 21);
+    assert_eq!(layer.paths.len(), 31);
     assert_eq!(layer.wind.unwrap().acceleration, 90.0);
     // ARMO 0x00020429.
     let path = r"meshes\armor\lucassimms\m\outfitm.nif";
     let cloth::Registration::Outfit { rules, links, .. } = &layer.paths[path] else { panic!() };
     assert!(rules.inherit_support);
-    assert_eq!((rules.leg_margin, rules.near_leg_looseness), (2.5, 0.5));
+    assert_eq!((rules.leg_margin, rules.near_leg_looseness), (3.5, 0.0));
     assert_eq!((rules.min_panel, links.sectors), (8, 12));
 
     let edited = source.replace("min_panel = 8,", "min_panel = 42,")
