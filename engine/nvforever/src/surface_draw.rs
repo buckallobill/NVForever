@@ -40,7 +40,7 @@ mod pictures;
 pub(crate) mod rest;
 
 use marks::MarkMaterial;
-use material::{SurfaceExt, SurfaceMaterial};
+use material::{SurfaceExt, SurfaceMaterial, SurfaceUniform};
 use pictures::{Got, Picture, Pictures};
 use rest::{ModelRoot, RestFromMesh, Vertices};
 
@@ -54,6 +54,9 @@ const MARK_RANGE: f32 = 1750.0;
 const MARKS_DRAWN: usize = 400;
 /// The longest a new model's parts wait unseen for their pictures, in seconds [design].
 const HOLD: f32 = 1.0;
+/// The longest a change of a look's numbers takes to show, in seconds: a guest hears of one five
+/// times a second.
+const EASE: f32 = 0.2;
 
 pub(crate) struct SurfaceDrawPlugin;
 
@@ -145,12 +148,27 @@ struct Dressed {
     entity: Entity,
     own: Own,
     material: Handle<SurfaceMaterial>,
+    /// The look as drawn, without what its pictures could not give, and its mask array's pictures.
+    look: Look,
+    slices: Vec<String>,
+    ease: Option<Ease>,
+}
+
+/// A look's numbers on their way to new ones.
+struct Ease {
+    from: SurfaceUniform,
+    to: SurfaceUniform,
+    since: f32,
+    over: f32,
 }
 
 struct Object {
     state: Arc<SurfaceState>,
     root: Option<Entity>,
     look_due: bool,
+    /// Only numbers of the look changed: no picture and no material is due.
+    values_due: bool,
+    values_at: Option<f32>,
     marks_due: bool,
     dressed: Vec<Dressed>,
     wipe: Option<Handle<Image>>,
@@ -164,7 +182,7 @@ struct Object {
 
 impl Object {
     fn new(state: Arc<SurfaceState>) -> Self {
-        Self { state, root: None, look_due: true, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new(), held: None }
+        Self { state, root: None, look_due: true, values_due: false, values_at: None, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new(), held: None }
     }
 
     fn local_wipe(&self) -> bool {
@@ -403,7 +421,8 @@ fn sync(
         let object = draw.objects.entry(change.token).or_insert_with(|| Object::new(state.clone()));
         let was_local = object.local_wipe();
         object.state = state;
-        object.look_due |= change.dirty.look || change.dirty.strengths;
+        object.look_due |= change.dirty.look;
+        object.values_due |= change.dirty.strengths;
         object.marks_due |= change.dirty.marks;
         if change.dirty.wipe.is_some() {
             if was_local && object.local_wipe() && object.wipe.is_some() {
@@ -412,8 +431,10 @@ fn sync(
                         warn!("surface: a wipe grid was not updated: {e}");
                     }
                 }
-            } else {
+            } else if was_local || object.local_wipe() {
                 object.look_due = true;
+            } else {
+                object.values_due = true;
             }
         }
     }
@@ -449,6 +470,7 @@ fn sync(
         object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
         if object.look_due {
             object.look_due = !dress(object, models.parts(root), &blank, &mut shelf, &mut commands, &mut stores);
+            object.values_due = false;
         } else {
             for part in &object.dressed {
                 let Ok((_, _, Some(name), _, _, _)) = stores.parts.get(part.entity) else { continue };
@@ -456,6 +478,9 @@ fn sync(
                 let cutoff = stores.looks.get(&part.material).and_then(|m| cut(&m.base));
                 fetch(&mut look.clone(), cutoff, &mut shelf);
             }
+        }
+        if !object.look_due {
+            values(object, now, time.delta_secs(), &mut stores);
         }
         hold(object, now, &mut commands, &models, &stores);
 
@@ -482,6 +507,35 @@ fn sync(
         }
     }
     draw.sheets.retain(|key, _| sheets_used.contains(key));
+}
+
+/// Bring changed numbers of a look to its materials, evenly over the time since they last
+/// changed, at most [`EASE`]: one set each frame shows at once, one heard of now and then moves.
+fn values(object: &mut Object, now: f32, frame: f32, stores: &mut Stores) {
+    if std::mem::take(&mut object.values_due) {
+        let over = object.values_at.replace(now).map_or(EASE, |last| (now - last).clamp(0.0, EASE));
+        let state = object.state.clone();
+        for part in &mut object.dressed {
+            let Ok((rest, _, Some(name), _, _, _)) = stores.parts.get(part.entity) else { continue };
+            let (Some(new), Some(drawn)) = (state.materials.get(&name.0), stores.looks.get(&part.material)) else { continue };
+            for (layer, new) in part.look.layers.iter_mut().zip(&new.layers) {
+                (layer.strength, layer.cutoff, layer.color, layer.roughness) = (new.strength, new.cutoff, new.color, new.roughness);
+            }
+            let to = material::pack(&part.look, rest.0, state.wipe.as_ref(), &part.slices);
+            let from = drawn.extension.look;
+            part.ease = (from != to).then_some(Ease { from, to, since: now, over });
+        }
+    }
+    for part in &mut object.dressed {
+        let Some(ease) = &part.ease else { continue };
+        let t = if ease.over > 0.0 { ((now - ease.since + frame) / ease.over).min(1.0) } else { 1.0 };
+        if let Some(mut material) = stores.looks.get_mut(&part.material) {
+            material.extension.look = material::between(&ease.from, &ease.to, t);
+        }
+        if t >= 1.0 {
+            part.ease = None;
+        }
+    }
 }
 
 /// The alpha a material is cut out at.
@@ -587,7 +641,7 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
                 handle
             }
         };
-        object.dressed.push(Dressed { entity, own, material: handle });
+        object.dressed.push(Dressed { entity, own, material: handle, look, slices: pictures.slices, ease: None });
     }
     for part in before {
         stores.undress(commands, part.entity);
@@ -709,6 +763,80 @@ fn limit_marks(draw: Res<SurfaceDraw>, cameras: Query<(&Camera, &GlobalTransform
             if let Ok(mut v) = shown.get_mut(entity) {
                 v.set_if_neq(want);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::mesh::PrimitiveTopology;
+    use nvf_play::space::to_game;
+
+    const SCALE: f32 = 70.0;
+
+    fn panel(corners: [[f32; 3]; 3]) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, corners.to_vec())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; 3])
+    }
+
+    /// A body, and a door hinged half a metre along it that stands `open` radians out.
+    fn car(open: f32) -> (World, Entity, Entity) {
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<CodemodPbrMaterial>>();
+        world.init_resource::<Assets<SurfaceMaterial>>();
+        world.init_resource::<Assets<MarkMaterial>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        world.init_resource::<Messages<AssetEvent<StandardMaterial>>>();
+        world.init_resource::<Messages<AssetEvent<CodemodPbrMaterial>>>();
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        let body = meshes.add(panel([[-1.0, 0.0, 0.0], [0.4, 0.0, 0.0], [-1.0, 1.0, 0.0]]));
+        let door = meshes.add(panel([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]));
+        let at = Transform::from_xyz(900.0, 50.0, -300.0).with_rotation(Quat::from_rotation_y(0.8)).with_scale(Vec3::splat(SCALE));
+        let hinge = Transform::from_xyz(0.5, 0.0, 0.0);
+        let root = world.spawn((ModelRoot, at, GlobalTransform::from(at))).id();
+        world.spawn((RestFromMesh(Mat4::IDENTITY), Mesh3d(body), Transform::IDENTITY, GlobalTransform::from(at), ChildOf(root)));
+        let turned = hinge.with_rotation(Quat::from_rotation_y(open));
+        let door = world.spawn((RestFromMesh(hinge.to_matrix()), Mesh3d(door), turned, GlobalTransform::from(at) * turned, ChildOf(root))).id();
+        (world, root, door)
+    }
+
+    #[test]
+    fn a_door_hit_while_open_is_marked_where_it_was_hit_and_the_mark_turns_with_it() {
+        let on_door = Vec3::new(0.3, 0.3, 0.0);
+        for open in [0.0, -1.2] {
+            let (mut world, root, door) = car(open);
+            let stands = *world.get::<GlobalTransform>(door).expect("door");
+            let normal = stands.affine().transform_vector3(Vec3::Z).normalize();
+            let token = HandleToken::new(7).expect("token");
+            let request = SpaceRequest { id: 1, token, at: Some(to_game(stands.transform_point(on_door))), normal: Some(to_game(normal)) };
+            let hit = world
+                .run_system_once(move |models: Models, stores: Stores| place(&request, root, None, &models, &stores))
+                .expect("system")
+                .expect("a place on the door");
+            assert!(Vec3::from(hit.at).distance(Vec3::new(0.8, 0.3, 0.0)) < 1e-3, "{open}: {hit:?}");
+            assert!(Vec3::from(hit.normal).distance(Vec3::Z) < 1e-3, "{open}: {hit:?}");
+            assert!((hit.per_unit * SCALE - 1.0).abs() < 1e-3);
+
+            let hole = Mark { id: 1, sheet: "holes".into(), grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0 };
+            let state = Arc::new(SurfaceState { marks: vec![hole], ..default() });
+            let on = world
+                .run_system_once(move |mut commands: Commands, models: Models, mut stores: Stores| {
+                    let mut object = Object::new(state.clone());
+                    let sheets = BTreeMap::from([("holes".to_owned(), Handle::default())]);
+                    assert!(mark(&mut object, root, &sheets, &mut commands, &models, &mut stores));
+                    object.marks
+                })
+                .expect("system");
+            assert_eq!(on.len(), 1);
+            assert_eq!(world.get::<ChildOf>(on[0]).expect("parent").parent(), door);
         }
     }
 }

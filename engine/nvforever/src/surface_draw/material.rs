@@ -223,6 +223,20 @@ pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>, slices
     out
 }
 
+/// Part of the way from one look's numbers to another's of the same layers, `t` from 0 to 1.
+pub(super) fn between(from: &SurfaceUniform, to: &SurfaceUniform, t: f32) -> SurfaceUniform {
+    let mut out = *to;
+    for (now, was) in out.layers.iter_mut().zip(&from.layers) {
+        now.color = was.color.lerp(now.color, t);
+        now.shape = was.shape.lerp(now.shape, t);
+        // No way leads to or from the part's own roughness.
+        if was.finish.x != KEEP && now.finish.x != KEEP {
+            now.finish.x = was.finish.x.lerp(now.finish.x, t);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +298,21 @@ mod tests {
         let u = packed(&state);
         assert_eq!((u.layers[0].color.w, u.layers[0].source.w), (0.5, 2));
         assert_eq!(u.grid_scale.truncate(), Vec3::new(0.5, 0.25, 0.125));
+    }
+
+    #[test]
+    fn values_move_evenly_and_ask_for_no_other_shader() {
+        let with = |strength, cutoff, roughness| {
+            let layer = Layer { mask: map("a", 1, 0), strength, cutoff, roughness, ..default() };
+            pack(&look(vec![layer, Layer { mask: Mask::Up, ..default() }]), Mat4::IDENTITY, None, &[])
+        };
+        let (from, to) = (with(1.0, 0.2, None), with(0.0, 0.6, Some(0.5)));
+        let half = between(&from, &to, 0.5);
+        assert!((half.layers[0].color.w - 0.5).abs() < 1e-6 && (half.layers[0].shape.x - 0.4).abs() < 1e-6);
+        assert_eq!(half.layers[0].finish.x, 0.5);
+        assert_eq!(between(&from, &to, 1.0), to);
+        let key = |look| SurfaceKey::from(&SurfaceExt { look, ..default() });
+        assert_eq!((key(from), key(half)), (key(to), key(to)));
     }
 
     #[test]
