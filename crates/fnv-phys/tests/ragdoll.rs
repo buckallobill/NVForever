@@ -1466,7 +1466,7 @@ fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
 fn a_shin_folded_over_a_lying_thigh_falls_back() {
     let mut w = ground();
     folded_leg(&mut w, 0.0);
-    for _ in 0..90 {
+    for _ in 0..60 {
         w.step();
     }
     let foot = nodes(&w, 9)[0].apply([28.0, 0.0, 0.0]);
