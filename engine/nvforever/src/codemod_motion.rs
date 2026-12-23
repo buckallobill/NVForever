@@ -272,6 +272,16 @@ fn write_claim_valid(w: &Write, owners: &[PoseClaimInfo]) -> bool {
         .all(|prior| w.higher_covering.contains(prior))
 }
 
+/// What `mod_id` left on an actor last frame, for a frame whose finalize call was not made: the bones
+/// its claims still own on the same skeleton. A claimed pose stays on the body until the mod is asked again.
+fn held_bones(writes: &[Write], mod_id: &str, root: Entity, owners: &[PoseClaimInfo]) -> Vec<(u32, BonePose)> {
+    writes
+        .iter()
+        .filter(|w| *w.claim.owner.mod_id == *mod_id && w.root == root && write_claim_valid(w, owners))
+        .map(|w| (w.bone, BonePose { rot: w.local.rotation.to_array(), pos: w.local.translation.to_array() }))
+        .collect()
+}
+
 fn prune_last_writes(
     last_writes: &mut HashMap<u32, Vec<Write>>,
     roots: &HashMap<u32, Entity>,
@@ -692,6 +702,18 @@ fn pose_finalize(
                     }
                 }
                 Err(nvf_play::codemod_p4a::fnv_codemod::MotionCallError::NoMotionTier) => {}
+                // The frame's motion time was spent before the call (a long frame): the mod
+                // was not asked, so its claimed bones keep their last values.
+                Err(nvf_play::codemod_p4a::fnv_codemod::MotionCallError::NoBudget) => {
+                    frame.fallbacks += 1;
+                    for &actor in claimed.iter() {
+                        let (Some(p), Some(last)) = (posed.get(&actor), actors.last_writes.get(&actor)) else {
+                            continue;
+                        };
+                        let bones = held_bones(last, &mod_id, p.root, &pose_owners(&claims, actor));
+                        results.insert((mod_id.clone(), actor), bones);
+                    }
+                }
                 Err(e) => {
                     frame.fallbacks += 1;
                     if matches!(
@@ -896,6 +918,29 @@ mod tests {
         assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "seated again");
         // Getting on: the offset starts while the pose is already drawn as written.
         assert_eq!(SeatTrack::default().draw(token, [0.0; 3], at(3.0), None), at(3.0));
+    }
+
+    #[test]
+    fn a_call_not_made_keeps_the_claimed_bones_as_they_were() {
+        let root = Entity::from_raw_u32(1).unwrap();
+        let held = claim(ClaimBones::All, &[]);
+        let write = |bone: u32| Write {
+            key: motion_key("m"),
+            load_order: 0,
+            root,
+            bone,
+            bone_name: format!("bone {bone}"),
+            claim: held.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(bone as f32, 0.0, 0.0),
+        };
+        let last = vec![write(3), write(4)];
+        let bones = held_bones(&last, "m", root, std::slice::from_ref(&held));
+        assert_eq!(bones.iter().map(|(b, p)| (*b, p.pos[0])).collect::<Vec<_>>(), [(3, 3.0), (4, 4.0)]);
+        // Another mod's, a released claim's and another skeleton's bones are not held.
+        assert!(held_bones(&last, "other", root, std::slice::from_ref(&held)).is_empty());
+        assert!(held_bones(&last, "m", root, &[]).is_empty());
+        assert!(held_bones(&last, "m", Entity::from_raw_u32(2).unwrap(), std::slice::from_ref(&held)).is_empty());
     }
 
     #[test]
