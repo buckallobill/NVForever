@@ -498,6 +498,17 @@ impl BikeSurface {
     }
 }
 
+/// What `SetRideRider` asked of the rider's pose in a turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RiderStyle {
+    /// The torso's roll into the turn at full lean, radians.
+    pub roll: f32,
+    /// How far the hips move to the inside at full lean, game units.
+    pub hips: f32,
+    /// The share of the bike's bank the head is held level against.
+    pub level: f32,
+}
+
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RidePose {
@@ -513,6 +524,8 @@ pub struct RidePose {
     pub bike_frame: Quat,
     /// Signed turn effort, positive toward bike right. Excludes rest bank.
     pub hang_off: f32,
+    /// A mod's own rider pose; none is the engine's.
+    pub style: Option<RiderStyle>,
     /// Signed rider weight shift in `[-1, 1]`: positive leans forward (tucks), negative leans back.
     pub weight_shift: f32,
     pub pitch: f32,
@@ -725,6 +738,7 @@ pub struct RideToggle {
     /// What `SetRideLean` and `SetRideRebound` last asked for.
     lean_limits: LeanLimits,
     landing_rebound: f32,
+    rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
@@ -1260,6 +1274,11 @@ impl RideToggle {
         self.lean_limits = LeanLimits { into, up, flick, accel };
     }
 
+    /// The rider's pose in a turn: torso roll (degrees), hip shift (units) and head level share.
+    pub fn set_rider_style(&mut self, [roll_degrees, hips, level]: [f32; 3]) {
+        self.rider_style = Some(RiderStyle { roll: roll_degrees.to_radians(), hips, level: level.clamp(0.0, 1.0) });
+    }
+
     /// The share of the suspension's damping a hard landing takes away for a moment, so that the bike comes back up.
     pub fn set_landing_rebound(&mut self, share: f32) {
         self.landing_rebound = share.clamp(0.0, 1.0);
@@ -1567,7 +1586,7 @@ impl RideToggle {
         self.mounted
             .as_ref()
             .filter(|_| self.enabled)
-            .map(|m| m.pose)
+            .map(|m| RidePose { style: self.rider_style, ..m.pose })
             .or(self.local_pillion_pose)
     }
 

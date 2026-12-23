@@ -246,7 +246,9 @@ impl Game<'_> {
     /// `SetViewKeyEase seconds` every later first/third change, 0 ending that.
     /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
-    /// of the damping off after a hard landing.
+    /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
+    /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked), units the hips move to the
+    /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -286,6 +288,18 @@ impl Game<'_> {
                     }
                 }
                 self.gaps.ride_lean_request = Some(limits);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setriderider" => {
+                let mut style = [0.0_f32, 0.0, 1.0];
+                for (i, (value, most)) in style.iter_mut().zip([45.0, 20.0, 1.0]).enumerate() {
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (0.0..=most).contains(n) => *value = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideRider takes roll 0..45 [hips 0..20] [level 0..1]".to_string())),
+                    }
+                }
+                self.gaps.ride_rider_request = Some(style);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setriderebound" => {
