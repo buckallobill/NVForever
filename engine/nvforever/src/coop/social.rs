@@ -16,7 +16,7 @@
 //!
 //! Log lines: `co-op actions: …` (a refused send, the first of each game heard).
 
-use super::{label, Coop};
+use super::Coop;
 use bevy::prelude::*;
 use nvf_coop::action::{self, Action, Actions, GameRule, ANYONE};
 use nvf_coop::guard::{Ctx, Rate, Reason, Rule, Subject, Verdict};
@@ -496,7 +496,7 @@ pub(super) fn host_rules(open: Open) -> Actions {
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
-pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
+pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, script: Option<Res<nvf_play::script::ScriptState>>) {
     let coop = &mut *coop;
     coop.social_open.set_extra(coop.extra_games);
     coop.social_open.set_arm_table(arm.and_then(|a| a.table));
@@ -509,7 +509,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     let me = link.id();
     let host = link.is_host();
-    let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
+    let names = coop.table_names(me, &coop.own_name(script.as_deref()));
     let on = me.is_some();
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
     let mut chat_peers: Vec<u8> = if host && chat {
