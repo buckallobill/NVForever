@@ -3797,6 +3797,12 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("get_steering", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_steering(handle(&v)?) {
+                Ok(steer) => Ok(MultiValue::from_iter([Value::Number(f64::from(steer))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_pivot_target", lua.create_function(|lua, (v, name, t): (Value, LuaString, Table)| {
             let spec = vehicle_motion::PivotTarget {
                 pitch: t.get("pitch")?, lower: t.get("lower")?, upper: t.get("upper")?,
