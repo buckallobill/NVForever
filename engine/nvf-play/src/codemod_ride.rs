@@ -6060,6 +6060,11 @@ fn activate(
     let Some((root, distance)) = picked else {
         return false;
     };
+    let set_prompt = rider.vehicles.as_deref().zip(bikes.handle_tokens.get(root).ok())
+        .and_then(|(bridge, token)| bridge.ride_prompt(token.0));
+    if set_prompt == Some(fnv_codemod::phase2d::VehicleUsePrompt::None) {
+        return false;
+    }
     if !pressed {
         let steal_decision = entry_decision(&bikes, &rider, root);
         // find_target refreshes the native pick each frame before this system.
@@ -6067,6 +6072,8 @@ fn activate(
         let is_crime = matches!(steal_decision, crate::vehicle_custom::StealDecision::Steal { .. });
         let action_label = if is_crime {
             "Steal"
+        } else if let Some(fnv_codemod::phase2d::VehicleUsePrompt::Label(text)) = &set_prompt {
+            text.as_str()
         } else if ride.coop_guest {
             if ride.pillion(root).is_some() { "Ride" } else { "Ride / Pillion" }
         } else {
@@ -7272,6 +7279,28 @@ mod tests {
         (player.feet, player.heading, player.pitch) = ([0., -110., 0.], 0., 0.);
         use_frame(&mut app, true);
         assert!(app.world().resource::<RideToggle>().mounted.is_none());
+        use_frame(&mut app, true);
+        assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
+    }
+
+    #[test]
+    fn a_rides_prompt_is_what_its_mod_set() {
+        use fnv_codemod::phase2d::{Phase2dCommand, VehicleUsePrompt};
+        let (mut app, root) = aimed_owner_bike();
+        let bridge = crate::codemod_p2d::Phase2dBridge::new();
+        app.world_mut().insert_resource(bridge.clone());
+        app.world_mut().entity_mut(root).insert(crate::vehicle_custom::VehicleHandleToken(7));
+        let token = HandleToken::new(7).unwrap();
+        let set = |prompt| tell_ride(&bridge, Phase2dCommand::SetUsePrompt { token, prompt });
+        set(VehicleUsePrompt::None);
+        use_frame(&mut app, false);
+        assert!(app.world().resource::<Target>().0.is_none());
+        use_frame(&mut app, true);
+        assert!(app.world().resource::<RideToggle>().mounted.is_none());
+        set(VehicleUsePrompt::Label("Push".into()));
+        use_frame(&mut app, false);
+        assert_eq!(app.world().resource::<Target>().0.as_ref().unwrap().action, Action::Custom("Push".into()));
+        set(VehicleUsePrompt::Default);
         use_frame(&mut app, true);
         assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
     }

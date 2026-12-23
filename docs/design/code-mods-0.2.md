@@ -524,6 +524,9 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
   The prompt only labels; the mod still decides what E does
   (engine/nvf-play/src/vehicle_prompt.rs). `define-vehicle` also takes `seats = {}` for a body
   nobody rides; with no seats and no trunk it offers no prompt either.
+  The handle of one of the mod's ride meshes is taken too: `"none"` removes that ride's prompt
+  and Activate leaves it alone (a wreck), `{ label = text }` replaces "Ride", `"default"` gives
+  the engine's own back (engine/nvf-play/src/codemod_p2d/ride_use.rs).
 - **Model transform:** `set-model-transform(vehicle-key, { model-scale, model-forward })`
   (Luau `vehicles.set_model_transform(key, { scale = 70, forward = "+x" })`) says how a defined
   vehicle's model maps to game space: game units per model unit and the model axis (`+x`, `-x`,

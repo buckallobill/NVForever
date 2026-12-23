@@ -490,6 +490,8 @@ struct Phase2dState {
     ride_feel: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::RideFeel)>,
     /// Ride meshes whose Activate a mod answers, and the seat a mod asked for.
     uses: BTreeMap<HandleToken, ride_use::HeldUse>,
+    /// Ride meshes whose mod set what Activate offers on them.
+    ride_prompts: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::VehicleUsePrompt)>,
     seat_player: Option<(HandleToken, Option<u8>)>,
     ride_power: BTreeMap<String, f32>,
     remote_ride_power: BTreeMap<String, f32>,
@@ -958,11 +960,7 @@ impl Phase2dState {
                     self.pending_dismount.push((owner, token, actor));
                 }
             }
-            Phase2dCommand::SetUsePrompt { token, prompt } => {
-                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
-                    v.use_prompt = prompt;
-                }
-            }
+            Phase2dCommand::SetUsePrompt { token, prompt } => self.set_use_prompt(owner, token, prompt),
             Phase2dCommand::OpenVehicleTrunk { token } => {
                 // A guest's trunk is the host's (`crate::coop_vehicles`): it never places its own.
                 if self.coop_guest_mode {
@@ -1082,6 +1080,7 @@ impl Phase2dState {
                     self.crash_limits.remove(&tok);
                     self.ride_feel.remove(&tok);
                     self.uses.remove(&tok);
+                    self.ride_prompts.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
                     self.doors.remove(tok);
@@ -1109,6 +1108,7 @@ impl Phase2dState {
                 self.crash_limits.retain(|_, (scope, _)| scope != &owner);
                 self.ride_feel.retain(|_, (scope, _)| scope != &owner);
                 self.uses.retain(|_, held| held.owner != owner);
+                self.ride_prompts.retain(|_, (scope, _)| scope != &owner);
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
                 self.mesh.retire(&owner);
@@ -2131,6 +2131,7 @@ impl Phase2dBridge {
         }
         st.ride_views.clear();
         st.uses.clear();
+        st.ride_prompts.clear();
         st.seat_player = None;
         st.native_view = None;
         st.ride = None;

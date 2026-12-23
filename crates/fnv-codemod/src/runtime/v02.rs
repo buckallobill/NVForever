@@ -4739,7 +4739,13 @@ impl vehicles::Host for Data {
         prompt: vehicles::UsePrompt,
     ) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
-        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        // A vehicle's handle, or a ride's mesh.
+        let kind = owned_handles::HandleKind::from(handle.kind);
+        let token = if kind == owned_handles::HandleKind::MeshInstance {
+            self.check_handle_with_subkind(handle, kind, 0)?
+        } else {
+            self.check_handle(handle, owned_handles::HandleKind::Vehicle)?
+        };
         let prompt = match prompt {
             vehicles::UsePrompt::Default => crate::phase2d::VehicleUsePrompt::Default,
             vehicles::UsePrompt::None => crate::phase2d::VehicleUsePrompt::None,

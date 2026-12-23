@@ -3,7 +3,7 @@
 //! engine's own.
 
 use super::*;
-use fnv_codemod::phase2d::{RidePlace, UseState};
+use fnv_codemod::phase2d::{RidePlace, UseState, VehicleUsePrompt};
 
 /// Seconds a press may wait unread before the engine answers it itself.
 const UNREAD: f32 = 0.5;
@@ -28,6 +28,19 @@ impl HeldUse {
 }
 
 impl Phase2dState {
+    /// A token that is no vehicle's is a ride mesh's.
+    pub(super) fn set_use_prompt(&mut self, owner: OwnerScope, token: HandleToken, prompt: VehicleUsePrompt) {
+        if let Some(v) = self.vehicles.get_mut(&token) {
+            if v.owner == owner {
+                v.use_prompt = prompt;
+            }
+        } else if prompt != VehicleUsePrompt::Default {
+            self.ride_prompts.insert(token, (owner, prompt));
+        } else if self.ride_prompts.get(&token).is_some_and(|(o, _)| *o == owner) {
+            self.ride_prompts.remove(&token);
+        }
+    }
+
     pub(super) fn hold_use(&mut self, owner: OwnerScope, token: HandleToken, hold: bool) {
         if hold {
             self.uses.insert(token, HeldUse::new(owner, true));
@@ -53,6 +66,12 @@ impl Phase2dState {
 }
 
 impl Phase2dBridge {
+    /// What ride `token`'s mod has Activate offer on it, where not the engine's own.
+    pub(crate) fn ride_prompt(&self, token: u64) -> Option<VehicleUsePrompt> {
+        let token = HandleToken::new(token)?;
+        self.lock().ride_prompts.get(&token).map(|(_, prompt)| prompt.clone())
+    }
+
     pub(crate) fn uses_held(&self) -> bool {
         !self.lock().uses.is_empty()
     }
