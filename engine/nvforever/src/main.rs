@@ -3067,6 +3067,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     )
     .add_plugins(register_codemod_asset_consumers)
     .add_plugins(nvf_play::camera_attach::CameraAttachPlugin)
+    .add_systems(PostUpdate, codemod_vehicles::view_move_cars.before(nvf_play::view_ease::ViewEaseSet))
     .add_systems(PostUpdate, camera_anchor::resolve
                 .after(nvf_play::camera_attach::CameraWantSet)
                 .after(crate::nif_mirror::MirrorSystems)
