@@ -143,6 +143,22 @@ pub(crate) fn locals_to_lay<'a>(pose: &RiderPose, body: impl IntoIterator<Item =
     laid
 }
 
+/// The bones [`trace_line`] writes out: enough to see how evenly a laid pose moves.
+const TRACED: [&str; 4] = ["Bip01 Spine", "Bip01 Head", "Bip01 R UpperArm", "Bip01 R Thigh"];
+
+/// One riding stand-in's pose as it is laid this frame (`NVF_INTERP_TRACE=1`): the frame,
+/// its time, the player, the root offset and the rotations of the [`TRACED`] bones.
+fn trace_line(frame: u32, at: f32, peer: impl std::fmt::Display, pose: &RiderPose) -> String {
+    let [x, y, z] = pose.root_offset();
+    let mut line = format!("rider-pose-trace frame={frame} at={at:.5} peer={peer} root={x:.3},{y:.3},{z:.3}");
+    for bone in pose.bones() {
+        let Some(name) = pose_bone_name(bone.bone).filter(|n| TRACED.contains(n)) else { continue };
+        let [a, b, c, d] = bone.rotation();
+        line.push_str(&format!(" {}={a:.5},{b:.5},{c:.5},{d:.5}", name.replace(' ', "_")));
+    }
+    line
+}
+
 /// Lay each riding stand-in's pose on its body, after the engine's own animation and before
 /// the overrides are applied, through the bone-override path a mod's pose uses.
 pub(crate) fn apply_rider_poses(
@@ -151,6 +167,8 @@ pub(crate) fn apply_rider_poses(
     skeletons: Query<&LiveSkeleton>,
     overrides: Option<ResMut<BoneOverrides>>,
     mut riders: ResMut<RiderPuppets>,
+    frame: Option<Res<bevy::diagnostic::FrameCount>>,
+    mut tracing: Local<Option<bool>>,
 ) {
     let Some(mut overrides) = overrides else { return };
     if !riders.active && !coop.as_deref().is_some_and(crate::coop::Coop::pose_linked) { return; }
@@ -162,6 +180,9 @@ pub(crate) fn apply_rider_poses(
             let Ok(skeleton) = skeletons.get(root) else { continue };
             let body = skeleton.bones().filter_map(|(i, b)| Some((i, b.name.as_deref()?, b.bind)));
             overrides.track_actor(root);
+            if *tracing.get_or_insert_with(|| std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1")) {
+                info!("{}", trace_line(frame.as_deref().map_or(0, |f| f.0), now, id, &pose));
+            }
             let laid = locals_to_lay(&pose, body, |i| overrides.local_transform(root, i));
             for (bone, local) in laid {
                 overrides.set_local_override(KEY, 0, root, bone, local);
@@ -310,5 +331,14 @@ mod tests {
         // Nor with the pelvis alone, over a base the mod wrote.
         let pose = pose_to_send([("Bip01", bind), ("Bip01 Pelvis", at(2.0, 1.0, -30.0, turn(0.3, 0.5)))], rest_of).unwrap();
         assert!(pose.bones().iter().all(|b| pose_bone_name(b.bone) != Some("Bip01")), "the base is not sent");
+    }
+
+    #[test]
+    fn a_traced_pose_names_its_frame_player_and_head() {
+        let head = pose_bone_id("Bip01 Head").expect("the head crosses the wire");
+        let pose = RiderPose::new([0.0, 0.0, 0.0], 0.0, &[(head, [0.0, 0.0, 0.0, 1.0])]).expect("a pose");
+        let line = trace_line(12, 3.5, 1, &pose);
+        assert!(line.starts_with("rider-pose-trace frame=12 at=3.50000 peer=1 root="), "{line}");
+        assert!(line.ends_with(" Bip01_Head=0.00000,0.00000,0.00000,1.00000"), "{line}");
     }
 }
