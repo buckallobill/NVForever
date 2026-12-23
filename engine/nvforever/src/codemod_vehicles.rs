@@ -358,6 +358,7 @@ impl CodemodVehiclesRenderState {
             [None, None]
         };
         Some(nvf_play::codemod_ride::RidePose {
+            car: true,
             bike_origin: origin,
             rider,
             heading,
