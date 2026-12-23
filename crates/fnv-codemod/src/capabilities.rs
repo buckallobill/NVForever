@@ -176,7 +176,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "render.material",
         "Override material properties",
-        &["render-fx"],
+        &["render-fx", "surface"],
     ),
     v03(
         "interop.export",

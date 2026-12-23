@@ -346,7 +346,9 @@ fn deltas_carry_every_change_and_little_else() {
     assert_eq!(send(&now), None);
     now.patch(&set(vec![], &[("two", 0.7)])).unwrap();
     let (len, dirty) = send(&now).unwrap();
-    assert!(len < 32, "{len}");
+    // A layer's live values are 23 bytes: strength, cutoff, colour, whether it has a roughness,
+    // and which layer it is. Two layers changed.
+    assert!(len < 64, "{len}");
     assert_eq!(dirty, Dirty { strengths: true, ..Dirty::default() });
     let hit = now.wipe_spot(1, [-0.5, 0.0, 0.0], 0.15, 0.3, BOX).unwrap().wipe;
     let (len, dirty) = send(&now).unwrap();

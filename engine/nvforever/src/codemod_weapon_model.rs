@@ -64,7 +64,7 @@ fn dds(width: u32, height: u32, levels: u32, mut rgba: Vec<u8>) -> Vec<u8> {
     ] {
         out[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
     }
-    for texel in rgba.chunks_exact_mut(4) {
+    for texel in rgba.as_chunks_mut::<4>().0 {
         texel.swap(0, 2);
     }
     out.extend_from_slice(&rgba);
@@ -84,7 +84,7 @@ pub fn image_dds(image: &Image, change: impl Fn(&mut [u8])) -> Result<Vec<u8>, S
     if d.size.depth_or_array_layers != 1 || data.len() != wanted {
         return Err(format!("picture of {width}x{height} has {} bytes, not {wanted}", data.len()));
     }
-    for texel in data.chunks_exact_mut(4) {
+    for texel in data.as_chunks_mut::<4>().0 {
         change(texel);
     }
     Ok(dds(width, height, d.mip_level_count, data))
@@ -182,7 +182,7 @@ impl Reader<'_> {
         let turn = Mat3::from_mat4(place);
         // A mirrored node shows its triangles from behind.
         let mirrored = turn.determinant() < 0.0;
-        let triangles: Vec<[u16; 3]> = indices.chunks_exact(3).map(|t| if mirrored { [t[0], t[2], t[1]] } else { [t[0], t[1], t[2]] }).collect();
+        let triangles: Vec<[u16; 3]> = indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| if mirrored { [a, c, b] } else { [a, b, c] }).collect();
         if triangles.is_empty() {
             return Ok(());
         }

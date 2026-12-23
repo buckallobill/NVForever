@@ -60,7 +60,7 @@ pub struct OutfitsPlugin;
 /// [`arm_creatures`] within the same frame (unmatched/unloaded actors are dropped at the
 /// end of `arm_creatures`) [design].
 #[derive(Resource, Default)]
-struct PendingCreatureReloads(BTreeMap<FormId, u32>);
+pub(crate) struct PendingCreatureReloads(BTreeMap<FormId, u32>);
 
 impl Plugin for OutfitsPlugin {
     fn build(&self, app: &mut App) {

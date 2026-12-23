@@ -58,10 +58,13 @@ pub(crate) fn matrices(asset: &ParsedGltfAsset, name: &str) -> BTreeMap<usize, V
     nodes.iter().map(|(&index, &(here, node))| (index, node.primitives.iter().map(|p| part(here, node, &p.mesh)).collect())).collect()
 }
 
+/// The bones each vertex hangs on, and how much.
+type Skin<'a> = (&'a [[u16; 4]], &'a [[f32; 4]]);
+
 /// A mesh's vertices with their bone weights, if it has them.
 pub(super) struct Vertices<'a> {
     pub at: &'a [[f32; 3]],
-    pub skin: Option<(&'a [[u16; 4]], &'a [[f32; 4]])>,
+    pub skin: Option<Skin<'a>>,
 }
 
 impl<'a> Vertices<'a> {

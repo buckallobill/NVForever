@@ -12005,6 +12005,14 @@ mod tests {
 
     #[test]
     fn a_wheelie_stick_still_held_does_not_spin_the_bike_in_the_air() {
+        let airborne = |pitch_rate| Suspension { pitch_rate, handling: handling(), ..default() };
+        let step = |s: &mut Suspension, gas, weight_shift, ticks| {
+            let mut z = 500.0;
+            for _ in 0..ticks {
+                let input = PitchInput { gas, weight_shift, top_speed: MAX_SPEED, ..default() };
+                let _ = s.step_with_pitch(&mut z, [None; 2], input, 686.0, 1.0 / 60.0);
+            }
+        };
         let mut s = airborne(0.1);
         s.carried = true;
         step(&mut s, 0.0, -1.0, 60);
