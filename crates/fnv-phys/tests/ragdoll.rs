@@ -661,6 +661,27 @@ fn a_fast_throw_is_not_kicked_off_the_ground() {
     }
 }
 
+/// A figure thrown fast down and at a thin wall goes through neither the wall nor the ground,
+/// at any step length.
+#[test]
+fn a_fast_throw_goes_through_no_thin_wall_or_ground() {
+    for dt in [0.007, 0.016, 0.033] {
+        let mut w = ground();
+        w.set_step(dt);
+        assert!(w.add_static_box(0x500, [0.0, 0.0, 200.0], [0.25, 500.0, 200.0]));
+        let rag = figure();
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-200.0, 100.0, 40.0]).compose(&b.rest())).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [2500.0, 0.0, -1500.0], ..start(0x10, &rag, &poses) });
+        for _ in 0..(3.0 / dt) as usize {
+            w.step();
+            for (i, p) in nodes(&w, 0x10).iter().enumerate() {
+                let [x, _, z] = p.translation;
+                assert!(x < 10.0 && z > -15.0, "{dt}: body {i} at {:?}", p.translation);
+            }
+        }
+    }
+}
+
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
 #[test]
 fn a_ragdolls_speed_is_capped() {

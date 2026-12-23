@@ -1886,7 +1886,9 @@ impl PhysWorld {
             self.open_knees();
             self.brace_limbs();
             let thrown = self.thrown_speeds();
+            let places = self.thrown_places(&thrown);
             self.step_world();
+            self.stop_crossings(&places);
             self.calm_kicks(&thrown);
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();

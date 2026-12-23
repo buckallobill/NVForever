@@ -366,11 +366,15 @@ impl RagdollHooks<'_> {
     /// Whether actor `rag`'s ragdoll has contacts with a collider of `other`: not with
     /// characters or actor hit volumes, nor with a reference set to pass through it.
     fn meets(&self, rag: u32, other: Option<Owner>) -> bool {
-        match other {
-            Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
-            Some(Owner::Ref { form_id, .. }) => self.passes.get(&form_id) != Some(&rag),
-            _ => true,
-        }
+        meets(self.passes, rag, other)
+    }
+}
+
+fn meets(passes: &HashMap<u32, u32>, rag: u32, other: Option<Owner>) -> bool {
+    match other {
+        Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
+        Some(Owner::Ref { form_id, .. }) => passes.get(&form_id) != Some(&rag),
+        _ => true,
     }
 }
 
@@ -523,6 +527,10 @@ const KICK_FROM: f32 = 600.0;
 const KICK_SLACK: f32 = 60.0;
 /// The most of its speed a thrown body gets back upward off what it lands on.
 const KICK_BOUNCE: f32 = 0.35;
+/// A thrown body moving less than this in a step is left to the solver's contacts (game units).
+const CROSS_FROM: f32 = 3.0;
+/// How far short of what it was going through a body is put (game units).
+const CROSS_SHORT: f32 = 2.0;
 
 /// A damping coefficient kept to `[0, 10]`; a non-finite one (a broken file) is 0.
 fn damping(v: f32) -> f32 {
@@ -1675,6 +1683,51 @@ impl PhysWorld {
                     body.set_linvel(held, false);
                 }
             }
+        }
+    }
+
+    /// Where the bodies of the thrown ragdolls in `thrown` are before a step (solver units).
+    pub(crate) fn thrown_places(&self, thrown: &[(u32, f32, f32)]) -> Vec<(u32, RigidBodyHandle, Vector)> {
+        let mut places = Vec::new();
+        for &(id, ..) in thrown {
+            let Some(r) = self.ragdolls.get(&id) else { continue };
+            for &h in r.bodies.iter().flatten() {
+                if let Some(body) = self.w.bodies.get(h) {
+                    places.push((id, h, body.center_of_mass()));
+                }
+            }
+        }
+        places
+    }
+
+    /// Put back any body a step took through ground or a thin wall. Rapier stops a fast body
+    /// short of what it would hit, but not one already touching it as the step starts: a foot
+    /// on the ground or a hand on a fence goes on through. One ray a moving body.
+    pub(crate) fn stop_crossings(&mut self, places: &[(u32, RigidBodyHandle, Vector)]) {
+        let (least, short) = (CROSS_FROM * self.k, CROSS_SHORT * self.k);
+        for &(id, h, from) in places {
+            let Some(to) = self.w.bodies.get(h).map(|b| b.center_of_mass()) else { continue };
+            let length = (to - from).length();
+            if !(length > least) {
+                continue;
+            }
+            let dir = (to - from) / length;
+            let passes = &self.passes_ragdoll;
+            let solid = |_: ColliderHandle, c: &Collider| {
+                let owner = Owner::decode(c.user_data);
+                // The ground stops what goes down into it, not what comes back up out of it.
+                meets(passes, id, owner) && !(dir.z > 0.0 && matches!(owner, Some(Owner::Terrain { .. })))
+            };
+            let filter = QueryFilter::only_fixed().exclude_sensors().groups(InteractionGroups::all()).predicate(&solid);
+            let hit = self.w.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&Ray::new(from, dir), length, true);
+            // At no distance the body started inside the thing: nothing was crossed.
+            let Some((_, hit)) = hit.filter(|(_, hit)| hit.time_of_impact > 0.0) else { continue };
+            let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+            let stop = from + dir * (hit.time_of_impact - short).max(0.0);
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            body.set_translation(body.translation() + (stop - to), true);
+            let v = body.linvel();
+            body.set_linvel(v - normal * v.dot(normal).min(0.0), true);
         }
     }
 
