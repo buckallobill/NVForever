@@ -354,6 +354,12 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert_eq!(g.gaps.view_key_ease_request, Some(0.35));
     assert_eq!(g.invoke_gameplay_extender("SetViewKeyEase", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
     assert_eq!(g.gaps.view_key_ease_request, Some(0.0));
+    let lean = [XVal::Num(100.0), XVal::Num(122.0), XVal::Num(145.0), XVal::Num(1600.0)];
+    assert_eq!(g.invoke_gameplay_extender("SetRideLean", &ctx, &lean), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_lean_request, Some([100.0, 122.0, 145.0, 1600.0]));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideLean", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideRebound", &ctx, &[XVal::Num(0.6)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_rebound_request, Some(0.6));
 }
 
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host

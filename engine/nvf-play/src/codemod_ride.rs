@@ -647,6 +647,9 @@ struct Mount {
     /// The bike's drawn pitch at the last first-person picture of a flight, and the view since it ended.
     fp_flown: Option<f32>,
     fp_landing: Option<Landing>,
+    /// The damping taken off after a hard landing, and the seconds that still holds.
+    bounce: f32,
+    bounce_left: f32,
     contacts: [fnv_codemod::phase2d::RideWheel; 2],
     wheel_spin: [f32; 2],
     wheel_speed: [f32; 2],
@@ -719,6 +722,9 @@ struct RemoteBike {
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
+    /// What `SetRideLean` and `SetRideRebound` last asked for.
+    lean_limits: LeanLimits,
+    landing_rebound: f32,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
@@ -1186,6 +1192,18 @@ impl CrashCamera {
 }
 
 impl RideToggle {
+    /// The fastest the lean may go into a turn, come up out of one and cross from one side to the other, degrees a
+    /// second, and how fast that rate may build. `into` 0 is the stock ride.
+    pub fn set_lean_limits(&mut self, [into, up, flick, accel]: [f32; 4]) {
+        let [into, up, flick, accel] = [into, up, flick, accel].map(f32::to_radians);
+        self.lean_limits = LeanLimits { into, up, flick, accel };
+    }
+
+    /// The share of the suspension's damping a hard landing takes away for a moment, so that the bike comes back up.
+    pub fn set_landing_rebound(&mut self, share: f32) {
+        self.landing_rebound = share.clamp(0.0, 1.0);
+    }
+
     pub(crate) fn has_ride_fov(&self) -> bool {
         self.fov.is_some()
     }
@@ -2327,16 +2345,36 @@ const BANK_TIME: f32 = 0.25;
 const BANK_LIMIT: f32 = 40_f32.to_radians();
 const BANK_SPEED: f32 = 150.0;
 
+/// How fast the lean a steer asks for may move, radians a second (`accel`, a second squared). An `into` of 0 is no
+/// limit at all, the stock ride; 0 for `up` or `flick` takes `into`, and 0 for `accel` is none.
+#[derive(Clone, Copy, Debug, Default)]
+struct LeanLimits {
+    into: f32,
+    up: f32,
+    flick: f32,
+    accel: f32,
+}
+
+/// The lean on its way to what the steer asks, and the angle the spring was left at behind it.
+#[derive(Clone, Copy)]
+struct Eased {
+    lean: f32,
+    rate: f32,
+    left: f32,
+}
+
 #[derive(Default)]
 struct Bank {
     angle: f32,
     velocity: f32,
+    limits: LeanLimits,
+    eased: Option<Eased>,
 }
 
 impl Bank {
     #[cfg(test)]
     fn steer(&mut self, direct: f32, v: f32, gravity: f32, dt: f32) -> f32 {
-        self.steer_with_limit(direct, v, gravity, BANK_LIMIT, dt)
+        self.steer_with_limit(direct, v, gravity, BANK_LIMIT, dt, dt)
     }
 
     fn steer_with_limit(
@@ -2346,6 +2384,7 @@ impl Bank {
         gravity: f32,
         limit: f32,
         dt: f32,
+        clock: f32,
     ) -> f32 {
         let blend = ((v - REVERSE_SPEED) / (BANK_SPEED - REVERSE_SPEED)).clamp(0.0, 1.0);
         let blend = blend * blend * (3.0 - 2.0 * blend);
@@ -2356,6 +2395,7 @@ impl Bank {
             static ON: std::sync::Once = std::sync::Once::new();
             ON.call_once(|| info!("mod ride: lean dynamics on"));
         }
+        let target = self.ease(target, clock);
         let w = 4.75 / BANK_TIME;
         let decay = (-w * dt).exp();
         let error = self.angle - target;
@@ -2367,7 +2407,42 @@ impl Bank {
             self.angle = self.angle.clamp(-limit, limit);
             self.velocity = 0.0;
         }
+        if let Some(eased) = &mut self.eased {
+            eased.left = self.angle;
+        }
         direct + blend * (g * self.angle.tan() / v.max(1.0) - direct)
+    }
+
+    /// `target` held to the lean limits, `dt` being real seconds. Starts again from the lean as it is whenever
+    /// anything but the spring has moved it (the air, a landing, a crash).
+    fn ease(&mut self, target: f32, dt: f32) -> f32 {
+        let l = self.limits;
+        if l.into <= 0.0 {
+            self.eased = None;
+            return target;
+        }
+        let (mut lean, mut rate) = match self.eased {
+            Some(e) if e.left == self.angle => (e.lean, e.rate),
+            _ => (self.angle, 0.0),
+        };
+        if dt > 0.0 {
+            let or_into = |v: f32| if v > 0.0 { v } else { l.into };
+            let most = if target * lean < 0.0 && target.abs() > 1_f32.to_radians() {
+                or_into(l.flick)
+            } else if target.abs() < lean.abs() - 0.5_f32.to_radians() {
+                or_into(l.up)
+            } else {
+                l.into
+            };
+            let accel = if l.accel > 0.0 { l.accel } else { 1.0e6 };
+            let error = target - lean;
+            // No faster than it can still stop from, and no further than the target this step.
+            let want = most.min((2.0 * accel * error.abs()).sqrt()).min(error.abs() / dt) * error.signum();
+            rate += (want - rate).clamp(-accel * dt, accel * dt);
+            lean += rate * dt;
+        }
+        self.eased = Some(Eased { lean, rate, left: self.angle });
+        lean
     }
 
     fn integrate_scaled(
@@ -2394,7 +2469,7 @@ impl Bank {
         };
         let lean_limit = if up { WHEELIE_LEAN_LIMIT } else { BANK_LIMIT };
         let direct = steer_input * rate * feel.steering;
-        *yaw += self.steer_with_limit(direct, *speed, gravity, lean_limit, dt * feel.lean_response) * dt;
+        *yaw += self.steer_with_limit(direct, *speed, gravity, lean_limit, dt * feel.lean_response, dt) * dt;
         let (s, c) = yaw.sin_cos();
         *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
     }
@@ -4956,6 +5031,7 @@ fn drive(
         .mounted
         .as_ref()
         .and_then(|m| ride.pillion.get(&m.root).copied());
+    let (lean_limits, landing_rebound) = (ride.lean_limits, ride.landing_rebound);
     if seat.hold.is_none() || seat.on.is_some() {
         return;
     }
@@ -4974,6 +5050,10 @@ fn drive(
             .and_then(|b| b.ride_feel(handle_tokens.get(m.root).ok()?.0))
             .unwrap_or_default();
         m.suspension.feel = feel;
+        if m.bounce_left > 0.0 {
+            m.bounce_left -= dt;
+            m.suspension.feel.damping *= 1.0 - m.bounce;
+        }
         m.contacts = default();
         let (initial, initial_normal, initial_hits) = phys
             .as_deref_mut()
@@ -5033,6 +5113,7 @@ fn drive(
                 // Rear handbrake locks only the rear wheel: cut throttle, avoid front stoppie.
                 drive_controls.gas = 0.0;
             }
+            m.bank.limits = lean_limits;
             m.bank.integrate_scaled(
                 gravity,
                 &mut m.pos,
@@ -5323,6 +5404,9 @@ fn drive(
             }
             if fall_speed > 0.0 {
                 kick = kick.max(fall_speed * (1.0 - feel.landing_absorption));
+                // [design] Nothing below 300 u/s of fall, all of the asked share from 1000.
+                m.bounce = landing_rebound * ((fall_speed - 300.0) / 700.0).clamp(0.0, 1.0);
+                m.bounce_left = 0.8;
             }
             if kick > 0.0 {
                 m.motion.land(-kick);
@@ -6501,6 +6585,8 @@ fn mount(
         fp_air_limit: 0.0,
         fp_flown: None,
         fp_landing: None,
+        bounce: 0.0,
+        bounce_left: 0.0,
         suspension: ride.parked.remove(&root).unwrap_or(Suspension {
             wheelbase_m,
             pitch,
@@ -10969,6 +11055,37 @@ mod tests {
         }
         let (view, _) = first_person_frame(w, 0.016);
         assert!(view.abs() < 3_f32.to_radians(), "{}", view.to_degrees());
+    }
+
+    #[test]
+    fn eased_lean_keeps_to_its_rates_at_any_frame_time() {
+        let limits = LeanLimits {
+            into: 100_f32.to_radians(),
+            up: 122_f32.to_radians(),
+            flick: 145_f32.to_radians(),
+            accel: 1600_f32.to_radians(),
+        };
+        for dt in [0.007_f32, 0.016, 0.033] {
+            let mut bank = Bank {
+                limits,
+                ..default()
+            };
+            // Far more steer than the lean can follow, one way and then the other.
+            for (direct, most) in [(100.0_f32, limits.into), (-100.0, limits.flick)] {
+                let want = BANK_LIMIT * direct.signum();
+                for _ in 0..(1.5 / dt) as usize {
+                    let before = bank.angle;
+                    bank.steer_with_limit(direct, 1000.0, 686.0, BANK_LIMIT, dt * 1.5, dt);
+                    let step = (bank.angle - before).abs();
+                    assert!(step <= most * dt * 1.15, "{dt}: {}", (step / dt).to_degrees());
+                }
+                assert!((bank.angle - want).abs() < 1_f32.to_radians(), "{dt}: {}", bank.angle.to_degrees());
+            }
+            // Moved by something else, it starts again from there.
+            (bank.angle, bank.velocity) = (0.1, 0.0);
+            bank.steer_with_limit(-100.0, 1000.0, 686.0, BANK_LIMIT, dt * 1.5, dt);
+            assert!(bank.angle > 0.0 && bank.angle <= 0.1, "{dt}: {}", bank.angle);
+        }
     }
 
     #[test]
