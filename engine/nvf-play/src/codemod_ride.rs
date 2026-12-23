@@ -7363,7 +7363,7 @@ fn mount(
     };
     // A parked bike goes over from its stand to the rider's lean, not by way of upright.
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
-    let lies = (upright.inverse() * tf.rotation).to_scaled_axis().x * -1.0;
+    let lies = -(upright.inverse() * tf.rotation).to_scaled_axis().x;
     let rise = rider.vehicles.as_deref().zip(bikes.handle_tokens.get(root).ok())
         .and_then(|(bridge, token)| bridge.ride_rise(token.0))
         .filter(|_| lies.abs() > LYING_LEAN);
