@@ -14,6 +14,7 @@ pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const CHAT: u32 = 8124;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const TERMINAL_CHOICE: u32 = 9684;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -50,6 +51,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         _ => None,
     }
 }

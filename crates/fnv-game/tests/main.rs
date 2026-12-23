@@ -290,6 +290,7 @@ mod coop_prereqs_data;
 mod coop_quest_items_data;
 mod coop_companions_reach;
 mod coop_story_gate;
+mod coop_terminal;
 mod coop_uniques;
 mod stand_in_on_death;
 mod story_guards;

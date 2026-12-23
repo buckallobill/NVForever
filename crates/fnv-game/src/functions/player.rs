@@ -21,6 +21,7 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // (`crate::coop_rewards`). A challenge's reward is the host's own.
     if !matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. })) {
         g.coop_rewards.gain(g.frame, n, 0);
+        g.coop_choice_paid(Some(&ctx.unit), n, 0);
     }
     none()
 }
