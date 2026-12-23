@@ -6322,6 +6322,62 @@ pub(crate) mod tests {
         assert!((crate::nav::tr_heading(&at(&app)) - 1.5).abs() < 1e-5);
     }
 
+    /// Where a ragdoll left a bone, it stays in the world once at rest, when nothing writes
+    /// it any more, whatever way the walker faces: turned at once or over several frames.
+    #[test]
+    fn a_ragdoll_come_to_rest_stays_where_it_lay_whatever_its_walker_s_heading() {
+        use crate::limbs::ActorRig;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::math::Affine3A;
+        use bevy::prelude::*;
+        use bodies::{app, frame_of, who, BOYD};
+        let (mut app, world_root, _files) = app();
+        // The world root's place: game space, z up, in Bevy's.
+        let place = Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)).compute_affine();
+        let (dt, feet) = (1.0 / 60.0, [470.0, 1499.0, 18672.0]);
+        let up = who(BOYD);
+        let down = crate::nav::Who { lying: true, ..up };
+        let mut state = frame_of(&mut app, world_root, (false, None), false, up, (feet, 0.0), dt);
+        let body = state.1.expect("drawn");
+        let pelvis = app.world_mut().spawn((Transform::default(), GlobalTransform::default(), ChildOf(body))).id();
+        let drawn = |app: &App| -> Affine3A {
+            let local = |e| app.world().get::<Transform>(e).unwrap().compute_affine();
+            place * local(body) * local(pelvis)
+        };
+        for heading in [0.0_f32, 1.9, -2.6] {
+            for steps in [1_u8, 8] {
+                state = frame_of(&mut app, world_root, state, false, up, (feet, heading), dt);
+                // The last frame its ragdoll moves: its bones are written.
+                let root = place * app.world().get::<Transform>(body).unwrap().compute_affine();
+                app.world_mut().entity_mut(body).insert(GlobalTransform::from(root));
+                app.world_mut()
+                    .run_system_once(move |globals: Query<&GlobalTransform>, mut transforms: Query<&mut Transform>| {
+                        let skel = nvf_assets::actor::PreparedSkeleton { parents: vec![None, Some(0)], ..Default::default() };
+                        let rig = ActorRig { reference: BOYD, base: 1, body: 1, skeleton: String::new(), skel: std::sync::Arc::new(skel), nodes: vec![body, pelvis], base_scale: 1.0 };
+                        let mut corpse = crate::ragdoll::Corpse::default();
+                        corpse.body_of = vec![None, Some(0)];
+                        let lies = fnv_phys::BodyState { translation: [540.0, 1430.0, 18680.0], rotation: fnv_collide::Iso::IDENTITY.rotation, linvel: [0.0; 3], sleeping: false };
+                        crate::ragdoll::write_bones(&rig, &corpse, &[Some(lies)], &globals, &mut transforms);
+                    })
+                    .unwrap();
+                let lay = drawn(&app);
+                let at = nvf_play::space::to_game(Vec3::from(lay.translation));
+                assert!(Vec3::from(at).distance(Vec3::new(540.0, 1430.0, 18680.0)) < 0.05, "where its ragdoll is: {at:?}");
+                // At rest: nothing writes them.
+                for k in 1..=steps {
+                    let turned = heading + 2.2 * f32::from(k) / f32::from(steps);
+                    state = frame_of(&mut app, world_root, state, false, down, (feet, turned), dt);
+                    let now = drawn(&app);
+                    assert!(now.abs_diff_eq(lay, 1e-3), "heading {heading}, frame {k} of {steps}: {now:?} {lay:?}");
+                }
+            }
+        }
+        // Were it not held, it would swing round its walker.
+        let lay = drawn(&app);
+        frame_of(&mut app, world_root, state, false, up, (feet, 1.0), dt);
+        assert!(!drawn(&app).abs_diff_eq(lay, 1.0));
+    }
+
     /// #2461: a root whose body is gone is let go: another body of the reference under the
     /// world root is taken up, and with none the resident is drawn anew.
     #[test]
