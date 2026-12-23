@@ -35,6 +35,10 @@ impl ExtraGames {
     /// Whether the extra games are on for this game now: the host's word for a guest, its
     /// own row otherwise.
     pub fn on(&self) -> bool {
+        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+        if let Some(forced) = test_forced() {
+            return forced;
+        }
         self.host.unwrap_or(self.own)
     }
 
@@ -55,6 +59,19 @@ impl ExtraGames {
     pub fn host(&self) -> Option<bool> {
         self.host
     }
+}
+
+/// Test aid (`NVF_PLAY_TEST_EXTRA_GAMES=on|off`, dev builds only): this game reads the extra
+/// games as that, whatever the host told it, so a test can make a guest play (and send for) a
+/// game the host has switched off and watch the host refuse it.
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+fn test_forced() -> Option<bool> {
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| match std::env::var("NVF_PLAY_TEST_EXTRA_GAMES").ok()?.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    })
 }
 
 /// The accessor for a system: no resource (a headless run without the plugin) is off.
