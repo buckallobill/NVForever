@@ -106,6 +106,7 @@ const T_BUTTON: u8 = 7;
 /// Conversation's required feature 5218, so every game in a session reads it).
 const T_REFRESH: u8 = 8;
 /// A guest's choice in a terminal, only to a host with the feature ([`Tables::terminals`]).
+// 8 is the listen refresh of #9524, so either of the two can merge first.
 const T_TERMINAL: u8 = 9;
 /// Values, and listeners' values, a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L.,
 /// karma and the skills are 22, so this leaves room for more].
