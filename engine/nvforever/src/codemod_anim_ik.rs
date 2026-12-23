@@ -1387,13 +1387,13 @@ fn apply_ik_to_rig(
 /// The seat offset the attached player's pose is laid from, drawn between the same steps
 /// as the pose's bones (`codemod_motion`), so the two cannot shake against each other.
 #[derive(Default)]
-struct SeatTrack {
+pub(crate) struct SeatTrack {
     at: Option<(HandleToken, Vec3)>,
     offset: TickTrack<PoseSample>,
 }
 
 impl SeatTrack {
-    fn draw(&mut self, token: HandleToken, feet: [f32; 3], offset: Vec3, clock: Option<(TickClock, u64)>) -> Vec3 {
+    pub(crate) fn draw(&mut self, token: HandleToken, feet: [f32; 3], offset: Vec3, clock: Option<(TickClock, u64)>) -> Vec3 {
         let feet = Vec3::from_array(feet);
         // The bones forget their steps on the same jump.
         if self.at.replace((token, feet)).is_none_or(|(old, at)| old != token || at.distance(feet) > TELEPORT_UNITS) {
@@ -1415,6 +1415,7 @@ struct RigScene<'w, 's> {
     player: Option<Res<'w, nvf_play::player::Player>>,
     hooks: Option<Res<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
     seat: Local<'s, SeatTrack>,
+    claims: Option<Res<'w, nvf_play::codemod_p4a::Phase4aBridge>>,
     frame: Option<Res<'w, bevy::diagnostic::FrameCount>>,
     had_colliders: Local<'s, bool>,
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
@@ -1474,7 +1475,7 @@ fn advance_skinned_rigs_and_springs(
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
     seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
-    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat }: RigScene,
+    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
     mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
@@ -1654,13 +1655,24 @@ fn advance_skinned_rigs_and_springs(
                     body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root),
                     player.as_deref(),
                 ) {
-                    let stamp = clock.map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.answered_tick(c.tick))));
+                    // A pose drawn as written is laid from where the feet stand: blending the
+                    // offset alone would move the whole rider on a long or short frame. No clock
+                    // also forgets the steps kept, as the pose's bones do, so both start over together.
+                    let as_written = claims.as_deref().is_some_and(|c| c.actor_drawn_as_written(nvf_play::codemod_p4a::PLAYER));
+                    let stamp = clock.filter(|_| !as_written)
+                        .map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.answered_tick(c.tick))));
                     let pos = seats.drawn_player_seat(
                         owner,
                         *token,
                         player.feet,
                         |bone| socket(bone, drawn, &local_poses),
-                        |offset| seat.draw(*token, player.feet, offset, stamp),
+                        |offset| {
+                            let drawn = seat.draw(*token, player.feet, offset, stamp);
+                            if tracing.is_some() {
+                                info!("interp-trace seat stood={offset} drawn={drawn} as_written={as_written}");
+                            }
+                            drawn
+                        },
                     );
                     if let (Some(pos), Ok(mut tf)) = (pos, transforms.get_mut(root)) {
                         tf.translation += Vec3::from_array(pos) - Vec3::from_array(player.feet);
@@ -2118,6 +2130,11 @@ mod tests {
         let other = HandleToken::new(8).unwrap();
         assert_eq!(seat.draw(other, [0.0; 3], at(40.0), clock(7, 0.1)), at(40.0));
         assert_eq!(seat.draw(other, [9000.0, 0.0, 0.0], at(50.0), clock(8, 0.1)), at(50.0));
+        // Drawn as written (no clock): exactly what the feet stand at, however it moved.
+        assert_eq!(seat.draw(token, [0.0; 3], at(2.0), None), at(2.0));
+        assert_eq!(seat.draw(token, [0.0; 3], at(-7.0), None), at(-7.0));
+        // And the first blended draw after has nothing from before to blend with.
+        assert!((seat.draw(token, [0.0; 3], at(9.0), clock(20, 0.5)) - at(9.0)).length() < 1e-4);
     }
 
     #[test]
