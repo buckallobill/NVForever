@@ -984,6 +984,11 @@ const CRASH_CAM_LOWER_WAIT: f32 = 0.5;
 const CRASH_CAM_INSIDE: f32 = 100.0;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
 const CRASH_CAM_OFF_MOST: f32 = 10.0_f32.to_radians();
+// [design] The view eases after the rider over this long, holds against a position that moves faster than this (units a
+// second), and gives in to it after this long.
+const CRASH_CAM_AIM_TIME: f32 = 0.15;
+const CRASH_CAM_JUMP_SPEED: f32 = 4000.0;
+const CRASH_CAM_HOLD: f32 = 0.25;
 
 /// How far to the side of a wreck the crash camera begins to rise over it.
 const OVER_MARGIN: f32 = 60.0;
@@ -1057,6 +1062,9 @@ pub struct CrashCamera {
 /// Where the crash camera is: an arm from the point it watches, each part sprung toward its goal.
 #[derive(Clone, Copy, Debug)]
 struct CrashView {
+    /// Where the rider was last taken to be, and how long a jump away from there has been held off.
+    rider: Vec3,
+    held: f32,
     /// The point watched, over the pelvis, and how far it is raised out of a car.
     aim: [Spring; 3],
     over: Spring,
@@ -1166,6 +1174,8 @@ impl CrashCamera {
         let inside = self.view.is_none()
             && Vec3::from_array(space::to_game(t.translation)).distance(pelvis) < CRASH_CAM_INSIDE;
         let mut view = self.view.unwrap_or(CrashView {
+            rider: pelvis,
+            held: 0.0,
             aim: above.to_array().map(Spring::at),
             over: Spring::default(),
             // From the rider's own eyes there is no side to come from.
@@ -1177,8 +1187,15 @@ impl CrashCamera {
             ground: Spring::default(),
             rot: t.rotation,
         });
-        for (spring, to) in view.aim.iter_mut().zip(above.to_array()) {
-            spring.toward(to, 0.08, dt);
+        // A body cannot be thrown that far in a picture: where one seems to be, the view holds to where it was.
+        if view.rider.distance(pelvis) <= CRASH_CAM_JUMP_SPEED * dt + 30.0 || view.held > CRASH_CAM_HOLD {
+            (view.rider, view.held) = (pelvis, 0.0);
+        } else {
+            view.held += dt;
+        }
+        let pelvis = view.rider;
+        for (spring, to) in view.aim.iter_mut().zip((pelvis + Vec3::Z * CRASH_CAM_PIVOT_UP).to_array()) {
+            spring.toward(to, CRASH_CAM_AIM_TIME, dt);
         }
         let aim = Vec3::new(view.aim[0].at, view.aim[1].at, view.aim[2].at);
         // Thrown onto a car: watch from over its roof, not from inside it.
@@ -9376,6 +9393,32 @@ mod tests {
             cam.update(&mut phys, at, &[], 0.016, &mut view);
             let to = (space::to_bevy(at) - view.translation).normalize();
             assert!((view.rotation * Vec3::NEG_Z).angle_between(to) < CRASH_CAM_OFF_MOST + 0.01, "{i}");
+        }
+    }
+
+    #[test]
+    fn crash_camera_holds_through_a_picture_with_the_rider_elsewhere() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let mut cam = CrashCamera::new(&crash);
+        let mut view = Transform::from_translation(space::to_bevy([-280.0, 0.0, 120.0]));
+        let mut last = view;
+        for i in 0..200 {
+            let pelvis = if i > 100 && i % 2 == 0 { [0.0, 600.0, 300.0] } else { [0.0, 0.0, 20.0] };
+            cam.update(&mut phys, pelvis, &[], [0.007, 0.016, 0.033][i % 3], &mut view);
+            if i > 100 {
+                assert!(view.translation.distance(last.translation) < 0.02, "{i}: a step");
+                assert!(view.rotation.angle_between(last.rotation) < 0.5_f32.to_radians(), "{i}: a turn");
+            }
+            last = view;
         }
     }
 
