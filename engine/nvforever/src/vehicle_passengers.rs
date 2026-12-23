@@ -3190,6 +3190,51 @@ mod tests {
     }
 
     #[test]
+    fn a_friend_sees_the_riders_lean_in_turns_and_while_getting_off() {
+        // Left and right through turns for 3 s, then got off in a lean: onto the stand in 0.6 s.
+        let turns = |t: f64| 0.6 * (t * 3.0).sin() as f32;
+        let ridden = |t: f64| {
+            if t < 3.0 {
+                return turns(t);
+            }
+            let k = (((t - 3.0) / 0.6) as f32).min(1.0);
+            turns(3.0) + (9.0_f32.to_radians() - turns(3.0)) * k * k * (3.0 - 2.0 * k)
+        };
+        let root = |lean: f32| {
+            Quat::from_rotation_y(0.7) * Quat::from_rotation_z(0.1) * Quat::from_rotation_x(-lean)
+        };
+        let delay = crate::vehicle_replica::RENDER_DELAY;
+        let mut replica = crate::vehicle_replica::VehicleReplica::default();
+        let mut sent = 0_u32;
+        // The friend draws at 144 frames a second what came at the host's rate, a packet's time late.
+        for frame in 0..600 {
+            let now = f64::from(frame) / 144.0;
+            while f64::from(sent) * f64::from(POSE_SYNC_INTERVAL) <= now {
+                let t = f64::from(sent) * f64::from(POSE_SYNC_INTERVAL);
+                let blob = SeatWireMsg::VehiclePose {
+                    vehicle_id: 7, pos: [0.0, 0.0, 10.0], rot: bike_frame_from_rotation(root(ridden(t))).to_array(),
+                    speed_kmh: 0.0, stamp_ms: (t * 1000.0).round() as u32, velocity: [0.0; 3], contact: None,
+                }
+                .encode();
+                let Some(SeatWireMsg::VehiclePose { pos, rot, speed_kmh, stamp_ms, velocity, .. }) = SeatWireMsg::decode(&blob) else {
+                    panic!("the pose did not come back");
+                };
+                replica.push_host(f64::from(stamp_ms) * 0.001, pos, rot, speed_kmh, velocity);
+                sent += 1;
+            }
+            if now < delay + 0.1 {
+                continue;
+            }
+            let sample = replica.sample(now).unwrap();
+            let mut drawn = Transform::default();
+            draw_remote_bike(&mut drawn, sample.pos.to_array(), sample.rot);
+            let seen = -drawn.rotation.to_euler(EulerRot::YZX).2;
+            let rider = ridden(now - delay);
+            assert!((seen - rider).abs() < 0.01, "at {now:.3}: seen {seen}, the rider's {rider}");
+        }
+    }
+
+    #[test]
     fn remote_bars_turn_between_packets_without_a_jump() {
         let delay = crate::vehicle_replica::RENDER_DELAY;
         let step = f64::from(POSE_SYNC_INTERVAL);
