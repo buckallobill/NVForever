@@ -793,6 +793,15 @@ const MIN_ARM: f32 = 98.0;
 const MAX_LIFT: f32 = 105.0;
 const ORBIT_STEP: f32 = 15_f32.to_radians();
 
+/// The rider's eye with the bike's lean taken out: as far from the contact line, but straight up from it. A follow
+/// camera held to this stays behind the bike while it leans, instead of sliding into the turn and down with the head.
+fn upright_eye(base: Vec3, eye: Vec3, yaw: f32) -> Vec3 {
+    let forward = Quat::from_rotation_z(yaw) * Vec3::X;
+    let out = eye - base;
+    let along = out.dot(forward);
+    base + forward * along + Vec3::Z * (out - forward * along).length()
+}
+
 struct CameraOrbit {
     at: Vec3,
     center: Vec3,
@@ -1334,10 +1343,11 @@ impl RideToggle {
             Some((offset, distance)) => (yaw + offset, distance),
             None => (chase.yaw, (4.0 + 0.8 * speed * feel.chase_pullback) * 70.0),
         };
-        // Sweep from the rider's eye so the reverse sightline stays clear.
+        // Sweep from over the bike, at the rider's height, so the reverse sightline stays clear.
+        let base = m.pos + m.draw_shift;
         let orbit = CameraOrbit {
-            at: m.pose.eye,
-            center: m.pos + m.draw_shift + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
+            at: upright_eye(base, m.pose.eye, yaw),
+            center: base + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
             yaw,
             offset: angle - yaw,
             distance,
@@ -10642,6 +10652,30 @@ mod tests {
             ((pitch_up - pitch_level) - CHASE_PITCH_SHARE * CONSOLE_WHEELIE_DEG).abs() < 0.5,
             "pitch_up={pitch_up} pitch_level={pitch_level}"
         );
+    }
+
+    #[test]
+    fn the_follow_camera_stays_put_as_the_bike_leans() {
+        let (mut app, _) = air_test_scene();
+        let w = app.world_mut();
+        let player = *w.resource::<Player>();
+        let mut ride = w.resource_mut::<RideToggle>();
+        let mut seen = Vec::new();
+        for degrees in [0.0_f32, 35.0, -35.0] {
+            let m = ride.mounted.as_mut().expect("riding");
+            let forward = Quat::from_rotation_z(m.drawn_yaw()) * Vec3::X;
+            let lean = Quat::from_axis_angle(forward, degrees.to_radians());
+            m.pose.eye = m.pos + lean * (Vec3::Z * 130.0 - forward * 10.0);
+            m.chase = None;
+            let mut view = Transform::default();
+            ride.camera(&mut PhysState::default(), &player, true, 1.0 / 60.0, &mut view, None);
+            seen.push(view);
+        }
+        for view in &seen[1..] {
+            let moved = view.translation.distance(seen[0].translation);
+            let turned = view.rotation.angle_between(seen[0].rotation);
+            assert!(moved < 0.1 && turned < 0.01, "moved {moved}, turned {turned}");
+        }
     }
 
     fn air_test_scene() -> (App, Entity) {
