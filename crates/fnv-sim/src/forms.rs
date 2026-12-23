@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
@@ -541,6 +541,17 @@ impl Deref for EntriesRef<'_> {
     }
 }
 
+/// What a run-time item (Code Mods `content.define_weapon`) is drawn and falls as where it
+/// lies: it has no record to read a model from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeLook {
+    /// The authored form it was cloned from: its look, unless `model` is set, and its
+    /// collision when `model` has none.
+    pub source: Option<FormId>,
+    /// Its own model, as an archive path (`meshes\...`).
+    pub model: Option<String>,
+}
+
 #[derive(Default)]
 struct RuntimeFormOverlay {
     /// Reference-counted active runtime or layered-patched `BaseForm`s.
@@ -551,6 +562,7 @@ struct RuntimeFormOverlay {
     actor_items: HashMap<FormId, Arc<[(Entry, bool)]>>,
     sigs: HashMap<FormId, [u8; 4]>,
     edids: HashMap<String, FormId>,
+    looks: HashMap<FormId, Arc<RuntimeLook>>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
     leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
 }
@@ -573,6 +585,8 @@ pub struct FormStore {
     pub issues: Issues,
     /// Fast-path guard: `false` when no Code Mods 0.2 runtime forms/patches/injections exist.
     has_runtime_overlay: AtomicBool,
+    /// Goes up with every change of a [`RuntimeLook`].
+    runtime_look_gen: AtomicU64,
     runtime_overlay: RwLock<RuntimeFormOverlay>,
 }
 
@@ -821,6 +835,37 @@ impl FormStore {
         }
     }
 
+    /// How the run-time item `id` is drawn on the ground; `None` takes it away.
+    pub fn set_runtime_look(&self, id: FormId, look: Option<RuntimeLook>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            if ov.looks.get(&id).map(Arc::as_ref) == look.as_ref() {
+                return;
+            }
+            match look {
+                Some(l) => {
+                    ov.looks.insert(id, Arc::new(l));
+                    self.has_runtime_overlay.store(true, Ordering::Release);
+                }
+                None => {
+                    ov.looks.remove(&id);
+                }
+            }
+            self.runtime_look_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn runtime_look(&self, id: FormId) -> Option<Arc<RuntimeLook>> {
+        if !self.has_runtime_overlay.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.looks.get(&id).cloned()
+    }
+
+    /// Goes up with every change of a [`RuntimeLook`], so what is drawn already can follow.
+    pub fn runtime_look_gen(&self) -> u64 {
+        self.runtime_look_gen.load(Ordering::Acquire)
+    }
+
     pub(crate) fn runtime_actor_items(&self, id: FormId) -> Option<Arc<[(Entry, bool)]>> {
         if !self.has_runtime_overlay.load(Ordering::Relaxed) {
             return None;
@@ -836,7 +881,11 @@ impl FormStore {
             ov.actor_items.remove(&id);
             ov.sigs.remove(&id);
             ov.edids.retain(|_, v| *v != id);
+            if ov.looks.remove(&id).is_some() {
+                self.runtime_look_gen.fetch_add(1, Ordering::Release);
+            }
             let active = !ov.bases.is_empty()
+                || !ov.looks.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();
             self.has_runtime_overlay.store(active, Ordering::Release);
@@ -862,6 +911,7 @@ impl FormStore {
             }
             ov.leveled_injections.retain(|_, entries| !entries.is_empty());
             let active = !ov.bases.is_empty()
+                || !ov.looks.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();
             self.has_runtime_overlay.store(active, Ordering::Release);

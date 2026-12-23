@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// What every [`Vfs`] of the process has read so far (issue #2407): files, stored bytes,
 /// time spent in the reads themselves and time spent waiting for another reader's
@@ -235,10 +235,19 @@ pub enum SourceKind {
     Compressed,
 }
 
+/// The folders [`Vfs::provide`] takes files in, normalised.
+pub const PROVIDED_FOLDERS: [&str; 2] = ["meshes\\codemod\\provided\\", "textures\\codemod\\provided\\"];
+
+fn is_provided_path(key: &str) -> bool {
+    PROVIDED_FOLDERS.iter().any(|f| key.starts_with(f))
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Location {
     Archive { archive: usize, folder: usize, file: usize },
     Loose,
+    /// Handed over while the game runs ([`Vfs::provide`]).
+    Provided,
 }
 
 struct MountedArchive {
@@ -352,6 +361,8 @@ pub struct Vfs {
     /// with why. The game will not start with one (engine `main.rs`); tools go on with
     /// what reads.
     broken: Vec<(String, String)>,
+    /// Files handed over while the game runs, by normalised path ([`Vfs::provide`]).
+    provided: RwLock<HashMap<String, Arc<[u8]>>>,
 }
 
 impl Vfs {
@@ -528,6 +539,7 @@ impl Vfs {
             by_hash: HashMap::new(),
             skipped: Vec::new(),
             broken: Vec::new(),
+            provided: RwLock::default(),
         };
         for (name, file) in archives {
             // A bad or wrong-version archive is skipped; the others still load.
@@ -855,6 +867,9 @@ impl Vfs {
     /// by its hashes from an archive whose names cannot give it ([`Vfs::by_hash`]), the
     /// higher source of the two. A loose file is above every archive.
     fn locate(&self, key: &str) -> Option<Location> {
+        if is_provided_path(key) && self.provided_bytes(key).is_some() {
+            return Some(Location::Provided);
+        }
         let named = self.index.get(key).copied();
         if self.by_hash.is_empty() || matches!(named, Some(Location::Loose)) {
             return named;
@@ -870,6 +885,7 @@ impl Vfs {
     /// The highest archive copy of `key`, also when a loose file hides it.
     fn locate_archived(&self, key: &str) -> Option<Location> {
         match self.locate(key)? {
+            Location::Provided => None,
             Location::Loose => {
                 let under = self.under_loose.get(key).copied();
                 let hashed = fnv_bsa::path_hashes(key).and_then(|h| self.by_hash.get(&h).copied());
@@ -881,6 +897,35 @@ impl Vfs {
             }
             at => Some(at),
         }
+    }
+
+    /// Hand over the file `path` while the game runs: every reader of this VFS then finds it
+    /// like a file of the game, so what draws, collides or shows a model or a texture by path
+    /// needs no second way to get one a code mod brings. Only paths in [`PROVIDED_FOLDERS`]
+    /// are taken, so a file of the game or of an installed mod is never replaced; `false`
+    /// for any other. Models and textures are kept by path once read: give changed contents
+    /// a new path.
+    pub fn provide(&self, path: &str, bytes: impl Into<Arc<[u8]>>) -> bool {
+        let key = normalize(path);
+        if !is_provided_path(&key) {
+            return false;
+        }
+        self.provided.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, bytes.into());
+        true
+    }
+
+    /// Take back a file [`Vfs::provide`] was given; `false` when there is none.
+    pub fn withdraw(&self, path: &str) -> bool {
+        self.provided.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&*normalize_cow(path)).is_some()
+    }
+
+    fn provided_bytes(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.provided.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned()
+    }
+
+    /// The bytes of a provided file. One withdrawn since it was found is `NotFound`.
+    fn read_provided(&self, key: &str) -> io::Result<Arc<[u8]>> {
+        self.provided_bytes(key).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{key}: withdrawn")))
     }
 
     pub fn exists(&self, path: &str) -> bool {
@@ -905,6 +950,7 @@ impl Vfs {
         match self.locate(&normalize_cow(path))? {
             Location::Archive { archive, .. } => Some(&self.archives[archive].name),
             Location::Loose => Some("loose"),
+            Location::Provided => Some("provided"),
         }
     }
 
@@ -912,9 +958,9 @@ impl Vfs {
     /// when no source has it or an archive does.
     pub fn loose_path(&self, path: &str) -> Option<PathBuf> {
         let key = normalize_cow(path);
-        match self.index.get(&*key)? {
+        match self.locate(&key)? {
             Location::Loose => Some(self.loose[&*key].clone()),
-            Location::Archive { .. } => None,
+            Location::Archive { .. } | Location::Provided => None,
         }
     }
 
@@ -945,13 +991,21 @@ impl Vfs {
                 let record = &mounted.folders[folder].files[file];
                 mounted.read_prefix(record, limit).map_err(|e| VfsError::Bsa(mounted.name.clone(), e))
             }
+            Location::Provided => {
+                let bytes = self.read_provided(&key).map_err(|e| VfsError::Io(PathBuf::from(path), e))?;
+                Ok(bytes[..bytes.len().min(limit)].to_vec())
+            }
         }
     }
 
     /// What kind of source the winning copy of `path` is ([`SourceKind`]), from the index
     /// and the archive's records: nothing is read. `None` when no source has it.
     pub fn source_kind(&self, path: &str) -> Option<SourceKind> {
-        Some(match *self.index.get(&*normalize_cow(path))? {
+        let key = normalize_cow(path);
+        let at = if is_provided_path(&key) { self.locate(&key)? } else { *self.index.get(&*key)? };
+        Some(match at {
+            // Read at any place without inflating, as a stored archive entry is.
+            Location::Provided => SourceKind::Stored,
             Location::Loose => SourceKind::Loose,
             Location::Archive { archive, folder, file } => {
                 let mounted = &self.archives[archive];
@@ -973,7 +1027,14 @@ impl Vfs {
     /// file for each call.
     pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Option<io::Result<(Vec<u8>, SourceKind)>> {
         let key = normalize_cow(path);
-        Some(match *self.index.get(&*key)? {
+        let at = if is_provided_path(&key) { self.locate(&key)? } else { *self.index.get(&*key)? };
+        Some(match at {
+            Location::Provided => self.read_provided(&key).and_then(|bytes| {
+                let start = usize::try_from(offset).ok();
+                let part = start.and_then(|s| bytes.get(s..s.checked_add(len)?));
+                part.map(|b| (b.to_vec(), SourceKind::Stored))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{key}: bytes {offset}..{} asked for, the file holds {}", offset.saturating_add(len as u64), bytes.len())))
+            }),
             Location::Loose => self.read_loose_range(&key, offset, len).map(|b| (b, SourceKind::Loose)),
             Location::Archive { archive, folder, file } => {
                 let mounted = &self.archives[archive];
@@ -1015,6 +1076,7 @@ impl Vfs {
     fn read_at(&self, key: &str, at: Location) -> std::io::Result<Vec<u8>> {
         match at {
             Location::Loose => self.read_loose(key),
+            Location::Provided => self.read_provided(key).map(|b| b.to_vec()),
             Location::Archive { archive, folder, file } => {
                 let mounted = &self.archives[archive];
                 let record = &mounted.folders[folder].files[file];
@@ -1035,6 +1097,13 @@ impl Vfs {
         let key = normalize_cow(path);
         Some(match self.locate(&key)? {
             Location::Loose => self.read_loose_at_most(&key, stored.min(contents)),
+            Location::Provided => self.read_provided(&key).and_then(|b| {
+                let most = stored.min(contents);
+                if b.len() > most {
+                    return Err(too_large(&key, format_args!("{} bytes, more than the {most} allowed", b.len())));
+                }
+                Ok(b.to_vec())
+            }),
             Location::Archive { archive, folder, file } => self.read_archived_at_most(&key, (archive, folder, file), stored, contents),
         })
     }
@@ -1145,6 +1214,7 @@ impl IndependentReader<'_> {
         let key = normalize_cow(path);
         Some(match self.vfs.locate(&key)? {
             Location::Loose => self.vfs.read_loose(&key),
+            Location::Provided => self.vfs.read_provided(&key).map(|b| b.to_vec()),
             Location::Archive { archive, folder, file } => self.read_archive(archive, folder, file),
         })
     }
@@ -1531,6 +1601,37 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn a_provided_file_is_read_like_the_games_until_it_is_withdrawn() {
+        let vfs = Vfs::open_archives(Path::new("no such folder"), &[]);
+        let path = r"Meshes\CodeMod/Provided\A.nif";
+        assert!(!vfs.exists(path));
+        assert!(vfs.provide(path, *b"0123456789"));
+        assert!(vfs.exists(path));
+        assert_eq!(vfs.read(path).unwrap().unwrap(), b"0123456789");
+        assert_eq!(vfs.read_prefix(path, 4).unwrap(), b"0123");
+        assert_eq!(vfs.read_prefix(path, 40).unwrap(), b"0123456789");
+        assert_eq!(vfs.read_range(path, 2, 3).unwrap().unwrap(), (b"234".to_vec(), SourceKind::Stored));
+        assert_eq!(vfs.read_range(path, 8, 3).unwrap().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(vfs.read_range(path, u64::MAX, 3).unwrap().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(vfs.read_at_most(path, 9, 100).unwrap().unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(vfs.read_at_most(path, 10, 10).unwrap().unwrap(), b"0123456789");
+        assert_eq!(vfs.independent_reader().read(path).unwrap().unwrap(), b"0123456789");
+        assert_eq!((vfs.source_of(path), vfs.source_kind(path), vfs.loose_path(path)), (Some("provided"), Some(SourceKind::Stored), None));
+        assert!(vfs.read_archived(path).is_none(), "no archive has it");
+        assert!(vfs.withdraw(path) && !vfs.withdraw(path));
+        assert!(!vfs.exists(path) && vfs.read(path).is_none());
+    }
+
+    #[test]
+    fn only_the_reserved_folders_take_provided_files() {
+        let vfs = Vfs::open_archives(Path::new("no such folder"), &[]);
+        for path in [r"meshes\weapons\a.nif", r"meshes\codemod\a.nif", "a.nif", r"textures\a.dds"] {
+            assert!(!vfs.provide(path, *b"x"), "{path}");
+            assert!(!vfs.exists(path), "{path}");
+        }
+    }
 
     /// The install check (fnv-install) asks for every archive of the default list and
     /// knows the same add-on masters.

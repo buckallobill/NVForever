@@ -75,6 +75,8 @@ mod codemod_gltf;
 mod codemod_gltf_pbr;
 mod codemod_gltf_prep;
 mod codemod_content;
+mod codemod_weapon_model;
+mod codemod_weapons;
 mod codemod_hud;
 mod codemod_probe;
 mod codemod_projectiles;
@@ -3417,6 +3419,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins((cell_resets::CellResetsPlugin, resurrect::ResurrectPlugin, appearance::AppearancePlugin, zones::ZonesPlugin));
             // Weapon models scripts set, drawn (weapon_models.rs).
             app.add_plugins(weapon_models::WeaponModelsPlugin);
+            // Weapons code mods defined, drawn (codemod_weapons.rs).
+            app.add_plugins(codemod_weapons::CodemodWeaponsPlugin);
             // What drawn NPCs wear and hold follows their inventories (outfits.rs).
             app.add_plugins(outfits::OutfitsPlugin);
             if shadow_probe::enabled() {

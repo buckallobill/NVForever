@@ -130,6 +130,10 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
                     audio_asset,
                     ..
                 } => format!("say:{:08x}:{text}:{:?}", actor, audio_asset),
+                Phase2cCommand::SetItemIcon { item, icon, .. } => format!("icon:{item:08x}:{icon:?}"),
+                Phase2cCommand::SetHeldShown { actor, weapon, shown, .. } => {
+                    format!("held:{actor:08x}:{weapon:08x}:{shown}")
+                }
             }),
             Phase2cAction::Scope(_) => None,
         })

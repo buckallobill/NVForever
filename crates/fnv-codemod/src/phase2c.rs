@@ -73,6 +73,7 @@ pub const MAX_LIGHT_RADIUS: f32 = 20_000.0;
 
 pub const MODEL_ASSET_EXTS: &[&str] = &[".glb", ".gltf", ".nif"];
 pub const AUDIO_ASSET_EXTS: &[&str] = &[".wav", ".ogg"];
+pub const ICON_ASSET_EXTS: &[&str] = &[".png", ".dds"];
 
 // ---------------------------------------------------------------------------
 // Domain Types — `content`
@@ -1012,6 +1013,19 @@ pub enum Phase2cCommand {
         text: String,
         audio_asset: Option<String>,
         duration_secs: f32,
+    },
+    /// `item-looks.set-item-icon`: the picture of the owner's runtime item.
+    SetItemIcon {
+        owner: OwnerScope,
+        item: u32,
+        icon: Option<String>,
+    },
+    /// `item-looks.set-held-shown`: the owner's runtime weapon on one actor.
+    SetHeldShown {
+        owner: OwnerScope,
+        actor: u32,
+        weapon: u32,
+        shown: bool,
     },
 }
 
