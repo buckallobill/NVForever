@@ -108,6 +108,14 @@ impl<T: Blend> TickTrack<T> {
         }
     }
 
+    /// Keep one pending write for each step since the last stamp (at least one): a value
+    /// written twice for a step is not two steps of motion.
+    pub fn one_per_step(&mut self, tick: u64) {
+        let steps = self.samples.back().map_or(1, |(last, _)| tick.saturating_sub(*last).max(1));
+        let extra = (self.pending.len() as u64).saturating_sub(steps) as usize;
+        self.pending.drain(..extra);
+    }
+
     /// A persistent override remains in effect on steps without a command. Stamp
     /// that hold too, so a stopped channel cannot extrapolate forever.
     pub fn commit_persistent(&mut self, tick: u64) {
