@@ -4036,6 +4036,13 @@ pub fn bike_frame_from_rotation(rotation: Quat) -> Quat {
     ))
 }
 
+/// The bike root rotation that [`bike_frame_from_rotation`] reads as `frame`: all of it, so a
+/// bike drawn from a frame another game sent leans and tips as it does there.
+pub fn bike_rotation_from_frame(frame: Quat) -> Quat {
+    let axes = Quat::from_mat3(&Mat3::from_cols(Vec3::Z, Vec3::X, Vec3::Y));
+    (Quat::from_rotation_x(-FRAC_PI_2) * frame * axes.inverse()).normalize()
+}
+
 fn crash_push_dir(throw_vel: Vec3, forward: Vec3) -> Vec3 {
     let horiz = throw_vel
         .with_z(0.0)
