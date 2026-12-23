@@ -44,6 +44,10 @@ pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
 /// human pelvis) would glue a body to a slope].
 pub const MAX_FRICTION: f32 = 1.0;
 
+/// The bend of a knee (radians) from which [`PhysWorld::open_knees`] pushes it open, and from which in full [design].
+const KNEE_OPEN_FROM: f32 = 1.4;
+const KNEE_OPEN_FULL: f32 = 1.75;
+
 /// How fast a joint's relative turning dies out, per second, on a joint that has no
 /// stored friction ([`joint_friction`] is 0: an object's joints, a constraint without
 /// `max_friction`) [design: without it limbs swing like chains].
@@ -1532,6 +1536,78 @@ impl PhysWorld {
             let v = b.linvel();
             if v.z < 0.0 {
                 b.set_linvel(Vector::new(v.x, v.y, 0.0), true);
+            }
+        }
+    }
+
+    /// The pull a ragdoll's knee lacks [design]. A rider landed face down with the shins folded past upright, where
+    /// gravity holds them against the knee's stop, and there they stayed: a shin folded over a thigh that rests on
+    /// something is pushed open until it falls back. The skeleton's limits are kept, and a knee in the air is left alone.
+    pub(crate) fn open_knees(&mut self) {
+        let (k, dt, gravity) = (self.k, self.w.integration_parameters.dt, self.w.gravity);
+        if dt <= 0.0 {
+            return;
+        }
+        let mut pushes = Vec::new();
+        for (&id, r) in self.ragdolls.iter().filter(|(_, r)| !r.object && !r.living && !r.at_rest) {
+            let named = |i: usize, part: &str| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).is_some_and(|n| n.ends_with(part));
+            let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
+            for (ji, j) in r.data.joints.iter().enumerate() {
+                let JointKind::Hinge { axis_b, perp_a, perp_b, limits: Some([lo, hi]), .. } = j.kind else { continue };
+                let calf_is_a = named(j.a, "Calf") && named(j.b, "Thigh");
+                if r.cut.contains(&ji) || !(calf_is_a || (named(j.b, "Calf") && named(j.a, "Thigh"))) {
+                    continue;
+                }
+                let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
+                // The hinge's angle (`RagdollJoint::angles`), and the side its stop is on.
+                let turn = b.position().rotation;
+                let (a1, axis, b1) = (a.position().rotation * vec3(perp_a), turn * vec3(axis_b), turn * vec3(perp_b));
+                let side = if lo.abs() > hi.abs() { -1.0 } else { 1.0 };
+                let bend = a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) * side;
+                let (calf_h, calf, pivot, calf_i) = if calf_is_a { (ha, a, j.pivot_a, j.a) } else { (hb, b, j.pivot_b, j.b) };
+                let (thigh_h, thigh) = if calf_is_a { (hb, b) } else { (ha, a) };
+                if bend <= KNEE_OPEN_FROM || (calf.is_sleeping() && thigh.is_sleeping()) {
+                    continue;
+                }
+                let own = |c: ColliderHandle| self.w.colliders.get(c).and_then(|c| c.parent()).and_then(|p| self.ragdoll_of.get(&p)).is_some_and(|o| o.0 == id);
+                let resting = thigh.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })));
+                if !resting {
+                    continue;
+                }
+                // The shin and what hangs from it: its weight's turn about the knee.
+                let mut mass = calf.mass();
+                let mut moment = calf.center_of_mass() * calf.mass();
+                for below in r.data.joints.iter().enumerate().filter(|&(other, _)| other != ji && !r.cut.contains(&other)).map(|(_, o)| o) {
+                    let next = if below.a == calf_i { below.b } else if below.b == calf_i { below.a } else { continue };
+                    let Some((_, foot)) = body(next) else { continue };
+                    mass += foot.mass();
+                    moment += foot.center_of_mass() * foot.mass();
+                }
+                if !(mass > 0.0 && mass.is_finite()) {
+                    continue;
+                }
+                let knee = calf.position().rotation * (vec3(pivot) * (r.scale.max(1e-3) * k)) + calf.position().translation;
+                let lever = moment / mass - knee;
+                // The way the calf turns to fold further.
+                let folding = axis.normalize_or_zero() * if calf_is_a { side } else { -side };
+                let pull = lever.cross(gravity * mass).dot(folding);
+                let full = mass * gravity.length() * lever.length();
+                // Gravity opens it well enough by itself.
+                if pull <= -0.25 * full {
+                    continue;
+                }
+                let ramp = ((bend - KNEE_OPEN_FROM) / (KNEE_OPEN_FULL - KNEE_OPEN_FROM)).clamp(0.0, 1.0);
+                let rate = (calf.angvel() - thigh.angvel()).dot(folding);
+                let open = (ramp * (1.5 * pull.max(0.0) + 0.3 * full) + 0.1 * full * rate).max(0.0);
+                pushes.push((calf_h, thigh_h, folding * (open * dt)));
+            }
+        }
+        for (calf, thigh, turn) in pushes {
+            if let Some(b) = self.w.bodies.get_mut(calf) {
+                b.apply_torque_impulse(-turn, false);
+            }
+            if let Some(b) = self.w.bodies.get_mut(thigh) {
+                b.apply_torque_impulse(turn, false);
             }
         }
     }

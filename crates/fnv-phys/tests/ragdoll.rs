@@ -1442,3 +1442,43 @@ fn a_dropped_person_comes_to_rest_by_itself() {
     eprintln!("calm by 3 s: {} of 16, by 4 s: {}; {times:?}", by(3.0), by(4.0));
     assert!(by(3.0) >= 10, "calm by 3 s: {} of 16 ({times:?})", by(3.0));
 }
+
+/// A thigh lying flat, `rise` units over the ground, its shin folded back over it past upright.
+fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
+    let knee = JointKind::Hinge { axis_a: Y, perp_a: X, axis_b: Y, perp_b: X, limits: Some([-2.29, 0.1]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 L Calf", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [28.0, 0.0, 0.0], radius: 4.0 }, 5.0, [20.0, 0.0, 5.0 + rise]),
+            body("Bip01 L Thigh", Shape::Box { half_extents: [20.0, 6.0, 5.0] }, 20.0, [0.0, 0.0, 5.0 + rise]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [20.0, 0.0, 0.0], knee)],
+        problems: vec![],
+    });
+    let (s, c) = (-2.28f32).sin_cos();
+    let poses = [Iso { translation: [20.0, 0.0, 5.0 + rise], rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }, rag.bodies[1].rest()];
+    w.add_ragdoll(&start(9, &rag, &poses));
+    rag
+}
+
+#[test]
+fn a_shin_folded_over_a_lying_thigh_falls_back() {
+    let mut w = ground();
+    folded_leg(&mut w, 0.0);
+    for _ in 0..90 {
+        w.step();
+    }
+    let foot = nodes(&w, 9)[0].apply([28.0, 0.0, 0.0]);
+    assert!(foot[2] < 9.0, "the foot is down: {foot:?}");
+}
+
+#[test]
+fn a_knee_in_the_air_is_left_bent() {
+    let mut w = ground();
+    let rag = folded_leg(&mut w, 600.0);
+    for _ in 0..30 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let angle = rag.joints[0].angles(&n[0], &n[1]).twist;
+    assert!(angle < -1.6, "still bent past a right angle: {angle}");
+}
