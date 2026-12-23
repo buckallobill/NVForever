@@ -2743,7 +2743,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
-            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
+            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_third_body, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
@@ -5960,6 +5960,42 @@ fn sync_third_layers(
     }
 }
 
+/// Under a warming loading screen, the whole third-person body on the camera's layer, and
+/// afterwards back as the view has it. Bevy makes a mesh's colour pipelines only for a view
+/// that sees it, and in first person the body is shadow only: the first switch to third person
+/// asked for them, and a part that waited was not drawn for about a second (the Pip-Boy,
+/// flat sky colour) [observed 2026-12-23, build 0031].
+fn warm_third_body(
+    state: Res<PlayerBody>,
+    warming: Option<Res<crate::pipeline_prewarm::Warming>>,
+    mut was: Local<bool>,
+    mut commands: Commands,
+    attached: Query<Entity, With<PlayerThirdLayer>>,
+) {
+    let on = warming.is_some_and(|w| w.0);
+    if !on && !*was {
+        return;
+    }
+    let Some(third) = state.body.as_ref().map(|b| &b.third) else { return };
+    *was = on;
+    for d in &third.drawn {
+        let seen = if on { Some(true) } else { third.seen.map(|s| s.part(d)) };
+        if let Some(seen) = seen {
+            commands.entity(d.entity).try_insert(Seen::layer(seen));
+        }
+    }
+    for p in &third.weapon_parts {
+        let seen = if on { Some(true) } else { third.seen.map(|s| s.weapon_part(p)) };
+        if let Some(seen) = seen {
+            commands.entity(p.entity).try_insert(Seen::layer(seen));
+        }
+    }
+    let layer = if on { Seen::layer(true) } else { state.third_person_layer() };
+    for e in &attached {
+        commands.entity(e).try_insert(layer.clone());
+    }
+}
+
 /// Camera idles hand back their final direction. Gameplay overlays keep player look.
 fn apply_idle_view(player: &mut Player, idle_view: &mut Option<Quat>, view: Option<IdleView>) {
     if let Some(view) = view {
@@ -8522,6 +8558,33 @@ mod tests {
         }).unwrap();
         assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Hidden);
         assert!(!world.resource::<PlayerBody>().first_person_drawn());
+    }
+
+    #[test]
+    fn a_warming_screen_puts_the_unseen_body_on_the_cameras_layer_and_back() {
+        use crate::pipeline_prewarm::Warming;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let third_root = world.spawn_empty().id();
+        let first_root = world.spawn_empty().id();
+        let part = world.spawn(Seen::layer(false)).id();
+        let mut pb = PlayerBody::for_extra_camera_test(third_root, first_root, true);
+        let third = &mut pb.body.as_mut().unwrap().third;
+        third.drawn.push(Drawn { entity: part, head: false, arm: false });
+        third.seen = Some(Seen { body: false, head: false, arms: false, weapon: false });
+        world.insert_resource(pb);
+        world.insert_resource(Warming(true));
+        let mut schedule = Schedule::default();
+        schedule.add_systems(warm_third_body);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(true)));
+        world.insert_resource(Warming(false));
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(false)));
+        // With no screen it leaves the body alone.
+        world.entity_mut(part).insert(Seen::layer(true));
+        world.run_system_once(warm_third_body).unwrap();
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(true)));
     }
 
     #[test]
