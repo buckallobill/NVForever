@@ -228,7 +228,13 @@ impl Plugin for ViewEasePlugin {
                     .before(bevy::transform::TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
-            .add_systems(Update, lead.before(crate::control::place_camera))
+            // After the ask is read and before the camera is placed: an aim taken a frame
+            // late turns the view the move is already heading for, under the jump's measure.
+            .add_systems(
+                Update,
+                lead.after(crate::control::tell_scripts)
+                    .before(crate::control::place_camera),
+            )
             .add_systems(PostUpdate, ease_view.in_set(ViewEaseSet));
     }
 }
