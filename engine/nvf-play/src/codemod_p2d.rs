@@ -3181,7 +3181,7 @@ pub(crate) fn pre_physics_vehicles(
 /// actor poses, dispatch `events-v02::vehicle-impact`, and service trunk open/cleanup.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn post_physics_vehicles(
-    hooks: Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
+    mut hooks: Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
     time: Res<Time>,
     bridge: Option<Res<Phase2dBridge>>,
     p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
@@ -3264,8 +3264,8 @@ pub(crate) fn post_physics_vehicles(
                 // the same fixed steps for next Input, including zero on a redraw.
                 use crate::codemod_p2b::{Phase2bEvent, Phase2bHook};
                 let tick = a.post_physics(phys, &mut npc_seat_updates);
-                if let (Some((feet, velocity, grounded)), Some(mut hooks)) = (
-                    tick, hooks.filter(|q| *state.get() == crate::PlayState::Playing
+                if let (Some((feet, velocity, grounded)), Some(hooks)) = (
+                    tick, hooks.as_mut().filter(|q| *state.get() == crate::PlayState::Playing
                         && q.wants(Phase2bHook::MovementTick)),
                 ) {
                     let now = phys.world.steps();
@@ -3562,6 +3562,9 @@ pub(crate) fn post_physics_vehicles(
             }
             if playing {
                 if let Some((feet, velocity, grounded)) = seated_player_tick {
+                    if let Some(hooks) = hooks.as_mut() {
+                        hooks.answer_directly();
+                    }
                     crate::codemods::dispatch_event_v02(
                         rt,
                         sim,

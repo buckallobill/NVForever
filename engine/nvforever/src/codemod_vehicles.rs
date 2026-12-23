@@ -309,7 +309,7 @@ pub fn drive_vehicles(
     // time the chassis under it is drawn at.
     if let Some(phys) = phys.as_deref() {
         let now = phys.world.steps();
-        let tick = hooks.as_deref().map_or(now, |h| h.answered_tick(now));
+        let tick = hooks.as_deref().map_or(now, |h| h.part_tick(now));
         let (clock, (smooth, traced)) = (phys.draw_clock(), nvf_play::tick_interp::part_flags());
         let frame = frame.as_deref().map_or(0, |f| f.0);
         bridge2d.draw_parts(&mut snapshot, tick, clock, smooth, &mut |token, part, written, drawn| {
