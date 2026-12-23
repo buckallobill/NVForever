@@ -5879,13 +5879,13 @@ struct Rider<'w, 's> {
     ease: Option<ResMut<'w, crate::view_ease::ViewEase>>,
 }
 
-/// Seconds the view outside takes from the player on foot to the ride and back.
+/// Seconds the view takes from the player on foot to the ride and back.
 const SEAT_EASE: f32 = 0.7;
 
 impl Rider<'_, '_> {
-    /// Seen from outside, the ride camera taking over or handing back is a move, not a cut.
-    fn ease_seat(&mut self, outside: bool) {
-        if let Some(ease) = self.ease.as_deref_mut().filter(|_| outside) {
+    /// The ride camera taking over or handing back is a move, not a cut.
+    fn ease_seat(&mut self) {
+        if let Some(ease) = self.ease.as_deref_mut() {
             ease.offer(SEAT_EASE);
         }
     }
@@ -5912,7 +5912,7 @@ impl Rider<'_, '_> {
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
         let (root, yaw) = (m.root, m.yaw);
-        self.ease_seat(self.view.pov == Pov::Third || m.previous_view == Pov::Third);
+        self.ease_seat();
         ride.parked.insert(
             root,
             Suspension {
@@ -6469,7 +6469,7 @@ fn mount(
     rider.view.reload = false;
     rider.view.orbit = default();
     // Spelt out: `player` still borrows the rider.
-    if let Some(ease) = rider.ease.as_deref_mut().filter(|_| rider.view.pov == Pov::Third) {
+    if let Some(ease) = rider.ease.as_deref_mut() {
         ease.offer(SEAT_EASE);
     }
     bikes.snap_with(m, 0.0, &upright_tf, &mut rider.seat, player, &mut rider.view);
@@ -7413,7 +7413,9 @@ mod tests {
     #[test]
     fn a_held_press_waits_for_the_mod_to_seat_the_player() {
         use fnv_codemod::phase2d::Phase2dHost;
+        use crate::view_ease::ViewEase;
         let (mut app, root, bridge) = held_bike();
+        app.init_resource::<ViewEase>();
         let token = HandleToken::new(7).unwrap();
         use_frame(&mut app, false);
         assert_eq!(app.world().resource::<Target>().0.as_ref().unwrap().action, Action::Custom("Ride".into()));
@@ -7423,10 +7425,14 @@ mod tests {
         assert_eq!(seat_now(&mut app, &bridge, Some(0)), UseState::Seated);
         assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
         assert!(app.world().resource::<PlayerSeat>().seated);
+        assert!(app.world().resource::<ViewEase>().asked(), "getting on is a move of the view");
+        app.insert_resource(ViewEase::default());
         // Already seated: asked again, nothing moves. Activate still gets off.
         assert_eq!(seat_now(&mut app, &bridge, None), UseState::Refused);
+        assert!(!app.world().resource::<ViewEase>().asked());
         use_frame(&mut app, true);
         assert!(app.world().resource::<RideToggle>().mounted.is_none());
+        assert!(app.world().resource::<ViewEase>().asked(), "and so is getting off");
         // A second press while the first waits mounts at once.
         let mut player = app.world_mut().resource_mut::<Player>();
         (player.feet, player.heading, player.pitch) = ([0., -110., 0.], 0., 0.);

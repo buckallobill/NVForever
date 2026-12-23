@@ -177,6 +177,11 @@ impl ViewEase {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> bool {
+        self.armed > 0.0
+    }
+
     /// Every later change between first and third person is a move of `seconds`; 0 ends that.
     pub fn keep(&mut self, seconds: f32) {
         self.view_key = if seconds > 0.0 && seconds.is_finite() {
