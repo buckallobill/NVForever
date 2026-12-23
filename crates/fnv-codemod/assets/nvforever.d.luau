@@ -874,6 +874,8 @@ declare vehicles: {
     -- A held ride's ground point, heading (radians clockwise from north) and seats, front first.
     get_ride_place: ((handle: OwnedHandle) -> ({ pos: Vec3, heading: number, seats: { Vec3 } }?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
+    -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
+    get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
     set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
     set_ride_feel: ((handle: OwnedHandle, feel: RideFeel) -> (boolean?, HostError?))?,

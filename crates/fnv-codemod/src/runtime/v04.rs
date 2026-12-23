@@ -1949,6 +1949,14 @@ impl vehicle_motion::Host for Data {
         Ok(vehicle_motion::TrackSpeeds { left, right })
     }
 
+    fn get_steering(&mut self, handle: super::v02::modifier_types::OwnedHandle) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        host.steering(&self.scope.owner, token).map_err(super::v02::p2b_host_err)
+    }
+
     fn set_pose(&mut self, handle: super::v02::modifier_types::OwnedHandle,
         pos: types::Vec3, rot: Option<(f32, f32, f32, f32)>, world: Option<u32>) -> Result<(), types::Error>
     {

@@ -232,6 +232,8 @@ pub struct WheelTelemetry {
     pub travel: f32,
     pub contact_pos: [f32; 3],
     pub spin_rad: f32,
+    /// How fast it turns, radians a second, positive rolling forward.
+    pub spin_speed: f32,
     /// Vertical normal load on the tire contact patch in Newtons.
     pub normal_load: f32,
     /// Tire lateral slip angle in radians (signed).
@@ -1799,6 +1801,7 @@ impl PhysWorld {
                         travel: 0.0,
                         contact_pos: [0.0; 3],
                         spin_rad,
+                        spin_speed: prev_omega[idx],
                         normal_load: 0.0,
                         slip_angle: 0.0,
                     });
@@ -2037,6 +2040,7 @@ impl PhysWorld {
                     travel: comp_u,
                     contact_pos: hit.point,
                     spin_rad,
+                    spin_speed: prev_omega[idx],
                     normal_load: f_n,
                     slip_angle,
                 });

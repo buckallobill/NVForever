@@ -6,6 +6,7 @@ use crate::activate::{outcome::Action, pick, Target, Targeted};
 use crate::bindings::{Control, ControlInput};
 use crate::codemod_p2b::{movement_axes, ControlConsumeState};
 use crate::codemod_p2d::{find_safe_dismount_spot, place_dismounted_player};
+use crate::coop_vehicle_seats::{PartsWire, WheelMotion, BARS_MOST};
 use crate::control::{ControlLocks, Crosshair, PlayerControl, Pov};
 use crate::falls::Fell;
 use crate::furniture::PlayerSeat;
@@ -750,8 +751,66 @@ struct RemoteBike {
     speed: f32,
     steering: f32,
     slip: f32,
+    bank: Bank,
+    stop: Stop,
+    /// The lean it is drawn at, radians.
+    lean: f32,
+    /// Just got on: the lean still coming over from the stand's.
+    stand: Option<Settle>,
+    /// The bars' node and its turn at rest.
+    bars: Option<(Entity, Quat)>,
+    /// The wheels' nodes and where they are at rest, how fast they roll (game units a second)
+    /// and how far they have turned.
+    wheels: [Option<(Entity, Transform)>; 2],
+    wheel_speed: [f32; 2],
+    spin: [f32; 2],
 }
 
+impl RemoteBike {
+    /// Roll the wheels with the bike: one off the ground keeps the speed it left with, and the
+    /// handbrake locks the rear one.
+    fn roll(&mut self, comp: [f32; 2], locked: bool, dt: f32) {
+        for (i, comp) in comp.into_iter().enumerate() {
+            if i == 1 && locked {
+                self.wheel_speed[i] = 0.0;
+            } else if comp > 0.0 {
+                self.wheel_speed[i] = self.speed;
+            }
+            self.spin[i] = wheel_angle(self.spin[i], self.wheel_speed[i] * dt);
+        }
+    }
+
+    /// Lean the bike as its rider's own would for `turn` (radians a second): into the turn on
+    /// the ground, held in the air, onto a foot at a stop. `foot` is the ground under that foot,
+    /// if the bike is stopping and there is any ([`foot_ground`]).
+    fn lean_over(&mut self, limits: LeanLimits, turn: f32, grounded: bool, foot: Option<Vec3>, gravity: f32, dt: f32) {
+        self.bank.limits = limits;
+        if grounded {
+            self.bank.steer_with_limit(turn, self.speed, gravity, BANK_LIMIT, dt, dt);
+        } else {
+            self.bank.velocity = 0.0;
+        }
+        self.stop.step(foot, dt);
+        self.lean = self.bank.angle + (REST_BANK - self.bank.angle) * self.stop.blend();
+        if let Some(settle) = &mut self.stand {
+            let k = settle.step(dt);
+            self.lean = settle.from + (self.lean - settle.from) * k;
+            if k >= 1.0 {
+                self.stand = None;
+            }
+        }
+    }
+
+    /// Leave the bike as it is, to go over onto its stand from there.
+    fn park(self, parked: &mut Suspension) {
+        parked.stand_lean = self.lean;
+        parked.settle = Some(Settle::new(self.lean));
+        parked.bars = self.bars.map(|(node, rest)| (node, rest * Quat::from_rotation_y(self.steering), rest));
+        parked.wheels = std::array::from_fn(|i| {
+            self.wheels[i].map(|(node, rest)| (node, wheel_pose(rest, self.spin[i], 0.0, 1.0)))
+        });
+    }
+}
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
@@ -760,6 +819,8 @@ pub struct RideToggle {
     landing_rebound: f32,
     rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
+    /// Co-op guest: the bikes the host says somebody drives.
+    driven_elsewhere: std::collections::HashSet<Entity>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
     next_generation: u32,
@@ -784,6 +845,7 @@ pub struct RideToggle {
     guest_bike_toggle: Option<Entity>,
     /// Bike root this local player is riding as a pillion passenger (co-op guest).
     local_pillion: Option<Entity>,
+    guest_foot: GuestFoot,
     /// Who drives the bike the player sits behind, as an actor on this screen.
     pillion_driver: Option<u32>,
     /// Seated pose when the local player is riding as a pillion passenger.
@@ -1528,11 +1590,17 @@ impl RideToggle {
     }
 
     pub fn reserve_driver(&mut self, root: Entity, actor: u32) -> bool {
-        if !self.parked.contains_key(&root) || self.remote_bikes.contains_key(&root) {
+        if self.remote_bikes.contains_key(&root) {
             return false;
         }
+        let Some(parked) = self.parked.get_mut(&root) else { return false };
+        let (lean, steering) = (parked.stand_lean, parked.bars_turn());
+        parked.settle = None;
+        let bars = parked.bars.take().map(|(node, _, rest)| (node, rest));
+        let wheels = std::mem::take(&mut parked.wheels);
+        let stand = (lean != 0.0).then(|| Settle::new(lean));
         let generation = self.new_generation();
-        self.remote_bikes.insert(root, RemoteBike { actor, generation, ..default() });
+        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, stand, bars, wheels, ..default() });
         true
     }
 
@@ -1571,11 +1639,77 @@ impl RideToggle {
     }
 
     pub fn release_driver(&mut self, root: Entity) {
-        self.remote_bikes.remove(&root);
+        if let (Some(bike), Some(parked)) = (self.remote_bikes.remove(&root), self.parked.get_mut(&root)) {
+            bike.park(parked);
+        }
     }
 
     pub fn clear_remote_drivers(&mut self) {
-        self.remote_bikes.clear();
+        for (root, bike) in self.remote_bikes.drain() {
+            if let Some(parked) = self.parked.get_mut(&root) {
+                bike.park(parked);
+            }
+        }
+    }
+
+    /// How far the bars of `root` are turned, radians, positive to the left, whoever rides it.
+    pub fn bars_turn(&self, root: Entity) -> f32 {
+        if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
+            return m.angle;
+        }
+        if let Some(r) = self.remote_bikes.get(&root) {
+            return r.steering;
+        }
+        self.parked.get(&root).map_or(0.0, Suspension::bars_turn)
+    }
+
+    /// The bars and wheels of `root`, whoever rides it, for the other players to draw.
+    pub fn parts(&self, root: Entity) -> PartsWire {
+        let bars = self.bars_turn(root) / BARS_MOST;
+        let (speeds, springs, give) = if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
+            (m.wheel_speed, Some(&m.suspension), m.give[0][0])
+        } else if let Some(r) = self.remote_bikes.get(&root) {
+            (r.wheel_speed, self.parked.get(&root), 0.0)
+        } else if let Some(d) = self.downed.get(&root) {
+            ([d.wheel_speed; 2], None, 0.0)
+        } else {
+            ([0.0; 2], None, 0.0)
+        };
+        PartsWire::new(bars, (0..2).map(|i| WheelMotion {
+            speed: speeds[i] / WHEEL_ROLL,
+            travel: springs.map_or(0.0, |s| s.comp[i] - s.sag(i) + give),
+            slip: 0.0,
+            grounded: springs.is_none_or(|s| s.comp[i] > 0.0),
+        }))
+    }
+
+    /// A co-op guest at the bars of `root` stands on the left foot when the bike stops, as the
+    /// rider of an own bike does: `pose` with that foot on the ground. `speed` in game units a
+    /// second.
+    pub fn rest_on_foot(&mut self, phys: Option<&mut PhysState>, root: Entity, mut pose: RidePose, speed: f32, dt: f32) -> RidePose {
+        let bike = self.chassis_ref(root);
+        let foot = &mut self.guest_foot;
+        // The speed comes smoothed from the host's packets: near nothing is a stop.
+        let speed = if speed.abs() < 1.0 { 0.0 } else { speed };
+        let left = (pose.bike_frame * Vec3::NEG_X).with_z(0.0).normalize_or_zero();
+        let hit = phys
+            .filter(|_| comes_to_rest(speed, foot.speed))
+            .and_then(|phys| foot_ground(phys, pose.bike_origin, pose.pegs[0], left, bike));
+        // A foot coming up goes along with the bike.
+        if let (None, Some(ground)) = (hit, &mut foot.stop.ground) {
+            *ground += pose.bike_origin - foot.at;
+        }
+        foot.stop.step(hit, dt);
+        foot.speed = speed;
+        foot.at = pose.bike_origin;
+        pose.left_ground = foot.stop.ground.map(|ground| (ground, foot.stop.blend()));
+        pose
+    }
+
+    /// The bikes the host says somebody drives, on a co-op guest: their stands are up.
+    pub fn set_driven_elsewhere(&mut self, bikes: impl IntoIterator<Item = Entity>) {
+        self.driven_elsewhere.clear();
+        self.driven_elsewhere.extend(bikes);
     }
 
     pub fn bike_input(&self) -> (f32, f32, f32, bool) {
@@ -1692,6 +1826,7 @@ impl RideToggle {
     /// Update the local player's pillion state & rendered `RidePose` (used for co-op guests).
     pub fn set_local_pillion(&mut self, root: Option<Entity>, pose: Option<RidePose>) {
         if root != self.local_pillion {
+            self.guest_foot = default();
             self.guest_controls = default();
         }
         self.guest_driver_speed = None;
@@ -2731,11 +2866,14 @@ fn register_parked(
 fn step_parked(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
-    mut roots: Query<(&mut Transform, &Visibility), With<RideMesh>>,
+    mut roots: Query<(&mut Transform, &Visibility, &RideMesh)>,
     phys: Option<ResMut<PhysState>>,
-    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
-    vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    (tokens, vehicles): (
+        Query<&crate::vehicle_custom::VehicleHandleToken>,
+        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    ),
     mut bars: Query<&mut Transform, Without<RideMesh>>,
+    mut commands: Commands,
 ) {
     let Some(mut phys) = phys else { return };
     phys.bike_anchors.clear();
@@ -2744,13 +2882,13 @@ fn step_parked(
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, lean_limits, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         if *local_pillion == Some(root) {
             continue;
         }
-        let Ok((mut tf, vis)) = roots.get_mut(root) else {
+        let Ok((mut tf, vis, mesh)) = roots.get_mut(root) else {
             continue;
         };
         if *vis == Visibility::Hidden {
@@ -2769,13 +2907,41 @@ fn step_parked(
             }).unwrap_or(1.0);
             let c = r.controls.limited(r.speed, limit);
             let stop = c.handbrake || r.age > 0.4;
+            let before = r.speed;
             r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
                 if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
             if stop && r.speed < 0.0 { r.speed = 0.0; }
             r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
             let half = suspension.half_wheelbase_u();
-            let mut heading = yaw + (r.speed * r.steering.tan() / (2.0 * half.max(1.0)))
-                .clamp(-2.2, 2.2) * dt;
+            let turn = (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2);
+            let mut heading = yaw + turn * dt;
+            if r.bars.is_none() {
+                if let Some((node, rest)) = mesh.steer.and_then(|node| Some((node, *bars.get(node).ok()?))) {
+                    r.bars = Some((node, rest.rotation));
+                    commands.entity(node).try_insert_if_new((
+                        BikePart("bike_steer"),
+                        DrawnSteps { prev: rest, cur: rest, shown: rest },
+                    ));
+                }
+            }
+            if let Some((node, rest)) = r.bars {
+                if let Ok(mut bar) = bars.get_mut(node) {
+                    bar.rotation = rest * Quat::from_rotation_y(r.steering);
+                }
+            }
+            for (wheel, (node, name)) in r.wheels.iter_mut()
+                .zip([(mesh.wheel_f, "bike_wheel_f"), (mesh.wheel_r, "bike_wheel_r")])
+            {
+                if wheel.is_none() {
+                    *wheel = node.and_then(|node| Some((node, *bars.get(node).ok()?)));
+                    if let Some((node, rest)) = *wheel {
+                        commands.entity(node).try_insert_if_new((
+                            BikePart(name),
+                            DrawnSteps { prev: rest, cur: rest, shown: rest },
+                        ));
+                    }
+                }
+            }
             let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
             let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, [bike, pillion.get(&root).copied()], &mut r.slip);
@@ -2786,8 +2952,20 @@ fn step_parked(
                 continue;
             }
             suspension.step(&mut to.z, road, 0.0, phys.world.params.gravity, dt);
+            let foot = if comes_to_rest(r.speed, before) && !suspension.airborne() {
+                foot_ground(&mut phys, to, None, Quat::from_rotation_z(heading) * Vec3::Y, bike)
+            } else {
+                None
+            };
+            r.lean_over(*lean_limits, turn, !suspension.airborne(), foot, phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
-            tf.rotation = bike_rotation(heading, suspension.pitch, 0.0);
+            tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
+            r.roll(suspension.comp, c.handbrake, dt);
+            for (i, (node, rest)) in r.wheels.iter().enumerate().filter_map(|(i, w)| Some((i, (*w)?))) {
+                if let Ok(mut wheel) = bars.get_mut(node) {
+                    *wheel = wheel_pose(rest, r.spin[i], suspension.comp[i] - suspension.sag(i), tf.scale.y);
+                }
+            }
             continue;
         }
         let (road, normal, _) = probe_axles_with_normal(
@@ -2819,9 +2997,15 @@ fn step_parked(
                     bar.rotation = left.slerp(rest, k);
                 }
             }
+            for (node, rest) in suspension.wheels.into_iter().flatten() {
+                if let Ok(mut wheel) = bars.get_mut(node) {
+                    wheel.translation = wheel.translation.lerp(rest.translation, k);
+                }
+            }
             suspension.settle = (k < 1.0).then_some(settle);
             if suspension.settle.is_none() {
                 suspension.bars = None;
+                suspension.wheels = [None; 2];
             }
         } else {
             let step = STAND_LEAN_RATE * time.delta_secs();
@@ -2861,6 +3045,7 @@ fn step_parked(
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
+        let wheels = suspension.wheels;
         let (speed, slip, side) = stand_fold_shove(yaw, vel);
         info!("mod ride: parked bike knocked over by a vehicle at {:.0} u/s", vel.length());
         ride.downed.insert(
@@ -2876,7 +3061,7 @@ fn step_parked(
                 suspension,
                 spin: 0.0,
                 wheel_speed: 0.0,
-                wheels: [None; 2],
+                wheels,
                 steering,
             },
         );
@@ -2884,6 +3069,7 @@ fn step_parked(
     for (root, pos, yaw, side) in fallen {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
+        let wheels = suspension.wheels;
         info!("mod ride: parked bike fell over (edge or steep ground)");
         ride.downed.insert(
             root,
@@ -2898,7 +3084,7 @@ fn step_parked(
                 suspension,
                 spin: 0.0,
                 wheel_speed: 0.0,
-                wheels: [None; 2],
+                wheels,
                 steering,
             },
         );
@@ -3052,6 +3238,10 @@ impl Settle {
     /// Takes `dt` seconds more and returns the share of the way gone, eased at both ends.
     fn step(&mut self, dt: f32) -> f32 {
         self.age += dt.max(0.0);
+        self.share()
+    }
+
+    fn share(&self) -> f32 {
         let k = (self.age / SETTLE_TIME).min(1.0);
         k * k * (3.0 - 2.0 * k)
     }
@@ -3074,6 +3264,8 @@ struct Suspension {
     settle: Option<Settle>,
     /// Parked only: bars still coming straight: the node, its turn when left, its turn at rest.
     bars: Option<(Entity, Quat, Quat)>,
+    /// Parked only: wheels still coming back to where the model has them: the node and that place.
+    wheels: [Option<(Entity, Transform)>; 2],
 }
 
 impl Default for Suspension {
@@ -3092,6 +3284,7 @@ impl Default for Suspension {
             stand_lean: 0.0,
             settle: None,
             bars: None,
+            wheels: [None; 2],
         }
     }
 }
@@ -3159,6 +3352,13 @@ impl Suspension {
 
     fn airborne(&self) -> bool {
         self.comp == [0.0; 2]
+    }
+
+    /// Parked: how far the bars still are from straight, radians.
+    fn bars_turn(&self) -> f32 {
+        self.bars.map_or(0.0, |(_, left, rest)| {
+            (rest.inverse() * left).to_scaled_axis().y * (1.0 - self.settle.map_or(1.0, |s| s.share()))
+        })
     }
 
     fn compression(&self, road: Road, z: f32, up: f32) -> [f32; 2] {
@@ -3646,6 +3846,8 @@ const SETTLE_TIME: f32 = 0.6;
 // riding or once the bike is knocked over, and back down when parked.
 const STAND_FOLD_ANGLE: f32 = 95_f32.to_radians();
 const STAND_SWING_RATE: f32 = STAND_FOLD_ANGLE / 0.3;
+// [design] How upright a bike still is (the height of its up axis) at 45 degrees over.
+const STAND_LYING_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// How far the side stand is folded, `0` deployed to `1` folded, stepped toward
 /// `folded` at the swing rate.
@@ -3660,18 +3862,23 @@ fn step_stand_fold(current: f32, folded: bool, dt: f32) -> f32 {
 fn animate_stand(
     time: Option<Res<Time>>,
     ride: Res<RideToggle>,
-    meshes: Query<(Entity, &RideMesh)>,
+    meshes: Query<(Entity, &RideMesh, &Transform)>,
     mut nodes: Query<&mut Transform, Without<RideMesh>>,
     mut fold: Local<std::collections::HashMap<Entity, f32>>,
 ) {
     let Some(time) = time else { return };
     let dt = time.delta_secs();
     fold.retain(|root, _| meshes.contains(*root));
-    for (root, mesh) in &meshes {
+    for (root, mesh, tf) in &meshes {
         let Some((leg, rest)) = mesh.stand else { continue };
+        // A guest has only the host's word for a crash: the bike lies there.
+        let lying = (tf.rotation * Vec3::Y).y < STAND_LYING_UP;
         let folded = ride.mounted.as_ref().is_some_and(|m| m.root == root)
             || ride.downed.contains_key(&root)
-            || !ride.parked.contains_key(&root);
+            || !ride.parked.contains_key(&root)
+            || ride.remote_bikes.contains_key(&root)
+            || ride.driven_elsewhere.contains(&root)
+            || lying;
         let f = fold.entry(root).or_insert(if folded { 1.0 } else { 0.0 });
         *f = step_stand_fold(*f, folded, dt);
         if let Ok(mut tf) = nodes.get_mut(leg) {
@@ -4473,9 +4680,21 @@ fn wheel_slip(speed: f32, lateral: f32, locked: bool) -> f32 {
     (sliding / speed.abs().max(UNITS_PER_M)).min(1.0)
 }
 
+// A wheel's rolling radius, game units.
+const WHEEL_ROLL: f32 = 23.2;
+
+/// Where a wheel is drawn: `rest` as the model has it, turned to `spin` and `rise` game units up.
+pub fn wheel_pose(rest: Transform, spin: f32, rise: f32, scale: f32) -> Transform {
+    Transform {
+        translation: rest.translation + Vec3::Y * rise / scale.max(f32::EPSILON),
+        rotation: rest.rotation * Quat::from_rotation_z(spin),
+        ..rest
+    }
+}
+
 // +X travel, +Y up. The bottom of the tyre moves toward -X.
 fn wheel_angle(angle: f32, travel: f32) -> f32 {
-    (angle - travel / 23.2) % std::f32::consts::TAU
+    (angle - travel / WHEEL_ROLL) % std::f32::consts::TAU
 }
 
 // [design] Game units, radians and seconds. The resting bank never steers.
@@ -4507,6 +4726,31 @@ impl Stop {
     fn blend(&self) -> f32 {
         self.amount * self.amount * (3.0 - 2.0 * self.amount)
     }
+}
+
+/// Whether a bike at `speed` that did `before` a step ago is stopping, so its rider puts a foot
+/// down.
+fn comes_to_rest(speed: f32, before: f32) -> bool {
+    speed.abs() < STOP_SPEED && (speed == 0.0 || speed.abs() < before.abs())
+}
+
+/// The ground a rider's left foot reaches beside a bike at `pos`; `left` is level.
+fn foot_ground(phys: &mut PhysState, pos: Vec3, peg: Option<Vec3>, left: Vec3, bike: Option<u32>) -> Option<Vec3> {
+    let origin = peg.unwrap_or(pos + left * 12.6) + left * FOOT_OUT + Vec3::Z * STEP_HEIGHT;
+    let filter = road_filter(phys, bike);
+    phys.world
+        .queries_no_hitvol()
+        .ray(origin.to_array(), Vec3::NEG_Z.to_array(), STEP_HEIGHT + 60.0, &filter)
+        .map(|h| Vec3::from_array(h.point))
+        .filter(|pt| pt.is_finite() && (pt.z - pos.z).abs() <= STEP_HEIGHT)
+}
+
+/// The left foot of a co-op guest at the bars of a bike the host moves, a step ago.
+#[derive(Default)]
+struct GuestFoot {
+    stop: Stop,
+    speed: f32,
+    at: Vec3,
 }
 
 // [owner-feel] Rider pose channels settle to ~95% of a step in this time, with no overshoot.
@@ -4564,6 +4808,26 @@ impl PoseEase {
 fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
     Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+}
+
+impl RidePose {
+    /// What a rider whose bike another game moves does at the bars, read from the bike as it is
+    /// drawn (`rotation`, Bevy space): the lean, the pitch, the body's shift into the turn and the
+    /// controls held. `speed` in game units a second.
+    pub fn at_the_bars(self, rotation: Quat, speed: f32, (gas, brake): (f32, f32), seconds: f32) -> Self {
+        let (_, pitch, roll) = rotation.to_euler(EulerRot::YZX);
+        let rolling = (speed.abs() / STOP_SPEED).min(1.0);
+        Self {
+            lean: -roll,
+            pitch,
+            hang_off: (roll / BANK_LIMIT).clamp(-1.0, 1.0) * rolling,
+            throttle: gas,
+            brake,
+            seconds,
+            speed_fraction: (speed.abs() / DEFAULT_TOP_SPEED).min(1.0),
+            ..self
+        }
+    }
 }
 
 // [design] Cosmetic roll about the contact line, fading over walking speed.
@@ -5550,23 +5814,9 @@ fn drive(
                 info!("mod ride: gravity on");
             });
             m.pose.lean = m.bank.angle;
-            let stopping = m.speed.abs() < STOP_SPEED
-                && (m.speed == 0.0 || m.speed.abs() < previous_speed.abs());
+            let stopping = comes_to_rest(m.speed, previous_speed);
             let hit = if stopping && !m.suspension.airborne() && !m.suspension.is_up() {
-                let left = Quat::from_rotation_z(m.yaw) * Vec3::Y;
-                let peg = m.pose.pegs[0].unwrap_or(m.pos + left * 12.6);
-                let origin = peg + left * FOOT_OUT + Vec3::Z * STEP_HEIGHT;
-                let filter = road_filter(p, bike);
-                p.world
-                    .queries_no_hitvol()
-                    .ray(
-                        origin.to_array(),
-                        Vec3::NEG_Z.to_array(),
-                        STEP_HEIGHT + 60.0,
-                        &filter,
-                    )
-                    .map(|h| Vec3::from_array(h.point))
-                    .filter(|pt| pt.is_finite() && (pt.z - m.pos.z).abs() <= STEP_HEIGHT)
+                foot_ground(p, m.pos, m.pose.pegs[0], Quat::from_rotation_z(m.yaw) * Vec3::Y, bike)
             } else {
                 None
             };
@@ -6441,6 +6691,7 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
             continue;
         }
         let bars = suspension.bars.take();
+        let wheels = std::mem::take(&mut suspension.wheels);
         rider.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(root) {
                 let forward = tf.rotation * Vec3::X;
@@ -6450,6 +6701,11 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
             if let Some((node, _, rest)) = bars {
                 if let Some(mut tf) = world.get_mut::<Transform>(node) {
                     tf.rotation = rest;
+                }
+            }
+            for (node, rest) in wheels.into_iter().flatten() {
+                if let Some(mut tf) = world.get_mut::<Transform>(node) {
+                    *tf = rest;
                 }
             }
         });
@@ -6854,6 +7110,7 @@ fn mount(
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
     let stand = parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean));
     let bars_rest = parked.and_then(|s| s.bars).map(|(node, _, rest)| (node, rest));
+    let wheels_rest = parked.map(|s| s.wheels).unwrap_or_default();
     let shown = bike_rotation(yaw, pitch, stand.map_or(0.0, |s| s.from));
     rider.commands.queue(move |world: &mut World| {
         if let Some(mut tf) = world.get_mut::<Transform>(root) {
@@ -6867,9 +7124,10 @@ fn mount(
         })
     });
     let wheels = downed.as_ref().map(|d| d.wheels).unwrap_or_else(|| {
-        [mesh.wheel_f, mesh.wheel_r].map(|node| {
-            let node = node?;
-            Some((node, *bikes.nodes.get(node).ok()?.0))
+        let nodes = [mesh.wheel_f, mesh.wheel_r];
+        std::array::from_fn(|i| {
+            let node = nodes[i]?;
+            wheels_rest[i].or_else(|| Some((node, *bikes.nodes.get(node).ok()?.0)))
         })
     });
     let surface = bikes.sample_surface(root, mesh, &upright_tf);
@@ -10046,6 +10304,192 @@ mod tests {
         assert!(world.get::<Transform>(bar).unwrap().rotation.angle_between(Quat::IDENTITY) < 1e-3);
         let parked = &world.resource::<RideToggle>().parked[&root];
         assert!(parked.settle.is_none() && parked.bars.is_none());
+    }
+
+    /// How far the bike is drawn over to its left, radians.
+    fn drawn_left(world: &World, root: Entity) -> f32 {
+        let turn = world.get::<Transform>(root).unwrap().rotation;
+        let left = (turn * Vec3::X).cross(Vec3::Y).normalize() * -1.0;
+        (turn * Vec3::Y).dot(left).asin()
+    }
+
+    fn guest_steers(world: &mut World, root: Entity, steer: f32, brake: bool) {
+        world.resource_mut::<RideToggle>().drive_remote(root, if brake { 0.0 } else { 1.0 }, steer, 0.0, brake);
+        tick_riderless(world);
+    }
+
+    #[test]
+    fn a_bike_another_player_drives_leans_into_its_turns_and_settles_when_they_get_off() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let bar = world.spawn((Transform::default(), ChildOf(root))).id();
+        let wheel = world.spawn((Transform::from_xyz(-50.0, 23.0, 0.0), ChildOf(root))).id();
+        {
+            let mut mesh = world.get_mut::<RideMesh>(root).unwrap();
+            mesh.steer = Some(bar);
+            mesh.wheel_r = Some(wheel);
+        }
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension { stand_lean: STAND_LEAN, ..default() });
+        tick_riderless(&mut world);
+        let mut last = drawn_left(&world, root);
+        assert!((last - STAND_LEAN).abs() < 1e-3, "on its stand: {last}");
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+
+        // Straight on, then left and right. No step is more than `most`: the stand's lean is 0.157
+        // radians, so coming off it in one step would show. The spring turns the own bike over
+        // from upright by about 0.08 a step, and from full lean to full lean by about 0.16.
+        let mut run = |steer: f32, most: f32, ticks: usize| {
+            for tick in 0..ticks {
+                guest_steers(&mut world, root, steer, false);
+                let now = drawn_left(&world, root);
+                assert!((now - last).abs() < most, "jump at {steer} tick {tick}: {last} to {now}");
+                last = now;
+            }
+            let bars = world.get::<Transform>(bar).unwrap().rotation.to_scaled_axis().y;
+            assert!((bars - world.resource::<RideToggle>().bars_turn(root)).abs() < 1e-4);
+            (last, bars)
+        };
+        let (straight, _) = run(0.0, 0.02, 180);
+        assert!(straight.abs() < 0.01, "upright on a straight: {straight}");
+        let (left, bars) = run(1.0, 0.1, 60);
+        assert!(left > 0.2 && bars > 0.02, "left: {left}, bars {bars}");
+        let (right, bars) = run(-1.0, 0.18, 60);
+        assert!(right < -0.2 && bars < -0.02, "right: {right}, bars {bars}");
+
+        // Its wheels roll forward at its speed, here and in what the others are sent.
+        let ride = world.resource::<RideToggle>();
+        let sent = ride.parts(root).open();
+        assert!((sent.steer * BARS_MOST - bars).abs() < 0.01, "{sent:?}");
+        let rolls = ride.remote_forward_speed(root).unwrap() / WHEEL_ROLL;
+        assert!(rolls > 1.0 && (sent.wheels[1].speed - rolls).abs() < 0.05, "{sent:?}, {rolls}");
+        let before = world.get::<Transform>(wheel).unwrap().rotation;
+        guest_steers(&mut world, root, -1.0, false);
+        let turned = before.inverse() * world.get::<Transform>(wheel).unwrap().rotation;
+        assert!(turned.to_scaled_axis().z < -0.01, "the wheel rolls forward: {turned:?}");
+        let bars = world.resource::<RideToggle>().bars_turn(root);
+
+        // Got off in the turn: it stays as it is and goes over onto the stand from there.
+        world.resource_mut::<RideToggle>().release_driver(root);
+        assert!((world.resource::<RideToggle>().bars_turn(root) - bars).abs() < 1e-4);
+        let mut last = drawn_left(&world, root);
+        for tick in 0..48 {
+            tick_riderless(&mut world);
+            let now = drawn_left(&world, root);
+            assert!((now - last).abs() < 0.05, "jump off, tick {tick}: {last} to {now}");
+            last = now;
+        }
+        assert!((last - STAND_LEAN).abs() < 1e-3, "on the stand again: {last}");
+        assert_eq!(world.resource::<RideToggle>().bars_turn(root), 0.0);
+        let at = world.get::<Transform>(wheel).unwrap().translation;
+        assert!(at.distance(Vec3::new(-50.0, 23.0, 0.0)) < 1e-3, "the wheel is back in its place: {at}");
+        assert!(!world.resource::<RideToggle>().parts(root).turning());
+    }
+
+    #[test]
+    fn a_bike_another_player_brakes_locks_its_rear_wheel_only() {
+        let mut bike = RemoteBike { speed: 464.0, ..default() };
+        bike.roll([1.0; 2], false, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0; 2]);
+        bike.roll([1.0; 2], true, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0, 0.0]);
+        // Off the ground the front keeps turning as the bike slows.
+        bike.speed = 100.0;
+        bike.roll([0.0, 1.0], false, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0, 100.0]);
+    }
+
+    #[test]
+    fn the_stand_is_up_while_another_player_rides_or_the_bike_lies_there() {
+        let (mut world, root) = bare_bike_world(&LEDGE_BOXES[..1], Vec3::ZERO);
+        world.init_resource::<Time>();
+        let leg = world.spawn((Transform::default(), ChildOf(root))).id();
+        world.get_mut::<RideMesh>(root).unwrap().stand = Some((leg, Transform::default()));
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        let stand = world.register_system(animate_stand);
+        let folded = |world: &mut World| {
+            for _ in 0..30 {
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+                world.run_system(stand).unwrap();
+            }
+            world.get::<Transform>(leg).unwrap().rotation.angle_between(Quat::IDENTITY) > 1.0
+        };
+        assert!(!folded(&mut world), "down while parked");
+        // On the host: a guest drives it.
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        assert!(folded(&mut world));
+        world.resource_mut::<RideToggle>().release_driver(root);
+        assert!(!folded(&mut world), "down again");
+        // On a guest: the host says somebody drives it.
+        world.resource_mut::<RideToggle>().set_driven_elsewhere([root]);
+        assert!(folded(&mut world));
+        world.resource_mut::<RideToggle>().set_driven_elsewhere([]);
+        assert!(!folded(&mut world));
+        world.get_mut::<Transform>(root).unwrap().rotation = bike_rotation(0.4, 0.0, TIP_ANGLE);
+        assert!(folded(&mut world), "up while it lies there");
+    }
+
+    #[test]
+    fn a_bike_another_player_stops_rests_on_a_foot() {
+        let mut bike = RemoteBike { speed: 20.0, ..default() };
+        let mut stop = |ground: Option<Vec3>| {
+            for _ in 0..60 {
+                let before = bike.speed;
+                bike.speed = (bike.speed - 1.0).max(0.0);
+                let foot = ground.filter(|_| comes_to_rest(bike.speed, before));
+                bike.lean_over(LeanLimits::default(), 0.0, true, foot, 686.0, 1.0 / 60.0);
+            }
+            bike.lean
+        };
+        let lean = stop(Some(Vec3::ZERO));
+        assert!((lean - REST_BANK).abs() < 1e-3, "{lean}");
+        // Nothing under the foot: it stays upright.
+        let lean = stop(None);
+        assert!(lean.abs() < 1e-3, "{lean}");
+        // In the air it keeps the lean it left the ground with.
+        let mut bike = RemoteBike { speed: 900.0, bank: Bank { angle: 0.3, ..default() }, ..default() };
+        bike.lean_over(LeanLimits::default(), -2.0, false, None, 686.0, 1.0 / 60.0);
+        assert_eq!(bike.lean, 0.3);
+    }
+
+    #[test]
+    fn a_guest_at_the_bars_puts_the_left_foot_down_when_the_bike_stops() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let mut ride = RideToggle::default();
+        ride.set_local_pillion(Some(root), None);
+        let mut step = |ride: &mut RideToggle, x: f32, speed: f32| {
+            let pose = RidePose { bike_origin: Vec3::X * x, bike_frame: Quat::IDENTITY, ..default() };
+            let mut phys = world.resource_mut::<PhysState>();
+            ride.rest_on_foot(Some(&mut *phys), root, pose, speed, 1.0 / 60.0).left_ground
+        };
+        assert_eq!(step(&mut ride, 0.0, 400.0), None, "both feet up while riding");
+        let mut last = 0.0;
+        for _ in 0..30 {
+            let (ground, weight) = step(&mut ride, 0.0, 0.0).expect("a foot goes down");
+            assert!(ground.z.abs() < 0.5 && ground.x < -FOOT_OUT, "on the ground at the left: {ground}");
+            assert!(weight >= last && weight - last < 0.1, "from {last} to {weight}");
+            last = weight;
+        }
+        assert_eq!(last, 1.0);
+        // Off again: the foot goes with the bike and comes up.
+        let (ground, weight) = step(&mut ride, 50.0, 200.0).unwrap();
+        assert!(weight < 1.0 && ground.x > 0.0, "{ground} {weight}");
+        for _ in 0..30 {
+            step(&mut ride, 50.0, 400.0);
+        }
+        assert_eq!(step(&mut ride, 50.0, 400.0), None);
+        // Getting off forgets it.
+        step(&mut ride, 50.0, 0.0);
+        ride.set_local_pillion(None, None);
+        assert!(ride.guest_foot.stop.ground.is_none());
+    }
+
+    #[test]
+    fn a_driver_of_a_bike_another_game_moves_leans_with_it_as_drawn() {
+        let pose = RidePose::default().at_the_bars(bike_rotation(2.0, 0.2, 0.4), 900.0, (1.0, 0.0), 3.0);
+        assert!((pose.lean - 0.4).abs() < 1e-4 && (pose.pitch - 0.2).abs() < 1e-4, "{pose:?}");
+        // The own bike's rider shifts to the bike's left for a lean to the left.
+        assert!((pose.hang_off + 0.4 / BANK_LIMIT).abs() < 1e-4, "{}", pose.hang_off);
     }
 
     #[test]

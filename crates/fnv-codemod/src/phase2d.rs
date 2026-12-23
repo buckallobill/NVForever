@@ -807,6 +807,10 @@ pub trait Phase2dHost: Send + Sync {
     fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {
         Err("tracked vehicle unavailable".into())
     }
+    /// A vehicle's steering as its driver gives it, whichever player that is.
+    fn steering(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
+        Err("steering unavailable".into())
+    }
     fn pivot_angle(&self, _owner: &OwnerScope, _token: HandleToken, _node: &str) -> Result<f32, String> {
         Err("pivot unavailable".into())
     }

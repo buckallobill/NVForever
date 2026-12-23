@@ -51,6 +51,13 @@ second. These are measured chassis speeds at the track rows, including yaw.
 For a wheel of radius R game units, integrate `-speed * dt / R` radians about
 +X. The host has physics telemetry. Guests can use replicated nodes for display.
 
+`get_steering(handle)` returns the steering the driver gives the vehicle, from
+-1 to 1 and positive to the right, whichever player drives it. It is 0 with
+nobody at the wheel. Use it to turn the front wheels and the steering wheel of a
+vehicle another player drives. In co-op `get_vehicle_state(handle).wheels` holds
+each wheel's `travel`, `spin_rad`, `slip`, `grounded` and `contact_pos` on a
+guest too. A wheel's `surface` always reads road there.
+
 ## Pivots
 
 Put an identity-oriented named glTF node at each hinge and put the geometry

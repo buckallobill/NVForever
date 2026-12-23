@@ -12,13 +12,107 @@
 use crate::coop_tables::{R, W};
 
 // Keep all extensions to the seat channel in the same tag namespace.
-// 1..4 vehicle messages, 5..6 doors, 7..8 launch and shove.
+// 1..4 vehicle messages, 5..6 doors, 7..8 launch and shove, 12 steering and wheels, 13 a
+// rider's weight. A build that does not know a tag drops it.
 const ATTACHMENT: u8 = 11;
 pub const RIG_COLLISION: u8 = 10;
 /// World coordinate bound matching `nvf_coop::guard::{WORLD_XY, WORLD_Z}`.
 const WORLD_XY: f32 = 1_000_000.0;
 const WORLD_Z: f32 = 100_000.0;
 const MAX_SPEED_KMH: f32 = 500.0;
+const PARTS: u8 = 12;
+const RIDER_WEIGHT: u8 = 13;
+/// The most wheels a vehicle has.
+pub const MAX_WHEELS: usize = fnv_codemod::phase2d::MAX_VEHICLE_WHEELS;
+/// What a full [`VehicleParts::steer`] is on a bike's bars, radians: past the 25 degrees a
+/// bike's lock allows.
+pub const BARS_MOST: f32 = 30.0_f32.to_radians();
+/// Wire steps of a wheel's speed (radians a second) and of its travel (game units).
+const SPEED_STEP: f32 = 0.02;
+const TRAVEL_STEP: f32 = 0.01;
+
+/// How one wheel turns and stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelMotion {
+    /// Radians a second, positive rolling forward.
+    pub speed: f32,
+    /// How far it is up from its lowest place (a car) or from where the model has it (a bike),
+    /// game units.
+    pub travel: f32,
+    /// Skid, 0 to 1.
+    pub slip: f32,
+    pub grounded: bool,
+}
+
+/// A vehicle's steering and wheels, for the other players to draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleParts {
+    /// -1 to 1: a car's steering as its driver gives it (positive right), or a bike's bars as a
+    /// share of [`BARS_MOST`] (positive left).
+    pub steer: f32,
+    pub count: usize,
+    pub wheels: [WheelMotion; MAX_WHEELS],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct WheelWire {
+    speed: i16,
+    travel: i16,
+    /// The skid in the low seven bits, on the ground in the top one.
+    slip: u8,
+}
+
+/// [`VehicleParts`] in the steps they are sent in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PartsWire {
+    steer: i8,
+    count: u8,
+    wheels: [WheelWire; MAX_WHEELS],
+}
+
+impl PartsWire {
+    pub fn new(steer: f32, wheels: impl IntoIterator<Item = WheelMotion>) -> Self {
+        let most = f32::from(i16::MAX);
+        let mut out = Self { steer: (steer * 127.0).round().clamp(-127.0, 127.0) as i8, ..Self::default() };
+        for (to, w) in out.wheels.iter_mut().zip(wheels) {
+            *to = WheelWire {
+                speed: (w.speed / SPEED_STEP).round().clamp(-most, most) as i16,
+                travel: (w.travel / TRAVEL_STEP).round().clamp(-most, most) as i16,
+                slip: (w.slip * 127.0).round().clamp(0.0, 127.0) as u8 | (u8::from(w.grounded) << 7),
+            };
+            out.count += 1;
+        }
+        out
+    }
+
+    pub fn open(&self) -> VehicleParts {
+        VehicleParts {
+            steer: f32::from(self.steer) / 127.0,
+            count: usize::from(self.count),
+            wheels: self.wheels.map(|w| WheelMotion {
+                speed: f32::from(w.speed) * SPEED_STEP,
+                travel: f32::from(w.travel) * TRAVEL_STEP,
+                slip: f32::from(w.slip & 127) / 127.0,
+                grounded: w.slip >> 7 == 1,
+            }),
+        }
+    }
+
+    /// Whether any wheel turns.
+    pub fn turning(&self) -> bool {
+        self.wheels.iter().any(|w| w.speed != 0)
+    }
+
+    /// Whether `now` looks different: steering, wheels on or off the ground, or a wheel a tenth
+    /// of a unit from where it was. A standing car's springs never lie quite still.
+    pub fn shifted(&self, now: &Self) -> bool {
+        self.steer != now.steer
+            || self.count != now.count
+            || self.wheels.iter().zip(&now.wheels).any(|(a, b)| {
+                a.speed != b.speed || a.slip >> 7 != b.slip >> 7 || a.travel.abs_diff(b.travel) >= 10
+            })
+    }
+}
 
 /// One host physics batch, applied by the player who owns the controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -87,6 +181,12 @@ pub enum Msg {
         velocity: [f32; 3],
         contact: Option<(u32, f32, f32)>,
     },
+    /// Host -> Everyone: a vehicle's steering and wheels at the `stamp_ms` of its pose. Sent
+    /// while a wheel turns or something moved, and now and then for a player who came late.
+    Parts { vehicle_id: u32, stamp_ms: u32, parts: PartsWire },
+    /// Guest -> Host: how far a bike's rider leans forward (127) or back (-127). Reserved: the
+    /// host does not use it yet.
+    RiderWeight { vehicle_id: u32, shift: i8 },
 }
 
 fn valid_pos(pos: [f32; 3]) -> bool {
@@ -105,6 +205,18 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match *self {
+            Msg::Parts { vehicle_id, stamp_ms, parts } => {
+                w.u8(PARTS).u32(vehicle_id).u32(stamp_ms).u8(parts.steer.to_le_bytes()[0]).u8(parts.count);
+                for wheel in parts.wheels.iter().take(usize::from(parts.count)) {
+                    for byte in wheel.speed.to_le_bytes().into_iter().chain(wheel.travel.to_le_bytes()) {
+                        w.u8(byte);
+                    }
+                    w.u8(wheel.slip);
+                }
+            }
+            Msg::RiderWeight { vehicle_id, shift } => {
+                w.u8(RIDER_WEIGHT).u32(vehicle_id).u8(shift.to_le_bytes()[0]);
+            }
             Msg::CancelMotion { peer, vehicle, slot } => { w.u8(9).u8(peer).u32(vehicle).u8(slot); }
             Msg::Attachment {
                 space,
@@ -196,6 +308,32 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            PARTS => {
+                let (vehicle_id, stamp_ms) = (r.u32()?, r.u32()?);
+                let steer = i8::from_le_bytes([r.u8()?]);
+                let count = r.u8()?;
+                if vehicle_id == 0 || steer == i8::MIN || usize::from(count) > MAX_WHEELS {
+                    return None;
+                }
+                let mut parts = PartsWire { steer, count, ..PartsWire::default() };
+                for wheel in parts.wheels.iter_mut().take(usize::from(count)) {
+                    let speed = i16::from_le_bytes([r.u8()?, r.u8()?]);
+                    let travel = i16::from_le_bytes([r.u8()?, r.u8()?]);
+                    if speed == i16::MIN || travel == i16::MIN {
+                        return None;
+                    }
+                    *wheel = WheelWire { speed, travel, slip: r.u8()? };
+                }
+                Msg::Parts { vehicle_id, stamp_ms, parts }
+            }
+            RIDER_WEIGHT => {
+                let vehicle_id = r.u32()?;
+                let shift = i8::from_le_bytes([r.u8()?]);
+                if vehicle_id == 0 || shift == i8::MIN {
+                    return None;
+                }
+                Msg::RiderWeight { vehicle_id, shift }
+            }
             9 => {
                 let (peer, vehicle, slot) = (r.u8()?, r.u32()?, r.u8()?);
                 if vehicle == 0 || slot >= 16 { return None }
@@ -340,6 +478,12 @@ impl Msg {
 mod tests {
     use super::*;
 
+    fn car_parts() -> PartsWire {
+        PartsWire::new(-1.0, (0..4).map(|i| WheelMotion {
+            speed: -77.7 * i as f32, travel: 4.25 * i as f32, slip: 0.5, grounded: i != 2,
+        }))
+    }
+
     #[test]
     fn round_trip_vehicle_seat_messages() {
         let msgs = [
@@ -393,9 +537,11 @@ mod tests {
                 velocity: [0.0; 3],
                 contact: None,
             },
+            Msg::Parts { vehicle_id: 7, stamp_ms: 101, parts: car_parts() },
+            Msg::RiderWeight { vehicle_id: 7, shift: -127 },
         ];
         // Both VehiclePose payloads use tag 4, with and without contact.
-        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4];
+        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4, 12, 13];
         assert_eq!(RIG_COLLISION, 10);
         assert_eq!(msgs.len(), expected.len());
         for (m, tag) in msgs.into_iter().zip(expected) {
@@ -403,6 +549,62 @@ mod tests {
             assert_eq!(enc[0], tag, "wrong seat tag for {m:?}");
             assert_eq!(Msg::decode(&enc), Some(m), "round-trip failed for {m:?}");
         }
+    }
+
+    #[test]
+    fn steering_and_wheels_go_across_within_a_step() {
+        let sent = [
+            WheelMotion { speed: 463.0, travel: 21.3, slip: 1.0, grounded: true },
+            WheelMotion { speed: -0.05, travel: -2.52, slip: 0.31, grounded: false },
+        ];
+        let seen = PartsWire::new(0.337, sent).open();
+        assert!((seen.steer - 0.337).abs() < 0.005 && seen.count == 2);
+        for (a, b) in sent.iter().zip(&seen.wheels) {
+            assert!((a.speed - b.speed).abs() <= SPEED_STEP && (a.travel - b.travel).abs() <= TRAVEL_STEP, "{b:?}");
+            assert!((a.slip - b.slip).abs() < 0.005 && a.grounded == b.grounded, "{b:?}");
+        }
+        // Out of range and not a number: held at the ends, never a wild turn.
+        let wild = PartsWire::new(9.0, [WheelMotion { speed: f32::INFINITY, travel: f32::NAN, ..Default::default() }; 12]);
+        assert_eq!(wild.open().steer, 1.0);
+        assert_eq!(wild.open().count, MAX_WHEELS);
+        assert!(wild.open().wheels.iter().all(|w| w.speed < 656.0 && w.travel == 0.0));
+        assert!(Msg::decode(&Msg::Parts { vehicle_id: 1, stamp_ms: 1, parts: wild }.encode()).is_some());
+    }
+
+    #[test]
+    fn a_standing_car_is_not_sent_for_the_flutter_of_its_springs() {
+        let at = |steer: f32, travel: f32, speed: f32| {
+            PartsWire::new(steer, [WheelMotion { speed, travel, grounded: true, ..Default::default() }])
+        };
+        let last = at(0.0, 5.0, 0.0);
+        assert!(!last.shifted(&at(0.0, 5.04, 0.0)) && !last.turning());
+        assert!(last.shifted(&at(0.0, 5.2, 0.0)));
+        assert!(last.shifted(&at(0.1, 5.0, 0.0)));
+        assert!(last.shifted(&at(0.0, 5.0, 1.0)) && at(0.0, 5.0, 1.0).turning());
+    }
+
+    #[test]
+    fn bad_steering_and_wheels_are_refused() {
+        let good = Msg::Parts { vehicle_id: 7, stamp_ms: 5, parts: car_parts() }.encode();
+        assert_eq!(good.len(), 11 + 4 * 5);
+        assert!(Msg::decode(&good[..good.len() - 1]).is_none(), "cut short");
+        assert!(Msg::decode(&[good.as_slice(), &[0]].concat()).is_none(), "too long");
+        let with = |at: usize, bytes: &[u8]| {
+            let mut bad = good.clone();
+            bad[at..at + bytes.len()].copy_from_slice(bytes);
+            Msg::decode(&bad)
+        };
+        assert!(with(1, &[0; 4]).is_none(), "no vehicle");
+        assert!(with(9, &[128]).is_none(), "steering past its end");
+        assert!(with(10, &[9]).is_none(), "more wheels than a vehicle has");
+        assert!(with(11, &[0, 128]).is_none(), "wheel speed past its end");
+        assert!(with(13, &[0, 128]).is_none(), "wheel travel past its end");
+        assert!(Msg::decode(&Msg::RiderWeight { vehicle_id: 0, shift: 1 }.encode()).is_none());
+        assert!(Msg::decode(&Msg::RiderWeight { vehicle_id: 7, shift: i8::MIN }.encode()).is_none());
+        // How a build without a message takes one: the tag is not known, the message is dropped.
+        let mut unknown = good;
+        unknown[0] = 200;
+        assert!(Msg::decode(&unknown).is_none());
     }
 
     #[test]
