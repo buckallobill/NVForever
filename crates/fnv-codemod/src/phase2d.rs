@@ -590,11 +590,12 @@ pub enum Phase2dCommand {
         token: HandleToken,
         torque: [f32; 3],
     },
-    /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
+    /// How a ride that lies on the ground is stood up when someone gets on; `None`: upright at once.
     SetRideRise {
         token: HandleToken,
         rise: Option<RideRise>,
     },
+    /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
     SetSeatMotion {
         token: HandleToken,
         seat: u8,
