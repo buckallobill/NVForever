@@ -801,7 +801,7 @@ fn watch(
                     rt.game.set_knocked_side(me, up);
                 }
             }
-            let ends = d.fell_from_ride.and_then(|_| d.body.as_ref()).and_then(|(_, rig)| pelvis_head(rig, &globals));
+            let ends = d.fell_from_ride.and(d.body.as_ref()).and_then(|(_, rig)| pelvis_head(rig, &globals));
             if let (Some((pelvis, head)), Some(p)) = (ends, phys.as_deref_mut()) {
                 let dt = time.delta_secs();
                 let velocity = kd.thrown.0.filter(|_| dt > 0.0).map_or(Vec2::ZERO, |was| {
