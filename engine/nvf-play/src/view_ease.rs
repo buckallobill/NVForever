@@ -124,6 +124,8 @@ impl Round {
 pub struct ViewEase {
     armed: f32,
     length: f32,
+    /// The length last asked for: the move under way keeps its own until the next jump.
+    next: f32,
     age: f32,
     /// What the move still has to cover: added to the place, and laid over the turn.
     offset: Vec3,
@@ -159,10 +161,20 @@ impl ViewEase {
         if !(seconds > 0.0 && seconds.is_finite()) {
             return;
         }
-        self.length = seconds.min(LONGEST);
+        self.next = seconds.min(LONGEST);
+        if !self.moving {
+            self.length = self.next;
+        }
         self.armed = ARMED;
         self.pending = true;
         self.aim |= keep_aim;
+    }
+
+    /// [`Self::ask`] for a change the engine makes itself: a mod's own fresh ask stands.
+    pub fn offer(&mut self, seconds: f32) {
+        if self.armed <= 0.0 {
+            self.ask(seconds, false);
+        }
     }
 
     /// Every later change between first and third person is a move of `seconds`; 0 ends that.
@@ -217,6 +229,7 @@ impl ViewEase {
                     .drawn_chest
                     .zip(self.chest)
                     .and_then(|(was, chest)| Round::between(from, was, target, chest));
+                self.length = self.next;
                 self.age = 0.0;
                 self.moving = true;
             }
@@ -397,6 +410,27 @@ mod tests {
         ease.armed = 0.0;
         ease.saw(Pov::First);
         assert_eq!(ease.armed, 0.0);
+    }
+
+    #[test]
+    fn a_new_ask_does_not_step_the_move_under_way() {
+        let mut ease = ViewEase::default();
+        ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
+        ease.ask(0.45, false);
+        let to = pose(Vec3::X * 400.0, 0.0);
+        let mut drawn = ease.step(to, 0.016);
+        for _ in 0..20 {
+            ease.drawn = Some(drawn);
+            drawn = ease.step(to, 0.016);
+        }
+        // Longer asked for in mid-move, with no jump yet: the picture goes on as it was going.
+        ease.offer(0.7);
+        ease.drawn = Some(drawn);
+        let next = ease.step(to, 0.016);
+        assert!(next.at.x > drawn.at.x && next.at.x - drawn.at.x <= peak(400.0, 0.45) * 0.016 + 0.01);
+        // A fresh ask of the mod's own is not replaced.
+        ease.offer(2.0);
+        assert_eq!(ease.next, 0.7);
     }
 
     #[test]

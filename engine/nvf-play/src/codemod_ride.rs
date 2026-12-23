@@ -5876,9 +5876,20 @@ struct Rider<'w, 's> {
     custom: Option<Res<'w, crate::vehicle_custom::VehicleCustomState>>,
     locks: Option<Res<'w, ControlLocks>>,
     fell: Option<ResMut<'w, Messages<Fell>>>,
+    ease: Option<ResMut<'w, crate::view_ease::ViewEase>>,
 }
 
+/// Seconds the view outside takes from the player on foot to the ride and back.
+const SEAT_EASE: f32 = 0.7;
+
 impl Rider<'_, '_> {
+    /// Seen from outside, the ride camera taking over or handing back is a move, not a cut.
+    fn ease_seat(&mut self, outside: bool) {
+        if let Some(ease) = self.ease.as_deref_mut().filter(|_| outside) {
+            ease.offer(SEAT_EASE);
+        }
+    }
+
     fn vehicle_took_seat(&self) -> bool {
         self.vehicles
             .as_deref()
@@ -5901,6 +5912,7 @@ impl Rider<'_, '_> {
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
         let (root, yaw) = (m.root, m.yaw);
+        self.ease_seat(self.view.pov == Pov::Third || m.previous_view == Pov::Third);
         ride.parked.insert(
             root,
             Suspension {
@@ -6456,6 +6468,10 @@ fn mount(
     rider.view.trigger = false;
     rider.view.reload = false;
     rider.view.orbit = default();
+    // Spelt out: `player` still borrows the rider.
+    if let Some(ease) = rider.ease.as_deref_mut().filter(|_| rider.view.pov == Pov::Third) {
+        ease.offer(SEAT_EASE);
+    }
     bikes.snap_with(m, 0.0, &upright_tf, &mut rider.seat, player, &mut rider.view);
     true
 }
