@@ -177,6 +177,16 @@ pub fn trace_drawn_cars(
     }
 }
 
+/// Whether mod-written parts are drawn between movement ticks (`NVF_PART_INTERP=0` draws
+/// them as written), and whether each frame logs them (`NVF_INTERP_TRACE=1`).
+fn part_flags() -> (bool, bool) {
+    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
+        (!is("NVF_PART_INTERP", "0"), is("NVF_INTERP_TRACE", "1"))
+    })
+}
+
 /// Undo the asset's forward-axis correction, then convert Bevy axes back to game axes.
 pub(crate) fn chassis_frame(root: Quat, model: Quat) -> Quat {
     let y_to_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -300,10 +310,25 @@ pub fn drive_vehicles(
     mut images: ResMut<Assets<Image>>,
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
+    (hooks, frame): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>),
 ) {
     let Some(bridge2d) = bridge2d else { return };
     let dt = time.delta_secs();
-    let snapshot = bridge2d.render_snapshot();
+    let mut snapshot = bridge2d.render_snapshot();
+    // What a mod writes to a part once a movement tick is drawn between the ticks, at the
+    // time the chassis under it is drawn at.
+    if let Some(phys) = phys.as_deref() {
+        let now = phys.world.steps();
+        let tick = hooks.as_deref().map_or(now, |h| h.answered_tick(now));
+        let (clock, (smooth, traced)) = (phys.draw_clock(), part_flags());
+        let frame = frame.as_deref().map_or(0, |f| f.0);
+        bridge2d.draw_parts(&mut snapshot, tick, clock, smooth, &mut |token, part, written, drawn| {
+            if traced {
+                info!("part-trace frame={frame} time={:.4} token={} part={part} w_pos={:.3?} w_rot={:.5?} d_pos={:.3?} d_rot={:.5?}",
+                    clock.render_time(), token.get(), written.local_pos, written.local_rot, drawn.local_pos, drawn.local_rot);
+            }
+        });
+    }
     let active_tokens: BTreeSet<HandleToken> = snapshot.iter().map(|v| v.token).collect();
 
     // 1. Despawn retired or unloaded vehicles cleanly.

@@ -17,6 +17,7 @@ use objects::Adapter;
 use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
 mod attachments;
 mod rig_collision;
+mod part_draw;
 pub(crate) use attachments::dry_spot;
 pub use attachments::{AttachmentFrame, AttachmentPose};
 use fnv_codemod::phase2d::{AttachmentEvent, AttachmentExit};
@@ -203,6 +204,8 @@ struct LiveVehicle {
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
     part_transforms: BTreeMap<String, PartTransform>,
+    /// The last writes of the parts a mod writes, for drawing them between movement ticks.
+    part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
     props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     last_state: VehicleState,
     last_gear: i8,
@@ -405,6 +408,7 @@ impl LiveVehicle {
             remote_riders: BTreeMap::new(),
             pivots: None,
             part_transforms: BTreeMap::new(),
+            part_tracks: BTreeMap::new(),
             props: Arc::default(),
             last_state: VehicleState {
                 pos,
@@ -919,14 +923,9 @@ impl Phase2dState {
             } => {
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
                     if v.part_transforms.len() < 64 || v.part_transforms.contains_key(&part_name) {
-                        v.part_transforms.insert(
-                            part_name,
-                            PartTransform {
-                                local_pos,
-                                local_rot,
-                                local_scale,
-                            },
-                        );
+                        let part = PartTransform { local_pos, local_rot, local_scale };
+                        v.part_tracks.entry(part_name.clone()).or_default().write(part);
+                        v.part_transforms.insert(part_name, part);
                     }
                 }
             }
@@ -4468,6 +4467,32 @@ mod tests {
             },
         ]);
         token
+    }
+
+    #[test]
+    fn a_written_part_is_drawn_between_steps_and_kept_as_written() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("wheels");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        let write = |x: f32, tick: u64, alpha: f32| {
+            bridge.apply_actions(&[Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SetPartTransform {
+                    token,
+                    part_name: "wheel_fl".into(),
+                    local_pos: [x, 0.0, 0.0],
+                    local_rot: [0.0, 0.0, 0.0, 1.0],
+                    local_scale: [1.0; 3],
+                },
+            }]);
+            let mut snapshot = bridge.render_snapshot();
+            let clock = crate::tick_interp::TickClock { tick, alpha };
+            bridge.draw_parts(&mut snapshot, tick, clock, true, &mut |_, _, _, _| {});
+            snapshot[0].part_transforms["wheel_fl"].local_pos[0]
+        };
+        assert_eq!(write(0.0, 1, 0.5), 0.0);
+        assert!((write(10.0, 2, 0.5) - 5.0).abs() < 1e-4);
+        assert_eq!(bridge.render_snapshot()[0].part_transforms["wheel_fl"].local_pos[0], 10.0);
     }
 
     #[test]
