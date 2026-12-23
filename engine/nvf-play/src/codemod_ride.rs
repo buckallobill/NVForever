@@ -572,6 +572,11 @@ enum Sweep {
 }
 
 struct Mount {
+    /// Yaw and lean before the last physics step, and what this frame draws between the two.
+    before_step: Option<(f32, f32)>,
+    draw_alpha: Option<f32>,
+    draw_lean: Option<f32>,
+    draw_shift: Vec3,
     view_bridge: Option<crate::codemod_p2d::Phase2dBridge>,
     bank: Bank,
     slip: f32,
@@ -1165,11 +1170,8 @@ impl RideToggle {
             }
             t.translation = space::to_bevy(m.pose.eye.to_array());
             // [design] One third of the rider's bank.
-            let roll = if m.suspension.airborne() {
-                m.pose.lean.sin() / 3.0
-            } else {
-                m.pose.lean / 3.0
-            };
+            let lean = m.draw_lean.unwrap_or(m.pose.lean);
+            let roll = if m.suspension.airborne() { lean.sin() / 3.0 } else { lean / 3.0 };
             t.rotation = space::look_rotation(player.heading, player.pitch)
                 * Quat::from_rotation_x(m.fp_air_pitch)
                 * Quat::from_rotation_z(roll);
@@ -1192,7 +1194,7 @@ impl RideToggle {
         // Sweep from the rider's eye so the reverse sightline stays clear.
         let orbit = CameraOrbit {
             at: m.pose.eye,
-            center: m.pos + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
+            center: m.pos + m.draw_shift + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
             yaw: m.yaw,
             offset: angle - m.yaw,
             distance,
@@ -1202,11 +1204,8 @@ impl RideToggle {
         let bump = m.motion.pitch(speed, dt);
         let pitch_follow = chase.update_air_pitch(m.suspension.airborne(), m.suspension.pitch, dt);
         let cam_pitch = bump + pitch_follow;
-        let cam_roll = if m.suspension.airborne() {
-            ROLL_SHARE * m.pose.lean.sin()
-        } else {
-            ROLL_SHARE * m.pose.lean
-        };
+        let lean = m.draw_lean.unwrap_or(m.pose.lean);
+        let cam_roll = ROLL_SHARE * if m.suspension.airborne() { lean.sin() } else { lean };
         if self.orbit.is_none() {
             if speed > 0.0 || cam_pitch != 0.0 || m.pose.lean != 0.0 {
                 static ON: std::sync::Once = std::sync::Once::new();
@@ -1473,6 +1472,85 @@ impl RideToggle {
     }
 }
 
+/// A bike root's transforms around the last physics step, and the one this frame drew.
+#[derive(Component)]
+struct DrawnSteps {
+    prev: Transform,
+    cur: Transform,
+    shown: Transform,
+}
+
+/// A step's move longer than this (metres) is a teleport, drawn where it lands.
+const DRAWN_JUMP: f32 = 5.0;
+
+/// Before a physics step: put each bike back on its last step's transform.
+fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transform, &mut DrawnSteps), With<RideMesh>>) {
+    for (mut tf, mut d) in &mut roots {
+        if *tf == d.shown {
+            *tf = d.cur;
+        } else {
+            d.cur = *tf;
+        }
+        d.prev = d.cur;
+    }
+    if let Some(m) = &mut ride.bypass_change_detection().mounted {
+        m.before_step = Some((m.yaw, m.pose.lean));
+    }
+}
+
+/// After a physics step: keep where it put each bike.
+fn keep_step_pose(mut roots: Query<(&Transform, &mut DrawnSteps), With<RideMesh>>) {
+    for (tf, mut d) in &mut roots {
+        d.cur = *tf;
+        d.shown = *tf;
+    }
+}
+
+/// Each frame: draw every bike between its last two steps, so a display faster than the physics
+/// rate shows a new pose every frame. The rider, the camera and the player follow the drawn root.
+fn draw_between_steps(
+    time: Res<Time<Fixed>>,
+    mut commands: Commands,
+    mut ride: ResMut<RideToggle>,
+    mut roots: Query<(Entity, &mut Transform, Option<&mut DrawnSteps>), With<RideMesh>>,
+) {
+    let alpha = time.overstep_fraction().clamp(0.0, 1.0);
+    let mounted_root = ride.mounted.as_ref().map(|m| m.root);
+    let mut shift = Vec3::ZERO;
+    for (entity, mut tf, drawn) in &mut roots {
+        let Some(mut d) = drawn else {
+            commands.entity(entity).try_insert(DrawnSteps { prev: *tf, cur: *tf, shown: *tf });
+            continue;
+        };
+        // Moved by something other than a step since the last frame: that is where it is.
+        if *tf != d.shown {
+            d.prev = *tf;
+            d.cur = *tf;
+        }
+        let drawn = if d.prev.translation.distance(d.cur.translation) > DRAWN_JUMP {
+            d.cur
+        } else {
+            Transform {
+                translation: d.prev.translation.lerp(d.cur.translation, alpha),
+                rotation: d.prev.rotation.slerp(d.cur.rotation, alpha),
+                scale: d.cur.scale,
+            }
+        };
+        if mounted_root == Some(entity) {
+            shift = Vec3::from_array(space::to_game(drawn.translation))
+                - Vec3::from_array(space::to_game(d.cur.translation));
+        }
+        *tf = drawn;
+        d.shown = drawn;
+    }
+    if let Some(m) = &mut ride.bypass_change_detection().mounted {
+        m.draw_alpha = Some(alpha);
+        let lean = m.before_step.map_or(m.pose.lean, |b| b.1);
+        m.draw_lean = Some(lean + (m.pose.lean - lean) * alpha);
+        m.draw_shift = shift;
+    }
+}
+
 fn enabled(ride: Res<RideToggle>) -> bool {
     ride.enabled
 }
@@ -1489,10 +1567,12 @@ impl Plugin for CodemodRidePlugin {
             .add_systems(
                 FixedUpdate,
                 (
+                    restore_step_pose,
                     register_parked,
                     (step_parked, step_downed, knock_off.run_if(resource_exists::<PlayerControl>), drive, sync_chassis)
                         .chain()
                         .run_if(enabled),
+                    keep_step_pose,
                 )
                     .chain()
                     .run_if(in_state(PlayState::Playing)),
@@ -1503,6 +1583,9 @@ impl Plugin for CodemodRidePlugin {
                     read_controls
                         .in_set(PlaySet::Input)
                         .before(crate::player::read_input),
+                    draw_between_steps
+                        .in_set(PlaySet::Input)
+                        .before(sync_seat),
                     sync_seat
                         .in_set(PlaySet::Input)
                         .after(crate::player::mouse_look)
@@ -5518,7 +5601,8 @@ impl Bikes<'_, '_> {
             .marker(root, mesh.rider, tf)
             .unwrap_or(tf.translation + Vec3::Y * 45.0);
         player.feet = space::to_game(at);
-        let heading = (FRAC_PI_2 - m.yaw).rem_euclid(std::f32::consts::TAU);
+        let yaw = m.draw_alpha.map_or(m.yaw, |a| m.yaw - (1.0 - a) * wrap_angle(m.yaw - m.before_step.map_or(m.yaw, |b| b.0)));
+        let heading = (FRAC_PI_2 - yaw).rem_euclid(std::f32::consts::TAU);
         let rider = Vec3::from_array(player.feet);
         let target = |node: Option<Entity>| {
             let world = self.marker(root, node?, tf)?;
@@ -6063,6 +6147,10 @@ fn mount(
     let wheelbase_m = bikes.wheelbase_m(root, mesh, &upright_tf);
     ride.driver_generation = ride.new_generation();
     let m = ride.mounted.insert(Mount {
+        before_step: None,
+        draw_alpha: None,
+        draw_lean: None,
+        draw_shift: Vec3::ZERO,
         view_bridge: rider.vehicles.as_deref().cloned(),
         bank: default(),
         slip: 0.0,
