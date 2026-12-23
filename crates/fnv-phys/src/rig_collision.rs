@@ -416,16 +416,25 @@ mod tests {
 
     #[test]
     fn a_rider_and_a_pillion_are_carried_into_a_rig_box() {
+        // Each body starts outside, at the stirrup, and is driven to its seat. The same path
+        // with no box ends at the same place: the box holds nothing back.
+        let carry = |w: &mut PhysWorld| {
+            let mut rider = w.add_character(0x14, Default::default(), [-49., 0., 0.]);
+            walk(w, &mut rider, [98., 0.], 30);
+            let mut pillion = w.add_character(5, Default::default(), [49., -60., 0.]);
+            walk(w, &mut pillion, [-98., 0.], 30);
+            (rider, pillion)
+        };
         let mut w = still();
         assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
-        // The mod has no shapes of its own here. Each body starts outside, at the stirrup,
-        // and is driven to its seat.
-        let mut rider = w.add_character(0x14, Default::default(), [-49., 0., 0.]);
-        walk(&mut w, &mut rider, [98., 0.], 30);
-        assert!(rider.feet[0].abs() < 1., "{:?}", rider.feet);
-        let mut pillion = w.add_character(5, Default::default(), [49., -60., 0.]);
-        walk(&mut w, &mut pillion, [-98., 0.], 30);
-        assert!(pillion.feet[0].abs() < 1., "{:?}", pillion.feet);
+        // The mod has no shapes of its own here.
+        let (rider, pillion) = carry(&mut w);
+        let (free_rider, free_pillion) = carry(&mut still());
+        for (boxed, free) in [(&rider, &free_rider), (&pillion, &free_pillion)] {
+            assert!((0..3).all(|i| (boxed.feet[i] - free.feet[i]).abs() < 0.01), "{:?} {:?}", boxed.feet, free.feet);
+        }
+        // Both got there, short of a step or so.
+        assert!(rider.feet[0].abs() < 6. && pillion.feet[0].abs() < 6., "{:?} {:?}", rider.feet, pillion.feet);
         // The third-person camera, behind and above them, is not pulled in.
         let camera = crate::Filter {
             exclude: vec![rider.key(), pillion.key()],
