@@ -261,17 +261,21 @@ pub(super) struct Panel {
     pub top: f32,
 }
 
+/// How far towards the body's middle from a leg's axis, and how far in front of or
+/// behind it, a vertex counts as covering that leg's inner side.
+const INNER_LEG_MARGIN: f32 = 1.5;
+const INNER_LEG_DEPTH: f32 = 2.0;
+
 /// How far below a folded hem's lowest vertex a neighbour may still sit.
 const FOLD_SLACK: f32 = 0.01;
 
 /// A connected mesh piece with more than this share of its skin weight on the calves
-/// is trousers, boots or leg wrappings and follows the skeleton, unless it also spans
-/// both legs low down, as a long coat or dress does.
+/// is trousers, boots or leg wrappings and follows the skeleton, unless `garment` says
+/// the piece is a long coat or dress.
 const LEGWEAR_SHIN_SHARE: f32 = 0.05;
 
-/// Marks every vertex of such a piece. `welded` joins coincident vertices. `spans`
-/// says whether the edge between two vertices crosses from one leg to the other.
-fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy, spans: impl Fn(usize, usize) -> bool) -> Vec<bool> {
+/// Marks every vertex of such a piece. `welded` joins coincident vertices.
+fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy, garment: impl Fn(&[usize]) -> bool) -> Vec<bool> {
     let mut held = vec![false; welded.len()];
     let mut seen = vec![false; welded.len()];
     let mut members = vec![Vec::new(); welded.len()];
@@ -296,8 +300,7 @@ fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>
         }
         let vertices: Vec<usize> = piece.iter().flat_map(|&i| members[i].iter().copied()).collect();
         let share = vertices.iter().map(|&i| weight_on(&weights[i], shin)).sum::<f32>() / vertices.len() as f32;
-        let garment = || piece.iter().any(|&i| adjacent[i].iter().any(|&j| spans(i, j)));
-        if share > LEGWEAR_SHIN_SHARE && !garment() {
+        if share > LEGWEAR_SHIN_SHARE && !garment(&piece) {
             for i in vertices {
                 held[i] = true;
             }
@@ -357,10 +360,6 @@ pub(super) fn classify(
             samples[i.min(samples.len() - 1)].max(rules.min_radius)
         })
     });
-    if !strip && radii.iter().any(Option::is_none) {
-        return Err("insufficient fitted-leg samples");
-    }
-
     let waist = hip - rules.hip_margin;
     let top = strip_top.map_or(waist, |seam| waist.min(seam - rules.seam_margin));
     let mut welds = HashMap::new();
@@ -376,8 +375,9 @@ pub(super) fn classify(
         // fitted leg to join a region; the ones well clear of it (by `rules.leg_margin`) are
         // swung fully, those just outside it use the near-leg weight.
         let base = p.z < top && weight_on(w, lower) >= rules.lower_weight;
-        let outside = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default());
-        let far = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or_default() + rules.leg_margin);
+        // A leg nothing fits tightly (bare under a skirt) is taken as thin as allowed.
+        let outside = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or(rules.min_radius));
+        let far = strip || legs.iter().zip(radii).all(|(l, r)| l.radius(p) > r.unwrap_or(rules.min_radius) + rules.leg_margin);
         loose[id] = true;
         eligible[id] &= base && outside;
         clear[id] &= base && far;
@@ -417,7 +417,26 @@ pub(super) fn classify(
         let (a, b) = (points[a], points[b]);
         a.z < crotch && b.z < crotch && a.x != b.x && (a.x - pelvis_pos.x) * (b.x - pelvis_pos.x) <= 0.0
     };
-    let held = legwear(&welded, &adjacent, weights, &used, shin, spans);
+    // Trousers and boots also cover the side of a leg that faces the other leg; an open
+    // coat does not, however its back is split.
+    let inner = |p: Vec3| {
+        p.z < crotch && [(legs[0], legs[2]), (legs[1], legs[3])].iter().any(|&(thigh, calf)| {
+            [thigh, calf].iter().any(|leg| {
+                if p.z < leg.end.z || p.z > leg.start.z || leg.start.z <= leg.end.z {
+                    return false;
+                }
+                let axis = leg.end.lerp(leg.start, (p.z - leg.end.z) / (leg.start.z - leg.end.z));
+                let (from_middle, axis_from_middle) = (p.x - pelvis_pos.x, axis.x - pelvis_pos.x);
+                from_middle * axis_from_middle > 0.0 && from_middle.abs() < axis_from_middle.abs() - INNER_LEG_MARGIN
+                    && (p.y - axis.y).abs() < INNER_LEG_DEPTH
+            })
+        })
+    };
+    let garment = |piece: &[usize]| {
+        piece.iter().any(|&i| adjacent[i].iter().any(|&j| spans(i, j)))
+            || piece.iter().any(|&i| points[i].z > hip) && !piece.iter().any(|&i| inner(points[i]))
+    };
+    let held = legwear(&welded, &adjacent, weights, &used, shin, garment);
     let held_count = held.iter().filter(|&&h| h).count();
     if held_count > 0 {
         info!("cloth: {held_count} legwear vertices follow the skeleton");
@@ -557,7 +576,7 @@ pub(super) fn classify(
         // past any leg's fitted radius, in bins: up to 0, the configured margin, 5, 10, beyond.
         let mut clearance = [0usize; 5];
         for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= rules.lower_weight).map(|(_, p)| p) {
-            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
+            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or(rules.min_radius)).fold(f32::INFINITY, f32::min);
             clearance[match least {
                 c if c <= 0.0 => 0,
                 c if c <= rules.leg_margin => 1,
@@ -577,7 +596,7 @@ pub(super) fn classify(
         let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
         let mut clearance = [0usize; 5];
         for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= rules.lower_weight).map(|(_, p)| p) {
-            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
+            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or(rules.min_radius)).fold(f32::INFINITY, f32::min);
             clearance[match least {
                 c if c <= 0.0 => 0,
                 c if c <= rules.leg_margin => 1,
@@ -1116,10 +1135,10 @@ mod tests {
         let welded = [0, 1, 2, 3, 4, 5];
         let adjacent = vec![vec![1, 2], vec![0, 2], vec![0, 1], vec![4, 5], vec![3, 5], vec![3, 4]];
         let weights = vec![vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)], vec![(1, 1.0)]];
-        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |_, _| false);
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |_| false);
         assert_eq!(held, [false, false, false, true, true, true]);
-        // A piece reaching across both legs is a garment, whatever it is skinned to.
-        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |a, b| a.min(b) == 3);
+        // A garment moves, whatever it is skinned to.
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |piece| piece.contains(&3));
         assert_eq!(held, [false; 6]);
     }
 

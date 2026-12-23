@@ -137,7 +137,8 @@ A connected mesh piece with more than 5% of its skin weight on the calves is
 legwear (trousers, boots, leg wrappings) and keeps its own skin. It still shapes
 the chains, so loose pieces of the same mesh hang as before. A piece with an
 edge crossing from one leg to the other below mid-thigh is a long coat or dress
-and is exempt.
+and is exempt, and so is one that reaches above the hip and never covers the
+side of a leg facing the other leg, as an open coat with a split back.
 
 Use API `0.4` with permission `anim.rig`. During gameplay init, call
 `cloth.register_outfit(path, base_only, region, drape)` or
@@ -176,6 +177,9 @@ skin weights and hem rules still apply. Inherited regions blend from
 `waist_pin` to `hem_pin` over their full drop. Held vertices keep their
 original skin. The example enables this for ARMO `0x00020429` and the
 other registered outfits.
+
+A leg with too few tightly skinned vertices to fit, bare under a skirt, takes
+`min_radius`.
 
 A free hem is an open mesh edge low in a region. A lined coat or robe has
 none: its surface turns back at the bottom. When no region of a shape has an
