@@ -2301,6 +2301,12 @@ impl PlayerBody {
         Some(self.body.as_ref()?.third.root)
     }
 
+    /// The third-person skeleton's named nodes (the joint trace).
+    pub(crate) fn third_person_bones(&self) -> Option<impl Iterator<Item = (&str, Entity)> + '_> {
+        let animator = &self.body.as_ref()?.third.animator;
+        Some(animator.skel.names.iter().zip(&animator.nodes).filter_map(|(name, &node)| Some((name.as_deref()?, node))))
+    }
+
     /// The root entities of the rigs built (the body's, then the arms rig's).
     pub fn roots(&self) -> Vec<Entity> {
         let Some(b) = self.body.as_ref() else { return Vec::new() };
