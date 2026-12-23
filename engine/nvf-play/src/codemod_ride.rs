@@ -1003,6 +1003,8 @@ pub struct CameraBlock {
 }
 
 impl CameraBlock {
+    /// Whether `p` lies inside, `pad` units past its sides counted.
+    #[cfg(test)]
     fn holds(&self, p: Vec3, pad: f32) -> bool {
         (self.rot.inverse() * (p - self.center)).abs().cmplt(self.half + pad).all()
     }

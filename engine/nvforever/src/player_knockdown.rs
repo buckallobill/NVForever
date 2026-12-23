@@ -1008,9 +1008,9 @@ mod tests {
         let drawn = |world: &mut World, e: Entity| {
             world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(e).unwrap().translation()).unwrap()
         };
-        // Two frames of a clip posing only the pelvis.
+        // Two frames of a clip posing only the pelvis. It writes a bone's whole transform, as the animator does.
         for y in [70.0, 60.0] {
-            world.get_mut::<Transform>(pelvis).unwrap().translation.y = y;
+            *world.get_mut::<Transform>(pelvis).unwrap() = Transform::from_xyz(0.0, y, 0.0);
             world.run_system_once(hold_pose).unwrap();
             for (bone, was) in lay {
                 assert!(drawn(&mut world, bone).distance(was.translation()) < 0.01, "held as it lay");
