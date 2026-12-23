@@ -4,6 +4,9 @@
 //! look around it is read every frame too. Does nothing until something asks for it
 //! ([`AttachedCamera::set`]).
 //!
+//! The camera is placed after `Update`, so a system there that reads its `Transform` sees the
+//! player's own placement; its `GlobalTransform` is where the last frame drew it.
+//!
 //! The application finds the anchor's drawn pose each frame ([`AttachedCamera::anchor`], before
 //! [`CameraAttachSet`]); everything else is here.
 
@@ -246,12 +249,24 @@ impl AttachedCamera {
             .map_or([0.0; 2], |f| [f.look.yaw, f.look.pitch])
     }
 
+    /// Where the camera was put this frame, game space, while it rides its anchor.
+    pub fn eye(&self) -> Option<[f32; 3]> {
+        self.following
+            .as_ref()
+            .filter(|_| self.attached)
+            .map(|f| f.eye.to_array())
+    }
+
     /// How this frame's placement moved the camera, for what was posed against it before
     /// (the first-person rig): `shift · before = after`.
     pub fn shift(&self) -> Option<Affine3A> {
         self.shift
     }
 }
+
+/// Where the camera layers say what they want of this frame, before the anchor's lookup.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CameraWantSet;
 
 /// Where the camera is placed, in `PostUpdate`: what is posed from it or culled by it comes
 /// after, and the anchor's lookup before.
@@ -351,19 +366,24 @@ fn note_taken(
         .and(cameras.single().ok())
         .map(|t| (t.translation, t.rotation));
     attached.taken = now;
-    let aiming = attached.attached
-        && attached.spec().is_some_and(|s| s.look == Look::Player)
-        && attached.base == attached.taken;
-    if let (true, Some(player), Some(mut control), Some(f)) =
-        (aiming, player, control, attached.following.as_ref())
-    {
-        control.crosshair = Some(Crosshair::placed(
+    // Whatever line the player's own placement set is not this camera's.
+    if !attached.attached || attached.base != attached.taken {
+        return;
+    }
+    let (Some(spec), Some(player), Some(mut control), Some(f)) =
+        (attached.spec(), player, control, attached.following.as_ref())
+    else {
+        return;
+    };
+    // With the player's aim the crosshair follows the camera's line; else the eye's.
+    control.crosshair = (spec.look == Look::Player).then(|| {
+        Crosshair::placed(
             f.eye.to_array(),
             player.heading,
             player.pitch,
             f.pivot.to_array(),
-        ));
-    }
+        )
+    });
 }
 
 /// Where the camera stands after the shake: whatever moves it later in the frame is another

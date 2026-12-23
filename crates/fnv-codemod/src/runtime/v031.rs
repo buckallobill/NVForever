@@ -370,6 +370,90 @@ impl input_camera_ext::Host for Data {
         );
         Ok(())
     }
+
+    fn set_attached_camera_layer(
+        &mut self,
+        spec: v02::modifier_types::LayerSpec,
+        attach: input_camera_ext::AttachSpec,
+        visibility: input_camera_ext::BodyVisibility,
+    ) -> Result<(), types::Error> {
+        self.v031_stage("input-camera-ext", "input.bind", true)?;
+        let meta = v02::from_wit_layer_spec(spec)?;
+        let attach = self.camera_attach(attach)?;
+        phase2b::validate_camera_attach(&attach).map_err(invalid_arg)?;
+        self.upsert_layer_sentinel(phase2b::TARGET_CAMERA_LAYER, &meta)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            Phase2bCommand::SetAttachedCameraLayer {
+                owner: owner.clone(),
+                load_ordinal,
+                spec: meta,
+                attach: Box::new(attach),
+                visibility: from_wit_body_visibility(visibility),
+            },
+        );
+        Ok(())
+    }
+
+    fn attached_camera_look(&mut self) -> Option<(f32, f32)> {
+        self.v031_stage("input-camera-ext", "input.bind", false).ok()?;
+        let [yaw, up] = self.scope.state().phase2b()?.attached_camera_look()?;
+        Some((yaw, up))
+    }
+}
+
+impl Data {
+    /// The call's attachment with its handles checked: a mod rides only its own vehicles and rigs.
+    fn camera_attach(
+        &self,
+        attach: input_camera_ext::AttachSpec,
+    ) -> Result<phase2b::CameraAttach, types::Error> {
+        let anchor = match attach.anchor {
+            input_camera_ext::AttachAnchor::Rig(rig) => {
+                let missing = || gameplay::error(ErrorCode::NotFound, "unknown rig handle".to_string());
+                let token = HandleToken::new(rig.token).ok_or_else(missing)?;
+                self.scope
+                    .state()
+                    .handles()
+                    .get(&self.scope.owner, token, HandleKind::SkinnedRig)
+                    .map_err(|_| missing())?;
+                phase2b::CameraAnchor::Rig(token.get(), rig.bone)
+            }
+            input_camera_ext::AttachAnchor::Vehicle(vehicle) => {
+                let token = self.check_handle(vehicle.vehicle, HandleKind::Vehicle)?;
+                phase2b::CameraAnchor::Vehicle(token.get(), vehicle.part)
+            }
+            input_camera_ext::AttachAnchor::Reference(id) => phase2b::CameraAnchor::Reference(id),
+            input_camera_ext::AttachAnchor::Seated => phase2b::CameraAnchor::Seated,
+        };
+        let triple = |(x, y, z): (f32, f32, f32)| [x, y, z];
+        Ok(phase2b::CameraAttach {
+            anchor,
+            offset: triple(attach.offset),
+            yaw_deg: attach.yaw_deg,
+            pitch_deg: attach.pitch_deg,
+            look_at: attach.look_at.map(triple),
+            look: match attach.look {
+                input_camera_ext::AttachLook::Fixed => phase2b::CameraLook::Fixed,
+                input_camera_ext::AttachLook::Free => phase2b::CameraLook::Free,
+                input_camera_ext::AttachLook::Player => phase2b::CameraLook::Player,
+            },
+            yaw_limit_deg: attach.yaw_limit_deg,
+            pitch_up_deg: attach.pitch_up_deg,
+            pitch_down_deg: attach.pitch_down_deg,
+            recenter_after: attach.recenter_after,
+            recenter_rate: attach.recenter_rate,
+            smoothing: attach.smoothing,
+            height_smoothing: attach.height_smoothing,
+            height_lag_max: attach.height_lag_max,
+            tilt: attach.tilt,
+            collide: attach.collide,
+            rests_under_pipboy: attach.rests_under_pipboy,
+            lock_player_movement: attach.lock_player_movement,
+        })
+    }
 }
 
 impl assets::Host for Data {

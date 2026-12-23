@@ -6,7 +6,7 @@ package nvforever:api@0.3.1;
 // Gated by `input.bind` (api = "0.3.1").
 interface input-camera-ext {
     use nvforever:api/types@0.1.0.{error};
-    use nvforever:api/modifier-types@0.2.0.{layer-spec};
+    use nvforever:api/modifier-types@0.2.0.{layer-spec, owned-handle};
     use nvforever:api/input-camera@0.2.0.{camera-layer-patch};
 
     enum body-visibility {
@@ -21,6 +21,49 @@ interface input-camera-ext {
         patch: camera-layer-patch,
         visibility: body-visibility,
     ) -> result<_, error>;
+
+    // A camera layer that rides an anchor. The engine places it once per drawn frame,
+    // from the pose the anchor is drawn with. Positions in `offset` and `look-at` are
+    // right, forward and up in the anchor's space, game units.
+    record rig-anchor { token: u64, bone: option<string> }
+    record vehicle-anchor { vehicle: owned-handle, part: option<string> }
+    variant attach-anchor {
+        rig(rig-anchor),
+        vehicle(vehicle-anchor),
+        reference(u32),
+        seated,
+    }
+    enum attach-look { fixed, free, player }
+    record attach-spec {
+        anchor: attach-anchor,
+        offset: tuple<f32, f32, f32>,
+        yaw-deg: f32,
+        pitch-deg: f32,
+        look-at: option<tuple<f32, f32, f32>>,
+        look: attach-look,
+        yaw-limit-deg: f32,
+        pitch-up-deg: f32,
+        pitch-down-deg: f32,
+        recenter-after: f32,
+        recenter-rate: f32,
+        smoothing: f32,
+        height-smoothing: option<f32>,
+        height-lag-max: f32,
+        tilt: f32,
+        collide: bool,
+        rests-under-pipboy: bool,
+        lock-player-movement: bool,
+    }
+
+    set-attached-camera-layer: func(
+        spec: layer-spec,
+        attach: attach-spec,
+        visibility: body-visibility,
+    ) -> result<_, error>;
+
+    // How far free look is turned from the attachment's own direction, degrees right
+    // and up; none while no camera is attached.
+    attached-camera-look: func() -> option<tuple<f32, f32>>;
 }
 
 // Gated by `assets.preload` (api = "0.3.1").

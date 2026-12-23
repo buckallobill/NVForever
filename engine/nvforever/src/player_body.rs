@@ -109,6 +109,7 @@ use nvf_assets::material_anim::StoredLook;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
+use nvf_play::camera_attach::{AttachedCamera, CameraAttachSet};
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -1391,6 +1392,43 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
     }
 }
 
+/// The furthest an attached camera may be from the player's eye and still take the
+/// first-person arms with it, game units: a chase or fly-by view leaves them on the body.
+const ARMS_FOLLOW_REACH: f32 = 100.0;
+
+/// An attached camera is placed in `PostUpdate` (`nvf_play::camera_attach`), and the
+/// first-person arms were posed under the player's own: they go where this one went. Arms
+/// posed on a seat stay on it.
+fn carry_arms_with_camera(
+    state: Res<PlayerBody>,
+    attached: Option<Res<AttachedCamera>>,
+    player: Option<Res<Player>>,
+    cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
+    mut transforms: Query<&mut Transform>,
+    // The arms as this left them, and the camera they stood under.
+    mut last: Local<Option<(Transform, bevy::math::Affine3A)>>,
+) {
+    let carried = (|| {
+        let shift = attached?.shift().filter(|_| !state.seat_arms)?;
+        let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
+        let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
+        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
+            return None;
+        }
+        let f = state.body.as_ref()?.first.as_ref()?;
+        let outer = f.lens.map_or(f.root, |[outer, _]| outer);
+        let mut arms = transforms.get_mut(outer).ok()?;
+        // Arms nothing posed again since (the game paused) stand under the camera of that frame.
+        let by = match *last {
+            Some((written, stood)) if written == *arms => camera * stood.inverse(),
+            _ => shift,
+        };
+        *arms = Transform::from_matrix(Mat4::from(by) * arms.to_matrix());
+        Some((*arms, camera))
+    })();
+    *last = carried;
+}
+
 /// An entity drawn for a part of the third-person body.
 struct Drawn {
     entity: Entity,
@@ -2150,6 +2188,9 @@ pub struct PlayerBody {
     ridden: Option<nvf_play::codemod_ride::RidePose>,
     /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
     car_arms: Option<nvf_play::codemod_ride::RidePose>,
+    /// The first-person arms are posed on the seat the player rides this frame, and stay on it
+    /// when an attached camera moves ([`carry_arms_with_camera`]).
+    seat_arms: bool,
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
@@ -2718,6 +2759,15 @@ impl Plugin for PlayerBodyPlugin {
                     .before(nvf_play::combat::CombatSteps)
                     .run_if(resource_exists::<WeaponAnim>)
                     .run_if(resource_exists::<Player>),
+            )
+            .add_systems(
+                PostUpdate,
+                carry_arms_with_camera
+                    .after(CameraAttachSet)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(bevy::transform::TransformSystems::Propagate),
             )
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
@@ -5995,6 +6045,7 @@ fn drive_body(
     state.head_eye = None;
     state.ridden = None;
     state.car_arms = None;
+    state.seat_arms = false;
     state.car_view = None;
     state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
@@ -6259,6 +6310,7 @@ fn drive_body(
                 if let Some(f) = body.first.as_mut() {
                     (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
                     state.car_arms = car_ride.filter(|_| first);
+                    state.seat_arms = first;
                     for part in &mut f.weapon_parts {
                         if let Ok(mut v) = visibility.get_mut(part.entity) {
                             *v = Visibility::Hidden;
