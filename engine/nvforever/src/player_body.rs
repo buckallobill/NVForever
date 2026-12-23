@@ -2136,6 +2136,8 @@ pub struct PlayerBody {
     head_eye: Option<[f32; 3]>,
     /// The ride pose the third-person body was solved on this frame, while it is seated.
     ridden: Option<nvf_play::codemod_ride::RidePose>,
+    /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
+    car_arms: Option<nvf_play::codemod_ride::RidePose>,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
@@ -2318,6 +2320,14 @@ impl PlayerBody {
     /// (`death_cam.rs`): its root entity and the rig.
     pub fn third_rig(&self) -> Option<(Entity, crate::limbs::ActorRig)> {
         self.script_rig(false)
+    }
+
+    /// The first-person hands, while their arms were posed at a code-mod car's wheel.
+    pub(crate) fn wheel_hands(&self) -> Option<[Entity; 2]> {
+        self.car_arms?;
+        let a = &self.body.as_ref()?.first.as_ref()?.animator;
+        let hand = |name: &str| a.nodes.get(*a.skel.by_name.get(name)?).copied();
+        Some([hand("Bip01 L Hand")?, hand("Bip01 R Hand")?])
     }
 
     /// Where a player rig's root was posed this frame, before the first-person lens
@@ -2674,7 +2684,7 @@ impl Plugin for PlayerBodyPlugin {
                     .after(sync_hidden_biped_slots)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
-            .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
@@ -5949,6 +5959,7 @@ fn drive_body(
     anim.holstering = false;
     state.head_eye = None;
     state.ridden = None;
+    state.car_arms = None;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let own_body = state.first_person_body && !headless;
@@ -5962,7 +5973,12 @@ fn drive_body(
         phase2d
             .as_deref()
             .zip(vehicle_render.as_deref())
-            .and_then(|(bridge, render)| render.player_ride_pose(bridge, &global_tfs))
+            .and_then(|(bridge, render)| {
+                render.player_ride_pose(bridge, &|e| {
+                    let (_, rotation, at) = global_tfs.get(e).ok()?.to_scale_rotation_translation();
+                    Some((rotation, at))
+                })
+            })
     } else {
         None
     };
@@ -6164,6 +6180,7 @@ fn drive_body(
                 state.ridden = third.then_some(p);
             } else if let Some(f) = body.first.as_mut() {
                 (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
+                state.car_arms = car_ride.filter(|_| first);
                 for part in &mut f.weapon_parts {
                     if let Ok(mut v) = visibility.get_mut(part.entity) {
                         *v = Visibility::Hidden;
