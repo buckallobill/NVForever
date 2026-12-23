@@ -54,6 +54,8 @@ pub struct Shape<'a> {
     pub looseness: &'a [f32],
     /// Per-vertex pin transition distance, or empty for the uniform drape blend.
     pub blend_depth: &'a [f32],
+    /// Vertices that keep their own skin, whatever their looseness. Empty: none.
+    pub held: &'a [bool],
     /// The vertical axis (x, y).
     pub center: Vec2,
     /// The height (z) the chains hang from.
@@ -69,7 +71,7 @@ fn sector(v: Vec3, center: Vec2, sectors: usize) -> f32 {
 
 /// Rig `shape`; `None` when no sector reaches `min_len` below its top.
 pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
-    let Shape { points, own, own_joints, looseness, blend_depth, center, top, anchor } = shape;
+    let Shape { points, own, own_joints, looseness, blend_depth, held, center, top, anchor } = shape;
     let s = p.sectors as usize;
     let sector_of = |v| sector(v, center, s);
     let loose: Vec<f32> = points.iter().zip(looseness).enumerate().map(|(i, (v, l))| {
@@ -152,7 +154,8 @@ pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
         if chains[kb].is_none() {
             share = 1.0;
         }
-        let chain_w = if chains[ka].is_some() { w } else { 0.0 };
+        // Legwear still shaped the chains above, so the loose pieces hang as they did.
+        let chain_w = if chains[ka].is_some() && !held.get(i).copied().unwrap_or(false) { w } else { 0.0 };
         if chain_w == 0.0 {
             let mut held = [(0, 0.0); 4];
             for (slot, &weight) in held.iter_mut().zip(&own[i]) {
@@ -253,7 +256,49 @@ fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32, min_len: f3
 pub(super) struct Panel {
     pub looseness: Vec<f32>,
     pub blend_depth: Vec<f32>,
+    /// Legwear: drawn vertices of a mesh piece that is skinned to the shins.
+    pub held: Vec<bool>,
     pub top: f32,
+}
+
+/// A connected mesh piece with more than this share of its skin weight on the calves
+/// is trousers, boots or leg wrappings: it follows the skeleton. Coats and skirts hang
+/// from the pelvis and thighs.
+const LEGWEAR_SHIN_SHARE: f32 = 0.05;
+
+/// Marks every vertex of such a piece. `welded` joins coincident vertices.
+fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy) -> Vec<bool> {
+    let mut held = vec![false; welded.len()];
+    let mut seen = vec![false; welded.len()];
+    let mut members = vec![Vec::new(); welded.len()];
+    for i in (0..welded.len()).filter(|&i| used[i]) {
+        members[welded[i]].push(i);
+    }
+    for start in 0..welded.len() {
+        if seen[start] || members[start].is_empty() {
+            continue;
+        }
+        seen[start] = true;
+        let mut piece = vec![start];
+        let mut next = 0;
+        while let Some(&i) = piece.get(next) {
+            next += 1;
+            for &j in &adjacent[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    piece.push(j);
+                }
+            }
+        }
+        let vertices: Vec<usize> = piece.iter().flat_map(|&i| members[i].iter().copied()).collect();
+        let share = vertices.iter().map(|&i| weight_on(&weights[i], shin)).sum::<f32>() / vertices.len() as f32;
+        if share > LEGWEAR_SHIN_SHARE {
+            for i in vertices {
+                held[i] = true;
+            }
+        }
+    }
+    held
 }
 
 /// Find supported loose regions of the drawn triangles. Coincident render vertices
@@ -359,6 +404,12 @@ pub(super) fn classify(
             boundary[a].push(b);
             boundary[b].push(a);
         }
+    }
+    let shin = |j| legs[2..].iter().any(|l| l.slot == Some(j));
+    let held = legwear(&welded, &adjacent, weights, &used, shin);
+    let held_count = held.iter().filter(|&&h| h).count();
+    if held_count > 0 {
+        info!("cloth: {held_count} legwear vertices follow the skeleton");
     }
     let is_loose = |i: usize| loose[i] && eligible[i];
     let mut visited = vec![false; points.len()];
@@ -517,6 +568,7 @@ pub(super) fn classify(
     }
     Ok(Panel {
         blend_depth: welded.iter().map(|&i| blend_depth[i]).collect(),
+        held,
         looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { rules.near_leg_looseness } } else { 0.0 }).collect(),
         top,
     })
@@ -746,7 +798,7 @@ mod tests {
     use crate::cloth::tests::outfit as defaults;
 
     fn shape<'a>(points: &'a [Vec3], own: &'a [Vec<(u16, f32)>], own_joints: usize, looseness: &'a [f32]) -> Shape<'a> {
-        Shape { points, own, own_joints, looseness, blend_depth: &[], center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
+        Shape { points, own, own_joints, looseness, blend_depth: &[], held: &[], center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
     }
 
     /// A cylindrical drape: 16 vertices around, every unit from z 10 down to z -10.
@@ -954,6 +1006,7 @@ mod tests {
             own_joints: 6,
             looseness: &panel.looseness,
             blend_depth: &panel.blend_depth,
+            held: &panel.held,
             center: Vec2::ZERO,
             top: panel.top,
             anchor: Affine3A::IDENTITY,
@@ -984,6 +1037,7 @@ mod tests {
             own_joints: 5,
             looseness: &loose,
             blend_depth: &[],
+            held: &[],
             center: Vec2::ZERO,
             top: 40.0 - defaults().rules.hip_margin,
             anchor,
@@ -1010,6 +1064,16 @@ mod tests {
         let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), &defaults()).unwrap();
         assert_eq!(panel.top, 31.0);
         assert_eq!(&panel.looseness[..4], &[0.0; 4]);
+    }
+
+    #[test]
+    fn a_piece_skinned_to_the_shins_is_legwear() {
+        // Two separate triangles: one on a thigh, one with a corner on a calf.
+        let welded = [0, 1, 2, 3, 4, 5];
+        let adjacent = vec![vec![1, 2], vec![0, 2], vec![0, 1], vec![4, 5], vec![3, 5], vec![3, 4]];
+        let weights = vec![vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)], vec![(1, 1.0)]];
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3);
+        assert_eq!(held, [false, false, false, true, true, true]);
     }
 
     #[test]
