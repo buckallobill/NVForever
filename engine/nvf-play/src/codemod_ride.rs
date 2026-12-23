@@ -6479,6 +6479,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bike_is_drawn_between_its_last_two_steps() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.init_resource::<RideToggle>();
+        let mut time = Time::<Fixed>::from_duration(std::time::Duration::from_millis(10));
+        time.accumulate_overstep(std::time::Duration::from_millis(5));
+        world.insert_resource(time);
+        let root = world
+            .spawn((
+                Transform::default(),
+                RideMesh {
+                    rider: Entity::PLACEHOLDER,
+                    seat_rear: None,
+                    steer: None,
+                    grip_l: None,
+                    grip_r: None,
+                    peg_l: None,
+                    peg_r: None,
+                    wheel_f: None,
+                    wheel_r: None,
+                    display_name: None,
+                    stand: None,
+                },
+            ))
+            .id();
+        let x = |world: &World| world.get::<Transform>(root).unwrap().translation.x;
+        let draw = |world: &mut World| world.run_system_once(draw_between_steps).unwrap();
+        let step = |world: &mut World, moved: f32| {
+            world.run_system_once(restore_step_pose).unwrap();
+            world.get_mut::<Transform>(root).unwrap().translation.x += moved;
+            world.run_system_once(keep_step_pose).unwrap();
+        };
+        draw(&mut world);
+
+        step(&mut world, 2.0);
+        draw(&mut world);
+        assert_eq!(x(&world), 1.0, "halfway between the last two steps");
+
+        step(&mut world, 2.0);
+        assert_eq!(x(&world), 4.0, "the step moved on from its own transform");
+
+        step(&mut world, 1.0);
+        step(&mut world, 1.0);
+        draw(&mut world);
+        assert_eq!(x(&world), 5.5, "two steps in a frame blend the last one");
+
+        step(&mut world, 20.0);
+        draw(&mut world);
+        assert_eq!(x(&world), 26.0, "a teleport is not blended");
+
+        world.get_mut::<Transform>(root).unwrap().translation.x = 3.0;
+        draw(&mut world);
+        assert_eq!(x(&world), 3.0, "a move made outside the steps stays");
+    }
+
+    #[test]
     fn stock_ride_feel_preserves_springs_flight_and_grip() {
         let mut s = Suspension::default();
         assert_eq!(s.feel, RideFeel {
