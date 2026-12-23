@@ -173,7 +173,15 @@ struct Travel {
     left: f32,
     /// Which of the seat's own exits, as they were on leaving, the body takes, and whether it
     /// was seen there.
-    out: Option<(Arc<Vec<SeatExit>>, usize, bool)>,
+    out: Option<Out>,
+}
+
+type Out = (Arc<Vec<SeatExit>>, usize, bool);
+
+/// The way out a mod gave the exit taken.
+fn way_by((exits, at, _): &Out) -> Option<(&SeatMotion, &[BodyKey])> {
+    let exit = exits.get(*at)?;
+    Some((exit.motion.as_ref()?, &exit.body))
 }
 
 /// The exit whose place `body` is at, across the ground.
@@ -195,9 +203,7 @@ const EXIT_LATE: f32 = 0.2;
 impl Travel {
     /// The way out a mod gave the exit taken.
     fn way_out(&self) -> Option<(&SeatMotion, &[BodyKey])> {
-        let (exits, at, _) = self.out.as_ref()?;
-        let exit = exits.get(*at)?;
-        Some((exit.motion.as_ref()?, &exit.body))
+        way_by(self.out.as_ref()?)
     }
 
     /// No exit was free, so the body stands at one of the usual places: none of the ways fits.
@@ -650,7 +656,8 @@ pub(crate) fn draw(
                         active.from = old.pose.clone();
                     }
                     {
-                        let keyed = active.way_out()
+                        let out = active.out.clone();
+                        let keyed = out.as_ref().and_then(way_by)
                             .or_else(|| keyed_for(active.seat, active.entering).map(|m| (&**m, &[][..])))
                             .filter(|_| !active.settling);
                         let bone = |name: &str| if peer == local {

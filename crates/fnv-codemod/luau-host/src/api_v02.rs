@@ -3729,11 +3729,11 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         lib.set("set_seat_exits", lua.create_function(|lua, (v, seat, list): (Value, u8, Option<Table>)| {
             use vehicle_motion::{BodyKey, SeatExit};
             let mut exits = Vec::new();
-            for e in list.into_iter().flat_map(|l| l.sequence_values::<Table>()) {
-                let e = e?;
+            let list = list.map_or(Ok(Vec::new()), |l| l.sequence_values::<Table>().collect::<Result<Vec<_>>>())?;
+            for e in list {
                 let mut body = Vec::new();
-                for k in e.get::<Option<Table>>("body")?.into_iter().flat_map(|b| b.sequence_values::<Table>()) {
-                    let k = k?;
+                let keys: Option<Table> = e.get("body")?;
+                for k in keys.map_or(Ok(Vec::new()), |b| b.sequence_values::<Table>().collect::<Result<Vec<_>>>())? {
                     body.push(BodyKey {
                         time: k.get("time")?,
                         front: parse_vec3(&k.get("front")?, "front")?,

@@ -676,6 +676,8 @@ struct Mount {
     chase: Option<Chase>,
     steering: Option<(Entity, Quat)>,
     angle: f32,
+    bar_angle: f32,
+    bar_rate: f32,
     wheels: [Option<(Entity, Transform)>; 2],
     suspension: Suspension,
     assist: DriveAssist,
@@ -763,6 +765,8 @@ struct RemoteBike {
     age: f32,
     speed: f32,
     steering: f32,
+    bar_angle: f32,
+    bar_rate: f32,
     slip: f32,
     burnout: Burnout,
     bank: Bank,
@@ -1624,7 +1628,7 @@ impl RideToggle {
         let wheels = std::mem::take(&mut parked.wheels);
         let stand = (lean != 0.0).then(|| Settle::new(lean));
         let generation = self.new_generation();
-        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, stand, bars, wheels, ..default() });
+        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, bar_angle: steering, stand, bars, wheels, ..default() });
         true
     }
 
@@ -1679,10 +1683,10 @@ impl RideToggle {
     /// How far the bars of `root` are turned, radians, positive to the left, whoever rides it.
     pub fn bars_turn(&self, root: Entity) -> f32 {
         if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
-            return m.angle;
+            return m.bar_angle;
         }
         if let Some(r) = self.remote_bikes.get(&root) {
-            return r.steering;
+            return r.bar_angle;
         }
         self.parked.get(&root).map_or(0.0, Suspension::bars_turn)
     }
@@ -3118,11 +3122,22 @@ const MAX_STEER_ANGLE: f32 = 25.0_f32.to_radians();
 // [design] Reduce lock smoothly as the chassis takes over.
 const FAST_LOCK: f32 = 4_f32.to_radians();
 const BAR_SPEED: f32 = 300.0;
+const BAR_EASE: f32 = 16.0;
 
 fn steer_angle(angle: f32, input: f32, speed: f32, dt: f32) -> f32 {
     let step = 6.0 * dt;
     let lock = MAX_STEER_ANGLE + (FAST_LOCK - MAX_STEER_ANGLE) * (speed.abs() / BAR_SPEED).min(1.0);
     angle + (input.clamp(-1.0, 1.0) * lock - angle).clamp(-step, step)
+}
+
+/// The drawn bars follow [`steer_angle`] softly, so they do not snap to the lock: critically
+/// damped, a full turn takes about 0.3 s. Handling keeps the quicker angle.
+fn ease_bars(shown: &mut f32, rate: &mut f32, target: f32, dt: f32) {
+    let decay = (-BAR_EASE * dt).exp();
+    let error = *shown - target;
+    let change = (*rate + BAR_EASE * error) * dt;
+    *rate = (*rate - BAR_EASE * change) * decay;
+    *shown = (target + (error + change) * decay).clamp(-MAX_STEER_ANGLE, MAX_STEER_ANGLE);
 }
 
 const MAX_GRADE_ANGLE: f32 = 50_f32.to_radians();
@@ -3239,6 +3254,7 @@ fn step_parked(
                 (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2)
             };
             let mut heading = yaw + turn * dt;
+            ease_bars(&mut r.bar_angle, &mut r.bar_rate, r.steering, dt);
             if r.bars.is_none() {
                 if let Some((node, rest)) = mesh.steer.and_then(|node| Some((node, *bars.get(node).ok()?))) {
                     r.bars = Some((node, rest.rotation));
@@ -3250,7 +3266,7 @@ fn step_parked(
             }
             if let Some((node, rest)) = r.bars {
                 if let Ok(mut bar) = bars.get_mut(node) {
-                    bar.rotation = rest * Quat::from_rotation_y(r.steering);
+                    bar.rotation = rest * Quat::from_rotation_y(r.bar_angle);
                 }
             }
             for (wheel, (node, name)) in r.wheels.iter_mut()
@@ -6613,13 +6629,14 @@ fn drive(
                 m.controls.steer
             };
             m.angle = steer_angle(m.angle, steer_visual, m.speed, dt);
+            ease_bars(&mut m.bar_angle, &mut m.bar_rate, m.angle, dt);
             if let Some((node, rest)) = m.steering {
                 if let Ok(mut tf) = bars.get_mut(node) {
-                    if m.angle != 0.0 {
+                    if m.bar_angle != 0.0 {
                         static ON: std::sync::Once = std::sync::Once::new();
                         ON.call_once(|| info!("mod ride: steering bars on"));
                     }
-                    tf.rotation = rest * Quat::from_rotation_y(m.angle);
+                    tf.rotation = rest * Quat::from_rotation_y(m.bar_angle);
                 }
             }
             // The body sinks into its give; the wheels above stay where they were.
@@ -7100,7 +7117,7 @@ impl Rider<'_, '_> {
                 settle: Some(Settle::new(lean)),
                 bars: m
                     .steering
-                    .map(|(node, rest)| (node, rest * Quat::from_rotation_y(m.angle), rest)),
+                    .map(|(node, rest)| (node, rest * Quat::from_rotation_y(m.bar_angle), rest)),
                 ..default()
             },
         );
@@ -7269,6 +7286,8 @@ impl DoorPlacement<'_, '_> {
             m.stop = default();
             m.assist = default();
             m.angle = 0.;
+            m.bar_angle = 0.;
+            m.bar_rate = 0.;
             m.wheel_speed = [0.; 2];
             m.yaw_rate = 0.;
             m.pitch_rate = 0.;
@@ -7655,6 +7674,8 @@ fn mount(
         look_stale: false,
         previous_weapon: rider.view.weapon_out,
         angle: 0.0,
+        bar_angle: 0.0,
+        bar_rate: 0.0,
         wheels,
         assist: default(),
         flight_yaw: None,
@@ -9628,6 +9649,22 @@ mod tests {
         assert_eq!(steer_angle(0.0, -2.0, 0.0, 1.0), -MAX_STEER_ANGLE);
         assert_eq!(steer_angle(step, 0.0, 0.0, 0.05), 0.0);
         assert!((steer_angle(0.0, 1.0, MAX_SPEED, 1.0) - FAST_LOCK).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drawn_bars_start_softly_and_do_not_swing_past() {
+        let (mut shown, mut rate) = (0.0, 0.0);
+        let mut run = |seconds: f32, target: f32| {
+            for _ in 0..(seconds * 60.0).round() as usize {
+                ease_bars(&mut shown, &mut rate, target, 1.0 / 60.0);
+                assert!((0.0..=MAX_STEER_ANGLE).contains(&shown), "{shown}");
+            }
+            shown
+        };
+        assert!(run(1.0 / 60.0, MAX_STEER_ANGLE) < 0.05 * MAX_STEER_ANGLE);
+        assert!(run(0.3, MAX_STEER_ANGLE) > 0.9 * MAX_STEER_ANGLE);
+        assert!((run(1.0, MAX_STEER_ANGLE) - MAX_STEER_ANGLE).abs() < 1e-4);
+        assert!(run(1.0, 0.0) < 1e-4);
     }
 
     #[test]
