@@ -2315,7 +2315,7 @@ impl PhysState {
             return false;
         }
         // The model it is drawn with: a missing mod-combination model leaves the plain one (#6087).
-        let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
+        let original = dropped::drawn_source(&ctx.sim.world, s.base);
         let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
         let Some(path) = dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, mods) else {
             *counts.entry("created_no_model").or_default() += 1;
@@ -2326,7 +2326,13 @@ impl PhysState {
             return false;
         };
         let mut times = LoadTimes::default();
-        let read = self.models.objects(data, &path, &mut times);
+        let mut read = self.models.objects(data, &path, &mut times);
+        // A code mod's own model without collision falls as the item it was cloned from.
+        if original != s.base && !read.as_ref().is_ok_and(|o| !o.is_empty()) && dropped::own_model(&ctx.sim.world, s.base).is_some() {
+            if let Some(source) = dropped::model_path(ctx.d, original, 0) {
+                read = self.models.objects(data, &source, &mut times);
+            }
+        }
         self.stats.times.add(&times);
         let objects = match read {
             Ok(o) if !o.is_empty() => o,

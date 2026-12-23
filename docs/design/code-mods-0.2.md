@@ -436,6 +436,11 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
+  - A defined weapon has its own entry in the renderer's weapon table, copied from its
+    `clone-from`: stance, grip, holster place and clips for the player, NPCs and other
+    players. Its `model` replaces the cloned one in the hand, on the hip and on the ground
+    (`engine/nvforever/src/codemod_weapons.rs`); a `.glb` is turned into a `.nif` in memory
+    (`codemod_weapon_model.rs`) and served to the ordinary loaders by `fnv_vfs::Vfs::provide`.
   - `define-perk` currently registers metadata only; playable perk effects, requirements,
     icons, localized text, applied-perk ID migration, and co-op integration remain open
     under #6540. It must not be described as a working playable perk.

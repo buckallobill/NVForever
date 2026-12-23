@@ -33,6 +33,7 @@ mod bindings {
             import nvforever:api/radio-audio@0.4.0;
             import nvforever:api/balance-game@0.4.0;
             import nvforever:api/coop-players@0.4.0;
+            import nvforever:api/item-looks@0.4.0;
             import nvforever:api/movement-control@0.4.0;
             import nvforever:api/rig-chains@0.4.0;
             import nvforever:api/surface@0.4.0;
@@ -106,6 +107,7 @@ mod bindings {
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/balance-game@0.4.0": nvforever_codemod::v04::balance_game,
             "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
+            "nvforever:api/item-looks@0.4.0": nvforever_codemod::v04::item_looks,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,

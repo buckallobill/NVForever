@@ -29,6 +29,7 @@ checks.
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
 | `world.destruct` | `world-destruct` | Destructible props, glTF fracture stages, Rapier debris, collision/navmesh breach |
@@ -124,6 +125,31 @@ call `balance_stop()` when done. See `examples/codemods/balance-ring`.
 this world, for calls that take a reference (bone positions, ropes, effects).
 `coop_net.friendly_fire()` is whether the host lets players hurt each other
 (true outside co-op). See `examples/codemods/coop-players`.
+
+## Item looks (`item-looks`, `content.define`)
+
+These two calls extend `content.define_weapon`, whose `clone_from` and `model` say how the weapon
+is held and drawn. They are an interface of their own because the `weapon-def` record of
+API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-visibility` hides the
+player's whole body, and `put-weapon-away` holsters.
+
+- `set-item-icon(item, icon)` gives an item this mod defined a picture for the
+  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
+  it is the `icon` of `content.define_weapon`.
+- `set-held-shown(actor, weapon, shown)` hides or shows the model of a weapon
+  this mod defined while `actor` holds it, in the hand and on the hip. In Luau
+  `content.set_held_shown(actor, weapon, shown)`. Use it while the mod draws the
+  weapon itself, such as a thrown one in the air. The actor keeps its stance.
+  - The player (`0x14`) needs only `content.define`; any other actor also needs
+    `game.write`.
+  - Another weapon the actor takes is never hidden. Hiding ends when the actor
+    puts the weapon away for another, and when the mod ends. A weapon may be
+    hidden up to 2 seconds before it reaches the hand.
+  - It changes only what this machine draws. In co-op each player's own copy of
+    the mod hides it there.
+
+What a weapon looks like in the first place is under
+[Weapons](README.md#weapons).
 
 ## Surfaces (`surface`, `render.material`)
 

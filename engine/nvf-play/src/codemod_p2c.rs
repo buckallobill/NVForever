@@ -16,7 +16,7 @@ use fnv_codemod::phase2c::{
 };
 use fnv_codemod::ScopeEvent;
 use fnv_save::{RuntimeFormBinding, RuntimeFormsSection};
-use fnv_sim::forms::{BaseData, BaseForm, Entry, Item, ItemKind, LeveledEntry};
+use fnv_sim::forms::{BaseData, BaseForm, Entry, Item, ItemKind, LeveledEntry, RuntimeLook};
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,6 +38,34 @@ pub struct FormModelSwap {
     pub mod_id: String,
     pub model_asset: String,
 }
+
+/// A code mod's item as it asked to be drawn, for `nvforever`'s `codemod_weapons.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefinedLook {
+    pub form_id: u32,
+    pub mod_id: String,
+    pub key: String,
+    /// A weapon: it gets an entry of its own in the renderer's weapon table.
+    pub weapon: bool,
+    pub clone_from: Option<u32>,
+    /// `assets/...` of the mod, `meshes\...` of the game, or `procedural:...`.
+    pub model: Option<String>,
+    /// `assets/*.png` or `assets/*.dds` of the mod.
+    pub icon: Option<String>,
+}
+
+/// The files the renderer found for a [`DefinedLook`]; without one the item looks as what
+/// it was cloned from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedLook {
+    /// The own model as an archive path.
+    pub model: Option<String>,
+    /// The own picture, as a path under `textures\`.
+    pub icon: Option<String>,
+}
+
+/// Most (actor, weapon) pairs `set-held-shown` hides at a time [design].
+const MAX_HELD_HIDDEN: usize = 1024;
 
 /// Active custom `[E]` activator prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +292,14 @@ struct Phase2cState {
     /// Pending & active `say-line` voice playback + jaw lip-sync state.
     pending_voice: Vec<CodemodVoiceRequest>,
     active_voices: BTreeMap<u32, ActiveCodemodVoice>,
+    /// Own pictures of runtime items (`item-looks.set-item-icon`), by form.
+    item_icons: BTreeMap<u32, String>,
+    /// Counts the changes of what [`Phase2cBridge::defined_looks`] gives.
+    looks_epoch: u64,
+    /// The files found for them, as the renderer told.
+    resolved_looks: BTreeMap<u32, ResolvedLook>,
+    /// (actor, weapon) whose held model a mod hides (`item-looks.set-held-shown`).
+    held_hidden: BTreeSet<(u32, u32)>,
     /// Visual generation counter so `codemod_content.rs` knows when visuals/swaps changed.
     visual_epoch: u64,
 }
@@ -356,6 +392,22 @@ impl Phase2cState {
         }
     }
 
+    /// The runtime form `form_id` goes, and all that was said of it.
+    fn drop_runtime_form(&mut self, form_id: u32) {
+        self.runtime_forms.remove(&form_id);
+        self.removed_forms.insert(form_id);
+        self.dirty_forms.remove(&form_id);
+        self.item_icons.remove(&form_id);
+        self.resolved_looks.remove(&form_id);
+        self.held_hidden.retain(|&(_, weapon)| weapon != form_id);
+        self.looks_epoch = self.looks_epoch.wrapping_add(1);
+    }
+
+    /// Whether `owner` defined the runtime form `form_id` and still has it.
+    fn owns_form(&self, owner: &OwnerScope, form_id: u32) -> bool {
+        self.runtime_forms.get(&form_id).is_some_and(|r| &r.owner == owner)
+    }
+
     fn retire_owner(&mut self, owner: &OwnerScope) {
         // Retire runtime forms.
         let retired_forms: Vec<u32> = self
@@ -365,9 +417,7 @@ impl Phase2cState {
             .map(|(&id, _)| id)
             .collect();
         for id in retired_forms {
-            self.runtime_forms.remove(&id);
-            self.removed_forms.insert(id);
-            self.dirty_forms.remove(&id);
+            self.drop_runtime_form(id);
         }
         // Retire AI orders BEFORE clearing `bridge_to_world` so live world IDs resolve accurately.
         let retired_ai: Vec<u32> = self
@@ -494,9 +544,7 @@ impl Phase2cState {
             .find(|(_, r)| &r.owner == owner && r.token == token)
             .map(|(id, _)| id)
         {
-            self.runtime_forms.remove(&form_id);
-            self.removed_forms.insert(form_id);
-            self.dirty_forms.remove(&form_id);
+            self.drop_runtime_form(form_id);
         }
         // World ref handle.
         if let Some(&ref_id) = self
@@ -583,6 +631,7 @@ impl Phase2cBridge {
         st.custom_activate_events.clear();
         st.pending_voice.clear();
         st.active_voices.clear();
+        st.held_hidden.clear();
         st.visual_epoch = st.visual_epoch.wrapping_add(1);
     }
 
@@ -661,6 +710,66 @@ impl Phase2cBridge {
     /// Current visual epoch (increments whenever runtime visuals or `.glb` model swaps change).
     pub fn visual_epoch(&self) -> u64 {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).visual_epoch
+    }
+
+    /// The looks the mods asked for their weapons and pictured items, with their count of
+    /// changes; `None` while that is still `seen`.
+    pub fn defined_looks(&self, seen: Option<u64>) -> Option<(u64, Vec<DefinedLook>)> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen == Some(st.looks_epoch) {
+            return None;
+        }
+        let looks = st
+            .runtime_forms
+            .iter()
+            .filter_map(|(&form_id, r)| {
+                let icon = st.item_icons.get(&form_id).cloned();
+                let model = match &r.spec {
+                    RuntimeFormSpec::Weapon(w) => w.model.clone(),
+                    _ if icon.is_none() => return None,
+                    _ => None,
+                };
+                Some(DefinedLook {
+                    form_id,
+                    mod_id: r.owner.mod_id.to_string(),
+                    key: r.spec.key().to_string(),
+                    weapon: matches!(r.spec, RuntimeFormSpec::Weapon(_)),
+                    clone_from: r.spec.clone_from(),
+                    model,
+                    icon,
+                })
+            })
+            .collect();
+        Some((st.looks_epoch, looks))
+    }
+
+    /// The files the renderer found for [`Self::defined_looks`]; the items whose files
+    /// changed are written again.
+    pub fn set_resolved_looks(&self, looks: BTreeMap<u32, ResolvedLook>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed: Vec<u32> = looks
+            .keys()
+            .chain(st.resolved_looks.keys())
+            .filter(|id| looks.get(*id) != st.resolved_looks.get(*id) && st.runtime_forms.contains_key(*id))
+            .copied()
+            .collect();
+        st.dirty_forms.extend(changed);
+        st.resolved_looks = looks;
+    }
+
+    /// The files the renderer found for the item `form_id`.
+    pub fn resolved_look(&self, form_id: u32) -> Option<ResolvedLook> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).resolved_looks.get(&form_id).cloned()
+    }
+
+    /// The (actor, weapon) pairs whose held model a mod hides.
+    pub fn held_hidden(&self) -> BTreeSet<(u32, u32)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).held_hidden.clone()
+    }
+
+    /// `actor` no longer holds `weapon`: held again later, it is shown.
+    pub fn show_held_again(&self, actor: u32, weapon: u32) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).held_hidden.remove(&(actor, weapon));
     }
 
     /// Snapshot of active layered `.glb`/`.gltf`/`.nif` model swaps (`base_form_id -> FormModelSwap`).
@@ -1101,6 +1210,26 @@ impl Phase2cHost for Phase2cBridge {
                         );
                         st.removed_forms.remove(form_id);
                         st.dirty_forms.insert(*form_id);
+                        st.item_icons.remove(form_id);
+                        st.held_hidden.retain(|(_, weapon)| weapon != form_id);
+                        st.looks_epoch = st.looks_epoch.wrapping_add(1);
+                    }
+                    Phase2cCommand::SetItemIcon { owner, item, icon } => {
+                        if st.owns_form(owner, *item) {
+                            match icon {
+                                Some(path) => st.item_icons.insert(*item, path.clone()),
+                                None => st.item_icons.remove(item),
+                            };
+                            st.looks_epoch = st.looks_epoch.wrapping_add(1);
+                        }
+                    }
+                    Phase2cCommand::SetHeldShown { owner, actor, weapon, shown } => {
+                        let actor = st.bridge_to_world.get(actor).copied().unwrap_or(*actor);
+                        if *shown {
+                            st.held_hidden.remove(&(actor, *weapon));
+                        } else if st.owns_form(owner, *weapon) && st.held_hidden.len() < MAX_HELD_HIDDEN {
+                            st.held_hidden.insert((actor, *weapon));
+                        }
                     }
                     Phase2cCommand::SpawnWorldRef {
                         owner,
@@ -1620,7 +1749,7 @@ pub(crate) fn sync_phase2c_world(
     // 1. Apply dirty / removed forms and leveled injections into FormStore, GameData, CombatForms.
     let (dirty_forms, removed_forms, leveled_add, leveled_remove, spawns, despawns, voices) = {
         let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let dirty: Vec<(u32, Option<RuntimeFormSpec>, Vec<FormLayerEntry>)> = std::mem::take(&mut st.dirty_forms)
+        let dirty: Vec<(u32, Option<RuntimeFormSpec>, Vec<FormLayerEntry>, ResolvedLook)> = std::mem::take(&mut st.dirty_forms)
             .into_iter()
             .map(|id| {
                 let spec = st.runtime_forms.get(&id).map(|r| r.spec.clone());
@@ -1633,7 +1762,7 @@ pub(crate) fn sync_phase2c_world(
                         b.name.as_str(),
                     ))
                 });
-                (id, spec, layers)
+                (id, spec, layers, st.resolved_looks.get(&id).cloned().unwrap_or_default())
             })
             .collect();
         let removed: Vec<u32> = std::mem::take(&mut st.removed_forms).into_iter().collect();
@@ -1663,7 +1792,7 @@ pub(crate) fn sync_phase2c_world(
         }
     }
 
-    for (id, spec_opt, layers) in dirty_forms {
+    for (id, spec_opt, layers, look) in dirty_forms {
         let fid = FormId(id);
         // Build or clone BaseForm for `FormStore`.
         let mut base = if let Some(ref spec) = spec_opt {
@@ -1673,6 +1802,9 @@ pub(crate) fn sync_phase2c_world(
         } else {
             continue;
         };
+        if let (Some(icon), BaseData::Item(item)) = (&look.icon, &mut base.data) {
+            item.icon = Some(icon.clone());
+        }
         // Fold layered patches onto BaseForm (name, value, weight).
         for layer in &layers {
             if let Some(ref name) = layer.patch.name {
@@ -1699,6 +1831,10 @@ pub(crate) fn sync_phase2c_world(
             _ => Vec::new(),
         };
         sim.forms.upsert_runtime_base_with_items(base, items);
+        if let Some(RuntimeFormSpec::Weapon(w)) = &spec_opt {
+            // On the ground it is drawn as the weapon it was cloned from, or by its own model.
+            sim.forms.set_runtime_look(fid, Some(RuntimeLook { source: w.clone_from.map(FormId), model: look.model }));
+        }
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
         if let Some(ref rt) = script.rt {
@@ -3021,6 +3157,96 @@ mod tests {
         let plugins = crate::save::plugin_list(&world.resource::<crate::PlayWorld>().0);
         let (_header, body, _) = crate::save::read_for_load(&path, &plugins).unwrap();
         body
+    }
+
+    fn define_weapon(bridge: &Phase2cBridge, owner: &OwnerScope, key: &str, model: Option<&str>) -> u32 {
+        use fnv_codemod::phase2c::WeaponDef;
+        let form_id = bridge.allocate_runtime_form(&owner.mod_id.to_string(), key, RuntimeFormKind::Weapon).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: owner.clone(),
+            token: HandleToken::new(u64::from(form_id)).unwrap(),
+            form_id,
+            spec: RuntimeFormSpec::Weapon(WeaponDef {
+                key: key.into(), clone_from: Some(0x503), name: "Coil".into(), model: model.map(str::to_owned),
+                damage: None, fire_rate: None, spread: None, clip_size: None, ammo: None, value: Some(5), weight: Some(1.0),
+            }),
+        })]);
+        form_id
+    }
+
+    #[test]
+    fn a_weapons_look_is_told_once_and_belongs_to_its_mod() {
+        let bridge = Phase2cBridge::default();
+        let (owner, other) = (test_owner("tools", 1), test_owner("other", 1));
+        let coil = define_weapon(&bridge, &owner, "coil", Some("assets/coil.glb"));
+        let (epoch, looks) = bridge.defined_looks(None).unwrap();
+        assert_eq!(looks, [DefinedLook { form_id: coil, mod_id: "tools".into(), key: "coil".into(), weapon: true, clone_from: Some(0x503), model: Some("assets/coil.glb".into()), icon: None }]);
+        assert!(bridge.defined_looks(Some(epoch)).is_none());
+
+        let icon = |owner: &OwnerScope, icon: Option<&str>| bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetItemIcon { owner: owner.clone(), item: coil, icon: icon.map(str::to_owned) })]);
+        icon(&other, Some("assets/no.png"));
+        assert!(bridge.defined_looks(Some(epoch)).is_none(), "another mod's item");
+        icon(&owner, Some("assets/coil.png"));
+        let (epoch, looks) = bridge.defined_looks(Some(epoch)).unwrap();
+        assert_eq!(looks[0].icon.as_deref(), Some("assets/coil.png"));
+
+        let held = |owner: &OwnerScope, shown: bool| bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetHeldShown { owner: owner.clone(), actor: 0x14, weapon: coil, shown })]);
+        held(&other, false);
+        assert!(bridge.held_hidden().is_empty(), "another mod's weapon");
+        held(&owner, false);
+        assert_eq!(bridge.held_hidden(), BTreeSet::from([(0x14, coil)]));
+        held(&owner, true);
+        assert!(bridge.held_hidden().is_empty());
+        held(&owner, false);
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
+        assert!(bridge.held_hidden().is_empty(), "undone with the mod");
+        assert!(bridge.defined_looks(Some(epoch)).unwrap().1.is_empty());
+    }
+
+    /// A save with such a weapon carried and equipped loads without the mod: the weapon is
+    /// gone, everything else stays.
+    #[test]
+    fn a_save_with_a_mods_weapon_in_the_hand_loads_without_the_mod() {
+        use bevy::ecs::system::RunSystemOnce;
+        const PLAYER: FormId = FormId::PLAYER_REF;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let coil = FormId(define_weapon(&bridge, &test_owner("tools", 1), "coil", Some("assets/coil.glb")));
+        let own = r"meshes\codemod\provided\a.nif";
+        bridge.set_resolved_looks(BTreeMap::from([(coil.0, ResolvedLook { model: Some(own.into()), icon: Some(r"codemod\provided\a.dds".into()) })]));
+        world.run_system_once(sync_phase2c_world).unwrap();
+        {
+            let mut sim = world.resource_mut::<crate::sim::SimState>();
+            let look = sim.forms.runtime_look(coil).unwrap();
+            assert_eq!((look.source, look.model.as_deref()), (Some(FormId(0x503)), Some(own)));
+            let form = sim.forms.get(coil).unwrap();
+            let BaseData::Item(item) = &form.data else { panic!("not an item") };
+            assert_eq!(item.icon.as_deref(), Some(r"codemod\provided\a.dds"));
+            let state = sim.world.get(PLAYER).unwrap();
+            let inventory = state.inventory.get_or_insert_with(Default::default);
+            inventory.add(FormId(0x500), 1);
+            inventory.add(coil, 1);
+            inventory.set_equipped(coil);
+        }
+        let body = save_and_read_body(&mut world, "with-the-weapon");
+        let section = body.runtime_forms_v1.clone().unwrap();
+        assert_eq!(section.bindings.len(), 1);
+
+        // What `script.rs` does with a save whose mod is not there.
+        let clean_bridge = Phase2cBridge::default();
+        let mut clean = build_actor_play_world(dir.path(), &clean_bridge);
+        let (rebind, gone) = clean_bridge.plan_runtime_forms_restore(&section, &BTreeSet::new());
+        assert!(rebind.is_empty() && gone == BTreeSet::from([coil.0]));
+        let mut saved = serde_json::to_value(&body.game).unwrap();
+        fnv_save::rebind_runtime_forms_json(&mut saved, &rebind, &gone);
+        clean.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
+            let mut script = world.resource_mut::<crate::script::ScriptState>();
+            script.rt.as_mut().unwrap().restore_save(&mut sim, serde_json::from_value(saved).unwrap()).unwrap();
+            let inventory = sim.world.inspect_inventory(PLAYER).unwrap();
+            assert_eq!((inventory.count(FormId(0x500)), inventory.count(coil)), (1, 0));
+            assert!(!sim.world.equipment(PLAYER).unwrap().contains(&coil));
+        });
     }
 
     #[test]

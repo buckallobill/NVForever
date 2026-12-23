@@ -2682,6 +2682,7 @@ fn evaluate_air_landing(
     AirLanding {
         clean,
         wheels_first,
+        nose_up,
         pitch_err,
         lean_err,
         yaw_err,

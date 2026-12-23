@@ -2230,6 +2230,9 @@ pub struct PlayerBody {
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
     motion: Motion,
+    /// The weapon whose model a code mod hides while the player holds it
+    /// (`codemod_weapons::hide_held`).
+    pub(crate) unseen_weapon: Option<FormId>,
     /// Why the body could not be built (reported once).
     failed: Option<String>,
     /// This frame's first-person view takes the turn of the script nodes above the camera
@@ -7605,6 +7608,7 @@ fn drive_body(
 
     // The weapon nodes' parents, and the weapon parts the clips show or hide (a part
     // no playing clip speaks for stays as it was).
+    let unseen = m.weapon.is_some() && m.weapon == state.unseen_weapon;
     for rig in std::iter::once(&mut body.third).chain(body.first.as_mut()) {
         for p in &mut rig.weapon_parts {
             for (tag, on) in &mut p.tags {
@@ -7612,7 +7616,7 @@ fn drive_body(
                     *on = v;
                 }
             }
-            let shown = !p.never && p.tags.iter().all(|(_, on)| *on);
+            let shown = !unseen && !p.never && p.tags.iter().all(|(_, on)| *on);
             if p.shown != Some(shown) {
                 if let Ok(mut v) = visibility.get_mut(p.entity) {
                     *v = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -9551,6 +9555,47 @@ mod tests {
         let body2 = app.world().resource::<PlayerBody>().body.as_ref().unwrap();
         assert_eq!(body2.third.root, after_root);
         assert_eq!(body2.third.weapon_model, Some(after_weapon));
+    }
+
+    /// A weapon a code mod defined is held by the player as the one it was cloned from, by
+    /// its own model where it has one, and hidden only while it is held.
+    #[test]
+    fn a_mods_weapon_is_held_as_the_one_it_was_cloned_from() {
+        use crate::codemod_weapons::tests::{define, package, with_baton, BATON};
+        use fnv_sim::Inventory;
+        let (mut app, _files) = player_refresh_fixture();
+        with_baton(&mut app.world_mut().resource_mut::<ActorWorld>());
+        let bridge = nvf_play::codemod_p2c::Phase2cBridge::default();
+        let (_package, assets) = package();
+        app.insert_resource(bridge.clone()).insert_resource(assets).init_resource::<Time>();
+        app.add_systems(Update, (crate::codemod_weapons::draw_defined.before(ensure_body), crate::codemod_weapons::hide_held.after(ensure_body)));
+        let rifle = define(&bridge, "rifle", Some(crate::outfits::tests::WEAPON), None);
+        let baton = define(&bridge, "baton", Some(BATON), None);
+        let coil = define(&bridge, "coil", Some(BATON), Some("assets/coil.glb"));
+        let hold = |app: &mut App, weapon: FormId| {
+            let mut inv = Inventory::new();
+            inv.add(weapon, 1);
+            inv.set_equipped(weapon);
+            app.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().inventory = Some(inv);
+            app.update();
+            let body = app.world().resource::<PlayerBody>();
+            assert_eq!(body.motion.weapon, Some(weapon));
+            assert!(body.body.as_ref().unwrap().third.weapon_model.is_some());
+            (body.motion.prefix, body.motion.weapon_models.clone().map(Option::unwrap))
+        };
+        let (prefix, models) = hold(&mut app, baton);
+        assert_eq!((prefix, models), ("1hm", ["weapon.nif".to_string(), "weapon.nif".to_string()]));
+        assert_eq!(hold(&mut app, rifle).0, "2hr");
+        let (prefix, models) = hold(&mut app, coil);
+        assert_eq!(prefix, "1hm");
+        assert!(models.iter().all(|m| m.starts_with(r"meshes\codemod\provided\")), "{models:?}");
+
+        crate::codemod_weapons::tests::hide(&bridge, FormId::PLAYER_REF.0, coil);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerBody>().unseen_weapon, Some(coil));
+        hold(&mut app, rifle);
+        assert_eq!(app.world().resource::<PlayerBody>().unseen_weapon, None);
+        assert!(bridge.held_hidden().is_empty());
     }
 
     #[test]

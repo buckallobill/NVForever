@@ -4024,7 +4024,7 @@ fn read_vec4_f32(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4107,7 +4107,7 @@ mod tests {
         }
     }
 
-    fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
+    pub(crate) fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
         let indices: [u16; 3] = [0, 1, 2];
         let mut bin = Vec::new();

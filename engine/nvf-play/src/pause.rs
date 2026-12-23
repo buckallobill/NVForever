@@ -7549,10 +7549,8 @@ mod tests {
         }
     }
 
-    /// Esc over a live tool (`crate::live_tool`) is the tool's: no pause menu, also in the
-    /// frame the tool closed on it; the next Esc pauses.
-    #[test]
-    fn esc_over_a_live_tool_opens_no_pause_menu() {
+    /// The pause menu's opening alone, as a frame of the world runs it.
+    fn pause_open_app() -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>().init_resource::<Time>().init_resource::<PlayClock>()
             .init_resource::<PauseAid>().init_resource::<Paused>().init_resource::<Page>()
@@ -7560,12 +7558,22 @@ mod tests {
             .init_resource::<PageRequest>().init_resource::<crate::live_tool::LiveTool>()
             .add_systems(PreUpdate, crate::live_tool::settle)
             .add_systems(Update, open);
-        let esc = |app: &mut App| {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::Escape);
-            keys.clear();
-            keys.press(KeyCode::Escape);
-        };
+        app
+    }
+
+    /// A fresh Esc press for the next update.
+    fn esc(app: &mut App) {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::Escape);
+        keys.clear();
+        keys.press(KeyCode::Escape);
+    }
+
+    /// Esc over a live tool (`crate::live_tool`) is the tool's: no pause menu, also in the
+    /// frame the tool closed on it; the next Esc pauses.
+    #[test]
+    fn esc_over_a_live_tool_opens_no_pause_menu() {
+        let mut app = pause_open_app();
         app.world_mut().resource_mut::<crate::live_tool::LiveTool>().open("test");
         esc(&mut app);
         app.update();
