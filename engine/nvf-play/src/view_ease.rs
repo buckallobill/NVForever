@@ -22,6 +22,8 @@ const NEAR_EYE: f32 = 35.0;
 /// The most an aim taken from the camera looks down or up, radians.
 const AIM_DOWN: f32 = -0.35;
 const AIM_UP: f32 = 0.2;
+/// Farther than this is travel or a load, not a change of view: it is left a jump.
+const TRAVEL_UNITS: f32 = 2000.0;
 /// The longest move that may be asked for, seconds.
 const LONGEST: f32 = 5.0;
 
@@ -91,11 +93,15 @@ impl ViewEase {
                     || target.turn.angle_between(last.turn) > JUMP_RADIANS
             });
         match (jumped, self.drawn) {
-            (true, Some(from)) => {
+            (true, Some(from)) if from.at.distance(target.at) <= TRAVEL_UNITS => {
                 self.offset = from.at - target.at;
                 self.swing = from.turn * target.turn.inverse();
                 self.age = 0.0;
                 self.moving = true;
+                self.carry = Vec3::ZERO;
+            }
+            _ if jumped => {
+                self.moving = false;
                 self.carry = Vec3::ZERO;
             }
             _ => self.carry = self.asked.map_or(Vec3::ZERO, |last| target.at - last.at),
@@ -223,6 +229,15 @@ mod tests {
         let mut ease = ViewEase::default();
         ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
         let far = pose(Vec3::X * 500.0, 1.0);
+        assert_eq!(ease.step(far, 0.016), far);
+    }
+
+    #[test]
+    fn travel_after_an_ask_is_left_a_jump() {
+        let mut ease = ViewEase::default();
+        ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
+        ease.ask(0.6, false);
+        let far = pose(Vec3::X * 90_000.0, 1.0);
         assert_eq!(ease.step(far, 0.016), far);
     }
 
