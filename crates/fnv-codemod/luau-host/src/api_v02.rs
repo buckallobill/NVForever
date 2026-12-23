@@ -3780,6 +3780,29 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("get_ride_rotation", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_ride_rotation(handle(&v)?) {
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Ok(Some((x, y, z, w))) => {
+                    let t = lua.create_table()?;
+                    for (key, value) in [("x", x), ("y", y), ("z", z), ("w", w)] {
+                        t.set(key, value)?;
+                    }
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_ride_rise", lua.create_function(|lua, (v, rise): (Value, Option<Table>)| {
+            let rise = match rise {
+                Some(t) => Some(vehicle_motion::RideRise { wait: t.get("wait")?, time: t.get("time")? }),
+                None => None,
+            };
+            match vehicle_motion::set_ride_rise(handle(&v)?, rise) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
             match vehicle_motion::remote_seat(handle(&v)?, peer) {
                 Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),

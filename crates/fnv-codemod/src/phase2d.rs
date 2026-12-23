@@ -366,8 +366,26 @@ pub enum UseState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RidePlace {
     pub pos: [f32; 3],
+    /// How it lies: x, y, z, w.
+    pub rot: [f32; 4],
     pub heading: f32,
     pub seats: Vec<[f32; 3]>,
+}
+
+/// How a ride that lies on the ground is stood up when someone gets on: after `wait` seconds,
+/// over `time` seconds. Without one it is upright at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideRise {
+    pub wait: f32,
+    pub time: f32,
+}
+
+impl RideRise {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(0.0..=5.0).contains(&self.wait) { return Err("ride rise wait must be 0 to 5 seconds"); }
+        if !(0.1..=5.0).contains(&self.time) { return Err("ride rise time must be 0.1 to 5 seconds"); }
+        Ok(())
+    }
 }
 
 /// What a [`SeatKey`] moves (API 0.4 `vehicle-motion`).
@@ -573,6 +591,10 @@ pub enum Phase2dCommand {
         torque: [f32; 3],
     },
     /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
+    SetRideRise {
+        token: HandleToken,
+        rise: Option<RideRise>,
+    },
     SetSeatMotion {
         token: HandleToken,
         seat: u8,

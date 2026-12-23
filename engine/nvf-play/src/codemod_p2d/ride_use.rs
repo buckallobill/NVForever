@@ -3,7 +3,7 @@
 //! engine's own. Also what else a mod sets on a ride mesh's seats.
 
 use super::*;
-use fnv_codemod::phase2d::{RidePlace, UseState, VehicleUsePrompt};
+use fnv_codemod::phase2d::{RidePlace, RideRise, UseState, VehicleUsePrompt};
 
 /// Seconds a press may wait unread before the engine answers it itself.
 const UNREAD: f32 = 0.5;
@@ -44,6 +44,16 @@ impl Phase2dState {
             self.ride_prompts.insert(token, (owner, prompt));
         } else if self.ride_prompts.get(&token).is_some_and(|(o, _)| *o == owner) {
             self.ride_prompts.remove(&token);
+        }
+    }
+
+    pub(super) fn set_ride_rise(&mut self, owner: OwnerScope, token: HandleToken, rise: Option<RideRise>) {
+        if self.ride_rises.get(&token).is_some_and(|(o, _)| *o != owner) {
+            return;
+        }
+        match rise {
+            Some(rise) => { self.ride_rises.insert(token, (owner, rise)); }
+            None => { self.ride_rises.remove(&token); }
         }
     }
 
@@ -110,6 +120,11 @@ impl Phase2dBridge {
     pub(crate) fn ride_prompt(&self, token: u64) -> Option<VehicleUsePrompt> {
         let token = HandleToken::new(token)?;
         self.lock().ride_prompts.get(&token).map(|(_, prompt)| prompt.clone())
+    }
+
+    /// How ride `token`'s mod has it stood up off the ground.
+    pub(crate) fn ride_rise(&self, token: u64) -> Option<RideRise> {
+        self.lock().ride_rises.get(&HandleToken::new(token)?).map(|(_, rise)| *rise)
     }
 
     /// Ways a mod has given onto (`true`) and off the seats of ride `token`.

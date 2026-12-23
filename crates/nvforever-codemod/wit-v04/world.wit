@@ -842,6 +842,15 @@ interface vehicle-motion {
     // from north) and seats, front first. Absent while it is not held or not drawn.
     record ride-place { pos: vec3, heading: f32, seats: list<vec3> }
     get-ride-place: func(handle: owned-handle) -> result<option<ride-place>, error>;
+    // How a held ride lies on this side now: x, y, z, w, as `set-pose` takes it. Absent when
+    // its place is.
+    get-ride-rotation: func(handle: owned-handle) -> result<option<tuple<f32, f32, f32, f32>>, error>;
+
+    // How this ride is stood up when the local player gets on while it lies on the ground: after
+    // `wait` seconds (0 to 5), over `time` seconds (0.1 to 5). It takes no controls until it is
+    // up. `none`, as at first, has it upright at once.
+    record ride-rise { wait: f32, time: f32 }
+    set-ride-rise: func(handle: owned-handle, rise: option<ride-rise>) -> result<_, error>;
 
     // What a key moves: a body part, how far the body has turned from its standing pose to
     // its seated one (`turn`), or how far open the seat's door is (`door`).

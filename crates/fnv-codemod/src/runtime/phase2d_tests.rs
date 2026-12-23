@@ -42,7 +42,7 @@ impl Phase2dHost for RecordingPhase2dHost {
     }
 
     fn ride_place(&self, _: &OwnerScope, _: HandleToken) -> Option<crate::phase2d::RidePlace> {
-        Some(crate::phase2d::RidePlace { pos: [1.0, 2.0, 3.0], heading: 0.5, seats: vec![[4.0; 3], [5.0; 3]] })
+        Some(crate::phase2d::RidePlace { pos: [1.0, 2.0, 3.0], rot: [0.0, 0.6, 0.0, 0.8], heading: 0.5, seats: vec![[4.0; 3], [5.0; 3]] })
     }
 
     fn remote_seat(&self, _: &OwnerScope, _: HandleToken, peer: u8) -> Option<u8> {
@@ -194,6 +194,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetSeatMotion { seat, entering, motion, .. } => {
                     format!("seat-motion:{seat}:{entering}:{:?}", motion.as_ref().map(|m| m.keys.len()))
                 }
+                Phase2dCommand::SetRideRise { rise, .. } => format!("ride-rise:{:?}", rise.map(|r| (r.wait, r.time))),
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
@@ -481,6 +482,12 @@ function on_init()
     assert(vehicles.seat_player(bike, 2) == nil)
     local place = assert(vehicles.get_ride_place(bike))
     assert(place.pos.y == 2 and place.heading == 0.5 and #place.seats == 2 and place.seats[2].z == 5)
+    local rot = assert(vehicles.get_ride_rotation(bike))
+    assert(math.abs(rot.y - 0.6) < 1e-6 and math.abs(rot.w - 0.8) < 1e-6 and rot.x == 0)
+    assert(vehicles.set_ride_rise(bike, {wait=0.25, time=1}))
+    assert(vehicles.set_ride_rise(bike, {wait=0, time=0}) == nil)
+    assert(vehicles.set_ride_rise(bike, {wait=-1, time=1}) == nil)
+    assert(vehicles.set_ride_rise(bike, nil))
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)

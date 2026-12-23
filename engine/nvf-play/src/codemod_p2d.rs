@@ -526,6 +526,7 @@ struct Phase2dState {
     uses: BTreeMap<HandleToken, ride_use::HeldUse>,
     /// Ride meshes whose mod set what Activate offers on them.
     ride_prompts: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::VehicleUsePrompt)>,
+    ride_rises: BTreeMap<HandleToken, (OwnerScope, fnv_codemod::phase2d::RideRise)>,
     /// Mods' own ways onto and off their ride meshes.
     ride_motions: BTreeMap<HandleToken, (OwnerScope, SeatMotions)>,
     seat_player: Option<(HandleToken, Option<u8>)>,
@@ -927,6 +928,7 @@ impl Phase2dState {
                     prop.visible = visible;
                 }
             }
+            Phase2dCommand::SetRideRise { token, rise } => self.set_ride_rise(owner, token, rise),
             Phase2dCommand::SetSeatMotion { token, seat, entering, motion } => {
                 self.set_seat_motion(owner, token, (seat, entering), motion);
             }
@@ -1125,6 +1127,7 @@ impl Phase2dState {
                     self.ride_feel.remove(&tok);
                     self.uses.remove(&tok);
                     self.ride_prompts.remove(&tok);
+                    self.ride_rises.remove(&tok);
                     self.ride_motions.remove(&tok);
                     self.transient_owners.remove(&tok);
                     self.pending_ref_owners.remove(&tok);
@@ -1154,6 +1157,7 @@ impl Phase2dState {
                 self.ride_feel.retain(|_, (scope, _)| scope != &owner);
                 self.uses.retain(|_, held| held.owner != owner);
                 self.ride_prompts.retain(|_, (scope, _)| scope != &owner);
+                self.ride_rises.retain(|_, (scope, _)| scope != &owner);
                 self.ride_motions.retain(|_, (scope, _)| scope != &owner);
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
@@ -2212,6 +2216,7 @@ impl Phase2dBridge {
         st.ride_views.clear();
         st.uses.clear();
         st.ride_prompts.clear();
+        st.ride_rises.clear();
         st.ride_motions.clear();
         st.seat_player = None;
         st.native_view = None;

@@ -20,7 +20,7 @@ use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_codemod::owned_handles::HandleToken;
-use fnv_codemod::phase2d::{CrashTolerance, RideFeel, UseState};
+use fnv_codemod::phase2d::{CrashTolerance, RideFeel, RideRise, UseState};
 use fnv_sim::FormId;
 use std::f32::consts::FRAC_PI_2;
 
@@ -3388,8 +3388,8 @@ impl Settle {
     }
 
     /// Up off the ground from `from`, where it lies.
-    fn rising(from: f32) -> Self {
-        Self { from, age: -RISE_WAIT, time: RISE_TIME }
+    fn rising(from: f32, rise: RideRise) -> Self {
+        Self { from, age: -rise.wait, time: rise.time }
     }
 
     fn lying(&self) -> bool {
@@ -4049,12 +4049,9 @@ const STAND_LEAN_RATE: f32 = 9_f32.to_radians() / 0.35;
 // [design] Getting on and off, the bike goes between the stand's lean and the rider's over this long,
 // seconds, and the bars come straight with it: the rider's hands are on them all the way.
 const SETTLE_TIME: f32 = 0.6;
-/// [design] A bike leaning further than this (radians) when someone gets on lies on the ground: it
-/// is stood up over this long (seconds), once hands have had time to reach down for it, and takes no
-/// controls until it is up.
+/// [design] A bike leaning further than this (radians) when someone gets on lies on the ground. A
+/// mod's [`RideRise`] stands it up over time, and it takes no controls until it is up.
 const LYING_LEAN: f32 = 0.6;
-const RISE_WAIT: f32 = 0.3;
-const RISE_TIME: f32 = 0.8;
 // [design] The stand leg swings this far up (about its node's local Z) to fold while
 // riding or once the bike is knocked over, and back down when parked.
 const STAND_FOLD_ANGLE: f32 = 95_f32.to_radians();
@@ -6512,6 +6509,10 @@ impl Bikes<'_, '_> {
         let rear = pillion_world_pos_bevy(tf, rider, mesh.seat_rear.and_then(|e| self.marker(root, e, tf)));
         fnv_codemod::phase2d::RidePlace {
             pos: space::to_game(tf.translation),
+            rot: {
+                let basis = Quat::from_rotation_x(FRAC_PI_2);
+                (basis * tf.rotation * basis.inverse()).normalize().to_array()
+            },
             heading: (FRAC_PI_2 - (-forward.z).atan2(forward.x)).rem_euclid(std::f32::consts::TAU),
             seats: vec![space::to_game(rider), space::to_game(rear)],
         }
@@ -7356,9 +7357,12 @@ fn mount(
     // A parked bike goes over from its stand to the rider's lean, not by way of upright.
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
     let lies = (upright.inverse() * tf.rotation).to_scaled_axis().x * -1.0;
-    let stand = if lies.abs() > LYING_LEAN {
+    let rise = rider.vehicles.as_deref().zip(bikes.handle_tokens.get(root).ok())
+        .and_then(|(bridge, token)| bridge.ride_rise(token.0))
+        .filter(|_| lies.abs() > LYING_LEAN);
+    let stand = if let Some(rise) = rise {
         info!("mod ride: standing the bike up from {:.0} degrees", lies.to_degrees());
-        Some(Settle::rising(lies))
+        Some(Settle::rising(lies, rise))
     } else {
         parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean))
     };
@@ -9979,7 +9983,13 @@ mod tests {
             .unwrap()
             .game
             .end_knockout(FormId::PLAYER_REF);
-        // It lies on its right side: getting on stands it up from there, not in one frame.
+        // It lies on its right side, and its mod has it stood up over time.
+        let token = HandleToken::new(7).unwrap();
+        let bridge = crate::codemod_p2d::Phase2dBridge::new();
+        let rise = RideRise { wait: 0.3, time: 0.8 };
+        tell_ride(&bridge, fnv_codemod::phase2d::Phase2dCommand::SetRideRise { token, rise: Some(rise) });
+        world.insert_resource(bridge);
+        world.entity_mut(root).insert(crate::vehicle_custom::VehicleHandleToken(7));
         let lying = bike_rotation(0.0, 0.0, -TIP_ANGLE);
         world.get_mut::<Transform>(root).unwrap().rotation = lying;
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
@@ -9993,7 +10003,7 @@ mod tests {
         let mut last = m.shown_lean();
         assert!((last + TIP_ANGLE).abs() < 1e-3, "{last}");
         for _ in 0..60 {
-            m.stand.as_mut().unwrap().step((RISE_WAIT + RISE_TIME) / 60.0);
+            m.stand.as_mut().unwrap().step((rise.wait + rise.time) / 60.0);
             let now = m.shown_lean();
             assert!(now >= last && now - last < 4_f32.to_radians(), "{now} after {last}");
             last = now;

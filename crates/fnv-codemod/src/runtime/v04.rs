@@ -1937,6 +1937,29 @@ impl vehicle_motion::Host for Data {
         }))
     }
 
+    fn get_ride_rotation(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<(f32, f32, f32, f32)>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.ride_place(&self.scope.owner, token).map(|p| p.rot.into()))
+    }
+
+    fn set_ride_rise(&mut self, handle: super::v02::modifier_types::OwnedHandle, rise: Option<vehicle_motion::RideRise>)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let rise = rise.map(|r| crate::phase2d::RideRise { wait: r.wait, time: r.time });
+        if let Some(r) = &rise {
+            r.validate().map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetRideRise { token, rise });
+        Ok(())
+    }
+
     fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
         -> Result<vehicle_motion::TrackSpeeds, types::Error>
     {

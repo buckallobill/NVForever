@@ -184,6 +184,11 @@ wants to do something first, such as walk the player to its side, holds the pres
   the host (`asked`), who gives the seat. The host player rides seat 0 only.
 - `vehicles.get_ride_place(handle)` is where a held ride stands on this side now: ground
   point, heading and seat points, front first.
+- `vehicles.get_ride_rotation(handle)` is how it lies there, `{ x, y, z, w }`. A declared
+  vehicle has its own in `get_state`.
+- `vehicles.set_ride_rise(handle, { wait = 0.3, time = 0.8 })` stands a ride that lies on the
+  ground up over `time` seconds, after `wait`, when the local player gets on. It takes no
+  controls until it is up. `nil`, and any ride left alone, is upright at once.
 
 On a declared vehicle `seat_player` is `mount_actor` for the player, and Activate is the
 mod's already. Unused, none of this changes anything.

@@ -873,6 +873,11 @@ declare vehicles: {
     seat_player: ((handle: OwnedHandle, seat: number?) -> (boolean?, HostError?))?,
     -- A held ride's ground point, heading (radians clockwise from north) and seats, front first.
     get_ride_place: ((handle: OwnedHandle) -> ({ pos: Vec3, heading: number, seats: { Vec3 } }?, HostError?))?,
+    -- How a held ride lies on this side now, as set_pose takes it.
+    get_ride_rotation: ((handle: OwnedHandle) -> ({ x: number, y: number, z: number, w: number }?, HostError?))?,
+    -- How the ride is stood up when the player gets on while it lies on the ground, in seconds.
+    -- None: upright at once.
+    set_ride_rise: ((handle: OwnedHandle, rise: { wait: number, time: number }?) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
