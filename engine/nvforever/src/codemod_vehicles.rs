@@ -156,12 +156,19 @@ pub fn trace_drawn_cars(
     frame: Res<bevy::diagnostic::FrameCount>,
     state: Res<CodemodVehiclesRenderState>,
     roots: Query<&Transform>,
-    cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+    cameras: Query<(&Transform, Option<&Projection>), With<nvf_play::PlayerCamera>>,
     (body, bridge): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>),
     globals: Query<&GlobalTransform>,
 ) {
-    let Ok(camera) = cameras.single() else { return };
-    let camera = nvf_play::space::to_game(camera.translation);
+    let Ok((view, lens)) = cameras.single() else { return };
+    let camera = nvf_play::space::to_game(view.translation);
+    // Every frame, with or without a car: where the view is, which way it faces and its
+    // vertical field of view, so a change of view can be measured frame by frame.
+    let fov = match lens {
+        Some(Projection::Perspective(p)) => p.fov.to_degrees(),
+        _ => 0.0,
+    };
+    info!("cam-trace frame={} cam={camera:.3?} rot={:.6?} fov={fov:.3}", frame.0, view.rotation.to_array());
     for (token, rendered) in &state.vehicles {
         let Ok(root) = roots.get(rendered.root) else { continue };
         info!("car-trace frame={} token={} pos={:.3?} rot={:.6?} cam={:.3?}", frame.0, token.get(),
