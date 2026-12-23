@@ -5566,10 +5566,10 @@ impl Seen {
     }
 }
 
-/// A camera on the move sees the whole body from this far off the eye, and none of it at
-/// [`nvf_play::view_ease::NEAR_EYE`]. A shorter move has it whole at its far end (no nearer than `BODY_WHOLE_LEAST`),
-/// so the body never starts part gone.
-const BODY_WHOLE: f32 = 180.0;
+/// A camera on the move sees the whole body from this far off it, and none of it from
+/// [`nvf_play::view_ease::NEAR_EYE`] in. A fast move covers the ground between in six pictures at 60 a second. A
+/// shorter move has the body whole at its far end (no nearer than `BODY_WHOLE_LEAST`), so it never starts part gone.
+const BODY_WHOLE: f32 = 220.0;
 const BODY_WHOLE_LEAST: f32 = 100.0;
 /// The player's own arms, as seen in first person, are whole within `ARMS_NEAR` units of where the player sees
 /// from and gone from `ARMS_BACK` out.
@@ -5582,26 +5582,32 @@ fn own_rig_step(far: Option<f32>) -> u8 {
     far.map_or(crate::fade::STEPS, |far| crate::fade::step((ARMS_BACK - far) / (ARMS_BACK - ARMS_NEAR)))
 }
 
-/// The dither step (`fade.rs`) of one mesh of the body, the camera `far` from the eye while the view is on the
-/// move and the body whole from `whole`. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
-/// taken off for first person (`own_view`) stay, but for a camera coming in over them (`left` units from the
-/// first-person view): they are back as it arrives.
-fn own_body_step(far: Option<f32>, whole: f32, left: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
+/// The one dither step (`fade.rs`) of everything of the player's body a camera sees, arms, clothes, hat and weapon
+/// alike. The camera is at `at`, on a move whose `ends` are the view it left and the one it is coming to; the
+/// player's eyes are at `eye` and the drawn head at `head`. `own_view`: first person with the head not drawn, where a
+/// move that stays at the eyes (a weapon drawn in the saddle) takes nothing away.
+fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>, own_view: bool) -> u8 {
     let near = nvf_play::view_ease::NEAR_EYE;
-    let Some(far) = far.filter(|_| seen) else { return crate::fade::STEPS };
-    let body = crate::fade::step((far - near) / (whole - near));
-    match left {
-        _ if !(arm && own_view) => body,
-        Some(left) => body.max(own_rig_step(Some(left))),
-        None => crate::fade::STEPS,
+    // How far a place is from seeing as the player does: from the eyes, or from the drawn head, where a saddle's
+    // first-person view sits, well under the eye of a body standing on the saddle.
+    let off = |p: Vec3| head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)));
+    let reach = ends.map_or(BODY_WHOLE, |(from, to)| off(from).max(off(to)));
+    if own_view && reach < near {
+        return crate::fade::STEPS;
     }
+    // By the body as drawn, not the eye: getting off puts the player beside the seat while the body is still on it,
+    // and a camera passing that spot took the body away for a picture.
+    let far = head.map_or(at.distance(eye), |h| at.distance(h));
+    // A first-person view set back from the head is arrived at all the same.
+    let far = ends.filter(|&(_, to)| off(to) < near).map_or(far, |(_, to)| far.min(at.distance(to)));
+    let whole = reach.clamp(BODY_WHOLE_LEAST, BODY_WHOLE);
+    crate::fade::step((far - near) / (whole - near))
 }
 
 /// The player's body comes in and goes out softly as the view moves between the eye and outside, and a body
 /// drawn in first person stays out of the way of a camera still closing on the eye.
 fn fade_own_body(
     control: Option<Res<nvf_play::control::PlayerControl>>,
-    layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
     (player, ease): (Option<Res<Player>>, Option<Res<ViewEase>>),
     body: Option<Res<PlayerBody>>,
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
@@ -5613,25 +5619,19 @@ fn fade_own_body(
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
     let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
     let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
-    // By the body as drawn, not the eye: a get-off puts the player beside the seat while the body is still on it,
-    // and a camera passing that spot took the body away for a picture.
-    let skull = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
-    let head = skull.map(|h| at.distance(h));
-    // By the drawn head too: a saddle's first-person view sits where the rider's head is, well under the eye of a
-    // body standing on the saddle, and the arms stayed solid while the rest of it went.
-    let left = ease.as_ref().and_then(|e| e.into_eye(at, eye).or_else(|| skull.and_then(|h| e.into_eye(at, h))));
-    let whole = ease.as_ref().and_then(|e| e.reach(eye)).map_or(BODY_WHOLE, |r| r.clamp(BODY_WHOLE_LEAST, BODY_WHOLE));
-    let far = moving.then(|| match head {
-        Some(head) => left.map_or(head, |left| head.min(left)),
-        None => ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye)),
-    });
-    let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
+    let step = if moving {
+        let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
+        let own_view = !control.third_person_view() && control.ease_body != Some(true);
+        own_body_step(at, eye, head, ease.as_ref().and_then(|e| e.ends()), own_view)
+    } else {
+        crate::fade::STEPS
+    };
     let third = &body.third;
-    let worn = third.drawn.iter().map(|d| (d.entity, d.arm));
-    for (entity, arm) in worn.chain(third.weapon_parts.iter().map(|p| (p.entity, false))) {
+    for entity in third.drawn.iter().map(|d| d.entity).chain(third.weapon_parts.iter().map(|p| p.entity)) {
         let Ok((layer, mut range)) = meshes.get_mut(entity) else { continue };
+        // A mesh only the sun sees keeps its whole shadow.
         let seen = layer.is_some_and(|l| *l == Seen::layer(true));
-        range.set_if_neq(crate::fade::drawn(own_body_step(far, whole, left, seen, arm, own_view)));
+        range.set_if_neq(crate::fade::drawn(if seen { step } else { crate::fade::STEPS }));
     }
     // The first-person rig, shown or about to be.
     let step = own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye)));
@@ -8789,22 +8789,29 @@ mod tests {
     #[test]
     fn the_body_fades_as_a_moving_view_nears_the_eye() {
         let whole = crate::fade::STEPS;
-        assert_eq!(own_body_step(None, 120.0, None, true, false, false), whole);
-        assert_eq!(own_body_step(Some(200.0), 120.0, None, true, false, false), whole);
-        assert_eq!(own_body_step(Some(90.0), 120.0, None, true, false, false), whole / 2);
-        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, false, true), 0);
-        // The longer the move, the more slowly the body goes.
-        assert_eq!(own_body_step(Some(120.0), 180.0, None, true, false, false), whole / 2);
-        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, true, false), 0);
-        // The arms of a first-person body stay, and a mesh only the sun sees keeps its shadow.
-        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, true, true), whole);
-        assert_eq!(own_body_step(Some(40.0), 120.0, None, false, false, false), whole);
-        // Coming into first person the own arms get out of the way too, and are back on arrival.
-        assert_eq!(own_body_step(Some(40.0), 120.0, Some(40.0), true, true, true), 0);
-        assert_eq!(own_body_step(Some(90.0), 120.0, Some(90.0), true, true, true), whole / 2);
-        assert_eq!(own_body_step(Some(9.0), 120.0, Some(9.0), true, true, true), whole / 2);
-        assert_eq!(own_body_step(Some(0.0), 120.0, Some(0.0), true, true, true), whole);
-        assert_eq!(own_body_step(Some(6.0), 120.0, Some(6.0), true, false, true), 0);
+        // Getting on a horse, the camera's own path into the saddle's first-person view (pictures 4167 to 4183).
+        let at = |y: f32, z: f32| Vec3::new(-66555.0, y, z);
+        let (from, to) = (at(864.0, 8507.1), at(504.7, 8525.4));
+        let (head, eye) = (to, to + Vec3::Z * 65.0);
+        let path = [
+            (787.6, 8510.9), (759.7, 8512.3), (736.3, 8513.5), (708.0, 8515.0), (684.7, 8516.2), (652.2, 8517.8),
+            (629.0, 8519.0), (600.3, 8520.5), (581.0, 8521.5), (558.0, 8522.7), (541.4, 8523.6), (528.8, 8524.2),
+            (519.1, 8524.7), (510.6, 8525.1), (506.6, 8525.3), (505.0, 8525.4), (504.7, 8525.4),
+        ];
+        let steps: Vec<u8> =
+            path.iter().map(|&(y, z)| own_body_step(at(y, z), eye, Some(head), Some((from, to)), false)).collect();
+        assert_eq!(steps[0], whole);
+        assert!(steps.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 4), "{steps:?}");
+        assert!(steps.iter().filter(|&&s| s > 0 && s < whole).count() >= 5, "{steps:?}");
+        assert!(path.iter().zip(&steps).all(|(&(y, z), &s)| at(y, z).distance(to) > 60.0 || s == 0), "{steps:?}");
+        // A move that stays at the eyes takes nothing away (a weapon drawn in the saddle); the same camera with the
+        // body just shown to it (a seat left late in the frame) sees none of it.
+        let drawn = Some((to, to + Vec3::Y * 8.0));
+        assert_eq!(own_body_step(to, eye, Some(head), drawn, true), whole);
+        assert_eq!(own_body_step(to, eye, Some(head), drawn, false), 0);
+        // A short move starts with the body whole at its far end.
+        let near_orbit = to + Vec3::Y * 130.0;
+        assert_eq!(own_body_step(near_orbit, eye, Some(head), Some((near_orbit, to)), false), whole);
         // The first-person rig: only at the eye.
         assert_eq!(own_rig_step(None), whole);
         assert_eq!(own_rig_step(Some(3.0)), whole);
