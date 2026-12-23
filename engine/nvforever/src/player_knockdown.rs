@@ -112,6 +112,8 @@ pub struct PlayerKnockdown {
     first_rig_hidden: bool,
     /// The lying pose kept on the body at the start of a get-up.
     hold: Option<PoseHold>,
+    /// The get-up clip lying where the ragdoll lay, while it shows: its last pose eases into the body's own.
+    clip: Option<FormId>,
     /// The get-up has just turned and moved the player under the body: see [`Self::take_relaid`].
     relaid: bool,
     /// A thrown rider's pelvis last frame, for the way it goes, and when (the knockdown's own seconds) they were last
@@ -164,6 +166,10 @@ fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transfor
 const HOLD_MAX: f32 = 1.0;
 /// Seconds the lying pose takes to become the get-up clip's.
 const BLEND: f32 = 0.45;
+/// Seconds the get-up clip's last pose takes to become the body's own.
+const HANDOVER: f32 = 0.25;
+/// The longest step of that hand-over, so a slow frame does not take it all at once.
+const HANDOVER_STEP: f32 = 1.0 / 30.0;
 
 /// The pose the ragdoll lay in, kept on the third-person body while the get-up clip fades in from the standing
 /// pose and is turned to lie over it, so that none of that is seen: the view then changes and the body eases over.
@@ -180,12 +186,15 @@ struct PoseHold {
     release: bool,
     /// Seconds into easing from the lying pose to the clip's.
     blend: Option<f32>,
+    /// Seconds the easing takes, and the longest step of it.
+    over: f32,
+    step: f32,
 }
 
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None }
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
@@ -194,10 +203,27 @@ impl PoseHold {
         let bones = rig.nodes.iter().filter(|&&e| e != root).filter_map(|&e| Some((e, *globals.get(e).ok()?)));
         Self::new(bones, bone("Bip01 Pelvis").zip(bone("Bip01 Head")))
     }
+
+    /// Let go of at once: the pose held is the get-up clip's last, eased into what the body does next.
+    fn hand_over(self) -> Self {
+        Self { release: true, over: HANDOVER, step: HANDOVER_STEP, ..self }
+    }
 }
 
 /// After the body is posed: hold it as it lay, noting where the clip would have it.
-fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&ChildOf>, mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>) {
+fn hold_pose(
+    time: Res<Time>,
+    mut kd: ResMut<PlayerKnockdown>,
+    (idles, body): (Option<Res<crate::idles::PlayerIdles>>, Option<Res<PlayerBody>>),
+    (parents, drawn): (Query<&ChildOf>, Query<&GlobalTransform>),
+    mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
+) {
+    // The get-up clip has stopped showing: ease from its last picture (the propagated transforms are still that
+    // frame's), or the standing pose, and the turn to it, arrive all at once.
+    if kd.hold.is_none() && kd.clip.is_some() && !in_full(idles.as_deref(), kd.clip) {
+        kd.clip = None;
+        kd.hold = body.as_deref().and_then(PlayerBody::third_rig).map(|(root, rig)| PoseHold::of(root, &rig, &drawn).hand_over());
+    }
     let Some(hold) = kd.hold.as_mut() else { return };
     // Bones nothing has posed since they were held get their own transform back first.
     let mut transforms = set.p1();
@@ -211,10 +237,11 @@ fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&C
     hold.age += time.delta_secs();
     // Given back by degrees: in one picture the knees dropped flat and the arm flew out.
     if hold.release || hold.age > HOLD_MAX {
-        hold.blend = Some(hold.blend.map_or(0.0, |b| b + time.delta_secs()));
+        let step = time.delta_secs().min(hold.step);
+        hold.blend = Some(hold.blend.map_or(0.0, |b| b + step));
     }
     let share = hold.blend.map_or(0.0, |b| {
-        let u = (b / BLEND).clamp(0.0, 1.0);
+        let u = (b / hold.over).clamp(0.0, 1.0);
         u * u * (3.0 - 2.0 * u)
     });
     if share >= 1.0 {
@@ -729,6 +756,7 @@ fn watch(
                 .body
                 .as_ref()
                 .and_then(|(_, rig)| pelvis_head(rig, &globals));
+            kd.clip = None;
             kd.hold = d.body.as_ref().map(|(root, rig)| PoseHold::of(*root, rig, &globals));
             kd.off_wall = d.body.as_ref().zip(kd.hold.as_ref()).and_then(|((root, _), hold)| {
                 let (pelvis, head) = hold.ends?;
@@ -802,6 +830,7 @@ fn watch(
             // lay it over where the ragdoll lay.
             if *seen && !*aligned && *frames >= 2 {
                 *aligned = true;
+                kd.clip = *idle;
                 // Under the hold the bones show the ragdoll's pose: the hold knows the clip's.
                 let got = kd.hold.as_ref().and_then(|h| h.got).or_else(|| body.third_rig().and_then(|(_, rig)| pelvis_head(&rig, &globals)));
                 if let Some(h) = kd.hold.as_mut() {
@@ -1026,6 +1055,27 @@ mod tests {
         assert_eq!(world.get::<Transform>(pelvis).unwrap().translation, Vec3::new(0.0, 60.0, 0.0));
         // A bone the clip does not pose has its own transform back.
         assert_eq!(world.get::<Transform>(head).unwrap().translation, Vec3::new(0.0, 50.0, 0.0));
+    }
+
+    #[test]
+    fn a_slow_frame_does_not_take_the_hand_over_at_once() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        let root = world.spawn(Transform::IDENTITY).id();
+        let pelvis = world.spawn((Transform::from_xyz(0.0, 60.0, 0.0), ChildOf(root))).id();
+        let last = [(pelvis, GlobalTransform::from_xyz(30.0, 40.0, 0.0))];
+        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(last.into_iter(), None).hand_over());
+        world.run_system_once(hold_pose).unwrap();
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.5));
+        world.run_system_once(hold_pose).unwrap();
+        let at = world.get::<Transform>(pelvis).unwrap().translation;
+        assert!(at.distance(Vec3::new(30.0, 40.0, 0.0)) < 5.0, "one step of the way: {at}");
+        for _ in 0..9 {
+            world.run_system_once(hold_pose).unwrap();
+        }
+        assert!(world.resource::<PlayerKnockdown>().hold.is_none());
     }
 
     #[test]
