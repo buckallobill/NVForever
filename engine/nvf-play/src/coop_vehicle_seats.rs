@@ -12,13 +12,26 @@
 use crate::coop_tables::{R, W};
 
 // Keep all extensions to the seat channel in the same tag namespace.
-// 1..4 vehicle messages, 5..6 doors, 7..8 launch and shove.
+// 1..4 vehicle messages, 5..6 doors, 7..8 launch and shove, 12 a bike's bars.
 const ATTACHMENT: u8 = 11;
 pub const RIG_COLLISION: u8 = 10;
 /// World coordinate bound matching `nvf_coop::guard::{WORLD_XY, WORLD_Z}`.
 const WORLD_XY: f32 = 1_000_000.0;
 const WORLD_Z: f32 = 100_000.0;
 const MAX_SPEED_KMH: f32 = 500.0;
+const BIKE_BARS: u8 = 12;
+/// The farthest bars turn on the wire, radians: past the 25 degrees a bike's lock allows.
+const BARS_MOST: f32 = 30.0_f32.to_radians();
+
+/// Bars turned `angle` radians, as [`Msg::BikeBars`] carries them (steps of about 0.24 degrees).
+pub fn bars_to_wire(angle: f32) -> i8 {
+    (angle / BARS_MOST * 127.0).round().clamp(-127.0, 127.0) as i8
+}
+
+/// The angle in radians [`bars_to_wire`] sent.
+pub fn bars_from_wire(turn: i8) -> f32 {
+    f32::from(turn) / 127.0 * BARS_MOST
+}
 
 /// One host physics batch, applied by the player who owns the controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -87,6 +100,10 @@ pub enum Msg {
         velocity: [f32; 3],
         contact: Option<(u32, f32, f32)>,
     },
+    /// Host -> Everyone: how far a bike's bars are turned ([`bars_from_wire`], positive to the
+    /// left) at the `stamp_ms` of its pose. Sent only while they are turned and once when they
+    /// are straight again. A build without it drops the tag and draws them straight.
+    BikeBars { vehicle_id: u32, stamp_ms: u32, turn: i8 },
 }
 
 fn valid_pos(pos: [f32; 3]) -> bool {
@@ -105,6 +122,9 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match *self {
+            Msg::BikeBars { vehicle_id, stamp_ms, turn } => {
+                w.u8(BIKE_BARS).u32(vehicle_id).u32(stamp_ms).u8(turn.to_le_bytes()[0]);
+            }
             Msg::CancelMotion { peer, vehicle, slot } => { w.u8(9).u8(peer).u32(vehicle).u8(slot); }
             Msg::Attachment {
                 space,
@@ -196,6 +216,14 @@ impl Msg {
         let mut r = R(blob);
         let tag = r.u8()?;
         let msg = match tag {
+            BIKE_BARS => {
+                let (vehicle_id, stamp_ms) = (r.u32()?, r.u32()?);
+                let turn = i8::from_le_bytes([r.u8()?]);
+                if vehicle_id == 0 || turn == i8::MIN {
+                    return None;
+                }
+                Msg::BikeBars { vehicle_id, stamp_ms, turn }
+            }
             9 => {
                 let (peer, vehicle, slot) = (r.u8()?, r.u32()?, r.u8()?);
                 if vehicle == 0 || slot >= 16 { return None }
@@ -393,9 +421,10 @@ mod tests {
                 velocity: [0.0; 3],
                 contact: None,
             },
+            Msg::BikeBars { vehicle_id: 7, stamp_ms: 101, turn: -127 },
         ];
         // Both VehiclePose payloads use tag 4, with and without contact.
-        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4];
+        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4, 12];
         assert_eq!(RIG_COLLISION, 10);
         assert_eq!(msgs.len(), expected.len());
         for (m, tag) in msgs.into_iter().zip(expected) {
@@ -403,6 +432,24 @@ mod tests {
             assert_eq!(enc[0], tag, "wrong seat tag for {m:?}");
             assert_eq!(Msg::decode(&enc), Some(m), "round-trip failed for {m:?}");
         }
+    }
+
+    #[test]
+    fn bars_go_across_within_a_step_and_bad_ones_are_refused() {
+        for degrees in [-25.0_f32, -4.0, 0.0, 0.3, 25.0] {
+            let angle = degrees.to_radians();
+            assert!((bars_from_wire(bars_to_wire(angle)) - angle).abs() <= BARS_MOST / 254.0 + 1e-6);
+        }
+        assert_eq!(bars_to_wire(9.0), 127);
+        assert_eq!(bars_to_wire(f32::NAN), 0);
+        let good = Msg::BikeBars { vehicle_id: 7, stamp_ms: 5, turn: 3 }.encode();
+        assert_eq!(good.len(), 10);
+        assert!(Msg::decode(&good[..9]).is_none(), "cut short");
+        assert!(Msg::decode(&[good.as_slice(), &[0]].concat()).is_none(), "too long");
+        assert!(Msg::decode(&Msg::BikeBars { vehicle_id: 0, stamp_ms: 5, turn: 3 }.encode()).is_none());
+        assert!(Msg::decode(&Msg::BikeBars { vehicle_id: 7, stamp_ms: 5, turn: i8::MIN }.encode()).is_none());
+        // How a build without a message takes one: the tag is not known, the message is dropped.
+        assert!(Msg::decode(&[200, 7, 0, 0, 0, 5, 0, 0, 0, 3]).is_none());
     }
 
     #[test]

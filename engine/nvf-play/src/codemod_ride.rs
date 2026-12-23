@@ -750,8 +750,47 @@ struct RemoteBike {
     speed: f32,
     steering: f32,
     slip: f32,
+    bank: Bank,
+    stop: Stop,
+    /// The lean it is drawn at, radians.
+    lean: f32,
+    /// Just got on: the lean still coming over from the stand's.
+    stand: Option<Settle>,
+    /// The bars' node and its turn at rest.
+    bars: Option<(Entity, Quat)>,
 }
 
+impl RemoteBike {
+    /// Lean the bike as its rider's own would for `turn` (radians a second): into the turn on
+    /// the ground, held in the air, onto a foot at a stop. `before` is the speed a step ago.
+    fn lean_over(&mut self, limits: LeanLimits, turn: f32, before: f32, grounded: bool, gravity: f32, dt: f32) {
+        self.bank.limits = limits;
+        if grounded {
+            self.bank.steer_with_limit(turn, self.speed, gravity, BANK_LIMIT, dt, dt);
+        } else {
+            self.bank.velocity = 0.0;
+        }
+        let stopping = grounded
+            && self.speed.abs() < STOP_SPEED
+            && (self.speed == 0.0 || self.speed.abs() < before.abs());
+        self.stop.step(stopping.then_some(Vec3::ZERO), dt);
+        self.lean = self.bank.angle + (REST_BANK - self.bank.angle) * self.stop.blend();
+        if let Some(settle) = &mut self.stand {
+            let k = settle.step(dt);
+            self.lean = settle.from + (self.lean - settle.from) * k;
+            if k >= 1.0 {
+                self.stand = None;
+            }
+        }
+    }
+
+    /// Leave the bike as it is, to go over onto its stand from there.
+    fn park(self, parked: &mut Suspension) {
+        parked.stand_lean = self.lean;
+        parked.settle = Some(Settle::new(self.lean));
+        parked.bars = self.bars.map(|(node, rest)| (node, rest * Quat::from_rotation_y(self.steering), rest));
+    }
+}
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
@@ -1528,11 +1567,16 @@ impl RideToggle {
     }
 
     pub fn reserve_driver(&mut self, root: Entity, actor: u32) -> bool {
-        if !self.parked.contains_key(&root) || self.remote_bikes.contains_key(&root) {
+        if self.remote_bikes.contains_key(&root) {
             return false;
         }
+        let Some(parked) = self.parked.get_mut(&root) else { return false };
+        let (lean, steering) = (parked.stand_lean, parked.bars_turn());
+        parked.settle = None;
+        let bars = parked.bars.take().map(|(node, _, rest)| (node, rest));
+        let stand = (lean != 0.0).then(|| Settle::new(lean));
         let generation = self.new_generation();
-        self.remote_bikes.insert(root, RemoteBike { actor, generation, ..default() });
+        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, stand, bars, ..default() });
         true
     }
 
@@ -1571,11 +1615,28 @@ impl RideToggle {
     }
 
     pub fn release_driver(&mut self, root: Entity) {
-        self.remote_bikes.remove(&root);
+        if let (Some(bike), Some(parked)) = (self.remote_bikes.remove(&root), self.parked.get_mut(&root)) {
+            bike.park(parked);
+        }
     }
 
     pub fn clear_remote_drivers(&mut self) {
-        self.remote_bikes.clear();
+        for (root, bike) in self.remote_bikes.drain() {
+            if let Some(parked) = self.parked.get_mut(&root) {
+                bike.park(parked);
+            }
+        }
+    }
+
+    /// How far the bars of `root` are turned, radians, positive to the left, whoever rides it.
+    pub fn bars_turn(&self, root: Entity) -> f32 {
+        if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
+            return m.angle;
+        }
+        if let Some(r) = self.remote_bikes.get(&root) {
+            return r.steering;
+        }
+        self.parked.get(&root).map_or(0.0, Suspension::bars_turn)
     }
 
     pub fn bike_input(&self) -> (f32, f32, f32, bool) {
@@ -2731,11 +2792,14 @@ fn register_parked(
 fn step_parked(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
-    mut roots: Query<(&mut Transform, &Visibility), With<RideMesh>>,
+    mut roots: Query<(&mut Transform, &Visibility, &RideMesh)>,
     phys: Option<ResMut<PhysState>>,
-    tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
-    vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    (tokens, vehicles): (
+        Query<&crate::vehicle_custom::VehicleHandleToken>,
+        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    ),
     mut bars: Query<&mut Transform, Without<RideMesh>>,
+    mut commands: Commands,
 ) {
     let Some(mut phys) = phys else { return };
     phys.bike_anchors.clear();
@@ -2744,13 +2808,13 @@ fn step_parked(
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, lean_limits, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         if *local_pillion == Some(root) {
             continue;
         }
-        let Ok((mut tf, vis)) = roots.get_mut(root) else {
+        let Ok((mut tf, vis, mesh)) = roots.get_mut(root) else {
             continue;
         };
         if *vis == Visibility::Hidden {
@@ -2769,13 +2833,28 @@ fn step_parked(
             }).unwrap_or(1.0);
             let c = r.controls.limited(r.speed, limit);
             let stop = c.handbrake || r.age > 0.4;
+            let before = r.speed;
             r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
                 if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
             if stop && r.speed < 0.0 { r.speed = 0.0; }
             r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
             let half = suspension.half_wheelbase_u();
-            let mut heading = yaw + (r.speed * r.steering.tan() / (2.0 * half.max(1.0)))
-                .clamp(-2.2, 2.2) * dt;
+            let turn = (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2);
+            let mut heading = yaw + turn * dt;
+            if r.bars.is_none() {
+                if let Some((node, rest)) = mesh.steer.and_then(|node| Some((node, *bars.get(node).ok()?))) {
+                    r.bars = Some((node, rest.rotation));
+                    commands.entity(node).try_insert_if_new((
+                        BikePart("bike_steer"),
+                        DrawnSteps { prev: rest, cur: rest, shown: rest },
+                    ));
+                }
+            }
+            if let Some((node, rest)) = r.bars {
+                if let Ok(mut bar) = bars.get_mut(node) {
+                    bar.rotation = rest * Quat::from_rotation_y(r.steering);
+                }
+            }
             let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
             let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, [bike, pillion.get(&root).copied()], &mut r.slip);
@@ -2786,8 +2865,9 @@ fn step_parked(
                 continue;
             }
             suspension.step(&mut to.z, road, 0.0, phys.world.params.gravity, dt);
+            r.lean_over(*lean_limits, turn, before, !suspension.airborne(), phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
-            tf.rotation = bike_rotation(heading, suspension.pitch, 0.0);
+            tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
             continue;
         }
         let (road, normal, _) = probe_axles_with_normal(
@@ -3052,6 +3132,10 @@ impl Settle {
     /// Takes `dt` seconds more and returns the share of the way gone, eased at both ends.
     fn step(&mut self, dt: f32) -> f32 {
         self.age += dt.max(0.0);
+        self.share()
+    }
+
+    fn share(&self) -> f32 {
         let k = (self.age / SETTLE_TIME).min(1.0);
         k * k * (3.0 - 2.0 * k)
     }
@@ -3159,6 +3243,13 @@ impl Suspension {
 
     fn airborne(&self) -> bool {
         self.comp == [0.0; 2]
+    }
+
+    /// Parked: how far the bars still are from straight, radians.
+    fn bars_turn(&self) -> f32 {
+        self.bars.map_or(0.0, |(_, left, rest)| {
+            (rest.inverse() * left).to_scaled_axis().y * (1.0 - self.settle.map_or(1.0, |s| s.share()))
+        })
     }
 
     fn compression(&self, road: Road, z: f32, up: f32) -> [f32; 2] {
@@ -4564,6 +4655,26 @@ impl PoseEase {
 fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
     Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+}
+
+impl RidePose {
+    /// What a rider whose bike another game moves does at the bars, read from the bike as it is
+    /// drawn (`rotation`, Bevy space): the lean, the pitch, the body's shift into the turn and the
+    /// controls held. `speed` in game units a second.
+    pub fn at_the_bars(self, rotation: Quat, speed: f32, (gas, brake): (f32, f32), seconds: f32) -> Self {
+        let (_, pitch, roll) = rotation.to_euler(EulerRot::YZX);
+        let rolling = (speed.abs() / STOP_SPEED).min(1.0);
+        Self {
+            lean: -roll,
+            pitch,
+            hang_off: (roll / BANK_LIMIT).clamp(-1.0, 1.0) * rolling,
+            throttle: gas,
+            brake,
+            seconds,
+            speed_fraction: (speed.abs() / DEFAULT_TOP_SPEED).min(1.0),
+            ..self
+        }
+    }
 }
 
 // [design] Cosmetic roll about the contact line, fading over walking speed.
@@ -10046,6 +10157,87 @@ mod tests {
         assert!(world.get::<Transform>(bar).unwrap().rotation.angle_between(Quat::IDENTITY) < 1e-3);
         let parked = &world.resource::<RideToggle>().parked[&root];
         assert!(parked.settle.is_none() && parked.bars.is_none());
+    }
+
+    /// How far the bike is drawn over to its left, radians.
+    fn drawn_left(world: &World, root: Entity) -> f32 {
+        let turn = world.get::<Transform>(root).unwrap().rotation;
+        let left = (turn * Vec3::X).cross(Vec3::Y).normalize() * -1.0;
+        (turn * Vec3::Y).dot(left).asin()
+    }
+
+    fn guest_steers(world: &mut World, root: Entity, steer: f32, brake: bool) {
+        world.resource_mut::<RideToggle>().drive_remote(root, if brake { 0.0 } else { 1.0 }, steer, 0.0, brake);
+        tick_riderless(world);
+    }
+
+    #[test]
+    fn a_bike_another_player_drives_leans_into_its_turns_and_settles_when_they_get_off() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let bar = world.spawn((Transform::default(), ChildOf(root))).id();
+        world.get_mut::<RideMesh>(root).unwrap().steer = Some(bar);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension { stand_lean: STAND_LEAN, ..default() });
+        tick_riderless(&mut world);
+        let mut last = drawn_left(&world, root);
+        assert!((last - STAND_LEAN).abs() < 1e-3, "on its stand: {last}");
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+
+        // Straight on, then left and right. Never faster than the spring turns the own bike over
+        // from full lean to full lean, about 0.16 radians a step.
+        let mut run = |steer: f32, brake: bool, ticks: usize| {
+            for tick in 0..ticks {
+                guest_steers(&mut world, root, steer, brake);
+                let now = drawn_left(&world, root);
+                assert!((now - last).abs() < 0.18, "jump at {steer} tick {tick}: {last} to {now}");
+                last = now;
+            }
+            let bars = world.get::<Transform>(bar).unwrap().rotation.to_scaled_axis().y;
+            assert!((bars - world.resource::<RideToggle>().bars_turn(root)).abs() < 1e-4);
+            (last, bars)
+        };
+        let (straight, _) = run(0.0, false, 180);
+        assert!(straight.abs() < 0.01, "upright on a straight: {straight}");
+        let (left, bars) = run(1.0, false, 60);
+        assert!(left > 0.2 && bars > 0.02, "left: {left}, bars {bars}");
+        let (right, bars) = run(-1.0, false, 60);
+        assert!(right < -0.2 && bars < -0.02, "right: {right}, bars {bars}");
+
+        // Got off in the turn: it stays as it is and goes over onto the stand from there.
+        world.resource_mut::<RideToggle>().release_driver(root);
+        assert!((world.resource::<RideToggle>().bars_turn(root) - bars).abs() < 1e-4);
+        let mut last = drawn_left(&world, root);
+        for tick in 0..48 {
+            tick_riderless(&mut world);
+            let now = drawn_left(&world, root);
+            assert!((now - last).abs() < 0.05, "jump off, tick {tick}: {last} to {now}");
+            last = now;
+        }
+        assert!((last - STAND_LEAN).abs() < 1e-3, "on the stand again: {last}");
+        assert_eq!(world.resource::<RideToggle>().bars_turn(root), 0.0);
+    }
+
+    #[test]
+    fn a_bike_another_player_stops_rests_on_a_foot() {
+        let mut bike = RemoteBike { speed: 20.0, ..default() };
+        for _ in 0..60 {
+            let before = bike.speed;
+            bike.speed = (bike.speed - 1.0).max(0.0);
+            bike.lean_over(LeanLimits::default(), 0.0, before, true, 686.0, 1.0 / 60.0);
+        }
+        assert!((bike.lean - REST_BANK).abs() < 1e-3, "{}", bike.lean);
+        // In the air it keeps the lean it left the ground with.
+        let mut bike = RemoteBike { speed: 900.0, bank: Bank { angle: 0.3, ..default() }, ..default() };
+        bike.lean_over(LeanLimits::default(), -2.0, 900.0, false, 686.0, 1.0 / 60.0);
+        assert_eq!(bike.lean, 0.3);
+    }
+
+    #[test]
+    fn a_driver_of_a_bike_another_game_moves_leans_with_it_as_drawn() {
+        let pose = RidePose::default().at_the_bars(bike_rotation(2.0, 0.2, 0.4), 900.0, (1.0, 0.0), 3.0);
+        assert!((pose.lean - 0.4).abs() < 1e-4 && (pose.pitch - 0.2).abs() < 1e-4, "{pose:?}");
+        // The own bike's rider shifts to the bike's left for a lean to the left.
+        assert!((pose.hang_off + 0.4 / BANK_LIMIT).abs() < 1e-4, "{}", pose.hang_off);
     }
 
     #[test]

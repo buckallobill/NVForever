@@ -36,7 +36,7 @@ use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::control::{LayerPlacement, PlayerControl};
 use nvf_play::PlayerCamera;
 use nvf_play::coop_tables::{game, Tables};
-use nvf_play::coop_vehicle_seats::Msg as SeatWireMsg;
+use nvf_play::coop_vehicle_seats::{bars_from_wire, bars_to_wire, Msg as SeatWireMsg};
 use nvf_play::codemod_p2d::vehicle_contact_aid as contact_aid;
 use nvf_play::furniture::PlayerSeat;
 use nvf_play::phys::PhysState;
@@ -44,7 +44,7 @@ use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::space;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::actors::ActorWorld;
@@ -492,6 +492,11 @@ struct LiveVehicleInfo {
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
 #[derive(Resource, Default)]
 pub struct VehiclePassengersState {
+    /// Host only: each bike as last sent, so one that still moves with nobody on it (going onto
+    /// its stand, sliding after a crash) is sent as often as a ridden one.
+    sent_bikes: HashMap<u32, SentBike>,
+    /// Guest only: the bars of the bikes the host sends.
+    bars: HashMap<u32, RemoteBars>,
     motion: motion::Frame,
     driver_slots: BTreeMap<u32, usize>,
     coop_connected: bool,
@@ -544,6 +549,63 @@ pub struct VehiclePassengersState {
     idle_sync_accum: f32,
 }
 
+/// A bike's place, turn and bars as last sent.
+#[derive(Clone, Copy)]
+struct SentBike {
+    pos: Vec3,
+    rot: Quat,
+    bars: i8,
+}
+
+impl SentBike {
+    fn moved(&self, now: &Self) -> bool {
+        self.pos.distance(now.pos) > 0.1 || self.rot.angle_between(now.rot) > 0.002 || self.bars != now.bars
+    }
+}
+
+/// The turn of one bike's bars as the host sent it, drawn on the same clock as its pose.
+#[derive(Default)]
+struct RemoteBars {
+    turns: VecDeque<(f64, f32)>,
+    /// The bars' node and its turn at rest.
+    node: Option<(Entity, Quat)>,
+}
+
+impl RemoteBars {
+    const KEEP: usize = 10;
+
+    /// The bars are turned `angle` at host time `t`. Straight or still bars are not sent, so after
+    /// a gap they were as last known until just before this.
+    fn push(&mut self, t: f64, angle: f32) {
+        // The host's clock began again.
+        if self.turns.back().is_some_and(|&(last, _)| t < last - 1.0) {
+            self.turns.clear();
+        }
+        let (last, was) = self.turns.back().copied().unwrap_or((f64::MIN, 0.0));
+        if t <= last {
+            return;
+        }
+        if t - last > 0.1 {
+            self.turns.push_back((t - f64::from(POSE_SYNC_INTERVAL), was));
+        }
+        self.turns.push_back((t, angle));
+        while self.turns.len() > Self::KEEP {
+            self.turns.pop_front();
+        }
+    }
+
+    /// The turn to draw at `now`, as far behind as the bike's pose is; the newest is held.
+    fn at(&self, now: f64) -> f32 {
+        let t = now - crate::vehicle_replica::RENDER_DELAY;
+        let Some(i) = self.turns.iter().position(|&(at, _)| at > t) else {
+            return self.turns.back().map_or(0.0, |x| x.1);
+        };
+        let (tb, b) = self.turns[i];
+        let Some(&(ta, a)) = i.checked_sub(1).and_then(|i| self.turns.get(i)) else { return b };
+        a + (b - a) * ((t - ta) / (tb - ta).max(1e-6)) as f32
+    }
+}
+
 impl VehiclePassengersState {
     fn note_contact(&mut self, id: u32, other: u32, stamp: u32, closing: f32, dv: f32) {
         if self.traces.len() < 64 && !self.traces.iter().any(|t| t.id == id && t.other == other
@@ -571,6 +633,7 @@ impl VehiclePassengersState {
             self.drive_input_accum = 0.0;
         }
         if !connected {
+            self.sent_bikes.clear();
             self.traces.clear();
             self.moving.clear();
         }
@@ -1231,6 +1294,14 @@ pub fn drive_passengers(
             }
         }
     }
+    if !is_guest {
+        // No host turns the bars any more.
+        for (node, rest) in state.bars.drain().filter_map(|(_, bars)| bars.node) {
+            if let Ok(mut tf) = q.transforms.get_mut(node) {
+                tf.rotation = rest;
+            }
+        }
+    }
     if let Some(ride) = world_p.ride.as_deref_mut() {
         if !is_guest && ride.local_pillion_root().is_some() {
             if let Some(ps) = world_p.player_seat.as_deref_mut() {
@@ -1281,7 +1352,7 @@ pub fn drive_passengers(
         }
         handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
     } else if is_guest {
-        handle_guest_coop_sync(&mut state, &mut world_p, &mut q.transforms, &mut vehicles, dt);
+        handle_guest_coop_sync(&mut state, &mut world_p, (&mut q.transforms, &q.parents), &mut vehicles, dt);
         if state.rig_sync.needs_sync() {
             let now = state.attachment_clock;
             state.rig_sync.apply_remote(&mut world_p, now);
@@ -1620,7 +1691,7 @@ fn handle_host_coop_messages(
                     }
                 }
             }
-            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } | SeatWireMsg::Shove { .. } => {}
+            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::BikeBars { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } | SeatWireMsg::Shove { .. } => {}
         }
     }
 
@@ -1671,6 +1742,7 @@ fn handle_host_coop_messages(
     }
     if !vehicles.is_empty() {
         state.moving.retain(|id| vehicles.iter().any(|v| v.vehicle_id == *id));
+        state.sent_bikes.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
         if let Some(tables) = world_p.tables.as_deref_mut() {
             for v in vehicles.iter() {
                 let occupied = v.seats.iter().any(|s| s.occupant.is_some())
@@ -1685,7 +1757,17 @@ fn handle_host_coop_messages(
                 let moving = v.speed_kmh > 0.5;
                 let settling = !moving && state.moving.remove(&v.vehicle_id);
                 if moving { state.moving.insert(v.vehicle_id); }
-                if (heartbeat && matches!(v.kind, LiveVehicleRef::Bike(_))) || occupied || moving || settling || contact.is_some() {
+                let bike = match v.kind {
+                    LiveVehicleRef::Bike(root) => Some(SentBike {
+                        pos: Vec3::from_array(v.pos_game),
+                        rot: Quat::from_array(v.rot_game),
+                        bars: bars_to_wire(world_p.ride.as_deref().map_or(0.0, |r| r.bars_turn(root))),
+                    }),
+                    LiveVehicleRef::Car(_) => None,
+                };
+                let sent = state.sent_bikes.get(&v.vehicle_id).copied();
+                let shifted = bike.zip(sent).is_some_and(|(now, sent)| sent.moved(&now));
+                if (heartbeat && bike.is_some()) || occupied || moving || settling || shifted || contact.is_some() {
                     if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
                         state.note_contact(v.vehicle_id, other, stamp_ms, closing, dv);
                     }
@@ -1706,6 +1788,13 @@ fn handle_host_coop_messages(
                     }
                     .encode();
                     tables.send(game::EVERYONE, game::VEHICLE_SEATS, blob);
+                    if let Some(bike) = bike {
+                        if bike.bars != 0 || sent.is_some_and(|s| s.bars != 0) {
+                            let msg = SeatWireMsg::BikeBars { vehicle_id: v.vehicle_id, stamp_ms, turn: bike.bars };
+                            tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+                        }
+                        state.sent_bikes.insert(v.vehicle_id, bike);
+                    }
                 }
             }
         }
@@ -1730,7 +1819,7 @@ fn draw_remote_bike(root: &mut Transform, pos: [f32; 3], frame: Quat) {
 fn handle_guest_coop_sync(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
-    transforms: &mut Query<&mut Transform>,
+    (transforms, parents): (&mut Query<&mut Transform>, &Query<&ChildOf>),
     vehicles: &mut [LiveVehicleInfo],
     dt: f32,
 ) {
@@ -1820,6 +1909,10 @@ fn handle_guest_coop_sync(
             }
             continue;
         }
+        if let SeatWireMsg::BikeBars { vehicle_id, stamp_ms, turn } = message {
+            state.bars.entry(vehicle_id).or_default().push(f64::from(stamp_ms) * 0.001, bars_from_wire(turn));
+            continue;
+        }
         let SeatWireMsg::VehiclePose {
             vehicle_id,
             pos,
@@ -1866,6 +1959,7 @@ fn handle_guest_coop_sync(
         }
     }
     state.replicas.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+    state.bars.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
     state.replica_log_accum += dt;
     let log_now = state.replica_log_accum >= 1.0;
     if log_now {
@@ -1913,6 +2007,17 @@ fn handle_guest_coop_sync(
                 LiveVehicleRef::Bike(root) => {
                     if let Ok(mut tf) = transforms.get_mut(root) {
                         draw_remote_bike(&mut tf, pos, sample.rot);
+                    }
+                    if let Some(bars) = state.bars.get_mut(&vehicle_id) {
+                        let steer = world_p.ride_meshes.get(root).ok().and_then(|(_, mesh, _)| mesh.steer);
+                        if bars.node.map(|n| n.0) != steer {
+                            bars.node = steer.and_then(|node| Some((node, transforms.get(node).ok()?.rotation)));
+                        }
+                        if let Some((node, rest)) = bars.node {
+                            if let Ok(mut tf) = transforms.get_mut(node) {
+                                tf.rotation = rest * Quat::from_rotation_y(bars.at(now));
+                            }
+                        }
                     }
                 }
             }
@@ -2104,6 +2209,26 @@ fn handle_guest_coop_sync(
                             heading: v.heading,
                             bike_frame: v.frame,
                             ..Default::default()
+                        };
+                        // The driver holds the bars and stands on the pegs, on the bike as drawn now.
+                        let pose = match (world_p.ride_meshes.get(root), transforms.get(root)) {
+                            (Ok((_, mesh, _)), Ok(drawn)) if sidx == 0 => {
+                                let at = |node: Option<Entity>| {
+                                    marker_world_bevy(root, node?, transforms, parents)
+                                        .map(|p| Vec3::from_array(space::to_game(p)))
+                                };
+                                let held = world_p.ride.as_deref().map_or((0.0, 0.0), |r| {
+                                    let (gas, _, brake, _) = r.bike_input();
+                                    (gas, brake)
+                                });
+                                let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
+                                RidePose {
+                                    grips: [mesh.grip_l, mesh.grip_r].map(at),
+                                    pegs: [mesh.peg_l, mesh.peg_r].map(at),
+                                    ..pose.at_the_bars(drawn.rotation, speed, held, now as f32)
+                                }
+                            }
+                            _ => pose,
                         };
                         if let Some(ride) = world_p.ride.as_deref_mut() {
                             ride.set_local_pillion(Some(root), Some(pose));
@@ -3062,6 +3187,35 @@ mod tests {
         // Within 1 cm of the seat the guest's eye is set over (0.7 game units).
         let off = Vec3::from_array(carried_to).distance(Vec3::from_array(on(&drawn)));
         assert!(off < 0.7, "{off}");
+    }
+
+    #[test]
+    fn remote_bars_turn_between_packets_without_a_jump() {
+        let delay = crate::vehicle_replica::RENDER_DELAY;
+        let step = f64::from(POSE_SYNC_INTERVAL);
+        let mut bars = RemoteBars::default();
+        assert_eq!(bars.at(1.0), 0.0, "straight before any came");
+        // The first after a long straight: they turn over one packet, not over the whole gap.
+        bars.push(5.0, 0.0);
+        bars.push(9.0, 0.2);
+        assert!(bars.at(9.0 - step + delay).abs() < 1e-4);
+        assert!((bars.at(9.0 - step * 0.5 + delay) - 0.1).abs() < 1e-4);
+        bars.push(9.0 + step, 0.4);
+        assert!((bars.at(9.0 + step * 0.5 + delay) - 0.3).abs() < 1e-4);
+        // Late packets: held. Old or doubled ones: ignored. A host clock begun again: taken.
+        assert!((bars.at(12.0) - 0.4).abs() < 1e-6);
+        bars.push(9.0, -0.4);
+        assert!((bars.at(12.0) - 0.4).abs() < 1e-6);
+        bars.push(2.0, 0.1);
+        assert!((bars.at(12.0) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_bike_is_sent_often_while_it_leans_with_nobody_on_it() {
+        let at = |lean: f32, bars: i8| SentBike { pos: Vec3::ZERO, rot: Quat::from_rotation_y(lean), bars };
+        assert!(!at(0.1, 0).moved(&at(0.1, 0)));
+        assert!(at(0.1, 0).moved(&at(0.11, 0)));
+        assert!(at(0.1, 0).moved(&at(0.1, 1)));
     }
 
     #[test]
