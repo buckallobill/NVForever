@@ -148,6 +148,9 @@ pub const DROP_GAP: f32 = 100.0;
 pub const LIFTED_TIME: f32 = 1.0;
 pub const LIFTED_SPEED: f32 = 1200.0;
 pub const LIFTED_SPIN: f32 = 20.0;
+/// A launched body whose bones are on average farther than this from its launch pivot
+/// (game units, 2 m) holds a pose from somewhere else: it is moved there.
+const STALE_POSE: f32 = 140.0;
 
 /// Minimum surface clearance (metres) when pushing a freshly crashed ragdoll out of
 /// its bike's collision shapes before the first physics step [design].
@@ -678,7 +681,14 @@ fn start(
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),
         };
-        let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        let Some(mut nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        // A thrown body starts where it was thrown from, whatever pose its bones held: before
+        // the ground there is asked for, as the place the pose was left may be unloaded.
+        if let Some((pivot, _)) = c.rigid {
+            if let Some(off) = onto_pivot(&mut nodes, pivot) {
+                warn!("ragdoll: actor {:08X}: its pose was {off:.0} units from where it was thrown: moved there", rig.reference);
+            }
+        }
         let raw_z0 = nodes[0].translation[2];
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
@@ -835,6 +845,26 @@ fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying
 /// foundation on it: `PhysState::surface_over`), moved straight down until that bone is
 /// [`LIFT_ABOVE`] over it. Outdoors only (no terrain indoors). Returns the pose and
 /// whether it moved.
+/// Move a pose whose bones are on average more than [`STALE_POSE`] from `pivot` onto it,
+/// whole. Returns how far off it was.
+fn onto_pivot(nodes: &mut [Iso], pivot: [f32; 3]) -> Option<f32> {
+    let count = nodes.len().max(1) as f32;
+    let middle = nodes
+        .iter()
+        .map(|n| Vec3::from(n.translation))
+        .sum::<Vec3>()
+        / count;
+    let by = Vec3::from(pivot) - middle;
+    let off = by.length();
+    if nodes.is_empty() || !off.is_finite() || off <= STALE_POSE {
+        return None;
+    }
+    for n in nodes {
+        n.translation = (Vec3::from(n.translation) + by).to_array();
+    }
+    Some(off)
+}
+
 fn set_down(phys: &mut PhysState, id: u32, nodes: Vec<Iso>) -> (Vec<Iso>, bool) {
     let Some(first) = nodes.first().map(|n| n.translation) else { return (nodes, false) };
     let Some(t) = phys.terrain_z(first[0], first[1]) else { return (nodes, false) };
@@ -1553,6 +1583,35 @@ mod tests {
     fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
+    }
+
+    /// A bike crash (spin about a seat at the origin) with the body's bones at `bones_at`:
+    /// where its ragdoll starts and how fast.
+    fn thrown(bones_at: [f32; 3]) -> (Vec3, f32) {
+        let (mut world, e) = killed(false, false, false);
+        let pelvis = world.get::<ActorRig>(e).unwrap().nodes[1];
+        *world.get_mut::<GlobalTransform>(pelvis).unwrap() =
+            GlobalTransform::from_translation(space::to_bevy(bones_at));
+        let mut c = world.get_mut::<Corpse>(e).unwrap();
+        c.velocity = [0.0, -1931.0, 126.0];
+        c.rigid = Some(([0.0, 0.0, 70.0], [3.3, 0.0, 0.0]));
+        run_start(&mut world);
+        let phys = world.resource::<PhysState>();
+        let at = phys.world.ragdoll_center(KILLED).expect("built");
+        (Vec3::from(at), phys.world.ragdoll_speed(KILLED).unwrap().0)
+    }
+
+    #[test]
+    fn a_crash_after_a_long_ride_starts_at_the_bike_and_no_faster_than_the_throw() {
+        let throw = Vec3::new(0.0, -1931.0, 126.0).length();
+        // Seated on the bike: started there, with the spin's own speed.
+        let (at, speed) = thrown([0.0, 0.0, 90.0]);
+        assert!(at.distance(Vec3::new(0.0, 0.0, 90.0)) < 5.0, "{at}");
+        assert!(speed > throw - 100.0 && speed < throw + 100.0, "{speed}");
+        // The bones left where the player got on, 5 km back.
+        let (at, speed) = thrown([0.0, 350_000.0, 90.0]);
+        assert!(at.distance(Vec3::new(0.0, 0.0, 70.0)) < 5.0, "{at}");
+        assert!(speed < throw + 100.0, "{speed}");
     }
 
     /// Its root's up axis (game z: the actor's root is in game space) after `start`.

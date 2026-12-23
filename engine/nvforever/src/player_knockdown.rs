@@ -153,6 +153,9 @@ impl PlayerKnockdown {
 }
 
 struct Down {
+    /// The player's feet as they were thrown from a ride: where they get up if the body
+    /// ends up in the air. `None` for any other knockdown.
+    fell_from_ride: Option<[f32; 3]>,
     /// The view was first person when the player fell.
     was_first: bool,
     /// The view was from outside when the player fell: the third-person view comes back
@@ -385,6 +388,7 @@ fn watch(
         let outside_view = body.is_some() || chase.is_some() || !was_first;
         control.knockdown_cam = outside_view;
         kd.down = Some(Down {
+            fell_from_ride: crash.is_some().then_some(player.feet),
             was_first: was_first && body.is_some(),
             outside: !was_first,
             outside_view,
@@ -435,7 +439,10 @@ fn watch(
         }
         Phase::Lying => {
             // Its time is over: the ragdoll goes and the get-up clip plays.
-            let lay = d.body.as_ref().and_then(|(_, rig)| pelvis_head(rig, &globals));
+            let mut lay = d
+                .body
+                .as_ref()
+                .and_then(|(_, rig)| pelvis_head(rig, &globals));
             if let Some((root, _)) = d.body.as_ref() {
                 commands.entity(*root).remove::<(PlayerRig, Corpse)>();
                 if let Some(p) = phys.as_deref_mut() {
@@ -449,8 +456,20 @@ fn watch(
                 // Stand on the ground under the pelvis, facing along the body (the clip's
                 // own turn is laid over it once it plays).
                 if let Some(p) = phys.as_deref_mut() {
-                    p.place_player(pelvis, 60.0, 1000.0);
-                    player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
+                    // Thrown from a ride and nothing under the body: up where they fell from,
+                    // and not laid back over a body in the air.
+                    let back = d
+                        .fell_from_ride
+                        .filter(|_| p.ground_below(pelvis, 60.0, 1000.0).is_none());
+                    if let Some(fell) = back {
+                        warn!("player knockdown: nothing under the body at ({:.0}, {:.0}, {:.0}): up where the player fell", pelvis[0], pelvis[1], pelvis[2]);
+                        lay = None;
+                        p.place_player(fell, 60.0, 100_000.0);
+                        player.feet = p.player.as_ref().map_or(fell, |c| c.feet);
+                    } else {
+                        p.place_player(pelvis, 60.0, 1000.0);
+                        player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
+                    }
                 }
                 let dir = Vec2::new(head[0] - pelvis[0], head[1] - pelvis[1]);
                 if dir.length() > 1.0 {
@@ -639,6 +658,7 @@ mod tests {
         let revive = chase.is_some();
         PlayerKnockdown {
             down: Some(Down {
+                fell_from_ride: None,
                 was_first: true,
                 outside: false,
                 outside_view,
