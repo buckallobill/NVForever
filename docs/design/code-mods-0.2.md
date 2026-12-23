@@ -311,7 +311,14 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     frame keeps V.A.T.S. shut by any key, pad button or touch button, and closes its target
     screen if it is open (a shot already playing finishes). The name `stance` is not a key:
     consuming it every frame holds the player standing, as being mounted does, for a mount
-    the engine cannot see (a rider moved by velocity, a climb not yet attached).
+    the engine cannot see (a rider moved by velocity, a climb not yet attached). Two more
+    names are not keys and work the same way, frame by frame. `turn` keeps the player's body
+    turned as it is in third person while looking around turns the camera alone, for steps the
+    body must finish first (climbing out of a vehicle); when no mod asks any more the body
+    comes round to where the camera looks. In first person the view is the body, so nothing is
+    held. `ride` holds the bike the player rides: no gas, reverse, steering or lean, and its
+    handbrake is on. A co-op guest's bike is held by the guest's own game, which sends the
+    host those controls. Neither takes a key from anyone.
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying
