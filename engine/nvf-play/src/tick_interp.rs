@@ -26,6 +26,21 @@ pub const MAX_EXTRAPOLATE_TICKS: f32 = 2.0;
 /// moved (about 7 m in 1/60 s): drawn there at once.
 pub const TELEPORT_UNITS: f32 = 500.0;
 
+/// Two writes of a part turned farther apart than this (radians, about 150 degrees) are not
+/// blended: a blend turns the short way, which for a wheel near half a turn per step runs backwards.
+pub const SPIN_LIMIT: f32 = 2.6;
+
+/// Whether parts that move once a step (a mod vehicle's, a bike's) are drawn between steps
+/// (`NVF_PART_INTERP=0` draws them as written), and whether each frame logs them
+/// (`NVF_INTERP_TRACE=1`).
+pub fn part_flags() -> (bool, bool) {
+    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
+        (!is("NVF_PART_INTERP", "0"), is("NVF_INTERP_TRACE", "1"))
+    })
+}
+
 /// Where a frame is drawn on the steps' clock.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TickClock {

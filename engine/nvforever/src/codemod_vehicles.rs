@@ -177,16 +177,6 @@ pub fn trace_drawn_cars(
     }
 }
 
-/// Whether mod-written parts are drawn between movement ticks (`NVF_PART_INTERP=0` draws
-/// them as written), and whether each frame logs them (`NVF_INTERP_TRACE=1`).
-fn part_flags() -> (bool, bool) {
-    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    *FLAGS.get_or_init(|| {
-        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
-        (!is("NVF_PART_INTERP", "0"), is("NVF_INTERP_TRACE", "1"))
-    })
-}
-
 /// Undo the asset's forward-axis correction, then convert Bevy axes back to game axes.
 pub(crate) fn chassis_frame(root: Quat, model: Quat) -> Quat {
     let y_to_z = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -320,7 +310,7 @@ pub fn drive_vehicles(
     if let Some(phys) = phys.as_deref() {
         let now = phys.world.steps();
         let tick = hooks.as_deref().map_or(now, |h| h.answered_tick(now));
-        let (clock, (smooth, traced)) = (phys.draw_clock(), part_flags());
+        let (clock, (smooth, traced)) = (phys.draw_clock(), nvf_play::tick_interp::part_flags());
         let frame = frame.as_deref().map_or(0, |f| f.0);
         bridge2d.draw_parts(&mut snapshot, tick, clock, smooth, &mut |token, part, written, drawn| {
             if traced {

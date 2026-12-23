@@ -4,13 +4,10 @@
 //! the newest write.
 
 use super::{PartTransform, Phase2dBridge, VehicleRenderItem};
-use crate::tick_interp::{Blend, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS};
+use crate::tick_interp::{Blend, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS, SPIN_LIMIT};
 use bevy::prelude::{Quat, Vec3};
 use fnv_codemod::owned_handles::HandleToken;
 
-/// Two writes turned farther apart than this (radians, about 150 degrees) are not blended:
-/// a blend turns the short way, which for a wheel near half a turn per step runs backwards.
-const SPIN_LIMIT: f32 = 2.6;
 /// A part moved farther than this (game units) in one step was placed, not moved.
 const JUMP_UNITS: f32 = 100.0;
 /// A scale changed by more than this in one step hides or shows a part.

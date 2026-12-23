@@ -1541,8 +1541,16 @@ struct DrawnSteps {
 /// A step's move longer than this (metres) is a teleport, drawn where it lands.
 const DRAWN_JUMP: f32 = 5.0;
 
+/// A bike's wheel or handlebar node, drawn between steps as its root is.
+#[derive(Component)]
+struct BikePart(&'static str);
+
+/// What is drawn between steps: bikes and their moving parts.
+type BetweenSteps = Or<(With<RideMesh>, With<BikePart>)>;
+type StepRows<'a> = (Entity, &'a mut Transform, Option<&'a mut DrawnSteps>, Option<&'a BikePart>);
+
 /// Before a physics step: put each bike back on its last step's transform.
-fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transform, &mut DrawnSteps), With<RideMesh>>) {
+fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transform, &mut DrawnSteps), BetweenSteps>) {
     for (mut tf, mut d) in &mut roots {
         if *tf != d.shown {
             d.cur = *tf;
@@ -1561,7 +1569,7 @@ fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transf
 }
 
 /// After a physics step: keep where it put each bike.
-fn keep_step_pose(mut roots: Query<(&Transform, &mut DrawnSteps), With<RideMesh>>) {
+fn keep_step_pose(mut roots: Query<(&Transform, &mut DrawnSteps), BetweenSteps>) {
     for (tf, mut d) in &mut roots {
         d.cur = *tf;
         d.shown = *tf;
@@ -1572,14 +1580,16 @@ fn keep_step_pose(mut roots: Query<(&Transform, &mut DrawnSteps), With<RideMesh>
 /// rate shows a new pose every frame. The rider, the camera and the player follow the drawn root.
 fn draw_between_steps(
     time: Res<Time<Fixed>>,
+    frame: Option<Res<bevy::diagnostic::FrameCount>>,
     mut commands: Commands,
     mut ride: ResMut<RideToggle>,
-    mut roots: Query<(Entity, &mut Transform, Option<&mut DrawnSteps>), With<RideMesh>>,
+    mut roots: Query<StepRows<'static>, BetweenSteps>,
 ) {
     let alpha = time.overstep_fraction().clamp(0.0, 1.0);
+    let (smooth, traced) = crate::tick_interp::part_flags();
     let mounted_root = ride.mounted.as_ref().map(|m| m.root);
     let mut shift = Vec3::ZERO;
-    for (entity, mut tf, drawn) in &mut roots {
+    for (entity, mut tf, drawn, part) in &mut roots {
         let Some(mut d) = drawn else {
             commands.entity(entity).try_insert(DrawnSteps { prev: *tf, cur: *tf, shown: *tf });
             continue;
@@ -1589,15 +1599,22 @@ fn draw_between_steps(
             d.prev = *tf;
             d.cur = *tf;
         }
-        let drawn = if d.prev.translation.distance(d.cur.translation) > DRAWN_JUMP {
+        let drawn = if d.prev.translation.distance(d.cur.translation) > DRAWN_JUMP || (part.is_some() && !smooth) {
             d.cur
         } else {
+            let spun = d.prev.rotation.angle_between(d.cur.rotation) > crate::tick_interp::SPIN_LIMIT;
             Transform {
                 translation: d.prev.translation.lerp(d.cur.translation, alpha),
-                rotation: d.prev.rotation.slerp(d.cur.rotation, alpha),
+                rotation: if spun { d.cur.rotation } else { d.prev.rotation.slerp(d.cur.rotation, alpha) },
                 scale: d.cur.scale,
             }
         };
+        if let (Some(BikePart(name)), true) = (part, traced) {
+            let clock = time.elapsed_secs_f64() / time.timestep().as_secs_f64() - 1.0 + f64::from(alpha);
+            info!("part-trace frame={} time={clock:.4} token=0 part={name} w_pos={:.4?} w_rot={:.5?} d_pos={:.4?} d_rot={:.5?}",
+                frame.as_deref().map_or(0, |f| f.0), d.cur.translation.to_array(), d.cur.rotation.to_array(),
+                drawn.translation.to_array(), drawn.rotation.to_array());
+        }
         if mounted_root == Some(entity) {
             shift = Vec3::from_array(space::to_game(drawn.translation))
                 - Vec3::from_array(space::to_game(d.cur.translation));
@@ -6219,6 +6236,15 @@ fn mount(
     });
     let surface = bikes.sample_surface(root, mesh, &upright_tf);
     let wheelbase_m = bikes.wheelbase_m(root, mesh, &upright_tf);
+    let parts = [
+        (wheels[0].map(|w| w.0), "bike_wheel_f"),
+        (wheels[1].map(|w| w.0), "bike_wheel_r"),
+        (steering.map(|s| s.0), "bike_steer"),
+    ];
+    for (node, name) in parts {
+        let Some((node, tf)) = node.and_then(|node| bikes.nodes.get(node).ok().map(|found| (node, *found.0))) else { continue };
+        rider.commands.entity(node).try_insert_if_new((BikePart(name), DrawnSteps { prev: tf, cur: tf, shown: tf }));
+    }
     ride.driver_generation = ride.new_generation();
     let m = ride.mounted.insert(Mount {
         before_step: None,
@@ -6587,6 +6613,19 @@ mod tests {
         world.get_mut::<Transform>(root).unwrap().translation.x = 3.0;
         draw(&mut world);
         assert_eq!(x(&world), 3.0, "a move made outside the steps stays");
+
+        // A wheel: turned halfway between steps, but drawn as written near half a turn a step.
+        let rest = Transform::IDENTITY;
+        let wheel = world.spawn((rest, BikePart("bike_wheel_f"), DrawnSteps { prev: rest, cur: rest, shown: rest })).id();
+        let turn = |world: &mut World, to: f32| {
+            world.run_system_once(restore_step_pose).unwrap();
+            world.get_mut::<Transform>(wheel).unwrap().rotation = Quat::from_rotation_z(to);
+            world.run_system_once(keep_step_pose).unwrap();
+            world.run_system_once(draw_between_steps).unwrap();
+            world.get::<Transform>(wheel).unwrap().rotation
+        };
+        assert!(turn(&mut world, 1.0).angle_between(Quat::from_rotation_z(0.5)) < 1e-2);
+        assert!(turn(&mut world, 3.9).angle_between(Quat::from_rotation_z(3.9)) < 1e-2);
     }
 
     #[test]
