@@ -6678,7 +6678,10 @@ fn drive_body(
         state.arms_seat = ride.filter(|_| first);
         let body_check = body_check.filter(|_| third);
         log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None }, body_check);
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
+        // On a bike the gun stays on the rider's back all the way: hidden while riding, it was gone
+        // the moment they got on and back the moment they got off. A car's seat and roof would cut it.
+        let slung = third && bike_ride.is_some();
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: slung }, first, hidden);
         return;
     }
     if let Some(o) = furniture.0.as_ref() {
