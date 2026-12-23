@@ -247,7 +247,7 @@ impl Game<'_> {
     /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
     /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
-    /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked), units the hips move to the
+    /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
     /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
     /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn]` changes how ridden bikes handle,
     /// each 0 leaving the engine's own: a share of its acceleration; the most sideways g in a turn and
@@ -314,10 +314,11 @@ impl Game<'_> {
             "setriderider" => {
                 let mut style = [0.0_f32, 0.0, 1.0];
                 for (i, (value, most)) in style.iter_mut().zip([45.0, 20.0, 1.0]).enumerate() {
+                    let least = if i == 0 { -most } else { 0.0 };
                     match args.get(i) {
-                        Some(XVal::Num(n)) if (0.0..=most).contains(n) => *value = *n as f32,
+                        Some(XVal::Num(n)) if (least..=most).contains(n) => *value = *n as f32,
                         None if i > 0 => {}
-                        _ => return Some(Err("SetRideRider takes roll 0..45 [hips 0..20] [level 0..1]".to_string())),
+                        _ => return Some(Err("SetRideRider takes roll -45..45 [hips 0..20] [level 0..1]".to_string())),
                     }
                 }
                 self.gaps.ride_rider_request = Some(style);
