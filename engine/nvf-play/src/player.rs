@@ -370,7 +370,7 @@ pub fn look_turn(before: (f32, f32), after: (f32, f32)) -> [f32; 2] {
 
 /// Tell the scripts the frame's look turn ([`LookTurn`]), after [`mouse_look`] set it.
 /// It is taken, so a frame the look does not run on (a menu) tells no turn.
-fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
+pub(crate) fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
     let turn = turned.0;
     if turn != [0.0; 2] {
         turned.0 = [0.0; 2];
