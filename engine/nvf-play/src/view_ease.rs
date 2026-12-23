@@ -490,6 +490,37 @@ mod tests {
         }
     }
 
+    /// From in front of, behind and either side of the car, the chest is inside the picture all the way.
+    #[test]
+    fn getting_in_from_any_side_keeps_the_chest_in_the_picture() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let seat_view = Pose {
+            at: Vec3::new(0.0, 90.0, -380.0),
+            turn: Quat::from_rotation_y(PI) * Quat::from_rotation_x(-0.23),
+        };
+        for side in [0.0, FRAC_PI_2, PI, -FRAC_PI_2] {
+            // Behind the player, over the shoulder, looking a little down.
+            let swung = Quat::from_rotation_y(side);
+            let start = Pose {
+                at: swung * Vec3::new(40.0, 40.0, 250.0),
+                turn: swung * Quat::from_rotation_x(-0.16),
+            };
+            let mut ease = ViewEase::default();
+            ease.chest = Some(Vec3::ZERO);
+            ease.drawn = Some(ease.step(start, 0.016));
+            ease.drawn = Some(ease.step(start, 0.016));
+            ease.ask(0.7, false);
+            for i in 0..60 {
+                let now = ease.step(seat_view, UNEVEN[i % 3]);
+                ease.drawn = Some(now);
+                // Half the picture's height is 0.52 rad.
+                let off = (now.turn * Vec3::NEG_Z).angle_between(-now.at);
+                assert!(off < 0.2, "{side} {i}: {off}");
+            }
+            assert_eq!(ease.step(seat_view, 0.016), seat_view);
+        }
+    }
+
     #[test]
     fn a_mouse_turn_begun_during_a_move_does_not_start_it_over() {
         let mut ease = ViewEase::default();
