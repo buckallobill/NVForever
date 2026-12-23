@@ -230,6 +230,8 @@ mod pipeline_gate;
 // Why the renderer is not on Vulkan, said once at start (#7294).
 mod backend_note;
 mod pipeline_disk_cache;
+// One log line for a slow frame: what it waited for.
+mod slow_frame;
 mod pipeline_prewarm;
 mod lockpick_view;
 mod roulette_view;
@@ -2951,6 +2953,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })
     // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs).
     .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
+    .add_plugins(slow_frame::SlowFramePlugin)
     // Lights clustered on the CPU, Bevy's own fallback: its GPU clustering made about six
     // new GPU buffers a frame (10,235 in 30 s at night against 4,060 on the CPU), GPU
     // memory made and freed every frame behind the night stalls (#897; wgpu trace,
