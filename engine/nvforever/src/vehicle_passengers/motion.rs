@@ -359,7 +359,8 @@ fn limbs(joints: &[(Entity, Transform)], bone: &dyn Fn(&str) -> Option<Entity>, 
     Some(keyed::Limbs {
         parent,
         pelvis: find("Bip01 Pelvis")?,
-        back: ["Bip01 Spine", "Bip01 Spine1", "Bip01 Spine2", "Bip01 Neck"].into_iter().filter_map(find).collect(),
+        // Not the neck: the arms hang from it, and bending it would throw them about.
+        back: ["Bip01 Spine", "Bip01 Spine1", "Bip01 Spine2"].into_iter().filter_map(find).collect(),
         head: find("Bip01 Head"),
         arms: [limb(["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]), limb(["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"])],
         legs: [limb(["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]), limb(["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"])],

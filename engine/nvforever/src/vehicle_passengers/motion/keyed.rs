@@ -189,15 +189,46 @@ fn arc(from: Vec3, to: Vec3) -> Quat {
     }
 }
 
-/// Which way an elbow points for an arm along `axis`: back when it hangs, down when it reaches
-/// ahead, always a little out. It swings with the arm, so it never jumps as the arm comes round.
+/// Which way an elbow points for an arm along `axis`: down when it reaches ahead, back when it
+/// hangs, always a little out. It swings with the arm from the way arms mostly reach, ahead and
+/// out, so the one direction where it could flip is behind the other shoulder.
 fn elbow(forward: Vec3, up: Vec3, out: Vec3, axis: Vec3) -> Vec3 {
-    arc(forward * 0.5 - up, axis) * (out * 0.45 - forward - up * 0.5)
+    arc(forward - up * 0.6 + out * 0.3, axis) * (out * 0.45 - up - forward * 0.35)
 }
 
 /// The same for a knee: ahead when standing, up when the leg reaches ahead, and a little out.
 fn knee(forward: Vec3, up: Vec3, out: Vec3, axis: Vec3) -> Vec3 {
     arc(forward * 0.5 - up, axis) * (out * 0.2 + forward + up * 0.5)
+}
+
+/// The last part of a limb's length, which it only nears: a limb pulled all the way straight
+/// snaps its middle joint.
+const SOFT: f32 = 0.045;
+
+/// How far a limb `length` long goes toward something `distance` away: all the way until it is
+/// nearly straight, then ever slower.
+fn stretched(distance: f32, length: f32) -> f32 {
+    let last = SOFT * length;
+    let over = distance - (length - last);
+    if over <= 0.0 { distance } else { length - last * (-over / last).exp() }
+}
+
+/// How far the hips move, for each of `legs` (from hip to where its foot goes, and its length)
+/// to reach without being pulled straight.
+fn give(legs: &[(Vec3, f32)]) -> Vec3 {
+    let mut moved = Vec3::ZERO;
+    for _ in 0..4 {
+        for &(leg, length) in legs {
+            let (short, last) = (leg - moved, SOFT * length);
+            let over = short.length() - (length - 2.0 * last);
+            if over > 0.0 {
+                // Starts softly, so the hips never jerk.
+                let by = if over < 2.0 * last { over * over / (4.0 * last) } else { over - last };
+                moved += short.normalize_or_zero() * by * 0.7;
+            }
+        }
+    }
+    moved
 }
 
 /// Brings a limb's end to `target`, or as near as its length lets it. The middle joint points
@@ -215,7 +246,9 @@ fn reach(limbs: &Limbs, locals: &mut [Transform], posed: &mut Body, limb: [usize
     let pole = if own == Vec3::ZERO { bend } else {
         Quat::from_axis_angle(axis, own.cross(bend).dot(axis).atan2(own.dot(bend)) * natural) * own
     };
-    let (new_mid, new_end) = crate::codemod_anim_ik::solve_two_bone_ik(root, mid, end, target, Some(root + pole * 100.0));
+    let (far, length) = (target.distance(root), mid.distance(root) + end.distance(mid));
+    let near = root + axis * (far + (stretched(far, length) - far) * natural);
+    let (new_mid, new_end) = crate::codemod_anim_ik::solve_two_bone_ik(root, mid, end, near, Some(root + pole * 100.0));
     turn(limbs, locals, posed, limb[0], arc(mid - root, new_mid - root));
     let (mid, end) = (at(posed, 1), at(posed, 2));
     turn(limbs, locals, posed, limb[1], arc(end - mid, new_end - mid));
@@ -261,6 +294,21 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         locals[0].translation += hips.at - posed.world[limbs.pelvis].translation;
         posed = body(limbs, &locals);
     }
+    // Both ends of the motion are the real poses; what is worked out between them fades in and out.
+    let ends = (t.min(motion.duration - t) / 0.3).clamp(0.0, 1.0);
+    let natural = ends * ends * (3.0 - 2.0 * ends);
+    // A foot that carries stays where it is: the hips come to it instead.
+    let mut legs = Vec::with_capacity(2);
+    for (leg, part) in limbs.legs.iter().zip([SeatPart::LeftFoot, SeatPart::RightFoot]) {
+        let (Some(leg), Some((goal, ..))) = (leg, goal(part, &posed)) else { continue };
+        let [hip, knee, foot] = leg.map(|i| posed.world[i].translation);
+        legs.push((goal.at - hip, knee.distance(hip) + foot.distance(knee)));
+    }
+    let moved = give(&legs) * natural;
+    if moved != Vec3::ZERO {
+        locals[0].translation += moved;
+        posed = body(limbs, &locals);
+    }
     let mut off = [0.0; 5];
     if let (Some(head), Some((goal, ..))) = (limbs.head, goal(SeatPart::Head, &posed)) {
         // The whole back shares the bend, the upper bones most of what is left each time.
@@ -274,9 +322,6 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         }
         off[0] = posed.world[head].translation.distance(goal.at);
     }
-    // Knees and elbows leave the first pose and meet the last one as those have them.
-    let ends = (t.min(motion.duration - t) / 0.3).clamp(0.0, 1.0);
-    let natural = ends * ends * (3.0 - 2.0 * ends);
     // The way the hips face.
     let up = place.frame * Vec3::Z;
     let forward = match limbs.legs {
@@ -367,6 +412,47 @@ pub(crate) mod tests {
         let [left, right] = limbs.legs.map(|l| l.unwrap()[2]);
         assert!(yaw(left, 1.0) < 0.1, "a foot still in its real pose stays as it is");
         assert!((yaw(right, 1.0) - 90.0).abs() < 0.1, "one the keys carry goes along");
+    }
+
+    #[test]
+    fn a_limb_slows_down_before_it_is_straight() {
+        let mut last = 0.0;
+        for n in 0..=200 {
+            let at = stretched(n as f32, 100.0);
+            assert!(at >= last && at - last <= 1.001 && at <= 100.0, "{n}: {last} to {at}");
+            last = at;
+        }
+        assert_eq!(stretched(90.0, 100.0), 90.0);
+    }
+
+    #[test]
+    fn hips_come_along_when_a_foot_is_too_far_away() {
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        assert_eq!(give(&[(down * 80.0, 100.0), (down * 85.0, 100.0)]), Vec3::ZERO);
+        let moved = give(&[(down * 120.0, 100.0)]);
+        assert!((down * 120.0 - moved).length() < 100.0 && moved.x == 0.0, "{moved}");
+        let mut last = 0.0;
+        for n in 0..300 {
+            let now = give(&[(down * (80.0 + n as f32 * 0.1), 100.0)]).length();
+            assert!(now >= last && now - last < 0.11, "{n}: {last} to {now}");
+            last = now;
+        }
+    }
+
+    #[test]
+    fn a_planted_foot_stays_put_under_hips_that_go_too_far() {
+        let (limbs, stand) = person();
+        let motion = SeatMotion { duration: 2.0, keys: vec![
+            key(SeatPart::Hips, 1.0, SeatAnchor::Standing, [40.0, 0.0, 10.0]),
+            key(SeatPart::LeftFoot, 1.9, SeatAnchor::Standing, [0.0; 3]),
+        ] };
+        let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &|p, _| p };
+        let foot = limbs.legs[0].unwrap()[2];
+        let start = body(&limbs, &stand).world[foot].translation;
+        for n in 24..=96 {
+            let at = body(&limbs, &pose(&limbs, &stand, &stand, &motion, true, 0.0, &place, n as f32 / 60.0).locals).world[foot].translation;
+            assert!(at.distance(start) < 1.0, "{n}: {}", at.distance(start));
+        }
     }
 
     #[test]
