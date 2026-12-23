@@ -8741,7 +8741,8 @@ mod tests {
         assert!(app.world().resource::<RideToggle>().mounted.is_none());
         assert_eq!(*app.world().resource::<PlayerSeat>(), PlayerSeat::default());
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
-        assert_eq!(app.world().get::<Transform>(steer).unwrap().rotation, rest);
+        // Turned back by the same angle: equal but for rounding.
+        assert!(app.world().get::<Transform>(steer).unwrap().rotation.dot(rest).abs() > 1.0 - 1e-5);
         assert!(app.world().resource::<Player>().body_eye.is_none());
         assert!(app.world().resource::<PlayerControl>().weapon_out);
         assert!(!app
