@@ -765,7 +765,7 @@ fn pose_finalize(
         if actor == PLAYER {
             if interpolate {
                 let clock = phys.draw_clock();
-                let stamp = hooks.as_deref().map_or(clock.tick, |q| q.answered_tick(clock.tick));
+                let stamp = hooks.as_deref().map_or(clock.tick, |q| q.write_tick(clock.tick));
                 let feet = Vec3::from_array(player.feet);
                 if tracks.feet.replace(feet).is_some_and(|old| old.distance(feet) > nvf_play::tick_interp::TELEPORT_UNITS) {
                     tracks.bones.clear();

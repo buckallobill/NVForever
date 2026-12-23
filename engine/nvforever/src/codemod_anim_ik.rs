@@ -1282,10 +1282,10 @@ fn drain_anim_ik_ops(
             }
         }
     }
-    // Movement events delivered this frame answer the previous frame's steps.
+    // Queued movement events answer the previous frame's steps, one told directly `now`.
     if let Some(phys) = phys.filter(|_| !runtime.rigs.is_empty()) {
         let now = phys.world.steps();
-        let answered = hooks.as_deref().map_or(now, |q| q.answered_tick(now));
+        let answered = hooks.as_deref().map_or(now, |q| q.write_tick(now));
         for rig in runtime.rigs.values_mut() {
             rig.tracks.commit(answered);
         }
@@ -1660,7 +1660,7 @@ fn advance_skinned_rigs_and_springs(
                     // also forgets the steps kept, as the pose's bones do, so both start over together.
                     let as_written = claims.as_deref().is_some_and(|c| c.actor_drawn_as_written(nvf_play::codemod_p4a::PLAYER));
                     let stamp = clock.filter(|_| !as_written)
-                        .map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.answered_tick(c.tick))));
+                        .map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.write_tick(c.tick))));
                     let pos = seats.drawn_player_seat(
                         owner,
                         *token,
