@@ -148,7 +148,7 @@ mod tests {
     }
 
     fn mark(x: f32, y: f32, size: f32) -> Mark {
-        Mark { id: 1, sheet: "assets/m.png".into(), grid: [4, 2], cell: [3, 1], at: [x, y, 0.0], normal: [0.0, 0.0, 1.0], angle: 0.0, size, strength: 0.5 }
+        Mark { id: 1, sheet: "assets/m.png".into(), grid: [4, 2], cell: [3, 1], at: [x, y, 0.0], normal: [0.0, 0.0, 1.0], angle: 0.0, size, strength: 0.5, normal_map: None, orm: None, parts: Vec::new() }
     }
 
     fn floats<const N: usize>(mesh: &Mesh, what: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; N]> {

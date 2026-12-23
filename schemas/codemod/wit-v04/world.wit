@@ -999,6 +999,12 @@ interface surface {
     /// One cell of a picture sheet, laid on the surface at `at`. Size is in the space of `at`.
     record mark-spec {
         sheet: string,
+        /// Relief, in the same cells as the sheet.
+        normal-map: option<string>,
+        /// Shade, roughness and metal in red, green and blue, in the same cells.
+        orm: option<string>,
+        /// The name `remove-marks` finds it by. None: the named nodes it is put on, for a world point.
+        part: option<string>,
         /// Columns and rows of the sheet.
         grid: tuple<u8, u8>,
         /// Column and row, from 0 at the top left.
@@ -1014,8 +1020,8 @@ interface surface {
 
     record mark-patch { strength: option<f32>, size: option<f32>, angle: option<f32> }
 
-    /// Near is a rest-space point and radius.
-    variant mark-filter { id(u32), near(tuple<vec3, f32>), all }
+    /// Near is a rest-space point and radius. Part: on this node of the model or one under it.
+    variant mark-filter { id(u32), near(tuple<vec3, f32>), part(string), all }
 
     record layer-info { material: string, name: string, strength: f32 }
 
@@ -1029,6 +1035,8 @@ interface surface {
         angle: f32,
         size: f32,
         strength: f32,
+        /// Outermost first.
+        parts: list<string>,
     }
 
     record surface-info { layers: list<layer-info>, marks: list<mark-info> }

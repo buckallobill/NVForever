@@ -27,6 +27,8 @@ pub const MAX_LAYERS: usize = 64;
 pub const MAX_TILES: usize = 4;
 pub const MAX_MASK_MAPS: usize = 4;
 pub const MAX_MARKS: usize = 40;
+/// Names a mark keeps of the part it is on.
+pub const MAX_MARK_PARTS: usize = 8;
 pub const MAX_NAME_BYTES: usize = 64;
 pub const MAX_SHEET_GRID: u8 = 32;
 /// Rest-space positions and sizes stay inside this.
@@ -35,7 +37,7 @@ pub const MAX_COLOR: f32 = 4.0;
 /// Writes one mod may make in a frame.
 pub const MAX_WRITES_PER_FRAME: usize = 128;
 /// The longest [`SurfaceState::pack`]: a grid with no two equal neighbours, and the rest full.
-pub const MAX_PACKED_BYTES: usize = 192 * 1024;
+pub const MAX_PACKED_BYTES: usize = 256 * 1024;
 
 const PICTURES: &[&str] = &[".png", ".jpg", ".jpeg", ".ktx2", ".dds"];
 const PACK_VERSION: u8 = 1;
@@ -155,6 +157,10 @@ pub struct Mark {
     /// Counts up over the object's life, so the lowest is the oldest.
     pub id: u32,
     pub sheet: String,
+    /// Relief, in the same cells as `sheet`.
+    pub normal_map: Option<String>,
+    /// Shade, roughness and metal in red, green and blue, in the same cells.
+    pub orm: Option<String>,
     /// Columns and rows of the sheet.
     pub grid: [u8; 2],
     /// This mark's column and row, from 0 at the top left.
@@ -167,6 +173,8 @@ pub struct Mark {
     /// Rest length of the picture's side.
     pub size: f32,
     pub strength: f32,
+    /// The named nodes of the model it is on, outermost first, or the one name its mod gave.
+    pub parts: Vec<String>,
 }
 
 /// Everything one object carries.
@@ -255,9 +263,11 @@ pub struct MarkPatch {
     pub angle: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MarkFilter {
     Id(u32),
+    /// On this node or one under it.
+    Part(String),
     /// Rest space.
     Near { at: [f32; 3], radius: f32 },
     All,
@@ -335,7 +345,7 @@ pub struct SpaceRequest {
 }
 
 /// The renderer's answer, rest space. `at` and `normal` are unused when none was asked for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpaceHit {
     pub at: [f32; 3],
     pub normal: [f32; 3],
@@ -343,6 +353,16 @@ pub struct SpaceHit {
     pub per_unit: f32,
     /// The model's box in its rest pose.
     pub bounds: Bounds,
+    /// The named nodes from the model's root to the part that was hit, outermost first.
+    pub parts: Vec<String>,
+}
+
+impl SpaceHit {
+    /// The names a mark can keep, the innermost ones when there are too many.
+    fn mark_parts(&self) -> Vec<String> {
+        let good: Vec<_> = self.parts.iter().filter(|p| name(p, "part").is_ok()).cloned().collect();
+        good[good.len().saturating_sub(MAX_MARK_PARTS)..].to_vec()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,6 +547,12 @@ impl Material {
 impl Mark {
     pub fn validate(&self) -> Result<(), String> {
         picture(&self.sheet, "sheet")?;
+        self.normal_map.iter().try_for_each(|p| picture(p, "normal_map"))?;
+        self.orm.iter().try_for_each(|p| picture(p, "orm"))?;
+        if self.parts.len() > MAX_MARK_PARTS {
+            return Err(format!("a mark has at most {MAX_MARK_PARTS} part names"));
+        }
+        self.parts.iter().try_for_each(|p| name(p, "part"))?;
         for i in 0..2 {
             if self.grid[i] == 0 || self.grid[i] > MAX_SHEET_GRID || self.cell[i] >= self.grid[i] {
                 return Err(format!("grid must be 1..={MAX_SHEET_GRID} each way and cell inside it"));
@@ -755,18 +781,22 @@ impl SurfaceState {
 
     pub fn remove_marks(&mut self, filter: &MarkFilter) -> Result<Dirty, SurfaceError> {
         let before = self.marks.len();
-        match *filter {
+        match filter {
             MarkFilter::All => self.marks.clear(),
+            MarkFilter::Part(part) => {
+                name(part, "part")?;
+                self.marks.retain(|m| !m.parts.contains(part));
+            }
             MarkFilter::Id(id) => {
-                self.marks.retain(|m| m.id != id);
+                self.marks.retain(|m| m.id != *id);
                 if self.marks.len() == before {
                     return Err(SurfaceError::not_found(format!("the object has no mark {id}")));
                 }
             }
             MarkFilter::Near { at, radius } => {
-                point(at, "near")?;
-                length(radius, "radius")?;
-                self.marks.retain(|m| grid::distance2(m.at, at) > radius * radius);
+                point(*at, "near")?;
+                length(*radius, "radius")?;
+                self.marks.retain(|m| grid::distance2(m.at, *at) > radius * radius);
             }
         }
         Ok(Dirty { marks: self.marks.len() != before, ..Dirty::default() })

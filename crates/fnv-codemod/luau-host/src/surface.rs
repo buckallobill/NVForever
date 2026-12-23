@@ -171,6 +171,9 @@ fn mark(t: &Table) -> Result<api::MarkSpec> {
     let cell = cells("cell")?;
     Ok(api::MarkSpec {
         sheet: req_str(t, "sheet")?,
+        normal_map: opt_str(t, "normal_map")?,
+        orm: opt_str(t, "orm")?,
+        part: opt_str(t, "part")?,
         grid: cells("grid")?,
         cell: (index(cell.0, "cell")?, index(cell.1, "cell")?),
         at: parse_vec3_value(&t.get::<Value>("at")?, "at")?,
@@ -185,9 +188,10 @@ fn mark(t: &Table) -> Result<api::MarkSpec> {
 fn filter(v: &Value) -> Result<api::MarkFilter> {
     match v {
         Value::String(s) if text(s)? == "all" => Ok(api::MarkFilter::All),
+        Value::Table(t) if t.contains_key("part")? => Ok(api::MarkFilter::Part(req_str(t, "part")?)),
         Value::Table(t) => Ok(api::MarkFilter::Near((parse_vec3_value(&t.get::<Value>("near")?, "near")?, req_f32(t, "radius")?))),
         Value::Integer(_) | Value::Number(_) => Ok(api::MarkFilter::Id(id(v)?)),
-        _ => Err(Error::runtime("expected a mark id, {near, radius} or \"all\"")),
+        _ => Err(Error::runtime("expected a mark id, {near, radius}, {part} or \"all\"")),
     }
 }
 
@@ -222,6 +226,7 @@ fn info_table(lua: &Lua, info: api::SurfaceInfo) -> Result<Table> {
         t.set("angle", m.angle)?;
         t.set("size", m.size)?;
         t.set("strength", m.strength)?;
+        t.set("parts", m.parts)?;
         marks.push(t)?;
     }
     let out = lua.create_table()?;

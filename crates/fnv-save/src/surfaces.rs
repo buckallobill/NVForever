@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_SAVED_SURFACES: usize = 128;
 /// Bytes of one packed state.
-pub const MAX_SAVED_SURFACE_BYTES: usize = 192 * 1024;
+pub const MAX_SAVED_SURFACE_BYTES: usize = 256 * 1024;
 
 /// What a saved state belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

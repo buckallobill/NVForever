@@ -114,6 +114,12 @@ function on_init()
     assert(second == first + 1, "marks made in one call have their own ids")
     assert(surface.set_mark("one", second, { size = 0.2 }))
     assert(surface.remove("one", first))
+    spec.part, spec.normal_map, spec.orm = "lid", "assets/relief.png", "assets/orm.png"
+    assert(surface.add("one", spec))
+    assert(surface.add("one", spec))
+    assert(surface.remove("one", { part = "lid" }))
+    spec.part = "body"
+    assert(surface.add("one", spec))
 end
 "#).unwrap();
     let store = store.lock();
@@ -128,7 +134,9 @@ end
     assert_eq!(all.mask, Mask::Map { map: "assets/mask.png".into(), channel: 3, uv: 1 });
     assert_eq!((all.blend, all.strength), (Blend::Multiply, 0.5));
     assert_eq!(all.tile.as_ref().unwrap().size, 0.25);
-    let [mark] = state.marks.as_slice() else { panic!("one mark is left: {:?}", state.marks) };
+    let [mark, body] = state.marks.as_slice() else { panic!("two marks are left: {:?}", state.marks) };
+    assert_eq!((body.parts.as_slice(), body.normal_map.as_deref(), body.orm.as_deref()),
+        (["body".to_owned()].as_slice(), Some("assets/relief.png"), Some("assets/orm.png")));
     assert_eq!((mark.id, mark.cell, mark.size, mark.normal), (2, [3, 0], 0.2, [0.0, 0.0, 1.0]));
 }
 

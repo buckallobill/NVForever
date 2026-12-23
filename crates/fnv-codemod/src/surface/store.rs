@@ -398,7 +398,7 @@ impl SurfaceStore {
 
     fn finish_first(&mut self, place: &Place, hit: Option<SpaceHit>) {
         let Some(mut op) = self.waiting.get_mut(place).and_then(VecDeque::pop_front).map(|w| w.op) else { return };
-        if let Some(hit) = hit {
+        if let Some(hit) = &hit {
             match &mut op {
                 SurfaceOp::Wipe(WipeSpec { spot: Some(s), .. }) if s.space == Space::World => {
                     *s = Spot { at: hit.at, radius: s.radius * hit.per_unit, space: Space::Rest };
@@ -407,6 +407,9 @@ impl SurfaceStore {
                     mark.at = hit.at;
                     mark.normal = direction(hit.normal).unwrap_or(mark.normal);
                     mark.size *= hit.per_unit;
+                    if mark.parts.is_empty() {
+                        mark.parts = hit.mark_parts();
+                    }
                     *space = Space::Rest;
                 }
                 _ => {}
@@ -517,7 +520,7 @@ mod tests {
     use crate::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 
     const BOX: Bounds = Bounds { min: [-1.0; 3], max: [1.0; 3] };
-    const HIT: SpaceHit = SpaceHit { at: [0.5, 0.0, 0.0], normal: [0.0, 2.0, 0.0], per_unit: 0.01, bounds: BOX };
+    const HIT: SpaceHit = SpaceHit { at: [0.5, 0.0, 0.0], normal: [0.0, 2.0, 0.0], per_unit: 0.01, bounds: BOX, parts: Vec::new() };
 
     fn owner(id: &str) -> OwnerScope {
         OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay)
@@ -553,7 +556,7 @@ mod tests {
 
     fn mark(id: u32) -> SurfaceOp {
         SurfaceOp::Add {
-            mark: Mark { id, sheet: "assets/m.png".into(), grid: [1, 1], cell: [0, 0], at: [9.0; 3], normal: [0.0, 0.0, 1.0], angle: 0.0, size: 5.0, strength: 1.0 },
+            mark: Mark { id, sheet: "assets/m.png".into(), grid: [1, 1], cell: [0, 0], at: [9.0; 3], normal: [0.0, 0.0, 1.0], angle: 0.0, size: 5.0, strength: 1.0, normal_map: None, orm: None, parts: vec![] },
             space: Space::World,
         }
     }
