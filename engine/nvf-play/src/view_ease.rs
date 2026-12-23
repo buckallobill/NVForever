@@ -9,6 +9,7 @@ use bevy::camera::visibility::VisibilitySystems;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 
+use crate::codemod_ride::CameraBlock;
 use crate::control::{PlayerControl, Pov};
 use crate::player::Player;
 use crate::{space, PlayerCamera};
@@ -120,6 +121,137 @@ impl Round {
     }
 }
 
+/// How far out beside a car the lens goes through its side window before it turns for the other end.
+const BESIDE: f32 = 30.0;
+/// How far it keeps heading outwards there, so that the turn is round and not a corner.
+const SWING: f32 = 45.0;
+/// Narrower to a side than this is a bike or the like, with no roof to go through.
+const NARROW: f32 = 40.0;
+/// The pieces the curve beside a car is measured in.
+const PIECES: usize = 16;
+
+/// A move between a view inside a car and one outside: out sideways through the side window and then round, never
+/// through the roof or the bodywork. Kept in the car's own frame, so it travels with the car.
+#[derive(Clone, Copy, Debug)]
+struct Door {
+    /// The car's box as last seen, game space.
+    car: CameraBlock,
+    /// The end the move left, in the car's frame.
+    from: Vec3,
+    /// The move goes into the car.
+    inward: bool,
+    /// The car's own axis across it, and the side of it the lens uses.
+    across: usize,
+    side: f32,
+}
+
+fn in_car(car: &CameraBlock, at: Vec3) -> Vec3 {
+    car.rot.inverse() * (Vec3::from_array(space::to_game(at)) - car.center)
+}
+
+fn out_of_car(car: &CameraBlock, p: Vec3) -> Vec3 {
+    space::to_bevy((car.center + car.rot * p).to_array())
+}
+
+fn inside(car: &CameraBlock, at: Vec3) -> bool {
+    in_car(car, at).abs().cmplt(car.half).all()
+}
+
+/// The car's axis across it: of the two that lie flat, the shorter.
+fn across(car: &CameraBlock) -> usize {
+    let tall = |i: usize| (car.rot * [Vec3::X, Vec3::Y, Vec3::Z][i]).z.abs();
+    let up = (0..3)
+        .max_by(|&a, &b| tall(a).total_cmp(&tall(b)))
+        .unwrap_or(2);
+    (0..3)
+        .filter(|&i| i != up)
+        .min_by(|&a, &b| car.half[a].total_cmp(&car.half[b]))
+        .unwrap_or(0)
+}
+
+/// The point `share` of the way, by length, from `seat` out through the side and round to `far`, all in the car's
+/// frame. `side` is the unit way out and `clear` how far along it the lens is beside the car.
+fn way_out(seat: Vec3, far: Vec3, side: Vec3, clear: f32, share: f32) -> Vec3 {
+    let gate = seat + side * (clear - seat.dot(side));
+    let swung = gate + side * SWING;
+    let beside = far + side * (clear - far.dot(side));
+    let curve = |t: f32| {
+        let u = 1.0 - t;
+        gate * (u * u * u)
+            + swung * (3.0 * u * u * t)
+            + beside * (3.0 * u * t * t)
+            + far * (t * t * t)
+    };
+    let first = seat.distance(gate);
+    let mut points = [gate; PIECES + 1];
+    let mut along = [first; PIECES + 1];
+    for i in 1..=PIECES {
+        points[i] = curve(i as f32 / PIECES as f32);
+        along[i] = along[i - 1] + points[i].distance(points[i - 1]);
+    }
+    let want = along[PIECES] * share.clamp(0.0, 1.0);
+    if want <= first {
+        return seat.lerp(gate, if first > 0.0 { want / first } else { 1.0 });
+    }
+    let i = along.partition_point(|&a| a < want).clamp(1, PIECES);
+    let piece = along[i] - along[i - 1];
+    points[i - 1].lerp(
+        points[i],
+        if piece > 0.0 {
+            (want - along[i - 1]) / piece
+        } else {
+            1.0
+        },
+    )
+}
+
+impl Door {
+    /// The move from `from` to `to`, where exactly one of them is inside one of `cars`.
+    fn between(cars: &[CameraBlock], from: Vec3, to: Vec3) -> Option<Self> {
+        let car = *cars
+            .iter()
+            .find(|car| car.half[across(car)] > NARROW && inside(car, from) != inside(car, to))?;
+        let inward = inside(&car, to);
+        let (seat, far) = if inward { (to, from) } else { (from, to) };
+        let (seat, far) = (in_car(&car, seat), in_car(&car, far));
+        let across = across(&car);
+        // The window the seat is nearer; from a middle seat, the one towards the other end.
+        let lean = if seat[across].abs() > car.half[across] * 0.15 {
+            seat[across]
+        } else {
+            far[across]
+        };
+        Some(Self {
+            car,
+            from: in_car(&car, from),
+            inward,
+            across,
+            side: if lean < 0.0 { -1.0 } else { 1.0 },
+        })
+    }
+
+    /// Where the lens is `done` of the way to `to`, with the cars where they are now.
+    fn at(&mut self, cars: &[CameraBlock], to: Vec3, done: f32) -> Vec3 {
+        let near = cars.iter().min_by(|a, b| {
+            a.center
+                .distance_squared(self.car.center)
+                .total_cmp(&b.center.distance_squared(self.car.center))
+        });
+        if let Some(car) = near {
+            self.car = *car;
+        }
+        let to = in_car(&self.car, to);
+        let side = [Vec3::X, Vec3::Y, Vec3::Z][self.across] * self.side;
+        let clear = self.car.half[self.across] + BESIDE;
+        let at = if self.inward {
+            way_out(to, self.from, side, clear, 1.0 - done)
+        } else {
+            way_out(self.from, to, side, clear, done)
+        };
+        out_of_car(&self.car, at)
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct ViewEase {
     armed: f32,
@@ -132,6 +264,9 @@ pub struct ViewEase {
     swing: Quat,
     /// Set for a move that goes round the player instead.
     round: Option<Round>,
+    /// The cars' boxes this frame, and the window the move under way goes through.
+    cars: Vec<CameraBlock>,
+    door: Option<Door>,
     /// The player's chest this frame, and when the last picture was drawn.
     chest: Option<Vec3>,
     drawn_chest: Option<Vec3>,
@@ -177,6 +312,16 @@ impl ViewEase {
         }
     }
 
+    /// Whether a move may begin or is under way, and so needs to know where the cars are.
+    pub fn wants_cars(&self) -> bool {
+        self.busy() || self.view_key > 0.0
+    }
+
+    /// Where the cars are this frame: a move into or out of one goes through its side window.
+    pub fn cars(&mut self, cars: Vec<CameraBlock>) {
+        self.cars = cars;
+    }
+
     /// Asked, or on the move: the camera may be between views. Known from the moment of the ask,
     /// before `ease_body` is told.
     pub fn busy(&self) -> bool {
@@ -191,7 +336,9 @@ impl ViewEase {
     /// Units `camera` has left to come into a first-person view: the camera is going to one within [`NEAR_EYE`] of
     /// `eye`. A mod can set that view back from the eyes (a saddle). `None` on the way to any other view.
     pub fn into_eye(&self, camera: Vec3, eye: Vec3) -> Option<f32> {
-        self.asked.filter(|to| to.at.distance(eye) < NEAR_EYE).map(|to| to.at.distance(camera))
+        self.asked
+            .filter(|to| to.at.distance(eye) < NEAR_EYE)
+            .map(|to| to.at.distance(camera))
     }
 
     /// How near `camera` is to seeing as the player does: from the eye, or from the first-person view it is coming
@@ -238,7 +385,11 @@ impl ViewEase {
 
     /// The camera for this frame, `target` being where the cameras put it.
     fn step(&mut self, target: Pose, dt: f32) -> Pose {
-        let share = if self.carry_dt > 0.0 { dt / self.carry_dt } else { 0.0 };
+        let share = if self.carry_dt > 0.0 {
+            dt / self.carry_dt
+        } else {
+            0.0
+        };
         let step = self.carry * share;
         let spin = Quat::IDENTITY.slerp(self.carry_turn, share);
         let (units, radians) = if self.pending {
@@ -265,6 +416,7 @@ impl ViewEase {
                     .drawn_chest
                     .zip(self.chest)
                     .and_then(|(was, chest)| Round::between(from, was, target, chest));
+                self.door = Door::between(&self.cars, from.at, target.at);
                 self.length = self.next;
                 self.age = 0.0;
                 self.moving = true;
@@ -300,6 +452,12 @@ impl ViewEase {
         }
         // Starts and ends at rest.
         let left = 1.0 - t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+        if let Some(door) = self.door.as_mut() {
+            return Pose {
+                at: door.at(&self.cars, target.at, 1.0 - left),
+                turn: (Quat::IDENTITY.slerp(self.swing, left) * target.turn).normalize(),
+            };
+        }
         if let (Some(round), Some(chest)) = (self.round.as_mut(), self.chest) {
             return round.pose(target, chest, left);
         }
@@ -344,7 +502,11 @@ fn lead(
     let body = ease.drawn.filter(|_| ease.busy()).map(|seen| {
         let eye = space::to_bevy(player.eye());
         let into = ease.into_eye(seen.at, eye).is_some();
-        outside(control.ease_body, into, ease.from_eye(seen.at, eye) > NEAR_EYE)
+        outside(
+            control.ease_body,
+            into,
+            ease.from_eye(seen.at, eye) > NEAR_EYE,
+        )
     });
     if control.ease_body != body {
         control.ease_body = body;
@@ -462,7 +624,10 @@ mod tests {
     #[test]
     fn a_first_person_view_set_back_from_the_eyes_counts_as_them() {
         let mut ease = ViewEase::default();
-        let to = |at| Pose { at, turn: Quat::IDENTITY };
+        let to = |at| Pose {
+            at,
+            turn: Quat::IDENTITY,
+        };
         ease.step(to(Vec3::new(0.0, 0.0, 30.0)), 0.016);
         let camera = Vec3::new(0.0, 0.0, 70.0);
         assert_eq!(ease.into_eye(camera, Vec3::ZERO), Some(40.0));
@@ -507,7 +672,9 @@ mod tests {
         ease.offer(0.7);
         ease.drawn = Some(drawn);
         let next = ease.step(to, 0.016);
-        assert!(next.at.x > drawn.at.x && next.at.x - drawn.at.x <= peak(400.0, 0.45) * 0.016 + 0.01);
+        assert!(
+            next.at.x > drawn.at.x && next.at.x - drawn.at.x <= peak(400.0, 0.45) * 0.016 + 0.01
+        );
         // A fresh ask of the mod's own is not replaced.
         ease.offer(2.0);
         assert_eq!(ease.next, 0.7);
@@ -565,7 +732,12 @@ mod tests {
         for (i, target) in [seat, between, on_foot, on_foot].into_iter().enumerate() {
             let now = ease.step(target, 0.023);
             ease.drawn = Some(now);
-            assert!(now.at.distance(last.at) < 1.4, "{i}: {} after {}", now.at, last.at);
+            assert!(
+                now.at.distance(last.at) < 1.4,
+                "{i}: {} after {}",
+                now.at,
+                last.at
+            );
             assert!(now.turn.angle_between(last.turn) < 0.009, "{i}");
             last = now;
         }
@@ -591,7 +763,12 @@ mod tests {
                 let now = ease.step(to, 0.016);
                 ease.drawn = Some(now);
                 if i == 0 || i == moved_at {
-                    assert!(now.at.distance(last.at) < 10.0, "{i}: {} after {}", now.at, last.at);
+                    assert!(
+                        now.at.distance(last.at) < 10.0,
+                        "{i}: {} after {}",
+                        now.at,
+                        last.at
+                    );
                 }
                 if moved_at == usize::MAX {
                     let ahead = now.turn * Vec3::NEG_Z;
@@ -709,5 +886,50 @@ mod tests {
             "{}",
             last.at
         );
+    }
+
+    #[test]
+    fn a_move_into_or_out_of_a_car_goes_through_its_side_window() {
+        // A car along game y, 60 to a side, 160 to an end, its roof 30 over the seat.
+        let car = CameraBlock {
+            center: Vec3::new(0.0, 0.0, 70.0),
+            rot: Quat::IDENTITY,
+            half: Vec3::new(60.0, 160.0, 70.0),
+        };
+        let at = |p: [f32; 3]| space::to_bevy(p);
+        let seat = at([-25.0, 0.0, 110.0]);
+        let chase = at([0.0, -340.0, 170.0]);
+        assert!(Door::between(&[car], chase, at([0.0, -300.0, 170.0])).is_none());
+        assert!(Door::between(&[], seat, chase).is_none());
+        let bike = CameraBlock {
+            half: Vec3::new(30.0, 80.0, 70.0),
+            ..car
+        };
+        assert!(Door::between(&[bike], seat, chase).is_none());
+        for (from, to) in [(seat, chase), (chase, seat)] {
+            for dt in UNEVEN {
+                let mut ease = ViewEase::default();
+                ease.cars(vec![car]);
+                ease.drawn = Some(ease.step(pose(from, 0.0), dt));
+                ease.ask(0.4, false);
+                let mut last = from;
+                for _ in 0..(1.0 / dt) as usize {
+                    let out = ease.step(pose(to, 0.0), dt);
+                    ease.drawn = Some(out);
+                    let p = in_car(&car, out.at);
+                    // Inside the box only beside the seat, at its height: the window, never the roof.
+                    if p.abs().cmplt(car.half).all() {
+                        assert!((p.z - 40.0).abs() < 6.0 && p.y.abs() < 40.0, "{p:?}");
+                    }
+                    assert!(
+                        out.at.distance(last) <= peak(520.0, 0.4) * dt,
+                        "{}",
+                        out.at.distance(last)
+                    );
+                    last = out.at;
+                }
+                assert!(last.distance(to) < 0.01);
+            }
+        }
     }
 }

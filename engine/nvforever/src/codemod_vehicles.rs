@@ -168,6 +168,19 @@ pub(crate) fn seat_facing_name(index: usize) -> Option<&'static str> {
     ["seat_driver_facing", "seat_passenger_facing", "seat_rear_l_facing", "seat_rear_r_facing"].get(index).copied()
 }
 
+/// Tells the view moves where the cars are, so that a move into or out of one uses its side window.
+pub fn view_move_cars(
+    ease: Option<ResMut<nvf_play::view_ease::ViewEase>>,
+    state: Res<CodemodVehiclesRenderState>,
+    children: Query<&Children>,
+    meshes: Query<(&GlobalTransform, &Aabb)>,
+    globals: Query<&GlobalTransform>,
+) {
+    if let Some(mut ease) = ease.filter(|ease| ease.wants_cars()) {
+        ease.cars(state.camera_blocks(&children, &meshes, &globals));
+    }
+}
+
 /// `NVF_INTERP_TRACE=1`: log every code-mod car as it is drawn, with the camera, once a frame,
 /// so a view can be measured against the car it sits in (a co-op guest's screen included).
 pub fn trace_drawn_cars(
