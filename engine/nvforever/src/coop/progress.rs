@@ -257,6 +257,13 @@ fn stand_ins(host: bool, peers: impl Iterator<Item = (u8, Option<FormId>)>) -> s
     peers.filter_map(|(id, a)| Some((id, a?))).collect()
 }
 
+/// The downed players, handed to the progress side, which acts on them.
+fn feed_downed(p: &mut CoopProgress, downed: Option<&nvf_play::coop_downed::DownedPlayers>) {
+    let d = downed.copied().unwrap_or_default();
+    p.everyone_down = d.everyone;
+    p.alone_down = d.alone;
+}
+
 /// Each frame: the mailbox between the link and `nvf_play::coop_progress` (module notes).
 #[allow(clippy::type_complexity)]
 pub(super) fn progress(
@@ -266,7 +273,7 @@ pub(super) fn progress(
     data: Option<Res<nvf_play::pipboy::data::DataState>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     mut quest_lines: Option<ResMut<nvf_play::quest_messages::QuestMessages>>,
-    (time, sim, loc, player): (Res<Time>, Option<Res<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<nvf_play::player::Player>>),
+    (time, sim, loc, player, downed): (Res<Time>, Option<Res<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<nvf_play::player::Player>>, Option<Res<nvf_play::coop_downed::DownedPlayers>>),
 ) {
     let here = loc.as_deref().map(place_of).zip(player.as_deref().map(|p| p.feet));
     let coop = &mut *coop;
@@ -279,6 +286,9 @@ pub(super) fn progress(
     p.role = role;
     p.my_id = coop.link.as_ref().and_then(Link::id);
     // The host's proven key (a join by online code), whose sync choice this guest keeps.
+    // Who is down (`coop.rs` `downed`): what takes everyone back to the last shared save,
+    // and a guest down on its own back to its own.
+    feed_downed(p, downed.as_deref());
     p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
@@ -361,6 +371,19 @@ mod tests {
         for p in all {
             assert_eq!(net_of(shared_of(p.clone()).unwrap()), p);
         }
+    }
+
+    #[test]
+    fn who_is_down_reaches_the_progress_side() {
+        let mut p = CoopProgress::default();
+        let d = nvf_play::coop_downed::DownedPlayers { everyone: true, alone: false };
+        feed_downed(&mut p, Some(&d));
+        assert!(p.everyone_down && !p.alone_down);
+        let d = nvf_play::coop_downed::DownedPlayers { everyone: false, alone: true };
+        feed_downed(&mut p, Some(&d));
+        assert!(!p.everyone_down && p.alone_down);
+        feed_downed(&mut p, None);
+        assert!(!p.everyone_down && !p.alone_down);
     }
 
     #[test]
