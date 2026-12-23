@@ -1663,8 +1663,8 @@ struct DrawnSteps {
     shown: Transform,
 }
 
-/// A step's move longer than this (metres) is a teleport, drawn where it lands.
-const DRAWN_JUMP: f32 = 5.0;
+/// A step's move longer than this (game units: five metres) is a teleport, drawn where it lands.
+const DRAWN_JUMP: f32 = 5.0 * UNITS_PER_M;
 
 /// A bike's wheel or handlebar node, drawn between steps as its root is.
 #[derive(Component)]
@@ -6773,9 +6773,9 @@ mod tests {
         draw(&mut world);
         assert_eq!(x(&world), 5.5, "two steps in a frame blend the last one");
 
-        step(&mut world, 20.0);
+        step(&mut world, 400.0);
         draw(&mut world);
-        assert_eq!(x(&world), 26.0, "a teleport is not blended");
+        assert_eq!(x(&world), 406.0, "a teleport is not blended");
 
         world.get_mut::<Transform>(root).unwrap().translation.x = 3.0;
         draw(&mut world);
@@ -10642,6 +10642,38 @@ mod tests {
         w.resource_mut::<Time<Fixed>>()
             .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
         w.run_schedule(FixedUpdate);
+    }
+
+    /// The plugin's own schedules at uneven frame times: a ridden bike at speed moves with each frame's time, none
+    /// standing still between steps, and the shift the camera adds is the drawn bike's.
+    #[test]
+    fn a_ridden_bike_at_speed_moves_with_the_time_of_each_frame() {
+        use std::time::Duration;
+
+        let (mut app, root) = air_test_scene();
+        app.add_plugins(bevy::time::TimePlugin);
+        let w = app.world_mut();
+        w.insert_resource(Time::<Fixed>::from_hz(60.0));
+        w.resource_mut::<RideToggle>().mounted.as_mut().expect("riding").speed = 900.0;
+        let mut last: Option<Vec2> = None;
+        let frames = [7u64, 16, 33, 7, 7, 16, 7, 33, 16, 7];
+        for (frame, ms) in frames.into_iter().cycle().take(80).enumerate() {
+            let dt = Duration::from_millis(ms);
+            let gas = RideControls { gas: 1.0, ..default() };
+            w.resource_mut::<RideToggle>().mounted.as_mut().expect("riding").controls = gas;
+            w.resource_mut::<Time<bevy::time::Virtual>>().advance_by(dt);
+            w.run_schedule(RunFixedMainLoop);
+            let at = Vec3::from_array(space::to_game(w.get::<Transform>(root).unwrap().translation));
+            let m = w.resource::<RideToggle>().mounted.as_ref().expect("still riding");
+            // The first frames put the bike on the ground and give it its steps.
+            if frame >= 20 {
+                let rate = last.unwrap().distance(at.truncate()) / dt.as_secs_f32();
+                assert!(m.speed > 600.0, "frame {frame}: at speed, {}", m.speed);
+                assert!((rate / m.speed - 1.0).abs() < 0.15, "frame {frame} ({ms} ms): {rate} u/s at {}", m.speed);
+                assert!(at.distance(m.pos + m.draw_shift) < 0.1, "frame {frame}: {at} {} {}", m.pos, m.draw_shift);
+            }
+            last = Some(at.truncate());
+        }
     }
 
     #[test]
