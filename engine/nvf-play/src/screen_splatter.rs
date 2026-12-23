@@ -29,13 +29,16 @@
 //!   (§5); its share and switch are used as [hypothesis], and `fBloodSplatterFadeStart`
 //!   (0.4) is not used (the pictures show fading before 40 % of the time).
 //!
-//! The picture is the game's own textures: the shape is the alpha of a cell of
-//! `textures\gore\screenbloodalpha01opt.dds`, the colour the same cell of
-//! `textures\gore\screenbloodcolor01opt.dds` (both 2×2 atlases of four splats) [observed:
-//! Fallout - Textures2.bsa; hypothesis: the atlas pair, not the single-splat
-//! `screenbloodalpha01`–`03` / `screenbloodcolor01`, is the one New Vegas draws]: dark
-//! soft blobs with a red core, as the original's [observed]. The splats lie over the
-//! world and under every menu and the HUD.
+//! The picture is the game's own texture: a cell of
+//! `textures\gore\screenbloodalpha01opt.dds` (a 2×2 atlas of four splats), its shape and
+//! its own very dark red (24, 0, 0) [observed: Fallout - Textures2.bsa; hypothesis: the
+//! atlas, not the single-splat `screenbloodalpha01`–`03`, is the one New Vegas draws]:
+//! soft dark blobs, seen where the scene is bright, as the original's at the opacity
+//! factor 1 [observed]. The colour atlas `screenbloodcolor01opt.dds` has a bright red
+//! core (247, 0, 0); drawn over the scene as it is, it glows at night, which the
+//! original's splats do not [observed], so it is not used; how the original uses it is
+//! not known (screen-splatter.md §3). The splats lie over the world and under every menu
+//! and the HUD.
 //!
 //! **Blood when the player is hurt** (screen-splatter.md §4) [hypothesis throughout: the
 //! wiki says only that the original puts blood on the screen "after taking damage"]:
@@ -75,16 +78,15 @@ use nvf_assets::GameData;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 
-/// The splat shapes (alpha) and colours [observed: Fallout - Textures2.bsa].
+/// The splats: shape (alpha) and dark red [observed: Fallout - Textures2.bsa].
 pub const ALPHA_ATLAS: &str = "textures\\gore\\screenbloodalpha01opt.dds";
-pub const COLOR_ATLAS: &str = "textures\\gore\\screenbloodcolor01opt.dds";
 /// The flare: a red glow on black, the opaque one of the two dots (the other a dark
 /// red with soft alpha) [observed: Fallout - Textures2.bsa; hypothesis: the flare's].
 pub const FLARE_DOT: &str = "textures\\gore\\screenblooddot02.dds";
 /// The most splats on the screen; beyond it a new splat takes the oldest's place
 /// [engineering choice: one picture per splat].
 pub const MAX_SPLATS: usize = 1000;
-/// Cells per side of the atlases (2×2) [observed: four splats in each].
+/// Cells per side of the atlas (2×2) [observed: four splats].
 const ATLAS_SIDE: usize = 2;
 /// Steps of the alpha gain baked into a strong splat's picture (a quarter).
 const GAIN_STEPS: f32 = 4.0;
@@ -235,20 +237,13 @@ pub fn add_splats(on: &mut Vec<Splat>, new: Vec<Splat>, max: usize) {
     }
 }
 
-/// The four splat pictures: each atlas cell's colour with the shape's alpha (RGBA8).
-pub fn compose(alpha: &[u8], color: &[u8], side: usize) -> Vec<Vec<u8>> {
+/// The four splat pictures: the atlas's cells (RGBA8).
+pub fn split_cells(atlas: &[u8], side: usize) -> Vec<Vec<u8>> {
     let cell = side / ATLAS_SIDE;
     (0..ATLAS_SIDE * ATLAS_SIDE)
         .map(|c| {
             let (cx, cy) = ((c % ATLAS_SIDE) * cell, (c / ATLAS_SIDE) * cell);
-            let mut px = Vec::with_capacity(cell * cell * 4);
-            for y in 0..cell {
-                for x in 0..cell {
-                    let i = ((cy + y) * side + cx + x) * 4;
-                    px.extend_from_slice(&[color[i], color[i + 1], color[i + 2], alpha[i + 3]]);
-                }
-            }
-            px
+            (cy..cy + cell).flat_map(|y| &atlas[(y * side + cx) * 4..(y * side + cx + cell) * 4]).copied().collect()
         })
         .collect()
 }
@@ -276,7 +271,7 @@ pub fn flare_picture(dot: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The splat pictures: the composed cells, and the images made of them per gain; the
+/// The splat pictures: the atlas's cells, and the images made of them per gain; the
 /// flare's, if its texture could be read.
 struct Pictures {
     cells: Vec<Vec<u8>>,
@@ -345,7 +340,7 @@ impl Plugin for ScreenSplatterPlugin {
     }
 }
 
-/// Read and compose the splat pictures.
+/// Read the splat pictures.
 fn read_pictures(data: &GameData, images: &mut Assets<Image>) -> Result<Pictures, String> {
     let decode = |path: &str| -> Result<(usize, Vec<u8>), String> {
         let bytes = data.read(path).ok_or_else(|| format!("{path}: not in the game's files"))?;
@@ -358,11 +353,7 @@ fn read_pictures(data: &GameData, images: &mut Assets<Image>) -> Result<Pictures
         let rgba = fnv_dds::decode_blocks(dds.format, w, h, dds.levels[0][0]).or_else(|| fnv_dds::to_rgba8(dds.format, dds.levels[0][0])).ok_or_else(|| format!("{path}: its format is not decoded"))?;
         Ok((w as usize, rgba))
     };
-    let (side, alpha) = decode(ALPHA_ATLAS)?;
-    let (side2, color) = decode(COLOR_ATLAS)?;
-    if side != side2 {
-        return Err(format!("{COLOR_ATLAS}: {side2} wide, the shapes {side}"));
-    }
+    let (side, atlas) = decode(ALPHA_ATLAS)?;
     let flare = match decode(FLARE_DOT) {
         Ok((dot_side, dot)) => {
             let d = dot_side as u32;
@@ -382,7 +373,7 @@ fn read_pictures(data: &GameData, images: &mut Assets<Image>) -> Result<Pictures
             None
         }
     };
-    Ok(Pictures { cells: compose(&alpha, &color, side), side: (side / ATLAS_SIDE) as u32, images: HashMap::default(), flare })
+    Ok(Pictures { cells: split_cells(&atlas, side), side: (side / ATLAS_SIDE) as u32, images: HashMap::default(), flare })
 }
 
 /// The splats hits on the player add (`HitFeedback::player_hurt`).
@@ -663,26 +654,20 @@ mod tests {
     }
 
     #[test]
-    fn each_picture_is_a_cell_colour_with_the_shape_alpha() {
-        // A 4×4 atlas: 2×2 cells of 2×2 texels; colour red = the cell index, alpha = 10 + cell.
+    fn each_picture_is_a_cell_of_the_atlas_with_its_own_dark_red() {
+        // A 4×4 atlas: 2×2 cells of 2×2 texels, alpha = 10 + cell, each texel's green its place in the cell.
         let side = 4;
-        let mut alpha = vec![0u8; side * side * 4];
-        let mut color = vec![0u8; side * side * 4];
-        for y in 0..side {
-            for x in 0..side {
-                let c = (y / 2) * 2 + x / 2;
-                let i = (y * side + x) * 4;
-                color[i] = c as u8;
-                color[i + 3] = 255;
-                alpha[i] = 99;
-                alpha[i + 3] = 10 + c as u8;
-            }
-        }
-        let cells = compose(&alpha, &color, side);
+        let atlas: Vec<u8> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (i % side, i / side);
+                [24, ((y % 2) * 2 + x % 2) as u8, 0, 10 + ((y / 2) * 2 + x / 2) as u8]
+            })
+            .collect();
+        let cells = split_cells(&atlas, side);
         assert_eq!(cells.len(), 4);
         for (c, px) in cells.iter().enumerate() {
-            assert_eq!(px.len(), 16);
-            assert!(px.chunks(4).all(|t| t[0] == c as u8 && t[3] == 10 + c as u8));
+            let expected: Vec<u8> = (0..4).flat_map(|t| [24, t, 0, 10 + c as u8]).collect();
+            assert_eq!(px, &expected);
         }
     }
 }

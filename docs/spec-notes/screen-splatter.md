@@ -56,8 +56,16 @@ Textures under `textures\gore\`: `screenbloodalpha01opt.dds` (256², DXT5, four 
 shapes in its alpha, 2×2) and `screenbloodcolor01opt.dds` (256², DXT1, four red blobs,
 2×2); single-splat versions `screenbloodalpha01`–`03.dds` and `screenbloodcolor01.dds`
 (128²); `screenblooddot01.dds` (DXT5) and `screenblooddot02.dds` (DXT1), single round
-dots, perhaps the flare. A splat here is one atlas cell: the colour cell's RGB with the
-shape cell's alpha [hypothesis: the "opt" atlases are the ones drawn].
+dots, perhaps the flare. The shape atlas has a colour of its own, a very dark red
+(24, 0, 0) everywhere; the colour atlas is black with a bright red core (247, 0, 0) in
+each cell.
+
+A splat here is one cell of the shape atlas, colour and alpha [hypothesis: the "opt"
+atlas is the one drawn]. That fits §5's pictures at the opacity factor 1: soft dark blobs
+seen where the scene is bright, no glints, and a darker screen at night. The colour atlas
+painted over the scene at full brightness, as before, gave small bright red balls at night
+and a brighter screen. How the original uses the colour atlas (perhaps dimmed by the
+scene) is not known, so it is not used.
 
 Placement: uniform over the screen; no rotation [hypothesis]. The splats lie under the
 HUD and every menu [hypothesis].
