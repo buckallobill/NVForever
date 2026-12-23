@@ -1222,6 +1222,7 @@ impl Coop {
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
+        link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
         self.link = Some(link);
         self.session_seen = true;
@@ -1991,8 +1992,7 @@ struct Peer {
     /// Its look, once heard: `Some(None)` for the player record's own (no character
     /// creator look).
     look: Option<Option<Look>>,
-    /// Its character's name, once its look brought one: then its `name`, whatever
-    /// co-op name it joined with.
+    /// Overhead name from the look. Keep the join name for the lobby.
     character: Option<String>,
     /// On the host: its actor in this world ([`stand_ins`]).
     actor: Option<FormId>,
@@ -2022,6 +2022,24 @@ struct Peer {
 }
 
 impl Peer {
+    /// The name shown in the world, falling back to the join name until a look names it.
+    fn world_name(&self) -> &str {
+        self.character.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The name messages use for player `id` once its look is known, so players who left the
+    /// Username empty are told apart by their characters' names.
+    fn shown_name(&self, id: u8) -> String {
+        label(id, self.world_name())
+    }
+
+    fn update_stand_in_name(&self, current: &mut String) {
+        let name = self.world_name();
+        if !name.is_empty() && current.as_str() != name {
+            *current = name.to_owned();
+        }
+    }
+
     /// The reference its puppet is drawn with: its actor's on the host, else
     /// [`PUPPET_REF`] + its id.
     fn reference(&self, id: u8) -> u32 {
@@ -2129,7 +2147,7 @@ fn mate_of(id: u8, p: &Peer, here: Place) -> Option<Mate> {
     let s = p.newest()?;
     Some(Mate {
         id,
-        name: label(id, &p.name),
+        name: p.shown_name(id),
         reference: p.reference(id),
         here: s.place == here && !s.loading(),
         feet: s.feet,
@@ -2234,6 +2252,7 @@ fn social_mates(coop: Res<Coop>, loc: Option<Res<Location>>, mates: Option<ResMu
 /// What [`send`] reads of this player besides its place.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Doing<'w> {
+    p2: Option<Res<'w, nvf_play::split_screen::PlayerTwo>>,
     control: Option<Res<'w, nvf_play::control::PlayerControl>>,
     anim: Option<Res<'w, nvf_play::combat::WeaponAnim>>,
     combat: Option<Res<'w, nvf_play::combat::Combat>>,
@@ -2414,9 +2433,14 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     // The link sends it again only when it changes (and now and then).
     let rt = doing.script.as_deref().and_then(|s| s.rt.as_ref());
     let look = rt.and_then(|rt| rt.game.player.look.as_ref());
-    // The character's own name (the name menu's), for the others to call this player by.
-    let name = rt.and_then(|rt| rt.game.player.name.as_deref()).unwrap_or_default();
+    let character = rt.and_then(|rt| rt.game.player.name.as_deref()).unwrap_or_default();
+    let custom = nvf_coop::prefs::username_set();
+    let name = overhead_name(custom.as_deref(), character, doing.p2.is_some());
     link.set_look(encode_look(look, name));
+}
+
+fn overhead_name<'a>(custom: Option<&'a str>, character: &'a str, player_two: bool) -> &'a str {
+    if player_two { character } else { custom.unwrap_or(character) }
 }
 
 /// A look as it goes over the link: 0 for the player record's own; else 1, the race, sex,
@@ -2755,7 +2779,7 @@ fn take_events(
             Event::Restarted { .. } => {}
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
-                if !name.is_empty() && p.character.is_none() {
+                if !name.is_empty() {
                     p.name = name;
                 }
                 if let (true, Some(link)) = (is_host, coop.link.as_ref()) {
@@ -2791,23 +2815,19 @@ fn take_events(
                 p.lost = true;
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
-                    notes.push(trf("{name} lost connection, waiting for them", &[("name", &label(id, &p.name))]));
+                    notes.push(trf("{name} lost connection, waiting for them", &[("name", &p.shown_name(id))]));
                 }
             }
             Event::Back(id) => {
                 let p = coop.peers.entry(id).or_default();
                 p.lost = false;
                 if id != 0 || is_host {
-                    notes.push(trf("{name} reconnected", &[("name", &label(id, &p.name))]));
+                    notes.push(trf("{name} reconnected", &[("name", &p.shown_name(id))]));
                 }
             }
             Event::Named { id, name } => {
                 info!("co-op: player {} is {name}", id + 1);
-                // Once its character's name came (its look), that is its name.
-                let p = coop.peers.entry(id).or_default();
-                if p.character.is_none() {
-                    p.name = name;
-                }
+                coop.peers.entry(id).or_default().name = name;
             }
             Event::Look { id, look } => {
                 let Some((look, character)) = decode_look(&look) else {
@@ -2831,13 +2851,10 @@ fn take_events(
                     }
                 }
                 let p = coop.peers.entry(id).or_default();
-                // Called by its character's name from here on (the name menu's), not the
-                // co-op name it joined with.
                 if !character.is_empty() && p.character.as_deref() != Some(character.as_str()) {
                     info!("co-op: {} is called {character}", label(id, &p.name));
-                    p.name = character.clone();
-                    p.character = Some(character);
                 }
+                p.character = (!character.is_empty()).then_some(character);
                 // The link sends the look again now and then: drawn again only when it changed.
                 if p.look.as_ref() != Some(&look) {
                     info!("co-op: {} looks {}", label(id, &p.name), look.as_ref().map_or("as the player record does".to_string(), |l| format!("race {}, {}", l.race, if l.female { "female" } else { "male" })));
@@ -2863,7 +2880,7 @@ fn take_events(
                         coop.unknock.extend(p.references(id));
                     }
                     if id != 0 {
-                        notes.push(trf("{name} left", &[("name", &label(id, &p.name))]));
+                        notes.push(trf("{name} left", &[("name", &p.shown_name(id))]));
                     }
                 }
                 coop.state_logged.remove(&id);
@@ -3546,7 +3563,7 @@ fn stand_ins(
             Some(r) => r,
             None => match sim.world.place(FormId(PLAYER_BASE), cell, feet, [0.0, 0.0, yaw], 1) {
                 Ok(r) => {
-                    rt.game.coop_actors.insert(r, p.name.clone());
+                    rt.game.coop_actors.insert(r, p.world_name().to_owned());
                     info!("co-op: {} is {r} in this world", label(id, &p.name));
                     // Its look and its puppet go under the new reference.
                     if let Some(w) = actor_world.as_deref() {
@@ -3597,8 +3614,8 @@ fn stand_ins(
         if let Some(h) = hit_poses.as_deref_mut().filter(|_| hittable && host) {
             h.0.insert(r.0, nvf_play::hitvol::CoopHitPose { feet: hit_feet, crouched: newest.has(flag::SNEAKING) });
         }
-        if let Some(n) = rt.game.coop_actors.get_mut(&r).filter(|n| **n != p.name && !p.name.is_empty()) {
-            n.clone_from(&p.name);
+        if let Some(name) = rt.game.coop_actors.get_mut(&r) {
+            p.update_stand_in_name(name);
         }
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
@@ -5406,13 +5423,13 @@ fn downed_body(
         g.extra.entry(FormId(r)).or_default().dead = down;
         if down {
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
-            say(trf("{name} is down: go to them and revive them", &[("name", &label(id, &p.name))]));
+            say(trf("{name} is down: go to them and revive them", &[("name", &p.shown_name(id))]));
         } else {
             // Revived: its body gets up from where it lies ([`revive`]); a body this game
             // cannot raise is drawn anew standing there.
             p.rising = Some(revive::Rising::Start { since: now });
             p.body = None;
-            say(trf("{name} is back up", &[("name", &label(id, &p.name))]));
+            say(trf("{name} is back up", &[("name", &p.shown_name(id))]));
         }
     }
     let pressed = input.just_pressed(nvf_play::bindings::Control::Activate);
@@ -5445,7 +5462,7 @@ fn downed_body(
             .iter()
             .filter_map(|(&id, p)| p.samples.back().map(|&(_, q)| (id, p, q)))
             .min_by(|a, b| (a.2.has(flag::DOWN) || a.1.lost, dist(&a.2), a.0).partial_cmp(&(b.2.has(flag::DOWN) || b.1.lost, dist(&b.2), b.0)).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(id, p, q)| (label(id, &p.name), q));
+            .map(|(id, p, q)| (p.shown_name(id), q));
         if !coop.told_respawn {
             coop.told_respawn = true;
             info!("co-op: you can respawn{}", target.as_ref().map_or(String::new(), |(n, _)| format!(" by {n}")));
@@ -5475,7 +5492,7 @@ fn downed_body(
     // A downed player aimed at where the body lies: the crosshair's "Revive" rollover
     // (`nvf_play::coop_mates`); Activate revives them with a Stimpak.
     let aimed = target.0.as_ref().filter(|t| matches!(t.action, nvf_play::activate::outcome::Action::Revive { .. })).map(|t| t.form_id);
-    let near = aimed.and_then(|r| coop.peers.iter().find(|(&id, p)| p.down && !p.lost && p.reference(id) == r)).map(|(&id, p)| (id, label(id, &p.name)));
+    let near = aimed.and_then(|r| coop.peers.iter().find(|(&id, p)| p.down && !p.lost && p.reference(id) == r)).map(|(&id, p)| (id, p.shown_name(id)));
     let Some((id, name)) = near else {
         coop.revive_offer = None;
         return;
@@ -5637,6 +5654,15 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty Username joins as "Courier" (#7301): messages about a player name its character.
+    #[test]
+    fn messages_tell_players_without_a_username_apart() {
+        let peer = |character: Option<&str>| Peer { name: "Courier".into(), character: character.map(Into::into), ..Default::default() };
+        assert_eq!(peer(Some("Field Scout")).shown_name(1), "Field Scout");
+        assert_eq!(peer(Some("Ranger")).shown_name(2), "Ranger");
+        assert_eq!(peer(None).shown_name(1), "Courier", "no look yet: the join name");
+    }
 
     /// A guest's run that a load started asks at its host's address first: welcomed there
     /// it is back at once; an address that never answers sends it on to the join by code,
@@ -7478,6 +7504,30 @@ mod tests {
             assert_eq!(v.weapon, h.weapon.map_or(0, |w| w.0));
             assert_eq!(format!("{:?}", relayed_hit(&v)), format!("{h:?}"));
         }
+    }
+
+    #[test]
+    fn overhead_uses_the_character_unless_a_username_is_set() {
+        assert_eq!(overhead_name(None, "Six", false), "Six");
+        assert_eq!(overhead_name(Some("Boone"), "Six", false), "Boone");
+        assert_eq!(overhead_name(Some("Courier"), "Six", false), "Courier");
+        assert_eq!(overhead_name(Some("Boone"), "Six", true), "Six");
+    }
+
+    #[test]
+    fn a_hosts_stand_in_uses_the_look_name_while_the_lobby_keeps_the_join_name() {
+        let mut peer = Peer { name: "Courier".into(), ..Peer::default() };
+        let mut stand_in = peer.world_name().to_owned();
+        assert_eq!(stand_in, "Courier");
+
+        peer.character = Some("Renamed character".into());
+        peer.update_stand_in_name(&mut stand_in);
+        assert_eq!(stand_in, "Renamed character");
+        assert_eq!(peer.name, "Courier");
+
+        peer.character = None;
+        peer.update_stand_in_name(&mut stand_in);
+        assert_eq!(stand_in, "Courier");
     }
 
     #[test]

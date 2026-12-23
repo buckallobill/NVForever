@@ -1106,11 +1106,23 @@ pub(crate) fn stored_at_start(key: &str) -> Option<String> {
 /// it: for the upscaler's rows, read before the renderer exists (`UpscalerIni`). None without
 /// the INI.
 pub(crate) fn settings_text_at_start() -> Option<String> {
+    std::fs::read_to_string(settings_path_at_start()?).ok()
+}
+
+fn settings_path_at_start() -> Option<std::path::PathBuf> {
     // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended); a benchmark
     // reading the stored rows is not, though its driver sets a measuring aid in it.
     let unattended = !BENCHMARK_READS_INI.load(std::sync::atomic::Ordering::Relaxed) && std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
-    let path = nvf_play::settings::SettingsFile::for_run(unattended).0?;
-    std::fs::read_to_string(path).ok()
+    nvf_play::settings::SettingsFile::for_run(unattended).0
+}
+
+/// A command-line or resumed session connects before the lobby rows load at PostStartup.
+pub(crate) fn username_at_start() -> String {
+    use nvf_play::lobby_settings::{file_for, LobbySettings, ROWS};
+    let Some(path) = settings_path_at_start() else { return String::new() };
+    let file = std::fs::read_to_string(file_for(&path)).unwrap_or_default();
+    let legacy = std::fs::read_to_string(path).unwrap_or_default();
+    LobbySettings::parse_in(ROWS, &file, &legacy).0.own_choice("username")
 }
 
 /// Set for a benchmark run with `--benchmark-settings stored` ([`read_ini_in_benchmark`]): its

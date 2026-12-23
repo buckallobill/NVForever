@@ -3326,7 +3326,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // Co-op: idle until a lobby is opened or joined.
             // Split screen's player 2 joins the lobby player 1's game opened for this PC.
             let p2_join = args.split_p2.as_deref().and_then(split::p2_join).map(|(at, secret)| split::join_text(at.port(), secret));
-            let coop_name = if args.split_p2.is_some() { split::P2_NAME.to_string() } else { "Courier".to_string() };
+            let coop_name = if args.split_p2.is_some() {
+                split::P2_NAME.to_string()
+            } else {
+                nvf_coop::prefs::set_username(&settings::username_at_start());
+                nvf_coop::prefs::username()
+            };
             app.add_plugins(coop::CoopPlugin(coop::Config { host: args.host, join: p2_join.or_else(|| args.join.clone()), name: coop_name }));
             // Emotes on the player's body and the other players' puppets (emote_play.rs).
             app.add_plugins(emote_play::EmotePlayPlugin);
