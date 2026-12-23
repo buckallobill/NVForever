@@ -521,6 +521,20 @@ mod tests {
         }
     }
 
+    /// The first weapon draw on a running horse (build ff31675d4a, pictures 5136 and 5137): the picture stood
+    /// still for one frame while the rider went on, and the rider's back filled it.
+    #[test]
+    fn a_change_on_the_move_does_not_hold_the_camera_for_a_frame() {
+        let mut ease = ViewEase::default();
+        for i in 0..4 {
+            ease.drawn = Some(ease.step(pose(Vec3::Z * (-14.0 * i as f32), 0.0), 0.025));
+        }
+        ease.ask(0.25, false);
+        let before = ease.drawn.expect("drawn").at;
+        let now = ease.step(pose(Vec3::Z * (-14.0 * 4.0 - 40.0), 0.0), 0.025);
+        assert!(before.z - now.at.z > 13.0, "{} after {before}", now.at);
+    }
+
     #[test]
     fn a_mouse_turn_begun_during_a_move_does_not_start_it_over() {
         let mut ease = ViewEase::default();
