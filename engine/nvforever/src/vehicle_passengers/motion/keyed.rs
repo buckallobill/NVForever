@@ -520,8 +520,12 @@ pub(crate) mod tests {
         sit[0] = Transform { translation: Vec3::new(30.0, 0.0, 110.0), rotation: frame, scale: Vec3::ONE };
         let turn = |time: f32, front: [f32; 3], up: [f32; 3]| BodyKey { time, front, up };
         // On hands and knees, head out to the car's right (the ground's left).
-        let turns = [turn(0.8, [0.7, 0.7, 0.0], [0.0, 0.7, 0.7]), turn(1.2, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), turn(2.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])];
-        let motion = SeatMotion { duration: 3.0, keys: Vec::new() };
+        let turns = [turn(0.7, [0.7, 0.7, 0.0], [0.0, 0.7, 0.7]), turn(1.3, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), turn(2.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])];
+        // Head, hands and feet go along with the body: without keys each would go its own straight way from the
+        // seat to where it stands, and bend the back and the knees after it.
+        let parts = [SeatPart::Head, SeatPart::LeftHand, SeatPart::RightHand, SeatPart::LeftFoot, SeatPart::RightFoot];
+        let keys = parts.into_iter().flat_map(|part| [0.24, 2.7].map(|time| key(part, time, SeatAnchor::Body, [0.0; 3]))).collect();
+        let motion = SeatMotion { duration: 3.0, keys };
         let door = |p: Vec3, _: f32| p;
         let place = Place { origin: Vec3::Z * 100.0, frame, door: &door };
         let at = |t: f32| pose_by(&limbs, &stand, &sit, Way { motion: &motion, turns: &turns }, Start { entering: false, open: 0.0 }, &place, t);
