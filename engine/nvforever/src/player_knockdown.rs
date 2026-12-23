@@ -723,6 +723,64 @@ pub fn lay_over(feet: [f32; 3], heading: f32, got: ([f32; 3], [f32; 3]), want: (
     Some(((heading - angle).rem_euclid(std::f32::consts::TAU), [feet[0] + shift.x, feet[1] + shift.y, feet[2]]))
 }
 
+/// How far out from a body lying where there is no room the player looks for somewhere to
+/// get up [design].
+const UP_SPOTS_OUT: [f32; 5] = [35.0, 70.0, 105.0, 150.0, 210.0];
+
+/// The places round `feet` to try, nearest first: back toward `from`, where the body was
+/// thrown from (so never past what it hit), or all round when it was not thrown.
+fn up_spots(feet: [f32; 3], from: Option<[f32; 3]>) -> Vec<[f32; 3]> {
+    let back = from.map(|f| Vec2::new(f[0] - feet[0], f[1] - feet[1])).filter(|b| b.length() > 1.0);
+    let turns: &[f32] = match back {
+        Some(_) => &[0.0, 30.0, -30.0, 60.0, -60.0],
+        None => &[0.0, 45.0, -45.0, 90.0, -90.0, 135.0, -135.0, 180.0],
+    };
+    let way = back.map_or(Vec2::X, Vec2::normalize);
+    UP_SPOTS_OUT
+        .iter()
+        .flat_map(|&out| {
+            turns.iter().map(move |&turn| {
+                let at = Vec2::from_angle(turn.to_radians()).rotate(way) * out;
+                [feet[0] + at.x, feet[1] + at.y, feet[2]]
+            })
+        })
+        .collect()
+}
+
+/// Whether the player's shape has somewhere to stand at `feet`. Nothing to stand on there
+/// counts as room: there is no saying, so the player is left where they are.
+fn has_room(p: &mut PhysState, feet: [f32; 3]) -> bool {
+    let Some(c) = p.player.as_ref() else { return true };
+    !matches!(p.world.character_spot(c, feet), Err(fnv_phys::SpotRefused::NoRoom))
+}
+
+/// The player, just put down under the body, moved to where there is room to stand if
+/// what the body lies in leaves none (a truck's grille, a wall). How far, along the ground.
+fn stand_clear(p: &mut PhysState, player: &mut Player, from: Option<[f32; 3]>) -> Option<Vec2> {
+    let feet = player.feet;
+    if has_room(p, feet) {
+        return None;
+    }
+    let chest = |at: [f32; 3]| Vec3::new(at[0], at[1], at[2] + 40.0);
+    for at in up_spots(feet, from) {
+        let Ok(spot) = p.world.character_spot(p.player.as_ref()?, at) else { continue };
+        // Not thrown, so no side is known to be this one: never through a wall.
+        if from.is_none() {
+            let to = chest(spot) - chest(feet);
+            let filter = fnv_phys::Filter { no_actors: true, ..Default::default() };
+            if p.world.queries().ray(chest(feet).to_array(), to.to_array(), to.length(), &filter).is_some() {
+                continue;
+            }
+        }
+        nvf_play::codemod_p2d::place_dismounted_player(p, player, spot);
+        let moved = Vec2::new(spot[0] - feet[0], spot[1] - feet[1]);
+        info!("player knockdown: no room where the body lay: up {:.0} units from it", moved.length());
+        return Some(moved);
+    }
+    warn!("player knockdown: no room to get up at or near ({:.0}, {:.0}, {:.0})", feet[0], feet[1], feet[2]);
+    None
+}
+
 /// Start, carry on and end the player's knockdown.
 #[allow(clippy::too_many_arguments)]
 fn watch(
@@ -950,6 +1008,11 @@ fn watch(
                     } else {
                         p.place_player(pelvis, 60.0, 1000.0);
                         player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
+                        // The body is laid over the clear spot, not back into what it lay in.
+                        if let Some(by) = stand_clear(p, &mut player, d.fell_from_ride) {
+                            let shift = |a: [f32; 3]| [a[0] + by.x, a[1] + by.y, a[2]];
+                            lay = lay.map(|(a, b)| (shift(a), shift(b)));
+                        }
                     }
                 }
                 let dir = Vec2::new(head[0] - pelvis[0], head[1] - pelvis[1]);
@@ -1007,8 +1070,10 @@ fn watch(
                             player.heading = heading;
                             kd.relaid = true;
                             if let Some(p) = phys.as_deref_mut() {
-                                p.place_player(feet, 60.0, 1000.0);
-                                player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
+                                if has_room(p, feet) {
+                                    p.place_player(feet, 60.0, 1000.0);
+                                    player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
+                                }
                             }
                             info!("player knockdown: laid over the ragdoll: turned {turned:.0}°, moved {moved:.0} units; pelvis {low:.0} over the feet, the ragdoll's {lay_low:.0}");
                         }
@@ -1459,6 +1524,18 @@ mod tests {
         assert!(!no_body.camera_outside() && !no_body.third_person_view(&held) && no_body.hides_first_person());
         let third = PlayerControl { pov: Pov::Third, ..default() };
         assert!(PlayerKnockdown::default().third_person_view(&third));
+    }
+
+    /// With no room under the body, a thrown player looks back the way they came first and
+    /// never beyond the body; one not thrown looks all round.
+    #[test]
+    fn a_thrown_player_looks_for_room_back_the_way_they_came() {
+        let feet = [100.0, 200.0, 5.0];
+        let spots = up_spots(feet, Some([100.0, -800.0, 5.0]));
+        assert!((spots[0][0] - 100.0).abs() < 0.1 && (spots[0][1] - 165.0).abs() < 0.1, "{:?}", spots[0]);
+        assert!(spots.iter().all(|s| s[1] < feet[1] && s[2] == feet[2]));
+        let all = up_spots(feet, None);
+        assert!(all.iter().any(|s| s[1] > feet[1] + 30.0) && all.iter().any(|s| s[1] < feet[1] - 30.0));
     }
 
     /// General knockdown (solo, co-op duel loser, bike crash): visibility stays outside
