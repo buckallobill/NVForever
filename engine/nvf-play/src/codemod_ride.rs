@@ -644,6 +644,8 @@ struct Mount {
     before_step: Option<(f32, f32, f32)>,
     draw_alpha: Option<f32>,
     draw_lean: Option<f32>,
+    /// Just got on: the lean still coming over from the stand's.
+    stand: Option<Settle>,
     draw_shift: Vec3,
     view_bridge: Option<crate::codemod_p2d::Phase2dBridge>,
     bank: Bank,
@@ -2733,6 +2735,7 @@ fn step_parked(
     phys: Option<ResMut<PhysState>>,
     tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
     vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    mut bars: Query<&mut Transform, Without<RideMesh>>,
 ) {
     let Some(mut phys) = phys else { return };
     phys.bike_anchors.clear();
@@ -2808,8 +2811,22 @@ fn step_parked(
             phys.world.params.gravity,
             time.delta_secs(),
         );
-        let step = STAND_LEAN_RATE * time.delta_secs();
-        suspension.stand_lean += (STAND_LEAN - suspension.stand_lean).clamp(-step, step);
+        if let Some(mut settle) = suspension.settle {
+            let k = settle.step(time.delta_secs());
+            suspension.stand_lean = settle.from + (STAND_LEAN - settle.from) * k;
+            if let Some((node, left, rest)) = suspension.bars {
+                if let Ok(mut bar) = bars.get_mut(node) {
+                    bar.rotation = left.slerp(rest, k);
+                }
+            }
+            suspension.settle = (k < 1.0).then_some(settle);
+            if suspension.settle.is_none() {
+                suspension.bars = None;
+            }
+        } else {
+            let step = STAND_LEAN_RATE * time.delta_secs();
+            suspension.stand_lean += (STAND_LEAN - suspension.stand_lean).clamp(-step, step);
+        }
         tf.rotation = bike_rotation(yaw, suspension.pitch, suspension.stand_lean);
         // Standing on the ground: over an edge, or on a slope too steep for the stand, the
         // bike falls over instead of hanging there.
@@ -2843,6 +2860,7 @@ fn step_parked(
     phys.bike_anchors.sort_unstable_by_key(|p| fnv_world::cell_of(p[0], p[1]));
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
+        let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
         let (speed, slip, side) = stand_fold_shove(yaw, vel);
         info!("mod ride: parked bike knocked over by a vehicle at {:.0} u/s", vel.length());
         ride.downed.insert(
@@ -2859,12 +2877,13 @@ fn step_parked(
                 spin: 0.0,
                 wheel_speed: 0.0,
                 wheels: [None; 2],
-                steering: None,
+                steering,
             },
         );
     }
     for (root, pos, yaw, side) in fallen {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
+        let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
         info!("mod ride: parked bike fell over (edge or steep ground)");
         ride.downed.insert(
             root,
@@ -2880,7 +2899,7 @@ fn step_parked(
                 spin: 0.0,
                 wheel_speed: 0.0,
                 wheels: [None; 2],
-                steering: None,
+                steering,
             },
         );
     }
@@ -3018,6 +3037,26 @@ struct PitchStepOutcome {
     landing_kick: f32,
 }
 
+/// A lean going over to the one it is due: where it started and how long ago.
+#[derive(Clone, Copy)]
+struct Settle {
+    from: f32,
+    age: f32,
+}
+
+impl Settle {
+    fn new(from: f32) -> Self {
+        Self { from, age: 0.0 }
+    }
+
+    /// Takes `dt` seconds more and returns the share of the way gone, eased at both ends.
+    fn step(&mut self, dt: f32) -> f32 {
+        self.age += dt.max(0.0);
+        let k = (self.age / SETTLE_TIME).min(1.0);
+        k * k * (3.0 - 2.0 * k)
+    }
+}
+
 struct Suspension {
     feel: RideFeel,
     wheelbase_m: f32,
@@ -3031,6 +3070,10 @@ struct Suspension {
     nod: Option<Nod>,
     /// Parked only: the lean the side stand has eased the bike to (radians).
     stand_lean: f32,
+    /// Parked only: just got off, the bike still going over from the rider's lean to the stand's.
+    settle: Option<Settle>,
+    /// Parked only: bars still coming straight: the node, its turn when left, its turn at rest.
+    bars: Option<(Entity, Quat, Quat)>,
 }
 
 impl Default for Suspension {
@@ -3047,6 +3090,8 @@ impl Default for Suspension {
             peak_rel_pitch: 0.0,
             nod: None,
             stand_lean: 0.0,
+            settle: None,
+            bars: None,
         }
     }
 }
@@ -3594,6 +3639,9 @@ const TIP_ANGLE: f32 = 78_f32.to_radians();
 const STAND_LEAN: f32 = 9_f32.to_radians();
 // [design] The stand swings down and the bike settles onto it in about a third of a second.
 const STAND_LEAN_RATE: f32 = 9_f32.to_radians() / 0.35;
+// [design] Getting on and off, the bike goes between the stand's lean and the rider's over this long,
+// seconds, and the bars come straight with it: the rider's hands are on them all the way.
+const SETTLE_TIME: f32 = 0.6;
 // [design] The stand leg swings this far up (about its node's local Z) to fold while
 // riding or once the bike is knocked over, and back down when parked.
 const STAND_FOLD_ANGLE: f32 = 95_f32.to_radians();
@@ -5530,6 +5578,13 @@ fn drive(
             }
             m.stop.step(hit, dt);
             m.pose.lean += (REST_BANK - m.pose.lean) * m.stop.blend();
+            if let Some(settle) = &mut m.stand {
+                let k = settle.step(dt);
+                m.pose.lean = settle.from + (m.pose.lean - settle.from) * k;
+                if k >= 1.0 {
+                    m.stand = None;
+                }
+            }
             let flown = (
                 m.suspension.pitch,
                 m.suspension.pitch_rate,
@@ -6304,7 +6359,7 @@ impl Rider<'_, '_> {
 
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
-        let (root, yaw) = (m.root, m.yaw);
+        let (root, yaw, lean) = (m.root, m.yaw, m.pose.lean);
         let side = self.get_off.get(root).map_or(GET_OFF_SIDE, |g| g.0);
         self.ease_seat();
         ride.parked.insert(
@@ -6314,25 +6369,24 @@ impl Rider<'_, '_> {
                 pitch: m.suspension.pitch,
                 grade: m.suspension.grade,
                 vz: m.suspension.vz,
+                // The bike stays as it was left and goes over onto its stand from there.
+                stand_lean: lean,
+                settle: Some(Settle::new(lean)),
+                bars: m
+                    .steering
+                    .map(|(node, rest)| (node, rest * Quat::from_rotation_y(m.angle), rest)),
                 ..default()
             },
         );
         self.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(root) {
-                tf.rotation = bike_rotation(yaw, m.suspension.pitch, 0.0);
+                tf.rotation = bike_rotation(yaw, m.suspension.pitch, lean);
             }
         });
         for (node, rest) in m.wheels.into_iter().flatten() {
             self.commands.queue(move |world: &mut World| {
                 if let Some(mut tf) = world.get_mut::<Transform>(node) {
                     *tf = rest;
-                }
-            });
-        }
-        if let Some((node, rest)) = m.steering {
-            self.commands.queue(move |world: &mut World| {
-                if let Some(mut tf) = world.get_mut::<Transform>(node) {
-                    tf.rotation = rest;
                 }
             });
         }
@@ -6382,6 +6436,24 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
     rider.dismount(&mut ride);
     ride.pending_crash = None;
     ride.crash_monitor = None;
+    for (&root, suspension) in ride.parked.iter_mut() {
+        if suspension.settle.take().is_none() {
+            continue;
+        }
+        let bars = suspension.bars.take();
+        rider.commands.queue(move |world: &mut World| {
+            if let Some(mut tf) = world.get_mut::<Transform>(root) {
+                let forward = tf.rotation * Vec3::X;
+                let (yaw, pitch) = ((-forward.z).atan2(forward.x), forward.y.clamp(-1.0, 1.0).asin());
+                tf.rotation = bike_rotation(yaw, pitch, 0.0);
+            }
+            if let Some((node, _, rest)) = bars {
+                if let Some(mut tf) = world.get_mut::<Transform>(node) {
+                    tf.rotation = rest;
+                }
+            }
+        });
+    }
     for (root, bike) in ride.downed.drain() {
         let upright = bike_rotation(bike.yaw, bike.suspension.pitch, 0.0);
         rider.commands.queue(move |world: &mut World| {
@@ -6778,14 +6850,21 @@ fn mount(
         rotation: upright,
         ..*tf
     };
+    // A parked bike goes over from its stand to the rider's lean, not by way of upright.
+    let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
+    let stand = parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean));
+    let bars_rest = parked.and_then(|s| s.bars).map(|(node, _, rest)| (node, rest));
+    let shown = bike_rotation(yaw, pitch, stand.map_or(0.0, |s| s.from));
     rider.commands.queue(move |world: &mut World| {
         if let Some(mut tf) = world.get_mut::<Transform>(root) {
-            tf.rotation = upright;
+            tf.rotation = shown;
         }
     });
     let steering = downed.as_ref().map(|d| d.steering).unwrap_or_else(|| {
-        mesh.steer
-            .and_then(|node| Some((node, bikes.nodes.get(node).ok()?.0.rotation)))
+        bars_rest.or_else(|| {
+            mesh.steer
+                .and_then(|node| Some((node, bikes.nodes.get(node).ok()?.0.rotation)))
+        })
     });
     let wheels = downed.as_ref().map(|d| d.wheels).unwrap_or_else(|| {
         [mesh.wheel_f, mesh.wheel_r].map(|node| {
@@ -6810,6 +6889,7 @@ fn mount(
         draw_alpha: None,
         draw_lean: None,
         draw_shift: Vec3::ZERO,
+        stand,
         view_bridge: rider.vehicles.as_deref().cloned(),
         bank: default(),
         slip: 0.0,
@@ -9932,6 +10012,40 @@ mod tests {
         assert!(top <= start.z + 5.0, "the bike must never rise off the shelf: top z {top:.1}");
         assert!(end.z.abs() < 20.0, "rests on the floor, not off the shelf's edge: {end:?}");
         assert!(end.x > 0.0, "went over the edge side: {end:?}");
+    }
+
+    #[test]
+    fn a_bike_just_got_off_goes_onto_its_stand_from_the_lean_it_had_with_the_bars() {
+        let (mut world, root) = bare_bike_world(&LEDGE_BOXES[..1], Vec3::ZERO);
+        let left = Quat::from_rotation_y(0.18);
+        let bar = world.spawn(Transform::from_rotation(left)).id();
+        let lean = 6_f32.to_radians();
+        world.resource_mut::<RideToggle>().parked.insert(
+            root,
+            Suspension {
+                stand_lean: lean,
+                settle: Some(Settle::new(lean)),
+                bars: Some((bar, left, Quat::IDENTITY)),
+                ..default()
+            },
+        );
+        let mut last = lean;
+        for tick in 0..48 {
+            tick_riderless(&mut world);
+            let now = world.resource::<RideToggle>().parked[&root].stand_lean;
+            assert!(now >= last - 1e-6, "never back toward upright: tick {tick}, {now} after {last}");
+            assert!(now - last < 0.4_f32.to_radians(), "no jump: tick {tick}, {now} after {last}");
+            last = now;
+            if tick == 17 {
+                assert!(now > lean && now < STAND_LEAN, "half way at 0.3 s: {now}");
+                let turn = world.get::<Transform>(bar).unwrap().rotation.angle_between(Quat::IDENTITY);
+                assert!(turn > 0.05 && turn < 0.13, "bars coming straight: {turn}");
+            }
+        }
+        assert!((last - STAND_LEAN).abs() < 1e-5, "on the stand: {last}");
+        assert!(world.get::<Transform>(bar).unwrap().rotation.angle_between(Quat::IDENTITY) < 1e-3);
+        let parked = &world.resource::<RideToggle>().parked[&root];
+        assert!(parked.settle.is_none() && parked.bars.is_none());
     }
 
     #[test]
