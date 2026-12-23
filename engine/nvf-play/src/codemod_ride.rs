@@ -969,6 +969,7 @@ const CRASH_CAM_LOWER_WAIT: f32 = 0.5;
 // A view this near the hips when the crash starts is the rider's own eyes (some 50 units), not the chase camera.
 const CRASH_CAM_INSIDE: f32 = 100.0;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
+const CRASH_CAM_OFF_MOST: f32 = 10.0_f32.to_radians();
 
 /// How far to the side of a wreck the crash camera begins to rise over it.
 const OVER_MARGIN: f32 = 60.0;
@@ -1235,6 +1236,14 @@ impl CrashCamera {
             let want = Transform::default().looking_to(look, up).rotation;
             let k = if inside { 1.0 } else { 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp() };
             view.rot = view.rot.slerp(want, k).normalize();
+        }
+        // The sprung aim and the eased turn trail a fast throw: never so far that the rider leaves the picture.
+        let rider = (space::to_bevy(pelvis.to_array()) - eye_bevy).normalize_or_zero();
+        let ahead = view.rot * Vec3::NEG_Z;
+        let off = ahead.angle_between(rider);
+        if rider != Vec3::ZERO && off > CRASH_CAM_OFF_MOST {
+            let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(ahead, rider), 1.0 - CRASH_CAM_OFF_MOST / off);
+            view.rot = (turn * view.rot).normalize();
         }
         if eye_bevy.is_finite() && view.rot.is_finite() {
             self.view = Some(view);
@@ -9246,6 +9255,13 @@ mod tests {
         assert!(first.x < -200.0, "{first:?}");
         cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
         assert!(Vec3::from_array(space::to_game(view.translation)).distance(first) < 2.0);
+        // Thrown on at speed, the rider stays near the middle of the picture.
+        for i in 1..=30 {
+            let at = [20.0 * i as f32, 0.0, 40.0 + 6.0 * i as f32];
+            cam.update(&mut phys, at, &[], 0.016, &mut view);
+            let to = (space::to_bevy(at) - view.translation).normalize();
+            assert!((view.rotation * Vec3::NEG_Z).angle_between(to) < CRASH_CAM_OFF_MOST + 0.01, "{i}");
+        }
     }
 
     #[test]
