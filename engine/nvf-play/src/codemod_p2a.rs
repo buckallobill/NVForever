@@ -48,8 +48,14 @@ struct BridgeQueues {
 /// Most of a mod's sound files, in bytes as shipped, decoded ahead as it loads.
 const MAX_AHEAD_BYTES: usize = 8 * 1024 * 1024;
 
-/// Sounds decoded ahead and not yet asked for, by mod and asset path.
-type Ahead = Arc<Mutex<HashMap<(String, String), PcmSound>>>;
+/// Sounds decoded ahead and not yet asked for.
+#[derive(Default)]
+struct Ahead {
+    /// By mod and asset path.
+    sounds: HashMap<(String, String), PcmSound>,
+    /// How often each mod has been registered: a reload retires the decode before it.
+    loads: BTreeMap<String, u64>,
+}
 
 /// The `.ogg` and `.wav` files under `root/assets`, as the paths a mod names them by, sorted.
 fn sound_assets(root: &Path) -> Vec<String> {
@@ -79,7 +85,7 @@ pub struct Phase2aBridge {
     queues: Arc<Mutex<BridgeQueues>>,
     weather: Arc<RwLock<WeatherStateSnapshot>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
-    ahead: Ahead,
+    ahead: Arc<Mutex<Ahead>>,
 }
 
 impl Phase2aBridge {
@@ -92,33 +98,54 @@ impl Phase2aBridge {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(mod_id.clone(), root.clone());
-        self.ahead.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, _), _| *owner != mod_id);
-        let paths = sound_assets(&root);
-        if paths.is_empty() {
-            return;
-        }
+        let load = {
+            let mut ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
+            ahead.sounds.retain(|(owner, _), _| *owner != mod_id);
+            let load = ahead.loads.entry(mod_id.clone()).or_default();
+            *load += 1;
+            *load
+        };
+        // All on the thread, the folder walk too: a live reload must not wait on any of it.
         let bridge = self.clone();
-        let spawned = std::thread::Builder::new().name("mod sounds".into()).spawn(move || bridge.decode_ahead(&mod_id, paths));
+        let spawned = std::thread::Builder::new()
+            .name("mod sounds".into())
+            .spawn(move || bridge.decode_ahead(&mod_id, load, sound_assets(&root)));
         if let Err(e) = spawned {
             debug!("codemod audio: sounds are decoded at first play: {e}");
         }
     }
 
-    fn decode_ahead(&self, mod_id: &str, paths: Vec<String>) {
+    /// Its sounds were dropped (a live reload, a new session): read them again from disk,
+    /// so an edited one is not replaced by the old and none waits for its first play.
+    pub fn decode_again(&self, mod_id: &str) {
+        let root = self.package_roots.read().unwrap_or_else(PoisonError::into_inner).get(mod_id).cloned();
+        if let Some(root) = root {
+            self.register_package_root(mod_id, root);
+        }
+    }
+
+    fn decode_ahead(&self, mod_id: &str, load: u64, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
         let started = std::time::Instant::now();
         let (mut bytes_read, mut count) = (0, 0);
         for path in paths {
             let Ok(bytes) = self.read_mod_asset(mod_id, &path, &[".ogg", ".wav"], MAX_AHEAD_BYTES - bytes_read) else { continue };
             bytes_read += bytes.len();
             let Ok(pcm) = decode_asset_bytes(&path, bytes) else { continue };
-            self.ahead.lock().unwrap_or_else(PoisonError::into_inner).insert((mod_id.to_string(), path), pcm);
+            let mut ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
+            if ahead.loads.get(mod_id) != Some(&load) {
+                return;
+            }
+            ahead.sounds.insert((mod_id.to_string(), path), pcm);
             count += 1;
         }
         info!("codemod audio: {count} sounds of {mod_id} decoded ahead in {} ms", started.elapsed().as_millis());
     }
 
     fn take_ahead(&self, key: &(String, String)) -> Option<PcmSound> {
-        self.ahead.lock().unwrap_or_else(PoisonError::into_inner).remove(key)
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner).sounds.remove(key)
     }
 
     /// Read a confined asset (`assets/...`) from `mod_id`'s registered package root.
@@ -1184,6 +1211,7 @@ fn drive_codemod_audio(
                     bridge.retire_owner_live_sounds(&owner);
                     state.music_layers.retain(|(o, _), _| o != &owner);
                     state.evict_mod_audio(&owner.mod_id);
+                    bridge.decode_again(&owner.mod_id);
                 }
             },
         }
@@ -1436,11 +1464,20 @@ mod tests {
         let key = ("demo".to_string(), "assets/sounds/idle.wav".to_string());
         let decoded = (0..500).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            bridge.ahead.lock().unwrap().contains_key(&key)
+            bridge.ahead.lock().unwrap().sounds.contains_key(&key)
         });
         assert!(decoded, "not decoded ahead");
         assert!(bridge.take_ahead(&key).is_some());
         assert!(bridge.take_ahead(&key).is_none());
+        // A decode left over from before a reload adds nothing.
+        bridge.register_package_root("demo", dir.path().to_path_buf());
+        let reloaded = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bridge.ahead.lock().unwrap().sounds.contains_key(&key)
+        });
+        assert!(reloaded && bridge.take_ahead(&key).is_some());
+        bridge.decode_ahead("demo", 1, sound_assets(dir.path()));
+        assert!(bridge.take_ahead(&key).is_none(), "a stale decode was kept");
     }
 
     #[test]
