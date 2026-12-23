@@ -1,0 +1,363 @@
+//! A body getting into or out of a seat by a mod's timed targets (`vehicles.set-seat-motion`).
+//!
+//! The body starts from its two real poses, standing and seated, so both ends are exactly what
+//! the engine draws there. Between them the hips follow their keys, the back bends to bring the
+//! head to its keys, and the arms and legs reach theirs at their own length. Everything is a
+//! function of the time asked for: no state, no step rate.
+use bevy::prelude::{Quat, Transform, Vec3};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+
+/// Bone indices of a body whose bone 0 is its root. Parents come before their children.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Limbs {
+    pub parent: Vec<Option<usize>>,
+    pub pelvis: usize,
+    /// From the lowest spine bone to the neck.
+    pub back: Vec<usize>,
+    pub head: Option<usize>,
+    /// Upper arm, forearm and hand, then thigh, calf and foot; left before right.
+    pub arms: [Option<[usize; 3]>; 2],
+    pub legs: [Option<[usize; 3]>; 2],
+}
+
+/// The parts of a pose keys are measured from, all in one space.
+#[derive(Clone, Debug)]
+pub(crate) struct Body {
+    pub world: Vec<Transform>,
+}
+
+fn after(parent: &Transform, local: &Transform) -> Transform {
+    Transform {
+        translation: parent.translation + parent.rotation * (parent.scale * local.translation),
+        rotation: (parent.rotation * local.rotation).normalize(),
+        scale: parent.scale * local.scale,
+    }
+}
+
+pub(crate) fn body(limbs: &Limbs, locals: &[Transform]) -> Body {
+    let mut world: Vec<Transform> = Vec::with_capacity(locals.len());
+    for (i, local) in locals.iter().enumerate() {
+        world.push(match limbs.parent[i] {
+            Some(p) => after(&world[p], local),
+            None => *local,
+        });
+    }
+    Body { world }
+}
+
+impl Body {
+    fn part(&self, limbs: &Limbs, part: SeatPart) -> Option<Transform> {
+        let end = |l: Option<[usize; 3]>| l.map(|l| self.world[l[2]]);
+        match part {
+            SeatPart::Hips => Some(self.world[limbs.pelvis]),
+            SeatPart::Head => limbs.head.map(|h| self.world[h]),
+            SeatPart::LeftHand => end(limbs.arms[0]),
+            SeatPart::RightHand => end(limbs.arms[1]),
+            SeatPart::LeftFoot => end(limbs.legs[0]),
+            SeatPart::RightFoot => end(limbs.legs[1]),
+            SeatPart::Turn | SeatPart::Door => None,
+        }
+    }
+}
+
+/// Where the vehicle is, and its door: a point of the shut door to where the door has it.
+pub(crate) struct Place<'a> {
+    pub origin: Vec3,
+    pub frame: Quat,
+    pub door: &'a dyn Fn(Vec3, f32) -> Vec3,
+}
+
+/// A smooth curve through `points` (time, value) that never passes beyond two neighbours, so a
+/// part held by two equal keys does not move between them.
+fn curve(points: &[(f32, Vec3)], t: f32) -> Vec3 {
+    let Some(&(first, value)) = points.first() else { return Vec3::ZERO };
+    if t <= first || points.len() == 1 { return value; }
+    let Some(i) = points.windows(2).position(|w| t < w[1].0) else { return points[points.len() - 1].1 };
+    let slope = |i: usize| (points[i + 1].1 - points[i].1) / (points[i + 1].0 - points[i].0).max(1e-4);
+    // The body rests at both ends of the motion.
+    let tangent = |i: usize| {
+        if i == 0 || i + 1 == points.len() { return Vec3::ZERO; }
+        let (a, b) = (slope(i - 1), slope(i));
+        let (ha, hb) = (points[i].0 - points[i - 1].0, points[i + 1].0 - points[i].0);
+        let (wa, wb) = (2.0 * hb + ha, hb + 2.0 * ha);
+        let one = |a: f32, b: f32| if a * b <= 0.0 { 0.0 } else { (wa + wb) / (wa / a + wb / b) };
+        Vec3::new(one(a.x, b.x), one(a.y, b.y), one(a.z, b.z))
+    };
+    let h = points[i + 1].0 - points[i].0;
+    let s = ((t - points[i].0) / h.max(1e-4)).clamp(0.0, 1.0);
+    let (s2, s3) = (s * s, s * s * s);
+    points[i].1 * (2.0 * s3 - 3.0 * s2 + 1.0) + tangent(i) * h * (s3 - 2.0 * s2 + s)
+        + points[i + 1].1 * (3.0 * s2 - 2.0 * s3) + tangent(i + 1) * h * (s3 - s2)
+}
+
+fn keys(motion: &SeatMotion, part: SeatPart) -> impl Iterator<Item = &SeatKey> {
+    motion.keys.iter().filter(move |k| k.part == part)
+}
+
+/// A fraction's track, from `from` at the start to `to` at the end unless its keys say other.
+fn fraction(motion: &SeatMotion, part: SeatPart, from: f32, to: f32, t: f32) -> f32 {
+    let mut points: Vec<(f32, Vec3)> = keys(motion, part).map(|k| (k.time, Vec3::X * k.pos[0])).collect();
+    if points.first().is_none_or(|p| p.0 > 1e-4) { points.insert(0, (0.0, Vec3::X * from)); }
+    if points.last().is_none_or(|p| p.0 < motion.duration - 1e-4) { points.push((motion.duration, Vec3::X * to)); }
+    curve(&points, t).x.clamp(0.0, 1.0)
+}
+
+struct Track {
+    at: Vec3,
+    /// How much of the seated pose's turn the part has: feet keep theirs while they are planted.
+    seated: f32,
+}
+
+fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, entering: bool, place: &Place, open: f32, t: f32) -> Track {
+    let end = |seated: bool| if seated { sit } else { stand };
+    let mut points = Vec::new();
+    let mut turned = Vec::new();
+    let mut rise = 0.0;
+    let mut before = 0.0;
+    for k in keys(motion, part) {
+        let offset = Vec3::from_array(k.pos);
+        let (at, seated) = match k.anchor {
+            SeatAnchor::Standing => (stand + place.frame * offset, 0.0),
+            SeatAnchor::Seated => (sit + place.frame * offset, 1.0),
+            SeatAnchor::Vehicle => (place.origin + place.frame * offset, 1.0),
+            SeatAnchor::Door => ((place.door)(place.origin + place.frame * offset, open), 1.0),
+        };
+        if t > before && t < k.time {
+            let s = (t - before) / (k.time - before);
+            let arc = 4.0 * s * (1.0 - s);
+            rise = k.lift * arc * arc;
+        }
+        before = k.time;
+        points.push((k.time, at));
+        turned.push((k.time, Vec3::X * seated));
+    }
+    if points.first().is_none_or(|p| p.0 > 1e-4) {
+        points.insert(0, (0.0, end(!entering)));
+        turned.insert(0, (0.0, Vec3::X * f32::from(!entering)));
+    }
+    if points.last().is_none_or(|p| p.0 < motion.duration - 1e-4) {
+        points.push((motion.duration, end(entering)));
+        turned.push((motion.duration, Vec3::X * f32::from(entering)));
+    }
+    Track { at: curve(&points, t) + place.frame * Vec3::Z * rise, seated: curve(&turned, t).x.clamp(0.0, 1.0) }
+}
+
+/// Turns bone `i` and everything it carries by `turn`, a rotation in the space of the pose.
+fn turn(limbs: &Limbs, locals: &mut [Transform], posed: &mut Body, i: usize, turn: Quat) {
+    let parent = limbs.parent[i].map_or(Quat::IDENTITY, |p| posed.world[p].rotation);
+    locals[i].rotation = (parent.inverse() * turn * posed.world[i].rotation).normalize();
+    refresh(limbs, locals, posed, i);
+}
+
+fn refresh(limbs: &Limbs, locals: &[Transform], posed: &mut Body, from: usize) {
+    let mut moved = vec![false; locals.len()];
+    for i in from..locals.len() {
+        let carried = i == from || limbs.parent[i].is_some_and(|p| moved[p]);
+        if !carried { continue; }
+        moved[i] = true;
+        posed.world[i] = match limbs.parent[i] {
+            Some(p) => after(&posed.world[p], &locals[i]),
+            None => locals[i],
+        };
+    }
+}
+
+fn arc(from: Vec3, to: Vec3) -> Quat {
+    match (from.try_normalize(), to.try_normalize()) {
+        (Some(a), Some(b)) => Quat::from_rotation_arc(a, b),
+        _ => Quat::IDENTITY,
+    }
+}
+
+/// Brings a limb's end to `target`, or as near as its length lets it. Returns how far it is off.
+fn reach(limbs: &Limbs, locals: &mut [Transform], posed: &mut Body, limb: [usize; 3], target: Vec3, bend: Vec3) -> f32 {
+    let at = |posed: &Body, i: usize| posed.world[limb[i]].translation;
+    let (root, mid, end) = (at(posed, 0), at(posed, 1), at(posed, 2));
+    // The limb keeps bending the way it does, and a straight one bends the natural way.
+    let along = (end - root).normalize_or_zero();
+    let own = (mid - root) - along * (mid - root).dot(along);
+    let pole = own + bend * 2.0;
+    let (new_mid, new_end) = crate::codemod_anim_ik::solve_two_bone_ik(root, mid, end, target, Some(root + pole * 10.0));
+    turn(limbs, locals, posed, limb[0], arc(mid - root, new_mid - root));
+    let (mid, end) = (at(posed, 1), at(posed, 2));
+    turn(limbs, locals, posed, limb[1], arc(end - mid, new_end - mid));
+    at(posed, 2).distance(target)
+}
+
+pub(crate) struct Posed {
+    /// Every bone's own transform; the root's is in the space of the poses.
+    pub locals: Vec<Transform>,
+    /// How far open the door is.
+    pub open: f32,
+    /// How far each part is from where its keys want it: head, hands, feet.
+    pub off: [f32; 5],
+}
+
+/// The pose `t` seconds into `motion`, between `stand` and `sit` (bone transforms, the root's in
+/// the space of `place`). `open` is how far open the door was when it began.
+pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
+    entering: bool, open: f32, place: &Place, t: f32) -> Posed
+{
+    let t = t.clamp(0.0, motion.duration);
+    let (standing, seated) = (body(limbs, stand), body(limbs, sit));
+    let open = fraction(motion, SeatPart::Door, open, 0.0, t);
+    let toward = fraction(motion, SeatPart::Turn, f32::from(!entering), f32::from(entering), t);
+    let mut locals: Vec<Transform> = stand.iter().zip(sit).map(|(a, b)| Transform {
+        translation: a.translation.lerp(b.translation, toward),
+        rotation: a.rotation.slerp(b.rotation, toward),
+        scale: a.scale.lerp(b.scale, toward),
+    }).collect();
+    let mut posed = body(limbs, &locals);
+    let goal = |part| {
+        let (a, b) = (standing.part(limbs, part)?, seated.part(limbs, part)?);
+        Some((track(motion, part, a.translation, b.translation, entering, place, open, t), a.rotation, b.rotation))
+    };
+    if let Some((hips, ..)) = goal(SeatPart::Hips) {
+        locals[0].translation += hips.at - posed.world[limbs.pelvis].translation;
+        posed = body(limbs, &locals);
+    }
+    let mut off = [0.0; 5];
+    if let (Some(head), Some((goal, ..))) = (limbs.head, goal(SeatPart::Head)) {
+        // The whole back shares the bend, the upper bones most of what is left each time.
+        for _ in 0..8 {
+            for (n, &bone) in limbs.back.iter().enumerate() {
+                let from = posed.world[bone].translation;
+                let full = arc(posed.world[head].translation - from, goal.at - from);
+                let share = 1.0 / (limbs.back.len() - n) as f32;
+                turn(limbs, &mut locals, &mut posed, bone, Quat::IDENTITY.slerp(full, share));
+            }
+        }
+        off[0] = posed.world[head].translation.distance(goal.at);
+    }
+    // The way the hips face: knees bend forward, elbows back and down.
+    let up = place.frame * Vec3::Z;
+    let forward = match limbs.legs {
+        [Some(l), Some(r)] => up.cross(posed.world[r[0]].translation - posed.world[l[0]].translation).normalize_or(place.frame * Vec3::Y),
+        _ => place.frame * Vec3::Y,
+    };
+    for (n, part) in [SeatPart::LeftFoot, SeatPart::RightFoot].into_iter().enumerate() {
+        let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part)) else { continue };
+        off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, forward);
+        let want = stood.slerp(sat, goal.seated);
+        let now = posed.world[leg[2]].rotation;
+        turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
+    }
+    for (n, part) in [SeatPart::LeftHand, SeatPart::RightHand].into_iter().enumerate() {
+        let (Some(arm), Some((goal, ..))) = (limbs.arms[n], goal(part)) else { continue };
+        off[1 + n] = reach(limbs, &mut locals, &mut posed, arm, goal.at, (-forward - up).normalize());
+    }
+    Posed { locals, open, off }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A plain body: root, hips, three back bones, head, then arms and legs, 1.8 m tall.
+    pub(crate) fn person() -> (Limbs, Vec<Transform>) {
+        let mut parent = vec![None];
+        let mut locals = vec![Transform::IDENTITY];
+        let mut add = |p: usize, x: f32, y: f32, z: f32| {
+            parent.push(Some(p));
+            locals.push(Transform::from_xyz(x, y, z));
+            parent.len() - 1
+        };
+        let pelvis = add(0, 0.0, 0.0, 67.0);
+        let spine = add(pelvis, 0.0, 0.0, 8.0);
+        let chest = add(spine, 0.0, 0.0, 16.0);
+        let neck = add(chest, 0.0, 0.0, 17.0);
+        let head = add(neck, 0.0, 0.0, 6.0);
+        let mut limb = |from: usize, x: f32, z: f32, a: f32, b: f32| {
+            let top = add(from, x, 0.0, z);
+            let mid = add(top, 0.0, 0.5, -a);
+            [top, mid, add(mid, 0.0, -0.5, -b)]
+        };
+        let arms = [Some(limb(chest, -13.0, 14.0, 17.0, 18.0)), Some(limb(chest, 13.0, 14.0, 17.0, 18.0))];
+        let legs = [Some(limb(pelvis, -7.0, -2.0, 32.0, 29.0)), Some(limb(pelvis, 7.0, -2.0, 32.0, 29.0))];
+        (Limbs { parent, pelvis, back: vec![spine, chest, neck], head: Some(head), arms, legs }, locals)
+    }
+
+    fn sitting(limbs: &Limbs, stand: &[Transform]) -> Vec<Transform> {
+        let mut sit = stand.to_vec();
+        for leg in limbs.legs.into_iter().flatten() {
+            sit[leg[0]].rotation = Quat::from_rotation_x(1.5);
+            sit[leg[1]].rotation = Quat::from_rotation_x(-1.2);
+        }
+        sit
+    }
+
+    fn key(part: SeatPart, time: f32, anchor: SeatAnchor, pos: [f32; 3]) -> SeatKey {
+        SeatKey { part, time, anchor, pos, lift: 0.0 }
+    }
+
+    fn lengths(limbs: &Limbs, locals: &[Transform]) -> Vec<f32> {
+        let world = body(limbs, locals).world;
+        limbs.parent.iter().enumerate().filter_map(|(i, p)| Some(world[i].translation.distance(world[(*p)?].translation))).collect()
+    }
+
+    #[test]
+    fn the_ends_are_the_real_poses_and_no_bone_changes_length() {
+        let (limbs, mut stand) = person();
+        stand[0].translation = Vec3::new(-120.0, 10.0, 0.0);
+        stand[0].rotation = Quat::from_rotation_z(-1.5);
+        let mut sit = sitting(&limbs, &stand);
+        sit[0] = Transform::from_xyz(-30.0, 20.0, -35.0);
+        let motion = SeatMotion { duration: 1.4, keys: vec![
+            key(SeatPart::Hips, 0.7, SeatAnchor::Vehicle, [-60.0, 20.0, 50.0]),
+            key(SeatPart::Head, 0.7, SeatAnchor::Vehicle, [-65.0, 40.0, 85.0]),
+            key(SeatPart::RightFoot, 0.4, SeatAnchor::Vehicle, [-40.0, 50.0, 15.0]),
+            key(SeatPart::LeftHand, 0.4, SeatAnchor::Vehicle, [-70.0, 60.0, 60.0]),
+        ] };
+        let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &|p, _| p };
+        let normal = lengths(&limbs, &stand);
+        for (entering, first, last) in [(true, &stand, &sit), (false, &sit, &stand)] {
+            for (t, want) in [(0.0, first), (1.4, last)] {
+                let got = body(&limbs, &pose(&limbs, &stand, &sit, &motion, entering, 0.0, &place, t).locals).world;
+                for (i, (a, b)) in got.iter().zip(&body(&limbs, want).world).enumerate() {
+                    assert!(a.translation.distance(b.translation) < 0.2, "bone {i} at {t}: {:?} {:?}", a.translation, b.translation);
+                }
+            }
+            for n in 0..=84 {
+                let p = pose(&limbs, &stand, &sit, &motion, entering, 0.0, &place, n as f32 / 60.0);
+                for (a, b) in lengths(&limbs, &p.locals).iter().zip(&normal) {
+                    assert!((a - b).abs() < 0.01, "a bone went from {b} to {a}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_planted_foot_and_a_hand_on_the_door_stay_put() {
+        let (limbs, stand) = person();
+        let mut sit = sitting(&limbs, &stand);
+        sit[0] = Transform::from_xyz(40.0, 0.0, -30.0);
+        let motion = SeatMotion { duration: 1.0, keys: vec![
+            key(SeatPart::Hips, 0.6, SeatAnchor::Standing, [12.0, 0.0, -8.0]),
+            key(SeatPart::LeftFoot, 0.6, SeatAnchor::Standing, [0.0; 3]),
+            key(SeatPart::LeftHand, 0.2, SeatAnchor::Door, [-10.0, 22.0, 95.0]),
+            key(SeatPart::LeftHand, 0.6, SeatAnchor::Door, [-10.0, 22.0, 95.0]),
+            key(SeatPart::Door, 0.2, SeatAnchor::Vehicle, [0.0; 3]),
+            key(SeatPart::Door, 0.6, SeatAnchor::Vehicle, [1.0, 0.0, 0.0]),
+        ] };
+        let door = |p: Vec3, open: f32| p + Vec3::X * 10.0 * open;
+        let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
+        let foot = body(&limbs, &stand).world[limbs.legs[0].unwrap()[2]].translation;
+        for n in 12..=36 {
+            let p = pose(&limbs, &stand, &sit, &motion, true, 0.0, &place, n as f32 / 60.0);
+            let world = body(&limbs, &p.locals).world;
+            assert!(world[limbs.legs[0].unwrap()[2]].translation.distance(foot) < 0.05, "the foot slid");
+            let hand = world[limbs.arms[0].unwrap()[2]].translation;
+            assert!(hand.distance(door(Vec3::new(-10.0, 22.0, 95.0), p.open)) < 0.05, "the hand left the door: {hand:?}");
+        }
+    }
+
+    #[test]
+    fn a_curve_holds_between_equal_keys_and_never_overshoots() {
+        let points = [(0.0, Vec3::ZERO), (0.3, Vec3::X), (0.6, Vec3::X), (1.0, Vec3::X * 3.0)];
+        for n in 0..=100 {
+            let v = curve(&points, n as f32 / 100.0).x;
+            assert!((0.0..=3.0).contains(&v));
+            if (30..=60).contains(&n) { assert!((v - 1.0).abs() < 1e-5); }
+        }
+    }
+}

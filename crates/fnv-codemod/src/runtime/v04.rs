@@ -1821,6 +1821,40 @@ impl vehicle_motion::Host for Data {
         Ok(to_vec3(local_pos))
     }
 
+    fn set_seat_motion(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: u8, entering: bool,
+        motion: Option<vehicle_motion::SeatMotion>) -> Result<(), types::Error>
+    {
+        use crate::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+        use vehicle_motion::{SeatAnchor as A, SeatPart as P};
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let motion = motion.map(|m| SeatMotion {
+            duration: m.duration,
+            keys: m.keys.into_iter().map(|k| SeatKey {
+                part: match k.part {
+                    P::Hips => SeatPart::Hips, P::Head => SeatPart::Head,
+                    P::LeftHand => SeatPart::LeftHand, P::RightHand => SeatPart::RightHand,
+                    P::LeftFoot => SeatPart::LeftFoot, P::RightFoot => SeatPart::RightFoot,
+                    P::Turn => SeatPart::Turn, P::Door => SeatPart::Door,
+                },
+                time: k.time,
+                anchor: match k.anchor {
+                    A::Standing => SeatAnchor::Standing, A::Seated => SeatAnchor::Seated,
+                    A::Vehicle => SeatAnchor::Vehicle, A::Door => SeatAnchor::Door,
+                },
+                pos: from_vec3(k.pos),
+                lift: k.lift,
+            }).collect(),
+        });
+        if let Some(m) = &motion { m.validate().map_err(invalid_arg)?; }
+        if seat >= 8 { return Err(invalid_arg("no such seat")); }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatMotion {
+            token, seat, entering, motion,
+        });
+        Ok(())
+    }
+
     fn remote_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle, peer: u8)
         -> Result<Option<u8>, types::Error>
     {

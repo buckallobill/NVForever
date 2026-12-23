@@ -829,6 +829,23 @@ interface vehicle-motion {
     // from north) and seats, front first. Absent while it is not held or not drawn.
     record ride-place { pos: vec3, heading: f32, seats: list<vec3> }
     get-ride-place: func(handle: owned-handle) -> result<option<ride-place>, error>;
+
+    // What a key moves: a body part, how far the body has turned from its standing pose to
+    // its seated one (`turn`), or how far open the seat's door is (`door`).
+    enum seat-part { hips, head, left-hand, right-hand, left-foot, right-foot, turn, door }
+    // What a key's `pos` is measured from: where the part is in the standing pose or in the
+    // seated pose, the vehicle's origin, or the shut door, which carries the point as it opens.
+    enum seat-anchor { standing, seated, vehicle, door }
+    // `pos` is right, forward and up along the vehicle, game units. For `turn` and `door` its x
+    // is the fraction, 0 to 1, and the anchor is unused. `lift` raises the way from the key
+    // before to this one. Two keys in one place hold the part still between them.
+    record seat-key { part: seat-part, time: f32, anchor: seat-anchor, pos: vec3, lift: f32 }
+    record seat-motion { duration: f32, keys: list<seat-key> }
+    // How a body gets into (`entering`) or out of this seat, on this side's screen, for every
+    // player: timed targets the hips, head, hands and feet pass through, worked out for each
+    // drawn frame with the limbs at their own lengths. A part without keys goes from one pose to
+    // the other. `none` gives the seat its built-in motion back. Moves no body and no seat.
+    set-seat-motion: func(handle: owned-handle, seat: u8, entering: bool, motion: option<seat-motion>) -> result<_, error>;
 }
 
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.

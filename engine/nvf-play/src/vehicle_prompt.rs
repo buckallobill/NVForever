@@ -200,6 +200,7 @@ mod tests {
             half_extents: [75.0, 180.0, 30.0],
             has_trunk: true,
             use_prompt: VehicleUsePrompt::Default,
+            seat_motions: Default::default(),
             seats: vec![
                 seat(0, SeatRole::Driver, -34.0, 24.0, occupied_driver.then_some(7)),
                 seat(1, SeatRole::Passenger, 34.0, 24.0, None),

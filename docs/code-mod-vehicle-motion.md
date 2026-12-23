@@ -106,6 +106,39 @@ offset with an empty name on release, including disconnect and ejection.
 The pose is local to each instance. Replicate the host's station assignment
 via mod state and apply it on every peer. Only the host should spawn damage.
 Rust exposes both functions through `vehicle_motion`.
+## Getting in and out by keys
+
+`vehicles.set_seat_motion(handle, seat, entering, motion)` says how a body gets into (`true`)
+or out of (`false`) one seat of a declared vehicle. Without it, or with no `motion`, the seat
+keeps its built-in way (its model's `seat_motion:` marker, or none).
+
+A motion is a `duration` in seconds (0.1 to 10) and up to 128 `keys`. Each key names a `part`,
+a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along the vehicle:
+
+| Part | Meaning |
+|---|---|
+| `hips`, `head`, `left-hand`, `right-hand`, `left-foot`, `right-foot` | where that joint is |
+| `turn` | `x` is how far the body has turned from its standing pose to its seated one, 0 to 1 |
+| `door` | `x` is how far open the seat's door is, 0 to 1 |
+
+| Anchor | `x, y, z` start from |
+|---|---|
+| `vehicle` | the vehicle's origin (when left out) |
+| `standing`, `seated` | the same joint in the body's real standing or seated pose |
+| `door` | the vehicle's origin with the door shut; the door carries the point as it opens |
+
+- Parts pass smoothly through their keys. Two keys in one place hold the part still between
+  them, which plants a foot. `lift` raises the way from the key before.
+- A part starts and ends in the two real poses, so leave the first or last key out for that.
+- Arms and legs keep their length: a hand or foot that cannot reach a key stops short of it, so
+  bring the hips along. The back bends to bring the head to its keys.
+- Keys for one part must go forward in time.
+
+The motion is worked out for each drawn frame, for every player's body on this screen. It is not
+sent: run the same mod on every side, and set it again after a vehicle respawns. It only draws;
+who sits where, the walk to the door and the exit point stay as they are. A hit, a move of the
+vehicle or a cancelled seat breaks it off as before.
+
 ## Answering Activate on a ride
 
 A ride mesh (a mesh with a `rider` node) is mounted by the engine on Activate. A mod that

@@ -3,6 +3,11 @@
 //! the node's translation; with a rotation it swings by it around a hinge at that point.
 //! Track the final rendered skeleton, including procedural overrides, in game space.
 use super::*;
+use bevy::math::Affine3A;
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatMotion;
+use std::sync::Arc;
+
+mod keyed;
 
 #[derive(Component, Default)]
 pub(crate) struct Routes(BTreeMap<usize, Route>);
@@ -38,6 +43,15 @@ struct Route {
     speed: f32,
     drift: f32,
     end: f32,
+}
+
+impl Route {
+    /// For a seat whose way in and out is only a mod's keys: no door of its own.
+    const KEYED: Self = Self {
+        panel: None, open: PanelOpen { point: Vec3::ZERO, turn: Quat::IDENTITY },
+        outside: Vec3::ZERO, throat: Vec3::ZERO, lift: 0.0, enter: 1.0, leave: 1.0,
+        edge: 0.3, speed: 1.6, drift: 0.16 * UNITS_PER_M, end: 3.0 * UNITS_PER_M,
+    };
 }
 
 pub(crate) fn install(
@@ -92,12 +106,15 @@ struct Vehicle {
 #[derive(Default)]
 pub(super) struct Frame {
     vehicles: HashMap<u32, Vehicle>,
+    /// A mod's own way into (`true`) or out of a seat.
+    keyed: HashMap<(Seat, bool), Arc<SeatMotion>>,
     pub(super) cancel: BTreeMap<u8, (u32, u8)>,
 }
 
 impl Frame {
     pub(super) fn collect(&mut self, live: &[LiveVehicleInfo], render: Option<&CodemodVehiclesRenderState>) {
         self.vehicles.clear();
+        self.keyed.clear();
         for v in live {
             let root = match v.kind {
                 LiveVehicleRef::Bike(e) => e,
@@ -109,6 +126,9 @@ impl Frame {
             self.vehicles.insert(v.vehicle_id, Vehicle {
                 root, frame: v.frame, origin: Vec3::from_array(v.pos_game), speed: v.speed_kmh.abs(),
             });
+            for (&(seat, entering), motion) in v.motions.iter() {
+                self.keyed.insert(((v.vehicle_id, usize::from(seat)), entering), motion.clone());
+            }
         }
     }
 }
@@ -302,6 +322,86 @@ fn blend(
     openness
 }
 
+/// The body's bones as `joints` lists them. `None` for one that is not a person's.
+fn limbs(joints: &[(Entity, Transform)], bone: &dyn Fn(&str) -> Option<Entity>, parents: &Query<&ChildOf>) -> Option<keyed::Limbs> {
+    let index: HashMap<Entity, usize> = joints.iter().enumerate().map(|(i, (e, _))| (*e, i)).collect();
+    let mut parent = vec![None];
+    for (i, (e, _)) in joints.iter().enumerate().skip(1) {
+        parent.push(Some(*index.get(&parents.get(*e).ok()?.parent()).filter(|&&p| p < i)?));
+    }
+    let find = |name: &str| index.get(&bone(name)?).copied();
+    let limb = |names: [&str; 3]| Some([find(names[0])?, find(names[1])?, find(names[2])?]);
+    Some(keyed::Limbs {
+        parent,
+        pelvis: find("Bip01 Pelvis")?,
+        back: ["Bip01 Spine", "Bip01 Spine1", "Bip01 Spine2", "Bip01 Neck"].into_iter().filter_map(find).collect(),
+        head: find("Bip01 Head"),
+        arms: [limb(["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]), limb(["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"])],
+        legs: [limb(["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]), limb(["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"])],
+    })
+}
+
+/// What maps panel space to the world, and the shut panel in it.
+fn panel_space(root: Entity, panel: Entity, transforms: &Query<&mut Transform>, parents: &Query<&ChildOf>) -> Option<(Affine3A, Transform)> {
+    let shut = *transforms.get(panel).ok()?;
+    let mut above = Affine3A::IDENTITY;
+    let mut at = panel;
+    for _ in 0..32 {
+        if at == root { return Some((above, shut)); }
+        at = parents.get(at).ok()?.parent();
+        above = transforms.get(at).ok()?.compute_affine() * above;
+    }
+    None
+}
+
+/// [`blend`] by a mod's keys. `None` leaves this body to the built-in motion.
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    travel: &Travel, motion: &SeatMotion, pose: &mut Pose, v: Vehicle, r: Route,
+    bone: &dyn Fn(&str) -> Option<Entity>,
+    parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, history: &mut History,
+) -> Option<f32> {
+    if pose.joints.len() != travel.from.joints.len()
+        || pose.joints.iter().zip(&travel.from.joints).any(|(a, b)| a.0 != b.0) { return None; }
+    let limbs = limbs(&pose.joints, bone, parents)?;
+    let own = |p: &Pose| p.joints.iter().map(|(_, t)| *t).collect::<Vec<_>>();
+    let (from, live) = (own(&travel.from), own(pose));
+    let (stand, sit) = if travel.entering { (&from, &live) } else { (&live, &from) };
+    let panel = r.panel.and_then(|p| panel_space(v.root, p, transforms, parents));
+    let door = |point: Vec3, open: f32| {
+        let Some((above, shut)) = panel else { return point };
+        let mut opened = shut;
+        r.open.apply(&mut opened, open);
+        let carried = above * opened.compute_affine() * (above * shut.compute_affine()).inverse();
+        Vec3::from_array(space::to_game(carried.transform_point3(space::to_bevy(point.to_array()))))
+    };
+    let place = keyed::Place { origin: v.origin, frame: v.frame, door: &door };
+    let posed = keyed::pose(&limbs, stand, sit, motion, travel.entering, travel.start_open, &place, travel.elapsed);
+    if trace() {
+        let at = keyed::body(&limbs, &posed.locals).world;
+        let spot = |i: usize| (v.frame.inverse() * (at[i].translation - v.origin)).to_array();
+        let part = |l: Option<[usize; 3]>| l.map(|l| l.map(spot));
+        info!("seat motion: seat={} in={} t={:.4} open={:.3} off={:?} hips={:?} head={:?} arms={:?} legs={:?}",
+            travel.seat.1, travel.entering, travel.elapsed, posed.open, posed.off, spot(limbs.pelvis),
+            limbs.head.map(spot), limbs.arms.map(part), limbs.legs.map(part));
+    }
+    for ((e, dst), new) in pose.joints.iter_mut().zip(posed.locals) {
+        if let Ok(mut tf) = transforms.get_mut(*e) {
+            history.original.push((*e, *dst));
+            *dst = new;
+            *tf = new;
+        }
+    }
+    pose.hip = keyed::body(&limbs, &own(pose)).world[limbs.pelvis].translation;
+    Some(posed.open)
+}
+
+/// `NVF_INTERP_TRACE=1` also logs where every keyed body is, in vehicle space, each drawn frame.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw(
     time: Res<Time>,
@@ -316,7 +416,7 @@ pub(crate) fn draw(
     mut tables: Option<ResMut<Tables>>,
 ) {
     let cancelled = std::mem::take(&mut state.motion.cancel);
-    if profiles.is_empty() {
+    if profiles.is_empty() && state.motion.keyed.is_empty() {
         history.riders.clear();
         history.panels.clear();
         return;
@@ -328,9 +428,15 @@ pub(crate) fn draw(
             v.origin = Vec3::from_array(space::to_game(root.translation));
         }
     }
-    let lookup = |seat: Seat| {
+    let keyed_for = |seat: Seat, entering: bool| state.motion.keyed.get(&(seat, entering));
+    let lookup = |seat: Seat, entering: bool| {
         let v = *state.motion.vehicles.get(&seat.0)?;
-        let route = *profiles.get(v.root).ok()?.0.get(&seat.1)?;
+        let keyed = keyed_for(seat, entering);
+        let mut route = profiles.get(v.root).ok().and_then(|p| p.0.get(&seat.1).copied())
+            .or_else(|| keyed.map(|_| Route::KEYED))?;
+        if let Some(m) = keyed {
+            if entering { route.enter = m.duration } else { route.leave = m.duration }
+        }
         Some((v, route))
     };
     let local = state.local_peer_id;
@@ -364,7 +470,7 @@ pub(crate) fn draw(
                 travel = old.travel;
             } else if old.seat.is_none() || seat.is_none() {
                 if let Some(key) = seat.or(old.seat) {
-                    if let Some((vehicle, r)) = lookup(key) {
+                    if let Some((vehicle, r)) = lookup(key, seat.is_some()) {
                         let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: seat.is_some(),
@@ -372,7 +478,7 @@ pub(crate) fn draw(
                             // Only a body still on its way turns back; a door left
                             // swinging shut after it does not stop the next move.
                             settling: old.travel.as_ref().is_some_and(|t| t.settling || t.entering
-                                || lookup(t.seat).is_some_and(|(_, r)| t.elapsed < r.leave)),
+                                || lookup(t.seat, false).is_some_and(|(_, r)| t.elapsed < r.leave)),
                         });
                     }
                 }
@@ -380,7 +486,7 @@ pub(crate) fn draw(
             let hit = hp.zip(old.hp).is_some_and(|(now, was)| now < was)
                 || (impact.is_some() && impact != old.impact);
             if let Some(mut active) = travel.take() {
-                if let Some((v, r)) = lookup(active.seat) {
+                if let Some((v, r)) = lookup(active.seat, active.entering) {
                     let vehicle = active.seat.0;
                     // Once out, the body is free: only the door is still waiting.
                     let arrived = !active.entering && active.elapsed >= r.leave;
@@ -408,19 +514,30 @@ pub(crate) fn draw(
                         active.start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                     }
                     {
-                        let amount = blend(&active, &mut pose, hip, v, r, &parents, &mut transforms, &mut history);
+                        let keyed = keyed_for(active.seat, active.entering).filter(|_| !active.settling);
+                        let bone = |name: &str| if peer == local {
+                            crate::player_body::ride::third_bone(body.as_deref()?, name)
+                        } else {
+                            let (_, rig) = rigs.get(root).ok()?;
+                            rig.nodes.get(*rig.skel.by_name.get(name)?).copied()
+                        };
+                        let followed = keyed.and_then(|m|
+                            follow(&active, m, &mut pose, v, r, &bone, &parents, &mut transforms, &mut history));
+                        let by_keys = followed.is_some();
+                        let amount = followed.unwrap_or_else(||
+                            blend(&active, &mut pose, hip, v, r, &parents, &mut transforms, &mut history));
                         if let Some(e) = r.panel {
                             let slot = panels.entry(e).or_insert((r.open, 0.0));
                             slot.1 = slot.1.max(amount);
                         }
                         let duration = if active.entering { r.enter }
-                            else if active.settling { r.leave }
+                            else if active.settling || by_keys { r.leave }
                             else { r.leave + SHUT_AFTER };
                         if active.elapsed < duration {
                             let before = active.elapsed;
                             active.elapsed += time.delta_secs() / if active.settling { r.edge } else { 1.0 };
                             // A door already swinging shut is not pulled open again.
-                            if !active.entering && !active.settling && before <= r.leave && r.panel.is_some()
+                            if !active.entering && !active.settling && !by_keys && before <= r.leave && r.panel.is_some()
                                 && in_doorway(v, r.outside, pose.hip)
                             {
                                 active.elapsed = active.elapsed.min(r.leave);

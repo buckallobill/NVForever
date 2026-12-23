@@ -843,10 +843,26 @@ type RideFeel = {
     chase_pullback: number?,
 }
 
+type SeatMotion = {
+    duration: number,
+    keys: { {
+        part: "hips" | "head" | "left-hand" | "right-hand" | "left-foot" | "right-foot" | "turn" | "door",
+        time: number,
+        -- What x, y, z are measured from; "vehicle" when left out.
+        anchor: ("standing" | "seated" | "vehicle" | "door")?,
+        x: number?, y: number?, z: number?,
+        lift: number?,
+    } },
+}
+
 declare vehicles: {
     local_seat: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_passenger_pose: ((handle: OwnedHandle, seat: number, offset: Vec3, yaw_node: string) -> (Vec3?, HostError?))?,
     remote_seat: ((handle: OwnedHandle, peer: number) -> (number?, HostError?))?,
+    -- API 0.4. How bodies get into (entering) or out of a seat on this screen: timed targets for
+    -- hips, head, hands and feet, worked out for each drawn frame. x, y, z are right, forward and
+    -- up of the vehicle; for "turn" and "door" x is the fraction. No motion: the built-in one.
+    set_seat_motion: ((handle: OwnedHandle, seat: number, entering: boolean, motion: SeatMotion?) -> (boolean?, HostError?))?,
     -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
     -- while "pressed": unread for half a second, or pressed again, it mounts as usual.
     hold_use: ((handle: OwnedHandle, hold: boolean) -> (boolean?, HostError?))?,

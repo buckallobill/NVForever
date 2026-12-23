@@ -370,6 +370,52 @@ pub struct RidePlace {
     pub seats: Vec<[f32; 3]>,
 }
 
+/// What a [`SeatKey`] moves (API 0.4 `vehicle-motion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatPart { Hips, Head, LeftHand, RightHand, LeftFoot, RightFoot, Turn, Door }
+
+/// What a [`SeatKey`]'s `pos` is measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatAnchor { Standing, Seated, Vehicle, Door }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatKey {
+    pub part: SeatPart,
+    pub time: f32,
+    pub anchor: SeatAnchor,
+    pub pos: [f32; 3],
+    pub lift: f32,
+}
+
+/// How a body gets into or out of a seat: timed targets, in key order for each part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatMotion {
+    pub duration: f32,
+    pub keys: Vec<SeatKey>,
+}
+
+pub const MAX_SEAT_KEYS: usize = 128;
+
+impl SeatMotion {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(0.1..=10.0).contains(&self.duration) { return Err("seat motion duration must be 0.1 to 10 seconds"); }
+        if self.keys.len() > MAX_SEAT_KEYS { return Err("too many seat motion keys"); }
+        for (i, k) in self.keys.iter().enumerate() {
+            if !(0.0..=self.duration).contains(&k.time) { return Err("seat key time outside the motion"); }
+            if self.keys[..i].iter().any(|p| p.part == k.part && p.time >= k.time) {
+                return Err("a part's seat keys must go forward in time");
+            }
+            if !k.pos.iter().all(|x| x.is_finite() && x.abs() <= 1024.0) || !k.lift.is_finite() || k.lift.abs() > 256.0 {
+                return Err("seat key out of range");
+            }
+            if matches!(k.part, SeatPart::Turn | SeatPart::Door) && !(0.0..=1.0).contains(&k.pos[0]) {
+                return Err("a turn or door key is a fraction, 0 to 1");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Resolved per-ride settings. See API 0.4 ride-crash for units and ranges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RideFeel {
@@ -525,6 +571,13 @@ pub enum Phase2dCommand {
     ApplyTorque {
         token: HandleToken,
         torque: [f32; 3],
+    },
+    /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
+    SetSeatMotion {
+        token: HandleToken,
+        seat: u8,
+        entering: bool,
+        motion: Option<SeatMotion>,
     },
     SetPassengerPose {
         token: HandleToken,
