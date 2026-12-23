@@ -1829,6 +1829,10 @@ const WALK_STALLED: f32 = 0.7;
 const WALK_LONGEST: f32 = 10.0;
 /// The turn to the heading at the spot (radians a second).
 const WALK_TURN: f32 = 4.5;
+/// This near the spot (units) the walk comes round to the heading while still stepping, unless the
+/// heading is this far round (radians): that turn waits for the spot.
+const WALK_TURN_FROM: f32 = 60.0;
+const WALK_TURN_BEHIND: f32 = 2.2;
 
 impl Walk {
     fn new(spot: [f32; 2], heading: Option<f32>, before: Option<Walk>) -> Self {
@@ -1871,13 +1875,19 @@ impl Walk {
             self.state = WalkState::Blocked;
             return None;
         }
+        // Coming round on the way in: a walk that ends in a turn on the spot stands on a held stride.
+        let turned = self.heading.filter(|_| far < WALK_TURN_FROM).and_then(|face| {
+            let off = (face - heading + PI).rem_euclid(TAU) - PI;
+            let turn = WALK_TURN * dt;
+            (off.abs() <= WALK_TURN_BEHIND).then(|| (heading + off.clamp(-turn, turn)).rem_euclid(TAU))
+        });
         // As `player::velocity` reads them: forward (sin h, cos h), right (cos h, -sin h).
-        let (s, c) = heading.sin_cos();
+        let (s, c) = turned.unwrap_or(heading).sin_cos();
         Some(WalkStep {
             forward: (dx * s + dy * c) / far,
             right: (dx * c - dy * s) / far,
             scale: (far / 40.0).clamp(0.4, 1.0),
-            heading: None,
+            heading: turned,
         })
     }
 }
@@ -2164,6 +2174,24 @@ mod tests {
         }
         assert!((heading - 1.0).abs() < 1e-5);
         assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
+    }
+
+    #[test]
+    fn walk_to_comes_round_to_the_facing_on_the_way_in() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // 40 units short of a spot to the north, to end facing east.
+        go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::FRAC_PI_2));
+        let step = bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap();
+        let heading = step.heading.unwrap();
+        assert!((heading - 0.05 * WALK_TURN).abs() < 1e-5);
+        // The keys still point at the spot from the new heading.
+        let (s, c) = heading.sin_cos();
+        let (x, y) = (step.forward * s + step.right * c, step.forward * c - step.right * s);
+        assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5);
+        // A facing that is nearly behind waits for the spot.
+        go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::PI));
+        assert!(bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap().heading.is_none());
     }
 
     #[test]
