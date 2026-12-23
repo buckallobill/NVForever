@@ -8,6 +8,7 @@
 //! `set-part-transform` offsets for spinning wheels, steering wheels, rotors,
 //! and aiming turrets.
 
+use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2a::fnv_codemod::phase2d::{ModelForward, ModelTransform};
@@ -89,6 +90,42 @@ pub struct CodemodVehiclesRenderState {
 }
 
 impl CodemodVehiclesRenderState {
+    /// Each drawn car as a box round its meshes, for a camera to stay out of: the physics
+    /// body stops well under the roof.
+    pub(crate) fn camera_blocks(
+        &self,
+        children: &Query<&Children>,
+        meshes: &Query<(&GlobalTransform, &Aabb)>,
+        globals: &Query<&GlobalTransform>,
+    ) -> Vec<nvf_play::codemod_ride::CameraBlock> {
+        let game = |v: Vec3| Vec3::from_array(nvf_play::space::to_game(v));
+        self.vehicles.values().filter_map(|rv| {
+            let root = globals.get(rv.root).ok()?.affine();
+            let inverse = root.inverse();
+            let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+            for (at, bounds) in children.iter_descendants(rv.root).filter_map(|e| meshes.get(e).ok()) {
+                let into_root = inverse * at.affine();
+                let (center, half) = (Vec3::from(bounds.center), Vec3::from(bounds.half_extents));
+                for corner in 0..8 {
+                    let side = |bit: i32| if corner & bit == 0 { -1.0 } else { 1.0 };
+                    let p = into_root.transform_point3(center + half * Vec3::new(side(1), side(2), side(4)));
+                    (low, high) = (low.min(p), high.max(p));
+                }
+            }
+            if !(low.cmple(high).all() && low.is_finite() && high.is_finite()) {
+                return None;
+            }
+            let half = (high - low) * 0.5;
+            let axes = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|a| game(root.transform_vector3(a)));
+            let frame = Mat3::from_cols(axes[0].try_normalize()?, axes[1].try_normalize()?, axes[2].try_normalize()?);
+            Some(nvf_play::codemod_ride::CameraBlock {
+                center: game(root.transform_point3((low + high) * 0.5)),
+                rot: Quat::from_mat3(&frame),
+                half: Vec3::new(axes[0].length(), axes[1].length(), axes[2].length()),
+            })
+        }).collect()
+    }
+
     /// `(root, model rotation, model scale, belt node, ground speed)` of every live track.
     pub(crate) fn track_nodes(&self) -> impl Iterator<Item = (Entity, Quat, f32, Entity, f32)> + '_ {
         self.vehicles.values().filter_map(|rv| Some((rv, rv.track_speeds?))).flat_map(|(rv, speeds)| {

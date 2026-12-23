@@ -1792,7 +1792,7 @@ pub fn drive(
                 st.stats.clip_read_late += 1;
                 debug!("idle: {name}: the clip of {} was not read in {} ms: read now", game.data.name(idle), CLIP_WAIT.as_millis());
             }
-            let (clip, play, resolved_path) = match load(&mut ctx, game, actor, pov, idle, &mut st.rng, source) {
+            let (clip, mut play, resolved_path) = match load(&mut ctx, game, actor, pov, idle, &mut st.rng, source) {
                 Ok(l) => l,
                 Err(why) => {
                     st.stats.no_clip += 1;
@@ -1801,6 +1801,11 @@ pub fn drive(
                     continue;
                 }
             };
+            // The player's get-up clip begins lying where the ragdoll lay. Fading into it
+            // from the standing pose the body is given first stood them up for a moment.
+            if actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying()) {
+                play.keys.blend_in = 0.0;
+            }
             let rel_path = strip_meshes_prefix(&resolved_path);
             game.set_sequence_info(&rel_path, SequenceInfo {
                 name: clip.name.clone(),

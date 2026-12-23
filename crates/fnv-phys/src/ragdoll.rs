@@ -545,6 +545,18 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
 /// pivot (game units): all of a person's bones are within this of their seat.
 pub const RIGID_ARM_MAX: f32 = 150.0;
 
+/// The most a thrown ragdoll's loose part starts swinging, rad/s.
+pub const FLAIL_MAX: f32 = 7.0;
+
+/// The swing loose part `i` of a thrown ragdoll starts with, rad/s: a different way for
+/// each, more the faster the throw (`speed` in metres a second).
+fn flail(i: usize, speed: f32) -> [f32; 3] {
+    let n = i as f32 + 1.0;
+    let way = [(n * 2.4).sin(), (n * 1.7).cos(), (n * 3.1).sin()];
+    let length = way[0].hypot(way[1]).hypot(way[2]).max(1e-3);
+    way.map(|x| x / length * (0.5 * speed).min(FLAIL_MAX))
+}
+
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
     /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
@@ -1149,8 +1161,10 @@ impl PhysWorld {
         if !(v0.is_finite() && w.is_finite() && p0.is_finite()) {
             return false;
         }
+        let heaviest = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h).map(|b| b.mass())).fold(0.0, f32::max);
+        let speed = v0.length();
         let mut any = false;
-        for &h in r.bodies.iter().flatten() {
+        for (i, &h) in r.bodies.iter().flatten().enumerate() {
             let Some(body) = self.w.bodies.get_mut(h) else { continue };
             if !body.is_dynamic() {
                 continue;
@@ -1158,7 +1172,10 @@ impl PhysWorld {
             // A bone far from the pivot is a pose left behind, not a long lever.
             let r_arm = (body.center_of_mass() - p0).clamp_length_max(RIGID_ARM_MAX * k);
             body.set_linvel(v0 + w.cross(r_arm), true);
-            body.set_angvel(w, true);
+            // Head and limbs swing on their joints: launched exactly alike, a thrown
+            // rider holds the riding pose all the way down. The trunk goes as thrown.
+            let loose = body.mass() < 0.5 * heaviest;
+            body.set_angvel(if loose { w + vec3(flail(i, speed)) } else { w }, true);
             any = true;
         }
         any
@@ -1489,6 +1506,18 @@ mod query_refresh_lifecycle_tests {
             layer:1,mass:10.,friction:0.5,restitution:0.,shape:Shape::Box {half_extents:[10.;3]}.into(),shell:0.,material:None,wind:false};
         world.add_ref(&pose,&[shape]);world.step();
         let handle=world.refs[&99][0];(world,handle)
+    }
+
+    #[test]
+    fn a_thrown_riders_limbs_swing_each_their_own_way() {
+        let size = |v: [f32; 3]| v[0].hypot(v[1]).hypot(v[2]);
+        assert_eq!(size(flail(3, 0.0)), 0.0);
+        assert!((size(flail(3, 4.0)) - 2.0).abs() < 1e-3);
+        assert!((size(flail(3, 40.0)) - FLAIL_MAX).abs() < 1e-3);
+        for i in 0..18 {
+            let (a, b) = (flail(i, 20.0), flail(i + 1, 20.0));
+            assert!(size([a[0] - b[0], a[1] - b[1], a[2] - b[2]]) > 1.0, "parts {i} and the next swing alike");
+        }
     }
 
     #[test]
