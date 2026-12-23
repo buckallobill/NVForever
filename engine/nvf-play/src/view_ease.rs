@@ -319,6 +319,11 @@ impl ViewEase {
         self.aim |= keep_aim;
     }
 
+    /// This frame's jump is shown as one, and a move under way ends.
+    pub fn cut(&mut self) {
+        (self.armed, self.pending, self.moving) = (0.0, false, false);
+    }
+
     /// [`Self::ask`] for a change the engine makes itself: a mod's own fresh ask stands.
     pub fn offer(&mut self, seconds: f32) {
         if self.armed <= 0.0 {

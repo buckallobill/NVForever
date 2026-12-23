@@ -6476,7 +6476,7 @@ fn drive_body(
     // frame's step and turn are not counted, and the third-person body motion starts again
     // from rest. Counted, a jump of thousands of units through a door would run the smoothed
     // speed and velocity up for most of a second after it.
-    let placed = (player.placed.is_some() && player.placed != m.placed_seen) || m.last_feet.is_some_and(|l| (feet[0] - l[0]).hypot(feet[1] - l[1]) > PLACED_STEP);
+    let placed = knock.take_relaid() || (player.placed.is_some() && player.placed != m.placed_seen) || m.last_feet.is_some_and(|l| (feet[0] - l[0]).hypot(feet[1] - l[1]) > PLACED_STEP);
     m.placed_seen = player.placed;
     if placed {
         m.third.reset();
