@@ -212,7 +212,9 @@ impl Plugin for CodemodDestructPlugin {
                 spawn_and_sync_destructibles,
                 step_debris_chunks,
             )
-                .chain(),
+                .chain()
+                // A swap asked for as its prop is spawned finds the prop.
+                .after(crate::codemod_vfx::drive_vfx),
         );
     }
 }
@@ -335,6 +337,7 @@ fn retire_owner_destructibles(
     // 1. Individual handle releases: clean up ONLY the specific released handle(s).
     for (_owner_id, _owner_gen, tok) in bridge.drain_released_destruct_handles() {
         let raw = tok.get();
+        state.waiting_swaps.retain(|s| s.handle != tok);
         if let Some(repl_entity) = state.replacements.remove(&raw) {
             if despawned_repls.insert(repl_entity) {
                 commands.entity(repl_entity).despawn();
@@ -378,6 +381,7 @@ fn retire_owner_destructibles(
     // entity despawns are deferred until command flush.
     let retired = bridge.drain_retired_owners();
     for (owner_id, owner_gen) in &retired {
+        state.waiting_swaps.retain(|s| !(s.owner_mod_id == *owner_id && s.owner_generation == *owner_gen));
         for (entity, chunk) in &debris_q {
             if chunk.owner_mod_id == *owner_id
                 && chunk.owner_generation == *owner_gen

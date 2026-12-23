@@ -1285,13 +1285,12 @@ pub fn drive_vfx(
                             continue;
                         }
                         if let Some(entry) = state.meshes.get(&(owner, token)) {
+                            let next_vis = if visible { Visibility::Inherited } else { Visibility::Hidden };
                             if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
-                                *tf = next_tf;
-                                *vis = if visible {
-                                    Visibility::Inherited
-                                } else {
-                                    Visibility::Hidden
-                                };
+                                (*tf, *vis) = (next_tf, next_vis);
+                            } else {
+                                // Spawned in this run, as a held spawn and its updates are: not there to read yet.
+                                commands.entity(entry.entity).try_insert((next_tf, next_vis));
                             }
                         }
                     }
@@ -1654,6 +1653,21 @@ mod tests {
             InstanceGeneration(gen),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn a_mesh_shown_in_the_run_that_spawns_it_is_shown() {
+        use fnv_codemod::phase2a::MeshInstanceSpec;
+        let (mut app, bridge) = setup_bone_vfx_test_app(0x14, &[]);
+        let (owner, token) = (owner("m", 1), HandleToken::new(5).unwrap());
+        let at = |x| MeshTransform { translation: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let spec = MeshInstanceSpec { asset: "procedural:box".into(), transform: at(0.0), tint: None, visible: false };
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec }));
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform: at(64.0), visible: true }));
+        app.update();
+        let entity = app.world().resource::<CodemodVfxState>().mesh_root_entity(&owner, token).unwrap();
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get::<Transform>(entity).unwrap().translation, game_transform_to_bevy(at(64.0)).translation);
     }
 
     #[test]

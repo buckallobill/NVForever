@@ -74,14 +74,23 @@ impl Phase2dState {
 
     pub(super) fn hold_use(&mut self, owner: OwnerScope, token: HandleToken, hold: bool) {
         if hold {
-            self.uses.insert(token, HeldUse::new(owner, true));
+            let mut held = HeldUse::new(owner, true);
+            // Holding again does not restart the wait of a seat asked for.
+            if let Some(old) = self.uses.get(&token).filter(|u| u.owner == held.owner) {
+                (held.seen, held.unplaced) = (old.seen, old.unplaced);
+            }
+            self.uses.insert(token, held);
         } else if self.uses.get(&token).is_some_and(|u| u.owner == owner) {
             self.uses.remove(&token);
         }
     }
 
     pub(super) fn ask_seat(&mut self, owner: OwnerScope, token: HandleToken, seat: Option<u8>) {
-        self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false)).unplaced = 0.0;
+        let waiting = self.seat_player.is_some_and(|(t, _)| t == token);
+        let held = self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false));
+        if !waiting {
+            held.unplaced = 0.0;
+        }
         self.seat_player = Some((token, seat));
     }
 
@@ -148,6 +157,12 @@ impl Phase2dBridge {
                 !u.seen && u.unplaced < COMING
             })
         });
+        // Sitting down elsewhere meanwhile ends the request: it must not seat the player after they get off.
+        if coming && seated.is_some() {
+            if let Some(held) = st.seat_player.take().and_then(|(token, _)| st.uses.get_mut(&token)) {
+                held.state = UseState::Refused;
+            }
+        }
         let mut give = if coming { None } else { st.seat_player.take().filter(|(token, _)| st.uses.contains_key(token)) };
         for (&token, held) in &mut st.uses {
             if seated == Some(token.get()) {
@@ -241,6 +256,24 @@ mod tests {
         let (bridge, own, token) = held();
         tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
         let given = (0..80).find_map(|_| bridge.step_uses(0.1, None));
+        assert_eq!(given, Some((token, None)));
+    }
+
+    #[test]
+    fn a_waiting_seat_ends_on_another_ride_and_keeps_its_limit() {
+        let (bridge, own, token) = held();
+        tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
+        assert_eq!(bridge.step_uses(0.1, Some(9)), None);
+        assert_eq!(bridge.use_state(&own, token), UseState::Refused);
+        bridge.place_uses(|_| Some(RidePlace::default()));
+        assert_eq!(bridge.step_uses(0.1, None), None);
+        // Holding and asking again every frame does not put off the answer.
+        let (bridge, own, token) = held();
+        let given = (0..80).find_map(|_| {
+            tell(&bridge, &own, Phase2dCommand::HoldUse { token, hold: true });
+            tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
+            bridge.step_uses(0.1, None)
+        });
         assert_eq!(given, Some((token, None)));
     }
 
