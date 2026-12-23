@@ -335,6 +335,10 @@ const FALL_GAP: f32 = 24.0;
 /// R-BRQX496D, #3611), and the landing clip and dip that followed bobbed the view
 /// [engineering choice: real landings in that report were 144 to 442 units/s].
 const LAND_MIN_FALL: f32 = 30.0;
+/// How long after the body is the player's again (a ragdoll, a ride, a get-up) no jump or turn clip is taken from what
+/// is left over: they put empty hands up and the feet apart for a moment.
+const SETTLE: f32 = 0.5;
+
 /// Turning on the spot faster than this (radians per second) plays a turn clip
 /// [engineering choice].
 const TURN_RATE: f32 = 1.0;
@@ -1963,6 +1967,8 @@ struct Motion {
     landings: u32,
     last_heading: Option<f32>,
     turn_rate: f32,
+    /// Seconds more for which the body, back from a ragdoll, a ride or a get-up, neither jumps nor turns.
+    settle: f32,
     /// The view an idle gave the first-person camera last frame (`Player::body_view`).
     idle_view: Option<Quat>,
     /// Seconds until the line saying where the character stands after an idle let it
@@ -2083,6 +2089,7 @@ impl Default for Motion {
             speed: 0.0,
             last_feet: None,
             airborne: 0.0,
+            settle: 0.0,
             fall_speed: 0.0,
             landed_speed: 0.0,
             falling: false,
@@ -6470,6 +6477,7 @@ fn drive_body(
         state.motion.third.reset();
         show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
         forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
+        state.motion.settle = SETTLE;
         return;
     }
     let (time, real) = time;
@@ -6570,6 +6578,14 @@ fn drive_body(
         }
         m.fall_speed = 0.0;
     }
+    if knock.active() || knock.planting() {
+        m.settle = SETTLE;
+    } else {
+        m.settle = (m.settle - dt).max(0.0);
+    }
+    if m.settle > 0.0 {
+        (m.airborne, m.fall_speed, m.falling, m.turn_rate) = (0.0, 0.0, false, 0.0);
+    }
     m.falls += u32::from(m.falling && !was_falling);
     m.landings += u32::from(landing);
     if m.falling != was_falling {
@@ -6607,6 +6623,7 @@ fn drive_body(
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
     if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
         forget_drawn_weapon(&mut m.hands, control.weapon_out);
+        m.settle = SETTLE;
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());

@@ -189,8 +189,10 @@ struct PoseHold {
     /// Seconds the easing takes, and the longest step of it.
     over: f32,
     step: f32,
-    /// The feet, on a hand-over, until the first picture picks the one to keep.
+    /// The feet of a hand-over.
     feet: Option<(Entity, Entity)>,
+    /// The first picture has picked the foot to keep.
+    picked: bool,
     plant: Option<Plant>,
 }
 
@@ -209,10 +211,24 @@ struct Plant {
 /// The longest such move, game units: the two poses do not stand farther apart.
 const PLANT_MAX: f32 = 60.0;
 
+/// The other foot's step over the hand-over: how high it goes (game units, about 10 cm), how far it must have to go
+/// to be lifted at all, and from how far the step is a full one.
+const STEP_LIFT: f32 = 7.0;
+const STEP_MIN: f32 = 6.0;
+const STEP_FULL: f32 = 20.0;
+
+/// How high a foot with `travel` to go over the ground is, `share` of the way there.
+fn step_lift(travel: f32, share: f32) -> f32 {
+    if travel <= STEP_MIN {
+        return 0.0;
+    }
+    STEP_LIFT * (travel / STEP_FULL).min(1.0) * (std::f32::consts::PI * share.clamp(0.0, 1.0)).sin()
+}
+
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, plant: None }
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, picked: false, plant: None }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
@@ -285,7 +301,8 @@ fn hold_pose(
         above = parents.get(bone).ok().map(ChildOf::parent);
     }
     // The front foot of the hand-over, picked while the standing pose is still where the player is.
-    if let (Some((left, right)), Some(player)) = (hold.feet.take(), player.as_deref()) {
+    if let (Some((left, right)), Some(player), false) = (hold.feet, player.as_deref(), hold.picked) {
+        hold.picked = true;
         let ahead = Vec2::new(player.heading.sin(), player.heading.cos());
         let along = |e: &Entity| held.get(e).map(|g| Vec2::from_slice(&space::to_game(g.translation())).dot(ahead));
         let foot = if along(&left) >= along(&right) { left } else { right };
@@ -315,6 +332,22 @@ fn hold_pose(
         let now = GlobalTransform::from(Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) });
         locals[i] = Some(now.reparented_to(&over));
         drawn.insert(bone, now);
+    }
+    // The foot with ground to cover steps there: dragged along it, it ploughed most of a metre.
+    if let Some((left, right)) = hold.feet {
+        let travel = |foot: Entity| match (held.get(&foot), world(foot)) {
+            (Some(was), Some(to)) => ((to.translation() - was.translation()) * Vec3::new(1.0, 0.0, 1.0)).length(),
+            _ => 0.0,
+        };
+        let kept = hold.plant.map(|p| p.foot);
+        let stepping = [left, right].into_iter().filter(|&f| Some(f) != kept).map(|f| (f, travel(f))).max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((foot, far)) = stepping {
+            let lift = step_lift(far, share);
+            if lift > 0.0 {
+                let ahead = player.as_deref().map_or(Vec3::Z, |p| space::to_bevy([p.heading.sin(), p.heading.cos(), 0.0]));
+                raise_foot(foot, Vec3::Y * lift, ahead, &parents, &drawn, &hold.bones, &mut locals);
+            }
+        }
     }
     // The foot goes back on its spot: everything moves with it, which the topmost bones carry.
     if let Some(plant) = hold.plant {
@@ -349,6 +382,23 @@ fn hold_pose(
         if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
             *given = Some((local, *t));
             *t = local;
+        }
+    }
+}
+
+/// Bend the leg that ends in `foot` so that it is `lift` higher than drawn, the foot turned as it was. A straight
+/// leg bends its knee towards `ahead`.
+fn raise_foot(foot: Entity, lift: Vec3, ahead: Vec3, parents: &Query<&ChildOf>, drawn: &HashMap<Entity, GlobalTransform>, bones: &[(Entity, GlobalTransform)], locals: &mut [Option<Transform>]) {
+    let above = |e: Entity| parents.get(e).ok().map(ChildOf::parent);
+    let Some(calf) = above(foot) else { return };
+    let Some(thigh) = above(calf) else { return };
+    let (Some(h), Some(k), Some(a), Some(hips)) = (drawn.get(&thigh), drawn.get(&calf), drawn.get(&foot), above(thigh).and_then(|e| drawn.get(&e))) else { return };
+    let (leg, bend) = crate::foot_ik::two_bone(h.translation(), k.translation(), a.translation(), a.translation() + lift, ahead);
+    let thigh_turn = leg * h.rotation();
+    let calf_turn = leg * bend * k.rotation();
+    for (bone, turn) in [(thigh, hips.rotation().inverse() * thigh_turn), (calf, thigh_turn.inverse() * calf_turn), (foot, calf_turn.inverse() * a.rotation())] {
+        if let Some(local) = bones.iter().position(|(e, _)| *e == bone).and_then(|i| locals.get_mut(i)).and_then(Option::as_mut) {
+            local.rotation = turn.normalize();
         }
     }
 }
@@ -1150,6 +1200,40 @@ mod tests {
         assert!(world.resource::<PlayerKnockdown>().hold.is_none());
         let feet = world.resource::<Player>().feet;
         assert!((feet[1] - 30.0).abs() < 0.1 && feet[0].abs() < 0.1, "{feet:?}");
+    }
+
+    #[test]
+    fn a_foot_with_ground_to_cover_is_lifted_on_the_way() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        let root = world.spawn(Transform::IDENTITY).id();
+        let pelvis = world.spawn((Transform::from_xyz(0.0, 66.0, 0.0), ChildOf(root))).id();
+        let thigh = world.spawn((Transform::IDENTITY, ChildOf(pelvis))).id();
+        let calf = world.spawn((Transform::from_xyz(0.0, -33.0, 4.0), ChildOf(thigh))).id();
+        let foot = world.spawn((Transform::from_xyz(0.0, -33.0, -4.0), ChildOf(calf))).id();
+        // The other foot stays on its spot; this one lies 30 units from where it stands.
+        let other = world.spawn((Transform::from_xyz(10.0, -66.0, 0.0), ChildOf(pelvis))).id();
+        let last = [
+            (pelvis, GlobalTransform::from_xyz(0.0, 66.0, 30.0)),
+            (thigh, GlobalTransform::from_xyz(0.0, 66.0, 30.0)),
+            (calf, GlobalTransform::from_xyz(0.0, 33.0, 34.0)),
+            (foot, GlobalTransform::from_xyz(0.0, 0.0, 30.0)),
+            (other, GlobalTransform::from_xyz(10.0, 0.0, 0.0)),
+        ];
+        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(last.into_iter(), None).hand_over(Some((foot, other))));
+        let mut highest = 0.0_f32;
+        let mut at = Vec3::ZERO;
+        for _ in 0..30 {
+            world.run_system_once(hold_pose).unwrap();
+            at = world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(foot).unwrap().translation()).unwrap();
+            highest = highest.max(at.y);
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        }
+        assert!(highest > 5.0, "lifted: {highest}");
+        assert!(at.distance(Vec3::ZERO) < 0.5, "down on its spot: {at}");
+        assert_eq!(step_lift(STEP_MIN, 0.5), 0.0);
     }
 
     #[test]
