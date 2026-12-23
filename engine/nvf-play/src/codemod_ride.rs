@@ -663,6 +663,9 @@ struct Mount {
     /// The damping taken off after a hard landing, and the seconds that still holds.
     bounce: f32,
     bounce_left: f32,
+    /// The bike's and the rider's give after a landing, and the rider's past the bike's before the last step.
+    give: [[f32; 2]; 2],
+    give_before: f32,
     contacts: [fnv_codemod::phase2d::RideWheel; 2],
     wheel_spin: [f32; 2],
     wheel_speed: [f32; 2],
@@ -1765,6 +1768,12 @@ impl Mount {
         self.draw_lean.unwrap_or(self.pose.lean)
     }
 
+    /// How far the rider's eye has sunk past the bike, as this frame draws it.
+    fn drawn_sink(&self) -> f32 {
+        let now = self.give[1][0] - self.give[0][0];
+        self.draw_alpha.map_or(now, |a| self.give_before + (now - self.give_before) * a)
+    }
+
     /// The pitch of the bike as this frame draws it. Not wrapped: in the air it counts turns.
     fn drawn_pitch(&self) -> f32 {
         let now = self.suspension.pitch;
@@ -1841,6 +1850,28 @@ fn landing_bounce(asked: f32, fall_speed: f32) -> f32 {
     asked * ((fall_speed - 300.0) / 700.0).clamp(0.0, 1.0)
 }
 
+// [design] A landing's give, over the springs' few centimetres: the bike's, then the rider's weight, each down and back
+// once. [units down at the bottom, rad/s]: the bottom comes 1/(rad/s) after the touch.
+const GIVE: [[f32; 2]; 2] = [[6.0, 26.0], [10.0, 8.0]];
+
+/// The bike's and the rider's give, each [units down, units a second], as a landing at `fall_speed` sets them off.
+fn land_give(give: [[f32; 2]; 2], fall_speed: f32) -> [[f32; 2]; 2] {
+    let weight = ((fall_speed - 150.0) / 500.0).clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        let [[deep, quick], [x, v]] = [GIVE[i], give[i]];
+        [x, v.max(deep * quick * std::f32::consts::E * weight)]
+    })
+}
+
+/// The gives `dt` on: critically damped springs, the same at any step.
+fn give_step(give: [[f32; 2]; 2], dt: f32) -> [[f32; 2]; 2] {
+    std::array::from_fn(|i| {
+        let (quick, [x, v]) = (GIVE[i][1], give[i]);
+        let (pull, fade) = (v + quick * x, (-quick * dt).exp());
+        [(x + pull * dt) * fade, (v - quick * pull * dt) * fade]
+    })
+}
+
 /// A bike root's transforms around the last physics step, and the one this frame drew.
 #[derive(Component)]
 struct DrawnSteps {
@@ -1873,6 +1904,7 @@ fn restore_step_pose(mut ride: ResMut<RideToggle>, mut roots: Query<(&mut Transf
     }
     if let Some(m) = &mut ride.bypass_change_detection().mounted {
         m.before_step = Some((m.yaw, m.pose.lean, m.suspension.pitch));
+        m.give_before = m.give[1][0] - m.give[0][0];
         m.draw_alpha = None;
         m.draw_lean = None;
         m.draw_shift = Vec3::ZERO;
@@ -5251,6 +5283,7 @@ fn drive(
             m.bounce_left -= dt;
             m.suspension.feel.damping *= 1.0 - m.bounce;
         }
+        m.give = give_step(m.give, dt);
         m.contacts = default();
         let (initial, initial_normal, initial_hits) = phys
             .as_deref_mut()
@@ -5593,6 +5626,7 @@ fn drive(
                     m.pose.lean = m.bank.angle;
                     m.suspension.settle(&mut m.pos.z, road, m.pose.lean);
                     m.suspension.land_nose(fall_speed);
+                    m.give = land_give(m.give, fall_speed);
                     if let Some(fy) = landing_flight {
                         m.slip = wrap_angle(fy - m.yaw);
                     }
@@ -5777,7 +5811,7 @@ fn drive(
                 if let Ok(mut tf) = bars.get_mut(node) {
                     tf.rotation = rest.rotation * Quat::from_rotation_z(m.wheel_spin[i]);
                     tf.translation = rest.translation
-                        + Vec3::Y * (m.suspension.comp[i] - m.suspension.sag(i))
+                        + Vec3::Y * (m.suspension.comp[i] - m.suspension.sag(i) + m.give[0][0])
                             / root.scale.y.max(f32::EPSILON);
                 }
             }
@@ -5796,7 +5830,8 @@ fn drive(
                     tf.rotation = rest * Quat::from_rotation_y(m.angle);
                 }
             }
-            root.translation = space::to_bevy(m.pos.to_array());
+            // The body sinks into its give; the wheels above stay where they were.
+            root.translation = space::to_bevy((m.pos - Vec3::Z * m.give[0][0]).to_array());
             let idle = if m.suspension.airborne() {
                 0.0
             } else {
@@ -6182,7 +6217,7 @@ impl Bikes<'_, '_> {
             weight_shift: m.ease.weight_shift.x,
             pitch: m.suspension.pitch,
             left_ground: m.stop.ground.map(|pt| (pt, m.stop.blend())),
-            eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)),
+            eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)) - Vec3::Z * m.drawn_sink(),
             grips: [mesh.grip_l, mesh.grip_r].map(target),
             pegs: [mesh.peg_l, mesh.peg_r].map(target),
             ..m.pose
@@ -6425,6 +6460,7 @@ impl DoorPlacement<'_, '_> {
             m.fp_air_limit = 0.;
             (m.fp_flown, m.fp_landing) = (None, None);
             m.motion = default();
+            (m.give, m.give_before) = (default(), 0.0);
             m.look = default();
             m.ease = default();
             m.pose = default();
@@ -6788,6 +6824,8 @@ fn mount(
         fp_landing: None,
         bounce: 0.0,
         bounce_left: 0.0,
+        give: default(),
+        give_before: 0.0,
         suspension: ride.parked.remove(&root).unwrap_or(Suspension {
             wheelbase_m,
             pitch,
@@ -11471,6 +11509,33 @@ mod tests {
             (bank.angle, bank.velocity) = (0.1, 0.0);
             bank.steer_with_limit(-100.0, 1000.0, 686.0, BANK_LIMIT, dt * 1.5, dt);
             assert!(bank.angle > 0.0 && bank.angle <= 0.1, "{dt}: {}", bank.angle);
+        }
+    }
+
+    #[test]
+    fn a_landing_gives_once_down_and_back_the_bike_first() {
+        assert_eq!(land_give(default(), 150.0), [[0.0; 2]; 2]);
+        for dt in [0.007_f32, 0.016, 0.033] {
+            let mut give = land_give(default(), 900.0);
+            let (mut deepest, mut t) = ([0.0_f32; 2], 0.0);
+            while t < 0.9 {
+                give = give_step(give, dt);
+                t += dt;
+                for i in 0..2 {
+                    assert!(give[i][0] >= 0.0, "{dt} {t}: up past level");
+                    deepest[i] = deepest[i].max(give[i][0]);
+                }
+                if t < 0.035 {
+                    assert!(give[0][0] > give[1][0], "{dt} {t}: the handlebars sink first");
+                }
+                if (0.1..0.2).contains(&t) {
+                    assert!(give[1][0] > give[0][0] + 4.0, "{dt} {t}: then the rider comes down on them");
+                }
+            }
+            for i in 0..2 {
+                assert!(deepest[i] > 0.9 * GIVE[i][0] && deepest[i] <= GIVE[i][0] + 1e-3, "{dt}: {deepest:?}");
+                assert!(give[i][0] < 0.2, "{dt}: still down {}", give[i][0]);
+            }
         }
     }
 
