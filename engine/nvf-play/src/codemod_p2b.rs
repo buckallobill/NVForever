@@ -5805,8 +5805,31 @@ mod tests {
             app.update();
             assert!(!app.world().resource::<DynamicInputRegistry>().is_pressed("moto-test", "car.enter_kb"));
             assert!(app.world().resource::<Phase2bBridge>().drain_events().is_empty());
+            // As the input plugin does before the next frame: "just pressed" lasts one.
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
         }
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb"));
+
+        // A tap shorter than a frame while mounted is hidden too, and leaves nothing held.
+        for mounted in [false, true, false] {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::KeyE);
+            if mounted {
+                keys.press(KeyCode::KeyE);
+                keys.release(KeyCode::KeyE);
+                app.insert_resource(mounted_target(42));
+            } else {
+                app.world_mut().remove_resource::<Phase2dBridge>();
+            }
+            app.update();
+            assert!(!app.world().resource::<DynamicInputRegistry>().is_pressed("moto-test", "car.enter_kb"));
+        }
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.press(KeyCode::KeyE);
         app.update();
         assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb"));
     }
