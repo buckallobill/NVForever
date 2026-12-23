@@ -19,8 +19,9 @@ const ARMED: f32 = 0.25;
 /// A frame's place or turn this far from where the frame before was heading is a jump.
 const JUMP_UNITS: f32 = 20.0;
 const JUMP_RADIANS: f32 = 0.09;
-/// Nearer the eye than this a camera on the move is drawn as first person, without the body.
-const NEAR_EYE: f32 = 35.0;
+/// Nearer the eye than this a camera on the move is drawn as first person, without the body: a camera closing on
+/// the eye from behind passes through the body, and at an arm's length the back already fills the picture.
+const NEAR_EYE: f32 = 90.0;
 /// The most an aim taken from the camera looks down or up, radians.
 const AIM_DOWN: f32 = -0.35;
 const AIM_UP: f32 = 0.2;
@@ -228,10 +229,9 @@ impl Plugin for ViewEasePlugin {
                     .before(bevy::transform::TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
-            // After the ask is read and before the camera is placed: an aim taken a frame
-            // late turns the view the move is already heading for, under the jump's measure.
             .add_systems(
                 Update,
+                // After a script's ask is taken up: the body is hidden from the first picture of the move.
                 lead.after(crate::control::tell_scripts)
                     .before(crate::control::place_camera),
             )
