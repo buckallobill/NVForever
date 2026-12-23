@@ -2529,6 +2529,11 @@ where
                     Mesh::ATTRIBUTE_JOINT_WEIGHT,
                     VertexAttributeValues::Float32x4(w),
                 );
+                // What `DynamicSkinnedMeshBounds` places by the joints. Without it the part is
+                // culled by where it lies at rest.
+                if let Err(e) = mesh.generate_skinned_mesh_bounds() {
+                    warn!("codemod[gltf]: mesh {mesh_idx} is culled by its rest pose: {e}");
+                }
             }
             (None, None) => {}
             _ => {
@@ -4019,7 +4024,7 @@ fn read_vec4_f32(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4398,7 +4403,7 @@ mod tests {
         assert_eq!(parsed.roots[0].primitives[1].base_color_image_idx, Some(0));
     }
 
-    fn build_skinned_animated_glb(oob_joint: bool, interp: &str) -> Vec<u8> {
+    pub(crate) fn build_skinned_animated_glb(oob_joint: bool, interp: &str) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let joints: [[u8; 4]; 3] = if oob_joint {
             [[0, 0, 0, 0], [5, 0, 0, 0], [0, 0, 0, 0]]
