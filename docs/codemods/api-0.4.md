@@ -127,6 +127,11 @@ this world, for calls that take a reference (bone positions, ropes, effects).
 
 ## Item looks (`item-looks`, `content.define`)
 
+These two calls extend `content.define_weapon`, whose `clone_from` and `model` say how the weapon
+is held and drawn. They are an interface of their own because the `weapon-def` record of
+API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-visibility` hides the
+player's whole body, and `put-weapon-away` holsters.
+
 - `set-item-icon(item, icon)` gives an item this mod defined a picture for the
   menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
   it is the `icon` of `content.define_weapon`.
