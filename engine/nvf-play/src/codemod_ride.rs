@@ -610,6 +610,8 @@ struct Mount {
     yaw_rate: f32,
     pitch_rate: f32,
     previous_pitch: f32,
+    /// The chase camera ran since the last first-person tick, so `player.pitch` is not the ride's yet.
+    look_stale: bool,
     previous_weapon: bool,
     root: Entity,
     previous_view: Pov,
@@ -1173,7 +1175,8 @@ impl RideToggle {
             // [design] One third of the rider's bank.
             let lean = m.drawn_lean();
             let roll = if m.suspension.airborne() { lean.sin() / 3.0 } else { lean / 3.0 };
-            t.rotation = space::look_rotation(player.heading, player.pitch)
+            let pitch = if m.look_stale { REST_PITCH } else { player.pitch };
+            t.rotation = space::look_rotation(player.heading, pitch)
                 * Quat::from_rotation_x(m.fp_air_pitch)
                 * Quat::from_rotation_z(roll);
             self.finish_ride_view(phys, third, t);
@@ -1181,6 +1184,7 @@ impl RideToggle {
         }
         m.fp_air_pitch = 0.0;
         let yaw = m.drawn_yaw();
+        m.look_stale = true;
         let chase = m.chase.get_or_insert(Chase {
             yaw,
             ..default()
@@ -5649,6 +5653,7 @@ impl Bikes<'_, '_> {
         if !view.third_person_view() {
             (player.heading, player.pitch) =
                 m.look.update(heading, Vec2::from_array(seat.look), dt);
+            m.look_stale = false;
             player.body_eye = Some(m.pose.eye.to_array());
         } else {
             player.heading = heading;
@@ -6188,6 +6193,7 @@ fn mount(
         chase: None,
         steering,
         previous_pitch: player.pitch,
+        look_stale: false,
         previous_weapon: rider.view.weapon_out,
         angle: 0.0,
         wheels,
