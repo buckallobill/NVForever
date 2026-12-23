@@ -11,7 +11,9 @@
 //!   player fell, not turning: at the eye in first person, which then shows the body from
 //!   outside (the view leaves first person), and where the third-person camera was in third
 //!   person. For the getting up the view is the third-person camera behind the player (in
-//!   first person too), and a first-person view comes back once the player stands.
+//!   first person too), and a first-person view comes back once the player stands. The view
+//!   and the body's pose stay as they lay until the get-up clip is laid over the body
+//!   ([`PoseHold`]), then both change in one cut [design].
 //! - **Controls**: all held from the fall until the get-up clip is over
 //!   (`nvf_play::script::ScriptState::locks`).
 //! - **Lying**: the side the body lies on (the knocked-out NPCs' rule, `knockouts.rs`) is
@@ -35,7 +37,10 @@
 use crate::limbs::ActorRig;
 use crate::player_body::PlayerBody;
 use crate::ragdoll::{Corpse, PlayerRig, Ragdolls};
+use bevy::ecs::system::ParamSet;
 use bevy::prelude::*;
+use bevy::transform::helper::TransformHelper;
+use bevy::transform::TransformSystems;
 use fnv_game::idles::IdleSource;
 use fnv_sim::FormId;
 use nvf_assets::data::GameData;
@@ -45,6 +50,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::{space, PlayerCamera};
+use std::collections::HashMap;
 
 /// Real seconds the getting up may take at most before the game is told it is over
 /// anyway (a clip that never started) [design: the clips last 2 s].
@@ -85,6 +91,78 @@ pub struct PlayerKnockdown {
     /// Whether the knockdown has logged hiding the first-person rig (so hidden / shown
     /// log once each per knockdown).
     first_rig_hidden: bool,
+    /// The lying pose kept on the body at the start of a get-up.
+    hold: Option<PoseHold>,
+}
+
+/// Seconds the lying pose is held at most: the clip is laid over it in about a quarter of one.
+const HOLD_MAX: f32 = 1.0;
+
+/// The pose the ragdoll lay in, kept on the third-person body while the get-up clip fades in from the standing
+/// pose and is turned to lie over it, so that none of that is seen: the body and the view then change in one cut.
+struct PoseHold {
+    /// The body's bones and where each was drawn as the ragdoll lay.
+    bones: Vec<(Entity, GlobalTransform)>,
+    /// For each bone, what it was last given here and what it had of its own then.
+    given: Vec<Option<(Transform, Transform)>>,
+    /// The pelvis and head bones, and where the clip has them (game space) under the hold.
+    ends: Option<(Entity, Entity)>,
+    got: Option<([f32; 3], [f32; 3])>,
+    age: f32,
+    /// The clip is laid over: give the bones back.
+    release: bool,
+}
+
+impl PoseHold {
+    fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
+        let bones: Vec<_> = bones.collect();
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false }
+    }
+
+    fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
+        let bone = |name: &str| rig.skel.by_name.get(name).and_then(|&i| rig.nodes.get(i)).copied();
+        // The root stays with the character: the bones are held in the world whatever it does.
+        let bones = rig.nodes.iter().filter(|&&e| e != root).filter_map(|&e| Some((e, *globals.get(e).ok()?)));
+        Self::new(bones, bone("Bip01 Pelvis").zip(bone("Bip01 Head")))
+    }
+}
+
+/// After the body is posed: hold it as it lay, noting where the clip would have it.
+fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&ChildOf>, mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>) {
+    let Some(hold) = kd.hold.as_mut() else { return };
+    // Bones nothing has posed since they were held get their own transform back first.
+    let mut transforms = set.p1();
+    for ((bone, _), given) in hold.bones.iter().zip(&hold.given) {
+        if let (Some((given, own)), Ok(mut t)) = (given, transforms.get_mut(*bone)) {
+            if *t == *given {
+                *t = *own;
+            }
+        }
+    }
+    hold.age += time.delta_secs();
+    if hold.release || hold.age > HOLD_MAX {
+        kd.hold = None;
+        return;
+    }
+    let helper = set.p0();
+    let at = |e| helper.compute_global_transform(e).ok().map(|g| space::to_game(g.translation()));
+    hold.got = hold.ends.and_then(|(pelvis, head)| Some((at(pelvis)?, at(head)?)));
+    let held: HashMap<Entity, GlobalTransform> = hold.bones.iter().copied().collect();
+    let locals: Vec<Option<Transform>> = hold.bones.iter().map(|(bone, was)| {
+        let parent = parents.get(*bone).ok()?.parent();
+        let over = match held.get(&parent) {
+            Some(g) => *g,
+            None => helper.compute_global_transform(parent).ok()?,
+        };
+        Some(was.reparented_to(&over))
+    }).collect();
+    let mut transforms = set.p1();
+    for (((bone, _), given), local) in hold.bones.iter().zip(&mut hold.given).zip(locals) {
+        if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
+            *given = Some((local, *t));
+            *t = local;
+        }
+    }
 }
 
 impl PlayerKnockdown {
@@ -171,6 +249,8 @@ struct Down {
     real: f32,
     /// The camera as it was when the player fell: it stays there while the body lies.
     held: Option<Transform>,
+    /// The last view of the body lying: it stays through the get-up until the clip is laid over.
+    view: Option<Transform>,
     /// A co-op revive: the camera follows the body from this side (game space, flat,
     /// unit), and its last place.
     chase: Option<(Vec2, Option<Transform>)>,
@@ -218,7 +298,8 @@ impl Plugin for PlayerKnockdownPlugin {
                     .after(crate::death_cam::watch)
                     .after(nvf_play::control::enforce_locks),
             )
-            .add_systems(Update, follow.after(crate::ragdoll::pose).run_if(resource_exists::<PhysState>))
+            .add_systems(Update, follow.after(crate::ragdoll::pose).after(nvf_play::control::place_camera).run_if(resource_exists::<PhysState>))
+            .add_systems(PostUpdate, hold_pose.before(TransformSystems::Propagate))
             .add_systems(Last, report);
     }
 }
@@ -306,6 +387,9 @@ fn watch(
     // Killed while down, or the knockdown gone (a load, ResurrectActor): let go.
     if kd.down.is_some() && (rt.game.is_dead(me) || death.down() || knocked.is_none()) {
         kd.crash_pose = None;
+        if let Some(h) = kd.hold.as_mut() {
+            h.release = true;
+        }
         let dead = rt.game.is_dead(me);
         let d = kd.down.take().expect("checked");
         control.knockdown_cam = false;
@@ -398,6 +482,7 @@ fn watch(
             phase: Phase::Lying,
             real: 0.0,
             held,
+            view: None,
             chase,
             crash_cam,
             face_up: None,
@@ -443,6 +528,7 @@ fn watch(
                 .body
                 .as_ref()
                 .and_then(|(_, rig)| pelvis_head(rig, &globals));
+            kd.hold = d.body.as_ref().map(|(root, rig)| PoseHold::of(*root, rig, &globals));
             if let Some((root, _)) = d.body.as_ref() {
                 commands.entity(*root).remove::<(PlayerRig, Corpse)>();
                 if let Some(p) = phys.as_deref_mut() {
@@ -484,6 +570,7 @@ fn watch(
                 if asked { format!(" ({})", GETUP_IDLES[side]) } else { ", no get-up clip".into() }
             );
             if !asked {
+                kd.hold = None;
                 rt.game.finish_getting_up(me);
                 control.knockdown_cam = false;
                 d.view_back(&mut control);
@@ -510,18 +597,23 @@ fn watch(
             // lay it over where the ragdoll lay.
             if *seen && !*aligned && *frames >= 2 {
                 *aligned = true;
-                let got = body.third_rig().and_then(|(_, rig)| pelvis_head(&rig, &globals));
+                // Under the hold the bones show the ragdoll's pose: the hold knows the clip's.
+                let got = kd.hold.as_ref().and_then(|h| h.got).or_else(|| body.third_rig().and_then(|(_, rig)| pelvis_head(&rig, &globals)));
+                if let Some(h) = kd.hold.as_mut() {
+                    h.release = true;
+                }
                 match (got, *lay) {
                     (Some(got), Some(want)) => match lay_over(player.feet, player.heading, got, want) {
                         Some((heading, feet)) => {
                             let turned = (heading - player.heading).to_degrees();
                             let moved = Vec2::new(feet[0] - player.feet[0], feet[1] - player.feet[1]).length();
+                            let (low, lay_low) = (got.0[2] - player.feet[2], want.0[2] - player.feet[2]);
                             player.heading = heading;
                             if let Some(p) = phys.as_deref_mut() {
                                 p.place_player(feet, 60.0, 1000.0);
                                 player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
                             }
-                            info!("player knockdown: laid over the ragdoll: turned {turned:.0}°, moved {moved:.0} units");
+                            info!("player knockdown: laid over the ragdoll: turned {turned:.0}°, moved {moved:.0} units; pelvis {low:.0} over the feet, the ragdoll's {lay_low:.0}");
                         }
                         None => warn!("player knockdown: not laid over the ragdoll: pelvis to head lies flat over {:.1} units in the clip's pose ({:?} to {:?}) and {:.1} in the ragdoll's ({:?} to {:?}), under 1", Vec2::new(got.1[0] - got.0[0], got.1[1] - got.0[1]).length(), got.0, got.1, Vec2::new(want.1[0] - want.0[0], want.1[1] - want.0[1]).length(), want.0, want.1),
                     },
@@ -530,6 +622,9 @@ fn watch(
             }
             let over = (*seen && playing != *idle) || d.real - *since > RISE_MAX;
             if over {
+                if let Some(h) = kd.hold.as_mut() {
+                    h.release = true;
+                }
                 rt.game.finish_getting_up(me);
                 let was_first = d.was_first;
                 info!("player knockdown: the player is up {:.1} s after the fall; the controls{} are theirs again", d.real, if was_first { " and the first-person view" } else { "" });
@@ -562,6 +657,7 @@ type CrashCars<'w, 's> = (
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
     (cars, children, meshes): CrashCars,
 ) {
+    let holding = kd.hold.as_ref().is_some_and(|h| !h.release);
     let Some(d) = kd.down.as_mut() else { return };
     let Ok(mut t) = cams.single_mut() else { return };
     // A co-op revive is followed through the getting up too.
@@ -585,6 +681,10 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         return;
     }
     if !matches!(d.phase, Phase::Lying) {
+        // Getting up: the third-person camera takes over only once the clip lies where the body does.
+        if let Some(view) = d.view.filter(|_| holding) {
+            *t = view;
+        }
         return;
     }
     // Bike crash: follow the ragdoll pelvis from behind/above the throw direction while
@@ -600,6 +700,7 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             let blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
             crash_cam.wreck = crate::codemod_vehicles::camera_block(crash_cam.root, &children, &meshes, &globals);
             crash_cam.update(&mut phys, pelvis, &blocks, real.delta_secs(), &mut t);
+            d.view = Some(*t);
         }
         return;
     }
@@ -607,6 +708,7 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         Some(h) => *t = h,
         None => d.held = Some(*t),
     }
+    d.view = Some(*t);
 }
 
 fn report(mut exit: MessageReader<AppExit>, kd: Res<PlayerKnockdown>) {
@@ -622,6 +724,40 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn the_lying_pose_is_held_until_the_clip_is_laid_over() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        let root = world.spawn(Transform::from_xyz(100.0, 0.0, 0.0)).id();
+        let pelvis = world.spawn((Transform::from_xyz(0.0, 70.0, 0.0), ChildOf(root))).id();
+        let head = world.spawn((Transform::from_xyz(0.0, 50.0, 0.0), ChildOf(pelvis))).id();
+        // Lying: the pelvis near the ground, the head along it.
+        let lay = [(pelvis, GlobalTransform::from_xyz(130.0, 8.0, 0.0)), (head, GlobalTransform::from_xyz(130.0, 8.0, 50.0))];
+        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(lay.into_iter(), Some((pelvis, head))));
+        let drawn = |world: &mut World, e: Entity| {
+            world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(e).unwrap().translation()).unwrap()
+        };
+        // Two frames of a clip posing only the pelvis.
+        for y in [70.0, 60.0] {
+            world.get_mut::<Transform>(pelvis).unwrap().translation.y = y;
+            world.run_system_once(hold_pose).unwrap();
+            for (bone, was) in lay {
+                assert!(drawn(&mut world, bone).distance(was.translation()) < 0.01, "held as it lay");
+            }
+            let got = world.resource::<PlayerKnockdown>().hold.as_ref().unwrap().got.unwrap();
+            let clip = space::to_game(Vec3::new(100.0, y, 0.0));
+            assert!(Vec3::from(got.0).distance(Vec3::from(clip)) < 0.01, "the clip's pelvis under the hold: {got:?}");
+        }
+        world.resource_mut::<PlayerKnockdown>().hold.as_mut().unwrap().release = true;
+        world.run_system_once(hold_pose).unwrap();
+        assert!(world.resource::<PlayerKnockdown>().hold.is_none());
+        assert_eq!(world.get::<Transform>(pelvis).unwrap().translation, Vec3::new(0.0, 60.0, 0.0));
+        // A bone the clip does not pose has its own transform back.
+        assert_eq!(world.get::<Transform>(head).unwrap().translation, Vec3::new(0.0, 50.0, 0.0));
     }
 
     #[test]
@@ -669,6 +805,7 @@ mod tests {
         let revive = chase.is_some();
         PlayerKnockdown {
             down: Some(Down {
+                view: None,
                 fell_from_ride: None,
                 was_first: true,
                 outside: false,
