@@ -893,6 +893,139 @@ interface vehicle-motion {
     set-seat-exits: func(handle: owned-handle, seat: u8, exits: list<seat-exit>) -> result<_, error>;
 }
 
+// Gameplay only, under render.material: how a mod's rig, mesh or vehicle looks beyond its
+// model file. Layers of dirt or paint, wiping them off, and small marks. A persistent
+// object's look is saved with it and is the same for every player of a co-op game.
+// "Rest space" is the model file's own space in its rest pose: its units and axes, before
+// the object's scale. "World" is game units with Z up. Colours are linear.
+interface surface {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/objects@0.2.0.{object-handle};
+
+    variant target {
+        handle(object-handle),
+        /// The mod's persistent object of this id, drawn or not.
+        persist-id(string),
+        /// A placed game object. Reserved: fails.
+        reference(u32),
+        /// An item's surface id. Reserved: fails.
+        item(u32),
+    }
+
+    /// One channel (0 to 3) of a picture, on texture layout 0 or 1.
+    record mask-map { %map: string, channel: u8, uv: u8 }
+
+    /// Where a layer gathers. Height: whole up to the first value, none from the second,
+    /// along the rest pose's up axis. Up: by how far the surface faces up.
+    variant mask { full, %map(mask-map), height(tuple<f32, f32>), up }
+
+    enum blend { blend, multiply }
+
+    /// Pictures that repeat every `size` of rest space.
+    record tile { color: string, normal: option<string>, roughness: option<string>, size: f32 }
+
+    record layer {
+        name: string,
+        mask: mask,
+        color: tuple<f32, f32, f32>,
+        blend: blend,
+        /// 0 keeps the light and dark of what is below, 1 covers it.
+        cover: f32,
+        roughness: option<f32>,
+        metallic: option<f32>,
+        cutoff: f32,
+        softness: f32,
+        edge-detail: f32,
+        /// How much of it there is at first; an object that already has the layer keeps its own.
+        strength: f32,
+        /// Wipe group 0 to 3. Layers with one can be wiped in spots, those that share one together.
+        wipe: option<u8>,
+        tile: option<tile>,
+    }
+
+    /// What replaces one named material's look; none keeps the file's.
+    record material {
+        base-color: option<tuple<f32, f32, f32>>,
+        color-map: option<string>,
+        uv: u8,
+        roughness: option<f32>,
+        metallic: option<f32>,
+        /// Bottom first.
+        layers: list<layer>,
+    }
+
+    record patch {
+        /// By the material's name in the model file; none is the file's own look.
+        materials: list<tuple<string, option<material>>>,
+        /// Strengths by layer name, in every material that has the layer.
+        strengths: list<tuple<string, f32>>,
+    }
+
+    enum space { %world, rest }
+
+    /// The radius is in the same space as the point.
+    record spot { at: vec3, radius: f32, space: space }
+
+    record wipe-spec {
+        /// None: the whole object.
+        spot: option<spot>,
+        layers: list<string>,
+        /// -1 to 1; positive takes off, negative puts back.
+        amount: f32,
+    }
+
+    /// One cell of a picture sheet, laid on the surface at `at`. Size is in the space of `at`.
+    record mark-spec {
+        sheet: string,
+        /// Columns and rows of the sheet.
+        grid: tuple<u8, u8>,
+        /// Column and row, from 0 at the top left.
+        cell: tuple<u8, u8>,
+        at: vec3,
+        normal: vec3,
+        space: space,
+        /// Radians about the normal.
+        angle: f32,
+        size: f32,
+        strength: f32,
+    }
+
+    record mark-patch { strength: option<f32>, size: option<f32>, angle: option<f32> }
+
+    /// Near is a rest-space point and radius.
+    variant mark-filter { id(u32), near(tuple<vec3, f32>), all }
+
+    record layer-info { material: string, name: string, strength: f32 }
+
+    /// Rest space.
+    record mark-info {
+        id: u32,
+        sheet: string,
+        cell: tuple<u8, u8>,
+        at: vec3,
+        normal: vec3,
+        angle: f32,
+        size: f32,
+        strength: f32,
+    }
+
+    record surface-info { layers: list<layer-info>, marks: list<mark-info> }
+
+    /// None drops the object's look, marks and all.
+    set-surface: func(of: target, patch: option<patch>) -> result<_, error>;
+    /// The only write a co-op guest may make to the host's objects.
+    wipe: func(of: target, spec: wipe-spec) -> result<_, error>;
+    /// The new mark's id.
+    add-mark: func(of: target, spec: mark-spec) -> result<u32, error>;
+    set-mark: func(of: target, id: u32, patch: mark-patch) -> result<_, error>;
+    remove-marks: func(of: target, which: mark-filter) -> result<_, error>;
+    /// As it was when this callback began.
+    read-surface: func(of: target) -> result<surface-info, error>;
+    /// The handle shows the look of the mod's persistent object of this id, as a co-op
+    /// guest's own copy does; none: its own again.
+    mirror: func(handle: object-handle, persist-id: option<string>) -> result<_, error>;
+}
+
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
 interface rig-chains {
     use nvforever:api/types@0.1.0.{vec3, error};
@@ -974,6 +1107,7 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import rig-chains;
+    import surface;
     import motion-debug;
     import radio-audio;
     import combat-vats;
@@ -997,6 +1131,7 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import rig-chains;
+    import surface;
     import motion-debug;
     import radio-audio;
     import combat-vats;

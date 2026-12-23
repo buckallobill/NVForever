@@ -32,6 +32,8 @@ impl UserData for Handle {}
 mod seat_api;
 #[path = "rig_collision.rs"]
 mod rig_collision;
+#[path = "surface.rs"]
+pub(crate) mod surface;
 #[path = "movement.rs"]
 mod movement_api;
 

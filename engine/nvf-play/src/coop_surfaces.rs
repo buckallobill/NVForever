@@ -88,3 +88,42 @@ fn guest(share: &mut GuestShare, tables: &mut Tables, bridge: &Phase2dBridge, dt
 fn heard(tables: &Tables) -> bool {
     tables.actions_in.iter().any(|(_, _, g, _)| *g == game::SURFACES)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(host: bool, me: u8) -> Tables {
+        let names = [(0, "host".to_string()), (3, "guest".to_string())].into();
+        Tables { on: true, me: Some(me), host, names, ..Tables::default() }
+    }
+
+    #[test]
+    fn nothing_used_sends_nothing() {
+        let (bridge, mut t) = (Phase2dBridge::new(), tables(true, 0));
+        host(&mut HostShare::default(), &mut t, &bridge, 10.0);
+        assert!(t.actions_out.is_empty());
+        let mut t = tables(false, 3);
+        guest(&mut GuestShare::default(), &mut t, &bridge, 10.0);
+        assert!(t.actions_out.is_empty());
+    }
+
+    #[test]
+    fn only_the_hosts_word_counts_and_only_a_guests_question() {
+        let (bridge, mut t) = (Phase2dBridge::new(), tables(false, 3));
+        bridge.set_coop_guest_mode(true);
+        let blob = Msg::Name { net: 1, key: fnv_codemod::surface::SurfaceKey::Object("a".into(), "b".into()) }.encode();
+        let heads = Msg::Heads { heads: vec![(1, 4)] }.encode();
+        let mut share = GuestShare::default();
+        for from in [2, 0] {
+            t.actions_in = vec![(from, 3, game::SURFACES, blob.clone()), (from, 3, game::SURFACES, heads.clone()), (from, 3, game::VEHICLES, vec![1])];
+            guest(&mut share, &mut t, &bridge, 1.0);
+            assert_eq!(t.actions_in.len(), 1, "others' actions stay");
+            assert_eq!(t.actions_out.len(), usize::from(from == 0));
+        }
+        let mut t = tables(true, 0);
+        t.actions_in = vec![(3, 0, game::SURFACES, heads), (3, 0, game::SURFACES, vec![255; 9])];
+        host(&mut HostShare::default(), &mut t, &bridge, 1.0);
+        assert!(t.actions_in.is_empty() && t.actions_out.is_empty());
+    }
+}

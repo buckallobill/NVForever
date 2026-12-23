@@ -385,6 +385,7 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
     "rig-chains",
+    "surface",
     "cloth",
     "pose-control",
     "movement-control",
@@ -538,6 +539,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             }
             _ => Some("interop.call"),
         },
+        "surface" => Some("render.material"),
         "anim-ik" | "anim-ik-ext" | "rig-chains" | "cloth" => Some("anim.rig"),
         "ui-menus" | "balance-game" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
@@ -584,6 +586,15 @@ mod tests {
             );
             assert_eq!(import_permission(interface, None), Some("anim.rig"));
         }
+    }
+
+    #[test]
+    fn surfaces_require_v04_and_the_material_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            assert!(import_rule(api, (0, 4, 0), "surface").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("surface", None), Some("render.material"));
     }
 
     #[test]

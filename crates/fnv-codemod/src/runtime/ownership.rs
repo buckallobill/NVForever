@@ -1887,6 +1887,16 @@ impl ScopeState {
         })
     }
 
+    /// The surface writes on `target` in the open transaction.
+    pub(super) fn pending_surface(&self, owner: &OwnerScope, target: &crate::surface::SurfaceTarget) -> Vec<crate::surface::SurfaceOp> {
+        self.open.get(owner).map_or_else(Vec::new, |tx| {
+            tx.actions.iter().filter_map(|action| match action {
+                ScopeAction::Phase2d { command: Phase2dCommand::Surface { target: t, op }, .. } if t == target => Some(op.clone()),
+                _ => None,
+            }).collect()
+        })
+    }
+
     pub(super) fn check_rig_budget(&self, owner: &OwnerScope, token: HandleToken) -> bool {
         let Some(host) = &self.phase2d else { return false };
         let mut active = host.solid_rigs(owner);

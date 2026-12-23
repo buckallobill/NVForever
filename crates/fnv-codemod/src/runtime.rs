@@ -3813,6 +3813,8 @@ mod phase2c_tests;
 mod phase2c1_tests;
 #[cfg(test)]
 mod phase2d_tests;
+#[cfg(test)]
+mod surface_tests;
 
 #[cfg(test)]
 mod phase3a_tests;

@@ -3823,6 +3823,7 @@ mod tests {
     mod general_objects;
     mod actor_anchors;
     mod rig_collision_tests;
+    mod surfaces;
     use bevy::ecs::system::RunSystemOnce;
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::phase2d::{SeatRole, SeatSpec};

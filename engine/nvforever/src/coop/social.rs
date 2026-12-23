@@ -699,6 +699,19 @@ mod tests {
         assert_eq!(check(&acts, 2, game::SKIP, 0, vec![2, 1], now), Verdict::Drop(Reason::Rule("skip: unreadable")));
     }
 
+    #[test]
+    fn a_guest_asks_only_the_host_about_surfaces() {
+        use nvf_play::surface::share::Msg as S;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let wipe = |amount| S::Wipe { net: 1, spot: None, layers: vec!["dust".into()], amount }.encode();
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, S::Want { net: 1 }.encode(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, wipe(0.5), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, wipe(f32::NAN), now), Verdict::Drop(Reason::Rule("surfaces: unreadable")));
+        assert_eq!(check(&acts, 1, game::SURFACES, 2, wipe(0.5), now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, S::Gone { net: 1 }.encode(), now), Verdict::Drop(Reason::HostOnly));
+    }
+
     const NO_SUCH: Verdict = Verdict::Drop(Reason::Rule("social: no such duel or trade"));
 
     #[test]

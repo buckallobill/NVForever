@@ -4291,7 +4291,7 @@ pub(super) fn object_handle(token: HandleToken, kind: owned_handles::HandleKind)
     }
 }
 
-fn object_parts(handle: objects::ObjectHandle) -> (u64, owned_handles::HandleKind) {
+pub(super) fn object_parts(handle: objects::ObjectHandle) -> (u64, owned_handles::HandleKind) {
     match handle {
         objects::ObjectHandle::Owned(h) => (h.token, h.kind.into()),
         objects::ObjectHandle::SkinnedRig(token) => (token, owned_handles::HandleKind::SkinnedRig),
