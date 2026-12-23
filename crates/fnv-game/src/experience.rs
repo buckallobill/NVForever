@@ -84,8 +84,16 @@ impl Source {
 /// mods' XP hook sees gains only (its output is nonnegative). The experience added.
 /// Logged `xp: <+n|-n> XP from <source>[ (<amount> before <perk>, ...)]`.
 pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
+    award_part(g, source, amount, 0.0).0
+}
+
+/// [`award`] for one part of an amount paid in parts: `carry` is the fraction an earlier
+/// part dropped, added before this one drops its own, so the parts sum to the whole
+/// [design: a co-op reward's early part, `crate::coop_rewards`]. The experience added, and
+/// the fraction dropped.
+pub fn award_part(g: &mut Game, source: Source, amount: f64, carry: f64) -> (f64, f64) {
     if amount == 0.0 {
-        return 0.0;
+        return (0.0, carry);
     }
     let (v, by) = g.entry_point(FormId::PLAYER_REF, crate::perks::ADJUST_EXPERIENCE_POINTS, amount);
     // The player's XP tweak, after the perks [design: docs/design/tweaks.md].
@@ -98,7 +106,8 @@ pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
     };
     // The factors are 32-bit (1.3 is 1.2999999523): to thousandths first, so that
     // 100 × 1.3 is 130, not 129; the fraction is dropped towards 0 either way.
-    let gained = ((v * 1000.0).round() / 1000.0).trunc();
+    let v = ((v + carry) * 1000.0).round() / 1000.0;
+    let gained = v.trunc();
     g.player.xp += gained;
     if by.is_empty() {
         tracing::info!("xp: {gained:+} XP from {}", source.name());
@@ -106,7 +115,7 @@ pub fn award(g: &mut Game, source: Source, amount: f64) -> f64 {
         let perks: Vec<String> = by.iter().map(|a| g.data.name(a.perk)).collect();
         tracing::info!("xp: {gained:+} XP from {} ({amount} before {})", source.name(), perks.join(", "));
     }
-    gained
+    (gained, v - gained)
 }
 
 /// `iMineDisarmExperience` when the load order lacks it [observed: 5 in FalloutNV.esm;

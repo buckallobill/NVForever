@@ -1478,6 +1478,9 @@ pub struct PlayerState {
     /// sits out (`crate::coop_questlines::QuestSync`; docs/design/coop-quest-sync.md).
     #[serde(skip_serializing_if = "crate::coop_questlines::QuestSync::is_empty", default)]
     pub quest_sync: crate::coop_questlines::QuestSync,
+    /// What this character was paid of its hosts' awards (`crate::coop_rewards::CoopAwards`).
+    #[serde(skip_serializing_if = "crate::coop_rewards::CoopAwards::is_empty", default)]
+    pub coop_awards: crate::coop_rewards::CoopAwards,
     /// SetPCCanUsePowerArmor.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub power_armor: bool,

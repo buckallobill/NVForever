@@ -34,6 +34,7 @@ pub mod progress;
 pub mod reach;
 pub mod rel;
 pub mod repl;
+pub mod reward_early;
 pub mod seam;
 pub mod signal_io;
 pub mod sockets;
