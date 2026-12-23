@@ -682,6 +682,11 @@ pub enum Phase4aCommand {
     ReleasePose {
         token: HandleToken,
     },
+    /// Draw this pose claim's poses as written (`on`), or blended between steps.
+    DrawAsWritten {
+        token: HandleToken,
+        on: bool,
+    },
     ClaimMovement {
         token: HandleToken,
         actor: u32,

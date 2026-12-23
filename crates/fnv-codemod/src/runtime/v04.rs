@@ -325,6 +325,17 @@ impl pose_control::Host for Data {
         )
     }
 
+    fn draw_as_written(&mut self, claim: pose_control::PoseClaim, on: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("pose-control", "anim.pose")?;
+        let token = HandleToken::new(claim.token).ok_or_else(|| invalid_arg("claim token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::PoseClaim).map_err(handle_error)?;
+        state.record_phase4a_command(&owner, Phase4aCommand::DrawAsWritten { token, on });
+        Ok(())
+    }
+
     fn claimed_actors(&mut self) -> Vec<u32> {
         if self.v04_read_stage("pose-control", "anim.pose").is_err() {
             return Vec::new();
