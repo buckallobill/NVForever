@@ -95,13 +95,11 @@ pub struct CodemodVehiclesRenderState {
     models: ModelReads,
 }
 
-// [design] Nearer the player than this, or with the player in it, a vehicle's models are read there and then: they
-// must not turn up beside them late. Farther out they are read on a thread of their own and placed when ready.
-const LATE_OK_BEYOND: f32 = 2000.0;
-
-/// Whether a vehicle may be drawn, or dressed, a little after its body is there.
-fn may_come_late(player: Option<[f32; 3]>, vehicle: [f32; 3], seated: bool) -> bool {
-    !seated && player.is_some_and(|p| (p[0] - vehicle[0]).hypot(p[1] - vehicle[1]) > LATE_OK_BEYOND)
+/// Whether a vehicle may be drawn, or dressed, a little after its body is there: any the player is not in, once
+/// the world is on screen. Reading a model there stopped the game for up to half a second a car; behind the
+/// loading screen nobody sees that.
+fn may_come_late(on_screen: bool, seated: bool) -> bool {
+    on_screen && !seated
 }
 
 struct Reading {
@@ -539,7 +537,7 @@ pub fn drive_vehicles(
     mut images: ResMut<Assets<Image>>,
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
-    (hooks, frame, ride, player): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>, Option<Res<nvf_play::codemod_ride::RideToggle>>, Option<Res<Player>>),
+    (hooks, frame, ride, player, loading): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>, Option<Res<nvf_play::codemod_ride::RideToggle>>, Option<Res<Player>>, Option<Res<nvf_play::loading::Loading>>),
 ) {
     let Some(bridge2d) = bridge2d else { return };
     let dt = time.delta_secs();
@@ -589,7 +587,13 @@ pub fn drive_vehicles(
     let state = &mut *state;
     let seat = bridge2d.player_seat_info().map(|(token, _)| token);
     let feet = player.as_deref().map(|p| p.feet);
+    let on_screen = feet.is_some() && !loading.as_deref().is_some_and(nvf_play::loading::Loading::active);
     let mut placed_late = false;
+    // The nearest first: models are read one at a time.
+    if let Some(p) = feet {
+        let off = |pos: [f32; 3]| (p[0] - pos[0]).hypot(p[1] - pos[1]);
+        snapshot.sort_by(|a, b| off(a.pos).total_cmp(&off(b.pos)));
+    }
 
     // 2. Spawn new vehicles and sync chassis + articulated part transforms.
     for item in snapshot {
@@ -598,8 +602,8 @@ pub fn drive_vehicles(
             Some(existing) => existing.asset != item.asset,
             None => true,
         };
-        // Far off, a new model waits until it has been read (an old one stays), and one vehicle a frame is placed.
-        let late = may_come_late(feet, item.pos, seat == Some(item.token));
+        // A new model waits until it has been read (an old one stays), and one vehicle a frame is placed.
+        let late = may_come_late(on_screen, seat == Some(item.token));
         if needs_spawn && late {
             needs_spawn = !placed_late && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, &item.asset, late);
             placed_late |= needs_spawn;
@@ -1378,11 +1382,9 @@ mod late_vehicle_tests {
     use super::*;
 
     #[test]
-    fn only_a_far_empty_vehicle_may_appear_late() {
-        let player = Some([0.0, 0.0, 0.0]);
-        assert!(may_come_late(player, [5600.0, 0.0, 0.0], false));
-        assert!(!may_come_late(player, [900.0, 900.0, 0.0], false), "beside the player");
-        assert!(!may_come_late(player, [5600.0, 0.0, 0.0], true), "the player is in it");
-        assert!(!may_come_late(None, [5600.0, 0.0, 0.0], false));
+    fn only_an_empty_vehicle_in_a_shown_world_may_appear_late() {
+        assert!(may_come_late(true, false));
+        assert!(!may_come_late(true, true), "the player is in it");
+        assert!(!may_come_late(false, false), "behind the loading screen");
     }
 }
