@@ -45,8 +45,8 @@ pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
 pub const MAX_FRICTION: f32 = 1.0;
 
 /// The bend of a knee (radians) from which [`PhysWorld::open_knees`] pushes it open, and from which in full [design].
-const KNEE_OPEN_FROM: f32 = 1.4;
-const KNEE_OPEN_FULL: f32 = 1.75;
+const KNEE_OPEN_FROM: f32 = 1.2;
+const KNEE_OPEN_FULL: f32 = 1.5;
 
 /// How fast a joint's relative turning dies out, per second, on a joint that has no
 /// stored friction ([`joint_friction`] is 0: an object's joints, a constraint without
@@ -1590,6 +1590,10 @@ impl PhysWorld {
                 let lever = moment / mass - knee;
                 // The way the calf turns to fold further.
                 let folding = axis.normalize_or_zero() * if calf_is_a { side } else { -side };
+                // On its side a leg's knee turns about the upright, where its weight neither folds nor opens it.
+                if folding.dot(gravity.normalize_or_zero()).abs() > 0.7 {
+                    continue;
+                }
                 let pull = lever.cross(gravity * mass).dot(folding);
                 let full = mass * gravity.length() * lever.length();
                 // It lies: on the thigh, or on the calf by the knee with gravity still folding it. And gravity does not
