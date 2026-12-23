@@ -102,10 +102,26 @@ fn fraction(motion: &SeatMotion, part: SeatPart, from: f32, to: f32, t: f32) -> 
     curve(&points, t).x.clamp(0.0, 1.0)
 }
 
+/// How far open getting in leaves the door while the seat is taken: its last `door` key, when that
+/// is the very end of the motion. Without one the door is shut.
+pub(crate) fn resting(motion: &SeatMotion) -> f32 {
+    fraction(motion, SeatPart::Door, 0.0, 0.0, motion.duration)
+}
+
+/// How many degrees further left than its turn the body is: the `turn` keys' `y`, none at the ends.
+fn heading(motion: &SeatMotion, t: f32) -> f32 {
+    let mut points: Vec<(f32, Vec3)> = keys(motion, SeatPart::Turn).map(|k| (k.time, Vec3::X * k.pos[1])).collect();
+    if points.first().is_none_or(|p| p.0 > 1e-4) { points.insert(0, (0.0, Vec3::ZERO)); }
+    if points.last().is_none_or(|p| p.0 < motion.duration - 1e-4) { points.push((motion.duration, Vec3::ZERO)); }
+    curve(&points, t).x
+}
+
 struct Track {
     at: Vec3,
     /// How much of the seated pose's turn the part has: feet keep theirs while they are planted.
     seated: f32,
+    /// How much of the body's further turn it has: none where it keeps to a real pose.
+    turned: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,6 +133,7 @@ fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, own: Vec3,
     let mut before = 0.0;
     for k in keys(motion, part) {
         let offset = Vec3::from_array(k.pos);
+        let free = f32::from(!matches!(k.anchor, SeatAnchor::Standing | SeatAnchor::Seated));
         let (at, seated) = match k.anchor {
             SeatAnchor::Standing => (stand + place.frame * offset, 0.0),
             SeatAnchor::Seated => (sit + place.frame * offset, 1.0),
@@ -131,7 +148,7 @@ fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, own: Vec3,
         }
         before = k.time;
         points.push((k.time, at));
-        turned.push((k.time, Vec3::X * seated));
+        turned.push((k.time, Vec3::new(seated, free, 0.0)));
     }
     if points.first().is_none_or(|p| p.0 > 1e-4) {
         points.insert(0, (0.0, end(!entering)));
@@ -141,7 +158,8 @@ fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, own: Vec3,
         points.push((motion.duration, end(entering)));
         turned.push((motion.duration, Vec3::X * f32::from(entering)));
     }
-    Track { at: curve(&points, t) + place.frame * Vec3::Z * rise, seated: curve(&turned, t).x.clamp(0.0, 1.0) }
+    let turned = curve(&turned, t).clamp(Vec3::ZERO, Vec3::ONE);
+    Track { at: curve(&points, t) + place.frame * Vec3::Z * rise, seated: turned.x, turned: turned.y }
 }
 
 /// Turns bone `i` and everything it carries by `turn`, a rotation in the space of the pose.
@@ -227,6 +245,8 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         rotation: a.rotation.slerp(b.rotation, toward),
         scale: a.scale.lerp(b.scale, toward),
     }).collect();
+    let further = |share: f32| Quat::from_axis_angle(place.frame * Vec3::Z, (heading(motion, t) * share).to_radians());
+    locals[0].rotation = (further(1.0) * locals[0].rotation).normalize();
     let mut posed = body(limbs, &locals);
     // `own` is where the part is now, and for the hips the straight way to the other pose.
     let goal = |part, posed: &Body| {
@@ -268,7 +288,7 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part, &posed)) else { continue };
         let bend = knee(forward, up, out(n), goal.at - posed.world[leg[0]].translation);
         off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, bend, natural);
-        let want = stood.slerp(sat, goal.seated);
+        let want = further(goal.turned) * stood.slerp(sat, goal.seated);
         let now = posed.world[leg[2]].rotation;
         turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
     }
@@ -324,6 +344,39 @@ pub(crate) mod tests {
     fn lengths(limbs: &Limbs, locals: &[Transform]) -> Vec<f32> {
         let world = body(limbs, locals).world;
         limbs.parent.iter().enumerate().filter_map(|(i, p)| Some(world[i].translation.distance(world[(*p)?].translation))).collect()
+    }
+
+    #[test]
+    fn a_body_turns_further_between_two_real_poses() {
+        let (limbs, stand) = person();
+        let turn = |time: f32, y: f32| key(SeatPart::Turn, time, SeatAnchor::Vehicle, [0.0, y, 0.0]);
+        let motion = SeatMotion { duration: 2.0, keys: vec![
+            turn(0.6, 90.0), turn(1.4, 90.0),
+            key(SeatPart::Hips, 1.0, SeatAnchor::Standing, [0.0; 3]),
+            key(SeatPart::LeftFoot, 1.0, SeatAnchor::Standing, [0.0; 3]),
+            key(SeatPart::RightFoot, 1.0, SeatAnchor::Body, [0.0; 3]),
+        ] };
+        let door = |p: Vec3, _: f32| p;
+        let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
+        let at = |t: f32| body(&limbs, &pose(&limbs, &stand, &stand, &motion, true, 0.0, &place, t).locals).world;
+        let rest = body(&limbs, &stand).world;
+        let yaw = |i: usize, t: f32| (at(t)[i].rotation * rest[i].rotation.inverse() * Vec3::X).angle_between(Vec3::X).to_degrees();
+        for t in [0.0, 2.0] { assert!(yaw(limbs.pelvis, t) < 0.1); }
+        assert!((yaw(limbs.pelvis, 1.0) - 90.0).abs() < 0.1);
+        assert!((at(1.0)[limbs.pelvis].rotation * rest[limbs.pelvis].rotation.inverse() * Vec3::X).distance(Vec3::Y) < 1e-3, "left is counterclockwise from above");
+        let [left, right] = limbs.legs.map(|l| l.unwrap()[2]);
+        assert!(yaw(left, 1.0) < 0.1, "a foot still in its real pose stays as it is");
+        assert!((yaw(right, 1.0) - 90.0).abs() < 0.1, "one the keys carry goes along");
+    }
+
+    #[test]
+    fn a_door_stays_open_only_when_the_last_moment_says_so() {
+        let door = |time: f32, x: f32| key(SeatPart::Door, time, SeatAnchor::Vehicle, [x, 0.0, 0.0]);
+        let left = |keys: Vec<SeatKey>| resting(&SeatMotion { duration: 2.0, keys });
+        assert_eq!(left(vec![]), 0.0);
+        assert_eq!(left(vec![door(0.5, 1.0), door(1.5, 1.0)]), 0.0);
+        assert_eq!(left(vec![door(0.5, 1.0), door(2.0, 0.0)]), 0.0);
+        assert_eq!(left(vec![door(0.5, 1.0), door(2.0, 0.8)]), 0.8);
     }
 
     #[test]

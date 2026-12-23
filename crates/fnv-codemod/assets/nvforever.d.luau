@@ -861,7 +861,7 @@ declare vehicles: {
     remote_seat: ((handle: OwnedHandle, peer: number) -> (number?, HostError?))?,
     -- API 0.4. How bodies get into (entering) or out of a seat on this screen: timed targets for
     -- hips, head, hands and feet, worked out for each drawn frame. x, y, z are right, forward and
-    -- up of the vehicle; for "turn" and "door" x is the fraction. No motion: the built-in one.
+    -- up of the vehicle; for "turn" and "door" x is the fraction, and turn's y degrees further left on the way. No motion: the built-in one.
     set_seat_motion: ((handle: OwnedHandle, seat: number, entering: boolean, motion: SeatMotion?) -> (boolean?, HostError?))?,
     -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
     -- while "pressed": unread for half a second, or pressed again, it mounts as usual.

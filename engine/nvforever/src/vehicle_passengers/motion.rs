@@ -150,6 +150,8 @@ struct Travel {
     elapsed: f32,
     start_open: f32,
     settling: bool,
+    /// How far open the door stays once a turned-back body is in its seat.
+    rest: f32,
 }
 
 /// The two forms, the number and the two flags that mark one impact.
@@ -300,7 +302,7 @@ fn blend(
     let t = (travel.elapsed / duration).clamp(0.0, 1.0);
     let p = if travel.entering { t } else { 1.0 - t };
     let openness = if travel.settling {
-        travel.start_open * (1.0 - smoothstep01(t))
+        travel.start_open + (travel.rest - travel.start_open) * smoothstep01(t)
     } else {
         door_open(travel.entering, travel.elapsed, duration, r.edge, travel.start_open)
     };
@@ -444,6 +446,7 @@ pub(crate) fn draw(
         }
     }
     let keyed_for = |seat: Seat, entering: bool| state.motion.keyed.get(&(seat, entering));
+    let resting = |seat: Seat| keyed_for(seat, true).map_or(0.0, |m| keyed::resting(m));
     let lookup = |seat: Seat, entering: bool| {
         let v = *state.motion.vehicles.get(&seat.0)?;
         let keyed = keyed_for(seat, entering);
@@ -489,7 +492,7 @@ pub(crate) fn draw(
                         let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: seat.is_some(),
-                            elapsed: 0.0, start_open,
+                            elapsed: 0.0, start_open, rest: if seat.is_some() { resting(key) } else { 0.0 },
                             // Only a body still on its way turns back; a door left
                             // swinging shut after it does not stop the next move.
                             settling: old.travel.as_ref().is_some_and(|t| t.settling || t.entering
@@ -561,6 +564,14 @@ pub(crate) fn draw(
                         }
                     }
                 }
+            }
+        }
+        // A door that getting in leaves open stays open around whoever sits there.
+        if let Some(key) = seat.filter(|_| travel.is_none()) {
+            let open = resting(key);
+            if let Some((r, e)) = lookup(key, true).filter(|_| open > 0.0).and_then(|(_, r)| Some((r, r.panel?))) {
+                let slot = panels.entry(e).or_insert((r.open, 0.0));
+                slot.1 = slot.1.max(open);
             }
         }
         history.riders.insert(peer, Rider { pose, seat, hp, impact, travel });

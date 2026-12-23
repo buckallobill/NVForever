@@ -118,7 +118,7 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 | Part | Meaning |
 |---|---|
 | `hips`, `head`, `left-hand`, `right-hand`, `left-foot`, `right-foot` | where that joint is |
-| `turn` | `x` is how far the body has turned from its standing pose to its seated one, 0 to 1 |
+| `turn` | `x` is how far the body has turned from its standing pose to its seated one, 0 to 1; `y` turns it that many degrees further left on the way |
 | `door` | `x` is how far open the seat's door is, 0 to 1 |
 
 | Anchor | `x, y, z` start from |
@@ -134,6 +134,8 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 - Arms and legs keep their length: a hand or foot that cannot reach a key stops short of it, so
   bring the hips along. The back bends to bring the head to its keys.
 - Keys for one part must go forward in time.
+- The door shuts by itself at the end. A `door` key at the very end of getting in leaves it that far
+  open for as long as the seat is taken, like a hatch the driver looks out of.
 
 The motion is worked out for each drawn frame, for every player's body on this screen. It is not
 sent: run the same mod on every side, and set it again after a vehicle respawns. It only draws;
