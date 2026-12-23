@@ -810,11 +810,13 @@ impl RiderPose {
     }
 }
 
-/// How often a claimed pose goes with the states ([`SEND_HZ`] is every other one).
-pub const RIDER_POSE_HZ: u32 = 10;
+/// How often a claimed pose goes with the states: with every one ([`SEND_HZ`]). At half that a
+/// rider on a gallop looked to move at a low frame rate beside what carries it, whose own places
+/// come with every state.
+pub const RIDER_POSE_HZ: u32 = SEND_HZ;
 /// A claimed pose is held this long (seconds) after the newest one came, with the player still
-/// marked as riding, before the others' copy lets go of it: states come twice as often as
-/// poses and a lost one is not worth a stutter.
+/// marked as riding, before the others' copy lets go of it: a few lost ones are not worth a
+/// stutter.
 pub const RIDER_POSE_HOLD: f32 = 0.6;
 
 /// The claimed poses one player's states brought, for its copy to take at a time a little
@@ -826,7 +828,7 @@ pub struct RiderPoseBuffer {
 
 impl RiderPoseBuffer {
     /// Poses kept: a second or so of them.
-    const KEEP: usize = 16;
+    const KEEP: usize = 24;
 
     /// A pose that came at `at` (seconds, any clock the caller samples with).
     pub fn push(&mut self, at: f32, pose: RiderPose) {
@@ -5521,7 +5523,7 @@ mod tests {
     }
 
     #[test]
-    fn a_late_joiner_has_the_pose_with_its_first_state_and_others_get_it_at_10_hz() {
+    fn a_late_joiner_has_the_pose_with_its_first_state_and_others_get_it_with_every_state() {
         let (mut host, mut guests, _addr) = host_and(1);
         let mut guest = guests.remove(0);
         assert!(!host.offer.has(features::RIDER_POSE));
@@ -5541,7 +5543,7 @@ mod tests {
         assert_eq!(states[0].rider_pose, Some(sample_pose()));
         assert!(states.iter().all(|s| s.more & more_flag::RIDING != 0));
         let with = states.iter().filter(|s| s.rider_pose.is_some()).count();
-        assert!(with < states.len() && with * 3 >= states.len(), "about every other state: {with} of {}", states.len());
+        assert_eq!(with, states.len(), "every state");
     }
 
     #[test]
