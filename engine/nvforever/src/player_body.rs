@@ -2782,6 +2782,7 @@ impl Plugin for PlayerBodyPlugin {
                     .before(ride::lock_rendered_seat)
                     .before(bevy::transform::TransformSystems::Propagate),
             )
+            .add_systems(PostUpdate, fade_own_body.after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
@@ -3906,6 +3907,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s] })
         .collect();
     if view == View::Third {
+        // Every mesh of the body has a range from its first picture, for [`fade_own_body`] (`fade.rs`: a range
+        // given later is not dithered).
+        for &e in &spawned.drawn {
+            commands.entity(e).insert(crate::fade::drawn(crate::fade::STEPS));
+        }
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
             if uses[p].part.shapes[s].name.as_deref().is_some_and(fnv_actor::mesh::is_light_effect_shape) {
                 // Hidden until the light is on (`flashlight::show_pipboy_glow`); a sheet of
@@ -5560,6 +5566,41 @@ impl Seen {
     }
 }
 
+/// A camera on the move sees the whole body from this far off the eye, and none of it at
+/// [`nvf_play::view_ease::NEAR_EYE`].
+const BODY_WHOLE: f32 = 120.0;
+
+/// The dither step (`fade.rs`) of one mesh of the body, the camera `far` from the eye while the view is on the
+/// move. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
+/// taken off for first person (`own_view`) stay.
+fn own_body_step(far: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    match far {
+        Some(far) if seen && !(arm && own_view) => crate::fade::step((far - near) / (BODY_WHOLE - near)),
+        _ => crate::fade::STEPS,
+    }
+}
+
+/// The player's body comes in and goes out softly as the view moves between the eye and outside, and a body
+/// drawn in first person stays out of the way of a camera still closing on the eye.
+fn fade_own_body(
+    control: Option<Res<nvf_play::control::PlayerControl>>,
+    layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    player: Option<Res<Player>>,
+    body: Option<Res<PlayerBody>>,
+    cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+    mut meshes: Query<(&RenderLayers, &mut bevy::camera::visibility::VisibilityRange)>,
+) {
+    let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
+    let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
+    let far = control.ease_body.map(|_| camera.translation.distance(nvf_play::space::to_bevy(player.eye())));
+    let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
+    for d in &body.third.drawn {
+        let Ok((layer, mut range)) = meshes.get_mut(d.entity) else { continue };
+        range.set_if_neq(crate::fade::drawn(own_body_step(far, *layer == Seen::layer(true), d.arm, own_view)));
+    }
+}
+
 /// Show the camera `seen` of the third-person rig, and the first-person rig or not.
 ///
 /// `hidden` (photo mode's Hide Player): neither is seen, whatever the view.
@@ -6054,7 +6095,7 @@ fn warm_new_body_shapes(
         let Ok((mesh, material, skin)) = shapes.get(shape) else { continue };
         let nothing = Transform::from_scale(Vec3::ZERO);
         let twin = commands
-            .spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing, Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster))
+            .spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing, Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster, crate::fade::drawn(crate::fade::STEPS)))
             .id();
         if let Some(skin) = skin {
             // A skinned mesh is drawn where its joints are, whatever its own transform: one
@@ -8701,6 +8742,19 @@ mod tests {
         // Back up in first person: shown again; in third person: stays hidden.
         assert!(show_first_person_rig(false, false, false, false, false));
         assert!(!show_first_person_rig(true, false, false, false, false));
+    }
+
+    #[test]
+    fn the_body_fades_as_a_moving_view_nears_the_eye() {
+        let whole = crate::fade::STEPS;
+        assert_eq!(own_body_step(None, true, false, false), whole);
+        assert_eq!(own_body_step(Some(200.0), true, false, false), whole);
+        assert_eq!(own_body_step(Some(90.0), true, false, false), whole / 2);
+        assert_eq!(own_body_step(Some(40.0), true, false, true), 0);
+        assert_eq!(own_body_step(Some(40.0), true, true, false), 0);
+        // The arms of a first-person body stay, and a mesh only the sun sees keeps its shadow.
+        assert_eq!(own_body_step(Some(40.0), true, true, true), whole);
+        assert_eq!(own_body_step(Some(40.0), false, false, false), whole);
     }
 
     #[test]

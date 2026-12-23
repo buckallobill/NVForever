@@ -25,8 +25,8 @@ const JUMP_RADIANS: f32 = 0.09;
 const FIRST_UNITS: f32 = 3.0;
 const FIRST_RADIANS: f32 = 0.02;
 /// Nearer the eye than this a camera on the move is drawn as first person, without the body: a camera closing on
-/// the eye from behind passes through the body, and at an arm's length the back already fills the picture.
-const NEAR_EYE: f32 = 90.0;
+/// the eye from behind passes through the body. The body fades out on the way there (`player_body.rs`).
+pub const NEAR_EYE: f32 = 60.0;
 /// The most an aim taken from the camera looks down or up, radians.
 const AIM_DOWN: f32 = -0.35;
 const AIM_UP: f32 = 0.2;
