@@ -187,6 +187,12 @@ pub(crate) fn seat_marker_name(index: usize) -> Option<&'static str> {
     ["seat_driver", "seat_passenger", "seat_rear_l", "seat_rear_r"].get(index).copied()
 }
 
+/// A node whose turn is the way the body in a seat faces: a bench along the hull, or a gunner
+/// under a turret's own node. A model without one seats everybody facing forward.
+pub(crate) fn seat_facing_name(index: usize) -> Option<&'static str> {
+    ["seat_driver_facing", "seat_passenger_facing", "seat_rear_l_facing", "seat_rear_r_facing"].get(index).copied()
+}
+
 /// `NVF_INTERP_TRACE=1`: log every code-mod car as it is drawn, with the camera, once a frame,
 /// so a view can be measured against the car it sits in (a co-op guest's screen included).
 pub fn trace_drawn_cars(
@@ -308,8 +314,13 @@ impl CodemodVehiclesRenderState {
             let snap = bridge.vehicles_snapshot().into_iter().find(|s| s.token == token)?;
             origin + bike_frame * Vec3::from_array(snap.seats.get(seat_idx)?.local_pos)
         };
-        let fwd = bike_frame * Vec3::Y;
         let up = bike_frame * Vec3::Z;
+        // The place above is the car's; the body itself may face another way.
+        let bike_frame = seat_facing_name(seat_idx)
+            .and_then(|name| rv.parts.get(name))
+            .and_then(|&(entity, _)| place(entity))
+            .map_or(bike_frame, |(turned, _)| chassis_frame(turned, rv.model_rot));
+        let fwd = bike_frame * Vec3::Y;
         let heading = fwd.x.atan2(fwd.y).rem_euclid(std::f32::consts::TAU);
         let marker_game = |name: &str| -> Option<Vec3> {
             let &(e, _) = rv.parts.get(name)?;
@@ -800,6 +811,21 @@ mod tests {
             let seat = chassis_frame(drawn.rotation, model);
             assert!((seat * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
             assert!((seat * Vec3::Z).distance(frame * Vec3::Z) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_facing_node_turns_the_seat_frame_about_the_cars_own_up() {
+        let frame = Quat::from_rotation_z(1.2) * Quat::from_rotation_x(-0.3);
+        for turns in [0.0, 1.0, -1.0, 2.0] {
+            let model = Quat::from_rotation_y(turns * std::f32::consts::FRAC_PI_2);
+            let drawn = chassis_transform([0.0; 3], frame.to_array(), model, 70.0).rotation;
+            // An unturned node changes nothing.
+            assert!(chassis_frame(drawn * Quat::IDENTITY, model).angle_between(frame) < 1e-3);
+            // A quarter turn to the left faces the car's own left, whichever way its model points.
+            let left = chassis_frame(drawn * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), model);
+            assert!((left * Vec3::Y).distance(frame * Vec3::NEG_X) < 1e-4);
+            assert!((left * Vec3::Z).distance(frame * Vec3::Z) < 1e-4);
         }
     }
 

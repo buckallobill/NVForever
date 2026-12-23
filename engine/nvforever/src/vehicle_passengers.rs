@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::actors::ActorWorld;
-use crate::codemod_vehicles::{chassis_frame, seat_marker_name, CodemodVehiclesRenderState};
+use crate::codemod_vehicles::{chassis_frame, seat_facing_name, seat_marker_name, CodemodVehiclesRenderState};
 use crate::dialogue_look::BodyHeld;
 use crate::furniture::Furnishings;
 use crate::limbs::{ActorRig, SKULL_SHARE};
@@ -467,6 +467,8 @@ struct LiveSeatInfo {
     door_world_game: [f32; 3],
     exit_offset: [f32; 3],
     occupant: Option<u32>,
+    /// The way a body in this seat faces, when its model says so ([`seat_facing_name`]).
+    facing: Option<Quat>,
 }
 
 #[derive(Clone, Debug)]
@@ -681,6 +683,25 @@ pub(crate) fn point_in_root(
         }
     }
     Some(local)
+}
+
+/// How `node` is turned from `root`, by the transforms as they are now.
+fn turn_in_root(
+    root: Entity,
+    node: Entity,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<Quat> {
+    let mut turn = Quat::IDENTITY;
+    let mut cur = node;
+    for _ in 0..=32 {
+        if cur == root {
+            return Some(turn);
+        }
+        turn = transforms.get(cur).ok()?.rotation * turn;
+        cur = parents.get(cur).ok()?.parent();
+    }
+    None
 }
 
 fn rotate_vec3_by_quat(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
@@ -1019,7 +1040,15 @@ fn collect_live_vehicles(
                     })
                     .unwrap_or_else(|| transform_point_game(origin, frame.to_array(), s.exit_offset));
 
+                let facing = rendered.as_ref().and_then(|rv| {
+                    let &(node, _) = rv.parts.get(seat_facing_name(s.index)?)?;
+                    let root = transforms.get(rv.root).ok()?.rotation;
+                    let turn = turn_in_root(rv.root, node, transforms, parents)?;
+                    Some(chassis_frame(root * turn, rv.model_rot))
+                });
+
                 seats.push(LiveSeatInfo {
+                    facing,
                     index: s.index,
                     role: s.role,
                     seat_world_game,
@@ -1117,6 +1146,7 @@ fn collect_live_vehicles(
                 .unwrap_or(0.0)).to_array(),
             seats: vec![
                 LiveSeatInfo {
+                    facing: None,
                     index: 0,
                     role: SeatRole::Driver,
                     seat_world_game: rider_game,
@@ -1126,6 +1156,7 @@ fn collect_live_vehicles(
                         .or_else(|| world_p.ride.as_deref()?.remote_driver(root)),
                 },
                 LiveSeatInfo {
+                    facing: None,
                     index: 1,
                     role: SeatRole::Passenger,
                     seat_world_game: pillion_game,
@@ -2743,12 +2774,14 @@ fn apply_seated_actor_poses(
         let Some(seat_info) = v.seats.get(sidx) else {
             continue;
         };
+        let facing = seat_info.facing.unwrap_or(v.frame);
+        let heading = seat_info.facing.map_or(v.heading, |f| heading_from_fwd(f * Vec3::Y));
         let actor_ref = match occ {
             VehicleOccupant::Npc(fid) => fid,
             VehicleOccupant::Player(pid) => {
                 if pid == state.local_peer_id {
                     if matches!(v.kind, LiveVehicleRef::Car(_)) {
-                        state.player_car_seat = Some((Vec3::from_array(seat_info.seat_world_game), v.frame));
+                        state.player_car_seat = Some((Vec3::from_array(seat_info.seat_world_game), facing));
                     }
                     continue;
                 }
@@ -2770,21 +2803,21 @@ fn apply_seated_actor_poses(
                 *start_pos,
                 *start_rot,
                 seat_info.seat_world_game,
-                v.frame,
+                facing,
                 *elapsed,
             ),
-            _ => (seat_info.seat_world_game, v.frame),
+            _ => (seat_info.seat_world_game, facing),
         };
         // Direct mod mounts also need the marker and heading, even without companion AI.
         if matches!(occ, VehicleOccupant::Npc(_)) {
             if let Some(sim) = actor_p.sim.as_deref_mut() {
                 if let Ok(r) = sim.world.get(FormId(actor_ref)) {
                     r.pos = pos;
-                    r.rot = [0.0, 0.0, v.heading];
+                    r.rot = [0.0, 0.0, heading];
                 }
             }
         }
-        targets.insert(actor_ref, (pos, rot, v.heading, true));
+        targets.insert(actor_ref, (pos, rot, heading, true));
     }
 
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());

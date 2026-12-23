@@ -106,6 +106,16 @@ offset with an empty name on release, including disconnect and ejection.
 The pose is local to each instance. Replicate the host's station assignment
 via mod state and apply it on every peer. Only the host should spawn damage.
 Rust exposes both functions through `vehicle_motion`.
+
+### A seat that faces another way
+
+People sit facing forward along the vehicle. A model can turn them: an empty node named
+`seat_driver_facing`, `seat_passenger_facing`, `seat_rear_l_facing` or `seat_rear_r_facing`
+(seats 0 to 3) gives the way that seat's body faces by its own rotation, whatever its place.
+Leave it unturned for forward, or turn it a quarter about the up axis for a bench along the
+hull. Under a pivot, such as a turret, it turns with the pivot. The seat's place, exit and
+keys stay measured along the vehicle. Nothing changes for a model without such a node.
+
 ## Getting in and out by keys
 
 `vehicles.set_seat_motion(handle, seat, entering, motion)` says how a body gets into (`true`)
