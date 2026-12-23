@@ -513,6 +513,8 @@ pub struct PhysWorld {
     /// References whose bodies pass through one actor's ragdoll, by reference FormID:
     /// that actor's ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
+    /// Car cabins one actor's ragdoll goes over ([`PhysWorld::set_ragdoll_roofs`]).
+    pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
     /// Gore pieces by their id (`crate::gore`).
     pub(crate) gore: BTreeMap<u32, RigidBodyHandle>,
     /// Code Mods 0.4 dynamic destructible debris chunks by monotonic id.
@@ -630,6 +632,7 @@ impl PhysWorld {
             ragdoll_of: HashMap::new(),
             kept_cuts: HashMap::new(),
             passes_ragdoll: HashMap::new(),
+            roofs: (0, Vec::new()),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
             next_debris_id: 1,
@@ -1879,6 +1882,7 @@ impl PhysWorld {
                     v.before_solve = body.linvel();
                 }
             }
+            self.lift_over_roofs();
             self.step_world();
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();
@@ -2247,6 +2251,7 @@ impl PhysWorld {
             ragdoll_of: self.ragdoll_of.clone(),
             kept_cuts: self.kept_cuts.clone(),
             passes_ragdoll: self.passes_ragdoll.clone(),
+            roofs: self.roofs.clone(),
             gore: self.gore.clone(),
             debris_bodies: self.debris_bodies.clone(),
             next_debris_id: self.next_debris_id,

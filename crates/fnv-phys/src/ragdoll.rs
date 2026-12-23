@@ -229,6 +229,47 @@ pub(crate) struct RagdollBodies {
     pub(crate) living: bool,
 }
 
+/// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
+/// units. The car's own body ends under its roof, and a rider thrown at it went into the cabin.
+#[derive(Clone, Copy, Debug)]
+pub struct RoofBox {
+    pub center: [f32; 3],
+    pub yaw: f32,
+    /// Half sizes along the turned x and y, and up.
+    pub half: [f32; 3],
+}
+
+/// How far a ragdoll's body reaches from its middle.
+const ROOF_BODY: f32 = 8.0;
+/// The fastest a ragdoll is lifted onto a roof, and how fast it flies to count as thrown, in game units a second.
+const ROOF_LIFT_SPEED: f32 = 700.0;
+const ROOF_THROWN_SPEED: f32 = 300.0;
+
+impl RoofBox {
+    /// `p` along the box's own x and y, from its middle.
+    fn across(&self, p: [f32; 3]) -> [f32; 2] {
+        let (sin, cos) = self.yaw.sin_cos();
+        let (dx, dy) = (p[0] - self.center[0], p[1] - self.center[1]);
+        [dx * cos + dy * sin, dy * cos - dx * sin]
+    }
+
+    fn over(&self, p: [f32; 3], reach: f32) -> bool {
+        let [x, y] = self.across(p);
+        x.abs() < self.half[0] + reach && y.abs() < self.half[1] + reach
+    }
+
+    /// How far a body at `p` must rise to clear this cabin; nothing outside it.
+    fn lift(&self, p: [f32; 3]) -> f32 {
+        let up = p[2] - self.center[2];
+        let inside = self.over(p, ROOF_BODY) && up.abs() < self.half[2] + ROOF_BODY;
+        if inside {
+            self.half[2] + ROOF_BODY - up
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
@@ -1453,6 +1494,48 @@ impl PhysWorld {
         slowed
     }
 
+    /// Car cabins the ragdoll of `actor` goes over (see [`RoofBox`]); an empty list clears them.
+    pub fn set_ragdoll_roofs(&mut self, actor: u32, roofs: Vec<RoofBox>) {
+        self.roofs = (actor, roofs);
+    }
+
+    /// Lift a ragdoll that is thrown into a cabin, or lies on top of one, to its roof: all its bodies together, so
+    /// that no joint is strained. One beside a car with a limb reaching in is left alone.
+    pub(crate) fn lift_over_roofs(&mut self) {
+        let (actor, roofs) = &self.roofs;
+        let (k, dt) = (self.k, self.w.integration_parameters.dt);
+        let Some(r) = self.ragdolls.get(actor).filter(|r| !r.at_rest && !roofs.is_empty() && dt > 0.0) else { return };
+        let bodies: Vec<([f32; 3], [f32; 3])> = r
+            .bodies
+            .iter()
+            .flatten()
+            .filter_map(|&h| self.w.bodies.get(h))
+            .map(|b| (arr3(b.center_of_mass() / k), arr3(b.linvel() / k)))
+            .collect();
+        let count = bodies.len().max(1) as f32;
+        let middle = [0, 1, 2].map(|i| bodies.iter().map(|b| b.0[i]).sum::<f32>() / count);
+        let thrown = bodies.iter().any(|(_, v)| v[0].hypot(v[1]) > ROOF_THROWN_SPEED);
+        let mut lift = 0.0f32;
+        for roof in roofs.iter().filter(|roof| thrown || roof.over(middle, 0.0)) {
+            for (p, v) in &bodies {
+                let next = [0, 1, 2].map(|i| p[i] + v[i] * dt);
+                lift = lift.max(roof.lift(*p)).max(roof.lift(next));
+            }
+        }
+        if lift <= 0.0 {
+            return;
+        }
+        let up = Vector::new(0.0, 0.0, lift.min(ROOF_LIFT_SPEED * dt) * k);
+        for &h in r.bodies.iter().flatten() {
+            let Some(b) = self.w.bodies.get_mut(h) else { continue };
+            b.set_translation(b.translation() + up, true);
+            let v = b.linvel();
+            if v.z < 0.0 {
+                b.set_linvel(Vector::new(v.x, v.y, 0.0), true);
+            }
+        }
+    }
+
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
         if self.ragdolls.is_empty() && self.gore.is_empty() {
@@ -1707,5 +1790,21 @@ mod query_refresh_lifecycle_tests {
             .expect("overlap detected");
         assert_eq!(actor, 0x14);
         assert!((extra - 10.0).abs() < 0.2, "{extra}");
+    }
+}
+
+#[cfg(test)]
+mod roof_tests {
+    use super::*;
+
+    #[test]
+    fn a_body_in_a_cabin_rises_to_its_roof() {
+        // A car lying along x: the box turned a quarter, its y axis along the car.
+        let roof = RoofBox { center: [100.0, 0.0, 80.0], yaw: std::f32::consts::FRAC_PI_2, half: [40.0, 90.0, 20.0] };
+        assert!((roof.lift([100.0, 0.0, 80.0]) - 28.0).abs() < 0.01);
+        assert!(roof.lift([180.0, 0.0, 95.0]) > 0.0, "along the car");
+        assert_eq!(roof.lift([100.0, 80.0, 95.0]), 0.0, "beside the car");
+        assert_eq!(roof.lift([100.0, 0.0, 110.0]), 0.0, "over the roof");
+        assert_eq!(roof.lift([100.0, 0.0, 40.0]), 0.0, "under the cabin");
     }
 }

@@ -66,6 +66,23 @@ pub const GETUP_IDLES: [&str; 2] = ["GetUpFaceUp", "GetUpFaceDown"];
 const CRASH_STOP_SPEED: f32 = 35.0;
 /// Earliest game seconds after a bike crash before the slide-hold can release [design].
 const CRASH_MIN_FLIGHT: f32 = 0.25;
+// [design] A rider who comes down on their head: how far the hips stand over it, the spin that tips them on, and how
+// long before they are tipped again.
+const HEADSTAND_RISE: f32 = 28.0;
+const TIP_SPIN: f32 = 4.0;
+const TIP_AGAIN: f32 = 0.6;
+
+/// The spin that tips over a thrown rider who has come down on their head, too straight to fold by themselves: about a
+/// level axis, carrying the hips on the way they were going (or lean, if they have stopped).
+fn tip_over(pelvis: [f32; 3], head: [f32; 3], velocity: Vec2) -> Option<[f32; 3]> {
+    if pelvis[2] - head[2] < HEADSTAND_RISE {
+        return None;
+    }
+    let lean = Vec2::new(pelvis[0] - head[0], pelvis[1] - head[1]);
+    let way = if velocity.length() > 60.0 { velocity } else { lean };
+    let way = way.try_normalize().unwrap_or(Vec2::X);
+    Some((Vec3::Z.cross(way.extend(0.0)) * TIP_SPIN).to_array())
+}
 /// Longest game seconds a bike crash delays the lying timer while sliding [design].
 const CRASH_MAX_SLIDE: f32 = crate::ragdoll::MAX_AWAKE;
 
@@ -97,6 +114,9 @@ pub struct PlayerKnockdown {
     hold: Option<PoseHold>,
     /// The get-up has just turned and moved the player under the body: see [`Self::take_relaid`].
     relaid: bool,
+    /// A thrown rider's pelvis last frame, for the way it goes, and when (the knockdown's own seconds) they were last
+    /// tipped off their head.
+    thrown: (Option<[f32; 3]>, f32),
     /// Keeps the rising head out of a wall.
     off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
@@ -354,6 +374,11 @@ impl PlayerKnockdown {
     /// (#7449).
     pub fn camera_outside(&self) -> bool {
         self.down.as_ref().is_some_and(|d| d.outside_view) || self.leaving.is_some_and(|l| l.outside)
+    }
+
+    /// The player is up and the camera is on its way back to their view.
+    pub(crate) fn coming_back(&self) -> bool {
+        self.leaving.is_some()
     }
 
     /// Whether the first-person rig (arms and weapon) must stay hidden for this knockdown,
@@ -649,6 +674,7 @@ fn watch(
             revive: reviving,
         });
         kd.sync_first_rig_log(false);
+        kd.thrown = (None, -TIP_AGAIN);
         return;
     }
     let d = kd.down.as_mut().expect("checked");
@@ -679,6 +705,21 @@ fn watch(
                 if d.face_up != Some(up) {
                     d.face_up = Some(up);
                     rt.game.set_knocked_side(me, up);
+                }
+            }
+            let ends = d.fell_from_ride.and_then(|_| d.body.as_ref()).and_then(|(_, rig)| pelvis_head(rig, &globals));
+            if let (Some((pelvis, head)), Some(p)) = (ends, phys.as_deref_mut()) {
+                let dt = time.delta_secs();
+                let velocity = kd.thrown.0.filter(|_| dt > 0.0).map_or(Vec2::ZERO, |was| {
+                    Vec2::new(pelvis[0] - was[0], pelvis[1] - was[1]) / dt
+                });
+                kd.thrown.0 = Some(pelvis);
+                let due = d.real - kd.thrown.1 > TIP_AGAIN;
+                if let Some(spin) = tip_over(pelvis, head, velocity).filter(|_| due) {
+                    if p.ground_below(head, 5.0, 25.0).is_some() {
+                        p.world.set_ragdoll_rigid_velocity(me.0, head, [velocity.x, velocity.y, 0.0], spin);
+                        kd.thrown.1 = d.real;
+                    }
                 }
             }
         }
@@ -1189,5 +1230,24 @@ mod tests {
     fn the_getup_idles_are_named_by_side() {
         assert_eq!(GETUP_IDLES, ["GetUpFaceUp", "GetUpFaceDown"]);
         assert!(!PlayerKnockdown::default().active() && !PlayerKnockdown::default().ragdolled());
+    }
+}
+
+#[cfg(test)]
+mod headstand_tests {
+    use super::*;
+
+    #[test]
+    fn a_rider_on_their_head_is_tipped_on_the_way_they_were_going() {
+        let head = [10.0, 20.0, 5.0];
+        let up = [12.0, 20.0, 45.0];
+        // Going along y: the spin carries what is over the head along y.
+        let spin = Vec3::from_array(tip_over(up, head, Vec2::new(0.0, 300.0)).unwrap());
+        let carried = spin.cross(Vec3::from_array(up) - Vec3::from_array(head));
+        assert!(carried.y > 100.0 && spin.z == 0.0, "{carried:?}");
+        // Stopped: on over the way they lean.
+        let spin = Vec3::from_array(tip_over(up, head, Vec2::ZERO).unwrap());
+        assert!(spin.cross(Vec3::Z).x > 0.0);
+        assert!(tip_over([12.0, 20.0, 25.0], head, Vec2::ZERO).is_none(), "lying, not on their head");
     }
 }
