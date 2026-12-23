@@ -54,6 +54,9 @@ struct RenderedVehicle {
     model_scale: f32,
     bobble: Option<LiveBobblehead>,
     ref_id: u32,
+    phys_id: u32,
+    /// How fast the car was drawn moving last frame, in Bevy units a second.
+    velocity: Vec3,
     last_collider_pos: [f32; 3],
     track_speeds: Option<[f32; 2]>,
 }
@@ -284,6 +287,14 @@ impl CodemodVehiclesRenderState {
     }
 }
 
+impl CodemodVehiclesRenderState {
+    /// How fast the car the player sits in is drawn moving, in Bevy units a second.
+    pub(crate) fn seat_velocity(&self, bridge: &Phase2dBridge) -> Option<Vec3> {
+        let (token, _) = bridge.player_seat_info()?;
+        Some(self.vehicles.get(&token)?.velocity)
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_vehicles(
     time: Res<Time>,
@@ -435,6 +446,8 @@ pub fn drive_vehicles(
                     model_scale,
                     bobble: None,
                     ref_id,
+                    phys_id: item.phys_id,
+                    velocity: Vec3::ZERO,
                     last_collider_pos: item.pos,
                     track_speeds: None,
                 },
@@ -462,6 +475,9 @@ pub fn drive_vehicles(
                 rv.last_collider_pos = item.pos;
             }
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
+                // A car put somewhere else is not driving there.
+                let moved = tf.translation - root_tf.translation;
+                rv.velocity = if dt > 0.0 && moved.length() < 500.0 { moved / dt } else { Vec3::ZERO };
                 *root_tf = tf;
             }
             for (part_name, (entity, base_tf)) in &rv.parts {
@@ -618,6 +634,11 @@ pub fn drive_vehicles(
                 }
             }
         }
+    }
+    if let Some(phys) = phys.as_deref_mut() {
+        let seat = bridge2d.player_seat_info().and_then(|(token, _)| state.vehicles.get(&token));
+        phys.seat_car = seat.map(|v| [v.phys_id, v.ref_id]);
+        phys.seat_mates = bridge2d.player_seat_company().map(|(_, others)| others).unwrap_or_default();
     }
 }
 
