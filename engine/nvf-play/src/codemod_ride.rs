@@ -946,6 +946,9 @@ const CRASH_CAM_PULL_OUT_TAU: f32 = 0.25;
 const CRASH_CAM_POS_TAU: f32 = 0.14;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
 
+/// How far to the side of a wreck the crash camera begins to rise over it.
+const OVER_MARGIN: f32 = 40.0;
+
 /// A solid the crash camera stays out of that its physics body does not cover whole, such
 /// as a car up to its roof: a box in game space.
 #[derive(Clone, Copy, Debug)]
@@ -964,6 +967,17 @@ impl CameraBlock {
     fn top(&self) -> f32 {
         let (x, y, z) = (self.rot * Vec3::X, self.rot * Vec3::Y, self.rot * Vec3::Z);
         self.center.z + (x.z * self.half.x).abs() + (y.z * self.half.y).abs() + (z.z * self.half.z).abs()
+    }
+
+    /// The height for an eye at `p` that passes `pad` over the box: `p.z` itself well clear of it to the side, and
+    /// eased up over [`OVER_MARGIN`] as the eye comes to it, so that nothing steps.
+    fn lifted(&self, p: Vec3, pad: f32) -> f32 {
+        let (x, y) = (self.rot * Vec3::X, self.rot * Vec3::Y);
+        let z = self.rot * Vec3::Z;
+        let half = x.abs() * self.half.x + y.abs() * self.half.y + z.abs() * self.half.z;
+        let aside = ((p - self.center).truncate().abs() - half.truncate() - pad).max(Vec2::ZERO).length();
+        let near = (1.0 - aside / OVER_MARGIN).clamp(0.0, 1.0);
+        p.z + (self.top() + pad - p.z).max(0.0) * near * near * (3.0 - 2.0 * near)
     }
 
     /// The share of `from` to `to` that is clear before the box, grown by `pad`, is met.
@@ -991,6 +1005,10 @@ impl CameraBlock {
 /// flies and slides (`nvforever` `player_knockdown::follow`).
 #[derive(Clone, Copy, Debug)]
 pub struct CrashCamera {
+    /// The bike that was crashed.
+    pub root: Entity,
+    /// Where its wreck lies now. The lens goes over it; it does not pull the camera in, as a car or a wall does.
+    pub wreck: Option<CameraBlock>,
     throw_dir: Vec2,
     chassis: Option<u32>,
     pull_in: f32,
@@ -1003,6 +1021,8 @@ impl CrashCamera {
             .try_normalize()
             .unwrap_or(Vec2::X);
         Self {
+            root: crash.root,
+            wreck: None,
             throw_dir,
             chassis: crash.chassis,
             pull_in: 0.0,
@@ -1159,6 +1179,10 @@ impl CrashCamera {
                     out_pos = space::to_bevy(eye.with_z(min_z).to_array());
                 }
             }
+        }
+        if let Some(wreck) = self.wreck {
+            let eye = Vec3::from_array(space::to_game(out_pos));
+            out_pos = space::to_bevy(eye.with_z(wreck.lifted(eye, CRASH_CAM_RADIUS + 4.0)).to_array());
         }
         let want_rot = if (out_pos - target_bevy).length_squared() > 1e-4 {
             let to = (target_bevy - out_pos).normalize();
@@ -9052,6 +9076,38 @@ mod tests {
         }
         let clipped = Vec3::from_array(space::to_game(view.translation));
         assert!(clipped.x > -135.0 && clipped.x < -110.0, "pulled clear of wall: {clipped:?}");
+    }
+
+    #[test]
+    fn crash_camera_goes_over_its_own_wreck_without_a_step() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        // A car close behind the rider holds the camera in and low, where the wreck lies.
+        let car = CameraBlock { center: Vec3::new(-150.0, 0.0, 60.0), rot: Quat::IDENTITY, half: Vec3::new(60.0, 80.0, 60.0) };
+        let wreck = |x: f32| CameraBlock { center: Vec3::new(x, 0.0, 38.5), rot: Quat::IDENTITY, half: Vec3::new(40.0, 28.0, 38.5) };
+        let mut cam = CrashCamera::new(&crash);
+        let mut view = Transform::from_translation(space::to_bevy([-60.0, 0.0, 110.0]));
+        let mut last: Option<Vec3> = None;
+        // The wreck slides along under the camera's place.
+        for i in 0..240 {
+            let lies = wreck(200.0 - i as f32 * 2.0);
+            cam.wreck = Some(lies);
+            cam.update(&mut phys, [0.0, 0.0, 20.0], &[car], 0.016, &mut view);
+            let eye = Vec3::from_array(space::to_game(view.translation));
+            assert!(!lies.holds(eye, CRASH_CAM_RADIUS), "frame {i}: inside the wreck at {eye:?}");
+            if i > 60 {
+                assert!(eye.distance(last.unwrap()) < 10.0, "frame {i}: a step from {last:?} to {eye:?}");
+            }
+            last = Some(eye);
+        }
     }
 
     #[test]
