@@ -92,6 +92,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
+    item_looks,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1304,6 +1305,45 @@ impl coop_players::Host for Data {
     fn friendly_fire_on(&mut self) -> Result<bool, types::Error> {
         self.v04_api("coop-players")?;
         Ok(self.phase4b_host()?.friendly_fire())
+    }
+}
+
+impl Data {
+    /// `form` when it is an item this mod defined and still has.
+    fn own_runtime_form(&self, form: u32, field: &str) -> Result<u32, types::Error> {
+        self.scope
+            .state()
+            .handles()
+            .owner_kind_backends(&self.scope.owner, HandleKind::RuntimeForm)
+            .iter()
+            .any(|&(_, backend)| backend == u64::from(form))
+            .then_some(form)
+            .ok_or_else(|| denied(format!("{field} {form:#010x} is not an item this mod defined")))
+    }
+}
+
+impl item_looks::Host for Data {
+    fn set_item_icon(&mut self, item: u32, icon: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("item-looks", "content.define")?;
+        if let Some(path) = &icon {
+            crate::phase2a::validate_asset_path(path, crate::phase2c::ICON_ASSET_EXTS, false, "icon").map_err(invalid_arg)?;
+        }
+        let item = self.own_runtime_form(item, "item")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetItemIcon { owner: owner.clone(), item, icon });
+        Ok(())
+    }
+
+    fn set_held_shown(&mut self, actor: u32, weapon: u32, shown: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("item-looks", "content.define")?;
+        if actor != 0x14 {
+            self.permit("game.write")?;
+        }
+        crate::phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let weapon = self.own_runtime_form(weapon, "weapon")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldShown { owner: owner.clone(), actor, weapon, shown });
+        Ok(())
     }
 }
 

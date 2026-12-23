@@ -686,7 +686,12 @@ export type DialogueResponse = {
 }
 
 declare content: {
-    define_weapon: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Held, holstered, drawn and dropped as `clone_from`; `model` puts the mod's own .nif or .glb
+    -- in its place. `icon` (api 0.4) is the menu picture, an assets/*.png or *.dds.
+    define_weapon: (spec: { key: string, name: string, clone_from: FormId?, model: string?, icon: string?, [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Draws or hides the model of the mod's own weapon on one actor (api 0.4, this machine only).
+    -- Shown again when the actor takes another weapon or the mod ends.
+    set_held_shown: (actor: FormId, weapon: FormId, shown: boolean) -> (boolean?, HostError?),
     define_ammo: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_armor: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_consumable: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),

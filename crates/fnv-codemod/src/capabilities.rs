@@ -151,7 +151,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "content.define",
         "Add items, actors and world objects",
-        &["content", "quests-world", "rpg-economy", "status-effects"],
+        &["content", "quests-world", "rpg-economy", "status-effects", "item-looks"],
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
@@ -403,6 +403,7 @@ const V04_GATED: &[&str] = &[
     "events-v04",
     "balance-game",
     "coop-players",
+    "item-looks",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -515,7 +516,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "events-v02" => Some("events"),
         "hud-overlay" => Some("ui.overlay"),
         "combat-pipeline" => Some("combat.write"),
-        "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
+        "content" | "quests-world" | "rpg-economy" | "status-effects" | "item-looks" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
         "dialogue-audio" => Some("dialogue.write"),
         "rig-collision" => Some("world.collide"),

@@ -972,6 +972,20 @@ interface coop-players {
     friendly-fire-on: func() -> result<bool, error>;
 }
 
+interface item-looks {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// The menu picture of one of this mod's own items, as an `assets/*.png` or
+    /// `assets/*.dds` of its package; none gives it the picture of what it was cloned from.
+    /// A file that cannot be read leaves that picture, with one line in the log.
+    set-item-icon: func(item: u32, icon: option<string>) -> result<_, error>;
+    /// Draw or hide the model of one of this mod's own weapons in one actor's hand and
+    /// holster, on this machine. Hidden, the actor still holds it. It is shown again when
+    /// the actor takes another weapon or the mod ends. Actors other than the player need
+    /// `game.write`.
+    set-held-shown: func(actor: u32, weapon: u32, shown: bool) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -993,6 +1007,7 @@ world code-mod-host-v04 {
     import events-v04;
     import balance-game;
     import coop-players;
+    import item-looks;
 }
 
 world code-mod-v04 {
@@ -1016,6 +1031,7 @@ world code-mod-v04 {
     import events-v04;
     import balance-game;
     import coop-players;
+    import item-looks;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on
