@@ -94,6 +94,7 @@ struct Inner {
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
     debug_shown: bool,
+    draw_clock: Option<f64>,
 }
 
 /// Thread-safe engine bridge for API 0.4 (`pose-control`, `movement-control`,
@@ -228,6 +229,12 @@ impl Phase4aBridge {
     /// Publish the share of the motion budget a mod's calls took this frame.
     pub fn set_motion_load(&self, mod_id: &str, load: f32) {
         self.lock().loads.insert(mod_id.to_owned(), load);
+    }
+
+    /// Publish the time this frame is drawn at, in movement steps
+    /// ([`crate::tick_interp::TickClock::render_time`]), for `motion-types.draw-clock`.
+    pub fn set_draw_clock(&self, steps: f64) {
+        self.lock().draw_clock = Some(steps);
     }
 
     /// Whether mods' `motion-debug` shapes are drawn: the game runs with
@@ -503,6 +510,10 @@ impl Phase4aHost for Phase4aBridge {
 
     fn motion_load(&self, mod_id: &str) -> Option<f32> {
         self.lock().loads.get(mod_id).copied()
+    }
+
+    fn draw_clock(&self) -> Option<f64> {
+        self.lock().draw_clock
     }
 
     fn debug_shown(&self) -> Option<bool> {
@@ -2372,6 +2383,9 @@ mod tests {
         let bridge = Phase4aBridge::default();
         assert_eq!(bridge.motion_load("m"), None);
         bridge.set_motion_load("m", frame.load("m"));
+        assert_eq!(bridge.draw_clock(), None, "no frame yet");
+        bridge.set_draw_clock(12.25);
+        assert_eq!(bridge.draw_clock(), Some(12.25));
         assert_eq!(bridge.motion_load("m"), Some(0.75));
         assert_eq!(bridge.motion_load("other"), None);
     }

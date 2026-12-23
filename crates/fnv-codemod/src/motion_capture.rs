@@ -38,6 +38,7 @@ pub enum Answer {
     RigBalance(Option<RigBalance>),
     MotionLoad(Option<f32>),
     DebugShown(Option<bool>),
+    DrawClock(Option<f64>),
 }
 
 /// What a captured call sent.
@@ -268,6 +269,18 @@ impl Phase4aHost for TapeHost {
         )
     }
 
+    fn draw_clock(&self) -> Option<f64> {
+        self.answer(
+            || self.inner.draw_clock(),
+            Answer::DrawClock,
+            |a| match a {
+                Answer::DrawClock(v) => Some(v),
+                _ => None,
+            },
+            || None,
+        )
+    }
+
     fn debug_shown(&self) -> Option<bool> {
         self.answer(
             || self.inner.debug_shown(),
@@ -350,6 +363,9 @@ mod tests {
         fn motion_load(&self, _mod_id: &str) -> Option<f32> {
             Some(0.25)
         }
+        fn draw_clock(&self) -> Option<f64> {
+            Some(41.5)
+        }
         fn debug_shown(&self) -> Option<bool> {
             Some(true)
         }
@@ -362,12 +378,14 @@ mod tests {
         tape.begin_recording();
         let shown = tape.debug_shown();
         let load = tape.motion_load("m");
+        let clock = tape.draw_clock();
         let answers = tape.end_recording();
-        assert_eq!(answers, vec![Answer::DebugShown(shown), Answer::MotionLoad(load)]);
+        assert_eq!(answers, vec![Answer::DebugShown(shown), Answer::MotionLoad(load), Answer::DrawClock(clock)]);
         tape.begin_replay(answers);
         assert_eq!(tape.debug_shown(), Some(true));
         // Asked in another order than taped: no answer, counted.
         assert_eq!(tape.rig_info(7), None);
+        assert_eq!(tape.draw_clock(), clock, "the next one still answers");
         assert_eq!(tape.end_replay(), (1, 0));
     }
 
