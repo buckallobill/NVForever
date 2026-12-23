@@ -8594,6 +8594,7 @@ mod tests {
         app.add_plugins(bevy::state::app::StatesPlugin)
             .insert_state(PlayState::Playing)
             .add_plugins(CodemodRidePlugin)
+            .init_resource::<Time<Fixed>>()
             .init_resource::<PlayerSeat>()
             .init_resource::<PlayerControl>()
             .init_resource::<PhysState>()
@@ -10180,6 +10181,7 @@ mod tests {
         app.add_plugins(bevy::state::app::StatesPlugin)
             .insert_state(PlayState::Playing)
             .add_plugins(CodemodRidePlugin)
+            .init_resource::<Time<Fixed>>()
             .add_systems(
                 Update,
                 crate::control::read_controls
