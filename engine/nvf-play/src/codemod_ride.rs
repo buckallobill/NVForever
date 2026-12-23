@@ -173,6 +173,19 @@ pub fn pillion_world_pos_bevy(
 #[derive(Component, Clone, Debug)]
 pub struct VehicleAssetName(pub String);
 
+/// How far beside the bike its rider is put down, game units, for a model that names it ([`get_off_side`]).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct RideGetOff(pub f32);
+
+/// The distance without one [design].
+const GET_OFF_SIDE: f32 = 100.0;
+
+/// A bike model's own get-off distance, game units: a node named `get_off:<metres>`, 0.5 to 3 m.
+pub fn get_off_side<'a>(mut names: impl Iterator<Item = &'a str>) -> Option<f32> {
+    let metres: f32 = names.find_map(|n| n.strip_prefix("get_off:"))?.trim().parse().ok()?;
+    (0.5..=3.0).contains(&metres).then_some(metres * 70.0)
+}
+
 /// Attached only to mesh-instance roots whose glTF declared a rider marker.
 #[derive(Component)]
 pub struct RideMesh {
@@ -6256,6 +6269,7 @@ struct Rider<'w, 's> {
     locks: Option<Res<'w, ControlLocks>>,
     fell: Option<ResMut<'w, Messages<Fell>>>,
     ease: Option<ResMut<'w, crate::view_ease::ViewEase>>,
+    get_off: Query<'w, 's, &'static RideGetOff>,
 }
 
 /// Seconds the view takes from the player on foot to the ride and back.
@@ -6291,6 +6305,7 @@ impl Rider<'_, '_> {
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
         let (root, yaw) = (m.root, m.yaw);
+        let side = self.get_off.get(root).map_or(GET_OFF_SIDE, |g| g.0);
         self.ease_seat();
         ride.parked.insert(
             root,
@@ -6356,8 +6371,8 @@ impl Rider<'_, '_> {
                 phys,
                 m.pos.to_array(),
                 rot.to_array(),
-                [-100.0, 0.0, 24.0],
-            ); // [design] side clearance
+                [-side, 0.0, 24.0],
+            );
             place_dismounted_player(phys, player, spot);
         }
     }
@@ -11963,4 +11978,14 @@ mod tests {
         assert_eq!(air_steer_from_stick(-1.0, 0.0), -1.0);
     }
 
+}
+
+#[cfg(test)]
+#[test]
+fn a_bike_model_may_name_how_far_beside_it_the_rider_gets_off() {
+    assert_eq!(get_off_side(["rider", "get_off:1.0"].into_iter()), Some(70.0));
+    assert_eq!(get_off_side(["rider", "peg_l"].into_iter()), None);
+    assert_eq!(get_off_side(["get_off:near"].into_iter()), None);
+    assert_eq!(get_off_side(["get_off:40"].into_iter()), None);
+    assert!((GET_OFF_SIDE / 70.0 - 1.43).abs() < 0.01);
 }

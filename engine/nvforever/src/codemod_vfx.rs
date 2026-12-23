@@ -1161,6 +1161,9 @@ pub fn drive_vfx(
                                 ) {
                                     Ok((root, named)) => {
                                         if let Some(&(rider, _)) = named.get("rider") {
+                                            if let Some(side) = nvf_play::codemod_ride::get_off_side(named.keys().map(String::as_str)) {
+                                                commands.entity(root).insert(nvf_play::codemod_ride::RideGetOff(side));
+                                            }
                                             crate::vehicle_passengers::motion::install(&mut commands, root, &named);
                                             if let Some(clip) = crate::player_body::ride::BasePose::load(bridge, &owner.mod_id) {
                                                 commands.entity(root).insert(clip);
