@@ -509,11 +509,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     let me = link.id();
     let host = link.is_host();
-    // This player as the others see it: its character, unless it set a Username.
-    let character = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.player.name.as_deref()).unwrap_or_default();
-    let custom = nvf_coop::prefs::username_set();
-    let own = super::overhead_name(custom.as_deref(), character, coop.name == crate::split::P2_NAME);
-    let names = coop.table_names(me, own);
+    let names = coop.table_names(me, &coop.own_name(script.as_deref()));
     let on = me.is_some();
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
     let mut chat_peers: Vec<u8> = if host && chat {

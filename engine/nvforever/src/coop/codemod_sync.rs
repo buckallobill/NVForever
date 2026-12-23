@@ -75,25 +75,7 @@ pub(super) fn pump(
         })
         .unwrap_or_default();
 
-    let mut peers = Vec::with_capacity(coop.peers.len() + 1);
-    peers.push(PeerInfo {
-        peer_id: local_peer_id,
-        name: coop.name.clone(),
-        is_host,
-        ping_ms: 0,
-    });
-    for (&pid, peer) in &coop.peers {
-        let pid_u32 = u32::from(pid);
-        if pid_u32 == local_peer_id {
-            continue;
-        }
-        peers.push(PeerInfo {
-            peer_id: pid_u32,
-            name: peer.name.clone(),
-            is_host: pid == 0,
-            ping_ms: rtts.get(&pid).copied().unwrap_or(0),
-        });
-    }
+    let peers = lobby_peers(&coop, local_peer_id, is_host, coop.own_name(script.as_deref()), &rtts);
 
     bridge.update_lobby_meta(true, is_host, local_peer_id, peers.clone());
 
@@ -204,5 +186,44 @@ fn dispatch_events(
     };
     for event in events {
         nvf_play::codemods::dispatch_event_v03(rt, sim, event.clone());
+    }
+}
+
+/// The players code mods are told of, this game's first. Each is named as the others see
+/// it, so players who left the Username empty are told apart.
+fn lobby_peers(coop: &Coop, local_peer_id: u32, is_host: bool, own: String, rtts: &HashMap<u8, u32>) -> Vec<PeerInfo> {
+    let mut peers = Vec::with_capacity(coop.peers.len() + 1);
+    peers.push(PeerInfo {
+        peer_id: local_peer_id,
+        name: own,
+        is_host,
+        ping_ms: 0,
+    });
+    for (&pid, peer) in &coop.peers {
+        let pid_u32 = u32::from(pid);
+        if pid_u32 == local_peer_id {
+            continue;
+        }
+        peers.push(PeerInfo {
+            peer_id: pid_u32,
+            name: peer.shown_name(pid),
+            is_host: pid == 0,
+            ping_ms: rtts.get(&pid).copied().unwrap_or(0),
+        });
+    }
+    peers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_mods_hear_players_without_a_username_by_their_characters() {
+        let mut coop = Coop::new("Courier".into());
+        coop.peers.insert(1, Peer { name: "Courier".into(), character: Some("Field Scout".into()), ..Default::default() });
+        let peers = lobby_peers(&coop, 0, true, "Ranger".into(), &HashMap::new());
+        let names: Vec<&str> = peers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Ranger", "Field Scout"]);
     }
 }

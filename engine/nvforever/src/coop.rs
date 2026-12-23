@@ -578,10 +578,18 @@ impl Coop {
         (name, note)
     }
 
+    /// This player's name as the others see it: its character, unless it set a Username
+    /// (what its look is sent with); the join name when it has neither.
+    fn own_name(&self, script: Option<&nvf_play::script::ScriptState>) -> String {
+        let character = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.player.name.as_deref()).unwrap_or_default();
+        let custom = nvf_coop::prefs::username_set();
+        let name = overhead_name(custom.as_deref(), character, self.name == crate::split::P2_NAME);
+        if name.is_empty() { self.name.clone() } else { name.to_owned() }
+    }
+
     /// The names the social tables and the chat show: every other player's, and this
-    /// player's (`me`: its id) as the others see it (`own`, what its look is sent with).
+    /// player's (`me`: its id) as the others see it (`own`, [`Coop::own_name`]).
     fn table_names(&self, me: Option<u8>, own: &str) -> std::collections::HashMap<u8, String> {
-        let own = if own.is_empty() { self.name.as_str() } else { own };
         self.peers.iter().map(|(&id, p)| (id, p.shown_name(id))).chain(me.map(|id| (id, own.to_owned()))).collect()
     }
 
@@ -5691,7 +5699,7 @@ mod tests {
         c.peers.insert(1, courier("Field Scout"));
         let names = c.table_names(Some(0), "Ranger");
         assert_eq!((names.len(), names[&0].as_str(), names[&1].as_str()), (2, "Ranger", "Field Scout"));
-        assert_eq!(c.table_names(Some(0), "")[&0], "Courier", "no character: the join name");
+        assert_eq!(c.own_name(None), "Courier", "no character: the join name");
     }
 
     /// An empty Username joins as "Courier" (#7301): messages about a player name its character.
