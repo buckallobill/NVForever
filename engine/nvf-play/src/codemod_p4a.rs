@@ -295,6 +295,12 @@ impl Phase4aBridge {
         inner.as_written.iter().filter(|c| inner.pose.contains_key(*c)).cloned().collect()
     }
 
+    /// Whether a pose claim on `actor` is drawn as written.
+    pub fn actor_drawn_as_written(&self, actor: u32) -> bool {
+        let inner = self.lock();
+        inner.as_written.iter().any(|c| inner.pose.get(c).is_some_and(|&(a, _)| a == actor))
+    }
+
     /// Movement claims in (mod, generation, token) order.
     pub fn movement_claims(&self) -> Vec<MovementClaimInfo> {
         self.lock()
