@@ -20,7 +20,7 @@ Each mod can make eight rigs solid. A set takes 1–16 shapes and up to 32 nonze
 
 ## The box every spawned rig has
 
-A rig gets one upright box, sized from the model at rest (bind pose for skinned parts) times the rig's scale, and turned with the rig's heading; a tilt only widens it. It is a target only: shots and V.A.T.S. hit it and NPCs walk round it, but it stops no body, sweep or overlap and makes no contacts, and rays that skip actors' hit volumes (camera, floor, room) pass it. A mod that wants the rig solid gives it shapes of its own. A ray from inside the box does not meet it, and while a character or living actor is in it no ray does, so it cannot shield a rider from shots. A model with no vertices gets 48 by 48 by 128 units times its scale, the scale held between 0.25 and 4. The same size decides a mounted rig's use range.
+A rig gets one upright box, sized from the model at rest (bind pose for skinned parts) times the rig's scale, and turned with the rig's heading; a tilt only widens it. It is a target for weapon fire only: shots and swings stop on it and NPCs walk round it, but it stops no body, sweep or overlap, makes no contacts, and every other ray (activation, prompts, sight, camera, a mod's probes) passes it. A mod that wants the rig solid gives it shapes of its own. A shot from inside the box does not meet it, and while a character or living actor is in it none does, so it cannot shield a rider. A model with no vertices gets 48 by 48 by 128 units times its scale, the scale held between 0.25 and 4. The same size decides a mounted rig's use range.
 
 ## Sizes of the shapes a mod sets
 

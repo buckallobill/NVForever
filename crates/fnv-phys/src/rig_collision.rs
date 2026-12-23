@@ -46,15 +46,15 @@ pub(crate) fn blocks(rigs: &[Live], data: u128, actor: u32) -> Option<bool> {
 }
 
 impl PhysWorld {
-    /// The box round a mod rig: what shots and V.A.T.S. hit. Upright, turned `yaw`
-    /// radians about +Z at `origin`, with `center` in that turned frame. Made on the first
-    /// call and moved after that; NPCs walk round it.
+    /// The box round a mod rig: what weapon fire stops on. Upright, turned `yaw` radians
+    /// about +Z at `origin`, with `center` in that turned frame. Made on the first call and
+    /// moved after that; NPCs walk round it.
     ///
-    /// It is a target only: no body, sweep or overlap meets it, and it counts as an
-    /// actor's hit volume, so rays that skip those (camera, floor, room) pass it. A mod
-    /// that wants the rig solid gives it shapes of its own ([`Self::sync_rig_colliders`]).
-    /// A ray from inside it does not meet it, nor does any ray while someone is in it
-    /// (a rider), so it cannot shield them.
+    /// It is a target only: no body, sweep or overlap meets it, and only rays that ask to
+    /// ([`crate::Queries::meeting_rig_boxes`]) do, so it hides nothing from activation,
+    /// prompts, sight, the camera or a mod's probes. A mod that wants the rig solid gives
+    /// it shapes of its own ([`Self::sync_rig_colliders`]). A shot from inside it does not
+    /// meet it, nor does any while someone is in it (a rider), so it cannot shield them.
     pub fn set_rig_box(&mut self, id: u32, origin: [f32; 3], yaw: f32, center: [f32; 3], half: [f32; 3]) -> bool {
         if !origin.iter().chain(&center).all(|v| v.is_finite())
             || !half.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -318,7 +318,7 @@ mod tests {
         }
     }
     fn hit(w: &mut PhysWorld, from: [f32; 3], dir: [f32; 3]) -> bool {
-        w.queries().ray(from, dir, 1000., &Default::default()).is_some()
+        w.queries().meeting_rig_boxes().ray(from, dir, 1000., &Default::default()).is_some()
     }
 
     #[test]
@@ -380,20 +380,18 @@ mod tests {
     fn a_rig_box_is_shot_but_never_in_the_way() {
         let mut w = still();
         assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
-        // Sweeps, overlaps and the rays that skip actors' hit volumes pass it.
+        // Sweeps, overlaps and every ray but weapon fire pass it, such as a prompt's line
+        // of sight to a point inside it.
         let ball = Shape::Sphere { radius: 20. };
         let at = |translation| Iso { translation, ..Iso::IDENTITY };
         let any = Default::default();
         let q = w.queries();
         assert!(q.sweep(&ball, &at([-200., 0., 50.]), [400., 0., 0.], &any).unwrap().is_none());
         assert!(q.overlap(&ball, &at([0., 0., 50.]), &any).unwrap().is_empty());
-        let camera = crate::Filter { exclude_layers: crate::layers::actor_volumes(), ..Default::default() };
-        let world = crate::Filter { no_actors: true, ..Default::default() };
-        for skips in [&camera, &world] {
-            assert!(q.ray([500., 0., 50.], [-1., 0., 0.], 1000., skips).is_none());
-        }
-        let shot = q.ray([500., 0., 50.], [-1., 0., 0.], 1000., &any).map(|h| h.owner.key());
-        assert_eq!(shot, Some(crate::Key::Ref(42)));
+        assert!(q.ray([95., 0., 108.], [-95., 0., -28.], 99., &any).is_none());
+        assert!(q.ray_all([500., 0., 50.], [-1., 0., 0.], 1000., &any).is_empty());
+        let shot = w.queries().meeting_rig_boxes().ray([500., 0., 50.], [-1., 0., 0.], 1000., &any);
+        assert_eq!(shot.map(|h| h.owner.key()), Some(crate::Key::Ref(42)));
         // A body walking at its middle goes straight through.
         let mut c = w.add_character(0x14, Default::default(), [-150., 0., 0.]);
         walk(&mut w, &mut c, [200., 0.], 90);
@@ -437,7 +435,7 @@ mod tests {
         assert!(hit(&mut w, [500., 0., 50.], [-1., 0., 0.]));
         w.add_character(0x14, Default::default(), [0., 0., 60.]);
         w.step();
-        let shot = w.queries().ray([500., 0., 120.], [-1., 0., 0.], 1000., &Default::default());
+        let shot = w.queries().meeting_rig_boxes().ray([500., 0., 120.], [-1., 0., 0.], 1000., &Default::default());
         assert_eq!(shot.map(|h| h.owner), Some(crate::world::Owner::Character { id: 0x14 }));
     }
 
