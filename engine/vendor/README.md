@@ -309,6 +309,12 @@ uniform-buffer lookups without panicking.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
+The vertex at rest for code-mod looks ([design]): with the def `NVF_REST_POSE`,
+`src/render/forward_io.wesl` `VertexOutput` has two outputs more (locations 8 and 9) and
+`src/render/mesh.wesl` puts the vertex's position and normal there as they are in the mesh,
+before bones and morphs. Only nvforever `surface_draw` sets the def; without it both files
+compose to what they were.
+
 Motion-vector prepass work ([design, #4934]): `src/prepass/mod.rs` updates
 previous mesh transforms only while an active 3D or shadow view uses
 `MotionVectorPrepass`. It backfills on activation and visits changed transforms

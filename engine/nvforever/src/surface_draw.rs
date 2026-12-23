@@ -1,0 +1,635 @@
+//! Draws the `surface` state of code-mod models (rigs, mesh instances, vehicles): a look on top
+//! of the file's own materials, what was wiped off it, and marks.
+//!
+//! The state is `nvf_play::surface`'s. Here a part with a look gets a second material beside its
+//! own ([`material::SurfaceMaterial`]) which the render world takes instead ([`prefer_looks`]).
+//! Its own stays on it untouched: whatever else changes that one (paint, lamps, a mod's effects)
+//! goes on as before and the look follows, and when the look goes the part is as it was. A model
+//! without a state is never visited, and until a mod makes one nothing here runs.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+use bevy::camera::visibility::{NoFrustumCulling, VisibilityRange};
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy::pbr::{late_sweep_material_instances, MaterialExtractionSystems, MeshPipelineViewLayouts, RenderMaterialInstance, RenderMaterialInstances};
+use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::render::renderer::RenderDevice;
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+use nvf_play::codemod_p2a::fnv_codemod::surface::{Mark, Material as Look, SpaceHit, SpaceRequest, SurfaceState, GRID};
+use nvf_play::codemod_p2a::Phase2aBridge;
+use nvf_play::space::to_bevy;
+use nvf_play::surface::SurfaceBridge;
+
+use crate::codemod_anim_ik::AnimIkRuntime;
+use crate::codemod_gltf::{is_dynamic_lens_material, GltfMaterialName};
+use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial, CodemodPbrUniform};
+use crate::codemod_vehicles::CodemodVehiclesRenderState;
+use crate::codemod_vfx::CodemodVfxState;
+use crate::sun_visibility::{fullest_view_key, view_counts, StageCounts};
+use crate::vehicle_paint::VehicleOwnerMod;
+
+mod marks;
+mod material;
+mod pictures;
+pub(crate) mod rest;
+
+use marks::MarkMaterial;
+use material::{SurfaceExt, SurfaceMaterial};
+use pictures::{Got, Picture, Pictures};
+use rest::{ModelRoot, RestFromMesh, Vertices};
+
+/// How far from the asked point a surface may be: 10 cm in game units.
+const REACH: f32 = 7.0;
+/// A mark stands this far off its surface: 1.5 mm in game units.
+const LIFT: f32 = 0.105;
+/// Marks are not drawn past this: 25 m in game units, where a bullet hole is two pixels.
+const MARK_RANGE: f32 = 1750.0;
+/// Marks drawn at once, the nearest objects' first.
+const MARKS_DRAWN: usize = 400;
+
+pub(crate) struct SurfaceDrawPlugin;
+
+impl Plugin for SurfaceDrawPlugin {
+    fn build(&self, app: &mut App) {
+        let room = Room::default();
+        app.add_plugins((material::plugin, marks::plugin)).init_resource::<SurfaceDraw>().insert_resource(room.clone()).add_systems(
+            Update,
+            (sync, limit_marks)
+                .chain()
+                .run_if(|bridge: Option<Res<SurfaceBridge>>| bridge.is_some_and(|b| b.active()))
+                .after(crate::vehicle_paint::sync_vehicle_paint)
+                .after(crate::vehicle_dents::sync_vehicle_dents)
+                .after(crate::codemod_vehicles::drive_vehicles)
+                .after(crate::codemod_vfx::drive_vfx)
+                .after(nvf_play::PlaySet::Sync),
+        );
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+        render_app
+            .insert_resource(room)
+            .add_systems(ExtractSchedule, prefer_looks.after(MaterialExtractionSystems).before(late_sweep_material_instances))
+            .add_systems(Render, measure_room.run_if(|room: Res<Room>| room.get() == Room::ASKED).in_set(RenderSystems::PrepareResources));
+    }
+}
+
+/// Whether the look material fits this graphics card. Its shader reads up to five pictures more
+/// than a part's own; a card that cannot bind them all keeps every model's own look.
+#[derive(Resource, Clone, Default)]
+struct Room(Arc<AtomicU8>);
+
+impl Room {
+    const ASKED: u8 = 1;
+    const FITS: u8 = 2;
+    const TOO_SMALL: u8 = 3;
+
+    fn get(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, to: u8) {
+        self.0.store(to, Ordering::Relaxed);
+    }
+}
+
+/// The look material's own bindings, outside binding arrays.
+fn look_counts(device: &RenderDevice) -> StageCounts {
+    StageCounts::of(&SurfaceMaterial::bind_group_layout_entries(device, true))
+}
+
+fn measure_room(room: Res<Room>, device: Res<RenderDevice>, layouts: Option<Res<MeshPipelineViewLayouts>>) {
+    let Some(layouts) = layouts else { return };
+    let limits = device.limits();
+    // One uniform buffer more is the mesh's, where it is not a storage buffer.
+    let need = view_counts(&layouts, fullest_view_key()).plus(look_counts(&device)).plus(StageCounts { uniforms: 1, ..default() });
+    let fits = need.textures <= limits.max_sampled_textures_per_shader_stage
+        && need.samplers <= limits.max_samplers_per_shader_stage
+        && need.uniforms <= limits.max_uniform_buffers_per_shader_stage;
+    let line = format!(
+        "surface: a look needs {} textures, {} samplers and {} uniform buffers at most, this card binds {}, {} and {}",
+        need.textures, need.samplers, need.uniforms, limits.max_sampled_textures_per_shader_stage, limits.max_samplers_per_shader_stage, limits.max_uniform_buffers_per_shader_stage
+    );
+    if fits {
+        info!("{line}");
+    } else {
+        warn!("{line}: models keep their own look");
+    }
+    room.set(if fits { Room::FITS } else { Room::TOO_SMALL });
+}
+
+/// A part with a look carries both materials; the look is the one drawn, whichever of the two
+/// was extracted last.
+fn prefer_looks(mut instances: ResMut<RenderMaterialInstances>, looks: Extract<Query<(Entity, &ViewVisibility, &MeshMaterial3d<SurfaceMaterial>)>>) {
+    let last_change_tick = instances.current_change_tick;
+    for (entity, visible, material) in &looks {
+        if visible.get() {
+            instances.instances.insert(entity.into(), RenderMaterialInstance { asset_id: material.id().untyped(), last_change_tick });
+        }
+    }
+}
+
+/// The material a part has of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Own {
+    Standard(AssetId<StandardMaterial>),
+    Pbr(AssetId<CodemodPbrMaterial>),
+}
+
+struct Dressed {
+    entity: Entity,
+    own: Own,
+    material: Handle<SurfaceMaterial>,
+}
+
+struct Object {
+    state: Arc<SurfaceState>,
+    root: Option<Entity>,
+    look_due: bool,
+    marks_due: bool,
+    dressed: Vec<Dressed>,
+    wipe: Option<Handle<Image>>,
+    marks: Vec<Entity>,
+    /// The meshes the marks were cut from: a dent swaps one.
+    marked: Vec<(Entity, AssetId<Mesh>)>,
+}
+
+impl Object {
+    fn new(state: Arc<SurfaceState>) -> Self {
+        Self { state, root: None, look_due: true, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new() }
+    }
+
+    fn local_wipe(&self) -> bool {
+        self.state.wipe.as_ref().is_some_and(|w| w.local.is_some())
+    }
+}
+
+#[derive(Resource, Default)]
+struct SurfaceDraw {
+    objects: BTreeMap<HandleToken, Object>,
+    pictures: Pictures,
+    blank: Option<Handle<Image>>,
+    sheets: BTreeMap<pictures::PictureKey, Handle<MarkMaterial>>,
+    reloads: BTreeMap<String, u64>,
+}
+
+/// Where the drawn models are.
+#[derive(SystemParam)]
+struct Models<'w, 's> {
+    rigs: Option<Res<'w, AnimIkRuntime>>,
+    meshes: Option<Res<'w, CodemodVfxState>>,
+    vehicles: Option<Res<'w, CodemodVehiclesRenderState>>,
+    owners: Query<'w, 's, &'static VehicleOwnerMod>,
+    children: Query<'w, 's, (Option<&'static Children>, Has<RestFromMesh>, Has<ModelRoot>)>,
+}
+
+impl Models<'_, '_> {
+    /// The drawn model behind a handle, and its mod.
+    fn find(&self, token: HandleToken) -> Option<(Entity, String)> {
+        if let Some((key, rig)) = self.rigs.as_ref().and_then(|r| r.rigs.iter().find(|((_, t), _)| *t == token)) {
+            return Some((rig.root, key.0.mod_id.to_string()));
+        }
+        if let Some((owner, root)) = self.meshes.as_ref().and_then(|m| m.mesh_by_token(token)) {
+            return Some((root, owner.mod_id.to_string()));
+        }
+        let root = self.vehicles.as_ref()?.get_rendered(token)?.root;
+        Some((root, self.owners.get(root).ok()?.0.clone()))
+    }
+
+    /// The parts of a model, not those of another model on it.
+    fn parts(&self, root: Entity) -> Vec<Entity> {
+        let (mut open, mut out) = (vec![root], Vec::new());
+        while let Some(entity) = open.pop() {
+            let Ok((children, part, model)) = self.children.get(entity) else { continue };
+            if model && entity != root {
+                continue;
+            }
+            if part {
+                out.push(entity);
+            }
+            open.extend(children.into_iter().flatten());
+        }
+        out
+    }
+}
+
+type PartData = (
+    &'static RestFromMesh,
+    &'static Mesh3d,
+    Option<&'static GltfMaterialName>,
+    Option<&'static mut MeshMaterial3d<StandardMaterial>>,
+    Option<&'static mut MeshMaterial3d<CodemodPbrMaterial>>,
+    Option<&'static SkinnedMesh>,
+);
+
+fn own_of(standard: Option<&MeshMaterial3d<StandardMaterial>>, pbr: Option<&MeshMaterial3d<CodemodPbrMaterial>>) -> Option<Own> {
+    pbr.map(|h| Own::Pbr(h.id())).or_else(|| standard.map(|h| Own::Standard(h.id())))
+}
+
+#[derive(SystemParam)]
+struct Stores<'w, 's> {
+    standard: ResMut<'w, Assets<StandardMaterial>>,
+    pbr: ResMut<'w, Assets<CodemodPbrMaterial>>,
+    looks: ResMut<'w, Assets<SurfaceMaterial>>,
+    marks: ResMut<'w, Assets<MarkMaterial>>,
+    meshes: ResMut<'w, Assets<Mesh>>,
+    images: ResMut<'w, Assets<Image>>,
+    binds: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+    parts: Query<'w, 's, PartData>,
+    places: Query<'w, 's, &'static GlobalTransform>,
+    transforms: Query<'w, 's, &'static Transform>,
+    standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
+    pbr_events: MessageReader<'w, 's, AssetEvent<CodemodPbrMaterial>>,
+}
+
+impl Stores<'_, '_> {
+    /// The parts' own materials that something else changed since last frame.
+    fn touched(&mut self) -> HashSet<Own> {
+        let standard = self.standard_events.read().filter_map(|e| if let AssetEvent::Modified { id } = e { Some(Own::Standard(*id)) } else { None });
+        let pbr = self.pbr_events.read().filter_map(|e| if let AssetEvent::Modified { id } = e { Some(Own::Pbr(*id)) } else { None });
+        standard.chain(pbr).collect()
+    }
+
+    fn own(&self, entity: Entity) -> Option<Own> {
+        let (_, _, _, standard, pbr, _) = self.parts.get(entity).ok()?;
+        own_of(standard, pbr)
+    }
+
+    /// What a look is laid over.
+    fn under(&self, own: Own) -> Option<(StandardMaterial, CodemodPbrUniform, Option<Handle<Image>>)> {
+        Some(match own {
+            Own::Standard(id) => (self.standard.get(id)?.clone(), CodemodPbrUniform::default(), None),
+            Own::Pbr(id) => {
+                let m = self.pbr.get(id)?;
+                (m.base.clone(), m.extension.params, m.extension.paint_kw.clone())
+            }
+        })
+    }
+
+    /// Give a part its own material back.
+    fn undress(&mut self, commands: &mut Commands, entity: Entity) {
+        commands.entity(entity).try_remove::<MeshMaterial3d<SurfaceMaterial>>();
+        // The render world forgot it: tell it again.
+        if let Ok((_, _, _, standard, pbr, _)) = self.parts.get_mut(entity) {
+            if let Some(mut m) = standard {
+                m.set_changed();
+            }
+            if let Some(mut m) = pbr {
+                m.set_changed();
+            }
+        }
+    }
+}
+
+/// The pictures of one look, once all are there.
+#[derive(Default)]
+struct LookPictures {
+    color_map: Option<Handle<Image>>,
+    masks: Option<Handle<Image>>,
+    tiles: Option<Handle<Image>>,
+    tile_normals: Option<Handle<Image>>,
+}
+
+/// Fetches a look's pictures. `None` while one is on its way. A picture that cannot be had takes
+/// what needs it out of `look`: its masks all the layers, its colour map or tiles only themselves.
+fn fetch(look: &mut Look, mut get: impl FnMut(Picture) -> Got) -> Option<LookPictures> {
+    let mut out = LookPictures::default();
+    let mut waiting = false;
+    let mut ask = |what: Picture| match get(what) {
+        Got::Ready(image) => Ok(Some(image)),
+        Got::Waiting => {
+            waiting = true;
+            Ok(None)
+        }
+        Got::Failed => Err(()),
+    };
+    if let Some(path) = look.color_map.clone() {
+        match ask(Picture::Color(path)) {
+            Ok(image) => out.color_map = image,
+            Err(()) => look.color_map = None,
+        }
+    }
+    match material::mask_slots(look).map(|slots| slots.into_iter().map(|(path, _)| path.to_owned()).collect::<Vec<_>>()) {
+        Some(paths) if paths.is_empty() => {}
+        Some(paths) => match ask(Picture::Masks(paths)) {
+            Ok(image) => out.masks = image,
+            Err(()) => look.layers.clear(),
+        },
+        None => {
+            warn_once!("surface: a look's mask pictures on two texture layouts need more than {} slots: drawn without layers", material::SLOTS);
+            look.layers.clear();
+        }
+    }
+    let tiles: Vec<_> = look.layers.iter().filter_map(|l| l.tile.clone()).collect();
+    if !tiles.is_empty() {
+        let colors = ask(Picture::Tiles(tiles.iter().map(|t| (t.color.clone(), t.roughness.clone())).collect()));
+        let normals = if tiles.iter().any(|t| t.normal.is_some()) { ask(Picture::TileNormals(tiles.iter().map(|t| t.normal.clone()).collect())) } else { Ok(None) };
+        match (colors, normals) {
+            (Ok(colors), Ok(normals)) => (out.tiles, out.tile_normals) = (colors, normals),
+            _ => look.layers.iter_mut().for_each(|l| l.tile = None),
+        }
+    }
+    (!waiting).then_some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync(
+    bridge: Res<SurfaceBridge>,
+    files: Option<Res<Phase2aBridge>>,
+    cache: Option<Res<CodemodAssetCache>>,
+    room: Res<Room>,
+    time: Res<Time<Real>>,
+    mut draw: ResMut<SurfaceDraw>,
+    mut commands: Commands,
+    models: Models,
+    mut stores: Stores,
+) {
+    let draw = &mut *draw;
+    let (Some(files), Some(cache)) = (files, cache) else { return };
+    let now = time.elapsed_secs();
+    if room.get() == 0 {
+        room.set(Room::ASKED);
+    }
+    for change in bridge.take_changes() {
+        let state = if change.dirty.gone { None } else { bridge.state(change.token) };
+        let Some(state) = state else {
+            if let Some(object) = draw.objects.remove(&change.token) {
+                clear(&mut commands, &mut stores, object);
+            }
+            continue;
+        };
+        let object = draw.objects.entry(change.token).or_insert_with(|| Object::new(state.clone()));
+        let was_local = object.local_wipe();
+        object.state = state;
+        object.look_due |= change.dirty.look || change.dirty.strengths;
+        object.marks_due |= change.dirty.marks;
+        if change.dirty.wipe.is_some() {
+            if was_local && object.local_wipe() && object.wipe.is_some() {
+                if let (Some(image), Some(local)) = (&object.wipe, object.state.wipe.as_ref().and_then(|w| w.local.as_ref())) {
+                    if let Err(e) = stores.images.insert(image.id(), pictures::grid(GRID as u32, local.bytes().to_vec())) {
+                        warn!("surface: a wipe grid was not updated: {e}");
+                    }
+                }
+            } else {
+                object.look_due = true;
+            }
+        }
+    }
+    for request in bridge.take_space_requests() {
+        let state = bridge.state(request.token);
+        bridge.answer_space(request.id, models.find(request.token).and_then(|(root, _)| place(&request, root, state.as_deref(), &models, &stores)));
+    }
+    let touched = if draw.objects.is_empty() { HashSet::new() } else { stores.touched() };
+    draw.pictures.advance(&mut stores.images, &cache.limits, now);
+    let blank = draw.blank.get_or_insert_with(|| stores.images.add(pictures::blank())).clone();
+    if room.get() != Room::FITS {
+        return;
+    }
+
+    let mut marked = false;
+    let mut sheets_used = BTreeSet::new();
+    for (&token, object) in &mut draw.objects {
+        let found = models.find(token);
+        let root = found.as_ref().map(|f| f.0);
+        if object.root != root {
+            // The old model went with all that was on it.
+            *object = Object { root, ..Object::new(object.state.clone()) };
+        }
+        let Some((root, owner)) = found else { continue };
+        let reloads = cache.reloads_of(&owner);
+        if draw.reloads.insert(owner.clone(), reloads).is_some_and(|was| was != reloads) {
+            draw.pictures.forget(&owner);
+        }
+        let mut get = |what: Picture| draw.pictures.get(&(owner.clone(), what), &files, &cache.limits, now);
+
+        // The pictures in use count as used, so they stay.
+        object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
+        if object.look_due {
+            object.look_due = !dress(object, root, &blank, &mut get, &mut commands, &models, &mut stores);
+        } else {
+            for look in object.state.materials.values() {
+                fetch(&mut look.clone(), &mut get);
+            }
+        }
+
+        object.marks_due |= object.marked.iter().any(|(e, mesh)| stores.parts.get(*e).is_ok_and(|p| p.1.id() != *mesh));
+        let sheets: BTreeSet<&str> = object.state.marks.iter().map(|m| m.sheet.as_str()).collect();
+        let mut ready = BTreeMap::new();
+        let mut waiting = false;
+        for sheet in sheets {
+            match get(Picture::Color(sheet.to_owned())) {
+                Got::Ready(image) => {
+                    let key = (owner.clone(), Picture::Color(sheet.to_owned()));
+                    let material = draw.sheets.entry(key.clone()).or_insert_with(|| stores.marks.add(marks::material(image)));
+                    ready.insert(sheet.to_owned(), material.clone());
+                    sheets_used.insert(key);
+                }
+                Got::Waiting => waiting = true,
+                Got::Failed => {}
+            }
+        }
+        // One object a frame: a patch reads the whole model.
+        if object.marks_due && !waiting && !marked {
+            marked = true;
+            object.marks_due = !mark(object, root, &ready, &mut commands, &models, &mut stores);
+        }
+    }
+    draw.sheets.retain(|key, _| sheets_used.contains(key));
+}
+
+/// Take everything off a model that is still there.
+fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
+    for part in object.dressed {
+        stores.undress(commands, part.entity);
+    }
+    for entity in object.marks {
+        commands.entity(entity).try_despawn();
+    }
+}
+
+/// Put the state's looks on the model's parts. False while something is still on its way.
+fn dress(object: &mut Object, root: Entity, blank: &Handle<Image>, get: &mut impl FnMut(Picture) -> Got, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
+    let parts = models.parts(root);
+    let mut done = !parts.is_empty();
+    let state = object.state.clone();
+    let grid = state.wipe.as_ref();
+    object.wipe = grid.and_then(|w| w.local.as_ref()).map(|local| {
+        let image = pictures::grid(GRID as u32, local.bytes().to_vec());
+        match &object.wipe {
+            Some(had) if stores.images.contains(had.id()) => {
+                if let Err(e) = stores.images.insert(had.id(), image) {
+                    warn!("surface: a wipe grid was not updated: {e}");
+                }
+                had.clone()
+            }
+            _ => stores.images.add(image),
+        }
+    });
+    let mut before = std::mem::take(&mut object.dressed);
+    for entity in parts {
+        let Ok((rest, _, Some(name), _, _, _)) = stores.parts.get(entity) else { continue };
+        let Some(look) = state.materials.get(&name.0).filter(|_| !is_dynamic_lens_material(Some(&name.0))) else { continue };
+        let rest = rest.0;
+        let had = before.iter().position(|d| d.entity == entity).map(|i| before.swap_remove(i));
+        let mut look = look.clone();
+        let made = stores.own(entity).and_then(|own| Some((own, stores.under(own)?))).zip(fetch(&mut look, &mut *get));
+        let Some(((own, (base, params, paint_kw)), pictures)) = made else {
+            done = false;
+            object.dressed.extend(had);
+            continue;
+        };
+        let wiped = look.layers.iter().any(|l| l.wipe.is_some());
+        let material = SurfaceMaterial {
+            base,
+            extension: SurfaceExt {
+                params,
+                paint_kw,
+                look: material::pack(&look, rest, grid),
+                masks: Some(pictures.masks.unwrap_or_else(|| blank.clone())),
+                color_map: pictures.color_map,
+                wipe: object.wipe.clone().filter(|_| wiped),
+                tiles: pictures.tiles,
+                tile_normals: pictures.tile_normals,
+            },
+        };
+        let handle = match had {
+            Some(had) => {
+                if let Err(e) = stores.looks.insert(had.material.id(), material) {
+                    warn!("surface: a look was not updated: {e}");
+                }
+                had.material
+            }
+            None => {
+                let handle = stores.looks.add(material);
+                commands.entity(entity).try_insert(MeshMaterial3d(handle.clone()));
+                handle
+            }
+        };
+        object.dressed.push(Dressed { entity, own, material: handle });
+    }
+    for part in before {
+        stores.undress(commands, part.entity);
+    }
+    done
+}
+
+/// Where a mark belongs: the part whose surface is nearest to it.
+fn nearest_part(mark: &Mark, parts: &[(Entity, Handle<Mesh>, Mat4)], places: &[Vec<Vec3>], meshes: &Assets<Mesh>) -> Option<usize> {
+    let (at, normal) = (Vec3::from(mark.at), Vec3::from(mark.normal));
+    let mut best: Option<(f32, usize)> = None;
+    for (i, ((_, mesh, _), places)) in parts.iter().zip(places).enumerate() {
+        let Some(mesh) = meshes.get(mesh) else { continue };
+        let Some(hit) = rest::nearest(places, rest::triangles(mesh, places.len()), at, Some(normal), mark.size) else { continue };
+        if best.is_none_or(|(d, _)| hit.distance < d) {
+            best = Some((hit.distance, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// Draw the state's marks anew. False when the model is not whole yet.
+fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<String, Handle<MarkMaterial>>, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
+    for entity in object.marks.drain(..) {
+        commands.entity(entity).try_despawn();
+    }
+    object.marked.clear();
+    if object.state.marks.is_empty() {
+        return true;
+    }
+    let parts: Vec<_> = models.parts(root).into_iter().filter_map(|e| stores.parts.get(e).ok().map(|p| (e, p.1 .0.clone(), p.0 .0))).collect();
+    if parts.is_empty() || parts.iter().any(|(_, mesh, _)| !stores.meshes.contains(mesh.id())) {
+        return false;
+    }
+    let places: Vec<Vec<Vec3>> = parts
+        .iter()
+        .map(|(_, mesh, rest)| stores.meshes.get(mesh).and_then(Vertices::of).map_or_else(Vec::new, |v| v.at.iter().map(|p| rest.transform_point3(Vec3::from(*p))).collect()))
+        .collect();
+    let mut groups: BTreeMap<(usize, &str), Vec<&Mark>> = BTreeMap::new();
+    for mark in &object.state.marks {
+        if let Some(part) = nearest_part(mark, &parts, &places, &stores.meshes) {
+            groups.entry((part, &mark.sheet)).or_default().push(mark);
+        }
+    }
+    let lift = LIFT / root_scale(root, stores);
+    for ((part, sheet), marks) in groups {
+        let (entity, mesh, rest) = &parts[part];
+        object.marked.push((*entity, mesh.id()));
+        let Some(material) = sheets.get(sheet) else { continue };
+        let Some(patch) = stores.meshes.get(mesh).and_then(|m| marks::patch(m, *rest, marks.into_iter(), lift)) else { continue };
+        let mut spawned = commands.spawn((
+            Mesh3d(stores.meshes.add(patch)),
+            MeshMaterial3d(material.clone()),
+            Transform::IDENTITY,
+            Visibility::Inherited,
+            VisibilityRange::abrupt(0.0, MARK_RANGE),
+            NotShadowCaster,
+            ChildOf(*entity),
+        ));
+        if let Ok((_, _, _, _, _, Some(skin))) = stores.parts.get(*entity) {
+            // The patch's box at rest says nothing of where its bones take it.
+            spawned.insert((skin.clone(), NoFrustumCulling));
+        }
+        object.marks.push(spawned.id());
+    }
+    true
+}
+
+fn root_scale(root: Entity, stores: &Stores) -> f32 {
+    stores.transforms.get(root).map_or(1.0, |t| t.scale.x.abs()).max(1e-6)
+}
+
+/// Where a point in the world lies on the model at rest.
+fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, models: &Models, stores: &Stores) -> Option<SpaceHit> {
+    let parts = models.parts(root);
+    // The grid spans what can be wiped: reins that reach out would leave it coarse on a body.
+    let wiped = |entity: &Entity| {
+        let name = stores.parts.get(*entity).ok()?.2?;
+        state?.materials.get(&name.0)?.layers.iter().any(|l| l.wipe.is_some()).then_some(())
+    };
+    let chosen: Vec<Entity> = parts.iter().copied().filter(|e| wiped(e).is_some()).collect();
+    let boxed = if chosen.is_empty() { &parts } else { &chosen };
+    let bounds = rest::bounds(boxed.iter().filter_map(|&e| {
+        let part = stores.parts.get(e).ok()?;
+        Some((stores.meshes.get(&part.1 .0)?, part.0 .0))
+    }))?;
+    let mut out = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0 / root_scale(root, stores), bounds };
+    let Some(at) = request.at else { return Some(out) };
+    let (at, normal) = (to_bevy(at), request.normal.map(to_bevy));
+    let mut best = REACH;
+    let mut found = false;
+    for entity in parts {
+        let Ok((rest, mesh, _, _, _, skin)) = stores.parts.get(entity) else { continue };
+        let (Some(mesh), Ok(place)) = (stores.meshes.get(&mesh.0), stores.places.get(entity)) else { continue };
+        let Some(vertices) = Vertices::of(mesh) else { continue };
+        let skin = skin.and_then(|s| Some((s, stores.binds.get(&s.inverse_bindposes)?)));
+        let posed = rest::posed(&vertices, place, skin, &stores.places);
+        let Some(hit) = rest::nearest(&posed, rest::triangles(mesh, posed.len()), at, normal, best) else { continue };
+        (best, found) = (hit.distance, true);
+        let corners = hit.triangle.map(|i| rest.0.transform_point3(Vec3::from(vertices.at[i])));
+        out.at = (corners[0] * hit.weights.x + corners[1] * hit.weights.y + corners[2] * hit.weights.z).to_array();
+        out.normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y).to_array();
+    }
+    found.then_some(out)
+}
+
+/// Keeps the marks in view under [`MARKS_DRAWN`]: the farthest objects show none.
+fn limit_marks(draw: Res<SurfaceDraw>, cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>, places: Query<&GlobalTransform>, mut shown: Query<&mut Visibility>) {
+    let marked = || draw.objects.values().filter(|o| !o.marks.is_empty());
+    let over = marked().map(|o| o.state.marks.len()).sum::<usize>() > MARKS_DRAWN;
+    let Some((_, eye)) = cameras.iter().find(|(c, _)| c.is_active).filter(|_| over) else { return };
+    let mut near: Vec<_> = marked().map(|o| (o.root.and_then(|r| places.get(r).ok()).map_or(f32::MAX, |p| p.translation().distance_squared(eye.translation())), o)).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut drawn = 0;
+    for (_, object) in near {
+        drawn += object.state.marks.len();
+        let want = if drawn <= MARKS_DRAWN { Visibility::Inherited } else { Visibility::Hidden };
+        for &entity in &object.marks {
+            if let Ok(mut v) = shown.get_mut(entity) {
+                v.set_if_neq(want);
+            }
+        }
+    }
+}

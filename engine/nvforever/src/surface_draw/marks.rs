@@ -1,0 +1,203 @@
+//! Marks: small pictures on a model's surface.
+//!
+//! A mark is drawn on the model's own triangles under it, vertex for vertex and with their bone
+//! weights, so it bends exactly as they do; the shader cuts it to its square. All marks of a part
+//! from one sheet are one mesh. Parts of one model may move on their own, so each has its own.
+
+use std::collections::HashMap;
+
+use bevy::asset::{embedded_asset, RenderAssetUsages};
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+use nvf_play::codemod_p2a::fnv_codemod::surface::Mark;
+
+use super::rest::{triangles, Vertices};
+
+pub(super) type MarkMaterial = ExtendedMaterial<StandardMaterial, MarkExt>;
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+pub(crate) struct MarkExt {
+    #[texture(100)]
+    #[sampler(101)]
+    sheet: Option<Handle<Image>>,
+}
+
+impl MaterialExtension for MarkExt {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://nvforever/surface_mark.wesl".into()
+    }
+
+    // The surface under it is in the depth and the shadows already.
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+pub(super) fn plugin(app: &mut App) {
+    embedded_asset!(app, "../surface_mark.wesl");
+    app.add_plugins(MaterialPlugin::<MarkMaterial>::default());
+}
+
+pub(super) fn material(sheet: Handle<Image>) -> MarkMaterial {
+    MarkMaterial {
+        base: StandardMaterial { alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.7, depth_bias: 1.0, ..default() },
+        extension: MarkExt { sheet: Some(sheet) },
+    }
+}
+
+/// How far a mark reaches off its plane, in its own size: over the bend of the surface, not to
+/// what lies behind it [design].
+const DEPTH: f32 = 0.5;
+/// A triangle takes a mark when it faces its way by at least this cosine [design].
+const FACING: f32 = 0.2;
+
+/// The mark's right and up on the surface.
+fn axes(mark: &Mark) -> (Vec3, Vec3, Vec3) {
+    let n = Vec3::from(mark.normal).normalize_or(Vec3::Y);
+    let up = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let right = up.cross(n).normalize();
+    let turn = Quat::from_axis_angle(n, mark.angle);
+    (turn * right, turn * n.cross(right), n)
+}
+
+/// The mesh of `marks` on a part, or none when they miss it. `lift` is how far it stands off the
+/// surface, in rest units.
+pub(super) fn patch<'m>(mesh: &Mesh, rest: Mat4, marks: impl Iterator<Item = &'m Mark>, lift: f32) -> Option<Mesh> {
+    let vertices = Vertices::of(mesh)?;
+    let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)?.as_float3().filter(|n| n.len() == vertices.at.len())?;
+    let at: Vec<Vec3> = vertices.at.iter().map(|p| rest.transform_point3(Vec3::from(*p))).collect();
+    let to_mesh = lift / rest.transform_vector3(Vec3::X).length().max(1e-9);
+    let mut taken: Vec<usize> = Vec::new();
+    let (mut uv, mut size, mut color, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for mark in marks.filter(|m| m.strength > 0.0) {
+        let (right, up, n) = axes(mark);
+        let middle = Vec3::from(mark.at);
+        let cell = [1.0 / f32::from(mark.grid[0]), 1.0 / f32::from(mark.grid[1])];
+        let corner = [f32::from(mark.cell[0]) * cell[0], f32::from(mark.cell[1]) * cell[1], mark.strength, 1.0];
+        // Right, down and out of the surface, the mark's square being 0 to 1.
+        let local = |i: usize| {
+            let d = (at[i] - middle) / mark.size;
+            Vec3::new(d.dot(right) + 0.5, 0.5 - d.dot(up), d.dot(n))
+        };
+        let mut own: HashMap<usize, u32> = HashMap::new();
+        for triangle in triangles(mesh, at.len()) {
+            let corners = triangle.map(local);
+            let low = corners[0].min(corners[1]).min(corners[2]);
+            let high = corners[0].max(corners[1]).max(corners[2]);
+            if low.max_element() > 1.0 || low.z > DEPTH || high.x < 0.0 || high.y < 0.0 || high.z < -DEPTH {
+                continue;
+            }
+            let [a, b, c] = triangle.map(|i| at[i]);
+            if (b - a).cross(c - a).normalize_or_zero().dot(n) < FACING {
+                continue;
+            }
+            for (i, corner_at) in triangle.into_iter().zip(corners) {
+                indices.push(*own.entry(i).or_insert_with(|| {
+                    taken.push(i);
+                    uv.push([corner_at.x, corner_at.y]);
+                    size.push(cell);
+                    color.push(corner);
+                    taken.len() as u32 - 1
+                }));
+            }
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let place = |&i: &usize| (Vec3::from(vertices.at[i]) + Vec3::from(normals[i]).normalize_or_zero() * to_mesh).to_array();
+    let mut out = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, taken.iter().map(place).collect::<Vec<_>>())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, taken.iter().map(|&i| normals[i]).collect::<Vec<_>>())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, size)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, color)
+        .with_inserted_indices(Indices::U32(indices));
+    if let Some((joints, weights)) = vertices.skin {
+        out.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(taken.iter().map(|&i| joints[i]).collect()));
+        out.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, taken.iter().map(|&i| weights[i]).collect::<Vec<_>>());
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sheet of 1x1 squares in the XY plane facing +Z, from 0 to `side`, on bone `x % 2`.
+    fn sheet(side: u32) -> Mesh {
+        let row = side + 1;
+        let at: Vec<[f32; 3]> = (0..row * row).map(|i| [(i % row) as f32, (i / row) as f32, 0.0]).collect();
+        let indices = (0..side * side).flat_map(|i| {
+            let a = i / side * row + i % side;
+            [a, a + 1, a + row, a + 1, a + row + 1, a + row]
+        });
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; at.len()])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4((0..row * row).map(|i| [(i % row % 2) as u16, 0, 0, 0]).collect()))
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0, 0.0, 0.0, 0.0]; at.len()])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, at)
+            .with_inserted_indices(Indices::U32(indices.collect()))
+    }
+
+    fn mark(x: f32, y: f32, size: f32) -> Mark {
+        Mark { id: 1, sheet: "assets/m.png".into(), grid: [4, 2], cell: [3, 1], at: [x, y, 0.0], normal: [0.0, 0.0, 1.0], angle: 0.0, size, strength: 0.5 }
+    }
+
+    fn floats<const N: usize>(mesh: &Mesh, what: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; N]> {
+        let values = mesh.attribute(what).expect("attribute");
+        values.get_bytes().chunks_exact(N * 4).map(|v| std::array::from_fn(|i| f32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]]))).collect()
+    }
+
+    #[test]
+    fn a_mark_takes_the_triangles_under_it_with_their_bones_and_its_own_cell() {
+        let patch = patch(&sheet(8), Mat4::IDENTITY, [mark(3.5, 3.5, 0.5)].iter(), 0.01).expect("patch");
+        // One square of the sheet: two triangles, four corners.
+        assert_eq!(patch.indices().map(Indices::len), Some(6));
+        let at = floats::<3>(&patch, Mesh::ATTRIBUTE_POSITION);
+        assert_eq!(at.len(), 4);
+        assert!(at.iter().all(|p| (p[2] - 0.01).abs() < 1e-6));
+        // The square is twice the mark, so its corners lie half a mark outside.
+        let uv = floats::<2>(&patch, Mesh::ATTRIBUTE_UV_0);
+        assert!(uv.iter().flatten().all(|v| (v + 0.5).abs() < 1e-5 || (v - 1.5).abs() < 1e-5), "{uv:?}");
+        assert_eq!(floats::<4>(&patch, Mesh::ATTRIBUTE_COLOR)[0], [0.75, 0.5, 0.5, 1.0]);
+        assert_eq!(floats::<2>(&patch, Mesh::ATTRIBUTE_UV_1)[0], [0.25, 0.5]);
+        let Some(VertexAttributeValues::Uint16x4(joints)) = patch.attribute(Mesh::ATTRIBUTE_JOINT_INDEX) else { panic!("joints") };
+        assert!(joints.iter().zip(&at).all(|(j, p)| u32::from(j[0]) == p[0] as u32 % 2));
+    }
+
+    #[test]
+    fn the_picture_stands_upright_and_turns_with_the_angle() {
+        let mut m = mark(4.0, 4.0, 2.0);
+        let top_left = |m: &Mark| {
+            let patch = patch(&sheet(8), Mat4::IDENTITY, [m].into_iter(), 0.0).expect("patch");
+            let (at, uv) = (floats::<3>(&patch, Mesh::ATTRIBUTE_POSITION), floats::<2>(&patch, Mesh::ATTRIBUTE_UV_0));
+            at.iter().zip(&uv).find(|(_, uv)| uv[0].abs() < 1e-4 && uv[1].abs() < 1e-4).map(|(p, _)| [p[0], p[1]]).expect("corner")
+        };
+        assert_eq!(top_left(&m), [3.0, 5.0]);
+        m.angle = std::f32::consts::FRAC_PI_2;
+        assert_eq!(top_left(&m), [3.0, 3.0]);
+    }
+
+    #[test]
+    fn a_mark_leaves_out_what_faces_away_and_what_is_behind() {
+        let mut m = mark(4.0, 4.0, 1.0);
+        m.normal = [0.0, 0.0, -1.0];
+        assert!(patch(&sheet(8), Mat4::IDENTITY, [m.clone()].iter(), 0.0).is_none());
+        m.normal = [0.0, 0.0, 1.0];
+        m.at[2] = 0.8;
+        assert!(patch(&sheet(8), Mat4::IDENTITY, [m.clone()].iter(), 0.0).is_none());
+        // The same place through a part whose own units are ten to one.
+        m.at = [40.0, 40.0, 0.0];
+        m.size = 5.0;
+        let far = patch(&sheet(8), Mat4::from_scale(Vec3::splat(10.0)), [m].iter(), 0.1).expect("scaled");
+        assert!(floats::<3>(&far, Mesh::ATTRIBUTE_POSITION).iter().all(|p| (p[2] - 0.01).abs() < 1e-6));
+    }
+}

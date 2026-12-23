@@ -85,6 +85,12 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(VERTEX_COLORS)
     out.color = vertex.color;
 
+    // NVForever rest pose (engine/vendor/README.md).
+@if(NVF_REST_POSE && VERTEX_POSITIONS)
+    out.nvf_mesh_position = uncompressed_vertex_no_morph.position;
+@if(NVF_REST_POSE && VERTEX_NORMALS)
+    out.nvf_mesh_normal = uncompressed_vertex_no_morph.normal;
+
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.
     // See https://github.com/gfx-rs/naga/issues/2416
