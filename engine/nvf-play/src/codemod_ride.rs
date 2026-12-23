@@ -2452,6 +2452,8 @@ struct Eased {
 
 #[derive(Default)]
 struct Bank {
+    /// The lean the steering asks for, which the bike itself only comes to after.
+    aim: f32,
     angle: f32,
     velocity: f32,
     limits: LeanLimits,
@@ -2482,6 +2484,7 @@ impl Bank {
             static ON: std::sync::Once = std::sync::Once::new();
             ON.call_once(|| info!("mod ride: lean dynamics on"));
         }
+        self.aim = target;
         let target = self.ease(target, clock);
         let w = 4.75 / BANK_TIME;
         let decay = (-w * dt).exp();
@@ -4309,6 +4312,8 @@ impl Stop {
 
 // [owner-feel] Rider pose channels settle to ~95% of a step in this time, with no overshoot.
 const POSE_EASE_TIME: f32 = 0.3;
+/// A mod's rider goes into a turn in half that: half way there before the bike is.
+const RIDER_LEAD_TIME: f32 = 0.15;
 
 /// Critically damped follower (implicit integration, stable for any dt).
 #[derive(Clone, Copy, Debug, Default)]
@@ -4349,11 +4354,11 @@ struct PoseEase {
 }
 
 impl PoseEase {
-    fn step(&mut self, throttle: f32, brake: f32, weight_shift: f32, hang_off: f32, dt: f32) {
+    fn step(&mut self, throttle: f32, brake: f32, weight_shift: f32, hang_off: f32, turn_time: f32, dt: f32) {
         self.throttle.step(throttle, POSE_EASE_TIME, dt);
         self.brake.step(brake, POSE_EASE_TIME, dt);
         self.weight_shift.step(weight_shift, POSE_EASE_TIME, dt);
-        self.hang_off.step(hang_off, POSE_EASE_TIME, dt);
+        self.hang_off.step(hang_off, turn_time, dt);
     }
 }
 
@@ -5119,6 +5124,7 @@ fn drive(
         .as_ref()
         .and_then(|m| ride.pillion.get(&m.root).copied());
     let (lean_limits, landing_rebound) = (ride.lean_limits, ride.landing_rebound);
+    let mod_rider = ride.rider_style.is_some();
     if seat.hold.is_none() || seat.on.is_some() {
         return;
     }
@@ -5702,6 +5708,8 @@ fn drive(
             } else {
                 0.0
             };
+            // A mod's rider moves first: by the lean asked for, not the one the bike has come to.
+            let lean = if mod_rider { m.bank.aim } else { m.bank.angle };
             let (weight_pose_target, hang_off_target) = if m.suspension.airborne() {
                 (
                     (AIR_POSE_TUCK + AIR_POSE_SHIFT_SCALE * controls.weight_shift).clamp(0.15, 1.0),
@@ -5710,7 +5718,7 @@ fn drive(
             } else {
                 (
                     controls.weight_shift,
-                    (-m.bank.angle / BANK_LIMIT).clamp(-1.0, 1.0) * (1.0 - m.stop.blend()),
+                    (-lean / BANK_LIMIT).clamp(-1.0, 1.0) * (1.0 - m.stop.blend()),
                 )
             };
             // [owner-feel] Ease every rider pose input instead of snapping on key edges.
@@ -5719,6 +5727,7 @@ fn drive(
                 brake_pose,
                 weight_pose_target,
                 hang_off_target,
+                if mod_rider { RIDER_LEAD_TIME } else { POSE_EASE_TIME },
                 dt,
             );
             m.pose.throttle = m.ease.throttle.x;
@@ -10499,12 +10508,12 @@ mod tests {
         assert_eq!(e.step(0.0, POSE_EASE_TIME, 0.0), e.x);
 
         let mut p = PoseEase::default();
-        p.step(1.0, 1.0, -1.0, 1.0, dt);
+        p.step(1.0, 1.0, -1.0, 1.0, POSE_EASE_TIME, dt);
         for ch in [p.throttle.x, p.brake.x, -p.weight_shift.x, p.hang_off.x] {
             assert!(ch > 0.0 && ch < 0.2, "snapped: {ch}");
         }
         for _ in 0..60 {
-            p.step(0.0, 0.0, 0.0, 0.0, dt);
+            p.step(0.0, 0.0, 0.0, 0.0, POSE_EASE_TIME, dt);
         }
         assert!(p.weight_shift.x.abs() < 0.01 && p.throttle.x.abs() < 0.01);
     }
