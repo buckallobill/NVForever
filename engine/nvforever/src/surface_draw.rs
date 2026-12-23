@@ -335,20 +335,25 @@ fn fetch(look: &mut Look, mut get: impl FnMut(Picture) -> Got) -> Option<LookPic
     (!waiting).then_some(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a frame's work needs besides the models.
+#[derive(SystemParam)]
+struct Frame<'w> {
+    bridge: Res<'w, SurfaceBridge>,
+    files: Option<Res<'w, Phase2aBridge>>,
+    cache: Option<Res<'w, CodemodAssetCache>>,
+    room: Res<'w, Room>,
+    time: Res<'w, Time<Real>>,
+}
+
 fn sync(
-    bridge: Res<SurfaceBridge>,
-    files: Option<Res<Phase2aBridge>>,
-    cache: Option<Res<CodemodAssetCache>>,
-    room: Res<Room>,
-    time: Res<Time<Real>>,
+    frame: Frame,
     mut draw: ResMut<SurfaceDraw>,
     mut commands: Commands,
     models: Models,
     mut stores: Stores,
 ) {
     let draw = &mut *draw;
-    let (Some(files), Some(cache)) = (files, cache) else { return };
+    let Frame { bridge, files: Some(files), cache: Some(cache), room, time } = frame else { return };
     let now = time.elapsed_secs();
     if room.get() == 0 {
         room.set(Room::ASKED);
@@ -408,7 +413,7 @@ fn sync(
         // The pictures in use count as used, so they stay.
         object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
         if object.look_due {
-            object.look_due = !dress(object, root, &blank, &mut get, &mut commands, &models, &mut stores);
+            object.look_due = !dress(object, models.parts(root), &blank, &mut get, &mut commands, &mut stores);
         } else {
             for look in object.state.materials.values() {
                 fetch(&mut look.clone(), &mut get);
@@ -451,8 +456,7 @@ fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
 }
 
 /// Put the state's looks on the model's parts. False while something is still on its way.
-fn dress(object: &mut Object, root: Entity, blank: &Handle<Image>, get: &mut impl FnMut(Picture) -> Got, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
-    let parts = models.parts(root);
+fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, get: &mut impl FnMut(Picture) -> Got, commands: &mut Commands, stores: &mut Stores) -> bool {
     let mut done = !parts.is_empty();
     let state = object.state.clone();
     let grid = state.wipe.as_ref();
