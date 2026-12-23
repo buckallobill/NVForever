@@ -118,6 +118,26 @@ mod tests {
     }
 
     #[test]
+    fn a_body_thrown_far_from_the_player_always_has_ground_ahead() {
+        for dt in [1.0 / 144.0, 1.0 / 60.0, 1.0 / 30.0] {
+            let player = at(0, 0);
+            let mut loaded: Vec<PhysCell> =
+                wanted((0, 0)).into_iter().map(|(x, y)| PhysCell::Exterior(x, y)).collect();
+            let speed = [400.0, -2000.0, 0.0];
+            let mut body = player;
+            for _ in 0..(6.0 / dt) as usize {
+                let ahead = [body[0] + speed[0], body[1] + speed[1], body[2]];
+                let p = plan_around(Space::Exterior, &loaded, player, &[body, ahead]);
+                loaded.retain(|c| !p.unload.contains(c));
+                loaded.extend(p.load);
+                body = [body[0] + speed[0] * dt, body[1] + speed[1] * dt, body[2]];
+                let (x, y) = cell_of(body[0], body[1]);
+                assert!(loaded.contains(&PhysCell::Exterior(x, y)), "{dt}: {x} {y}");
+            }
+        }
+    }
+
+    #[test]
     fn a_far_car_keeps_its_own_squares_loaded() {
         let p = plan_around(Space::Exterior, &[], at(0, 0), &[at(10, 0)]);
         assert_eq!(p.load.len(), 18);

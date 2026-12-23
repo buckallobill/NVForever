@@ -2925,6 +2925,7 @@ impl PhysState {
         known.extend(self.loader.pending());
         let mut anchors = self.world.driven_vehicle_anchors();
         anchors.extend_from_slice(&self.bike_anchors);
+        anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
         let plan = cells::plan_around(self.space, &known, feet, &anchors);
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
