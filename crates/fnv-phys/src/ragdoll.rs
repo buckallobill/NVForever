@@ -323,6 +323,31 @@ impl RagdollHooks<'_> {
 
 /// A bone or body pose whose rotation may have drifted from orthonormal (it comes from
 /// an animated skeleton): the nearest rotation is used.
+/// An actor's joints as its own skeleton holds them [design]: where the pose it is built in puts a child's anchor apart
+/// from its parent's (a man's elbows: 2.4 units along the upper arm), the parent's anchor moves to the child's, so that
+/// no bone is drawn longer or shorter than the skeleton's. Far apart is a pose gone wrong and is left to the joint.
+fn fit_anchors(data: &Arc<Ragdoll>, nodes: &[Option<Iso>], cut: &[usize], f: f32, k: f32) -> Arc<Ragdoll> {
+    let pose = |i: usize| {
+        let mut local = data.bodies.get(i)?.object.body_transform;
+        local.translation = local.translation.map(|v| v * f);
+        loose_pose(&nodes.get(i).copied().flatten()?.compose(&local), k)
+    };
+    let mut fitted: Option<Ragdoll> = None;
+    for (ji, j) in data.joints.iter().enumerate() {
+        let Some((a, b)) = pose(j.a).zip(pose(j.b)) else { continue };
+        let child = a.rotation * (vec3(j.pivot_a) * (f * k)) + a.translation;
+        let apart = (child - (b.rotation * (vec3(j.pivot_b) * (f * k)) + b.translation)).length() / k;
+        if cut.contains(&ji) || !(apart > 0.25 && apart < 8.0) {
+            continue;
+        }
+        let seat = b.rotation.inverse() * (child - b.translation) / (f * k);
+        if let Some(joint) = fitted.get_or_insert_with(|| (**data).clone()).joints.get_mut(ji) {
+            joint.pivot_b = [seat.x, seat.y, seat.z];
+        }
+    }
+    fitted.map_or_else(|| data.clone(), Arc::new)
+}
+
 fn loose_pose(iso: &Iso, k: f32) -> Option<Pose> {
     let m = Matrix::from_cols_array(&iso.rotation).transpose();
     let q = Rotation::from_mat3(&m).normalize();
@@ -646,6 +671,7 @@ impl PhysWorld {
         self.remove_ragdoll(form_id);
         let k = self.k;
         let f = scale.max(1e-3);
+        let data = if object || at_rest { data } else { fit_anchors(&data, nodes, &cut, f, k) };
         let mut report = RagdollReport::default();
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();

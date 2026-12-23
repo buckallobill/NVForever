@@ -1484,3 +1484,26 @@ fn a_knee_in_the_air_is_left_bent() {
     let angle = rag.joints[0].angles(&n[0], &n[1]).twist;
     assert!(1.22 - angle > 1.6, "still bent past a right angle: {angle}");
 }
+
+/// A man's elbows are stored further down the upper arm than his skeleton's: thrown, his arm must not stretch.
+#[test]
+fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 L Forearm", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [15.0, 0.0, 0.0], radius: 2.0 }, 2.0, [17.0, 0.0, 300.0]),
+            body("Bip01 L UpperArm", Shape::Capsule { a: [0.0, 0.0, 0.0], b: [14.0, 0.0, 0.0], radius: 2.0 }, 3.0, [0.0, 0.0, 300.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [19.4, 0.0, 0.0], JointKind::Ball)],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    w.add_ragdoll(&start(9, &rag, &rest));
+    for _ in 0..30 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let (e, s) = (n[0].translation, n[1].translation);
+    let length = ((e[0] - s[0]).powi(2) + (e[1] - s[1]).powi(2) + (e[2] - s[2]).powi(2)).sqrt();
+    assert!((length - 17.0).abs() < 0.3, "the upper arm is {length} long");
+}
