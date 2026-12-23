@@ -3371,6 +3371,10 @@ impl Host {
         let used = (budget + reserve).saturating_sub(tier.store.get_fuel()?);
         let elapsed = start.elapsed();
         let module = &mut running.frame.host.mods[index];
+        // A call this long is a hitch the player sees: name it.
+        if elapsed > Duration::from_millis(50) {
+            tracing::warn!("codemod[{}]: {export} took {} ms", module.id, elapsed.as_millis());
+        }
         let pool = if movement { &mut module.tick_fuel } else { &mut module.frame_fuel };
         *pool = pool.saturating_sub(used);
         module.frame_spent |= *pool == 0;
