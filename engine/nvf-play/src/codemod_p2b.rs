@@ -825,7 +825,7 @@ impl Default for CameraLayerSpec {
 /// The furthest a layer's eye may be from the feet and still be the body's eye, game units.
 const MAX_EYE_FROM_FEET: f32 = 300.0;
 
-/// Rest the mod layers while the full Pip-Boy has the view. Before the frame's systems, so
+/// Rest the mod layers while the full Pip-Boy has the view and one gives the eye. Before the frame's systems, so
 /// the body, the camera and the visibility mask all see the same answer.
 fn rest_camera_layers(pip: Option<Res<crate::pipboy::PipBoy>>, layers: Option<ResMut<CameraLayerState>>) {
     if let Some(mut layers) = layers {
@@ -837,8 +837,11 @@ fn rest_camera_layers(pip: Option<Res<crate::pipboy::PipBoy>>, layers: Option<Re
 #[derive(Resource, Debug, Default)]
 pub struct CameraLayerState {
     pose_layers: BTreeMap<ModLayerKey, CameraPoseLayer>,
-    /// The full Pip-Boy has the view: the pose and body-visibility layers rest, kept.
+    /// The full Pip-Boy has the view and a layer gave the player's eye: the pose and
+    /// body-visibility layers rest, kept.
     resting: bool,
+    /// The eye layer's position as `note_eye` last read it.
+    eye_seen: Option<[f32; 3]>,
     /// Where the layers put the player's own eye, from the feet (`note_eye`).
     eye_offset: Option<[f32; 3]>,
     visibility: BodyVisibility,
@@ -874,24 +877,37 @@ impl CameraLayerState {
     }
 
     /// While the full Pip-Boy has the view, pose and body-visibility layers rest without
-    /// being removed. Movement locks and cosmetic layers stay.
-    pub(crate) fn set_resting(&mut self, resting: bool) {
-        self.resting = resting;
+    /// being removed, but only if one of them says where the player's own eye is: without
+    /// one the view would have nowhere right to go. Movement locks and cosmetic layers stay.
+    pub(crate) fn set_resting(&mut self, full_pipboy: bool) {
+        self.resting = full_pipboy && self.eye_offset.is_some() && self.eye_layer().is_some();
     }
 
-    /// Whether any pose layer is kept, resting or not.
-    pub(crate) fn keeps_pose_layers(&self) -> bool {
-        !self.pose_layers.is_empty()
+    pub(crate) fn is_resting(&self) -> bool {
+        self.resting
     }
 
-    /// A pose layer with `override_pos` and hide-head visibility says where the player's own
-    /// eye is (at weight 0 it says only that). Kept from the feet, so it rides along.
-    pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
-        self.eye_offset = self.pose_layers.iter()
+    /// The pose layer that says where the player's own eye is: `override_pos` with hide-head
+    /// visibility (at weight 0 it says only that).
+    fn eye_layer(&self) -> Option<[f32; 3]> {
+        self.pose_layers.iter()
             .filter(|(_, l)| l.body_visibility == BodyVisibility::HideHead)
             .filter_map(|(k, l)| l.override_pos.map(|at| ((l.priority, l.weight > 0.0, l.load_ordinal, k), at)))
             .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, at)| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
+            .map(|(_, at)| at)
+    }
+
+    /// Keep the eye from the feet, so it rides along.
+    pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
+        let at = self.eye_layer();
+        // Scripts may not run under the Pip-Boy: a layer left as it was keeps the eye it gave
+        // while the feet move on.
+        if self.resting && at == self.eye_seen {
+            return;
+        }
+        self.eye_seen = at;
+        self.eye_offset = at
+            .map(|at| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
             // A camera far from the body is not the body's eye.
             .filter(|o| o.iter().map(|v| v * v).sum::<f32>() < MAX_EYE_FROM_FEET * MAX_EYE_FROM_FEET);
     }
@@ -2317,7 +2333,7 @@ fn commit_camera_layer_ticks(
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
 ) {
     let (Some(mut layers), Some(mut phys)) = (layers, phys) else { return };
-    if let Some(player) = player.as_deref().filter(|_| !layers.resting) {
+    if let Some(player) = player.as_deref() {
         layers.note_eye(player.feet);
     }
     // The scripts take a step's movement-tick the frame after the step: what they wrote now
@@ -4050,14 +4066,48 @@ mod tests {
         let before = layers.resolve_pose(150.0);
         assert_eq!(layers.resting_eye(), None);
         layers.set_resting(true);
-        assert!(!layers.has_pose_overrides() && layers.keeps_pose_layers());
+        assert!(layers.is_resting() && !layers.has_pose_overrides());
         assert_eq!(layers.resolve_pose(150.0), ResolvedCameraPose::default());
         assert_eq!(layers.resolved_body_visibility(), BodyVisibility::Inherit);
         assert!(layers.locks_player_movement(), "the movement lock stays");
         assert_eq!(layers.resting_eye(), Some([10.0, 0.0, 50.0]));
+        // Scripts stop and the rider moves on: the eye goes with the feet.
+        layers.note_eye([100.0, 0.0, 10.0]);
+        assert_eq!(layers.resting_eye(), Some([10.0, 0.0, 50.0]));
         layers.set_resting(false);
         assert_eq!(layers.resolve_pose(150.0), before);
         assert!(layers.has_pose_overrides());
+    }
+
+    #[test]
+    fn a_camera_with_no_eye_is_untouched_by_the_pipboy() {
+        let mut layers = CameraLayerState::default();
+        let car = CameraLayerSpec { override_pos: Some([-200.0, 0.0, 150.0]), lock_player_movement: true, ..Default::default() };
+        assert!(layers.set_layer("car", "chase", car));
+        layers.note_eye([0.0; 3]);
+        let (pose, visibility) = (layers.resolve_pose(150.0), layers.resolved_body_visibility());
+        layers.set_resting(true);
+        assert!(!layers.is_resting() && layers.has_pose_overrides());
+        assert_eq!((layers.resolve_pose(150.0), layers.resolved_body_visibility()), (pose, visibility));
+        assert_eq!(layers.resting_eye(), None);
+    }
+
+    #[test]
+    fn the_rest_ends_when_the_eye_layer_goes() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { override_pos: Some([-170.0, 0.0, 140.0]), ..Default::default() };
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert!(layers.set_layer("horse", "eye", eye));
+        layers.note_eye([0.0; 3]);
+        layers.set_resting(true);
+        assert!(layers.is_resting());
+        // The mod takes its eye away, or is gone, with the Pip-Boy still up.
+        assert!(layers.clear_layer("horse", "eye"));
+        layers.note_eye([0.0; 3]);
+        layers.set_resting(true);
+        assert!(!layers.is_resting() && layers.has_pose_overrides());
+        assert_eq!(layers.resting_eye(), None);
     }
     use fnv_world::sky::RegionWeather;
 
