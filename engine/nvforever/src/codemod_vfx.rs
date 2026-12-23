@@ -118,6 +118,9 @@ pub struct CodemodVfxState {
     decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
     decals: BTreeMap<(OwnerScope, HandleToken), DecalEntry>,
     meshes: BTreeMap<(OwnerScope, HandleToken), MeshEntry>,
+    /// Mesh models being read off the frame, and the commands waiting for one, in the order asked.
+    models: crate::codemod_vehicles::ModelReads,
+    held: Vec<Phase2aAction>,
     post_layers: BTreeMap<(OwnerScope, LayerName), PostLayerEntry>,
     pub resolved_post: Option<ResolvedPostProcess>,
     pub beams_drawn: u32,
@@ -758,10 +761,27 @@ pub fn drive_vfx(
     }
 
     if let Some(bridge) = bridge.as_deref() {
-        let actions = bridge.drain_vfx();
+        let mut actions = std::mem::take(&mut state.held);
+        actions.extend(bridge.drain_vfx());
+        if state.models.ready() {
+            if let (Some(cache), Some(pbr), Some(bindposes)) = (asset_cache.as_deref_mut(), pbr_materials.as_deref_mut(), inverse_bindposes.as_deref_mut()) {
+                state.models.keep(cache, &mut meshes, &mut materials, pbr, &mut images, bindposes);
+            }
+        }
+        let cached = pbr_materials.is_some() && inverse_bindposes.is_some();
+        let mut actions = actions.into_iter();
         let mut post_dirty = false;
         let mut beams_this_frame: HashMap<String, usize> = HashMap::new();
-        for action in actions {
+        while let Some(action) = actions.next() {
+            // A mesh whose model is still being read waits, and what was asked after it with it. Reading the model
+            // here stopped the game for half a second.
+            if let Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, spec, .. }) = &action {
+                if cached && state.models.waits(asset_cache.as_deref(), Some(bridge), &owner.mod_id, &spec.asset, true) {
+                    state.held.push(action);
+                    state.held.extend(actions);
+                    break;
+                }
+            }
             match action {
                 Phase2aAction::Command(cmd) => match cmd {
                     Phase2aCommand::DrawBeam { owner, spec } => {
