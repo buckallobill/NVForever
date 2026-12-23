@@ -171,15 +171,28 @@ fn arc(from: Vec3, to: Vec3) -> Quat {
     }
 }
 
-/// Brings a limb's end to `target`, or as near as its length lets it. Returns how far it is off.
-fn reach(limbs: &Limbs, locals: &mut [Transform], posed: &mut Body, limb: [usize; 3], target: Vec3, bend: Vec3) -> f32 {
+/// Which way an elbow points for an arm along `axis`: back when it hangs, down when it reaches
+/// ahead, always a little out. It swings with the arm, so it never jumps as the arm comes round.
+fn elbow(forward: Vec3, up: Vec3, out: Vec3, axis: Vec3) -> Vec3 {
+    arc(forward * 0.5 - up, axis) * (out * 0.45 - forward - up * 0.5)
+}
+
+/// Brings a limb's end to `target`, or as near as its length lets it. The middle joint points
+/// the way it does already, swung round toward `bend` by `natural` (0 to 1). Returns how far the
+/// end is off.
+#[allow(clippy::too_many_arguments)]
+fn reach(limbs: &Limbs, locals: &mut [Transform], posed: &mut Body, limb: [usize; 3], target: Vec3, bend: Vec3, natural: f32) -> f32 {
     let at = |posed: &Body, i: usize| posed.world[limb[i]].translation;
     let (root, mid, end) = (at(posed, 0), at(posed, 1), at(posed, 2));
-    // The limb keeps bending the way it does, and a straight one bends the natural way.
     let along = (end - root).normalize_or_zero();
-    let own = (mid - root) - along * (mid - root).dot(along);
-    let pole = own + bend * 2.0;
-    let (new_mid, new_end) = crate::codemod_anim_ik::solve_two_bone_ik(root, mid, end, target, Some(root + pole * 10.0));
+    let axis = (target - root).normalize_or(along);
+    let across = |v: Vec3| (v - axis * v.dot(axis)).normalize_or_zero();
+    let bend = across(bend);
+    let own = across(arc(along, axis) * ((mid - root) - along * (mid - root).dot(along)));
+    let pole = if own == Vec3::ZERO { bend } else {
+        Quat::from_axis_angle(axis, own.cross(bend).dot(axis).atan2(own.dot(bend)) * natural) * own
+    };
+    let (new_mid, new_end) = crate::codemod_anim_ik::solve_two_bone_ik(root, mid, end, target, Some(root + pole * 100.0));
     turn(limbs, locals, posed, limb[0], arc(mid - root, new_mid - root));
     let (mid, end) = (at(posed, 1), at(posed, 2));
     turn(limbs, locals, posed, limb[1], arc(end - mid, new_end - mid));
@@ -236,7 +249,10 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         }
         off[0] = posed.world[head].translation.distance(goal.at);
     }
-    // The way the hips face: knees bend forward, elbows back and down.
+    // Knees and elbows leave the first pose and meet the last one as those have them.
+    let ends = (t.min(motion.duration - t) / 0.3).clamp(0.0, 1.0);
+    let natural = ends * ends * (3.0 - 2.0 * ends);
+    // The way the hips face: knees bend forward.
     let up = place.frame * Vec3::Z;
     let forward = match limbs.legs {
         [Some(l), Some(r)] => up.cross(posed.world[r[0]].translation - posed.world[l[0]].translation).normalize_or(place.frame * Vec3::Y),
@@ -244,14 +260,16 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
     };
     for (n, part) in [SeatPart::LeftFoot, SeatPart::RightFoot].into_iter().enumerate() {
         let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part, &posed)) else { continue };
-        off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, forward);
+        off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, forward, natural);
         let want = stood.slerp(sat, goal.seated);
         let now = posed.world[leg[2]].rotation;
         turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
     }
     for (n, part) in [SeatPart::LeftHand, SeatPart::RightHand].into_iter().enumerate() {
         let (Some(arm), Some((goal, ..))) = (limbs.arms[n], goal(part, &posed)) else { continue };
-        off[1 + n] = reach(limbs, &mut locals, &mut posed, arm, goal.at, (-forward - up).normalize());
+        let out = forward.cross(up) * if n == 0 { -1.0 } else { 1.0 };
+        let bend = elbow(forward, up, out, goal.at - posed.world[arm[0]].translation);
+        off[1 + n] = reach(limbs, &mut locals, &mut posed, arm, goal.at, bend, natural);
     }
     Posed { locals, open, off }
 }
@@ -355,6 +373,21 @@ pub(crate) mod tests {
             assert!(world[limbs.legs[0].unwrap()[2]].translation.distance(foot) < 0.05, "the foot slid");
             let hand = world[limbs.arms[0].unwrap()[2]].translation;
             assert!(hand.distance(door(Vec3::new(-10.0, 22.0, 95.0), p.open)) < 0.05, "the hand left the door: {hand:?}");
+        }
+    }
+
+    #[test]
+    fn an_elbow_points_back_then_down_and_never_jumps() {
+        let (f, u, out) = (Vec3::Y, Vec3::Z, Vec3::X);
+        assert!(elbow(f, u, out, -u).normalize().y < -0.6);
+        assert!(elbow(f, u, out, f).normalize().z < -0.6);
+        let mut last = None;
+        for n in 0..=120 {
+            let a = -0.6 + n as f32 * 0.025;
+            let axis = Vec3::new(0.15, a.sin(), -a.cos());
+            let now = elbow(f, u, out, axis).normalize();
+            assert!(last.is_none_or(|l: Vec3| l.angle_between(now) < 0.12), "jump at {n}");
+            last = Some(now);
         }
     }
 
