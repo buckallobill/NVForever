@@ -62,8 +62,9 @@ pub enum Msg {
     /// follows; `last`: the whole list has come.
     Items { seq: u32, last: bool, entries: Vec<(u32, i32)> },
     /// A guest's character for the conditions of the lines: values (actor value, number) and
-    /// perks (form, rank), sent before each request.
-    Stats { stats: Vec<(u16, f32)>, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)> },
+    /// perks (form, rank), sent before each request. `listen_boost`: what its listeners lend
+    /// the lines' checks (`fnv_game::coop_listen`), apart from its own values.
+    Stats { stats: Vec<(u16, f32)>, listen_boost: Vec<(u16, f32)>, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)> },
     /// Talk to `actor`; `topic` 0: the greeting, else the topic a script's force greet named
     /// (sent as [`T_GREET`], so a no-topic open is the message it always was).
     Open { seq: u32, actor: u32, topic: u32 },
@@ -73,6 +74,9 @@ pub enum Msg {
     Activate { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
+    /// A guest asks for its choices again, with the character it sent just before
+    /// (`Game::party_refresh`).
+    Refresh { seq: u32 },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// The host's answer to an [`Msg::Activate`] or [`Msg::Button`].
@@ -90,8 +94,12 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
-/// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
-/// 21, so this leaves room for more].
+/// A guest's [`Msg::Refresh`]: its listeners changed (`crate::coop_listen`; Listen to
+/// Conversation's required feature 5218, so every game in a session reads it). A game that
+/// does not know the number ignores the message [design: 8 and 9 are other party messages'].
+const T_REFRESH: u8 = 10;
+/// Values, and listeners' values, a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L.,
+/// karma and the skills are 22, so this leaves room for more].
 const STATS_MAX: usize = 40;
 /// Perks and reputations a [`Msg::Stats`] carries at most: the game side's limits (tagged there).
 const PERKS_MAX: usize = fnv_game::coop_party::PERKS_MAX;
@@ -162,10 +170,15 @@ impl Msg {
                     w.u32(*item).u32(*n as u32);
                 }
             }
-            Msg::Stats { stats, perks, reps } => {
-                let (stats, perks, reps) = (&stats[..stats.len().min(STATS_MAX)], &perks[..perks.len().min(PERKS_MAX)], &reps[..reps.len().min(REPS_MAX)]);
+            Msg::Stats { stats, listen_boost, perks, reps } => {
+                let (stats, boost) = (&stats[..stats.len().min(STATS_MAX)], &listen_boost[..listen_boost.len().min(STATS_MAX)]);
+                let (perks, reps) = (&perks[..perks.len().min(PERKS_MAX)], &reps[..reps.len().min(REPS_MAX)]);
                 w.u8(T_STATS).u8(stats.len() as u8);
                 for (code, v) in stats {
+                    w.u16(*code).f32(*v);
+                }
+                w.u8(boost.len() as u8);
+                for (code, v) in boost {
                     w.u16(*code).f32(*v);
                 }
                 w.u8(perks.len() as u8);
@@ -194,6 +207,9 @@ impl Msg {
             }
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
+            }
+            Msg::Refresh { seq } => {
+                w.u8(T_REFRESH).u32(*seq);
             }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
@@ -272,6 +288,14 @@ impl Msg {
                     stats.push((r.u16()?, r.f32()?));
                 }
                 let n = r.u8()? as usize;
+                if n > STATS_MAX {
+                    return None;
+                }
+                let mut listen_boost = Vec::with_capacity(n);
+                for _ in 0..n {
+                    listen_boost.push((r.u16()?, r.f32()?));
+                }
+                let n = r.u8()? as usize;
                 if n > PERKS_MAX {
                     return None;
                 }
@@ -287,7 +311,7 @@ impl Msg {
                 for _ in 0..n {
                     reps.push((r.u32()?, r.f32()?, r.f32()?));
                 }
-                Msg::Stats { stats, perks, reps }
+                Msg::Stats { stats, listen_boost, perks, reps }
             }
             T_OPEN => Msg::Open { seq: r.u32()?, actor: r.u32()?, topic: 0 },
             T_GREET => match (r.u32()?, r.u32()?, r.u32()?) {
@@ -298,6 +322,7 @@ impl Msg {
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
+            T_REFRESH => Msg::Refresh { seq: r.u32()? },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -389,6 +414,9 @@ struct Held {
     items: HashMap<u8, Snapshot>,
     /// A guest: the next request's sequence.
     seq: u32,
+    /// A guest: the refresh of its choices it waits for the host's answer to, by sequence; a
+    /// pick meanwhile has its own ([`Held::pending`]).
+    refresh: Option<u32>,
     /// A guest: the open or pick it waits for the host's answer to, by sequence; an answer to
     /// any other is late (the guest gave it up or asked again since) and only its item changes
     /// are taken.
@@ -422,6 +450,7 @@ fn talks(
         g.party = Default::default();
         held.items.clear();
         held.pending = None;
+        held.refresh = None;
         held.menu_pending = None;
         return;
     };
@@ -487,23 +516,23 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 e.1.extend(entries.into_iter().take(room).map(|(i, n)| (FormId(i), n)));
                 e.2 = last;
             }
-            Msg::Stats { stats, perks, reps } => {
+            Msg::Stats { stats, listen_boost, perks, reps } => {
                 let perks = perks.into_iter().map(|(p, r)| (FormId(p), r)).collect();
                 let reps = reps.into_iter().map(|(r, i, f)| (FormId(r), [i, f])).collect();
-                g.party_set_traits(from, &fnv_game::coop_party::Told { stats, perks, reps });
+                g.party_set_traits(from, &fnv_game::coop_party::Told { stats, listen_boost, perks, reps });
             }
             Msg::Leave { .. } => {
                 if g.party_leave(from) {
                     info!("party mode: {} left its conversation", tables.name(from));
                 }
             }
-            Msg::Open { seq, .. } | Msg::Pick { seq, .. } if !party => {
+            Msg::Open { seq, .. } | Msg::Pick { seq, .. } | Msg::Refresh { seq } if !party => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Off)));
             }
             // Incomplete or missing item snapshot for this sequence (e.g. a dropped items
             // message): retryable `Busy` rather than `NotAvailable`, so the guest keeps the
             // choice on screen and can try again.
-            Msg::Open { seq, .. } | Msg::Pick { seq, .. } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
+            Msg::Open { seq, .. } | Msg::Pick { seq, .. } | Msg::Refresh { seq } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Busy)));
             }
             Msg::Open { seq, actor, topic } => {
@@ -537,6 +566,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_pick(from, at, &items, usize::from(index), FormId(info));
                 info!("party mode: {} picks {} ({}): {}", tables.name(from), index, g.data.name(FormId(info)), outcome(&r));
+                tables.send(u32::from(from), game::PARTY, reply(seq, r));
+            }
+            Msg::Refresh { seq } => {
+                let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
+                let r = g.party_refresh(from, at, &items);
+                info!("party mode: {} asks for its choices again (its listeners changed): {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Reply { .. } | Msg::MenuReply { .. } => {}
@@ -589,6 +624,9 @@ fn guest_talks(
                 if held.pending == Some(seq) {
                     held.pending = None;
                     g.party_reply(reply);
+                } else if held.refresh == Some(seq) {
+                    held.refresh = None;
+                    g.party_refresh_reply(reply);
                 } else {
                     info!("party mode: the host's answer to request {seq} came after this game stopped waiting for it ({}): only its item changes are taken", outcome(&reply));
                     g.party_reply_late(&reply);
@@ -655,7 +693,7 @@ fn guest_talks(
             items.sort_by_key(|(i, _)| i.0);
             let told = g.party_my_traits();
             let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
-            tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
+            tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, listen_boost: told.listen_boost, perks, reps }.encode());
             for m in items_msgs(seq, &items) {
                 tables.send(0, game::PARTY, m.encode());
             }
@@ -666,10 +704,12 @@ fn guest_talks(
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
+            Request::Refresh => Msg::Refresh { seq },
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
             Request::Open { .. } | Request::Pick { .. } => held.pending = Some(seq),
+            Request::Refresh => held.refresh = Some(seq),
             Request::Leave => held.pending = None,
             Request::Activate { .. } | Request::Button { .. } => held.menu_pending = Some(seq),
         }
@@ -691,14 +731,15 @@ mod tests {
         let msgs = [
             Msg::Items { seq: 7, last: false, entries: vec![(0x0F, 250), (0x1234, 1)] },
             Msg::Items { seq: 7, last: true, entries: vec![] },
-            Msg::Stats { stats: vec![(43, 61.0), (23, -250.0)], perks: vec![(0x1234, 2)], reps: vec![(0x55, 3.5, 120.0)] },
-            Msg::Stats { stats: vec![], perks: vec![], reps: vec![] },
+            Msg::Stats { stats: vec![(43, 61.0), (23, -250.0)], listen_boost: vec![(43, 80.0), (45, 7.0)], perks: vec![(0x1234, 2)], reps: vec![(0x55, 3.5, 120.0)] },
+            Msg::Stats { stats: vec![], listen_boost: vec![], perks: vec![], reps: vec![] },
             Msg::Open { seq: 8, actor: 0x0010_4C16, topic: 0 },
             Msg::Open { seq: 8, actor: 0x0010_4C16, topic: 0x0300_1234 },
             Msg::Pick { seq: 9, index: 3, info: 0x0012_3456 },
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
             Msg::Button { seq: 12, index: 2 },
+            Msg::Refresh { seq: 13 },
             Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1] }, items: vec![] } },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
@@ -857,6 +898,7 @@ mod tests {
         assert_eq!(Msg::Open { seq: 1, actor: 10, topic: 20 }.encode()[0], T_GREET);
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
+        assert_eq!(Msg::Refresh { seq: 1 }.encode()[0], 10);
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
         let shown = Msg::MenuReply { seq: 1, reply: MenuReply { then: MenuThen::Shown { message: FormId(10), buttons: 3, hidden: vec![1] }, items: vec![] } }.encode();

@@ -464,7 +464,13 @@ impl<'a> Game<'a> {
         }
         // A list a script changed (One111's SetConditionFormOne…, `crate::nvse_one111`).
         let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::One(info), &def.conditions);
-        let r = self.eval_conditions(&conds, Some(speaker), listener, &format!("INFO {info}"));
+        let label = format!("INFO {info}");
+        // Co-op: listeners' skills count in this player's lines (`crate::coop_listen`).
+        let r = if listener == Some(FormId::PLAYER_REF) {
+            self.with_listen_boost(|g| g.eval_conditions(&conds, Some(speaker), listener, &label))
+        } else {
+            self.eval_conditions(&conds, Some(speaker), listener, &label)
+        };
         if crate::cond::combine_results(&r) {
             Ok(r)
         } else {
@@ -1254,6 +1260,9 @@ impl<'a> Game<'a> {
             c.choices = choices;
             c.topic_list = def.choices.is_empty();
         }
+        // Co-op: kept so the list can be built again when a listener comes or goes
+        // (`crate::coop_listen`).
+        self.listen_offered = Some((actor, topic, info));
         self.dialogue_transition();
     }
 
@@ -1636,7 +1645,7 @@ impl<'a> Game<'a> {
             Operand::Value(x) => Some(x),
             Operand::Global(g) => g.and_then(|g| self.world.global(FormId(g)).ok()).map(|v| v as f64),
         };
-        let have = self.condition_value(c, Some(FormId::PLAYER_REF), "dialogue challenge");
+        let have = self.with_listen_boost(|g| g.condition_value(c, Some(FormId::PLAYER_REF), "dialogue challenge"));
         (needed, Some(have), skill)
     }
 
@@ -1854,7 +1863,9 @@ impl<'a> Game<'a> {
         let diff_setting = crate::combat::setting(self, diff_gmst, diff_default);
         let difficulty_value = ((100.0 - diff_setting) / 100.0).max(0.0);
 
+        // Co-op: a listener's higher Speech and Charisma count (`crate::coop_listen`).
         let speech = crate::functions::actor::actor_value_capped(self, FormId::PLAYER_REF, crate::actor_values::SPEECH);
+        let speech = self.player_value_in_talk(crate::actor_values::SPEECH, speech);
         let speech_base = crate::combat::setting(self, "fSpeechChallengeSpeechBase", 50.0);
         let speech_mult = crate::combat::setting(self, "fSpeechChallengeMultiplier", 2.0);
         let speech_value = (((speech - speech_base) * speech_mult) / 100.0 + 1.0).max(0.0);
@@ -1868,6 +1879,7 @@ impl<'a> Game<'a> {
                 crate::actor_values::CHARISMA,
                 crate::functions::actor::actor_value(self, FormId::PLAYER_REF, crate::actor_values::CHARISMA).unwrap_or(5.0),
             );
+            let cha = self.player_value_in_talk(crate::actor_values::CHARISMA, cha);
             let char_offset = crate::combat::setting(self, "fDispTargetCharOffset", 5.0);
             let char_mult = crate::combat::setting(self, "fDispTargetCharMult", 10.0);
             let char_base = crate::combat::setting(self, "fDispTargetCharBase", 0.0);
