@@ -183,6 +183,11 @@ impl ViewEase {
         self.moving || self.armed > 0.0
     }
 
+    /// Whether the camera is between two views now.
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
     /// Units `camera` has left to come into a first-person view: the camera is going to one within [`NEAR_EYE`] of
     /// `eye`. A mod can set that view back from the eyes (a saddle). `None` on the way to any other view.
     pub fn into_eye(&self, camera: Vec3, eye: Vec3) -> Option<f32> {

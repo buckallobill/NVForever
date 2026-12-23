@@ -3315,10 +3315,10 @@ fn ensure_body(
                     // included: the arms rig's weapon casts none there, and takes none
                     // from that body.
                     let e = match rig.view {
-                        View::Third => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), place, visibility)).id(),
+                        View::Third => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), place, visibility, crate::fade::drawn(crate::fade::STEPS))).id(),
                         View::First => {
                             let material = arms_material(&mut models.materials, &s.material);
-                            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER))).id()
+                            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER), crate::fade::drawn(crate::fade::STEPS))).id()
                         }
                     };
                     commands.entity(parent).add_child(e);
@@ -3906,12 +3906,12 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s] })
         .collect();
+    // Every mesh of both rigs has a range from its first picture, for [`fade_own_body`] (`fade.rs`: a range
+    // given later is not dithered).
+    for &e in &spawned.drawn {
+        commands.entity(e).insert(crate::fade::drawn(crate::fade::STEPS));
+    }
     if view == View::Third {
-        // Every mesh of the body has a range from its first picture, for [`fade_own_body`] (`fade.rs`: a range
-        // given later is not dithered).
-        for &e in &spawned.drawn {
-            commands.entity(e).insert(crate::fade::drawn(crate::fade::STEPS));
-        }
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
             if uses[p].part.shapes[s].name.as_deref().is_some_and(fnv_actor::mesh::is_light_effect_shape) {
                 // Hidden until the light is on (`flashlight::show_pipboy_glow`); a sheet of
@@ -5569,8 +5569,16 @@ impl Seen {
 /// A camera on the move sees the whole body from this far off the eye, and none of it at
 /// [`nvf_play::view_ease::NEAR_EYE`].
 const BODY_WHOLE: f32 = 120.0;
-/// The player's own arms come back over this last stretch of a move into first person.
+/// The player's own arms, as seen in first person, are whole within `ARMS_NEAR` units of where the player sees
+/// from and gone from `ARMS_BACK` out.
+const ARMS_NEAR: f32 = 6.0;
 const ARMS_BACK: f32 = 12.0;
+
+/// The dither step of the arms and weapon the player sees as their own, the camera `far` units from seeing as the
+/// player does while the view is on the move: from behind they fill the picture.
+fn own_rig_step(far: Option<f32>) -> u8 {
+    far.map_or(crate::fade::STEPS, |far| crate::fade::step((ARMS_BACK - far) / (ARMS_BACK - ARMS_NEAR)))
+}
 
 /// The dither step (`fade.rs`) of one mesh of the body, the camera `far` from the eye while the view is on the
 /// move. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
@@ -5582,7 +5590,7 @@ fn own_body_step(far: Option<f32>, left: Option<f32>, seen: bool, arm: bool, own
     let body = crate::fade::step((far - near) / (BODY_WHOLE - near));
     match left {
         _ if !(arm && own_view) => body,
-        Some(left) => body.max(crate::fade::step((ARMS_BACK - left) / ARMS_BACK)),
+        Some(left) => body.max(own_rig_step(Some(left))),
         None => crate::fade::STEPS,
     }
 }
@@ -5595,19 +5603,36 @@ fn fade_own_body(
     (player, ease): (Option<Res<Player>>, Option<Res<ViewEase>>),
     body: Option<Res<PlayerBody>>,
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
-    mut meshes: Query<(&RenderLayers, &mut bevy::camera::visibility::VisibilityRange)>,
+    bones: Query<&GlobalTransform>,
+    mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
     let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
     let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
-    let far = moving.then(|| ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye)));
+    // The body is not always where the eye says: a get-off clip starts it on the seat, the player already beside it.
+    let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| at.distance(g.translation()));
+    let far = moving.then(|| {
+        let far = ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye));
+        head.map_or(far, |head| head.min(far))
+    });
     let left = ease.as_ref().and_then(|e| e.into_eye(at, eye));
     let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
-    for d in &body.third.drawn {
-        let Ok((layer, mut range)) = meshes.get_mut(d.entity) else { continue };
-        range.set_if_neq(crate::fade::drawn(own_body_step(far, left, *layer == Seen::layer(true), d.arm, own_view)));
+    let third = &body.third;
+    let worn = third.drawn.iter().map(|d| (d.entity, d.arm));
+    for (entity, arm) in worn.chain(third.weapon_parts.iter().map(|p| (p.entity, false))) {
+        let Ok((layer, mut range)) = meshes.get_mut(entity) else { continue };
+        let seen = layer.is_some_and(|l| *l == Seen::layer(true));
+        range.set_if_neq(crate::fade::drawn(own_body_step(far, left, seen, arm, own_view)));
+    }
+    // The first-person rig, shown or about to be.
+    let step = own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye)));
+    if let Some(first) = body.first.as_ref() {
+        for entity in first.drawn.iter().map(|d| d.entity).chain(first.weapon_parts.iter().map(|p| p.entity)) {
+            let Ok((_, mut range)) = meshes.get_mut(entity) else { continue };
+            range.set_if_neq(crate::fade::drawn(step));
+        }
     }
 }
 
@@ -8768,9 +8793,14 @@ mod tests {
         // Coming into first person the own arms get out of the way too, and are back on arrival.
         assert_eq!(own_body_step(Some(40.0), Some(40.0), true, true, true), 0);
         assert_eq!(own_body_step(Some(90.0), Some(90.0), true, true, true), whole / 2);
-        assert_eq!(own_body_step(Some(6.0), Some(6.0), true, true, true), whole / 2);
+        assert_eq!(own_body_step(Some(9.0), Some(9.0), true, true, true), whole / 2);
         assert_eq!(own_body_step(Some(0.0), Some(0.0), true, true, true), whole);
         assert_eq!(own_body_step(Some(6.0), Some(6.0), true, false, true), 0);
+        // The first-person rig: only at the eye.
+        assert_eq!(own_rig_step(None), whole);
+        assert_eq!(own_rig_step(Some(3.0)), whole);
+        assert_eq!(own_rig_step(Some(9.0)), whole / 2);
+        assert_eq!(own_rig_step(Some(50.0)), 0);
     }
 
     #[test]
