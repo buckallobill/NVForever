@@ -712,8 +712,11 @@ fn a_thrown_persons_thighs_are_braced() {
         w.step();
     }
     let n = nodes(&w, 0x14);
-    // The knee is ahead of the hip; this figure's knees bend toward +y, so forward is -y.
-    assert!(n[3].translation[1] < n[2].translation[1] - 8.0, "knee {:?}, hip {:?}", n[3].translation, n[2].translation);
+    // The knee is ahead of the hip as the pelvis has it: the whole body turns over in the air. This figure's knees bend
+    // toward +y, so forward is the pelvis's -y.
+    let (knee, hip) = (n[3].translation, n[2].translation);
+    let thigh = n[0].inverse().rotate([knee[0] - hip[0], knee[1] - hip[1], knee[2] - hip[2]]);
+    assert!(thigh[1] < -8.0, "hip to knee {thigh:?} as the pelvis has it: knee {knee:?}, hip {hip:?}");
 }
 
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
