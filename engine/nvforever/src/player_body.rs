@@ -4633,7 +4633,11 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     for (c, tag, w, mode) in want.iter().filter(|_| !covered) {
         let quicker = if *tag == TAG_EQUIP { f.holster_speed } else { 1.0 };
         let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade() / quicker) };
+        let fresh = !a.layers.iter().any(|l| l.tag == *tag && Arc::ptr_eq(&l.clip, &c.clip));
         let l = a.want(&c.clip, *tag, *w, *mode, fade);
+        if *tag == TAG_HOLSTER && fresh {
+            a.layers[l].time = holster_from(f.hands.phase, c.clip.length());
+        }
         if *tag == TAG_EQUIP {
             a.layers[l].rate = f.equip_rate;
         }
@@ -5489,6 +5493,16 @@ fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32)
     match hits.filter(|&h| h > BED_EYE_INSIDE).min_by(f32::total_cmp) {
         Some(h) if h - margin < len => from + d / len * (h - margin).clamp(0.0, len),
         _ => to,
+    }
+}
+
+/// Where a holster clip newly taken up starts: at its end with the weapon already away, else at its start, the putting
+/// away. From the start it put empty hands up as round a gun after a get-up, or any idle that had covered the body.
+fn holster_from(phase: WeaponPhase, length: f32) -> f32 {
+    if phase == WeaponPhase::Holstered {
+        length
+    } else {
+        0.0
     }
 }
 
@@ -10311,6 +10325,12 @@ mod arm_gesture_tests;
 #[cfg(test)]
 mod drawn_weapon_tests {
     use super::*;
+
+    #[test]
+    fn a_weapon_already_away_is_not_put_away_again() {
+        assert_eq!(holster_from(WeaponPhase::Holstered, 1.5), 1.5);
+        assert_eq!(holster_from(WeaponPhase::Holstering, 1.5), 0.0);
+    }
 
     #[test]
     fn a_thrown_rider_forgets_the_drawn_weapon_unless_it_is_wanted_out() {
