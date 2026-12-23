@@ -6049,6 +6049,14 @@ impl DoorPlacement<'_, '_> {
     }
 }
 
+/// Upside down at a landing the rider's eye is under the ground: it is kept this far over
+/// the terrain.
+const EYE_CLEARANCE: f32 = 12.0;
+
+fn over_ground(phys: &PhysState, eye: Vec3) -> Vec3 {
+    phys.terrain_z(eye.x, eye.y).map_or(eye, |ground| eye.with_z(eye.z.max(ground + EYE_CLEARANCE)))
+}
+
 fn sync_seat(
     mut ride: ResMut<RideToggle>,
     bikes: Bikes,
@@ -6078,6 +6086,10 @@ fn sync_seat(
             player,
             &mut rider.view,
         );
+        if let Some(phys) = rider.phys.as_deref() {
+            m.pose.eye = over_ground(phys, m.pose.eye);
+            player.body_eye = player.body_eye.map(|e| over_ground(phys, Vec3::from_array(e)).to_array());
+        }
     }
 }
 
