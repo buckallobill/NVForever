@@ -910,6 +910,10 @@ pub(super) fn pose(
     let a = &mut rig.animator;
     // Start fresh each frame without advancing or replacing the on-foot layers.
     a.locals[..a.skel.locals.len()].copy_from_slice(&a.skel.locals);
+    // A holstered gun hangs from its holster bone: at the node's bind place it stood upright beside the head.
+    if let Some((node, place)) = rig.weapon_node.zip(rig.holstered_weapon) {
+        a.locals[node] = place;
+    }
     if let Some(&i) = a.skel.by_name.get("Bip01") {
         a.locals[i] = Transform::IDENTITY;
     }
