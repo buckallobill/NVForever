@@ -88,6 +88,10 @@ pub struct AttachSpec {
     pub rests_under_pipboy: bool,
 }
 
+/// Up from the anchor this far is taken to be clear; a higher pivot is first reached from here, so
+/// a roof or an overhang between does not leave the camera above it.
+const BODY_UNITS: f32 = 100.0;
+
 /// A move in one write beyond these is a cut, drawn as written.
 const CUT_UNITS: f32 = 40.0;
 const CUT_RADIANS: f32 = 0.35;
@@ -522,11 +526,14 @@ fn place(
         following.look.step(attached.turn, &limits, dt);
     }
     // Toward the point of the anchor under (or over) the eye.
-    let pivot = anchor.pos + frame * Vec3::new(0.0, 0.0, spec.offset[2]);
+    let mut pivot = anchor.pos + frame * Vec3::new(0.0, 0.0, spec.offset[2]);
     if let (true, Some(phys)) = (spec.collide, phys.as_deref_mut()) {
-        let along = eye - pivot;
-        let length = along.length();
-        if length > 1e-3 {
+        let mut reach = |from: Vec3, to: Vec3| {
+            let along = to - from;
+            let length = along.length();
+            if length <= 1e-3 {
+                return to;
+            }
             let filter = Filter {
                 exclude: anchor.exclude.iter().map(|&id| Key::Ref(id)).collect(),
                 no_actors: true,
@@ -535,13 +542,17 @@ fn place(
                 ..Default::default()
             };
             let hit = phys.ray(
-                pivot.to_array(),
+                from.to_array(),
                 along.to_array(),
                 length + WALL_MARGIN,
                 filter,
             );
-            eye = pulled_in(pivot, eye, hit.map(|h| h.distance));
+            pulled_in(from, to, hit.map(|h| h.distance))
+        };
+        if spec.offset[2] > BODY_UNITS {
+            pivot = reach(anchor.pos + frame * Vec3::new(0.0, 0.0, BODY_UNITS), pivot);
         }
+        eye = reach(pivot, eye);
     }
     following.eye = eye;
     following.pivot = pivot;
@@ -852,6 +863,34 @@ mod tests {
         frame(&mut world, 0.016);
         let at = eye(&world, camera);
         assert!((at.y - (-120.0 + WALL_MARGIN)).abs() < 1.0, "{at}");
+    }
+
+    #[test]
+    fn a_high_camera_stays_under_a_roof() {
+        const ROOF: u32 = 0xFF10_0003;
+        let (mut world, camera) = world();
+        let mut phys = PhysState::default();
+        let v = vec![
+            [-500.0, -500.0, 150.0],
+            [500.0, -500.0, 150.0],
+            [500.0, 500.0, 150.0],
+            [-500.0, 500.0, 150.0],
+        ];
+        assert!(phys
+            .world
+            .add_query_trimesh(ROOF, &v, &[[0, 1, 2], [0, 2, 3]]));
+        phys.world.update_queries();
+        world.insert_resource(phys);
+        let mut spec = chase(1);
+        spec.offset = [0.0, -200.0, 300.0];
+        spec.collide = true;
+        world
+            .resource_mut::<AttachedCamera>()
+            .set(Want::Attached(spec));
+        world.resource_mut::<AttachedCamera>().anchor = Some(anchor(Vec3::ZERO));
+        frame(&mut world, 0.016);
+        let at = eye(&world, camera);
+        assert!(at.z < 150.0, "{at}");
     }
 
     #[test]
