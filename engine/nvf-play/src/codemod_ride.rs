@@ -1736,6 +1736,14 @@ impl RideToggle {
         }
     }
 
+    /// While a bike is stood up off the ground: its frame once it is up. Whoever stands it up is
+    /// placed by this; only the hands go with the bike.
+    pub fn rising_frame(&self, root: Entity) -> Option<Quat> {
+        let m = self.mounted.as_ref().filter(|m| m.root == root)?;
+        m.stand.as_ref().filter(|s| s.lying())?;
+        Some(bike_frame_from_rotation(bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean)))
+    }
+
     pub fn mounted_root(&self) -> Option<Entity> {
         self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
     }
@@ -1926,6 +1934,15 @@ impl Mount {
     fn drawn_yaw(&self) -> f32 {
         let before = self.before_step.map_or(self.yaw, |b| b.0);
         self.draw_alpha.map_or(self.yaw, |a| self.yaw - (1.0 - a) * wrap_angle(self.yaw - before))
+    }
+
+    /// The lean the bike shows: `pose.lean`, or on the way up from where it lay. The ride itself
+    /// (springs, crashes, the camera) goes by `pose.lean`.
+    fn shown_lean(&self) -> f32 {
+        match self.stand.as_ref().filter(|s| s.lying()) {
+            Some(rise) => rise.from + (self.pose.lean - rise.from) * rise.share(),
+            None => self.pose.lean,
+        }
     }
 
     fn drawn_lean(&self) -> f32 {
@@ -3361,11 +3378,22 @@ struct PitchStepOutcome {
 struct Settle {
     from: f32,
     age: f32,
+    /// Seconds the whole way takes.
+    time: f32,
 }
 
 impl Settle {
     fn new(from: f32) -> Self {
-        Self { from, age: 0.0 }
+        Self { from, age: 0.0, time: SETTLE_TIME }
+    }
+
+    /// Up off the ground from `from`, where it lies.
+    fn rising(from: f32) -> Self {
+        Self { from, age: -RISE_WAIT, time: RISE_TIME }
+    }
+
+    fn lying(&self) -> bool {
+        self.from.abs() > LYING_LEAN
     }
 
     /// Takes `dt` seconds more and returns the share of the way gone, eased at both ends.
@@ -3374,8 +3402,9 @@ impl Settle {
         self.share()
     }
 
+    /// The share of the way gone.
     fn share(&self) -> f32 {
-        let k = (self.age / SETTLE_TIME).min(1.0);
+        let k = (self.age / self.time).clamp(0.0, 1.0);
         k * k * (3.0 - 2.0 * k)
     }
 }
@@ -4020,6 +4049,12 @@ const STAND_LEAN_RATE: f32 = 9_f32.to_radians() / 0.35;
 // [design] Getting on and off, the bike goes between the stand's lean and the rider's over this long,
 // seconds, and the bars come straight with it: the rider's hands are on them all the way.
 const SETTLE_TIME: f32 = 0.6;
+/// [design] A bike leaning further than this (radians) when someone gets on lies on the ground: it
+/// is stood up over this long (seconds), once hands have had time to reach down for it, and takes no
+/// controls until it is up.
+const LYING_LEAN: f32 = 0.6;
+const RISE_WAIT: f32 = 0.3;
+const RISE_TIME: f32 = 0.8;
 // [design] The stand leg swings this far up (about its node's local Z) to fold while
 // riding or once the bike is knocked over, and back down when parked.
 const STAND_FOLD_ANGLE: f32 = 95_f32.to_radians();
@@ -5824,6 +5859,9 @@ fn drive(
             })
             .unwrap_or(1.0);
         let mut controls = m.controls.limited(m.speed, limit);
+        if m.stand.as_ref().is_some_and(Settle::lying) {
+            controls = default();
+        }
         if m.throttle_cut > 0.0 {
             controls.gas = 0.0;
             m.throttle_cut = (m.throttle_cut - dt).max(0.0);
@@ -6028,7 +6066,9 @@ fn drive(
             m.pose.lean += (REST_BANK - m.pose.lean) * m.stop.blend();
             if let Some(settle) = &mut m.stand {
                 let k = settle.step(dt);
-                m.pose.lean = settle.from + (m.pose.lean - settle.from) * k;
+                if !settle.lying() {
+                    m.pose.lean = settle.from + (m.pose.lean - settle.from) * k;
+                }
                 if k >= 1.0 {
                     m.stand = None;
                 }
@@ -6368,7 +6408,7 @@ fn drive(
                 static ON: std::sync::Once = std::sync::Once::new();
                 ON.call_once(|| info!("mod ride: idle vibration on"));
             }
-            root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean + idle);
+            root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.shown_lean() + idle);
             m.pose.seconds = time.elapsed_secs();
             m.pose.speed_fraction = (m.speed.abs() / top.max(1.0)).min(1.0);
             let brake_pose = if previous_speed > 0.0 || !reversing {
@@ -6816,7 +6856,7 @@ impl Rider<'_, '_> {
 
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
-        let (root, yaw, lean) = (m.root, m.yaw, m.pose.lean);
+        let (root, yaw, lean) = (m.root, m.yaw, m.shown_lean());
         let side = self.get_off.get(root).map_or(GET_OFF_SIDE, |g| g.0);
         self.ease_seat();
         ride.parked.insert(
@@ -7315,10 +7355,18 @@ fn mount(
     };
     // A parked bike goes over from its stand to the rider's lean, not by way of upright.
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
-    let stand = parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean));
+    let lies = (upright.inverse() * tf.rotation).to_scaled_axis().x * -1.0;
+    let stand = if lies.abs() > LYING_LEAN {
+        info!("mod ride: standing the bike up from {:.0} degrees", lies.to_degrees());
+        Some(Settle::rising(lies))
+    } else {
+        parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean))
+    };
+    // The rider starts on the bike as it lies; from its stand, on the bike upright.
+    let seat_tf = if stand.as_ref().is_some_and(Settle::lying) { *tf } else { upright_tf };
     let bars_rest = parked.and_then(|s| s.bars).map(|(node, _, rest)| (node, rest));
     let wheels_rest = parked.map(|s| s.wheels).unwrap_or_default();
-    let shown = bike_rotation(yaw, pitch, stand.map_or(0.0, |s| s.from));
+    let shown = bike_rotation(yaw, pitch, stand.as_ref().map_or(0.0, |s| s.from));
     rider.commands.queue(move |world: &mut World| {
         if let Some(mut tf) = world.get_mut::<Transform>(root) {
             tf.rotation = shown;
@@ -7419,7 +7467,7 @@ fn mount(
     if let Some(ease) = rider.ease.as_deref_mut() {
         ease.offer(SEAT_EASE);
     }
-    bikes.snap_with(m, 0.0, &upright_tf, &mut rider.seat, player, &mut rider.view);
+    bikes.snap_with(m, 0.0, &seat_tf, &mut rider.seat, player, &mut rider.view);
     true
 }
 
@@ -9931,8 +9979,26 @@ mod tests {
             .unwrap()
             .game
             .end_knockout(FormId::PLAYER_REF);
+        // It lies on its right side: getting on stands it up from there, not in one frame.
+        let lying = bike_rotation(0.0, 0.0, -TIP_ANGLE);
+        world.get_mut::<Transform>(root).unwrap().rotation = lying;
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
-        assert!(!world.resource::<RideToggle>().downed.contains_key(&root));
+        assert!(world.get::<Transform>(root).unwrap().rotation.angle_between(lying) < 1e-3);
+        let mut ride = world.resource_mut::<RideToggle>();
+        assert!(!ride.downed.contains_key(&root));
+        let up = ride.rising_frame(root).expect("being stood up") * Vec3::Z;
+        assert!(up.z > 0.99, "bodies go by the bike once up: {up}");
+        let m = ride.mounted.as_mut().unwrap();
+        assert_eq!(m.pose.lean, 0.0, "the ride goes by its own lean");
+        let mut last = m.shown_lean();
+        assert!((last + TIP_ANGLE).abs() < 1e-3, "{last}");
+        for _ in 0..60 {
+            m.stand.as_mut().unwrap().step((RISE_WAIT + RISE_TIME) / 60.0);
+            let now = m.shown_lean();
+            assert!(now >= last && now - last < 4_f32.to_radians(), "{now} after {last}");
+            last = now;
+        }
+        assert!(last.abs() < 1e-3, "upright: {last}");
     }
 
     #[test]

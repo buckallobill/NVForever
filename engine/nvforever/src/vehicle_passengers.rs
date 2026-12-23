@@ -1220,7 +1220,8 @@ fn collect_live_vehicles(
             .and_then(|b| b.bound_ride_key(world_p.handle_tokens.get(root).ok()?.0))
             .map_or_else(|| vehicle_id_for(&label, ord), |key| mount_seat_id(&key));
 
-        let frame = bike_frame_from_rotation(root_tf.rotation);
+        let frame = world_p.ride.as_deref().and_then(|r| r.rising_frame(root))
+            .unwrap_or_else(|| bike_frame_from_rotation(root_tf.rotation));
         let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
         let up_game = (frame * Vec3::Z).normalize_or(Vec3::Z);
         let right_game = (frame * Vec3::X).normalize_or(Vec3::X);
