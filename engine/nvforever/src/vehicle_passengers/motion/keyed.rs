@@ -264,11 +264,21 @@ pub(crate) struct Posed {
     pub off: [f32; 5],
 }
 
+/// How a move began.
+#[derive(Clone, Copy)]
+pub(crate) struct Start {
+    /// Getting in, not out.
+    pub entering: bool,
+    /// How far open the door was.
+    pub open: f32,
+}
+
 /// The pose `t` seconds into `motion`, between `stand` and `sit` (bone transforms, the root's in
-/// the space of `place`). `open` is how far open the door was when it began.
+/// the space of `place`).
 pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
-    entering: bool, open: f32, place: &Place, t: f32) -> Posed
+    start: Start, place: &Place, t: f32) -> Posed
 {
+    let Start { entering, open } = start;
     let t = t.clamp(0.0, motion.duration);
     let (standing, seated) = (body(limbs, stand), body(limbs, sit));
     let open = fraction(motion, SeatPart::Door, open, 0.0, t);
@@ -403,7 +413,7 @@ pub(crate) mod tests {
         ] };
         let door = |p: Vec3, _: f32| p;
         let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
-        let at = |t: f32| body(&limbs, &pose(&limbs, &stand, &stand, &motion, true, 0.0, &place, t).locals).world;
+        let at = |t: f32| body(&limbs, &pose(&limbs, &stand, &stand, &motion, Start { entering: true, open: 0.0 }, &place, t).locals).world;
         let rest = body(&limbs, &stand).world;
         let yaw = |i: usize, t: f32| (at(t)[i].rotation * rest[i].rotation.inverse() * Vec3::X).angle_between(Vec3::X).to_degrees();
         for t in [0.0, 2.0] { assert!(yaw(limbs.pelvis, t) < 0.1); }
@@ -450,7 +460,7 @@ pub(crate) mod tests {
         let foot = limbs.legs[0].unwrap()[2];
         let start = body(&limbs, &stand).world[foot].translation;
         for n in 24..=96 {
-            let at = body(&limbs, &pose(&limbs, &stand, &stand, &motion, true, 0.0, &place, n as f32 / 60.0).locals).world[foot].translation;
+            let at = body(&limbs, &pose(&limbs, &stand, &stand, &motion, Start { entering: true, open: 0.0 }, &place, n as f32 / 60.0).locals).world[foot].translation;
             assert!(at.distance(start) < 1.0, "{n}: {}", at.distance(start));
         }
     }
@@ -482,13 +492,13 @@ pub(crate) mod tests {
         let normal = lengths(&limbs, &stand);
         for (entering, first, last) in [(true, &stand, &sit), (false, &sit, &stand)] {
             for (t, want) in [(0.0, first), (1.4, last)] {
-                let got = body(&limbs, &pose(&limbs, &stand, &sit, &motion, entering, 0.0, &place, t).locals).world;
+                let got = body(&limbs, &pose(&limbs, &stand, &sit, &motion, Start { entering, open: 0.0 }, &place, t).locals).world;
                 for (i, (a, b)) in got.iter().zip(&body(&limbs, want).world).enumerate() {
                     assert!(a.translation.distance(b.translation) < 0.2, "bone {i} at {t}: {:?} {:?}", a.translation, b.translation);
                 }
             }
             for n in 0..=84 {
-                let p = pose(&limbs, &stand, &sit, &motion, entering, 0.0, &place, n as f32 / 60.0);
+                let p = pose(&limbs, &stand, &sit, &motion, Start { entering, open: 0.0 }, &place, n as f32 / 60.0);
                 for (a, b) in lengths(&limbs, &p.locals).iter().zip(&normal) {
                     assert!((a - b).abs() < 0.01, "a bone went from {b} to {a}");
                 }
@@ -513,7 +523,7 @@ pub(crate) mod tests {
         let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
         let foot = body(&limbs, &stand).world[limbs.legs[0].unwrap()[2]].translation;
         for n in 12..=36 {
-            let p = pose(&limbs, &stand, &sit, &motion, true, 0.0, &place, n as f32 / 60.0);
+            let p = pose(&limbs, &stand, &sit, &motion, Start { entering: true, open: 0.0 }, &place, n as f32 / 60.0);
             let world = body(&limbs, &p.locals).world;
             assert!(world[limbs.legs[0].unwrap()[2]].translation.distance(foot) < 0.05, "the foot slid");
             let hand = world[limbs.arms[0].unwrap()[2]].translation;

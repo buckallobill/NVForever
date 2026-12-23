@@ -549,11 +549,18 @@ pub const CHASE_UP: f32 = 70.0;
 /// How quickly the following camera closes on its place (per second) [design].
 const CHASE_RATE: f32 = 5.0;
 
+/// What the bike crash camera stays out of: the cars, and where their meshes are.
+type CrashCars<'w, 's> = (
+    Option<Res<'w, crate::codemod_vehicles::CodemodVehiclesRenderState>>,
+    Query<'w, 's, &'static Children>,
+    Query<'w, 's, (&'static GlobalTransform, &'static bevy::camera::primitives::Aabb)>,
+);
+
 /// While the body lies, hold the camera where it was when the player fell, and while the
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): (Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&Children>, Query<(&GlobalTransform, &bevy::camera::primitives::Aabb)>),
+    (cars, children, meshes): CrashCars,
 ) {
     let Some(d) = kd.down.as_mut() else { return };
     let Ok(mut t) = cams.single_mut() else { return };

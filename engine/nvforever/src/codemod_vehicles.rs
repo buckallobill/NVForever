@@ -194,7 +194,8 @@ pub fn trace_drawn_cars(
     state: Res<CodemodVehiclesRenderState>,
     roots: Query<&Transform>,
     cameras: Query<(&Transform, Option<&Projection>), With<nvf_play::PlayerCamera>>,
-    (body, bridge, ride): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>, Option<Res<nvf_play::codemod_ride::RideToggle>>),
+    (body, bridge): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>),
+    ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
     globals: Query<&GlobalTransform>,
 ) {
     let Ok((view, lens)) = cameras.single() else { return };

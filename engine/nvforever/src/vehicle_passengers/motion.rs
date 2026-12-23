@@ -402,7 +402,8 @@ fn follow(
         Vec3::from_array(space::to_game(carried.transform_point3(space::to_bevy(point.to_array()))))
     };
     let place = keyed::Place { origin: v.origin, frame: v.frame, door: &door };
-    let posed = keyed::pose(&limbs, stand, sit, motion, travel.entering, travel.start_open, &place, travel.elapsed);
+    let posed = keyed::pose(&limbs, stand, sit, motion,
+        keyed::Start { entering: travel.entering, open: travel.start_open }, &place, travel.elapsed);
     if trace() {
         let at = keyed::body(&limbs, &posed.locals).world;
         let spot = |i: usize| (v.frame.inverse() * (at[i].translation - v.origin)).to_array();
@@ -615,7 +616,9 @@ mod tests {
         assert_eq!(door_open(false, 0.6, 0.6, 0.3, 0.0), 1.0);
         let half = door_open(false, 0.6 + SHUT_AFTER / 2.0, 0.6, 0.3, 0.0);
         assert!((half - 0.75).abs() < 1e-4, "{half}");
-        assert_eq!(door_open(false, 0.6 + SHUT_AFTER, 0.6, 0.3, 0.0), 0.0);
+        // Rounding in the times leaves a hair's width, not exactly zero.
+        let shut = door_open(false, 0.6 + SHUT_AFTER, 0.6, 0.3, 0.0);
+        assert!(shut.abs() < 1e-6, "{shut}");
         assert_eq!(door_open(true, 0.8, 0.8, 0.3, 0.0), 0.0);
     }
 
