@@ -192,6 +192,7 @@ impl State {
             | ApplyForce { token, .. }
             | ApplyTorque { token, .. }
             | DismountActor { token, .. }
+            | ThrowActor { token, .. }
             | MountActor { token, .. }
             | HoldObject { token, .. }
             | Rider { token, .. }

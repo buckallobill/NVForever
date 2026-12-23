@@ -1779,6 +1779,10 @@ fn register_codemod_asset_consumers(app: &mut App) {
                 .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>)
                 .run_if(resource_exists::<nvf_assets::actor::ActorParts>)
                 .run_if(resource_exists::<GameData>),
+            vehicle_passengers::throws::throw_people
+                .before(player_knockdown::watch)
+                .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>)
+                .run_if(resource_exists::<ragdoll::Ragdolls>),
             vehicle_passengers::follow_guest_seat
                 .after(vehicle_passengers::drive_passengers)
                 .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),

@@ -22,6 +22,9 @@ const WORLD_Z: f32 = 100_000.0;
 const MAX_SPEED_KMH: f32 = 500.0;
 const PARTS: u8 = 12;
 const RIDER_WEIGHT: u8 = 13;
+const THROW: u8 = 14;
+/// [`Msg::Throw`]'s `peer` for someone who is no player.
+pub const NO_PEER: u8 = u8::MAX;
 /// The most wheels a vehicle has.
 pub const MAX_WHEELS: usize = fnv_codemod::phase2d::MAX_VEHICLE_WHEELS;
 /// What a full [`VehicleParts::steer`] is on a bike's bars, radians: past the 25 degrees a
@@ -162,6 +165,10 @@ pub enum Msg {
     Launch { peer: u8, motion: Launch },
     /// Observer velocity for a host player or NPC. The normal pose stream owns recovery.
     Shove { actor: u32, velocity: [f32; 3] },
+    /// Guest -> Host: throw me out of this vehicle; `peer` and `actor` are not read.
+    /// Host -> Everyone: `peer`, or with [`NO_PEER`] the host's `actor`, was thrown out of it
+    /// to the side `out` (level, world).
+    Throw { vehicle_id: u32, peer: u8, actor: u32, velocity: [f32; 3], spin: [f32; 3], out: [f32; 2] },
     DoorIntent {vehicle_id:u32,door:u32},
     DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},
     /// Guest -> Host: request to enter the nearest free seat of `vehicle_id` from `pos`.
@@ -218,6 +225,10 @@ impl Msg {
                     }
                     w.u8(wheel.slip);
                 }
+            }
+            Msg::Throw { vehicle_id, peer, actor, velocity, spin, out } => {
+                w.u8(THROW).u32(vehicle_id).u8(peer).u32(actor);
+                for n in velocity.into_iter().chain(spin).chain(out) { w.f32(n); }
             }
             Msg::RiderWeight { vehicle_id, shift } => {
                 w.u8(RIDER_WEIGHT).u32(vehicle_id).u8(shift.to_le_bytes()[0]);
@@ -338,6 +349,15 @@ impl Msg {
                     return None;
                 }
                 Msg::RiderWeight { vehicle_id, shift }
+            }
+            THROW => {
+                use fnv_phys::movement_mod::{MAX_CHAR_SPEED, clamp_vec3_length};
+                let (vehicle_id, peer, actor) = (r.u32()?, r.u8()?, r.u32()?);
+                let velocity = clamp_vec3_length([r.f32()?, r.f32()?, r.f32()?], MAX_CHAR_SPEED)?;
+                let spin = clamp_vec3_length([r.f32()?, r.f32()?, r.f32()?], fnv_codemod::phase2d::MAX_THROW_SPIN)?;
+                let out = [r.f32()?, r.f32()?];
+                if vehicle_id == 0 || !out.iter().all(|x| x.abs() <= 1.01) { return None; }
+                Msg::Throw { vehicle_id, peer, actor, velocity, spin, out }
             }
             9 => {
                 let (peer, vehicle, slot) = (r.u8()?, r.u32()?, r.u8()?);
@@ -507,6 +527,14 @@ mod tests {
                 active: true,
             },
             Msg::Shove { actor: 42, velocity: [-50.0, 20.0, 100.0] },
+            Msg::Throw {
+                vehicle_id: 0x1234_5678,
+                peer: NO_PEER,
+                actor: 42,
+                velocity: [-170.0, 1800.0, 80.0],
+                spin: [0.0, -3.0, 0.5],
+                out: [-1.0, 0.0],
+            },
             Msg::Launch { peer: 2, motion: Launch {
                 velocity: Some([-200.0, 100.0, 450.0]),
                 impulse: Some([50.0, 0.0, 40.0]),

@@ -19,6 +19,8 @@ mod attachments;
 pub mod rig_box;
 mod rig_collision;
 mod part_draw;
+mod throws;
+pub use throws::{Throw, ThrowLane};
 pub(crate) use attachments::dry_spot;
 pub use attachments::{AttachmentFrame, AttachmentPose};
 use fnv_codemod::phase2d::{AttachmentEvent, AttachmentExit};
@@ -557,6 +559,8 @@ struct Phase2dState {
     pending_joint_broken_events: Vec<EventV02>,
     pending_cleanup_trunks: Vec<(u32, Option<u32>, Option<u64>)>,
     pending_dismount_actors: Vec<PendingDismount>,
+    /// Taken by nvforever's `vehicle_passengers::throws`.
+    pending_throws: Vec<Throw>,
     pending_npc_dismount_poses: Vec<(u32, [f32; 3])>,
     saved_vehicles: Vec<SavedCodemodVehicle>,
     body_props: Arc<BTreeMap<HandleToken, BodyProp>>,
@@ -1033,6 +1037,11 @@ impl Phase2dState {
                 }
                 if self.pending_dismount.len() < MAX_PENDING_DISMOUNTS {
                     self.pending_dismount.push((owner, token, actor));
+                }
+            }
+            Phase2dCommand::ThrowActor { token, actor, velocity, spin } => {
+                if self.vehicles.get(&token).is_some_and(|v| v.owner == owner) {
+                    self.ask_throw(Throw { token, actor, velocity, spin });
                 }
             }
             Phase2dCommand::SetUsePrompt { token, prompt } => self.set_use_prompt(owner, token, prompt),
@@ -2260,6 +2269,7 @@ impl Phase2dBridge {
         st.pending_trunk_open.clear();
         st.pending_joint_broken_events.clear();
         st.pending_dismount_actors.clear();
+        st.pending_throws.clear();
         st.pending_npc_dismount_poses.clear();
         st.holding_player_seat = false;
         st.object_events.clear();
@@ -2336,6 +2346,10 @@ impl Phase2dHost for Phase2dBridge {
 
     fn ride_place(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase2d::RidePlace> {
         self.lock().uses.get(&token).filter(|u| &u.owner == owner)?.place.clone()
+    }
+
+    fn throw_way(&self, owner: &OwnerScope, token: HandleToken, actor: u32, velocity: [f32; 3]) -> Result<[f32; 3], String> {
+        Phase2dBridge::throw_way(self, owner, token, actor, velocity)
     }
 
     fn remote_seat(&self, owner: &OwnerScope, token: HandleToken, peer: u8) -> Option<u8> {

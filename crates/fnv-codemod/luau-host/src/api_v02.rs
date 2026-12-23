@@ -3733,6 +3733,14 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("throw_actor", lua.create_function(|lua, (v, actor, velocity, spin): (Value, u32, Value, Option<Value>)| {
+            let velocity = parse_vec3(&velocity, "velocity")?;
+            let spin = spin.map_or(Ok(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), |s| parse_vec3(&s, "spin"))?;
+            match vehicle_motion::throw_actor(handle(&v)?, actor, velocity, spin) {
+                Ok(used) => Ok(MultiValue::from_iter([Value::Table(vec3_table(lua, used)?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("hold_use", lua.create_function(|lua, (v, hold): (Value, bool)| {
             match vehicle_motion::hold_use(handle(&v)?, hold) {
                 Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),

@@ -606,7 +606,7 @@ pub struct RideCrash {
     pub root: Entity,
     pub pivot: [f32; 3],
     pub angvel: [f32; 3],
-    /// Physics reference ID of the bike chassis to spawn clear of.
+    /// Physics reference or vehicle ID of the chassis to spawn clear of.
     pub chassis: Option<u32>,
     /// Unit forward/up direction (game space) for initial overlap push-out.
     pub push_dir: [f32; 3],
@@ -1897,6 +1897,11 @@ impl RideToggle {
             .as_ref()
             .filter(|_| self.enabled)
             .and_then(|m| m.surface.as_ref())
+    }
+
+    /// The player was thrown from another vehicle: the knockdown just started falls as after a crash.
+    pub fn throw_rider(&mut self, crash: RideCrash) {
+        self.pending_crash = Some(crash);
     }
 
     pub fn take_crash(&mut self) -> Option<RideCrash> {

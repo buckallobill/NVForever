@@ -17,6 +17,7 @@
 
 pub(crate) mod grips;
 mod rig_collision;
+pub mod throws;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use fnv_actor::resolve::HUMAN_SKELETON;
@@ -527,6 +528,13 @@ pub struct VehiclePassengersState {
     pub(crate) player_car_seat: Option<(Vec3, Quat)>,
     /// Previous local guest seat assignment `(vehicle_id, seat_index)` to detect dismount.
     guest_local_seat: Option<(u32, usize)>,
+    /// Guest only: throws the host sent, for [`throws::throw_people`].
+    heard_throws: Vec<throws::Heard>,
+    /// Guest only: how the player sits now.
+    seated: Option<throws::Seated>,
+    /// Guest only: the vehicle the player was just thrown from, and how long the host's seat table
+    /// may still show them in it.
+    thrown_out: Option<(u32, f32)>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
     camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -716,6 +724,31 @@ impl VehiclePassengersState {
 
     pub fn set_peer_refs(&mut self, refs: HashMap<u8, u32>) {
         self.peer_refs = refs;
+    }
+
+    /// Which seat of the vehicle `actor` has, by its name in this game.
+    fn seat_in(&self, vehicle_id: u32, actor: u32) -> Option<usize> {
+        self.seats.iter().find_map(|(&(vid, seat), occ)| {
+            let here = match *occ {
+                VehicleOccupant::Npc(id) => id == actor,
+                VehicleOccupant::Player(id) if id == self.local_peer_id => actor == PLAYER_REF,
+                VehicleOccupant::Player(id) => {
+                    actor == nvf_play::coop_downed::PUPPET_BASE + u32::from(id) || self.peer_refs.get(&id) == Some(&actor)
+                }
+            };
+            (vid == vehicle_id && here).then_some(seat)
+        })
+    }
+
+    /// The other player whose body `actor` is here.
+    fn peer_of(&self, actor: u32) -> Option<u8> {
+        self.seats.values().find_map(|occ| match *occ {
+            VehicleOccupant::Player(id) if id != self.local_peer_id => {
+                let puppet = nvf_play::coop_downed::PUPPET_BASE + u32::from(id);
+                (actor == puppet || self.peer_refs.get(&id) == Some(&actor)).then_some(id)
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn remote_driver(&self, vehicle_id: u32, peer: u8) -> bool {
@@ -1685,6 +1718,16 @@ fn handle_host_coop_messages(
                     }
                 }
             }
+            SeatWireMsg::Throw { vehicle_id, velocity, spin, .. } => {
+                let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
+                let held = v.seats.iter().find(|s| {
+                    state.seats.get(&(vehicle_id, s.index)) == Some(&VehicleOccupant::Player(from_peer))
+                });
+                if let (Some(held), LiveVehicleRef::Car(token), Some(bridge)) = (held, v.kind, world_p.bridge2d.as_deref()) {
+                    let actor = held.occupant.unwrap_or(guest_actor);
+                    bridge.ask_throw(nvf_play::codemod_p2d::Throw { token, actor, velocity, spin });
+                }
+            }
             SeatWireMsg::Leave { vehicle_id } => {
                 let held: Vec<usize> = state
                     .seats
@@ -1991,6 +2034,19 @@ fn handle_guest_coop_sync(
             }
             continue;
         }
+        if let SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out } = message {
+            let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id);
+            if let Some(LiveVehicleRef::Car(token)) = car.map(|v| v.kind).filter(|_| state.heard_throws.len() < 32) {
+                let actor = match peer {
+                    nvf_play::coop_vehicle_seats::NO_PEER => actor,
+                    id if id == state.local_peer_id => PLAYER_REF,
+                    id => nvf_play::coop_downed::PUPPET_BASE + u32::from(id),
+                };
+                let seat = state.seat_in(vehicle_id, actor);
+                state.heard_throws.push(throws::Heard { token, vehicle_id, actor, velocity, spin, out, seat });
+            }
+            continue;
+        }
         if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
             if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
                 if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
@@ -2212,6 +2268,9 @@ fn handle_guest_coop_sync(
     // 3. Mirror host's authoritative seat table onto local vehicles (cars & bikes) so
     //    `validate_mount`, collision exclusion, and impact filtering match the host.
     let my_peer = state.local_peer_id;
+    if let Some((from, _)) = state.thrown_out {
+        state.seats.retain(|&(vid, _), occ| vid != from || *occ != VehicleOccupant::Player(my_peer));
+    }
     let host_assigned = state.seats.iter().find_map(|(&(vid, sidx), &occ)| {
         (occ == VehicleOccupant::Player(my_peer)).then_some((vid, sidx))
     });
