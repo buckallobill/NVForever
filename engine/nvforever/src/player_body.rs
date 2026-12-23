@@ -2094,6 +2094,15 @@ impl Default for Motion {
     }
 }
 
+/// The rigs posed on a code-mod car's seat this frame.
+#[derive(Clone, Copy)]
+struct CarView {
+    pose: nvf_play::codemod_ride::RidePose,
+    third: bool,
+    first: bool,
+    hidden: bool,
+}
+
 #[derive(Resource, Default)]
 pub struct PlayerBody {
     /// Draw the body in first person too (`--first-person-body`, the settings page).
@@ -2138,6 +2147,9 @@ pub struct PlayerBody {
     ridden: Option<nvf_play::codemod_ride::RidePose>,
     /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
     car_arms: Option<nvf_play::codemod_ride::RidePose>,
+    /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
+    /// by the placed camera ([`ride::show_drawn_car_view`]).
+    car_view: Option<CarView>,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
@@ -2682,6 +2694,14 @@ impl Plugin for PlayerBodyPlugin {
                 sync_codemod_body_visibility_mask
                     .after(sync_dialogue_rig_visibility)
                     .after(sync_hidden_biped_slots)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                PostUpdate,
+                ride::show_drawn_car_view
+                    .after(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(sync_codemod_body_visibility_mask)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
@@ -5960,6 +5980,7 @@ fn drive_body(
     state.head_eye = None;
     state.ridden = None;
     state.car_arms = None;
+    state.car_view = None;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let own_body = state.first_person_body && !headless;
@@ -6146,7 +6167,7 @@ fn drive_body(
             .next()
             .map(|gt| {
                 let cam_game = Vec3::from_array(nvf_play::space::to_game(gt.translation()));
-                cam_game.distance_squared(car_pose.eye) > 55.0 * 55.0
+                !ride::from_the_seat(cam_game, &[car_pose.eye])
             })
             .unwrap_or_else(|| knock.third_person_view(&control))
     } else {
@@ -6166,29 +6187,41 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        let pose = ride.filter(|p| third_view || p.grips.iter().any(Option::is_some));
         let mut first = false;
         let mut third = false;
         let mut body_check = None;
-        if let Some(p) = pose {
+        // A code-mod car's camera is a layer its script writes after this: pose both rigs
+        // and choose once it is placed. Any other ride knows its view now.
+        let either = car_ride.is_some();
+        if let Some(p) = ride {
             let scale = body.scale * script_scale;
             let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
                 .and_then(|root| ride_clips.get(root).ok());
             let surface = ride_toggle.as_deref().and_then(|r| r.surface());
-            if third_view {
+            if either || third_view {
                 (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
                 state.ridden = third.then_some(p);
-            } else if let Some(f) = body.first.as_mut() {
-                (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
-                state.car_arms = car_ride.filter(|_| first);
-                for part in &mut f.weapon_parts {
-                    if let Ok(mut v) = visibility.get_mut(part.entity) {
-                        *v = Visibility::Hidden;
-                        part.shown = Some(false);
+            }
+            if (either || !third_view) && p.grips.iter().any(Option::is_some) {
+                if let Some(f) = body.first.as_mut() {
+                    (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
+                    state.car_arms = car_ride.filter(|_| first);
+                    for part in &mut f.weapon_parts {
+                        if let Ok(mut v) = visibility.get_mut(part.entity) {
+                            *v = Visibility::Hidden;
+                            part.shown = Some(false);
+                        }
                     }
                 }
             }
         }
+        state.car_view = car_ride.map(|pose| CarView { pose, third, first, hidden });
+        // Until the camera is placed, last frame's says which is drawn.
+        if either {
+            third &= third_view;
+            first &= !third_view;
+        }
+        let body_check = body_check.filter(|_| third);
         log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None }, body_check);
         show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
         return;
