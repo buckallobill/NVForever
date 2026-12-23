@@ -15,6 +15,7 @@
 //!   [`sample_terrain_height`], [`get_biome`]).
 
 use crate::bindings::{Bindings, Control, ControlInput, InputDevice};
+use crate::camera_attach::{Anchor, AttachSpec, AttachedCamera, CameraAttachSet, CameraWantSet, Look, LookLimits, Want};
 use crate::pad::{ActionPads, PadInput};
 use crate::phys::PhysState;
 use crate::player::{MoveIntent, Player};
@@ -29,6 +30,7 @@ use fnv_codemod::modifiers::{BlendMode, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 pub use fnv_codemod::phase2b::BodyVisibility;
 use fnv_codemod::phase2b::{
+    CameraAnchor, CameraAttach, CameraLook,
     AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
     LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost, RayFilter,
     RayHit as HostRayHit, RaySegment, SweepHit as HostSweepHit, SwingMode, MAX_RAYCAST_BATCH,
@@ -845,6 +847,9 @@ pub struct CameraLayerState {
     /// Where the layers put the player's own eye, from the feet (`note_eye`).
     eye_offset: Option<[f32; 3]>,
     visibility: BodyVisibility,
+    /// The pose layers that put the camera on an anchor ([`CameraLayerState::set_attached_layer`]).
+    /// Each also stands in `pose_layers`, for its place in the order and its body visibility.
+    attaches: BTreeMap<ModLayerKey, AttachSpec>,
     /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
     /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
     pose_tracks: BTreeMap<ModLayerKey, TickTrack<CameraPoseLayer>>,
@@ -880,7 +885,103 @@ impl CameraLayerState {
     /// being removed, but only if one of them says where the player's own eye is: without
     /// one the view would have nowhere right to go. Movement locks and cosmetic layers stay.
     pub(crate) fn set_resting(&mut self, full_pipboy: bool) {
-        self.resting = full_pipboy && self.eye_offset.is_some() && self.eye_layer().is_some();
+        // An attached camera says for itself whether it rests.
+        self.resting = full_pipboy
+            && match self.top_attach() {
+                Some(attach) => attach.rests_under_pipboy,
+                None => self.eye_offset.is_some() && self.eye_layer().is_some(),
+            };
+    }
+
+    /// A layer that puts the camera on an anchor, beside [`CameraLayerState::set_layer`]'s in the
+    /// same order and cleared the same way. `spec` gives its place, its movement lock and its
+    /// body visibility; the rest of it is not read.
+    pub fn set_attached_layer(&mut self, owner: &str, name: &str, spec: CameraLayerSpec, attach: AttachSpec) -> bool {
+        let layer = CameraLayerSpec {
+            priority: spec.priority,
+            load_ordinal: spec.load_ordinal,
+            weight: spec.weight,
+            lock_player_movement: spec.lock_player_movement,
+            body_visibility: spec.body_visibility,
+            ..Default::default()
+        };
+        if !self.set_layer(owner, name, layer) {
+            return false;
+        }
+        let key = ModLayerKey::new(owner, name);
+        self.pose_layers.entry(key.clone()).or_insert_with(|| CameraPoseLayer {
+            priority: spec.priority,
+            load_ordinal: spec.load_ordinal,
+            weight: spec.weight,
+            ..Default::default()
+        });
+        self.pose_tracks.remove(&key);
+        self.attaches.insert(key, attach);
+        true
+    }
+
+    /// The attachment that has the camera: the highest attached layer, unless a layer above it
+    /// places the camera itself.
+    fn top_attach(&self) -> Option<&AttachSpec> {
+        fn order<'a>(key: &'a ModLayerKey, layer: &CameraPoseLayer) -> (i32, u32, &'a ModLayerKey) {
+            (layer.priority, layer.load_ordinal, key)
+        }
+        let (top, attach) = self
+            .attaches
+            .iter()
+            .filter_map(|(key, attach)| {
+                let layer = self.pose_layers.get(key).filter(|l| l.weight > 0.0)?;
+                Some((order(key, layer), attach))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))?;
+        let over = self
+            .pose_layers
+            .iter()
+            .any(|(k, l)| l.override_pos.is_some() && l.weight > 0.0 && order(k, l) > top);
+        (!over).then_some(attach)
+    }
+
+    /// Whether the script turns the view itself, so what is fired along the view (a car
+    /// passenger's gun) takes its aim from the camera. A view that follows the player's own
+    /// look already has it.
+    pub fn aims_its_view(&self) -> bool {
+        if self.resting {
+            return false;
+        }
+        match self.top_attach() {
+            Some(attach) => attach.look != Look::Player,
+            None => {
+                let view = self.resolve_pose(0.0);
+                view.look_at.or(view.world_target).is_some()
+            }
+        }
+    }
+
+    /// What the attached camera is to do this frame ([`crate::camera_attach`]).
+    fn attach_want(&self, clock: Option<TickClock>) -> Want {
+        if self.attaches.is_empty() {
+            return Want::None;
+        }
+        if let Some(attach) = self.top_attach() {
+            return Want::Attached(attach.clone());
+        }
+        let pose = self.resolve_pose_drawn(150.0, clock);
+        match pose.override_pos {
+            Some(pos) => Want::Free { pos, target: pose.look_at.or(pose.world_target) },
+            None => Want::None,
+        }
+    }
+
+    /// Where the attached camera was placed, for the arms that stay under it while it rests
+    /// below the Pip-Boy.
+    fn note_attached_eye(&mut self, eye: Option<[f32; 3]>, feet: [f32; 3]) {
+        if self.resting || self.top_attach().is_none() {
+            return;
+        }
+        self.eye_offset = eye
+            .filter(|_| self.visibility == BodyVisibility::HideHead)
+            .map(|at| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
+            .filter(|o| o.iter().map(|v| v * v).sum::<f32>() < MAX_EYE_FROM_FEET * MAX_EYE_FROM_FEET);
     }
 
     pub(crate) fn is_resting(&self) -> bool {
@@ -899,6 +1000,11 @@ impl CameraLayerState {
 
     /// Keep the eye from the feet, so it rides along.
     pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
+        // An attached camera's eye is noted where it is placed (`note_attached_eye`).
+        if self.top_attach().is_some() {
+            self.eye_seen = None;
+            return;
+        }
         let at = self.eye_layer();
         // Scripts may not run under the Pip-Boy: a layer left as it was keeps the eye it gave
         // while the feet move on.
@@ -931,8 +1037,8 @@ impl CameraLayerState {
 
     /// Generic movement locks (e.g. a dialogue) leave stance untouched.
     pub(crate) fn locks_mounted_stance(&self) -> bool {
-        self.pose_layers.values().any(|l| l.weight > 0.0 && l.lock_player_movement
-            && (l.override_pos.is_some() || (l.orbit_distance.is_some() && l.look_at.is_some())))
+        self.pose_layers.iter().any(|(k, l)| l.weight > 0.0 && l.lock_player_movement
+            && (l.override_pos.is_some() || (l.orbit_distance.is_some() && l.look_at.is_some()) || self.attaches.contains_key(k)))
     }
 
     pub fn has_cosmetic_overrides(&self) -> bool {
@@ -969,6 +1075,7 @@ impl CameraLayerState {
             return false;
         }
         let key = ModLayerKey::new(owner, name);
+        self.attaches.remove(&key);
         let has_pose = spec.orbit_distance.is_some()
             || spec.orbit_distance_min.is_some()
             || spec.orbit_distance_max.is_some()
@@ -1093,6 +1200,7 @@ impl CameraLayerState {
         let mut removed = false;
         removed |= self.pose_layers.remove(&ModLayerKey::new(owner, name)).is_some();
         self.pose_tracks.remove(&ModLayerKey::new(owner, name));
+        self.attaches.remove(&ModLayerKey::new(owner, name));
         if removed { self.refresh_visibility(); }
         removed |= self.roll_rad.clear_layer(owner, name);
         removed |= self.fov_offset_deg.clear_layer(owner, name);
@@ -1104,6 +1212,7 @@ impl CameraLayerState {
         let before_pose = self.pose_layers.len();
         self.pose_layers.retain(|k, _| k.owner != owner);
         self.pose_tracks.retain(|k, _| k.owner != owner);
+        self.attaches.retain(|k, _| k.owner != owner);
         let mut removed = before_pose - self.pose_layers.len();
         if removed != 0 { self.refresh_visibility(); }
         removed += self.roll_rad.retire_owner(owner);
@@ -1120,7 +1229,7 @@ impl CameraLayerState {
         if self.resting {
             return ResolvedCameraPose::default();
         }
-        Self::resolve_layers(&self.pose_layers, base_distance)
+        Self::resolve_layers(&self.pose_layers, &self.attaches, base_distance)
     }
 
     /// Stamp this frame's pose-layer writes with the step they answer (call once per frame,
@@ -1147,10 +1256,10 @@ impl CameraLayerState {
             .iter()
             .map(|(k, latest)| (k.clone(), self.pose_tracks.get(k).and_then(|t| t.sample(time, CAMERA_EXTRAPOLATE_TICKS)).unwrap_or_else(|| latest.clone())))
             .collect();
-        Self::resolve_layers(&drawn, base_distance)
+        Self::resolve_layers(&drawn, &self.attaches, base_distance)
     }
 
-    fn resolve_layers(layers: &BTreeMap<ModLayerKey, CameraPoseLayer>, base_distance: f32) -> ResolvedCameraPose {
+    fn resolve_layers(layers: &BTreeMap<ModLayerKey, CameraPoseLayer>, attaches: &BTreeMap<ModLayerKey, AttachSpec>, base_distance: f32) -> ResolvedCameraPose {
         if layers.is_empty() {
             return ResolvedCameraPose::default();
         }
@@ -1167,7 +1276,11 @@ impl CameraLayerState {
         let mut dist_acc = f64::from(base_distance);
         let mut dist_touched = false;
         let mut offset = [0.0f64; 3];
-        for (_, l) in ordered {
+        for (key, l) in ordered {
+            // An attached camera takes the camera from the layers under it.
+            if l.weight > 0.0 && attaches.contains_key(key) {
+                (out.world_target, out.override_pos, out.look_at) = (None, None, None);
+            }
             let w = f64::from(l.weight);
             if let Some(d) = l.orbit_distance {
                 let next = l.mode.apply(dist_acc, w, f64::from(d));
@@ -1272,9 +1385,11 @@ impl CameraLayerState {
     pub fn clear_body_visibility_overrides(&mut self) {
         self.pose_tracks.clear();
         self.visibility = BodyVisibility::Inherit;
-        self.pose_layers.retain(|_, layer| {
+        let attaches = &self.attaches;
+        self.pose_layers.retain(|key, layer| {
             layer.body_visibility = BodyVisibility::Inherit;
-            layer.orbit_distance.is_some()
+            attaches.contains_key(key)
+                || layer.orbit_distance.is_some()
                 || layer.orbit_distance_min.is_some()
                 || layer.orbit_distance_max.is_some()
                 || layer.pitch_min_rad.is_some()
@@ -2315,6 +2430,14 @@ impl Plugin for CodemodPhase2bPlugin {
                     .run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(PreUpdate, rest_camera_layers)
+            .add_systems(
+                PostUpdate,
+                (
+                    tell_attached_camera.in_set(CameraWantSet).before(CameraAttachSet),
+                    note_attached_camera.after(CameraAttachSet),
+                )
+                    .run_if(crate::codemods::host_active_or_standalone),
+            )
             .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
         if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
             app.add_systems(Last, trace_drawn_camera);
@@ -3126,6 +3249,7 @@ pub struct Phase2bBridge {
     nav_provider: Arc<RwLock<Option<NavPathProvider>>>,
     terrain_sculpt_provider: Arc<RwLock<Option<TerrainSculptProvider>>>,
     phase3g: Arc<RwLock<Option<crate::codemod_p3g::Phase3gBridge>>>,
+    attached_look: Arc<RwLock<Option<[f32; 2]>>>,
 }
 
 impl Phase2bBridge {
@@ -3187,6 +3311,10 @@ impl Phase2bBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .pending_events
             .extend(events);
+    }
+
+    pub fn set_attached_camera_look(&self, look: Option<[f32; 2]>) {
+        *self.attached_look.write().unwrap_or_else(PoisonError::into_inner) = look;
     }
 
     pub fn publish_input_snapshot(
@@ -3286,6 +3414,10 @@ impl Phase2bHost for Phase2bBridge {
             AxisKind::LookX => axes.look_x,
             AxisKind::LookY => axes.look_y,
         }
+    }
+
+    fn attached_camera_look(&self) -> Option<[f32; 2]> {
+        *self.attached_look.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn pad_snapshot(&self) -> PadSnapshot {
@@ -3524,6 +3656,67 @@ fn to_camera_spec(
         fov_offset_deg: patch.fov_offset,
         fov_multiplier: patch.fov_multiplier,
         body_visibility: patch.body_visibility,
+    }
+}
+
+fn to_attach_spec(mod_id: &str, attach: &CameraAttach) -> AttachSpec {
+    let anchor = match &attach.anchor {
+        CameraAnchor::Rig(token, bone) => Anchor::Rig { mod_id: mod_id.to_owned(), token: *token, bone: bone.clone() },
+        CameraAnchor::Vehicle(token, part) => Anchor::Vehicle { token: *token, part: part.clone() },
+        CameraAnchor::Reference(id) => Anchor::Actor { id: *id },
+        CameraAnchor::Seated => Anchor::Seated,
+    };
+    let look = match attach.look {
+        CameraLook::Fixed => Look::Fixed,
+        CameraLook::Player => Look::Player,
+        CameraLook::Free => Look::Free(LookLimits {
+            yaw: attach.yaw_limit_deg.to_radians(),
+            up: attach.pitch_up_deg.to_radians(),
+            down: attach.pitch_down_deg.to_radians(),
+            recenter_after: attach.recenter_after,
+            recenter_rate: attach.recenter_rate,
+        }),
+    };
+    AttachSpec {
+        offset: attach.offset,
+        yaw: attach.yaw_deg.to_radians(),
+        pitch: attach.pitch_deg.to_radians(),
+        look_at: attach.look_at,
+        look,
+        smoothing: attach.smoothing,
+        height_smoothing: attach.height_smoothing,
+        height_lag_max: attach.height_lag_max,
+        tilt: attach.tilt,
+        collide: attach.collide,
+        rests_under_pipboy: attach.rests_under_pipboy,
+        ..AttachSpec::new(anchor)
+    }
+}
+
+/// Hand the attached camera this frame's layers, after the scripts wrote them.
+fn tell_attached_camera(
+    layers: Option<Res<CameraLayerState>>,
+    phys: Option<Res<crate::phys::PhysState>>,
+    attached: Option<ResMut<AttachedCamera>>,
+) {
+    let (Some(layers), Some(mut attached)) = (layers, attached) else { return };
+    attached.set(layers.attach_want(phys.map(|p| p.draw_clock())));
+    attached.full_pipboy = layers.is_resting();
+}
+
+/// Keep where the camera was placed, and give the scripts its free look.
+fn note_attached_camera(
+    layers: Option<ResMut<CameraLayerState>>,
+    attached: Option<Res<AttachedCamera>>,
+    player: Option<Res<crate::player::Player>>,
+    bridge: Option<Res<Phase2bBridge>>,
+) {
+    let Some(attached) = attached else { return };
+    if let Some(bridge) = bridge {
+        bridge.set_attached_camera_look(attached.is_attached().then(|| attached.look().map(f32::to_degrees)));
+    }
+    if let (Some(mut layers), Some(player)) = (layers, player) {
+        layers.note_attached_eye(attached.eye(), player.feet);
     }
 }
 
@@ -3908,6 +4101,25 @@ fn drive_phase2b_play(
                         }
                     }
                 }
+                Phase2bCommand::SetAttachedCameraLayer {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    attach,
+                    visibility,
+                } => {
+                    let okey = owner_scope_key(&owner);
+                    let layer = CameraLayerSpec {
+                        priority: spec.priority,
+                        load_ordinal,
+                        weight: spec.weight,
+                        lock_player_movement: attach.lock_player_movement,
+                        body_visibility: visibility,
+                        ..Default::default()
+                    };
+                    let attach = to_attach_spec(owner.mod_id.as_ref(), &attach);
+                    camera.set_attached_layer(&okey, spec.name.as_str(), layer, attach);
+                }
                 Phase2bCommand::ClearCameraLayer { owner, name } => {
                     let okey = owner_scope_key(&owner);
                     camera.clear_layer(&okey, name.as_str());
@@ -4054,6 +4266,38 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attached_layer_has_the_camera_until_a_higher_one_takes_it() {
+        let mut cam = CameraLayerState::default();
+        let low = CameraLayerSpec { override_pos: Some([1.0, 2.0, 3.0]), ..Default::default() };
+        assert!(cam.set_layer("m", "low", low));
+        // No attached layer: nothing asks for the attached camera.
+        assert_eq!(cam.attach_want(None), Want::None);
+        assert_eq!(cam.resolve_pose(150.0).override_pos, Some([1.0, 2.0, 3.0]));
+
+        let attach = AttachSpec::new(Anchor::Seated);
+        let second = CameraLayerSpec { priority: 1, ..Default::default() };
+        assert!(cam.set_attached_layer("m", "seat", second.clone(), attach.clone()));
+        assert_eq!(cam.attach_want(None), Want::Attached(attach.clone()));
+        assert_eq!(cam.resolve_pose(150.0).override_pos, None);
+        assert!(cam.aims_its_view());
+        cam.set_resting(true);
+        assert!(!cam.is_resting(), "an attached camera rests only when it says so");
+
+        let free = CameraLayerSpec { priority: 2, override_pos: Some([9.0, 0.0, 0.0]), ..Default::default() };
+        assert!(cam.set_layer("m", "free", free));
+        assert_eq!(cam.attach_want(None), Want::Free { pos: [9.0, 0.0, 0.0], target: None });
+        assert!(cam.clear_layer("m", "free"));
+
+        assert!(cam.set_attached_layer("m", "seat", second, AttachSpec { rests_under_pipboy: true, ..attach }));
+        cam.set_resting(true);
+        assert!(cam.is_resting());
+        cam.set_resting(false);
+        assert!(cam.clear_layer("m", "seat"));
+        assert_eq!(cam.attach_want(None), Want::None);
+        assert_eq!(cam.resolve_pose(150.0).override_pos, Some([1.0, 2.0, 3.0]));
+    }
 
     #[test]
     fn layers_rest_under_the_pipboy_and_come_back() {
