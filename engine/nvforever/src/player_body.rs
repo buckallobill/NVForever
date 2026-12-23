@@ -5600,9 +5600,9 @@ fn own_rig_step(far: Option<f32>) -> u8 {
 
 /// Beside a seat's first-person arms the body begins this far from its head, at least [`ARMS_CLEAR`] farther than the
 /// first-person view stands from it, and has the whole picture [`ARMS_SPAN`] units on.
-const ARMS_FROM: f32 = 30.0;
+const ARMS_FROM: f32 = 12.0;
 const ARMS_CLEAR: f32 = 5.0;
-const ARMS_SPAN: f32 = 40.0;
+const ARMS_SPAN: f32 = 24.0;
 
 /// The body's step of a picture it shares with a seat's arms, which have the rest of [`crate::fade::STEPS`]. It is let
 /// in as soon as the camera is clear of its head, for the arms' cut ends show from farther back. The arguments are
