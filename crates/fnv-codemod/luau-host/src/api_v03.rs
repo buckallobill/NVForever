@@ -491,7 +491,7 @@ fn register_player_aids(lua: &Lua, coop: &Table, menus: &Table) -> Result<()> {
         Err(e) => multi_err(lua, e),
     })?)?;
     coop.set("peer_actor", lua.create_function(|lua, peer: u8| match coop_players::player_actor(peer) {
-        Ok(Some(actor)) => Ok(MultiValue::from_iter([Value::Integer(actor.into())])),
+        Ok(Some(actor)) => Ok(MultiValue::from_iter([Value::Number(f64::from(actor))])),
         Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
         Err(e) => multi_err(lua, e),
     })?)?;

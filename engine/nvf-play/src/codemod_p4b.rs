@@ -1599,7 +1599,7 @@ fn share_players(
 ) {
     let mut players = BTreeMap::new();
     if let Some(t) = tables.as_deref().filter(|t| t.on) {
-        for (&peer, _) in t.names.iter().filter(|(&peer, _)| peer != 0) {
+        for (&peer, _) in t.names.iter().filter(|&(&peer, _)| peer != 0) {
             players.insert(peer, crate::coop_downed::PUPPET_BASE + u32::from(peer));
         }
         players.extend(t.actors.iter().map(|(&peer, &actor)| (peer, actor)));
