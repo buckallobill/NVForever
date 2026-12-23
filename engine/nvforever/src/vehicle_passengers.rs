@@ -30,7 +30,7 @@ use nvf_play::codemod_p2d::{
     find_safe_dismount_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
 };
 use nvf_play::codemod_ride::{
-    bike_frame_from_rotation, pillion_world_pos_bevy, RideMesh, RidePose, RideToggle,
+    bike_frame_from_rotation, bike_rotation_from_frame, pillion_world_pos_bevy, RideMesh, RidePose, RideToggle,
 };
 use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::control::{LayerPlacement, PlayerControl};
@@ -1672,6 +1672,20 @@ fn handle_host_coop_messages(
     trace_contacts(state, world_p, vehicles, f64::from(stamp_ms) * 0.001, "host");
 }
 
+/// A point that rode a bike drawn at `from` (place and frame, game space), on it at `to`.
+fn carried(point: [f32; 3], from: (Vec3, Quat), to: (Vec3, Quat)) -> [f32; 3] {
+    (to.0 + to.1 * from.1.inverse() * (Vec3::from_array(point) - from.0)).to_array()
+}
+
+/// Draw another game's bike at its replicated pose: the whole turn, lean included, as its
+/// seats and riders are placed.
+fn draw_remote_bike(root: &mut Transform, pos: [f32; 3], frame: Quat) {
+    root.translation = space::to_bevy(pos);
+    if frame.length_squared() > 1e-8 {
+        root.rotation = bike_rotation_from_frame(frame.normalize());
+    }
+}
+
 fn handle_guest_coop_sync(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
@@ -1835,10 +1849,9 @@ fn handle_guest_coop_sync(
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
             if matches!(v.kind, LiveVehicleRef::Bike(_)) {
                 let frame = Quat::from_array(rot);
-                let delta = frame * v.frame.inverse();
+                let drawn = (Vec3::from_array(v.pos_game), v.frame);
                 for seat in &mut v.seats {
-                    let offset = Vec3::from_array(seat.seat_world_game) - Vec3::from_array(v.pos_game);
-                    seat.seat_world_game = (sample.pos + delta * offset).to_array();
+                    seat.seat_world_game = carried(seat.seat_world_game, drawn, (sample.pos, frame));
                 }
                 v.frame = frame;
                 v.velocity = replica.velocity_at(now);
@@ -1858,14 +1871,7 @@ fn handle_guest_coop_sync(
                 }
                 LiveVehicleRef::Bike(root) => {
                     if let Ok(mut tf) = transforms.get_mut(root) {
-                        tf.translation = space::to_bevy(pos);
-                        let q = Quat::from_xyzw(rot[0], rot[1], rot[2], rot[3]);
-                        if q.length_squared() > 1e-8 {
-                            let fwd_g = q.normalize() * Vec3::Y;
-                            let yaw = fwd_g.y.atan2(fwd_g.x);
-                            let pitch = fwd_g.z.clamp(-1.0, 1.0).asin();
-                            tf.rotation = Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch);
-                        }
+                        draw_remote_bike(&mut tf, pos, sample.rot);
                     }
                 }
             }
@@ -2966,6 +2972,39 @@ mod tests {
             assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
             assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_remote_bike_leans_as_sent_and_its_seat_stays_under_the_guests_eye() {
+        // As the bike's own game turns its root: yaw, pitch, then lean.
+        let turn = |yaw: f32, pitch: f32, lean: f32| {
+            Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+        };
+        let sent = |root: Quat| bike_frame_from_rotation(root).to_array();
+        // Two packets either side of north, one with its quaternion's sign turned over.
+        let mut replica = crate::vehicle_replica::VehicleReplica::default();
+        replica.push(0.0, [0.0, 0.0, 10.0], sent(turn(1.4, 0.1, -0.2)), 30.0);
+        let next = sent(turn(1.6, 0.1, 0.6)).map(|c| -c);
+        replica.push(0.1, [0.0, 30.0, 10.0], next, 30.0);
+        let sample = replica.sample(0.05 + crate::vehicle_replica::RENDER_DELAY).unwrap();
+
+        let seat = Vec3::new(-20.0, 55.0, 0.0);
+        let mut drawn = Transform::from_xyz(0.0, 10.0, 0.0).with_rotation(turn(1.0, 0.0, 0.0));
+        let on = |root: &Transform| space::to_game(root.transform_point(seat));
+        let before = (Vec3::from_array(space::to_game(drawn.translation)), bike_frame_from_rotation(drawn.rotation));
+        let carried_to = carried(on(&drawn), before, (sample.pos, sample.rot));
+        draw_remote_bike(&mut drawn, sample.pos.to_array(), sample.rot);
+
+        // Halfway, the short way round.
+        assert!(drawn.rotation.angle_between(turn(1.5, 0.1, 0.2)) < 0.03, "{:?}", drawn.rotation);
+        // The whole frame comes back, lean included.
+        let back = bike_frame_from_rotation(drawn.rotation);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((back * axis).distance(sample.rot * axis) < 1e-4);
+        }
+        // Within 1 cm of the seat the guest's eye is set over (0.7 game units).
+        let off = Vec3::from_array(carried_to).distance(Vec3::from_array(on(&drawn)));
+        assert!(off < 0.7, "{off}");
     }
 
     #[test]
