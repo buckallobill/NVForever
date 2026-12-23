@@ -637,6 +637,30 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+/// A figure thrown fast at the ground never leaves a step much faster than it went in, at any
+/// step length, and ends lying on it.
+#[test]
+fn a_fast_throw_is_not_kicked_off_the_ground() {
+    for dt in [0.007, 0.016, 0.033] {
+        let mut w = ground();
+        w.set_step(dt);
+        let rag = figure();
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-1500.0, 100.0, 150.0]).compose(&b.rest())).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [1600.0, 0.0, -900.0], ..start(0x10, &rag, &poses) });
+        let mut last = w.ragdoll_speed(0x10).unwrap().0;
+        for _ in 0..(12.0 / dt) as usize {
+            w.step();
+            let speed = w.ragdoll_speed(0x10).map_or(0.0, |s| s.0);
+            assert!(speed <= last.max(600.0) + 61.0, "{dt}: {last} -> {speed}");
+            last = speed;
+        }
+        for (i, p) in nodes(&w, 0x10).iter().enumerate() {
+            let z = p.translation[2];
+            assert!(z > -10.0 && z < 80.0, "{dt}: body {i} at {:?}", p.translation);
+        }
+    }
+}
+
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
 #[test]
 fn a_ragdolls_speed_is_capped() {

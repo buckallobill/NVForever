@@ -516,6 +516,14 @@ fn exit_distance_along_dir_m(
     dist
 }
 
+/// A ragdoll body faster than this is thrown: one step may not send it on much faster. Slower
+/// ones are left to be flung by whatever hits them (game units a second).
+const KICK_FROM: f32 = 600.0;
+/// What one step may add to a thrown ragdoll's speed: gravity's share and a limb's swing.
+const KICK_SLACK: f32 = 60.0;
+/// The most of its speed a thrown body gets back upward off what it lands on.
+const KICK_BOUNCE: f32 = 0.35;
+
 /// A damping coefficient kept to `[0, 10]`; a non-finite one (a broken file) is 0.
 fn damping(v: f32) -> f32 {
     if v.is_finite() {
@@ -1632,6 +1640,42 @@ impl PhysWorld {
             }
         }
         slowed
+    }
+
+    /// The thrown ragdolls and how fast their fastest bodies go, along and upward, before a
+    /// step (solver units).
+    pub(crate) fn thrown_speeds(&self) -> Vec<(u32, f32, f32)> {
+        let from = KICK_FROM * self.k;
+        self.ragdolls
+            .iter()
+            .filter(|(_, r)| !r.object && !r.living && !r.at_rest)
+            .filter_map(|(&id, r)| {
+                let bodies = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h));
+                let (speed, up) = bodies.fold((0.0f32, 0.0f32), |most, b| {
+                    (most.0.max(b.linvel().length()), most.1.max(b.linvel().z))
+                });
+                (speed > from).then_some((id, speed, up))
+            })
+            .collect()
+    }
+
+    /// Take back what a step added to the ragdolls of `before`: digging a body out of the
+    /// ground it met, the solver can send it on many times faster than it came down.
+    pub(crate) fn calm_kicks(&mut self, before: &[(u32, f32, f32)]) {
+        let slack = KICK_SLACK * self.k;
+        for &(id, speed, up) in before {
+            let Some(r) = self.ragdolls.get(&id) else { continue };
+            let (most, most_up) = (speed + slack, up.max(KICK_BOUNCE * speed) + slack);
+            for &h in r.bodies.iter().flatten() {
+                let Some(body) = self.w.bodies.get_mut(h) else { continue };
+                let v = body.linvel();
+                let mut held = v.clamp_length_max(most);
+                held.z = held.z.min(most_up);
+                if held != v {
+                    body.set_linvel(held, false);
+                }
+            }
+        }
     }
 
     /// Car cabins the ragdoll of `actor` goes over (see [`RoofBox`]); an empty list clears them.
