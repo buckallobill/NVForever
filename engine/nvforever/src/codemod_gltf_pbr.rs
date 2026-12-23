@@ -557,6 +557,8 @@ pub struct CodemodAssetCache {
     pub cache_misses: u64,
     pub evictions: u64,
     access_seq: u64,
+    /// How often each mod's entries were thrown out (a hot reload), for reads that were under way at the time.
+    reloads: BTreeMap<String, u64>,
 }
 
 impl CodemodAssetCache {
@@ -599,7 +601,12 @@ impl CodemodAssetCache {
         Ok(self.entries.entry(key).or_insert(entry))
     }
 
+    pub(crate) fn reloads_of(&self, mod_id: &str) -> u64 {
+        self.reloads.get(mod_id).copied().unwrap_or(0)
+    }
+
     pub fn evict_mod(&mut self, mod_id: &str) -> usize {
+        *self.reloads.entry(mod_id.to_owned()).or_default() += 1;
         let keys: Vec<AssetCacheKey> = self
             .entries
             .keys()

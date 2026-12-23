@@ -239,7 +239,7 @@ fn rendered_pelvis_target(tf: &Transform, marker: Vec3, gap: Vec3) -> Vec3 {
 
 // Owned by the mesh entity, so switching bikes or unloading the mod cannot
 // leave the previous package's pose active.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub(crate) struct BasePose {
     frames: usize,
     tracks: Vec<(String, Vec<Quat>)>,

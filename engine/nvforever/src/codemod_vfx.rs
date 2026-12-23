@@ -118,9 +118,11 @@ pub struct CodemodVfxState {
     decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
     decals: BTreeMap<(OwnerScope, HandleToken), DecalEntry>,
     meshes: BTreeMap<(OwnerScope, HandleToken), MeshEntry>,
-    /// Mesh models being read off the frame, and the commands waiting for one, in the order asked.
+    /// Mesh models being read off the frame, and what is asked of the meshes waiting for one, in order.
     models: crate::codemod_vehicles::ModelReads,
     held: Vec<Phase2aAction>,
+    /// Each mod's ride pose clip, with the mod's reload count when it was read.
+    poses: BTreeMap<String, (u64, Option<crate::player_body::ride::BasePose>)>,
     post_layers: BTreeMap<(OwnerScope, LayerName), PostLayerEntry>,
     pub resolved_post: Option<ResolvedPostProcess>,
     pub beams_drawn: u32,
@@ -131,6 +133,11 @@ pub struct CodemodVfxState {
 }
 
 impl CodemodVfxState {
+    /// Whether the mesh `token` is still waiting for its model.
+    pub(crate) fn mesh_waits(&self, token: HandleToken) -> bool {
+        self.held.iter().any(|a| matches!(a, Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { token: t, .. }) if *t == token))
+    }
+
     pub fn mesh_root_entity(&self, owner: &OwnerScope, token: HandleToken) -> Option<Entity> {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.entity)
     }
@@ -723,6 +730,38 @@ fn retire_vfx_handle(
     }
 }
 
+/// Parts this frame's actions into those to run and those that wait. A mesh whose model `waits` is held back, with
+/// the later changes to that mesh; everything else runs now. A mesh released while it waits is forgotten.
+fn hold_waiting(actions: Vec<Phase2aAction>, mut waits: impl FnMut(&OwnerScope, &str) -> bool) -> (Vec<Phase2aAction>, Vec<Phase2aAction>) {
+    let (mut run, mut held) = (Vec::with_capacity(actions.len()), Vec::new());
+    let mut waiting: Vec<(OwnerScope, HandleToken)> = Vec::new();
+    for action in actions {
+        match &action {
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, spec }) if waits(owner, &spec.asset) => {
+                waiting.push((owner.clone(), *token));
+                held.push(action);
+                continue;
+            }
+            Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner, token, .. }) if waiting.iter().any(|(o, t)| o == owner && t == token) => {
+                held.push(action);
+                continue;
+            }
+            Phase2aAction::Scope(event) => {
+                let gone = |o: &OwnerScope, t: &HandleToken| match event {
+                    ScopeEvent::HandlesReleased { owner, released } => o == owner && released.iter().any(|(r, _)| r == t),
+                    ScopeEvent::OwnerRetired { owner, .. } => o == owner,
+                    ScopeEvent::LayersCleared { .. } => false,
+                };
+                waiting.retain(|(o, t)| !gone(o, t));
+                held.retain(|a| !matches!(a, Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, .. } | Phase2aCommand::UpdateMeshInstance { owner, token, .. }) if gone(owner, token)));
+            }
+            _ => {}
+        }
+        run.push(action);
+    }
+    (run, held)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn drive_vfx(
     mut commands: Commands,
@@ -769,19 +808,13 @@ pub fn drive_vfx(
             }
         }
         let cached = pbr_materials.is_some() && inverse_bindposes.is_some();
-        let mut actions = actions.into_iter();
+        // Reading a model here stopped the game for half a second.
+        let models = &mut state.models;
+        let (actions, held) = hold_waiting(actions, |owner, asset| cached && models.waits(asset_cache.as_deref(), Some(bridge), &owner.mod_id, asset, true));
+        state.held = held;
         let mut post_dirty = false;
         let mut beams_this_frame: HashMap<String, usize> = HashMap::new();
-        while let Some(action) = actions.next() {
-            // A mesh whose model is still being read waits, and what was asked after it with it. Reading the model
-            // here stopped the game for half a second.
-            if let Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, spec, .. }) = &action {
-                if cached && state.models.waits(asset_cache.as_deref(), Some(bridge), &owner.mod_id, &spec.asset, true) {
-                    state.held.push(action);
-                    state.held.extend(actions);
-                    break;
-                }
-            }
+        for action in actions {
             match action {
                 Phase2aAction::Command(cmd) => match cmd {
                     Phase2aCommand::DrawBeam { owner, spec } => {
@@ -1185,7 +1218,13 @@ pub fn drive_vfx(
                                                 commands.entity(root).insert(nvf_play::codemod_ride::RideGetOff(side));
                                             }
                                             crate::vehicle_passengers::motion::install(&mut commands, root, &named);
-                                            if let Some(clip) = crate::player_body::ride::BasePose::load(bridge, &owner.mod_id) {
+                                            let reloads = asset_cache.as_deref().map_or(0, |c| c.reloads_of(&owner.mod_id));
+                                            let pose = state.poses.entry(owner.mod_id.to_string()).and_modify(|p| {
+                                                if p.0 != reloads {
+                                                    *p = (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id));
+                                                }
+                                            });
+                                            if let Some(clip) = pose.or_insert_with(|| (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id))).1.clone() {
                                                 commands.entity(root).insert(clip);
                                             }
                                             commands.entity(root).insert((
@@ -1615,6 +1654,28 @@ mod tests {
             InstanceGeneration(gen),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn only_the_mesh_that_waits_is_held_with_what_is_asked_of_it() {
+        use fnv_codemod::phase2a::MeshInstanceSpec;
+        let owner = owner("m", 1);
+        let transform = MeshTransform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let [a, b] = [1, 2].map(|n| HandleToken::new(n).unwrap());
+        let spawn = |token, asset: &str| {
+            let spec = MeshInstanceSpec { asset: asset.into(), transform, tint: None, visible: true };
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec })
+        };
+        let update = |token| Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform, visible: true });
+        let asked = vec![spawn(a, "slow.glb"), update(a), spawn(b, "read.glb"), update(b)];
+        let (run, held) = hold_waiting(asked, |_, asset| asset == "slow.glb");
+        assert_eq!(run, [spawn(b, "read.glb"), update(b)]);
+        assert_eq!(held, [spawn(a, "slow.glb"), update(a)]);
+        // Released while it waits: forgotten, and the release still runs.
+        let release = Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![] });
+        let (run, held) = hold_waiting([held, vec![release.clone()]].concat(), |_, _| true);
+        assert_eq!(run, [release]);
+        assert!(held.is_empty());
     }
 
     #[test]

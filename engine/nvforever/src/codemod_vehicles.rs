@@ -106,6 +106,8 @@ fn may_come_late(player: Option<[f32; 3]>, vehicle: [f32; 3], seated: bool) -> b
 
 struct Reading {
     key: AssetCacheKey,
+    /// The mod's reload count when the read began: a later one makes the read stale.
+    reloads: u64,
     job: std::thread::JoinHandle<Result<ParsedGltfAsset, String>>,
 }
 
@@ -132,7 +134,7 @@ impl ModelReads {
         if self.reading.is_none() {
             let (limits, bridge, read) = (cache.limits, bridge.clone(), key.clone());
             let job = std::thread::spawn(move || load_mod_gltf(limits, &bridge, &read.mod_id, &read.asset_path, None));
-            self.reading = Some(Reading { key, job });
+            self.reading = Some(Reading { reloads: cache.reloads_of(mod_id), key, job });
         }
         true
     }
@@ -152,7 +154,7 @@ impl ModelReads {
         inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
     ) {
         let Some(read) = self.reading.take_if(|r| r.job.is_finished()) else { return };
-        if cache.entries.contains_key(&read.key) {
+        if cache.entries.contains_key(&read.key) || cache.reloads_of(&read.key.mod_id) != read.reloads {
             return;
         }
         let kept = match read.job.join() {

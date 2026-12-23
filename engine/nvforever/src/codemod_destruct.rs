@@ -55,6 +55,8 @@ pub struct CodemodDestructAssets {
     shard_material: Option<Handle<StandardMaterial>>,
     /// Active stage replacement root entities keyed by destructible handle token.
     replacements: BTreeMap<u64, Entity>,
+    /// Stage swaps of props whose model is still being read.
+    waiting_swaps: Vec<nvf_play::codemod_p4b::PendingMeshSwap>,
     /// Original `WorldRef` / `PropHandle` visual entities hidden during stage replacement,
     /// keyed by destructible handle token so they are restored on release or owner retirement.
     hidden_originals: BTreeMap<u64, Vec<Entity>>,
@@ -546,7 +548,15 @@ fn spawn_and_sync_destructibles(
 
     // 1. Real stage replacement mesh decoding & placement at the target's full Transform,
     //    hiding the original target entity so intact and fractured meshes never overlap.
-    for swap in bridge.drain_mesh_swaps() {
+    let swaps = std::mem::take(&mut state.waiting_swaps).into_iter().chain(bridge.drain_mesh_swaps());
+    for swap in swaps {
+        if let (DestructTarget::PropHandle(prop), Some(vfx)) = (swap.target, vfx.as_deref()) {
+            // Not there yet, or spawned this frame: the swap stays.
+            if vfx.mesh_waits(prop) || vfx.mesh_root_by_token(prop).is_some_and(|e| prop_visuals.get_mut(e).is_err()) {
+                state.waiting_swaps.push(swap);
+                continue;
+            }
+        }
         let handle_raw = swap.handle.get();
         let Some((transform, hidden)) = resolve_and_hide_target_visuals(
             swap.target,

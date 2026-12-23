@@ -9,6 +9,8 @@ use fnv_codemod::phase2d::{RidePlace, UseState, VehicleUsePrompt};
 const UNREAD: f32 = 0.5;
 /// Seconds a guest waits for the host's seat.
 const ASKED: f32 = 2.0;
+/// Seconds a seat a mod asked for waits for a ride not yet placed (its model still being read).
+const COMING: f32 = 5.0;
 /// The most one frame counts for, so a hitch is not taken for a mod gone quiet.
 const FRAME: f32 = 0.1;
 
@@ -19,11 +21,15 @@ pub(super) struct HeldUse {
     /// Since the press was last read, or since the host was asked.
     waited: f32,
     pub(super) place: Option<RidePlace>,
+    /// The ride has been placed at least once.
+    seen: bool,
+    /// Since its seat was asked for, while it has not been.
+    unplaced: f32,
 }
 
 impl HeldUse {
     fn new(owner: OwnerScope, hold: bool) -> Self {
-        Self { owner, hold, state: UseState::Idle, waited: 0.0, place: None }
+        Self { owner, hold, state: UseState::Idle, waited: 0.0, place: None, seen: false, unplaced: 0.0 }
     }
 }
 
@@ -75,7 +81,7 @@ impl Phase2dState {
     }
 
     pub(super) fn ask_seat(&mut self, owner: OwnerScope, token: HandleToken, seat: Option<u8>) {
-        self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false));
+        self.uses.entry(token).or_insert_with(|| HeldUse::new(owner, false)).unplaced = 0.0;
         self.seat_player = Some((token, seat));
     }
 
@@ -112,6 +118,7 @@ impl Phase2dBridge {
     pub(crate) fn place_uses(&self, mut place: impl FnMut(u64) -> Option<RidePlace>) {
         for (token, held) in &mut self.lock().uses {
             held.place = place(token.get());
+            held.seen |= held.place.is_some();
         }
     }
 
@@ -134,7 +141,14 @@ impl Phase2dBridge {
     /// mod asked for, or that of a press its mod stopped reading.
     pub(crate) fn step_uses(&self, dt: f32, seated: Option<u64>) -> Option<(HandleToken, Option<u8>)> {
         let mut st = self.lock();
-        let mut give = st.seat_player.take().filter(|(token, _)| st.uses.contains_key(token));
+        // A ride asked for as it was spawned is not there yet: its seat waits for it.
+        let coming = st.seat_player.is_some_and(|(token, _)| {
+            st.uses.get_mut(&token).is_some_and(|u| {
+                u.unplaced += dt.min(FRAME);
+                !u.seen && u.unplaced < COMING
+            })
+        });
+        let mut give = if coming { None } else { st.seat_player.take().filter(|(token, _)| st.uses.contains_key(token)) };
         for (&token, held) in &mut st.uses {
             if seated == Some(token.get()) {
                 held.state = UseState::Seated;
@@ -213,6 +227,21 @@ mod tests {
         assert!(bridge.press_use(7));
         assert!(!bridge.press_use(7));
         assert_eq!(bridge.use_state(&own, token), UseState::Idle);
+    }
+
+    #[test]
+    fn a_seat_waits_for_a_ride_not_yet_placed() {
+        let (bridge, own, token) = held();
+        tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
+        bridge.place_uses(|_| None);
+        assert_eq!(bridge.step_uses(0.1, None), None);
+        bridge.place_uses(|_| Some(RidePlace::default()));
+        assert_eq!(bridge.step_uses(0.1, None), Some((token, None)));
+        // One that never comes is answered in the end.
+        let (bridge, own, token) = held();
+        tell(&bridge, &own, Phase2dCommand::SeatPlayer { token, seat: None });
+        let given = (0..80).find_map(|_| bridge.step_uses(0.1, None));
+        assert_eq!(given, Some((token, None)));
     }
 
     #[test]
