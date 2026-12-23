@@ -19,6 +19,11 @@ const ARMED: f32 = 0.25;
 /// A frame's place or turn this far from where the frame before was heading is a jump.
 const JUMP_UNITS: f32 = 20.0;
 const JUMP_RADIANS: f32 = 0.09;
+/// Until the change an ask was made for has been seen, this is enough: it can begin with a small step of its own
+/// (leaving a car, one picture 12 units and 4 degrees off before the player's view). Once seen, only the wide
+/// limits start the move over, so the mouse or a first step on foot does not.
+const FIRST_UNITS: f32 = 3.0;
+const FIRST_RADIANS: f32 = 0.02;
 /// Nearer the eye than this a camera on the move is drawn as first person, without the body: a camera closing on
 /// the eye from behind passes through the body, and at an arm's length the back already fills the picture.
 const NEAR_EYE: f32 = 90.0;
@@ -54,11 +59,14 @@ pub struct ViewEase {
     offset: Vec3,
     swing: Quat,
     moving: bool,
+    /// Asked, and no change of view seen since.
+    pending: bool,
     /// The aim is to be taken from the picture on screen.
     aim: bool,
     /// Where the cameras put the view last frame, and what it moved by then, over how long.
     asked: Option<Pose>,
     carry: Vec3,
+    carry_turn: Quat,
     carry_dt: f32,
     /// What was drawn last frame.
     drawn: Option<Pose>,
@@ -78,6 +86,7 @@ impl ViewEase {
         }
         self.length = seconds.min(LONGEST);
         self.armed = ARMED;
+        self.pending = true;
         self.aim |= keep_aim;
     }
 
@@ -106,30 +115,35 @@ impl ViewEase {
 
     /// The camera for this frame, `target` being where the cameras put it.
     fn step(&mut self, target: Pose, dt: f32) -> Pose {
+        let share = if self.carry_dt > 0.0 { dt / self.carry_dt } else { 0.0 };
+        let step = self.carry * share;
+        let spin = Quat::IDENTITY.slerp(self.carry_turn, share);
+        let (units, radians) = if self.pending {
+            (FIRST_UNITS, FIRST_RADIANS)
+        } else {
+            (JUMP_UNITS, JUMP_RADIANS)
+        };
         let jumped = self.armed > 0.0
             && self.asked.is_some_and(|last| {
-                let onward = if self.carry_dt > 0.0 {
-                    last.at + self.carry * (dt / self.carry_dt)
-                } else {
-                    last.at
-                };
-                target.at.distance(onward) > JUMP_UNITS
-                    || target.turn.angle_between(last.turn) > JUMP_RADIANS
+                target.at.distance(last.at + step) > units
+                    || target.turn.angle_between(spin * last.turn) > radians
             });
+        self.pending &= !jumped;
         match (jumped, self.drawn) {
             (true, Some(from)) if from.at.distance(target.at) <= TRAVEL_UNITS => {
-                self.offset = from.at - target.at;
-                self.swing = from.turn * target.turn.inverse();
+                // From where the view on screen was heading, so a moving view does not stand a frame.
+                self.offset = from.at + step - target.at;
+                self.swing = spin * from.turn * target.turn.inverse();
                 self.age = 0.0;
                 self.moving = true;
-                self.carry = Vec3::ZERO;
             }
-            _ if jumped => {
-                self.moving = false;
-                self.carry = Vec3::ZERO;
-            }
-            _ => self.carry = self.asked.map_or(Vec3::ZERO, |last| target.at - last.at),
+            _ if jumped => self.moving = false,
+            _ => {}
         }
+        // A jump's own size says nothing about where the view goes next.
+        let last = self.asked.filter(|_| !jumped);
+        self.carry = last.map_or(Vec3::ZERO, |last| target.at - last.at);
+        self.carry_turn = last.map_or(Quat::IDENTITY, |last| target.turn * last.turn.inverse());
         self.carry_dt = dt;
         self.asked = Some(target);
         self.armed = (self.armed - dt).max(0.0);
@@ -319,6 +333,57 @@ mod tests {
             last = now;
         }
         assert_eq!(last, to);
+    }
+
+    /// The get-out of the Highwayman as logged in build 271c6dc9ae, pictures 3648 and 3649 and the view after.
+    #[test]
+    fn the_small_step_before_a_get_out_is_taken_up() {
+        let logged = |at: [f32; 3], y: f32, z: f32| Pose {
+            at: Vec3::from_array(at),
+            turn: Quat::from_xyzw(0.0, y, z, 0.0).normalize(),
+        };
+        let seat = logged([33699.996, 138876.922, 4548.856], -0.993396, -0.114736);
+        let between = logged([33700.020, 138874.469, 4560.995], -0.988557, -0.150848);
+        let on_foot = logged([33791.5, 138640.0, 4498.8], -0.993396, -0.114736);
+        let mut ease = ViewEase::default();
+        ease.drawn = Some(ease.step(seat, 0.023));
+        ease.drawn = Some(ease.step(seat, 0.023));
+        ease.ask(0.7, false);
+        let mut last = seat;
+        for (i, target) in [seat, between, on_foot, on_foot].into_iter().enumerate() {
+            let now = ease.step(target, 0.023);
+            ease.drawn = Some(now);
+            assert!(now.at.distance(last.at) < 1.4, "{i}: {} after {}", now.at, last.at);
+            assert!(now.turn.angle_between(last.turn) < 0.009, "{i}");
+            last = now;
+        }
+    }
+
+    #[test]
+    fn a_mouse_turn_begun_during_a_move_does_not_start_it_over() {
+        let mut ease = ViewEase::default();
+        ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
+        ease.ask(0.6, false);
+        ease.drawn = Some(ease.step(pose(Vec3::X * 200.0, 0.0), 0.016));
+        for i in 1..10 {
+            ease.drawn = Some(ease.step(pose(Vec3::X * 200.0, 0.05 * i as f32), 0.016));
+        }
+        assert!((ease.age - 0.16).abs() < 1e-4, "{}", ease.age);
+    }
+
+    #[test]
+    fn a_view_turning_and_travelling_after_an_ask_is_not_held_back() {
+        let mut ease = ViewEase::default();
+        for i in 0..12 {
+            let dt = 0.016;
+            let target = pose(Vec3::X * (11.0 * i as f32), 0.02 * i as f32);
+            if i == 4 {
+                ease.ask(0.6, false);
+            }
+            let now = ease.step(target, dt);
+            ease.drawn = Some(now);
+            assert_eq!(now, target, "{i}");
+        }
     }
 
     #[test]
