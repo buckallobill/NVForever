@@ -465,7 +465,7 @@ fn follow(
     let foot = if travel.entering { travel.from.hip } else { pose.hip };
     let other = (v.ride && (v.frame.inverse() * (foot - v.origin)).x > 0.0).then(|| keyed::mirrored(motion));
     let motion = other.as_ref().unwrap_or(motion);
-    let posed = keyed::pose_by(&limbs, stand, sit, motion, turns,
+    let posed = keyed::pose_by(&limbs, stand, sit, keyed::Way { motion, turns },
         keyed::Start { entering: travel.entering, open: travel.start_open }, &place, travel.elapsed);
     if trace() {
         let at = keyed::body(&limbs, &posed.locals).world;

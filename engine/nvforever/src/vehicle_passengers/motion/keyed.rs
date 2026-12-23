@@ -326,21 +326,28 @@ pub(crate) struct Start {
     pub open: f32,
 }
 
+/// The keys a body follows, and how its hips lie on the way where it does not stay upright along
+/// the vehicle.
+#[derive(Clone, Copy)]
+pub(crate) struct Way<'a> {
+    pub motion: &'a SeatMotion,
+    pub turns: &'a [BodyKey],
+}
+
 /// [`pose_by`] with the hips turned straight from the one pose to the other.
 #[cfg(test)]
 pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
     start: Start, place: &Place, t: f32) -> Posed
 {
-    pose_by(limbs, stand, sit, motion, &[], start, place, t)
+    pose_by(limbs, stand, sit, Way { motion, turns: &[] }, start, place, t)
 }
 
-/// The pose `t` seconds into `motion`, between `stand` and `sit` (bone transforms, the root's in
-/// the space of `place`). `turns` says how the hips lie on the way, where a body does not stay
-/// upright along the vehicle.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pose_by(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
-    turns: &[BodyKey], start: Start, place: &Place, t: f32) -> Posed
+/// The pose `t` seconds into `way`, between `stand` and `sit` (bone transforms, the root's in the
+/// space of `place`).
+pub(crate) fn pose_by(limbs: &Limbs, stand: &[Transform], sit: &[Transform], way: Way,
+    start: Start, place: &Place, t: f32) -> Posed
 {
+    let Way { motion, turns } = way;
     let Start { entering, open } = start;
     let t = t.clamp(0.0, motion.duration);
     let (standing, seated) = (body(limbs, stand), body(limbs, sit));
@@ -517,7 +524,7 @@ pub(crate) mod tests {
         let motion = SeatMotion { duration: 3.0, keys: Vec::new() };
         let door = |p: Vec3, _: f32| p;
         let place = Place { origin: Vec3::Z * 100.0, frame, door: &door };
-        let at = |t: f32| pose_by(&limbs, &stand, &sit, &motion, &turns, Start { entering: false, open: 0.0 }, &place, t);
+        let at = |t: f32| pose_by(&limbs, &stand, &sit, Way { motion: &motion, turns: &turns }, Start { entering: false, open: 0.0 }, &place, t);
         let world = |t: f32| body(&limbs, &at(t).locals).world;
         let up = |w: &[Transform]| (w[limbs.back[2]].translation - w[limbs.pelvis].translation).normalize();
         assert!(up(&world(0.0)).z < -0.99, "starts as it hangs");
