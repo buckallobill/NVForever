@@ -30,6 +30,7 @@ fn mark(at: [f32; 3]) -> Mark {
     Mark {
         id: 0, sheet: "assets/marks.png".into(), grid: [2, 2], cell: [1, 0], at,
         normal: [0.0, 1.0, 0.0], angle: 0.0, size: 0.1, strength: 1.0,
+        normal_map: None, orm: None, parts: vec![],
     }
 }
 
@@ -101,6 +102,26 @@ fn another_base_picture_is_another_look() {
 }
 
 #[test]
+fn a_parts_marks_go_together() {
+    let mut s = SurfaceState::default();
+    for parts in [&["body"][..], &["body", "lid"], &["body", "lid", "latch"], &[]] {
+        s.add_mark(Mark { parts: names(parts), ..mark([0.0; 3]) }).unwrap();
+    }
+    assert!(!s.remove_marks(&MarkFilter::Part("li".into())).unwrap().any());
+    assert!(s.remove_marks(&MarkFilter::Part("lid".into())).unwrap().marks);
+    assert_eq!(s.marks.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 4]);
+    assert!(s.remove_marks(&MarkFilter::Part(String::new())).is_err());
+}
+
+#[test]
+fn a_mark_keeps_the_innermost_names_that_are_good() {
+    let mut parts: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+    parts.insert(9, "x".repeat(MAX_NAME_BYTES + 1));
+    let hit = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0, bounds: BOX, parts };
+    assert_eq!(hit.mark_parts(), (2..10).map(|i| format!("n{i}")).collect::<Vec<_>>());
+}
+
+#[test]
 fn a_refused_call_changes_nothing() {
     let mut s = sample();
     let before = s.clone();
@@ -146,6 +167,10 @@ fn values_out_of_bounds_are_refused() {
         Mark { normal: [0.0; 3], ..mark([0.0; 3]) },
         Mark { at: [f32::INFINITY, 0.0, 0.0], ..mark([0.0; 3]) },
         Mark { sheet: "marks.png".into(), ..mark([0.0; 3]) },
+        Mark { normal_map: Some("../relief.png".into()), ..mark([0.0; 3]) },
+        Mark { orm: Some("assets/orm.txt".into()), ..mark([0.0; 3]) },
+        Mark { parts: vec![String::new()], ..mark([0.0; 3]) },
+        Mark { parts: vec!["p".into(); MAX_MARK_PARTS + 1], ..mark([0.0; 3]) },
     ] {
         assert!(m.validate().is_err(), "{m:?}");
     }

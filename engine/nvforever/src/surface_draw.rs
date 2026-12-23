@@ -674,7 +674,7 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
         let part = stores.parts.get(e).ok()?;
         Some((stores.meshes.get(&part.1 .0)?, part.0 .0))
     }))?;
-    let mut out = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0 / root_scale(root, stores), bounds };
+    let mut out = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0 / root_scale(root, stores), bounds, parts: Vec::new() };
     let Some(at) = request.at else { return Some(out) };
     let (at, normal) = (to_bevy(at), request.normal.map(to_bevy));
     let mut best = REACH;

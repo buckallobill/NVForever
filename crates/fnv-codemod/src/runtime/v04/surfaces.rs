@@ -135,6 +135,8 @@ impl api::Host for Data {
         let mark = Mark {
             id: 0,
             sheet: m.sheet,
+            normal_map: m.normal_map,
+            orm: m.orm,
             grid: m.grid.into(),
             cell: m.cell.into(),
             at: point(m.at),
@@ -142,6 +144,7 @@ impl api::Host for Data {
             angle: m.angle,
             size: m.size,
             strength: m.strength,
+            parts: m.part.into_iter().collect(),
         };
         let id = self.surface_call(of, SurfaceOp::Add { mark, space: space(m.space) })?;
         id.ok_or_else(|| failed("the mark has no id"))
@@ -156,6 +159,7 @@ impl api::Host for Data {
         let filter = match which {
             api::MarkFilter::Id(id) => MarkFilter::Id(id),
             api::MarkFilter::Near((at, radius)) => MarkFilter::Near { at: point(at), radius },
+            api::MarkFilter::Part(part) => MarkFilter::Part(part),
             api::MarkFilter::All => MarkFilter::All,
         };
         self.surface_call(of, SurfaceOp::Remove(filter)).map(drop)
@@ -182,6 +186,7 @@ impl api::Host for Data {
                 angle: m.angle,
                 size: m.size,
                 strength: m.strength,
+                parts: m.parts.clone(),
             }).collect(),
         })
     }

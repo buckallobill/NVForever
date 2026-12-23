@@ -1493,6 +1493,9 @@ export type SurfaceMaterial = {
 }
 export type SurfaceMark = {
     sheet: string,
+    normal_map: string?, -- relief, in the same cells
+    orm: string?, -- shade, roughness and metal in red, green and blue, in the same cells
+    part: string?, -- a name to remove it by; none: the named nodes a world point lands on
     grid: {number}?, -- columns and rows
     cell: {number}?, -- column and row, from 1
     at: Vec3,
@@ -1504,7 +1507,7 @@ export type SurfaceMark = {
 }
 export type SurfaceInfo = {
     layers: {{ material: string, name: string, strength: number }},
-    marks: {{ id: number, sheet: string, cell: {number}, at: Vec3, normal: Vec3, angle: number, size: number, strength: number }},
+    marks: {{ id: number, sheet: string, cell: {number}, at: Vec3, normal: Vec3, angle: number, size: number, strength: number, parts: {string} }},
 }
 declare surface: {
     -- A material set to false has the file's own look; no table at all drops everything.
@@ -1512,7 +1515,7 @@ declare surface: {
     wipe: (of: SurfaceTarget, spec: { at: Vec3?, space: ("world" | "rest")?, radius: number?, layers: {string}, amount: number }) -> (boolean?, HostError?),
     add: (of: SurfaceTarget, mark: SurfaceMark) -> (number?, HostError?),
     set_mark: (of: SurfaceTarget, id: number, mark: { strength: number?, size: number?, angle: number? }) -> (boolean?, HostError?),
-    remove: (of: SurfaceTarget, which: number | "all" | { near: Vec3, radius: number }) -> (boolean?, HostError?),
+    remove: (of: SurfaceTarget, which: number | "all" | { near: Vec3, radius: number } | { part: string }) -> (boolean?, HostError?),
     list: (of: SurfaceTarget) -> (SurfaceInfo?, HostError?),
     mirror: (handle: OwnedHandle | AnimIkOwnedHandle, persist_id: string?) -> (boolean?, HostError?),
 }

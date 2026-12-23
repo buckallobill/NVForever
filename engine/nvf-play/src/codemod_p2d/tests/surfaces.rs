@@ -75,7 +75,7 @@ fn the_renderer_hears_of_a_change_once_and_places_a_world_point() {
     let [ask] = view.take_space_requests()[..] else { panic!("one point to place") };
     assert_eq!((ask.token, ask.at), (token, Some(spot.at)));
     let bounds = Bounds { min: [-1.0; 3], max: [1.0; 3] };
-    view.answer_space(ask.id, Some(SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 0.05, bounds }));
+    view.answer_space(ask.id, Some(SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 0.05, bounds, parts: Vec::new() }));
     assert!(view.state(token).unwrap().wipe.is_some());
 }
 

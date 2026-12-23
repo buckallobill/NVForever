@@ -145,7 +145,7 @@ surface.wipe(handle, { layers = {"damp"}, amount = 0.3 })                     --
 local id = surface.add(handle, { sheet = "assets/marks.png", grid = {4, 4}, cell = {2, 1},
     at = hit, normal = normal, size = 8 })
 surface.set_mark(handle, id, { strength = 0.5 })
-surface.remove(handle, "all")                                                 -- or an id, or {near, radius}
+surface.remove(handle, "all")                                                 -- or an id, {near, radius} or {part = "lid"}
 surface.set(handle, nil)                                                      -- the file's own look
 ```
 
@@ -161,6 +161,10 @@ surface.set(handle, nil)                                                      --
 - **Wiping** takes `amount` off (negative puts it back). With `at` it works in a spot and
   needs a layer with a wipe group (`wipe = 1..4`); layers of one group are wiped together. Without
   `at` it is the whole object. A new full layer over a wiped one: `amount = -1`.
+- **Marks** can have relief (`normal_map`) and shade, roughness and metal (`orm`), pictures with the same cells
+  as `sheet`. A mark put on at a world point keeps the names of the model's nodes it lies on, so
+  `surface.remove(handle, { part = "lid" })` takes off all on that node and on the nodes under it. With `at` in rest
+  space give the name yourself (`part = "lid"`).
 - **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's
   own space in its rest pose (`"rest"`); radius and size go with it. A world point that is not on
   the drawn model is dropped with a line in the log. What is kept, and what `list` tells, is
