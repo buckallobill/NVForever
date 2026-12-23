@@ -749,6 +749,11 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
             ease.ask(seconds, keep_aim);
         }
     }
+    if let Some(seconds) = g.gaps.view_key_ease_request.take() {
+        if let Some(ease) = ease.as_deref_mut() {
+            ease.keep(seconds);
+        }
+    }
     if let Some(sneak) = g.gaps.sneak_request.take() {
         control.sneak = sneak;
         if let Some(held) = held_sneak.as_deref_mut() { held.record_base(sneak); }

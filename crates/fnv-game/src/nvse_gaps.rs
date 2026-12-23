@@ -101,6 +101,9 @@ pub struct GapsState {
     /// SetCameraEase's ask, for the engine to take: the seconds a change of view moves over,
     /// and whether the player's aim is taken from the screen.
     pub ease_request: Option<(f32, bool)>,
+    /// SetViewKeyEase's ask: the seconds every first/third change moves over from now on, 0 for
+    /// none.
+    pub view_key_ease_request: Option<f32>,
     pub sneak_request: Option<bool>,
     /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
     /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).
