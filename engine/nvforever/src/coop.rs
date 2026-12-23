@@ -565,6 +565,26 @@ pub(crate) struct Coop {
 }
 
 impl Coop {
+    /// [`Peer::shown_name`] of player `id`; a player this game has not heard of is named by
+    /// its place.
+    fn shown_name(&self, id: u8) -> String {
+        self.peers.get(&id).map_or_else(|| label(id, ""), |p| p.shown_name(id))
+    }
+
+    /// Who revived this player (`by`), and the corner's line saying so.
+    fn revived_note(&self, by: u8) -> (String, String) {
+        let name = self.shown_name(by);
+        let note = trf("{name} revived you", &[("name", &name)]);
+        (name, note)
+    }
+
+    /// The names the social tables and the chat show: every other player's, and this
+    /// player's (`me`: its id) as the others see it (`own`, what its look is sent with).
+    fn table_names(&self, me: Option<u8>, own: &str) -> std::collections::HashMap<u8, String> {
+        let own = if own.is_empty() { self.name.as_str() } else { own };
+        self.peers.iter().map(|(&id, p)| (id, p.shown_name(id))).chain(me.map(|id| (id, own.to_owned()))).collect()
+    }
+
     fn new(name: String) -> Coop {
         Coop {
             link: None,
@@ -1111,7 +1131,7 @@ impl Coop {
     /// a new run that never comes ends the lobby as a host that left does (#5908) [design:
     /// our own words].
     fn host_event(&mut self, e: &Event) -> Option<String> {
-        let host = self.peers.get(&0).map_or_else(|| label(0, ""), |p| label(0, &p.name));
+        let host = self.shown_name(0);
         match e {
             Event::HostRestarting => {
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
@@ -3040,9 +3060,9 @@ fn take_events(
                         k.revived = true;
                     }
                     coop.downed_at = None;
-                    let name = label(by, &coop.peers.get(&by).map_or(String::new(), |p| p.name.clone()));
-                    coop.revived_by = Some(name.clone());
-                    notes.push(trf("{name} revived you", &[("name", &name)]));
+                    let (name, note) = coop.revived_note(by);
+                    coop.revived_by = Some(name);
+                    notes.push(note);
                 }
             }
             // A downed player's answer to a revive: this player's own (spend the item, or
@@ -5642,6 +5662,37 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A player without a Username, as a session holds it once its look came.
+    fn courier(character: &str) -> Peer {
+        Peer { name: "Courier".into(), character: Some(character.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn the_revived_line_names_the_character() {
+        let mut c = Coop::new("Courier".into());
+        c.peers.insert(1, courier("Field Scout"));
+        assert_eq!(c.revived_note(1), ("Field Scout".into(), "Field Scout revived you".into()));
+    }
+
+    #[test]
+    fn the_hosts_load_lines_name_the_character() {
+        let mut g = Coop::new("Courier".into());
+        g.peers.insert(0, courier("Ranger"));
+        let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert!(told.starts_with("Ranger is loading a save"), "{told}");
+        let back = g.host_event(&Event::HostBack).expect("a note");
+        assert!(back.contains("Reconnected to Ranger"), "{back}");
+    }
+
+    #[test]
+    fn the_social_tables_tell_players_without_a_username_apart() {
+        let mut c = Coop::new("Courier".into());
+        c.peers.insert(1, courier("Field Scout"));
+        let names = c.table_names(Some(0), "Ranger");
+        assert_eq!((names.len(), names[&0].as_str(), names[&1].as_str()), (2, "Ranger", "Field Scout"));
+        assert_eq!(c.table_names(Some(0), "")[&0], "Courier", "no character: the join name");
+    }
 
     /// An empty Username joins as "Courier" (#7301): messages about a player name its character.
     #[test]
