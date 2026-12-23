@@ -59,6 +59,13 @@ pub(crate) struct PrewarmPending {
 #[derive(Component)]
 pub struct Prewarmed;
 
+/// Whether a warming screen is holding meshes for their pipelines now. Unculling does not
+/// reach a mesh on a layer the camera does not see, so the player's third-person body, shadow
+/// only in first person, is put on the camera's layer meanwhile (player_body.rs
+/// `warm_third_body`).
+#[derive(Resource, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Warming(pub(crate) bool);
+
 pub struct PipelinePrewarmPlugin;
 
 impl Plugin for PipelinePrewarmPlugin {
@@ -71,6 +78,7 @@ impl Plugin for PipelinePrewarmPlugin {
         // already (the marks' removal is applied at the sync point Bevy puts before it).
         app.init_resource::<PrewarmState>()
             .init_resource::<PrewarmPending>()
+            .init_resource::<Warming>()
             .add_systems(
             PostUpdate,
             screen_up
@@ -109,6 +117,7 @@ fn screen_up(loading: Option<Res<Loading>>, staged: Option<Res<nvf_play::seamles
 /// draw everything unculled once more [observed 2026-11-20: without this, the marks came
 /// off and went back on one frame apart at the `GSDocMitchellHouse` start of smoke's
 /// pipeline-cache scenarios, two "pipeline prewarm" lines 12 ms apart].
+#[allow(clippy::too_many_arguments)]
 fn prewarm(
     In((screen, settling)): In<(bool, bool)>,
     commands: Commands,
@@ -117,7 +126,11 @@ fn prewarm(
     unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
     marked: Query<Entity, With<Prewarmed>>,
     gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
+    warming: Option<ResMut<Warming>>,
 ) {
+    if let Some(mut warming) = warming {
+        warming.set_if_neq(Warming(screen && !settling && !state.released));
+    }
     prewarm_with_mode(
         (screen, settling),
         commands,
@@ -232,8 +245,10 @@ mod tests {
         app.update();
         assert!(!app.world().entity(mesh).contains::<Prewarmed>(), "no loading screen: nothing");
 
+        app.init_resource::<Warming>();
         app.insert_resource(Screen(true, false));
         app.update();
+        assert_eq!(*app.world().resource::<Warming>(), Warming(true));
         assert!(app.world().entity(mesh).contains::<NoFrustumCulling>());
         assert!(app.world().entity(mesh).contains::<Prewarmed>());
         assert!(!app.world().entity(own).contains::<Prewarmed>(), "its own NoFrustumCulling: left alone");
@@ -241,6 +256,7 @@ mod tests {
 
         app.insert_resource(Screen(false, false));
         app.update();
+        assert_eq!(*app.world().resource::<Warming>(), Warming(false));
         assert!(!app.world().entity(mesh).contains::<NoFrustumCulling>(), "the screen is down: culled again");
         assert!(!app.world().entity(mesh).contains::<Prewarmed>());
         assert!(app.world().entity(own).contains::<NoFrustumCulling>(), "another's NoFrustumCulling stays");
