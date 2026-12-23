@@ -257,6 +257,12 @@ fn hold_pose(
     (mut player, mut phys): (Option<ResMut<Player>>, Option<ResMut<PhysState>>),
     mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
 ) {
+    if crate::joint_trace::enabled() && (kd.clip.is_some() || kd.hold.is_some()) {
+        // Which idles show at which weight, and where the hold stands, beside the joint trace's pictures.
+        let shown: Vec<(u32, f32)> = idles.as_deref().map_or_else(Vec::new, |i| i.third.shown().map(|(p, w)| (p.idle, w)).collect());
+        let hold = kd.hold.as_ref().map(|h| (h.age, h.release, h.blend, h.plant.map(|p| (p.go, p.asked))));
+        info!("knockdown-trace at={:.3} clip={:?} idles={shown:?} hold(age, release, blend, plant)={hold:?}", time.elapsed_secs_f64(), kd.clip);
+    }
     // The get-up clip has stopped showing: ease from its last picture (the propagated transforms are still that
     // frame's), or the standing pose, and the turn to it, arrive all at once.
     if kd.hold.is_none() && kd.clip.is_some() && !in_full(idles.as_deref(), kd.clip) {
@@ -679,6 +685,16 @@ fn face_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Option<bool> {
     Some((l - r).cross(h - p).z > 0.0)
 }
 
+/// How much of a get-up clip is left once the body stands (GetUpFaceUp, 2 s: the hips are
+/// full height at about 1.65 s, then the arms rise and the feet move apart) [observed: the
+/// joint trace of a laptop film, 2026-12-23].
+const GETUP_TAIL: f32 = 0.35;
+
+/// Whether a get-up clip `length` seconds long, `time` seconds in, has the body standing.
+fn stood(time: f32, length: f32) -> bool {
+    length > GETUP_TAIL && time >= length - GETUP_TAIL
+}
+
 /// Whether `idle` plays on the player's third-person body and shows in full: faded in, so
 /// the bones hold its own pose, not a mix with what the body showed before.
 fn in_full(idles: Option<&crate::idles::PlayerIdles>, idle: Option<FormId>) -> bool {
@@ -1000,6 +1016,11 @@ fn watch(
                     },
                     (got, want) => warn!("player knockdown: not laid over the ragdoll: {}{}", if got.is_none() { "no pelvis and head in the clip's pose " } else { "" }, if want.is_none() { "no pelvis and head where the ragdoll lay" } else { "" }),
                 }
+            }
+            // Standing: the rest of the clip is its guard stance, arms up and feet wide, with no weapon out. Stop it
+            // there; the body's own stand takes over with a planted foot and a step.
+            if kd.clip.is_some() && idles.as_deref().and_then(|i| i.third.playing()).is_some_and(|p| Some(FormId(p.idle)) == *idle && stood(p.play.time(), p.play.keys.length)) {
+                rt.game.gaps.idle_stop_pov.push((me, fnv_game::idles::IdlePov::Third));
             }
             let over = (*seen && playing != *idle) || d.real - *since > RISE_MAX;
             if over {
@@ -1362,6 +1383,13 @@ mod tests {
         assert!((h - 1.0).abs() < 1e-5 && close(at, feet));
         // A body standing on end gives no line along the ground.
         assert!(lay_over(feet, 0.0, ([0.0; 3], [0.0, 0.0, 50.0]), want).is_none());
+    }
+
+    #[test]
+    fn the_getup_ends_once_the_body_stands() {
+        assert!(!stood(1.6, 2.0));
+        assert!(stood(1.66, 2.0));
+        assert!(!stood(0.2, 0.3), "a clip shorter than the tail plays out");
     }
 
     #[test]

@@ -1043,6 +1043,25 @@ type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut
 
 /// The player's controls, and the arm-wrestling table (whose chairs have no fidgets).
 type PlayerInputs<'w> = (Option<Res<'w, PlayerControl>>, Option<Res<'w, nvf_play::armwrestle::ArmTable>>);
+/// Run the player's idle clips on this frame's time before the body is posed from them.
+/// Run by [`drive`], which comes after the scripts and so after the pose, each picture
+/// moved by the frame before it: a 7 ms frame moved as far as a 33 ms one.
+pub(crate) fn install_player_clock(app: &mut App) {
+    app.add_systems(Update, advance_player
+        .after(cancel_inspect)
+        .in_set(nvf_play::PlaySet::Physics)
+        .before(nvf_play::player::BodySet));
+}
+
+fn advance_player(time: Res<Time>, mut pi: ResMut<PlayerIdles>, script: Option<Res<ScriptState>>) {
+    let dt = time.delta_secs().min(0.1);
+    // A script's menu holds the idles, as in [`drive`]; the body at a menu played in the world goes on.
+    let held = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu.is_some() && !rt.game.world_runs_in_menu);
+    let under_menu = pi.under_menu;
+    pi.first.advance(if held { 0.0 } else { dt });
+    pi.third.advance(if held && !under_menu { 0.0 } else { dt });
+}
+
 /// Install the input-driven cancellation ahead of the same frame's body pose.
 pub(crate) fn install_inspect_cancellation(app: &mut App) {
     app.add_systems(Update, cancel_inspect
@@ -1113,7 +1132,6 @@ pub fn drive(
     // stage that opens the trait menu starts the birth scene's last section, which
     // played out behind the menu; hypothesis: the original's menu mode stops it].
     // ... except the player's body at a menu played in the world (`PlayerIdles::under_menu`).
-    let body_dt = if pi.under_menu { dt } else if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { dt };
     let dt = if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { dt };
     // Between frames the game being played keeps its world in the simulation
     // (`nvf_play::script::with_world`); conditions are evaluated with it put back.
@@ -1958,8 +1976,6 @@ pub fn drive(
             None => {}
         }
     }
-    pi.first.advance(dt);
-    pi.third.advance(body_dt);
     if let Some(p) = pi.first.playing().or(pi.third.playing()) {
         now.insert(player_ref, p.idle);
     }
@@ -3017,6 +3033,38 @@ mod tests {
         assert!(!p.first.playing().is_some_and(|idle| idle.holds));
         p.first.advance(0.25);
         assert!(!p.holds_camera());
+    }
+
+    #[test]
+    fn the_body_is_posed_from_this_frames_own_time() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use nvf_play::{PlaySet, player::BodySet};
+        use std::time::Duration;
+
+        #[derive(Resource, Default)]
+        struct Posed(Vec<(f32, f32)>);
+        let mut p = PlayerIdles::default();
+        p.third.start(1, IdleSource::Script, None, inspect_test_clip(), play(20.0, 0.0, None));
+        let mut app = App::new();
+        app.add_plugins(TimePlugin)
+            .insert_resource(p)
+            .init_resource::<Posed>()
+            .configure_sets(Update, BodySet.in_set(PlaySet::Physics))
+            .add_systems(Update, (|time: Res<Time>, p: Res<PlayerIdles>, mut posed: ResMut<Posed>| {
+                let at = p.third.playing().map_or(0.0, |c| c.play.time());
+                posed.0.push((time.delta_secs(), at));
+            }).in_set(BodySet));
+        install_player_clock(&mut app);
+        app.update();
+        for ms in [7, 33, 16, 7, 33] {
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(ms)));
+            app.update();
+        }
+        let posed = &app.world().resource::<Posed>().0;
+        for pair in posed.windows(2) {
+            assert!((pair[1].1 - pair[0].1 - pair[1].0).abs() < 1e-5, "{posed:?}");
+        }
+        assert!((posed[posed.len() - 1].1 - 0.096).abs() < 1e-4, "{posed:?}");
     }
 
     #[test]
