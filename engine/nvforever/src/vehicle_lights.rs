@@ -1445,6 +1445,8 @@ mod tests {
 
         let mats = app.world().resource::<Assets<StandardMaterial>>();
         assert!(mats.get(&head_mat).unwrap().emissive.red > 1.0);
-        assert!(mats.get(&tail_mat).unwrap().emissive.red > 5.0);
+        // The braking glow (deeper than it was: the tone curve flattens bright pure red).
+        let braking = lens_emissive(LensKind::Taillight, vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE);
+        assert_eq!(mats.get(&tail_mat).unwrap().emissive, braking);
     }
 }
