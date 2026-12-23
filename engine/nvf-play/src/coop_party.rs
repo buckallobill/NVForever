@@ -13,6 +13,9 @@
 //!   the host answers a guest alone with [`Msg::Reply`] or [`Msg::MenuReply`]. The host's own
 //!   game applies them with `Game::party_open` and the others; every check is there, and the
 //!   host's guard only checks that a blob parses and is for the host.
+//! - **A guest's choice in a terminal** ([`Msg::Terminal`], `fnv_game::coop_terminal`) goes the
+//!   same way with Party mode on or off, one way and unanswered, to a host that has the
+//!   optional feature for it ([`Tables::terminals`]).
 //!
 //! Log: `party mode: ...`.
 
@@ -24,6 +27,7 @@ use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then};
 use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX};
+use fnv_game::coop_terminal::TerminalPick;
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
@@ -74,6 +78,9 @@ pub enum Msg {
     Activate { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
+    /// A guest chose item `item` of menu `menu` at terminal `reference`; `password`: it holds
+    /// the terminal's password note.
+    Terminal { seq: u32, reference: u32, menu: u32, item: u8, password: bool },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// The host's answer to an [`Msg::Activate`] or [`Msg::Button`].
@@ -91,6 +98,9 @@ const T_GREET: u8 = 5;
 const T_ACTIVATE: u8 = 6;
 /// A guest's button choice on a relayed message box (#8122).
 const T_BUTTON: u8 = 7;
+/// A guest's choice in a terminal, only to a host with the feature ([`Tables::terminals`]).
+// 8 is the listen refresh of #9524, so either of the two can merge first.
+const T_TERMINAL: u8 = 9;
 /// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
 /// 21, so this leaves room for more].
 const STATS_MAX: usize = 40;
@@ -196,6 +206,9 @@ impl Msg {
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
             }
+            Msg::Terminal { seq, reference, menu, item, password } => {
+                w.u8(T_TERMINAL).u32(*seq).u32(*reference).u32(*menu).u8(*item).u8(u8::from(*password));
+            }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
                 match &reply.then {
@@ -299,6 +312,7 @@ impl Msg {
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
+            T_TERMINAL => Msg::Terminal { seq: r.u32()?, reference: r.u32()?, menu: r.u32()?, item: r.u8()?, password: r.u8()? != 0 },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -396,6 +410,16 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// The host: the guests' terminal choices to run, once it is not loading ([`host_terminals`]).
+    terminals: Vec<TerminalAsk>,
+}
+
+/// A guest's choice in a terminal, with what it carried then.
+struct TerminalAsk {
+    from: u8,
+    at: Option<FormId>,
+    items: std::collections::BTreeMap<FormId, i32>,
+    pick: TerminalPick,
 }
 
 pub struct CoopPartyPlugin;
@@ -423,6 +447,7 @@ fn talks(
         g.party_menu_clear();
         g.party = Default::default();
         held.items.clear();
+        held.terminals.clear();
         held.pending = None;
         held.menu_pending = None;
         return;
@@ -456,6 +481,10 @@ fn talks(
     with_world(rt, sim, |rt| {
         if tables.host {
             host_talks(&mut rt.game, tables, party, &mut held);
+            // Kept while the host loads.
+            if !rt.game.loading {
+                host_terminals(&mut rt.game, tables, &mut held);
+            }
         } else {
             guest_talks(&mut rt.game, tables, party, &mut held, &mut corner);
         }
@@ -477,6 +506,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
     held.items.retain(|id, _| tables.names.contains_key(id));
+    held.terminals.retain(|t| tables.names.contains_key(&t.from));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
     g.party.echo.retain(|id, _| tables.names.contains_key(id));
     // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
@@ -548,8 +578,25 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} picks {} ({}): {}", tables.name(from), index, g.data.name(FormId(info)), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
+            // The items that came with it are used up: the same message again finds none.
+            Msg::Terminal { seq, reference, menu, item, password } => match held.items.remove(&from) {
+                Some((s, items, true)) if s == seq => {
+                    let pick = TerminalPick { reference: FormId(reference), menu: FormId(menu), item: usize::from(item), password };
+                    held.terminals.push(TerminalAsk { from, at, items: items.into_iter().collect(), pick });
+                }
+                _ => info!("co-op terminal: {}'s choice {seq} came without its items or a second time: not run", tables.name(from)),
+            },
             Msg::Reply { .. } | Msg::MenuReply { .. } => {}
         }
+    }
+}
+
+/// Run the guests' terminal choices in the played world, which `g` holds
+/// (`Game::coop_terminal_choose`).
+fn host_terminals(g: &mut fnv_game::Game, tables: &Tables, held: &mut Held) {
+    for TerminalAsk { from, at, items, pick } in std::mem::take(&mut held.terminals) {
+        let ran = g.coop_terminal_choose(from, at, &items, pick);
+        info!("co-op terminal: {} chose item {} of {} at {}: {ran:?}", tables.name(from), pick.item, g.data.name(pick.menu), pick.reference);
     }
 }
 
@@ -654,21 +701,27 @@ fn guest_talks(
             c.push(line.to_string().into());
         }
     }
+    g.party.terminals_shared = tables.terminals;
     for req in std::mem::take(&mut g.party.out) {
         if !on && matches!(req, Request::Activate { .. } | Request::Button { .. }) {
             continue;
         }
+        // An older host does not know the message: the choice stays this game's, as before.
+        if !tables.terminals && matches!(req, Request::Terminal { .. }) {
+            continue;
+        }
         held.seq = held.seq.wrapping_add(1);
         let seq = held.seq;
+        if let Request::Terminal { pick, items, told } = req {
+            let Ok(item) = u8::try_from(pick.item) else { continue };
+            send_guest(tables, seq, &items, told);
+            tables.send(0, game::PARTY, Msg::Terminal { seq, reference: pick.reference.0, menu: pick.menu.0, item, password: pick.password }.encode());
+            continue;
+        }
         if !matches!(req, Request::Leave) {
             let mut items: Vec<(FormId, i32)> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
             items.sort_by_key(|(i, _)| i.0);
-            let told = g.party_my_traits();
-            let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
-            tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
-            for m in items_msgs(seq, &items) {
-                tables.send(0, game::PARTY, m.encode());
-            }
+            send_guest(tables, seq, &items, g.party_my_traits());
         }
         let m = match req {
             Request::Open { actor, topic } => Msg::Open { seq, actor: actor.0, topic: topic.map_or(0, |t| t.0) },
@@ -676,13 +729,25 @@ fn guest_talks(
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
+            // Sent above.
+            Request::Terminal { .. } => continue,
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
             Request::Open { .. } | Request::Pick { .. } => held.pending = Some(seq),
             Request::Leave => held.pending = None,
             Request::Activate { .. } | Request::Button { .. } => held.menu_pending = Some(seq),
+            Request::Terminal { .. } => {}
         }
+        tables.send(0, game::PARTY, m.encode());
+    }
+}
+
+/// What the host puts in the player's place for request `seq`: the guest's character and items.
+fn send_guest(tables: &mut Tables, seq: u32, items: &[(FormId, i32)], told: fnv_game::coop_party::Told) {
+    let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
+    tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
+    for m in items_msgs(seq, items) {
         tables.send(0, game::PARTY, m.encode());
     }
 }
@@ -709,6 +774,7 @@ mod tests {
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
             Msg::Button { seq: 12, index: 2 },
+            Msg::Terminal { seq: 13, reference: 0xB10, menu: 0x911, item: 4, password: true },
             Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1] }, items: vec![] } },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
@@ -852,6 +918,47 @@ mod tests {
 
         host_talks(&mut g, &mut tables, false, &mut held);
         assert!(!g.party.on);
+
+        // 4. A terminal choice (Party mode off): kept to run once, with its items; the same
+        // message again, or one without its items, does nothing. It has no answer.
+        let choice = Msg::Terminal { seq: 4, reference: 0xB00, menu: 0x910, item: 2, password: true }.encode();
+        tables.actions_out.clear();
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![(0xF, 10)] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(held.terminals.len(), 1);
+        let ask = &held.terminals[0];
+        assert_eq!(ask.pick, TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: true });
+        assert_eq!(ask.items.get(&FormId(0xF)), Some(&10));
+        host_terminals(&mut g, &tables, &mut held);
+        assert!(held.terminals.is_empty());
+        tables.actions_in.push((1, 0, game::PARTY, choice));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty(), "the same message a second time");
+        assert!(tables.actions_out.is_empty());
+
+        // 5. The guest sends its choice with its items to a host that takes it, else nothing.
+        let mut guest_tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut guest_held = Held::default();
+        let mut corner = None;
+        let ask = Request::Terminal {
+            pick: TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: false },
+            items: vec![(FormId(0xF), 10)],
+            told: Default::default(),
+        };
+        g.party.out = vec![ask.clone()];
+        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        assert!(guest_tables.actions_out.is_empty() && g.party.out.is_empty(), "an older host");
+        guest_tables.terminals = true;
+        g.party.out = vec![ask];
+        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        let sent: Vec<Msg> = guest_tables.actions_out.iter().filter_map(|(_, _, blob)| Msg::decode(blob)).collect();
+        assert!(matches!(sent[0], Msg::Stats { .. }));
+        assert_eq!(sent[1], Msg::Items { seq: 1, last: true, entries: vec![(0xF, 10)] });
+        assert_eq!(sent[2], Msg::Terminal { seq: 1, reference: 0xB00, menu: 0x910, item: 2, password: false });
+        assert_eq!(sent.len(), 3);
+        assert!(guest_held.pending.is_none() && guest_held.menu_pending.is_none(), "nothing to wait for");
     }
 
     #[test]

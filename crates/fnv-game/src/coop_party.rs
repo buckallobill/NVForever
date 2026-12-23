@@ -195,6 +195,10 @@ pub enum Request {
     Activate { reference: FormId },
     /// The button picked on the box the host sent (`crate::coop_party_menu`).
     Button { index: usize },
+    /// An item chosen in a terminal, whose script the host runs in its world too
+    /// (`crate::coop_terminal`): told, not asked, with Party mode on or off. `items` and
+    /// `told`: what the guest carried and was before the script ran.
+    Terminal { pick: crate::coop_terminal::TerminalPick, items: Vec<(FormId, i32)>, told: Told },
 }
 
 /// The host's record of one guest's conversation.
@@ -288,6 +292,17 @@ pub struct PartyState {
     /// ([`Game::party_open`], [`Game::party_pick`]): a condition on where the player is
     /// reads that actor's place ([`Game::party_place_of`]).
     pub acting_at: Option<FormId>,
+    /// The host: the terminal item's result script it runs for a guest (its unit's key), whose
+    /// calls on its user are the guest's own (`crate::coop_terminal`).
+    pub terminal_unit: Option<std::sync::Arc<str>>,
+    /// The host: its own character while [`PartyState::terminal_unit`] runs, for the stages the
+    /// script sets ([`Game::terminal_stage`]).
+    pub(crate) host_self: Option<crate::coop_terminal::HostSelf>,
+    /// The host: a stage a guest's terminal script set runs now. The items are still the guest's.
+    pub(crate) terminal_staging: bool,
+    /// A guest: the host runs this player's terminal choices too (set by the engine), so what
+    /// they pay is counted ([`crate::coop_rewards::ChoicePay`]).
+    pub terminals_shared: bool,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).
     pub traits: BTreeMap<u8, Traits>,
     /// The host: where each guest is by its own word (space, feet), from the pose the host heard

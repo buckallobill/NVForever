@@ -70,6 +70,10 @@ pub const AFTER: u64 = 60;
 /// 5 s before VCG02 completed].
 pub const WAIT: u64 = 900;
 
+/// A guest's own pay from a terminal choice waits this many frames for the host's reward (two
+/// minutes at 60 a second: the host's may wait [`WAIT`] frames of a slower game) [design].
+pub const CHOICE_KEPT: u64 = 7200;
+
 /// The "quest" of script XP no completion claimed (module notes).
 pub const SCRIPT_XP: FormId = FormId(0);
 
@@ -144,6 +148,55 @@ pub struct RewardLedger {
     /// The quest or object script running now outside any result script
     /// ([`RewardLedger::open_script`]).
     scripted: Option<ScriptRun>,
+    /// A guest: what its own terminal choices paid it.
+    pub choice: ChoicePay,
+}
+
+/// A guest: what the scripts its terminal choice set off paid it (`crate::coop_terminal`), and
+/// the quests they ended. The host runs the same choice and its reward for those quests comes to
+/// every guest, so this much comes off it once, and the quest's line is not shown again. Kept
+/// for [`CHOICE_KEPT`] frames: a host that refused the choice pays nothing.
+#[derive(Debug, Clone, Default)]
+pub struct ChoicePay {
+    /// The terminal item's own script while it runs (its unit's key): the host pays nothing for
+    /// its own calls.
+    pub unit: Option<std::sync::Arc<str>>,
+    /// (frame, the quest whose stage paid, XP, caps).
+    paid: Vec<(u64, Option<FormId>, f64, i32)>,
+    /// (frame, quest, failed).
+    ended: Vec<(u64, FormId, bool)>,
+}
+
+impl ChoicePay {
+    pub(crate) fn quest_ended(&mut self, frame: u64, quest: FormId, failed: bool) {
+        if self.unit.is_some() {
+            self.ended.push((frame, quest, failed));
+        }
+    }
+
+    /// Whether this player's own choice ended `quest` this way just now: its line was shown.
+    pub fn told(&self, frame: u64, quest: FormId, failed: bool) -> bool {
+        self.ended.iter().any(|&(f, q, how)| q == quest && how == failed && f + CHOICE_KEPT >= frame)
+    }
+
+    /// What is left of the host's reward for `quest` after what the choices paid already: their
+    /// own quest's, that of a quest they ended, or script XP no completion claimed. Used up by it.
+    pub fn left(&mut self, frame: u64, quest: FormId, mut xp: f64, mut caps: i32) -> (f64, i32) {
+        self.paid.retain(|p| p.0 + CHOICE_KEPT >= frame);
+        self.ended.retain(|e| e.0 + CHOICE_KEPT >= frame);
+        let ended = self.ended.iter().any(|e| e.1 == quest);
+        for (_, q, had_xp, had_caps) in &mut self.paid {
+            if quest == SCRIPT_XP || ended || *q == Some(quest) {
+                let (x, c) = ((*had_xp).min(xp), (*had_caps).min(caps));
+                *had_xp -= x;
+                *had_caps -= c;
+                xp -= x;
+                caps -= c;
+            }
+        }
+        self.paid.retain(|p| p.2 > 0.0 || p.3 > 0);
+        (xp, caps)
+    }
 }
 
 /// A quest's or an object's script run (a GameMode or event block), for its hand-outs
@@ -436,6 +489,22 @@ impl Game<'_> {
         Ok(gained)
     }
 
+    /// A guest's scripts paid it `xp` and `caps` while its terminal choice ran ([`ChoicePay`]).
+    /// Kept only for what the host pays too: not the item's own calls (`unit`, the script that
+    /// paid), nor a stage the host's game has done, which it does not run again.
+    pub(crate) fn coop_choice_paid(&mut self, unit: Option<&std::sync::Arc<str>>, xp: f64, caps: i32) {
+        let stage = self.coop_rewards.stage;
+        if self.coop_rewards.choice.unit.is_none() || unit == self.coop_rewards.choice.unit.as_ref() || (unit.is_none() && stage.is_none()) {
+            return;
+        }
+        let done = stage.is_some_and(|(q, s)| {
+            !self.data.quests.get(&q).is_some_and(|d| d.repeated_stages()) && self.coop_host_story.quests.get(&q).is_some_and(|h| h.stage_done(s))
+        });
+        if !done {
+            self.coop_rewards.choice.paid.push((self.frame, stage.map(|(q, _)| q), xp.max(0.0), caps.max(0)));
+        }
+    }
+
     /// A co-op guest takes the host's reward for `quest` at most once per completion
     /// ([`TakenRewards`]): returns `Ok(None)` when the same `(quest, host_stage, xp,
     /// caps)` was already taken this session (e.g. a duplicate `Shared::Reward` or a
@@ -450,6 +519,8 @@ impl Game<'_> {
         if self.coop_rewards_taken.has(quest, stage, xp_key, caps_key) {
             return Ok(None);
         }
+        // Less what this player's own terminal choice paid of it ([`ChoicePay`]).
+        let (xp, caps) = self.coop_rewards.choice.left(self.frame, quest, xp, caps.max(0));
         let gained = self.take_coop_reward(xp, caps)?;
         self.coop_rewards_taken.record(quest, stage, xp_key, caps_key);
         Ok(Some(gained))

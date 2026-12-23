@@ -4792,11 +4792,17 @@ impl<'a> Game<'a> {
             EventKind::StageSet { quest, stage, .. } => self.coop_rewards.quest_moved(quest, Some(stage)),
             // A co-op host's failed quest, for its guests.
             EventKind::QuestFailed { quest } if self.coop_rewards.on => self.coop_rewards.ended.push((quest, true)),
+            // A co-op guest's own terminal choice ended it: its line shows here already.
+            EventKind::QuestFailed { quest } => self.coop_rewards.choice.quest_ended(self.frame, quest, true),
+            EventKind::QuestCompleted { quest } => self.coop_rewards.choice.quest_ended(self.frame, quest, false),
             _ => {}
         }
         // Caps for the player: part of a completed quest's reward for co-op guests.
         match acquired {
-            Some((crate::coop_rewards::CAPS, count)) => self.coop_rewards.gain(self.frame, 0.0, count),
+            Some((crate::coop_rewards::CAPS, count)) => {
+                self.coop_rewards.gain(self.frame, 0.0, count);
+                self.coop_choice_paid(None, 0.0, count);
+            }
             // Anything else a result script hands the player goes to the guests too,
             // quest items included (`crate::coop_rewards`) [design].
             Some((item, count)) if self.coop_rewards.on => self.coop_rewards.hand_out(item, count),
@@ -4827,7 +4833,8 @@ impl<'a> Game<'a> {
         }
         self.events.push(Event { frame: self.frame, kind });
         // Items coming to the player count towards the acquire challenges (`crate::challenges`).
-        if let Some((item, count)) = acquired {
+        // (not from a stage a guest's terminal choice set: those items are not the host's).
+        if let Some((item, count)) = acquired.filter(|_| !self.party.terminal_staging) {
             self.challenge_acquired(item, count);
         }
         if let Some((ev, keys, args)) = jg8 {
@@ -11554,6 +11561,9 @@ impl<'a> Game<'a> {
 
     /// Trace each call and return this invocation's own result to its caller.
     pub(crate) fn dispatch_function(&mut self, ctx: &Ctx, args: &[ArgValue], seconds: Option<f64>) -> Result<Value, String> {
+        if self.terminal_users_own(ctx, args) {
+            return Ok(Value::ZERO);
+        }
         let data = self.data;
         let name = || data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_else(|| format!("0x{:04X}", ctx.opcode));
         // A console function (a number of ours, no opcode of the game's) by the function's catalogue name.
