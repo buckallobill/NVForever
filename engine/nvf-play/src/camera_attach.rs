@@ -19,7 +19,7 @@ use crate::control::{Crosshair, PlayerControl, WALL_MARGIN};
 use crate::phys::PhysState;
 use crate::player::{LookTurn, Player};
 use crate::space;
-use crate::tick_interp::TELEPORT_UNITS;
+use crate::tick_interp::{dist3, Blend, TELEPORT_UNITS};
 use crate::{PlaySet, PlayState, PlayerCamera};
 
 /// What the camera rides.
@@ -86,6 +86,35 @@ pub struct AttachSpec {
     pub collide: bool,
     /// Rests while the full Pip-Boy is up.
     pub rests_under_pipboy: bool,
+}
+
+/// A move in one write beyond these is a cut, drawn as written.
+const CUT_UNITS: f32 = 40.0;
+const CUT_RADIANS: f32 = 0.35;
+
+/// The place and aim a script writes once a movement tick, drawn between the ticks.
+impl Blend for AttachSpec {
+    fn blend(&self, newer: &Self, f: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * f;
+        let point = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| mix(a[i], b[i]));
+        let mut out = newer.clone();
+        out.offset = point(self.offset, newer.offset);
+        out.look_at = self.look_at.zip(newer.look_at).map(|(a, b)| point(a, b));
+        out.yaw = mix(self.yaw, newer.yaw);
+        out.pitch = mix(self.pitch, newer.pitch);
+        out
+    }
+
+    fn jumped(&self, newer: &Self) -> bool {
+        let far = |a: [f32; 3], b: [f32; 3]| dist3(a, b) > CUT_UNITS;
+        self.anchor != newer.anchor
+            || self.look != newer.look
+            || self.look_at.is_some() != newer.look_at.is_some()
+            || far(self.offset, newer.offset)
+            || self.look_at.zip(newer.look_at).is_some_and(|(a, b)| far(a, b))
+            || (self.yaw - newer.yaw).abs() > CUT_RADIANS
+            || (self.pitch - newer.pitch).abs() > CUT_RADIANS
+    }
 }
 
 impl AttachSpec {
