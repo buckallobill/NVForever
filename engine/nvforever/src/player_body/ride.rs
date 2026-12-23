@@ -23,6 +23,43 @@ pub(super) struct BodyCheck {
     pub leg_penetration: f32,
 }
 
+/// Whether a camera at `at` looks from a seat whose eye is at one of `eyes`.
+pub(super) fn from_the_seat(at: Vec3, eyes: &[Vec3]) -> bool {
+    eyes.iter().any(|eye| at.distance_squared(*eye) <= 55.0 * 55.0)
+}
+
+/// A code-mod car passenger's walking arms and weapon, once the camera is placed: moved
+/// whole onto it, so they ride and look with the view. If the view has just left the
+/// seat, the body is drawn in their place.
+pub(crate) fn place_passenger_view(
+    mut body: ResMut<PlayerBody>,
+    mut commands: Commands,
+    mut visibility: Query<&mut Visibility>,
+    mut transforms: Query<&mut Transform>,
+    parents: Query<&ChildOf>,
+    cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+) {
+    let Some((posed, hidden)) = body.seat_eye.take() else { return };
+    let (Some(bridge), Some(cars)) = (phase2d.as_deref(), cars.as_deref()) else { return };
+    let now = cars.player_ride_pose(bridge, &|e| placed_now(e, &transforms, &parents));
+    let camera = cameras.iter().next().and_then(|e| placed_now(e, &transforms, &parents));
+    let (Some(now), Some((rotation, at))) = (now, camera) else { return };
+    let eye = Vec3::from_array(nvf_play::space::to_game(at));
+    let ahead = Vec3::from_array(nvf_play::space::to_game(rotation * Vec3::NEG_Z));
+    let Some(rigs) = body.body.as_mut() else { return };
+    if from_the_seat(eye, &[now.eye, posed]) {
+        let Some([outer, _]) = rigs.first.as_ref().and_then(|f| f.lens) else { return };
+        if let Ok(mut t) = transforms.get_mut(outer) {
+            t.translation = eye;
+            t.rotation = look_frame(ahead);
+        }
+    } else {
+        let seen = Seen { body: true, head: true, arms: true, weapon: false };
+        show_rigs(rigs, &mut commands, &mut visibility, seen, false, hidden);
+    }
+}
+
 // Check the actual entity chains after pose edits, before propagation.
 // Animator::model_space alone cannot see edits made to ECS bones or the bike.
 pub(crate) fn lock_rendered_seat(

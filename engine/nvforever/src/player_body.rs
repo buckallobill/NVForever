@@ -2138,6 +2138,9 @@ pub struct PlayerBody {
     ridden: Option<nvf_play::codemod_ride::RidePose>,
     /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
     car_arms: Option<nvf_play::codemod_ride::RidePose>,
+    /// The seat's eye the walking arms and weapon were posed on, for a code-mod car's
+    /// passenger, until the camera is placed ([`ride::place_passenger_view`]).
+    seat_eye: Option<(Vec3, bool)>,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
@@ -2682,6 +2685,14 @@ impl Plugin for PlayerBodyPlugin {
                 sync_codemod_body_visibility_mask
                     .after(sync_dialogue_rig_visibility)
                     .after(sync_hidden_biped_slots)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                PostUpdate,
+                ride::place_passenger_view
+                    .after(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(sync_codemod_body_visibility_mask)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
@@ -5960,6 +5971,7 @@ fn drive_body(
     state.head_eye = None;
     state.ridden = None;
     state.car_arms = None;
+    state.seat_eye = None;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let own_body = state.first_person_body && !headless;
@@ -5983,6 +5995,19 @@ fn drive_body(
         None
     };
     let ride = bike_ride.or(car_ride);
+    // A passenger in a code-mod car has no wheel to hold: in first person the arms and the
+    // weapon are the walking ones, at the seat's eye and aimed where the camera looks.
+    let passenger = car_ride.filter(|p| {
+        p.grips.iter().all(Option::is_none)
+            && cam_tfs.iter().next().is_some_and(|gt| {
+                ride::from_the_seat(Vec3::from_array(nvf_play::space::to_game(gt.translation())), &[p.eye])
+            })
+    });
+    if let Some(camera) = cam_tfs.iter().next().filter(|_| passenger.is_some()) {
+        let ahead = nvf_play::space::to_game(*camera.forward());
+        player.heading = ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU);
+        player.pitch = ahead[2].atan2(ahead[0].hypot(ahead[1]));
+    }
     let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
             return;
@@ -6059,12 +6084,14 @@ fn drive_body(
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
 
     // What the character is doing.
-    let (grounded, swimming, ground_gap) = phys.player.as_ref().map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
+    // A held passenger stands on nothing: not falling.
+    let character = phys.player.as_ref().filter(|_| passenger.is_none());
+    let (grounded, swimming, ground_gap) = character.map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
     // The body's vertical velocity in the air, for the weapon's jump and landing.
-    let vertical = phys.player.as_ref().filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
+    let vertical = character.filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
     let stance = if swimming {
         Stance::Swim
-    } else if control.sneak {
+    } else if control.sneak && passenger.is_none() {
         Stance::Sneak
     } else {
         Stance::Stand
@@ -6091,7 +6118,10 @@ fn drive_body(
     if placed {
         m.third.reset();
     }
-    if dt > 0.0 && !placed {
+    if passenger.is_some() {
+        // Carried, not walking: the car's motion moves no arm.
+        (m.speed, m.velocity, m.turn_rate) = (0.0, Vec2::ZERO, 0.0);
+    } else if dt > 0.0 && !placed {
         // The step's speed, velocity and turn rate, smoothed alike at any frame rate.
         let follow = |tau: f32| 1.0 - (-dt / tau).exp();
         let step = m.last_feet.map_or(Vec2::ZERO, |l| Vec2::new(feet[0] - l[0], feet[1] - l[1]) / dt);
@@ -6112,6 +6142,8 @@ fn drive_body(
     // step, so they climb it smoothly; the feet stay where the character is
     // (`nvf_play::phys::step_lift`, owner's playtest list 7 item 9).
     let feet = [feet[0], feet[1], feet[2] + phys.drawn_lift_of(FormId::PLAYER_REF.0)];
+    // A passenger's arms are built where a standing player's eye would be the seat's.
+    let feet = passenger.map_or(feet, |p| [p.eye.x, p.eye.y, p.eye.z - player.eye_height]);
     let airborne_before = m.airborne;
     m.airborne = if grounded || swimming { 0.0 } else { m.airborne + dt };
     let was_falling = m.falling;
@@ -6146,7 +6178,7 @@ fn drive_body(
             .next()
             .map(|gt| {
                 let cam_game = Vec3::from_array(nvf_play::space::to_game(gt.translation()));
-                cam_game.distance_squared(car_pose.eye) > 55.0 * 55.0
+                !ride::from_the_seat(cam_game, &[car_pose.eye])
             })
             .unwrap_or_else(|| knock.third_person_view(&control))
     } else {
@@ -6154,7 +6186,7 @@ fn drive_body(
     };
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
-    if ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none()) {
+    if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
@@ -6498,7 +6530,7 @@ fn drive_body(
         // Not while an idle drives the view (the opening's wake-up): the arms rig plays
         // the idle and the body would stand where the view lies [design: owner report
         // 2026-10-16, "the players own body standing over themselves"].
-        upright: own_body && !third_view && body.first.is_some() && idles.held.is_none(),
+        upright: own_body && !third_view && passenger.is_none() && body.first.is_some() && idles.held.is_none(),
         aiming: control.aiming,
         speed: m.speed,
         attack: Some(attack),
@@ -7154,6 +7186,15 @@ fn drive_body(
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
     let first_shown = !headless && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
     show_rigs(body, &mut commands, &mut visibility, seen, first_shown, hidden);
+    if let Some(p) = passenger {
+        // The body stays in its seat, for its shadow and for the view from outside.
+        let scale = body.scale * script_scale;
+        let (third, _) = ride::pose(&mut body.third, p, None, None, scale, &mut ctx, &mut transforms);
+        state.ridden = third.then_some(p);
+        state.seat_eye = first_eye.map(|_| (p.eye, hidden));
+        // Shots and swings start at the seat's eye.
+        player.body_eye = Some(p.eye.to_array());
+    }
 
     m.log_elapsed += dt;
     if m.log_elapsed >= 1.0 {

@@ -54,6 +54,7 @@ struct RenderedVehicle {
     model_scale: f32,
     bobble: Option<LiveBobblehead>,
     ref_id: u32,
+    phys_id: u32,
     last_collider_pos: [f32; 3],
     track_speeds: Option<[f32; 2]>,
 }
@@ -435,6 +436,7 @@ pub fn drive_vehicles(
                     model_scale,
                     bobble: None,
                     ref_id,
+                    phys_id: item.phys_id,
                     last_collider_pos: item.pos,
                     track_speeds: None,
                 },
@@ -618,6 +620,10 @@ pub fn drive_vehicles(
                 }
             }
         }
+    }
+    if let Some(phys) = phys.as_deref_mut() {
+        let seat = bridge2d.player_seat_info().and_then(|(token, _)| state.vehicles.get(&token));
+        phys.seat_car = seat.map(|v| [v.phys_id, v.ref_id]);
     }
 }
 
