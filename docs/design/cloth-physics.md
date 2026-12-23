@@ -133,6 +133,11 @@ With no registrations, all meshes keep their ordinary draws. The
 outfits (including ARMO `0x00020429`) and sixteen placed meshes. Its
 `base_only` argument limits these registrations to the base mesh archive.
 
+A connected mesh piece with more than 5% of its skin weight on the calves is
+legwear (trousers, boots, leg wrappings) and keeps its own skin. It still shapes
+the chains, so loose pieces of the same mesh hang as before. A skirt or robe
+weighted to the calves stays rigid under this rule.
+
 Use API `0.4` with permission `anim.rig`. During gameplay init, call
 `cloth.register_outfit(path, base_only, region, drape)` or
 `cloth.register_placed(path, base_only, kind, sheet)`. Placed support
