@@ -773,7 +773,9 @@ mod tests {
         use nvf_play::codemod_p4b::Phase4bBridge;
         use nvf_play::combat::CombatStats;
 
-        for guest in [false, true] {
+        // `seated`: a friend's gun a mod fires under this player's reference, while this player
+        // sits in the car it hits. Only the player's own weapon passes their car.
+        for (guest, seated) in [(false, false), (true, false), (false, true)] {
             let mut app = App::new();
             let vehicles = Phase4bBridge::new();
             let reference = 0x7e90_0001;
@@ -783,11 +785,12 @@ mod tests {
             assert!(phys.world.add_query_trimesh(reference,
                 &[[-40.0, 40.0, 0.0], [60.0, 40.0, 0.0], [10.0, 40.0, 100.0]], &[[0, 1, 2]]));
             phys.world.update_queries();
+            phys.seat_car = seated.then_some([0, reference]);
             let bridge = Phase2b1Bridge::default();
             bridge.apply_action(Phase2b1Action::Command(Phase2b1Command::SpawnProjectile {
                 owner: OwnerScope::new(SessionEpoch(1), "armor", InstanceGeneration(1), TierKind::Gameplay),
                 token: HandleToken::new(74).unwrap(),
-                spec: spec(ProjectileVisual::Form(FORM_A)),
+                spec: ProjectileSpec { shooter: seated.then_some(0x14), ..spec(ProjectileVisual::Form(FORM_A)) },
             }));
             let mut hooks = Phase2bEventQueue::default();
             hooks.subscribe("armor", Phase2bHook::VehicleHit);
