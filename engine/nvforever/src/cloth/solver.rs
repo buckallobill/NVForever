@@ -26,6 +26,11 @@ const BLOWN: f32 = 6.0;
 /// with it, so a steady run trails the same [tuned: a start from standing settles in
 /// about a second].
 const FELT_ACCEL: f32 = 300.0;
+/// How fast a garment's link loses its swing against the link above it, per second. A
+/// bone's own damping is against still air, and at a small one a loose panel rings for
+/// seconds, standing a corner out. Turning together with the body is not damped
+/// [tuned: a swung panel is all but at rest after two swings].
+const SWING_DAMPING: f32 = 4.0;
 /// How far past its rest length a joint may be left at the end of a substep.
 const UNSTRETCHED: f32 = 1.02;
 
@@ -362,10 +367,9 @@ impl State {
         self.felt += (moved / dt - self.felt).clamp_length_max(FELT_ACCEL * env.scale * dt);
         let (steps, h) = substeps(dt, env.min_fps, env.max_substeps);
         let along = moved - self.felt * (steps as f32 * h);
-        for (p, b) in self.pos.iter_mut().zip(&rig.bones) {
-            if b.dynamic {
-                *p += along;
-            }
+        // Placed bones too, so their speed in the step reads true.
+        for p in &mut self.pos {
+            *p += along;
         }
         // The pose the step starts from goes along too.
         for pose in &mut self.prev_driven {
@@ -468,6 +472,11 @@ impl State {
                     pose[i] = lerp_affine(&prev[i], &driven[i], t);
                 }
             }
+            for (i, b) in rig.bones.iter().enumerate() {
+                if !b.dynamic {
+                    start[i] = self.pos[i];
+                }
+            }
             self.place_kinematic(rig, &pose);
             self.update_turns(rig);
             // Gravity, wind and damping.
@@ -543,6 +552,9 @@ impl State {
                     }
                 }
             }
+            if rig.hang.iter().any(Option::is_some) {
+                self.damp_swing(rig, &start, h);
+            }
         }
         self.prev_driven = driven.to_vec();
         self.prev_capsules = env.capsules.to_vec();
@@ -567,6 +579,18 @@ impl State {
             }
         }
         false
+    }
+
+    /// See [`SWING_DAMPING`]. Parents come first, so each link sees its parent's new speed.
+    fn damp_swing(&mut self, rig: &Rig, start: &[Vec3], h: f32) {
+        let share = 1.0 - (-SWING_DAMPING * h).exp();
+        for (i, b) in rig.bones.iter().enumerate() {
+            let Some(p) = b.parent.filter(|_| b.dynamic) else { continue };
+            let above = if rig.bones[p].dynamic { self.vel[p] } else { (self.pos[p] - start[p]) / h };
+            let along = (self.pos[i] - self.pos[p]).normalize_or_zero();
+            let against = self.vel[i] - above;
+            self.vel[i] -= (against - along * against.dot(along)) * share;
+        }
     }
 
     /// Close a gap `d` (to take off `a - b`): `a` moves by `-d` and `b` by `+d`, each by
@@ -957,6 +981,35 @@ mod tests {
         // Out by over a unit in one step, at no such speed.
         assert!(state.pos[1].distance(Vec3::X * 5.0) > 1.0, "{:?}", state.pos[1]);
         assert!(state.vel[1].length() < 40.0, "{:?}", state.vel[1]);
+    }
+
+    /// How far a hanging chain still swings a second after its root has jumped aside.
+    fn swing_left(garment: bool) -> f32 {
+        let (mut rig, rest) = chain(4, 10.0, 0.0);
+        if garment {
+            rig.hang_as_modelled(&rest, Vec3::X);
+        }
+        let down = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+        let mut driven = rest.clone();
+        driven[0] = Affine3A::from_quat(down);
+        let e = env(&[]);
+        let mut state = State::default();
+        state.reset(&rig, &driven);
+        driven[0].translation.x += 15.0;
+        let mut left = 0.0f32;
+        for frame in 0..180 {
+            assert!(!state.step(&rig, &driven, &e, 1.0 / 60.0));
+            if frame >= 90 {
+                left = left.max((state.pos[4].x - 15.0).abs());
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn a_swung_garment_chain_settles_sooner() {
+        let (loose, damped) = (swing_left(false), swing_left(true));
+        assert!(loose > 2.0 && damped < loose * 0.6, "loose {loose}, damped {damped}");
     }
 
     #[test]

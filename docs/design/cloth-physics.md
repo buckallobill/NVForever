@@ -502,6 +502,9 @@ is set to leave the chain at rest in that shape; a straight chain is unchanged.
 A bone pushed out of a body capsule keeps no more speed outward than the
 capsule's surface has, so a leg carries cloth without flinging it.
 
+A garment's links also damp their swing against the link above, so a panel that
+a start or stop set swinging comes to rest instead of ringing.
+
 Where a coat and its trousers or boots are one piece, what is skinned to a shin
 below the knee and lies close about it stays on the skeleton.
 
