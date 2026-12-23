@@ -231,6 +231,53 @@ pub(crate) struct RagdollBodies {
     /// A living actor's rig for a code mod ([`PhysWorld::add_living_ragdoll`]), not a
     /// corpse's: the actor keeps its hit volume.
     pub(crate) living: bool,
+    /// Thrown from a ride ([`PhysWorld::brace_limbs`]); kept when done, so it happens once.
+    brace: Option<Brace>,
+}
+
+/// A thrown rider's muscles while in the air [design]: how long since the throw, how long nothing has touched them,
+/// whether they got clear, and when they came down.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Brace {
+    age: f32,
+    free: f32,
+    flew: bool,
+    landed: Option<f32>,
+    done: bool,
+}
+
+/// Nothing touching for this long: they are flying, and the next touch is the landing. Never that in [`BRACE_GIVE_UP`]:
+/// they did not fly.
+const BRACE_FLIGHT: f32 = 0.2;
+const BRACE_GIVE_UP: f32 = 0.6;
+/// The muscles come in and go out over these, seconds.
+const BRACE_IN: f32 = 0.1;
+const BRACE_OUT: f32 = 0.25;
+/// How fast a limb follows its pose, rad/s of a critically damped pull.
+const BRACE_RATE: f32 = 8.0;
+
+/// The pose a thrown rider pulls toward, by the limb's bone: the knee's or elbow's bend, or how far the thigh or upper
+/// arm swings forward of hanging and how far out to its side, radians. Left and right differ.
+const BRACE_POSE: [(&str, f32, f32); 8] = [
+    ("L Calf", 1.15, 0.0),
+    ("R Calf", 0.85, 0.0),
+    ("L Forearm", 1.0, 0.0),
+    ("R Forearm", 1.5, 0.0),
+    ("L Thigh", 0.8, 0.2),
+    ("R Thigh", 0.4, 0.15),
+    ("L UpperArm", 1.9, 0.5),
+    ("R UpperArm", 0.9, 0.7),
+];
+
+/// A hinge's bend from straight and the way its body `a` turns to bend it further. Straight is the bind pose's angle,
+/// not zero (a man's knee: 1.22 in -0.87..1.52, ragdoll.md §3), and it bends to the side with the more room.
+fn hinge_bend(j: &RagdollJoint, bind: (&Iso, &Iso), a: Rotation, b: Rotation) -> Option<(f32, Vector)> {
+    let JointKind::Hinge { axis_b, perp_a, perp_b, limits: Some([lo, hi]), .. } = j.kind else { return None };
+    let straight = j.angles(bind.0, bind.1).twist;
+    let (a1, axis, b1) = (a * vec3(perp_a), b * vec3(axis_b), b * vec3(perp_b));
+    let side = if straight - lo > hi - straight { -1.0 } else { 1.0 };
+    let bend = (a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) - straight) * side;
+    Some((bend, axis.normalize_or_zero() * side))
 }
 
 /// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
@@ -676,7 +723,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, brace: None };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1249,6 +1296,9 @@ impl PhysWorld {
             body.set_angvel(if loose { w + vec3(flail(i, speed)) } else { w }, true);
             any = true;
         }
+        if let Some(r) = self.ragdolls.get_mut(&form_id).filter(|_| any) {
+            r.brace.get_or_insert_with(Brace::default);
+        }
         any
     }
 
@@ -1579,20 +1629,13 @@ impl PhysWorld {
             let named = |i: usize, part: &str| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).is_some_and(|n| n.ends_with(part));
             let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
             for (ji, j) in r.data.joints.iter().enumerate() {
-                let JointKind::Hinge { axis_b, perp_a, perp_b, limits: Some([lo, hi]), .. } = j.kind else { continue };
                 let calf_is_a = named(j.a, "Calf") && named(j.b, "Thigh");
                 if r.cut.contains(&ji) || !(calf_is_a || (named(j.b, "Calf") && named(j.a, "Thigh"))) {
                     continue;
                 }
                 let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
-                // The bend from straight. Straight is the bind pose's angle, not zero (a man's knee: 1.22 in -0.87..1.52,
-                // ragdoll.md §3), and it bends to the side with the more room.
                 let Some((bind_a, bind_b)) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)) else { continue };
-                let straight = j.angles(&bind_a.rest(), &bind_b.rest()).twist;
-                let turn = b.position().rotation;
-                let (a1, axis, b1) = (a.position().rotation * vec3(perp_a), turn * vec3(axis_b), turn * vec3(perp_b));
-                let side = if straight - lo > hi - straight { -1.0 } else { 1.0 };
-                let bend = (a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) - straight) * side;
+                let Some((bend, bends)) = hinge_bend(j, (&bind_a.rest(), &bind_b.rest()), a.position().rotation, b.position().rotation) else { continue };
                 let (calf_h, calf, pivot, calf_i) = if calf_is_a { (ha, a, j.pivot_a, j.a) } else { (hb, b, j.pivot_b, j.b) };
                 let (thigh_h, thigh) = if calf_is_a { (hb, b) } else { (ha, a) };
                 if bend <= KNEE_OPEN_FROM || (calf.is_sleeping() && thigh.is_sleeping()) {
@@ -1615,7 +1658,7 @@ impl PhysWorld {
                 let knee = calf.position().rotation * (vec3(pivot) * (r.scale.max(1e-3) * k)) + calf.position().translation;
                 let lever = moment / mass - knee;
                 // The way the calf turns to fold further.
-                let folding = axis.normalize_or_zero() * if calf_is_a { side } else { -side };
+                let folding = if calf_is_a { bends } else { -bends };
                 // On its side a leg's knee turns about the upright, where its weight neither folds nor opens it.
                 if folding.dot(gravity.normalize_or_zero()).abs() > 0.7 {
                     continue;
@@ -1639,6 +1682,111 @@ impl PhysWorld {
             }
             if let Some(b) = self.w.bodies.get_mut(thigh) {
                 b.apply_torque_impulse(turn, false);
+            }
+        }
+    }
+
+    /// A rider thrown through the air is not a rag [design]: while nothing touches them their muscles pull softly
+    /// toward a bent, uneven pose ([`BRACE_POSE`]), slowly working, and let go as they come down. Every pull is a pair,
+    /// on a limb and on what it hangs from, so their flight is not changed and tucking speeds their turning.
+    pub(crate) fn brace_limbs(&mut self) {
+        let (k, dt) = (self.k, self.w.integration_parameters.dt);
+        if dt <= 0.0 {
+            return;
+        }
+        let mut pushes = Vec::new();
+        for (&id, r) in self.ragdolls.iter_mut() {
+            let Some(mut brace) = r.brace.filter(|b| !b.done) else { continue };
+            if r.object || r.living || r.at_rest {
+                continue;
+            }
+            let own = |c: ColliderHandle| self.w.colliders.get(c).and_then(|c| c.parent()).and_then(|p| self.ragdoll_of.get(&p)).is_some_and(|o| o.0 == id);
+            let touching = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).any(|body| {
+                body.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })))
+            });
+            brace.age += dt;
+            if brace.landed.is_none() {
+                if touching {
+                    brace.landed = brace.flew.then_some(brace.age);
+                    brace.free = 0.0;
+                } else {
+                    brace.free += dt;
+                    brace.flew |= brace.free >= BRACE_FLIGHT;
+                }
+            }
+            let fade = brace.landed.map_or(1.0, |at| 1.0 - (brace.age - at) / BRACE_OUT);
+            brace.done = fade <= 0.0 || (!brace.flew && brace.age > BRACE_GIVE_UP);
+            r.brace = Some(brace);
+            if brace.done {
+                continue;
+            }
+            let share = fade * (brace.age / BRACE_IN).min(1.0);
+            let s = r.scale.max(1e-3) * k;
+            let bone = |i: usize| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).unwrap_or_default();
+            let rest = |i: usize| r.data.bodies.get(i).and_then(|b| loose_pose(&b.rest(), s));
+            let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
+            let index = |part: &str| (0..r.data.bodies.len()).find(|&i| bone(i).ends_with(part));
+            // The body's own up and forward in the bind pose: forward is the way a shin does not fold.
+            let lateral = r.data.joints.iter().filter(|j| bone(j.a).ends_with("L Calf")).find_map(|j| {
+                let (a, b) = (r.data.bodies.get(j.a)?, r.data.bodies.get(j.b)?);
+                hinge_bend(j, (&a.rest(), &b.rest()), rest(j.a)?.rotation, rest(j.b)?.rotation).map(|h| h.1)
+            });
+            let up = index("Spine2").zip(index("Pelvis")).and_then(|(c, p)| Some((rest(c)?.translation - rest(p)?.translation).normalize_or_zero()));
+            for (ji, j) in r.data.joints.iter().enumerate() {
+                if r.cut.contains(&ji) {
+                    continue;
+                }
+                let Some((n, &(_, angle, out))) = BRACE_POSE.iter().enumerate().find(|(_, p)| bone(j.a).ends_with(p.0)) else { continue };
+                let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
+                let anchor = a.position().rotation * (vec3(j.pivot_a) * s) + a.position().translation;
+                // Never quite still.
+                let angle = angle + 0.15 * (brace.age * 3.5 + n as f32 * 2.1).sin();
+                // How far to turn, and the turning already going on about those ways (a limb's twist is left alone).
+                let spin = a.angvel() - b.angvel();
+                let (turn, spin) = if let Some(bind) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)).and_then(|(x, y)| hinge_bend(j, (&x.rest(), &y.rest()), a.position().rotation, b.position().rotation)) {
+                    (bind.1 * (angle - bind.0), bind.1 * spin.dot(bind.1))
+                } else {
+                    let (Some(lateral), Some(up), Some(parent), Some(child)) = (lateral, up, rest(j.b), rest(j.a)) else { continue };
+                    let lateral = lateral.normalize_or_zero();
+                    let joint = child.rotation * (vec3(j.pivot_a) * s) + child.translation;
+                    let side = if (joint - parent.translation).dot(lateral) < 0.0 { -lateral } else { lateral };
+                    let forward = (-up).cross(lateral);
+                    let target = (forward * angle.sin() - up * angle.cos()) * out.cos() + side * out.sin();
+                    let target = b.position().rotation * (parent.rotation.inverse() * target);
+                    let limb = (a.center_of_mass() - anchor).normalize_or_zero();
+                    let way = limb.cross(target);
+                    let turn = way.normalize_or_zero() * way.length().atan2(limb.dot(target));
+                    (turn, spin - limb * spin.dot(limb))
+                };
+                // The limb and all that hangs from it, about the joint, against what it hangs from.
+                let mut limb = vec![j.a];
+                let mut at = 0;
+                while let Some(&from) = limb.get(at) {
+                    for (other, o) in r.data.joints.iter().enumerate() {
+                        if other != ji && !r.cut.contains(&other) && o.b == from && !limb.contains(&o.a) {
+                            limb.push(o.a);
+                        }
+                    }
+                    at += 1;
+                }
+                let moving: f32 = limb.iter().filter_map(|&i| body(i)).map(|(_, x)| x.mass() * (x.center_of_mass() - anchor).length_squared()).sum();
+                let held = b.mass() * 0.02;
+                if !(moving > 0.0 && held > 0.0 && (moving + held).is_finite()) {
+                    continue;
+                }
+                let inertia = moving * held / (moving + held);
+                let pull = (turn * (BRACE_RATE * BRACE_RATE) - spin * (2.0 * BRACE_RATE)) * (inertia * share);
+                if pull.is_finite() {
+                    pushes.push((ha, hb, pull * dt));
+                }
+            }
+        }
+        for (limb, from, turn) in pushes {
+            if let Some(b) = self.w.bodies.get_mut(limb) {
+                b.apply_torque_impulse(turn, true);
+            }
+            if let Some(b) = self.w.bodies.get_mut(from) {
+                b.apply_torque_impulse(-turn, true);
             }
         }
     }

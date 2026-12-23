@@ -1884,6 +1884,7 @@ impl PhysWorld {
             }
             self.lift_over_roofs();
             self.open_knees();
+            self.brace_limbs();
             self.step_world();
             self.collect_vehicle_impacts();
             self.refresh_npc_obstacles();

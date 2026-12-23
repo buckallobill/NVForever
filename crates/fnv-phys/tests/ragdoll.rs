@@ -1507,3 +1507,17 @@ fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
     let length = ((e[0] - s[0]).powi(2) + (e[1] - s[1]).powi(2) + (e[2] - s[2]).powi(2)).sqrt();
     assert!((length - 17.0).abs() < 0.3, "the upper arm is {length} long");
 }
+
+/// Thrown from a ride, a rider was a stiff doll: the launch's spin drove the knees straight and nothing bent them again.
+#[test]
+fn a_thrown_riders_knee_is_held_bent_in_the_air() {
+    let mut w = ground();
+    let rag = folded_leg(&mut w, 600.0);
+    assert!(w.set_ragdoll_rigid_velocity(9, [20.0, 0.0, 605.0], [500.0, 0.0, 0.0], [0.0; 3]));
+    for _ in 0..60 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let bend = 1.22 - rag.joints[0].angles(&n[0], &n[1]).twist;
+    assert!(bend > 0.7 && bend < 1.6, "the knee is bent some 40 to 90 degrees: {bend}");
+}
