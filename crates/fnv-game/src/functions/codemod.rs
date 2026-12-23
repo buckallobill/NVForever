@@ -242,7 +242,8 @@ impl Game<'_> {
     /// ordinary `IsPC1stPerson`, which reads the view the engine last showed, so a view
     /// asked for this frame reads back from the next. `SetNextHolsterSpeed speed` files how
     /// fast the player's next holster plays, taken at the same place. `SetCameraEase seconds
-    /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`).
+    /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`), and
+    /// `SetViewKeyEase seconds` every later first/third change, 0 ending that.
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -261,6 +262,14 @@ impl Game<'_> {
                 };
                 let keep_aim = matches!(args.get(1), Some(XVal::Num(n)) if *n != 0.0);
                 self.gaps.ease_request = Some((seconds, keep_aim));
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setviewkeyease" => {
+                let seconds = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n >= 0.0 => *n as f32,
+                    _ => return Some(Err("SetViewKeyEase takes seconds, 0 for none".to_string())),
+                };
+                self.gaps.view_key_ease_request = Some(seconds);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setnextholsterspeed" => {

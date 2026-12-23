@@ -350,6 +350,10 @@ fn a_code_mod_camera_ease_files_the_move() {
     g.gaps.ease_request = None;
     assert!(matches!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.0)]), Some(Err(_))));
     assert_eq!(g.gaps.ease_request, None, "a bad argument changes nothing");
+    assert_eq!(g.invoke_gameplay_extender("SetViewKeyEase", &ctx, &[XVal::Num(0.35)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_key_ease_request, Some(0.35));
+    assert_eq!(g.invoke_gameplay_extender("SetViewKeyEase", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_key_ease_request, Some(0.0));
 }
 
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host

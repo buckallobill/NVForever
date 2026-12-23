@@ -6284,6 +6284,13 @@ fn drive_body(
                 !ride::from_the_seat(cam_game, &[car_pose.eye])
             })
             .unwrap_or_else(|| knock.third_person_view(&control))
+    } else if let Some(p) = ride.filter(|_| control.ease_body.is_some()) {
+        // A view change on the move over a ride: by where the camera is from the rider's eye.
+        cam_tfs
+            .iter()
+            .next()
+            .map(|gt| !ride::from_the_seat(Vec3::from_array(nvf_play::space::to_game(gt.translation())), &[p.eye]))
+            .unwrap_or_else(|| knock.third_person_view(&control))
     } else {
         // A view change on the move (`view_ease`) is drawn by where the camera is.
         control.ease_body.unwrap_or_else(|| knock.third_person_view(&control))

@@ -1,13 +1,15 @@
 //! A change of view made a move. A code mod asks with `SetCameraEase` as it changes the view
 //! (leaving a car, getting in), and the jumps the camera makes then are taken up into an offset
 //! that dies away: it starts where the last picture was and ends where the new view is, however
-//! many cameras changed hands to get there and whatever moves meanwhile. Does nothing until asked.
+//! many cameras changed hands to get there and whatever moves meanwhile. `SetViewKeyEase` asks
+//! the same of the player's own view key, which switches before any script can. Does nothing
+//! until asked.
 
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 
-use crate::control::PlayerControl;
+use crate::control::{PlayerControl, Pov};
 use crate::player::Player;
 use crate::{space, PlayerCamera};
 
@@ -60,6 +62,10 @@ pub struct ViewEase {
     /// What was drawn last frame.
     drawn: Option<Pose>,
     shift: Option<Affine3A>,
+    /// Seconds every change between first and third person moves over, 0 for none, and the
+    /// view last frame.
+    view_key: f32,
+    seen_pov: Option<Pov>,
 }
 
 impl ViewEase {
@@ -72,6 +78,23 @@ impl ViewEase {
         self.length = seconds.min(LONGEST);
         self.armed = ARMED;
         self.aim |= keep_aim;
+    }
+
+    /// Every later change between first and third person is a move of `seconds`; 0 ends that.
+    pub fn keep(&mut self, seconds: f32) {
+        self.view_key = if seconds > 0.0 && seconds.is_finite() {
+            seconds.min(LONGEST)
+        } else {
+            0.0
+        };
+    }
+
+    /// The player's view this frame. A change asked for on its own keeps its own length.
+    fn saw(&mut self, pov: Pov) {
+        let changed = self.seen_pov.replace(pov).is_some_and(|last| last != pov);
+        if changed && self.armed <= 0.0 {
+            self.ask(self.view_key, false);
+        }
     }
 
     /// How this frame's move changed the camera, for what was posed against it before:
@@ -160,10 +183,14 @@ fn lead(
 /// After every camera has had the frame: the move's share of the way is laid on it.
 fn ease_view(
     time: Res<Time>,
+    control: Option<Res<PlayerControl>>,
     mut ease: ResMut<ViewEase>,
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
 ) {
     ease.shift = None;
+    if let Some(control) = control {
+        ease.saw(control.pov);
+    }
     let Ok(mut camera) = cameras.single_mut() else {
         return;
     };
@@ -230,6 +257,26 @@ mod tests {
         ease.drawn = Some(ease.step(pose(Vec3::ZERO, 0.0), 0.016));
         let far = pose(Vec3::X * 500.0, 1.0);
         assert_eq!(ease.step(far, 0.016), far);
+    }
+
+    #[test]
+    fn the_view_key_moves_only_where_asked_for() {
+        let mut ease = ViewEase::default();
+        ease.saw(Pov::First);
+        ease.saw(Pov::Third);
+        assert_eq!(ease.armed, 0.0);
+        ease.keep(0.4);
+        ease.saw(Pov::Third);
+        assert_eq!(ease.armed, 0.0);
+        ease.saw(Pov::First);
+        assert_eq!((ease.armed, ease.length), (ARMED, 0.4));
+        ease.ask(0.7, false);
+        ease.saw(Pov::Third);
+        assert_eq!(ease.length, 0.7);
+        ease.keep(0.0);
+        ease.armed = 0.0;
+        ease.saw(Pov::First);
+        assert_eq!(ease.armed, 0.0);
     }
 
     #[test]
