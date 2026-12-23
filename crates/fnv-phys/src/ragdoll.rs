@@ -1219,6 +1219,8 @@ impl PhysWorld {
     /// the edge of what is loaded.
     pub fn thrown_ragdoll_anchors(&self, player: u32) -> Vec<[f32; 3]> {
         const THROWN_SPEED: f32 = 500.0;
+        // One cell: a body kicked absurdly fast does not load ground far away.
+        const AHEAD_MOST: f32 = 4096.0;
         let mut out = Vec::new();
         for &id in self.ragdolls.keys() {
             let fast = || self.ragdoll_speed(id).is_some_and(|(speed, _)| speed > THROWN_SPEED);
@@ -1229,8 +1231,9 @@ impl PhysWorld {
                 continue;
             };
             let (at, speed) = (body.translation, body.linvel);
+            let ahead = AHEAD_MOST / speed[0].hypot(speed[1]).max(AHEAD_MOST);
             out.push(at);
-            out.push([at[0] + speed[0], at[1] + speed[1], at[2] + speed[2]]);
+            out.push([at[0] + speed[0] * ahead, at[1] + speed[1] * ahead, at[2]]);
         }
         out
     }

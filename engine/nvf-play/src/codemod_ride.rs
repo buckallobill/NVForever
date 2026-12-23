@@ -2319,7 +2319,8 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     // The furniture games publish this flag afresh each frame.
     seat.game = true;
     let controls = RideControls::read(&input);
-    m.controls = if own_keys { controls.with_own_keys(&input) } else { controls };
+    let airborne = m.suspension.airborne();
+    m.controls = if own_keys { controls.with_own_keys(&input, airborne) } else { controls };
 }
 
 fn control_analog(input: &ControlInput, c: Control) -> f32 {
@@ -2403,10 +2404,11 @@ impl RideControls {
         }
     }
 
-    /// Under a mod's own handling W and S are throttle and brake only, so that keys can ask for a
-    /// wheel: Run leans back, Sneak leans forward. A controller, or the mouse buttons driving,
-    /// leaves the weight as it was.
-    fn with_own_keys(mut self, input: &ControlInput) -> Self {
+    /// Under a mod's own handling W and S are throttle and brake only on the ground, so that keys
+    /// can ask for a wheel: Run leans back, Sneak leans forward. In the air W and S still pitch the
+    /// bike, unless Run or Sneak is held. A controller, or the mouse buttons driving, leaves the
+    /// weight as it was.
+    fn with_own_keys(mut self, input: &ControlInput, airborne: bool) -> Self {
         let held = |c| control_analog(input, c) > 0.0;
         if input.controller() || held(Control::Use) || held(Control::Block) {
             return self;
@@ -2415,6 +2417,8 @@ impl RideControls {
             -1.0
         } else if held(Control::CrouchSneak) {
             1.0
+        } else if airborne {
+            self.weight_shift
         } else if self.brake > 0.0 {
             -1.0
         } else {
@@ -11606,8 +11610,9 @@ mod tests {
     #[test]
     fn under_handling_the_keys_can_ask_for_a_wheelie_and_a_stoppie() {
         use bevy::ecs::system::RunSystemOnce;
-        fn keyed(input: ControlInput) -> RideControls {
-            RideControls::read(&input).with_own_keys(&input)
+        fn keyed(input: ControlInput) -> (RideControls, RideControls) {
+            let controls = RideControls::read(&input);
+            (controls.with_own_keys(&input, false), controls.with_own_keys(&input, true))
         }
         let read = |keys: &[KeyCode]| {
             let mut world = World::new();
@@ -11620,6 +11625,11 @@ mod tests {
             world.insert_resource(held);
             world.run_system_once(keyed).unwrap()
         };
+        // In the air W and S pitch the bike as they did; Run still leans back over W.
+        assert_eq!(read(&[KeyCode::KeyW]).1.weight_shift, 1.0);
+        assert_eq!(read(&[KeyCode::KeyS]).1.weight_shift, -1.0);
+        assert_eq!(read(&[KeyCode::KeyW, KeyCode::ShiftLeft]).1.weight_shift, -1.0);
+        let read = |keys: &[KeyCode]| read(keys).0;
         let wheelie = read(&[KeyCode::KeyW, KeyCode::ShiftLeft]);
         assert_eq!((wheelie.gas, wheelie.weight_shift), (1.0, -1.0));
         assert_eq!(read(&[KeyCode::KeyW]).weight_shift, 0.0);
