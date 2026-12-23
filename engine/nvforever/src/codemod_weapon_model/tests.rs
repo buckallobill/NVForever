@@ -22,8 +22,9 @@ fn read(nif: &[u8]) -> (NifFile, Decoded) {
     (file, decoded)
 }
 
-fn block_of(file: &NifFile, kind: &str) -> usize {
-    file.blocks.iter().position(|b| b.type_name == kind).unwrap_or_else(|| panic!("no {kind}"))
+fn block_of(file: &NifFile, kind: &str) -> i32 {
+    let at = file.blocks.iter().position(|b| b.type_name == kind).unwrap_or_else(|| panic!("no {kind}"));
+    i32::try_from(at).unwrap()
 }
 
 fn picture(texels: Vec<u8>) -> Image {
