@@ -6,6 +6,7 @@ use crate::activate::{outcome::Action, pick, Target, Targeted};
 use crate::bindings::{Control, ControlInput};
 use crate::codemod_p2b::{movement_axes, ControlConsumeState};
 use crate::codemod_p2d::{find_safe_dismount_spot, place_dismounted_player};
+use crate::coop_vehicle_seats::{PartsWire, WheelMotion, BARS_MOST};
 use crate::control::{ControlLocks, Crosshair, PlayerControl, Pov};
 use crate::falls::Fell;
 use crate::furniture::PlayerSeat;
@@ -758,9 +759,27 @@ struct RemoteBike {
     stand: Option<Settle>,
     /// The bars' node and its turn at rest.
     bars: Option<(Entity, Quat)>,
+    /// The wheels' nodes and where they are at rest, how fast they roll (game units a second)
+    /// and how far they have turned.
+    wheels: [Option<(Entity, Transform)>; 2],
+    wheel_speed: [f32; 2],
+    spin: [f32; 2],
 }
 
 impl RemoteBike {
+    /// Roll the wheels with the bike: one off the ground keeps the speed it left with, and the
+    /// handbrake locks the rear one.
+    fn roll(&mut self, comp: [f32; 2], locked: bool, dt: f32) {
+        for (i, comp) in comp.into_iter().enumerate() {
+            if i == 1 && locked {
+                self.wheel_speed[i] = 0.0;
+            } else if comp > 0.0 {
+                self.wheel_speed[i] = self.speed;
+            }
+            self.spin[i] = wheel_angle(self.spin[i], self.wheel_speed[i] * dt);
+        }
+    }
+
     /// Lean the bike as its rider's own would for `turn` (radians a second): into the turn on
     /// the ground, held in the air, onto a foot at a stop. `before` is the speed a step ago.
     fn lean_over(&mut self, limits: LeanLimits, turn: f32, before: f32, grounded: bool, gravity: f32, dt: f32) {
@@ -789,6 +808,9 @@ impl RemoteBike {
         parked.stand_lean = self.lean;
         parked.settle = Some(Settle::new(self.lean));
         parked.bars = self.bars.map(|(node, rest)| (node, rest * Quat::from_rotation_y(self.steering), rest));
+        parked.wheels = std::array::from_fn(|i| {
+            self.wheels[i].map(|(node, rest)| (node, wheel_pose(rest, self.spin[i], 0.0, 1.0)))
+        });
     }
 }
 
@@ -1574,9 +1596,10 @@ impl RideToggle {
         let (lean, steering) = (parked.stand_lean, parked.bars_turn());
         parked.settle = None;
         let bars = parked.bars.take().map(|(node, _, rest)| (node, rest));
+        let wheels = std::mem::take(&mut parked.wheels);
         let stand = (lean != 0.0).then(|| Settle::new(lean));
         let generation = self.new_generation();
-        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, stand, bars, ..default() });
+        self.remote_bikes.insert(root, RemoteBike { actor, generation, lean, steering, stand, bars, wheels, ..default() });
         true
     }
 
@@ -1637,6 +1660,26 @@ impl RideToggle {
             return r.steering;
         }
         self.parked.get(&root).map_or(0.0, Suspension::bars_turn)
+    }
+
+    /// The bars and wheels of `root`, whoever rides it, for the other players to draw.
+    pub fn parts(&self, root: Entity) -> PartsWire {
+        let bars = self.bars_turn(root) / BARS_MOST;
+        let (speeds, springs, give) = if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
+            (m.wheel_speed, Some(&m.suspension), m.give[0][0])
+        } else if let Some(r) = self.remote_bikes.get(&root) {
+            (r.wheel_speed, self.parked.get(&root), 0.0)
+        } else if let Some(d) = self.downed.get(&root) {
+            ([d.wheel_speed; 2], None, 0.0)
+        } else {
+            ([0.0; 2], None, 0.0)
+        };
+        PartsWire::new(bars, (0..2).map(|i| WheelMotion {
+            speed: speeds[i] / WHEEL_ROLL,
+            travel: springs.map_or(0.0, |s| s.comp[i] - s.sag(i) + give),
+            slip: 0.0,
+            grounded: springs.is_none_or(|s| s.comp[i] > 0.0),
+        }))
     }
 
     pub fn bike_input(&self) -> (f32, f32, f32, bool) {
@@ -2855,6 +2898,19 @@ fn step_parked(
                     bar.rotation = rest * Quat::from_rotation_y(r.steering);
                 }
             }
+            for (wheel, (node, name)) in r.wheels.iter_mut()
+                .zip([(mesh.wheel_f, "bike_wheel_f"), (mesh.wheel_r, "bike_wheel_r")])
+            {
+                if wheel.is_none() {
+                    *wheel = node.and_then(|node| Some((node, *bars.get(node).ok()?)));
+                    if let Some((node, rest)) = *wheel {
+                        commands.entity(node).try_insert_if_new((
+                            BikePart(name),
+                            DrawnSteps { prev: rest, cur: rest, shown: rest },
+                        ));
+                    }
+                }
+            }
             let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
             let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, [bike, pillion.get(&root).copied()], &mut r.slip);
@@ -2868,6 +2924,12 @@ fn step_parked(
             r.lean_over(*lean_limits, turn, before, !suspension.airborne(), phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
             tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
+            r.roll(suspension.comp, c.handbrake, dt);
+            for (i, (node, rest)) in r.wheels.iter().enumerate().filter_map(|(i, w)| Some((i, (*w)?))) {
+                if let Ok(mut wheel) = bars.get_mut(node) {
+                    *wheel = wheel_pose(rest, r.spin[i], suspension.comp[i] - suspension.sag(i), tf.scale.y);
+                }
+            }
             continue;
         }
         let (road, normal, _) = probe_axles_with_normal(
@@ -2899,9 +2961,15 @@ fn step_parked(
                     bar.rotation = left.slerp(rest, k);
                 }
             }
+            for (node, rest) in suspension.wheels.into_iter().flatten() {
+                if let Ok(mut wheel) = bars.get_mut(node) {
+                    wheel.translation = wheel.translation.lerp(rest.translation, k);
+                }
+            }
             suspension.settle = (k < 1.0).then_some(settle);
             if suspension.settle.is_none() {
                 suspension.bars = None;
+                suspension.wheels = [None; 2];
             }
         } else {
             let step = STAND_LEAN_RATE * time.delta_secs();
@@ -2941,6 +3009,7 @@ fn step_parked(
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
+        let wheels = suspension.wheels;
         let (speed, slip, side) = stand_fold_shove(yaw, vel);
         info!("mod ride: parked bike knocked over by a vehicle at {:.0} u/s", vel.length());
         ride.downed.insert(
@@ -2956,7 +3025,7 @@ fn step_parked(
                 suspension,
                 spin: 0.0,
                 wheel_speed: 0.0,
-                wheels: [None; 2],
+                wheels,
                 steering,
             },
         );
@@ -2964,6 +3033,7 @@ fn step_parked(
     for (root, pos, yaw, side) in fallen {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
         let steering = suspension.bars.map(|(node, _, rest)| (node, rest));
+        let wheels = suspension.wheels;
         info!("mod ride: parked bike fell over (edge or steep ground)");
         ride.downed.insert(
             root,
@@ -2978,7 +3048,7 @@ fn step_parked(
                 suspension,
                 spin: 0.0,
                 wheel_speed: 0.0,
-                wheels: [None; 2],
+                wheels,
                 steering,
             },
         );
@@ -3158,6 +3228,8 @@ struct Suspension {
     settle: Option<Settle>,
     /// Parked only: bars still coming straight: the node, its turn when left, its turn at rest.
     bars: Option<(Entity, Quat, Quat)>,
+    /// Parked only: wheels still coming back to where the model has them: the node and that place.
+    wheels: [Option<(Entity, Transform)>; 2],
 }
 
 impl Default for Suspension {
@@ -3176,6 +3248,7 @@ impl Default for Suspension {
             stand_lean: 0.0,
             settle: None,
             bars: None,
+            wheels: [None; 2],
         }
     }
 }
@@ -4564,9 +4637,21 @@ fn wheel_slip(speed: f32, lateral: f32, locked: bool) -> f32 {
     (sliding / speed.abs().max(UNITS_PER_M)).min(1.0)
 }
 
+// A wheel's rolling radius, game units.
+const WHEEL_ROLL: f32 = 23.2;
+
+/// Where a wheel is drawn: `rest` as the model has it, turned to `spin` and `rise` game units up.
+pub fn wheel_pose(rest: Transform, spin: f32, rise: f32, scale: f32) -> Transform {
+    Transform {
+        translation: rest.translation + Vec3::Y * rise / scale.max(f32::EPSILON),
+        rotation: rest.rotation * Quat::from_rotation_z(spin),
+        ..rest
+    }
+}
+
 // +X travel, +Y up. The bottom of the tyre moves toward -X.
 fn wheel_angle(angle: f32, travel: f32) -> f32 {
-    (angle - travel / 23.2) % std::f32::consts::TAU
+    (angle - travel / WHEEL_ROLL) % std::f32::consts::TAU
 }
 
 // [design] Game units, radians and seconds. The resting bank never steers.
@@ -6552,6 +6637,7 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
             continue;
         }
         let bars = suspension.bars.take();
+        let wheels = std::mem::take(&mut suspension.wheels);
         rider.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(root) {
                 let forward = tf.rotation * Vec3::X;
@@ -6561,6 +6647,11 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
             if let Some((node, _, rest)) = bars {
                 if let Some(mut tf) = world.get_mut::<Transform>(node) {
                     tf.rotation = rest;
+                }
+            }
+            for (node, rest) in wheels.into_iter().flatten() {
+                if let Some(mut tf) = world.get_mut::<Transform>(node) {
+                    *tf = rest;
                 }
             }
         });
@@ -6965,6 +7056,7 @@ fn mount(
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
     let stand = parked.filter(|s| s.stand_lean != 0.0).map(|s| Settle::new(s.stand_lean));
     let bars_rest = parked.and_then(|s| s.bars).map(|(node, _, rest)| (node, rest));
+    let wheels_rest = parked.map(|s| s.wheels).unwrap_or_default();
     let shown = bike_rotation(yaw, pitch, stand.map_or(0.0, |s| s.from));
     rider.commands.queue(move |world: &mut World| {
         if let Some(mut tf) = world.get_mut::<Transform>(root) {
@@ -6978,9 +7070,10 @@ fn mount(
         })
     });
     let wheels = downed.as_ref().map(|d| d.wheels).unwrap_or_else(|| {
-        [mesh.wheel_f, mesh.wheel_r].map(|node| {
-            let node = node?;
-            Some((node, *bikes.nodes.get(node).ok()?.0))
+        let nodes = [mesh.wheel_f, mesh.wheel_r];
+        std::array::from_fn(|i| {
+            let node = nodes[i]?;
+            wheels_rest[i].or_else(|| Some((node, *bikes.nodes.get(node).ok()?.0)))
         })
     });
     let surface = bikes.sample_surface(root, mesh, &upright_tf);
@@ -10176,7 +10269,12 @@ mod tests {
         let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
         let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
         let bar = world.spawn((Transform::default(), ChildOf(root))).id();
-        world.get_mut::<RideMesh>(root).unwrap().steer = Some(bar);
+        let wheel = world.spawn((Transform::from_xyz(-50.0, 23.0, 0.0), ChildOf(root))).id();
+        {
+            let mut mesh = world.get_mut::<RideMesh>(root).unwrap();
+            mesh.steer = Some(bar);
+            mesh.wheel_r = Some(wheel);
+        }
         world.resource_mut::<RideToggle>().parked.insert(root, Suspension { stand_lean: STAND_LEAN, ..default() });
         tick_riderless(&mut world);
         let mut last = drawn_left(&world, root);
@@ -10203,6 +10301,18 @@ mod tests {
         let (right, bars) = run(-1.0, false, 60);
         assert!(right < -0.2 && bars < -0.02, "right: {right}, bars {bars}");
 
+        // Its wheels roll forward at its speed, here and in what the others are sent.
+        let ride = world.resource::<RideToggle>();
+        let sent = ride.parts(root).open();
+        assert!((sent.steer * BARS_MOST - bars).abs() < 0.01, "{sent:?}");
+        let rolls = ride.remote_forward_speed(root).unwrap() / WHEEL_ROLL;
+        assert!(rolls > 1.0 && (sent.wheels[1].speed - rolls).abs() < 0.05, "{sent:?}, {rolls}");
+        let before = world.get::<Transform>(wheel).unwrap().rotation;
+        guest_steers(&mut world, root, -1.0, false);
+        let turned = before.inverse() * world.get::<Transform>(wheel).unwrap().rotation;
+        assert!(turned.to_scaled_axis().z < -0.01, "the wheel rolls forward: {turned:?}");
+        let bars = world.resource::<RideToggle>().bars_turn(root);
+
         // Got off in the turn: it stays as it is and goes over onto the stand from there.
         world.resource_mut::<RideToggle>().release_driver(root);
         assert!((world.resource::<RideToggle>().bars_turn(root) - bars).abs() < 1e-4);
@@ -10215,6 +10325,22 @@ mod tests {
         }
         assert!((last - STAND_LEAN).abs() < 1e-3, "on the stand again: {last}");
         assert_eq!(world.resource::<RideToggle>().bars_turn(root), 0.0);
+        let at = world.get::<Transform>(wheel).unwrap().translation;
+        assert!(at.distance(Vec3::new(-50.0, 23.0, 0.0)) < 1e-3, "the wheel is back in its place: {at}");
+        assert!(!world.resource::<RideToggle>().parts(root).turning());
+    }
+
+    #[test]
+    fn a_bike_another_player_brakes_locks_its_rear_wheel_only() {
+        let mut bike = RemoteBike { speed: 464.0, ..default() };
+        bike.roll([1.0; 2], false, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0; 2]);
+        bike.roll([1.0; 2], true, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0, 0.0]);
+        // Off the ground the front keeps turning as the bike slows.
+        bike.speed = 100.0;
+        bike.roll([0.0, 1.0], false, 0.01);
+        assert_eq!(bike.wheel_speed, [464.0, 100.0]);
     }
 
     #[test]

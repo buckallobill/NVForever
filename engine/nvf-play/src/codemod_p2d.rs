@@ -39,6 +39,7 @@ use fnv_phys::{
     VehicleSpawnSpec, VehicleTuning as PhysVehicleTuning, WheelSpec as PhysWheelSpec,
     VEHICLE_PHYS_ID_BASE,
 };
+use crate::coop_vehicle_seats::{PartsWire, VehicleParts, WheelMotion};
 use crate::vehicle_damage::{Dent, DentLimits, VehicleDamage};
 use fnv_save::{CodemodVehiclesSection, SavedCodemodVehicle, SavedVehicleDent, SavedVehicleTrunkItem};
 use fnv_sim::forms::{BaseData, BaseForm};
@@ -222,6 +223,10 @@ struct LiveVehicle {
     part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
     props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     last_state: VehicleState,
+    /// How fast each wheel turns, radians a second.
+    wheel_speeds: Vec<f32>,
+    /// Co-op guest: the steering the host sent, -1 to 1.
+    remote_steer: f32,
     last_gear: i8,
     vehicle_owner: crate::vehicle_custom::VehicleOwner,
     engine_stage: u8,
@@ -361,6 +366,17 @@ impl LiveVehicle {
         wheel_pedals(controls, forward.dot(Vec3::from_array(self.last_state.linear_vel)))
     }
 
+    /// The driver's steering, -1 to 1, positive right; 0 with nobody at the wheel.
+    fn steering(&self, guest: bool) -> f32 {
+        let driven = self.spec.seats.iter().zip(&self.seats)
+            .any(|(seat, actor)| seat.role == fnv_codemod::phase2d::SeatRole::Driver && actor.is_some());
+        match (driven, guest) {
+            (false, _) => 0.0,
+            (true, true) => self.remote_steer,
+            (true, false) => self.driving_controls().steer,
+        }
+    }
+
     /// Ground speed of the left and right track, from the hull's motion.
     fn track_speeds(&self) -> Option<[f32; 2]> {
         if self.spec.drive_kind != DriveKind::Tracked {
@@ -432,6 +448,8 @@ impl LiveVehicle {
                 wheels: vec![WheelState::default(); wheel_count],
                 ..VehicleState::default()
             },
+            wheel_speeds: Vec::new(),
+            remote_steer: 0.0,
             last_gear: 1,
             vehicle_owner: crate::vehicle_custom::VehicleOwner::None,
             engine_stage: 0,
@@ -1767,6 +1785,38 @@ impl Phase2dBridge {
         Some((v.owner.mod_id.to_string(), id, v.damage.dents.len(), v.damage.severity(&v.dent_limits)))
     }
 
+    /// A vehicle's steering and wheels, for the other players to draw.
+    pub fn vehicle_parts(&self, token: HandleToken) -> Option<PartsWire> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        let speeds = v.wheel_speeds.iter().copied().chain(std::iter::repeat(0.0));
+        Some(PartsWire::new(v.steering(st.coop_guest_mode), v.last_state.wheels.iter().zip(speeds).map(|(w, speed)| {
+            WheelMotion { speed, travel: w.travel, slip: w.slip, grounded: w.grounded }
+        })))
+    }
+
+    /// On a co-op guest: the steering and wheels the host sent, each wheel turned to `spin`
+    /// radians. What the mod reads of a wheel is then as on the host, but for its ground.
+    pub fn set_remote_parts(&self, token: HandleToken, parts: &VehicleParts, spin: &[f32]) {
+        let mut st = self.lock();
+        let Some(v) = st.vehicles.get_mut(&token) else { return };
+        v.remote_steer = parts.steer;
+        let (pos, rot) = (v.last_state.pos, v.last_state.rot);
+        let sent = parts.wheels.iter().take(parts.count).zip(spin);
+        for ((state, spec), (wheel, &spin_rad)) in v.last_state.wheels.iter_mut().zip(&v.spec.wheels).zip(sent) {
+            let [x, y, z] = spec.mount;
+            let travel = wheel.travel.clamp(0.0, spec.travel);
+            *state = WheelState {
+                surface: "road",
+                grounded: wheel.grounded,
+                slip: wheel.slip,
+                travel,
+                contact_pos: transform_point(pos, rot, [x, y, z - (spec.travel + spec.radius - travel)]),
+                spin_rad,
+            };
+        }
+    }
+
     pub fn set_remote_velocity(&self, token: HandleToken, velocity: [f32; 3]) {
         if let Some(v) = self.lock().vehicles.get_mut(&token) {
             v.last_state.linear_vel = velocity;
@@ -2264,6 +2314,12 @@ impl Phase2dHost for Phase2dBridge {
         self.lock().vehicles.get(&token).filter(|v| &v.owner == owner)
             .and_then(|v| v.track_speeds())
             .ok_or_else(|| "expected a tracked vehicle".into())
+    }
+
+    fn steering(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        let st = self.lock();
+        st.vehicles.get(&token).filter(|v| &v.owner == owner && !(st.coop_guest_mode && st.hidden(v)))
+            .map(|v| v.steering(st.coop_guest_mode)).ok_or_else(|| "vehicle unavailable".into())
     }
 
     fn is_guest(&self) -> bool { self.lock().coop_guest_mode }
@@ -3349,6 +3405,8 @@ pub(crate) fn post_physics_vehicles(
                         }
                     }
                     v.last_gear = tel.gear;
+                    v.wheel_speeds.clear();
+                    v.wheel_speeds.extend(tel.wheels.iter().map(|w| w.spin_speed));
                     v.last_state = VehicleState {
                         pos: tel.pos,
                         rot: tel.rot,
@@ -4915,6 +4973,54 @@ mod tests {
         assert_eq!(guest.power_limit(&own, copy), Ok(0.0));
         guest.set_coop_guest_mode(false);
         assert_eq!(guest.power_limit(&own, copy), Ok(1.0));
+    }
+
+    #[test]
+    fn a_guest_has_the_wheels_and_steering_of_the_hosts_car() {
+        use crate::coop_vehicle_seats::Msg;
+        let own = owner("veh-mod");
+        let host = Phase2dBridge::new();
+        let define = |bridge: &Phase2dBridge| bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::DefineVehicle { spec: suspension_spec() },
+        }]);
+        define(&host);
+        let car = spawn(&host, &own, 40);
+        host.engine_mount_actor(car, 0, 0x99).unwrap();
+        host.set_remote_driver_controls(car, VehicleControls { steer: -0.5, throttle: 1.0, ..Default::default() });
+        let wheels = {
+            let mut st = host.lock();
+            let v = st.vehicles.get_mut(&car).unwrap();
+            let count = v.spec.wheels.len();
+            assert!(count > 0);
+            v.last_state.wheels = vec![WheelState { grounded: true, slip: 0.5, travel: 1.5, ..Default::default() }; count];
+            v.wheel_speeds = vec![40.0; count];
+            count
+        };
+        assert_eq!(host.steering(&own, car), Ok(-0.5));
+        let sent = Msg::Parts { vehicle_id: 1, stamp_ms: 1, parts: host.vehicle_parts(car).unwrap() }.encode();
+        let Some(Msg::Parts { parts, .. }) = Msg::decode(&sent) else { panic!("the wheels did not come back") };
+
+        let guest = Phase2dBridge::new();
+        define(&guest);
+        let copy = spawn(&guest, &own, 3);
+        guest.set_coop_guest_mode(true);
+        assert_eq!(guest.coop_apply_host_vehicle(&heard_from(&host)[0]), CoopBind::Bound(copy));
+        guest.sync_remote_seats(copy, &[Some(0x99)]);
+        guest.set_remote_parts(copy, &parts.open(), &[0.7; crate::coop_vehicle_seats::MAX_WHEELS]);
+        assert!((guest.steering(&own, copy).unwrap() + 0.5).abs() < 0.01);
+        let state = guest.get_vehicle_state(&own, copy).unwrap();
+        assert_eq!(state.wheels.len(), wheels);
+        let spec = guest.lock().vehicles[&copy].spec.wheels[0];
+        let wheel = &state.wheels[0];
+        assert!(wheel.grounded && wheel.spin_rad == 0.7 && (wheel.travel - 1.5_f32.min(spec.travel)).abs() < 0.02, "{wheel:?}");
+        // On the ground under its mount, by as much as the spring lets the wheel down.
+        let under = transform_point(state.pos, state.rot, spec.mount);
+        let below = Vec3::from_array(under).distance(Vec3::from_array(wheel.contact_pos));
+        assert!((below - (spec.travel + spec.radius - wheel.travel)).abs() < 0.05, "{below}");
+        // Nobody at the wheel: straight.
+        guest.sync_remote_seats(copy, &[None]);
+        assert_eq!(guest.steering(&own, copy), Ok(0.0));
     }
 
     /// The host's records of its vehicles, over the wire as a guest hears them.
