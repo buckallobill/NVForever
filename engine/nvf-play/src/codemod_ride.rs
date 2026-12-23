@@ -644,6 +644,9 @@ struct Mount {
     fp_air_pitch: f32,
     /// How far that view may trail the bike just now; zero on the ground.
     fp_air_limit: f32,
+    /// The bike's drawn pitch at the last first-person picture of a flight, and the view since it ended.
+    fp_flown: Option<f32>,
+    fp_landing: Option<Landing>,
     contacts: [fnv_codemod::phase2d::RideWheel; 2],
     wheel_spin: [f32; 2],
     wheel_speed: [f32; 2],
@@ -1272,7 +1275,19 @@ impl RideToggle {
             if m.suspension.airborne() {
                 let pitch = m.drawn_pitch();
                 m.fp_air_pitch = follow_air_pitch(m.fp_air_pitch, &mut m.fp_air_limit, pitch, dt);
-            } else if m.fp_air_pitch.abs() > 1e-5 {
+                (m.fp_flown, m.fp_landing) = (Some(pitch), None);
+            } else if let Some(pitch) = m.fp_flown.take() {
+                m.fp_landing = Some(Landing::after(m.fp_air_pitch, pitch));
+            }
+            // Coming down, the view turns with the bike as it is drawn, then comes level.
+            let drawn = m.drawn_pitch();
+            if let Some(landing) = m.fp_landing.as_mut() {
+                m.fp_air_pitch = landing.pitch(drawn, dt);
+                if landing.over() {
+                    m.fp_landing = None;
+                    m.fp_air_pitch = 0.0;
+                }
+            } else if !m.suspension.airborne() && m.fp_air_pitch.abs() > 1e-5 {
                 m.fp_air_pitch = wrap_angle(m.fp_air_pitch);
                 m.fp_air_pitch *= (-dt / CHASE_AIR_LEVEL_TAU).exp();
                 if m.fp_air_pitch.abs() < 1e-4 {
@@ -1296,6 +1311,7 @@ impl RideToggle {
         }
         m.fp_air_pitch = 0.0;
         m.fp_air_limit = 0.0;
+        (m.fp_flown, m.fp_landing) = (None, None);
         let yaw = m.drawn_yaw();
         m.look_stale = true;
         let chase = m.chase.get_or_insert(Chase {
@@ -1653,6 +1669,47 @@ fn follow_air_pitch(view: f32, limit: &mut f32, pitch: f32, dt: f32) -> f32 {
     let next = (view + (pitch - view) * k).clamp(pitch - most, pitch + most);
     *limit = (pitch - next).abs().max(FP_AIR_MAX_LAG);
     next
+}
+
+// [design] The view stays with a landed bike this long, then comes level.
+const LAND_HOLD: f32 = 0.2;
+const LAND_LEVEL_TAU: f32 = 0.35;
+// [design] What the view lacked of the bike's pitch at touchdown is let go this fast.
+const LAND_REST_TAU: f32 = 0.1;
+
+/// The first-person view's pitch once a flight has ended. It turns with the bike through the landing, so the handlebars
+/// stay where they are in the picture, and comes level only afterwards.
+#[derive(Clone, Copy, Debug)]
+struct Landing {
+    /// How much of the bike's pitch the view had taken up in the air (a short hop, little).
+    share: f32,
+    rest: f32,
+    since: f32,
+}
+
+impl Landing {
+    fn after(view: f32, pitch: f32) -> Self {
+        let pitch = wrap_angle(pitch);
+        // Whole turns do not count.
+        let view = pitch + wrap_angle(view - pitch);
+        let share = if pitch.abs() > 1e-3 { (view / pitch).clamp(0.0, 1.0) } else { 1.0 };
+        Self {
+            share,
+            rest: view - share * pitch,
+            since: 0.0,
+        }
+    }
+
+    /// The view this picture, `bike` being the pitch the bike is drawn at.
+    fn pitch(&mut self, bike: f32, dt: f32) -> f32 {
+        self.since += dt;
+        let level = (-(self.since - LAND_HOLD).max(0.0) / LAND_LEVEL_TAU).exp();
+        level * self.share * wrap_angle(bike) + self.rest * (-self.since / LAND_REST_TAU).exp()
+    }
+
+    fn over(&self) -> bool {
+        self.since > LAND_HOLD + 8.0 * LAND_LEVEL_TAU
+    }
 }
 
 /// A bike root's transforms around the last physics step, and the one this frame drew.
@@ -6081,6 +6138,7 @@ impl DoorPlacement<'_, '_> {
             m.air_yaw_rate = 0.;
             m.fp_air_pitch = 0.;
             m.fp_air_limit = 0.;
+            (m.fp_flown, m.fp_landing) = (None, None);
             m.motion = default();
             m.look = default();
             m.ease = default();
@@ -6441,6 +6499,8 @@ fn mount(
         air_yaw_rate: 0.0,
         fp_air_pitch: 0.0,
         fp_air_limit: 0.0,
+        fp_flown: None,
+        fp_landing: None,
         suspension: ride.parked.remove(&root).unwrap_or(Suspension {
             wheelbase_m,
             pitch,
@@ -10909,6 +10969,31 @@ mod tests {
         }
         let (view, _) = first_person_frame(w, 0.016);
         assert!(view.abs() < 3_f32.to_radians(), "{}", view.to_degrees());
+    }
+
+    #[test]
+    fn the_view_stays_with_the_bike_through_a_nose_up_landing() {
+        for dt in [0.007_f32, 0.016, 0.033] {
+            // Filmed: flown in at 45.9 degrees with the view on it, then level within about a sixth of a second.
+            let nose = 45.9_f32.to_radians();
+            let mut landing = Landing::after(nose, nose);
+            let (mut t, mut last) = (0.0_f32, nose);
+            while !landing.over() {
+                // The first picture after touchdown still draws the bike as it flew.
+                let bike = nose * (-(t / 0.06)).exp();
+                t += dt;
+                let view = landing.pitch(bike, dt);
+                assert!((view - bike).abs() < 3_f32.to_radians(), "{dt} {t}: {}", (view - bike).to_degrees());
+                assert!(view <= last + 1e-5, "{dt}: view turned back");
+                last = view;
+            }
+            assert!(last.abs() < 0.1_f32.to_radians(), "{dt}: {}", last.to_degrees());
+        }
+        // A short hop whose view had barely left level: no nod up to meet the bike.
+        let mut hop = Landing::after(3_f32.to_radians(), 10_f32.to_radians());
+        for _ in 0..60 {
+            assert!(hop.pitch(10_f32.to_radians(), 0.016) <= 3_f32.to_radians() + 1e-5);
+        }
     }
 
     #[test]
