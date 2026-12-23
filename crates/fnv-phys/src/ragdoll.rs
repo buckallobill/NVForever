@@ -257,6 +257,8 @@ const BRACE_OUT: f32 = 0.25;
 const BRACE_RATE: f32 = 10.0;
 /// The fastest turning of the whole body the muscles hold against, rad/s.
 const BRACE_SPIN_MAX: f32 = 10.0;
+/// How short of a joint's stops the muscles stay, rad.
+const BRACE_STOP_SHORT: f32 = 0.12;
 
 /// The slowest push that tumbles a body, game units a second, and the fastest it then turns over, rad/s [design].
 const TUMBLE_FROM: f32 = 200.0;
@@ -271,7 +273,7 @@ const BRACE_POSE: [(&str, f32, f32); 8] = [
     ("R Forearm", 1.5, 0.0),
     ("L Thigh", 0.8, 0.2),
     ("R Thigh", 0.4, 0.15),
-    ("L UpperArm", 1.9, 0.5),
+    ("L UpperArm", 1.15, 0.5),
     ("R UpperArm", 0.9, 0.7),
 ];
 
@@ -284,6 +286,22 @@ fn hinge_bend(j: &RagdollJoint, bind: (&Iso, &Iso), a: Rotation, b: Rotation) ->
     let side = if straight - lo > hi - straight { -1.0 } else { 1.0 };
     let bend = (a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) - straight) * side;
     Some((bend, axis.normalize_or_zero() * side))
+}
+
+/// `way`, where a limb is asked to point, brought within its joint's stops: its lean toward `side`
+/// within `lean`, and no further than `cone` from `axis` (unit vectors, `side` square to `axis`).
+fn within_stops(way: Vector, axis: Vector, side: Vector, lean: [f32; 2], cone: f32) -> Vector {
+    let short = BRACE_STOP_SHORT.min((lean[1] - lean[0]) / 4.0).max(0.0);
+    let (low, high) = (lean[0] + short, lean[1] - short);
+    // A broken file's limits the wrong way round must not stop the game.
+    let held = way.dot(side).clamp(-1.0, 1.0).asin().clamp(low.min(high), high.max(low));
+    let flat = (way - side * way.dot(side)).try_normalize().unwrap_or(axis);
+    let way = flat * held.cos() + side * held.sin();
+    let cone = (cone - BRACE_STOP_SHORT).max(0.0);
+    if way.dot(axis).clamp(-1.0, 1.0).acos() <= cone {
+        return way;
+    }
+    axis * cone.cos() + (way - axis * way.dot(axis)).normalize_or_zero() * cone.sin()
 }
 
 /// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
@@ -366,11 +384,15 @@ impl RagdollHooks<'_> {
     /// Whether actor `rag`'s ragdoll has contacts with a collider of `other`: not with
     /// characters or actor hit volumes, nor with a reference set to pass through it.
     fn meets(&self, rag: u32, other: Option<Owner>) -> bool {
-        match other {
-            Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
-            Some(Owner::Ref { form_id, .. }) => self.passes.get(&form_id) != Some(&rag),
-            _ => true,
-        }
+        meets(self.passes, rag, other)
+    }
+}
+
+fn meets(passes: &HashMap<u32, u32>, rag: u32, other: Option<Owner>) -> bool {
+    match other {
+        Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
+        Some(Owner::Ref { form_id, .. }) => passes.get(&form_id) != Some(&rag),
+        _ => true,
     }
 }
 
@@ -523,6 +545,10 @@ const KICK_FROM: f32 = 600.0;
 const KICK_SLACK: f32 = 60.0;
 /// The most of its speed a thrown body gets back upward off what it lands on.
 const KICK_BOUNCE: f32 = 0.35;
+/// A thrown body moving less than this in a step is left to the solver's contacts (game units).
+const CROSS_FROM: f32 = 3.0;
+/// How far short of what it was going through a body is put (game units).
+const CROSS_SHORT: f32 = 2.0;
 
 /// A damping coefficient kept to `[0, 10]`; a non-finite one (a broken file) is 0.
 fn damping(v: f32) -> f32 {
@@ -1681,6 +1707,51 @@ impl PhysWorld {
         }
     }
 
+    /// Where the bodies of the thrown ragdolls in `thrown` are before a step (solver units).
+    pub(crate) fn thrown_places(&self, thrown: &[(u32, f32, f32)]) -> Vec<(u32, RigidBodyHandle, Vector)> {
+        let mut places = Vec::new();
+        for &(id, ..) in thrown {
+            let Some(r) = self.ragdolls.get(&id) else { continue };
+            for &h in r.bodies.iter().flatten() {
+                if let Some(body) = self.w.bodies.get(h) {
+                    places.push((id, h, body.center_of_mass()));
+                }
+            }
+        }
+        places
+    }
+
+    /// Put back any body a step took through ground or a thin wall. Rapier stops a fast body
+    /// short of what it would hit, but not one already touching it as the step starts: a foot
+    /// on the ground or a hand on a fence goes on through. One ray a moving body.
+    pub(crate) fn stop_crossings(&mut self, places: &[(u32, RigidBodyHandle, Vector)]) {
+        let (least, short) = (CROSS_FROM * self.k, CROSS_SHORT * self.k);
+        for &(id, h, from) in places {
+            let Some(to) = self.w.bodies.get(h).map(|b| b.center_of_mass()) else { continue };
+            let length = (to - from).length();
+            if length.is_nan() || length <= least {
+                continue;
+            }
+            let dir = (to - from) / length;
+            let passes = &self.passes_ragdoll;
+            let solid = |_: ColliderHandle, c: &Collider| {
+                let owner = Owner::decode(c.user_data);
+                // The ground stops what goes down into it, not what comes back up out of it.
+                meets(passes, id, owner) && !(dir.z > 0.0 && matches!(owner, Some(Owner::Terrain { .. })))
+            };
+            let filter = QueryFilter::only_fixed().exclude_sensors().groups(InteractionGroups::all()).predicate(&solid);
+            let hit = self.w.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&Ray::new(from, dir), length, true);
+            // At no distance the body started inside the thing: nothing was crossed.
+            let Some((_, hit)) = hit.filter(|(_, hit)| hit.time_of_impact > 0.0) else { continue };
+            let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+            let stop = from + dir * (hit.time_of_impact - short).max(0.0);
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            body.set_translation(body.translation() + (stop - to), true);
+            let v = body.linvel();
+            body.set_linvel(v - normal * v.dot(normal).min(0.0), true);
+        }
+    }
+
     /// Car cabins the ragdoll of `actor` goes over (see [`RoofBox`]); an empty list clears them.
     pub fn set_ragdoll_roofs(&mut self, actor: u32, roofs: Vec<RoofBox>) {
         self.roofs = (actor, roofs);
@@ -1844,7 +1915,9 @@ impl PhysWorld {
                 let (a, b) = (r.data.bodies.get(j.a)?, r.data.bodies.get(j.b)?);
                 hinge_bend(j, (&a.rest(), &b.rest()), rest(j.a)?.rotation, rest(j.b)?.rotation).map(|h| h.1)
             });
-            let up = index("Spine2").zip(index("Pelvis")).and_then(|(c, p)| Some((rest(c)?.translation - rest(p)?.translation).normalize_or_zero()));
+            // A person's pelvis body is named "Bip01 NonAccum".
+            let pelvis = index("Pelvis").or_else(|| index("NonAccum"));
+            let up = index("Spine2").zip(pelvis).and_then(|(c, p)| Some((rest(c)?.translation - rest(p)?.translation).normalize_or_zero()));
             for (ji, j) in r.data.joints.iter().enumerate() {
                 if r.cut.contains(&ji) {
                     continue;
@@ -1867,6 +1940,17 @@ impl PhysWorld {
                     let target = (forward * angle.sin() - up * angle.cos()) * out.cos() + side * out.sin();
                     let target = b.position().rotation * (parent.rotation.inverse() * target);
                     let limb = (a.center_of_mass() - anchor).normalize_or_zero();
+                    // Never asked past a stop: a shoulder swings 75° forward and no further.
+                    let target = match j.kind {
+                        JointKind::Ragdoll { twist_a, twist_b, plane_b, cone_max, plane_min, plane_max, .. } => {
+                            let bone = a.position().rotation * vec3(twist_a);
+                            let asked = Rotation::from_rotation_arc(limb, target) * bone;
+                            let (axis, side) = (b.position().rotation * vec3(twist_b), b.position().rotation * vec3(plane_b));
+                            let held = within_stops(asked, axis.normalize_or_zero(), side.normalize_or_zero(), [plane_min, plane_max], cone_max);
+                            Rotation::from_rotation_arc(asked.normalize_or_zero(), held.normalize_or_zero()) * target
+                        }
+                        _ => target,
+                    };
                     let way = limb.cross(target);
                     let turn = way.normalize_or_zero() * way.length().atan2(limb.dot(target));
                     (turn, spin - limb * spin.dot(limb), None)
@@ -2170,6 +2254,25 @@ mod query_refresh_lifecycle_tests {
             .expect("overlap detected");
         assert_eq!(actor, 0x14);
         assert!((extra - 10.0).abs() < 0.2, "{extra}");
+    }
+}
+
+#[cfg(test)]
+mod brace_tests {
+    use super::*;
+
+    #[test]
+    fn a_shoulder_is_not_asked_past_its_stop() {
+        // A hanging upper arm: its stops let it 1.31 forward (−y here) and 0.09 back.
+        let (down, back) = (-Vector::Z, Vector::Y);
+        let asked = down * 1.9_f32.cos() - back * 1.9_f32.sin();
+        let held = within_stops(asked, down, back, [-1.31, 0.09], 1.5);
+        let lean = held.dot(back).asin();
+        assert!((-1.31..-1.1).contains(&lean), "{lean}");
+        assert!(held.dot(down) > 0.0, "{held:?}");
+        // Well inside the stops: left as asked.
+        let easy = down * 0.6_f32.cos() - back * 0.6_f32.sin();
+        assert!(within_stops(easy, down, back, [-1.31, 0.09], 1.5).distance(easy) < 1e-3);
     }
 }
 

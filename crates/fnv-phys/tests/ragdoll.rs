@@ -661,6 +661,61 @@ fn a_fast_throw_is_not_kicked_off_the_ground() {
     }
 }
 
+/// A figure thrown fast down and at a thin wall goes through neither the wall nor the ground,
+/// at any step length.
+#[test]
+fn a_fast_throw_goes_through_no_thin_wall_or_ground() {
+    for dt in [0.007, 0.016, 0.033] {
+        let mut w = ground();
+        w.set_step(dt);
+        assert!(w.add_static_box(0x500, [0.0, 0.0, 200.0], [0.25, 500.0, 200.0]));
+        let rag = figure();
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-200.0, 100.0, 40.0]).compose(&b.rest())).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [2500.0, 0.0, -1500.0], ..start(0x10, &rag, &poses) });
+        for _ in 0..(3.0 / dt) as usize {
+            w.step();
+            for (i, p) in nodes(&w, 0x10).iter().enumerate() {
+                let [x, _, z] = p.translation;
+                assert!(x < 10.0 && z > -15.0, "{dt}: body {i} at {:?}", p.translation);
+            }
+        }
+    }
+}
+
+/// A person's pelvis body is "Bip01 NonAccum": thrown, their thighs come forward all the same.
+#[test]
+fn a_thrown_persons_thighs_are_braced() {
+    let mut w = ground();
+    let cap = |a: [f32; 3], b: [f32; 3], radius: f32| Shape::Capsule { a, b, radius };
+    let down = [0.0, 0.0, -1.0];
+    let hip = JointKind::Ragdoll { twist_a: down, plane_a: X, twist_b: down, plane_b: X, cone_max: 1.5, plane_min: -1.2, plane_max: 1.2, twist_min: -0.4, twist_max: 0.4 };
+    let waist = JointKind::Ragdoll { twist_a: Z, plane_a: X, twist_b: Z, plane_b: X, cone_max: 0.4, plane_min: -0.4, plane_max: 0.4, twist_min: -0.2, twist_max: 0.2 };
+    let knee = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-0.1, 2.2]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 NonAccum", cap([-6.0, 0.0, 0.0], [6.0, 0.0, 0.0], 7.0), 12.0, [0.0, 0.0, 66.0]),
+            body("Bip01 Spine2", cap([0.0, 0.0, 6.0], [0.0, 0.0, 26.0], 9.0), 20.0, [0.0, 0.0, 74.0]),
+            body("Bip01 L Thigh", cap([0.0, 0.0, -4.0], [0.0, 0.0, -28.0], 5.0), 7.0, [-8.0, 0.0, 62.0]),
+            body("Bip01 L Calf", cap([0.0, 0.0, -3.0], [0.0, 0.0, -24.0], 4.0), 4.0, [-8.0, 0.0, 32.0]),
+        ],
+        joints: vec![
+            joint(1, 0, [0.0; 3], [0.0, 0.0, 8.0], waist),
+            joint(2, 0, [0.0; 3], [-8.0, 0.0, -4.0], hip),
+            joint(3, 2, [0.0; 3], [0.0, 0.0, -30.0], knee),
+        ],
+        problems: vec![],
+    });
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([0.0, 0.0, 600.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x14, &rag, &poses));
+    assert!(w.tumble_ragdoll(0x14, [0.0, 0.0, 600.0]));
+    for _ in 0..48 {
+        w.step();
+    }
+    let n = nodes(&w, 0x14);
+    // The knee is ahead of the hip; this figure's knees bend toward +y, so forward is -y.
+    assert!(n[3].translation[1] < n[2].translation[1] - 8.0, "knee {:?}, hip {:?}", n[3].translation, n[2].translation);
+}
+
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
 #[test]
 fn a_ragdolls_speed_is_capped() {
