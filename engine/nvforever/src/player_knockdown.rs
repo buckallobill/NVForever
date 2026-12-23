@@ -194,6 +194,8 @@ struct PoseHold {
     /// The first picture has picked the foot to keep.
     picked: bool,
     plant: Option<Plant>,
+    /// Bones and the joint below each that the easing may not take under the ground.
+    legs: Vec<(Entity, Entity)>,
 }
 
 /// The front foot over a hand-over: it stays on its spot while the player goes where the standing pose has it there.
@@ -228,14 +230,16 @@ fn step_lift(travel: f32, share: f32) -> f32 {
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, picked: false, plant: None }
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, picked: false, plant: None, legs: Vec::new() }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
         let bone = |name: &str| rig.skel.by_name.get(name).and_then(|&i| rig.nodes.get(i)).copied();
         // The root stays with the character: the bones are held in the world whatever it does.
         let bones = rig.nodes.iter().filter(|&&e| e != root).filter_map(|&e| Some((e, *globals.get(e).ok()?)));
-        Self::new(bones, bone("Bip01 Pelvis").zip(bone("Bip01 Head")))
+        let legs = ["L", "R"].into_iter().flat_map(|side| [("Thigh", "Calf"), ("Calf", "Foot"), ("Foot", "Toe0")].map(|(over, under)| (format!("Bip01 {side} {over}"), format!("Bip01 {side} {under}"))));
+        let legs = legs.filter_map(|(over, under)| bone(&over).zip(bone(&under))).collect();
+        Self { legs, ..Self::new(bones, bone("Bip01 Pelvis").zip(bone("Bip01 Head"))) }
     }
 
     /// Let go of at once: the pose held is the get-up clip's last, eased into what the body does next.
@@ -329,7 +333,18 @@ fn hold_pose(
         } else {
             over.transform_point(was.reparented_to(&was_over).translation.lerp(clip.reparented_to(&clip_over).translation, share))
         };
-        let now = GlobalTransform::from(Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) });
+        let mut shown = Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) };
+        // Turned the short way from how it lay to the clip's, a leg can pass through the ground, where neither pose
+        // has it: a shin sank 14 cm on the way up.
+        if let Some(&(_, under)) = hold.legs.iter().find(|(leg, _)| *leg == bone) {
+            if let (Some(lay), Some(to)) = (held.get(&under), world(under)) {
+                let joint = lay.reparented_to(&was).translation.lerp(to.reparented_to(&clip).translation, share);
+                if let Some(swing) = keep_up(place, shown.transform_point(joint), lay.translation().y.min(to.translation().y)) {
+                    shown.rotation = swing * shown.rotation;
+                }
+            }
+        }
+        let now = GlobalTransform::from(shown);
         locals[i] = Some(now.reparented_to(&over));
         drawn.insert(bone, now);
     }
@@ -384,6 +399,20 @@ fn hold_pose(
             *t = local;
         }
     }
+}
+
+/// The turn of a bone at `at` that brings the joint below it, at `under`, up to the height `floor` (Bevy's y), the
+/// way it points over the ground unchanged. None if it is that high already.
+fn keep_up(at: Vec3, under: Vec3, floor: f32) -> Option<Quat> {
+    let along = under - at;
+    let level = Vec3::new(along.x, 0.0, along.z);
+    let (length, out) = (along.length(), level.length());
+    if under.y >= floor || out < 1e-3 {
+        return None;
+    }
+    let up = (floor - at.y).min(length);
+    let wanted = level / out * (length * length - up * up).max(0.0).sqrt() + Vec3::Y * up;
+    Some(Quat::from_rotation_arc(along / length, wanted / length))
 }
 
 /// Bend the leg that ends in `foot` so that it is `lift` higher than drawn, the foot turned as it was. A straight
@@ -1234,6 +1263,31 @@ mod tests {
         assert!(highest > 5.0, "lifted: {highest}");
         assert!(at.distance(Vec3::ZERO) < 0.5, "down on its spot: {at}");
         assert_eq!(step_lift(STEP_MIN, 0.5), 0.0);
+    }
+
+    #[test]
+    fn a_leg_does_not_go_through_the_ground_on_the_way() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        let root = world.spawn(Transform::IDENTITY).id();
+        // Both poses have the leg along the ground; the short turn between them goes 23 units under it.
+        let turned = Quat::from_axis_angle(Vec3::new(-1.0, 0.0, -1.0).normalize(), 170_f32.to_radians());
+        let thigh = world.spawn((Transform::from_xyz(0.0, 5.0, 0.0).with_rotation(turned), ChildOf(root))).id();
+        let calf = world.spawn((Transform::from_xyz(33.0, 0.0, 0.0), ChildOf(thigh))).id();
+        let lay = [(thigh, GlobalTransform::from_xyz(0.0, 5.0, 0.0)), (calf, GlobalTransform::from_xyz(33.0, 5.0, 0.0))];
+        let mut hold = PoseHold::new(lay.into_iter(), None).hand_over(None);
+        hold.legs = vec![(thigh, calf)];
+        world.resource_mut::<PlayerKnockdown>().hold = Some(hold);
+        let mut at = Vec3::ZERO;
+        for frame in 0..30 {
+            world.run_system_once(hold_pose).unwrap();
+            at = world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(calf).unwrap().translation()).unwrap();
+            assert!(at.y > 0.0, "frame {frame}: {at}");
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        }
+        assert!(world.resource::<PlayerKnockdown>().hold.is_none() && at.z > 30.0, "ends as the clip has it: {at}");
     }
 
     #[test]
