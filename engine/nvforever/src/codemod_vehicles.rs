@@ -194,7 +194,7 @@ pub fn trace_drawn_cars(
     state: Res<CodemodVehiclesRenderState>,
     roots: Query<&Transform>,
     cameras: Query<(&Transform, Option<&Projection>), With<nvf_play::PlayerCamera>>,
-    (body, bridge): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>),
+    (body, bridge, ride): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>, Option<Res<nvf_play::codemod_ride::RideToggle>>),
     globals: Query<&GlobalTransform>,
 ) {
     let Ok((view, lens)) = cameras.single() else { return };
@@ -211,6 +211,13 @@ pub fn trace_drawn_cars(
         info!("car-trace frame={} token={} pos={:.3?} rot={:.6?} cam={:.3?}", frame.0, token.get(),
             nvf_play::space::to_game(root.translation),
             chassis_frame(root.rotation, rendered.model_rot).to_array(), camera);
+    }
+    // The bike under the player, as token 0: a view locked to its seat can read steady
+    // while bike and view jump together through the world.
+    if let Some(root) = ride.and_then(|r| r.mounted_root()).and_then(|e| roots.get(e).ok()) {
+        info!("car-trace frame={} token=0 pos={:.3?} rot={:.6?} cam={:.3?}", frame.0,
+            nvf_play::space::to_game(root.translation),
+            chassis_frame(root.rotation, Quat::IDENTITY).to_array(), camera);
     }
     // The driver's first-person hands against the wheel's grips, as drawn: the same at
     // every speed when the arms move with the car.
