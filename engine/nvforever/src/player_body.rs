@@ -6198,10 +6198,10 @@ fn drive_body(
             let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
                 .and_then(|root| ride_clips.get(root).ok());
             let surface = ride_toggle.as_deref().and_then(|r| r.surface());
-            if either || third_view {
-                (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
-                state.ridden = third.then_some(p);
-            }
+            // Also while it is not drawn: a crash builds the ragdoll on this body, which left
+            // where the player got on was spun from there into the sky.
+            (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
+            state.ridden = third.then_some(p);
             if (either || !third_view) && p.grips.iter().any(Option::is_some) {
                 if let Some(f) = body.first.as_mut() {
                     (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
@@ -6217,8 +6217,8 @@ fn drive_body(
         }
         state.car_view = car_ride.map(|pose| CarView { pose, third, first, hidden });
         // Until the camera is placed, last frame's says which is drawn.
+        third &= third_view;
         if either {
-            third &= third_view;
             first &= !third_view;
         }
         let body_check = body_check.filter(|_| third);
