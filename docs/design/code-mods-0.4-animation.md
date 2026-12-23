@@ -257,7 +257,8 @@ interface movement-control {
 
 - **`movement-control.walk-to(claim, x, y, heading)`** walks the player to a spot with the
   game's own movement (speed, collision, slopes, clips, footsteps), turns to `heading` there,
-  and `get-walk-state` says `walking`, `arrived`, `blocked` (no nearer for 0.7 s, or 10 s in
+  and `get-walk-state` says `walking`, `arrived`, `blocked` (no nearer for 0.7 s, for 0.12 s
+  within 32 units of the spot, where it then still turns to `heading`, or 10 s in
   all) or `let-go` (the player's movement keys or Jump, a menu, a seat, a driven view, a stun, a hit, a fall,
   another walk). It works by writing the frame's movement keys in `player::read_input`, after
   the player's own, so it passes the same gates; only the local player, so co-op peers see it

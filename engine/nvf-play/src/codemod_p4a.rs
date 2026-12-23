@@ -1816,6 +1816,8 @@ struct Walk {
     state: WalkState,
     /// At the spot, turning to `heading`.
     turning: bool,
+    /// Stopped just short of the spot: blocked once it has turned.
+    held: bool,
     /// The nearest it has been, how long since it came nearer, and how long it has been going.
     best: f32,
     stalled: f32,
@@ -1827,20 +1829,29 @@ const WALK_ARRIVED: f32 = 8.0;
 /// Seconds without coming nearer, and seconds altogether, before a walk is blocked.
 const WALK_STALLED: f32 = 0.7;
 const WALK_LONGEST: f32 = 10.0;
+/// This near the spot (units) and no nearer for this long (seconds), the walk stops pushing: a
+/// push that goes nowhere stands on a held stride. A mount's own body often holds the player
+/// this far off its stirrup.
+const WALK_HELD_NEAR: f32 = 32.0;
+const WALK_HELD: f32 = 0.12;
 /// The turn to the heading at the spot (radians a second).
 const WALK_TURN: f32 = 4.5;
 /// This near the spot (units) the walk comes round to the heading while still stepping, unless the
 /// heading is this far round (radians): that turn waits for the spot.
 const WALK_TURN_FROM: f32 = 60.0;
 const WALK_TURN_BEHIND: f32 = 2.2;
+/// The fastest that turn goes (radians a second), and the walking speed (units a second) it is
+/// spread by: reckoned high, so the turn is done before the spot.
+const WALK_TURN_MOST: f32 = 7.0;
+const WALK_PACE: f32 = 100.0;
 
 impl Walk {
     fn new(spot: [f32; 2], heading: Option<f32>, before: Option<Walk>) -> Self {
-        let fresh = Walk { spot, heading, state: WalkState::Walking, turning: false, best: f32::INFINITY, stalled: 0.0, age: 0.0 };
+        let fresh = Walk { spot, heading, state: WalkState::Walking, turning: false, held: false, best: f32::INFINITY, stalled: 0.0, age: 0.0 };
         match before {
             // The same errand with its goal moved a little: the patience runs on.
             Some(old) if old.state == WalkState::Walking && (old.spot[0] - spot[0]).hypot(old.spot[1] - spot[1]) < 32.0 => {
-                Walk { turning: old.turning, best: old.best, stalled: old.stalled, age: old.age, ..fresh }
+                Walk { turning: old.turning, held: old.held, best: old.best, stalled: old.stalled, age: old.age, ..fresh }
             }
             _ => fresh,
         }
@@ -1852,41 +1863,49 @@ impl Walk {
         let far = dx.hypot(dy);
         self.age += dt;
         let still = |heading| Some(WalkStep { forward: 0.0, right: 0.0, scale: 0.0, heading });
+        if !self.turning && far > WALK_ARRIVED {
+            if far < self.best - 1.0 {
+                (self.best, self.stalled) = (far, 0.0);
+            } else {
+                self.stalled += dt;
+            }
+            if far <= WALK_HELD_NEAR && self.stalled > WALK_HELD {
+                (self.turning, self.held) = (true, true);
+            } else if self.stalled > WALK_STALLED || self.age > WALK_LONGEST {
+                self.state = WalkState::Blocked;
+                return None;
+            }
+        }
         if self.turning || far <= WALK_ARRIVED {
+            let end = if self.held { WalkState::Blocked } else { WalkState::Arrived };
             let Some(face) = self.heading else {
-                self.state = WalkState::Arrived;
+                self.state = end;
                 return None;
             };
             let off = (face - heading + PI).rem_euclid(TAU) - PI;
             let turn = WALK_TURN * dt;
             if off.abs() <= turn.max(0.02) || self.age > WALK_LONGEST {
-                self.state = WalkState::Arrived;
+                self.state = end;
                 return still(Some(face));
             }
             self.turning = true;
             return still(Some((heading + turn * off.signum()).rem_euclid(TAU)));
         }
-        if far < self.best - 1.0 {
-            (self.best, self.stalled) = (far, 0.0);
-        } else {
-            self.stalled += dt;
-        }
-        if self.stalled > WALK_STALLED || self.age > WALK_LONGEST {
-            self.state = WalkState::Blocked;
-            return None;
-        }
-        // Coming round on the way in: a walk that ends in a turn on the spot stands on a held stride.
+        let scale = (far / 40.0).clamp(0.4, 1.0);
+        // Coming round on the way in, spread over the way left: a short turn left for the spot is
+        // over before the turn-in-place clip shows, and the body swings on still feet.
         let turned = self.heading.filter(|_| far < WALK_TURN_FROM).and_then(|face| {
             let off = (face - heading + PI).rem_euclid(TAU) - PI;
-            let turn = WALK_TURN * dt;
-            (off.abs() <= WALK_TURN_BEHIND).then(|| (heading + off.clamp(-turn, turn)).rem_euclid(TAU))
+            let left = (far - WALK_ARRIVED) / (WALK_PACE * scale);
+            let turn = (off.abs() * dt / left.max(dt)).min(WALK_TURN_MOST * dt);
+            (off.abs() <= WALK_TURN_BEHIND).then(|| (heading + turn * off.signum()).rem_euclid(TAU))
         });
         // As `player::velocity` reads them: forward (sin h, cos h), right (cos h, -sin h).
         let (s, c) = turned.unwrap_or(heading).sin_cos();
         Some(WalkStep {
             forward: (dx * s + dy * c) / far,
             right: (dx * c - dy * s) / far,
-            scale: (far / 40.0).clamp(0.4, 1.0),
+            scale,
             heading: turned,
         })
     }
@@ -2184,7 +2203,8 @@ mod tests {
         go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::FRAC_PI_2));
         let step = bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap();
         let heading = step.heading.unwrap();
-        assert!((heading - 0.05 * WALK_TURN).abs() < 1e-5);
+        // A quarter turn spread over the 32 units left, at the reckoned pace.
+        assert!((heading - 0.05 * std::f32::consts::FRAC_PI_2 / (32.0 / WALK_PACE)).abs() < 1e-5);
         // The keys still point at the spot from the new heading.
         let (s, c) = heading.sin_cos();
         let (x, y) = (step.forward * s + step.right * c, step.forward * c - step.right * s);
@@ -2192,6 +2212,65 @@ mod tests {
         // A facing that is nearly behind waits for the spot.
         go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::PI));
         assert!(bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap().heading.is_none());
+    }
+
+    /// Walks from `from` units south of the spot, facing it, with `face` to end on and the
+    /// player stopped `short` of it by something in the way: the end state, the heading, what
+    /// was turned with no key held, and the longest push that got nowhere (seconds).
+    fn walked(from: f32, face: f32, short: f32, dt: f32) -> (WalkState, f32, f32, f32) {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, from, Some(face));
+        let (mut feet, mut heading, mut spot_turn, mut pushed, mut longest) = ([0.0f32; 3], 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..2000 {
+            let Some(step) = bridge.walk_step(dt, feet, heading, false) else { break };
+            let now = step.heading.unwrap_or(heading);
+            if step.forward == 0.0 && step.right == 0.0 {
+                let turned = (now - heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                spot_turn += turned.abs();
+            } else {
+                let (s, c) = now.sin_cos();
+                let gone = 86.8 * step.scale * dt;
+                let y = (feet[1] + gone * (step.forward * c - step.right * s)).min(from - short);
+                pushed = if y - feet[1] < gone * 0.1 { pushed + dt } else { 0.0 };
+                longest = longest.max(pushed);
+                feet = [feet[0] + gone * (step.forward * s + step.right * c), y, 0.0];
+            }
+            heading = now;
+        }
+        (bridge.walk_state(&claim.0, claim.1), heading, spot_turn, longest)
+    }
+
+    #[test]
+    fn walk_to_never_turns_on_a_held_stride() {
+        use std::f32::consts::{PI, TAU};
+        for dt in [0.007, 0.016, 0.033] {
+            for from in [20.0, 60.0, 200.0] {
+                for degrees in [0.0f32, 90.0, 135.0, 180.0] {
+                    let face = degrees.to_radians();
+                    let (state, heading, spot_turn, _) = walked(from, face, 0.0, dt);
+                    let case = format!("from {from}, {degrees} degrees, {dt} s: turned {spot_turn} at the spot");
+                    assert_eq!(state, WalkState::Arrived, "{case}");
+                    assert!(((face - heading + PI).rem_euclid(TAU) - PI).abs() < 0.03, "{case}");
+                    // Either done on the way in, or a turn from facing away, long enough for the
+                    // game's turn-in-place clip to step through it.
+                    assert!(spot_turn < 0.15 || (degrees > 126.0 && spot_turn > 2.2), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walk_to_stops_pushing_when_held_just_short() {
+        for dt in [0.007, 0.016, 0.033] {
+            for from in [40.0, 60.0, 200.0] {
+                // A horse's body holds the player 18 units off the stirrup.
+                let (state, heading, _, pushed) = walked(from, 0.5, 18.0, dt);
+                assert_eq!(state, WalkState::Blocked, "from {from}, {dt} s");
+                assert!((heading - 0.5).abs() < 0.03, "from {from}, {dt} s: heading {heading}");
+                assert!(pushed <= WALK_HELD + 2.0 * dt, "from {from}, {dt} s: pushed {pushed} s");
+            }
+        }
     }
 
     #[test]
