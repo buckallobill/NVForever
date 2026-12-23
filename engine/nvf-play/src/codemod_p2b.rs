@@ -538,13 +538,14 @@ fn snapshot_dynamic_input(
     };
     let is_pad = bindings.device == InputDevice::Controller;
     let allow_keys = !is_pad || crate::bindings::keys_with_pad();
+    // A tap that went down and up again since the last frame still counts as held for one.
     let sample = |bind: DynamicBind| {
         let km = allow_keys
-            && (bind.key.is_some_and(|k| keys.pressed(k))
-                || bind.mouse.is_some_and(|m| mouse.pressed(m)));
+            && (bind.key.is_some_and(|k| keys.pressed(k) || keys.just_pressed(k))
+                || bind.mouse.is_some_and(|m| mouse.pressed(m) || mouse.just_pressed(m)));
         let pad_hit = is_pad
             && bind.pad.is_some_and(|p| match p {
-                PadInput::Button(b) => pads.iter().any(|g| g.pressed(b)),
+                PadInput::Button(b) => pads.iter().any(|g| g.pressed(b) || g.just_pressed(b)),
                 PadInput::Stick(d) => pads
                     .iter()
                     .any(|g| d.amount(g.left_stick()) >= crate::pad::STICK_PRESS),
@@ -5759,6 +5760,32 @@ mod tests {
             .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
             .expect("register car.enter_kb");
         app
+    }
+
+    #[test]
+    fn a_tap_shorter_than_a_frame_still_reaches_mod_actions() {
+        use fnv_codemod::phase2b::Phase2bHost;
+
+        let mut app = car_input_app(true);
+        let edges = |app: &App| {
+            app.world()
+                .resource::<Phase2bBridge>()
+                .drain_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    EventV02::InputAction { name, pressed, .. } if name == "car.enter_kb" => Some(pressed),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::KeyE);
+        keys.release(KeyCode::KeyE);
+        app.update();
+        assert_eq!(edges(&app), [true]);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update();
+        assert_eq!(edges(&app), [false]);
     }
 
     #[test]
