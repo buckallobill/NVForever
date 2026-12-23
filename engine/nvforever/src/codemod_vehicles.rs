@@ -250,6 +250,16 @@ pub(crate) fn seat_facing_name(index: usize) -> Option<&'static str> {
     ["seat_driver_facing", "seat_passenger_facing", "seat_rear_l_facing", "seat_rear_r_facing"].get(index).copied()
 }
 
+/// The places a seat's feet rest, by the model's own nodes: `foot_l_N` and `foot_r_N` for the seat numbered `N`
+/// (the driver is 0, whose `pedal_l` and `pedal_r` come first). A foot with no node keeps the seated pose's place,
+/// which under a low seat can be below the floor.
+fn seat_feet(seat: usize, marker: impl Fn(&str) -> Option<Vec3>) -> [Option<Vec3>; 2] {
+    ["l", "r"].map(|side| {
+        let pedal = (seat == 0).then(|| marker(&format!("pedal_{side}"))).flatten();
+        pedal.or_else(|| marker(&format!("foot_{side}_{seat}")))
+    })
+}
+
 /// Tells the view moves where the cars are, so that a move into or out of one uses its side window.
 pub fn view_move_cars(
     ease: Option<ResMut<nvf_play::view_ease::ViewEase>>,
@@ -449,7 +459,7 @@ impl CodemodVehiclesRenderState {
     }
 
     /// Build a seated `RidePose` when the player occupies a Phase 2D vehicle that provides
-    /// seat/grip/pedal markers (`seat_driver`, `grip_l`/`grip_r`, `pedal_l`/`pedal_r`), reusing
+    /// seat/grip/foot markers (`seat_driver`, `grip_l`/`grip_r`, [`seat_feet`]), reusing
     /// the bike's seated IK pose pipeline cleanly.
     pub fn player_ride_pose(
         &self,
@@ -487,11 +497,7 @@ impl CodemodVehiclesRenderState {
         } else {
             [None, None]
         };
-        let pegs = if seat_idx == 0 {
-            [marker_game("pedal_l"), marker_game("pedal_r")]
-        } else {
-            [None, None]
-        };
+        let pegs = seat_feet(seat_idx, marker_game);
         Some(nvf_play::codemod_ride::RidePose {
             car: true,
             bike_origin: origin,
@@ -992,6 +998,16 @@ mod tests {
             assert!((seat * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
             assert!((seat * Vec3::Z).distance(frame * Vec3::Z) < 1e-5);
         }
+    }
+
+    #[test]
+    fn every_seat_takes_its_own_foot_nodes() {
+        let model = |name: &str| ["pedal_l", "foot_l_0", "foot_r_0", "foot_l_1"].iter().position(|&n| n == name).map(|i| Vec3::splat(i as f32));
+        // The driver's pedal comes first, the seat's own node where there is none.
+        assert_eq!(seat_feet(0, model), [Some(Vec3::splat(0.0)), Some(Vec3::splat(2.0))]);
+        // A passenger never takes the driver's pedals; a foot without a node is left to the pose.
+        assert_eq!(seat_feet(1, model), [Some(Vec3::splat(3.0)), None]);
+        assert_eq!(seat_feet(2, model), [None, None]);
     }
 
     #[test]
