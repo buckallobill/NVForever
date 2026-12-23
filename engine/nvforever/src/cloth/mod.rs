@@ -413,6 +413,7 @@ impl ClothRig {
 }
 
 struct Job {
+    at: Vec3,
     driven: Vec<Affine3A>,
     waist_drop: f32,
     capsules: Vec<Capsule>,
@@ -711,6 +712,7 @@ fn rig_generated(
         kind: LinkKind::Spring { rest: 0.0, slack: params.tie_slack, k: params.tie_stiffness / params.mass.max(MIN_MASS) },
     }));
     let mut rig = Rig::new(bones, links, &rests);
+    rig.hang_as_modelled(&rests, Vec3::NEG_Z);
     if !binding.generated.hem_lift.is_empty() {
         rig.hem_lift = Some(solver::HemLift {
             anchor: binding.anchor,
@@ -1159,7 +1161,7 @@ fn simulate(
         };
         rig.job = Some(Job {
             waist_drop: rig.rig.waist_drop(root, &driven),
-            driven, capsules, ground: collide.then_some(pos.y), scale,
+            at: pos, driven, capsules, ground: collide.then_some(pos.y), scale,
             iterations: if collide { 8 } else { 4 },
         });
     }
@@ -1172,6 +1174,7 @@ fn simulate(
             wind, capsules: &job.capsules, bone_r: &rig.bone_r,
             ground: job.ground, scale: job.scale, iterations: job.iterations, min_fps: 100.0, max_substeps: 4,
         };
+        rig.state.follow(&rig.rig, job.at, &env, dt);
         if rig.state.step_with_drop(&rig.rig, &job.driven, &env, dt, job.waist_drop) {
             rig.blowups += 1;
             warn!("cloth: {}: blew up, reset to the driven pose ({})", rig.label, rig.blowups);

@@ -266,6 +266,9 @@ pub(super) struct Panel {
 const INNER_LEG_MARGIN: f32 = 1.5;
 const INNER_LEG_DEPTH: f32 = 2.0;
 
+/// How much thicker than the fitted shin and its margin a boot may be.
+const BOOT_ROOM: f32 = 3.0;
+
 /// How far below a folded hem's lowest vertex a neighbour may still sit.
 const FOLD_SLACK: f32 = 0.01;
 
@@ -436,7 +439,15 @@ pub(super) fn classify(
         piece.iter().any(|&i| adjacent[i].iter().any(|&j| spans(i, j)))
             || piece.iter().any(|&i| points[i].z > hip) && !piece.iter().any(|&i| inner(points[i]))
     };
-    let held = legwear(&welded, &adjacent, weights, &used, shin, garment);
+    let mut held = legwear(&welded, &adjacent, weights, &used, shin, garment);
+    // A coat joined to its trousers and boots is one piece with them: below the knee, what
+    // is skinned to a shin and lies close about it is still trousers or boot.
+    let shin_piece = legwear(&welded, &adjacent, weights, &used, shin, |_| false);
+    for (i, &p) in points.iter().enumerate() {
+        let on_shin = || weight_on(&weights[i], shin) > 0.5
+            && legs.iter().zip(radii).skip(2).any(|(leg, r)| leg.radius(p) <= r.unwrap_or(rules.min_radius) + rules.leg_margin + BOOT_ROOM);
+        held[i] |= shin_piece[i] && p.z < legs[2].start.z && on_shin();
+    }
     let held_count = held.iter().filter(|&&h| h).count();
     if held_count > 0 {
         info!("cloth: {held_count} legwear vertices follow the skeleton");
@@ -979,6 +990,28 @@ mod tests {
         fn classify(&self, legs: Option<[LegSegment; 4]>) -> Result<Vec<f32>, &'static str> {
             classify(&self.points, &self.weights, &self.indices, 0, Vec3::Z * 40.0, legs, &defaults()).map(|panel| panel.looseness)
         }
+    }
+
+    #[test]
+    fn a_boot_joined_to_a_long_coat_stays_on_the_leg() {
+        let mut mesh = Fixture::fitted_legs();
+        mesh.add_panel(0.5);
+        let calf = legs()[2];
+        let boot = mesh.points.len();
+        mesh.grid(4, 12, true, |row, col| {
+            let angle = col as f32 * std::f32::consts::TAU / 12.0;
+            calf.start.lerp(calf.end, (row + 2) as f32 / 7.0) + Vec3::new(angle.cos(), angle.sin(), 0.0) * 3.5
+        }, &[(3, 0.94), (0, 0.06)]);
+        // A wide hem across both legs, skinned to a shin, and joined to the boot.
+        let hem = mesh.points.len();
+        mesh.grid(2, 12, true, |row, col| {
+            let angle = col as f32 * std::f32::consts::TAU / 12.0;
+            Vec3::new(angle.cos() * 12.0, angle.sin() * 12.0, 14.0 - row as f32 * 3.0)
+        }, &[(3, 0.94), (0, 0.06)]);
+        mesh.indices.extend([boot, boot + 1, hem]);
+        let held = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), &defaults()).unwrap().held;
+        assert!(held[boot..hem].iter().all(|&h| h), "the boot moves");
+        assert!(!held[hem..].iter().any(|&h| h), "the hem is held");
     }
 
     #[test]
