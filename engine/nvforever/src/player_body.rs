@@ -6024,12 +6024,16 @@ fn drive_body(
     // walking ones. Not in a seat whose script holds the attack control (it has a gun of
     // its own).
     let vats_on = vats.as_deref().is_some_and(|v| v.active());
-    let armed = phase2d.as_deref().and_then(|b| b.player_seat_company()).is_some_and(|(role, _)| role != nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatRole::Driver)
+    // The same behind another's bike, seen from the eye; from outside, the seated body.
+    let pillion = ride_toggle.as_deref().is_some_and(|r| r.riding_pillion()) && !knock.third_person_view(&control);
+    let armed = (pillion || phase2d.as_deref().and_then(|b| b.player_seat_company()).is_some_and(|(role, _)| role != nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatRole::Driver))
         && !consumed.as_deref().is_some_and(|c| c.is_consumed(nvf_play::bindings::Control::Use));
     // Posed on the camera's eye and aimed by it while the view sits in the seat, else on the
     // seat's eye. Which is drawn is chosen once the camera is placed.
     let camera = cam_tfs.iter().next().map(|gt| (Vec3::from_array(nvf_play::space::to_game(gt.translation())), *gt.forward()));
-    let passenger = car_ride.filter(|_| armed).map(|p| match camera {
+    let passenger = car_ride.or(bike_ride.filter(|_| pillion)).filter(|_| armed).map(|p| match camera {
+        // The pillion's view is the player's own, put at the seat's eye this frame.
+        Some((_, ahead)) if pillion => (p, p.eye, Some(ahead)),
         Some((eye, ahead)) if ride::from_the_seat(eye, &[p.eye]) => (p, eye, Some(ahead)),
         _ => (p, p.eye, None),
     });

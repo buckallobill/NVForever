@@ -515,6 +515,8 @@ pub struct VehiclePassengersState {
     /// Throttle timers for periodic pose broadcast and guest driving input.
     pose_sync_accum: f32,
     drive_input_accum: f32,
+    /// Guest only: the heading last frame of the bike the player sits behind.
+    pillion_heading: Option<f32>,
     /// Actor FormIDs currently locked to a vehicle seat with sitting pose.
     seated_entities: BTreeSet<u32>,
     /// Guest only: smoothed pose history of host-driven vehicles, and the local clock it runs on.
@@ -2066,6 +2068,14 @@ fn handle_guest_coop_sync(
                         };
                         if let Some(ride) = world_p.ride.as_deref_mut() {
                             ride.set_local_pillion(Some(root), Some(pose));
+                            ride.set_pillion_driver(state.seats.get(&(vid, 0)).map(|&occupant| match occupant {
+                                VehicleOccupant::Npc(fid) => fid,
+                                VehicleOccupant::Player(pid) => state
+                                    .peer_refs
+                                    .get(&pid)
+                                    .copied()
+                                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid)),
+                            }));
                             let forward = Vec3::from_array(v.velocity).dot(v.fwd_game);
                             ride.set_guest_driver_speed((sidx == 0).then_some(v.speed_kmh.copysign(forward)));
                         }
@@ -2076,7 +2086,13 @@ fn handle_guest_coop_sync(
                         }
                         if let Some(p) = world_p.player.as_deref_mut() {
                             p.feet = seat_info.seat_world_game;
-                            p.heading = v.heading;
+                            // Behind, the look is the rider's own to aim round with, and turns
+                            // with the bike.
+                            let last = state.pillion_heading.replace(v.heading);
+                            p.heading = match last.filter(|_| sidx != 0 && state.guest_local_seat == Some((vid, sidx))) {
+                                Some(was) => (p.heading + v.heading - was).rem_euclid(std::f32::consts::TAU),
+                                None => v.heading,
+                            };
                         }
                     }
                 }

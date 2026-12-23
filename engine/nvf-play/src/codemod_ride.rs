@@ -703,6 +703,8 @@ pub struct RideToggle {
     guest_bike_toggle: Option<Entity>,
     /// Bike root this local player is riding as a pillion passenger (co-op guest).
     local_pillion: Option<Entity>,
+    /// Who drives the bike the player sits behind, as an actor on this screen.
+    pillion_driver: Option<u32>,
     /// Seated pose when the local player is riding as a pillion passenger.
     local_pillion_pose: Option<RidePose>,
 }
@@ -1432,9 +1434,27 @@ impl RideToggle {
         self.guest_driver_speed = None;
         self.local_pillion = root;
         self.local_pillion_pose = if root.is_some() { pose } else { None };
+        if root.is_none() {
+            self.pillion_driver = None;
+        }
     }
 
     /// Whether the local player is currently seated on a motorcycle's pillion seat.
+    pub fn set_pillion_driver(&mut self, actor: Option<u32>) {
+        self.pillion_driver = actor;
+    }
+
+    /// Behind another's bike, hands free: not driving it, this game's own or a guest's.
+    pub fn riding_pillion(&self) -> bool {
+        self.mounted.is_none() && self.local_pillion.is_some() && self.guest_driver_speed.is_none()
+    }
+
+    /// The bike's physics body and its driver, while [`Self::riding_pillion`].
+    pub fn pillion_company(&self) -> Option<(Option<u32>, Option<u32>)> {
+        let root = self.local_pillion.filter(|_| self.riding_pillion())?;
+        Some((self.chassis.get(&root).copied(), self.pillion_driver))
+    }
+
     pub fn local_pillion_root(&self) -> Option<Entity> {
         self.local_pillion
     }
@@ -7303,6 +7323,21 @@ mod tests {
         set(VehicleUsePrompt::Default);
         use_frame(&mut app, true);
         assert_eq!(app.world().resource::<RideToggle>().mounted_root(), Some(root));
+    }
+
+    #[test]
+    fn only_a_rider_who_does_not_drive_has_free_hands() {
+        let mut ride = RideToggle::default();
+        let root = World::new().spawn_empty().id();
+        ride.set_local_pillion(Some(root), None);
+        ride.set_pillion_driver(Some(42));
+        assert!(ride.riding_pillion());
+        assert_eq!(ride.pillion_company(), Some((None, Some(42))));
+        ride.set_guest_driver_speed(Some(10.0));
+        assert_eq!(ride.pillion_company(), None);
+        ride.set_guest_driver_speed(None);
+        ride.set_local_pillion(None, None);
+        assert!(!ride.riding_pillion());
     }
 
     #[test]

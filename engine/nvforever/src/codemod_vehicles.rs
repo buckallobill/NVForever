@@ -311,7 +311,7 @@ pub fn drive_vehicles(
     mut images: ResMut<Assets<Image>>,
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
-    (hooks, frame): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>),
+    (hooks, frame, ride): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>, Option<Res<nvf_play::codemod_ride::RideToggle>>),
 ) {
     let Some(bridge2d) = bridge2d else { return };
     let dt = time.delta_secs();
@@ -652,8 +652,13 @@ pub fn drive_vehicles(
     }
     if let Some(phys) = phys.as_deref_mut() {
         let seat = bridge2d.player_seat_info().and_then(|(token, _)| state.vehicles.get(&token));
-        phys.seat_car = seat.map(|v| [v.phys_id, v.ref_id]);
-        phys.seat_mates = bridge2d.player_seat_company().map(|(_, others)| others).unwrap_or_default();
+        // Behind another's bike the player's shots pass the bike and its driver.
+        let bike = ride.as_deref().and_then(|r| r.pillion_company()).filter(|_| seat.is_none());
+        phys.seat_car = seat.map(|v| [v.phys_id, v.ref_id]).or_else(|| bike.and_then(|(chassis, _)| chassis.map(|id| [id, id])));
+        phys.seat_mates = match bike {
+            Some((_, driver)) => driver.into_iter().collect(),
+            None => bridge2d.player_seat_company().map(|(_, others)| others).unwrap_or_default(),
+        };
     }
 }
 
