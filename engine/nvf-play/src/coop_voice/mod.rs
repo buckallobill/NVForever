@@ -21,6 +21,8 @@
 //! Test aid (unattended runs only; no effect unless set): `NVF_PLAY_TEST_VOICE=<file.wav>`
 //! feeds the file, looped, in place of the microphone and sends it as if Push to Talk were
 //! held, with Voice Chat on, so a host and a guest can be checked without anyone talking.
+//! With `NVF_PLAY_TEST_VOICE_PTT` set too, the file is sent only while the Push to Talk
+//! control is really pressed, so the control itself can be checked.
 
 pub mod capture;
 pub mod codec;
@@ -35,8 +37,9 @@ use std::collections::{BTreeSet, HashMap};
 use bevy::prelude::*;
 
 use crate::audio_out::{stop_sound, AddAudioSource, KeepsSpeed, SoundCategory, StopReason};
-use crate::bindings::{Control, ControlInput};
+use crate::bindings::{keys_with_pad, pad_binding_held, Control, ControlInput};
 use crate::coop_mates::SocialMates;
+use crate::pad::{binding::PadBinding, PadInput};
 use crate::player::Player;
 use crate::sfx::{Panned, SecondListener, SoundAt};
 use jitter::{JitterBuffer, Playout};
@@ -249,6 +252,34 @@ struct Sender {
     announced: bool,
 }
 
+/// Whether the Push to Talk control is down this frame, on the device in use: its key, or its
+/// controller binding as worked out (a press, a hold past the Hold time, a combo;
+/// `crate::pad::resolver`). Split screen's second player runs this in its own game, which
+/// reads that player's own controller (relayed to it) and its own bindings.
+/// ([`ControlInput::held`] is something else: a screen or the kill camera holding the control
+/// back from the player, which is false for a player pressing the button.)
+fn push_to_talk_down(input: &ControlInput) -> bool {
+    let control = Control::VoicePushToTalk;
+    if !input.controller() {
+        return input.pressed(control);
+    }
+    if keys_with_pad() && input.physical_pressed(control) {
+        return true;
+    }
+    if !input.pad_pressed(control) {
+        return false;
+    }
+
+    // The resolver can pulse a press on release or keep a combo active after its
+    // modifier comes up. Voice needs the physical inputs to still be down.
+    let down = |p| pad_binding_held(p, &input.pads, input.sticks.as_deref());
+    down(input.bindings.pad(control))
+        && match input.bindings.pad_binding(control) {
+            Some(PadBinding::Combo { modifier, .. }) => down(Some(PadInput::Button(modifier))),
+            _ => true,
+        }
+}
+
 /// Microphone to [`VoiceOut`].
 #[allow(clippy::too_many_arguments)]
 fn send(
@@ -338,7 +369,7 @@ fn send(
             frames.extend(c.frames.try_iter().take(10));
         }
     }
-    let held = test.is_some() || input.held(Control::VoicePushToTalk);
+    let held = (test.is_some() && std::env::var_os("NVF_PLAY_TEST_VOICE_PTT").is_none()) || push_to_talk_down(&input);
     let gain = chat.mic_gain();
     for frame in frames {
         let mut pcm: Vec<i16> = Vec::with_capacity(frame.len());
@@ -622,6 +653,141 @@ mod tests {
             last = r.units();
             assert!(!r.name().is_empty());
         }
+    }
+
+    #[derive(Resource, Default)]
+    struct Talking(bool);
+
+    fn read(input: ControlInput, mut talking: ResMut<Talking>) {
+        talking.0 = push_to_talk_down(&input);
+    }
+
+    /// A game with the bindings `b` and one controller, as the voice's sender reads them.
+    fn talk_game(b: crate::bindings::Bindings) -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(b)
+            .init_resource::<crate::pad::StickButtons>()
+            .init_resource::<crate::pad::resolver::PadResolver>()
+            .init_resource::<Talking>()
+            .add_systems(PreUpdate, crate::pad::resolver::resolve)
+            .add_systems(Update, read);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        app.update();
+        (app, pad)
+    }
+
+    fn talking(app: &App) -> bool {
+        app.world().resource::<Talking>().0
+    }
+
+    /// Push to Talk on a controller: the bound button held opens the microphone, and it closes
+    /// when the button is let go (the sender used to ask [`ControlInput::held`], the game's
+    /// hold on a control, so no button ever opened it).
+    #[test]
+    fn push_to_talk_is_down_while_its_controller_button_is_held() {
+        use crate::bindings::{Bindings, InputDevice};
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.set_pad_binding(Control::VoicePushToTalk, Some(PadBinding::Press(PadInput::Button(GamepadButton::RightThumb))));
+        let (mut app, pad) = talk_game(b);
+        assert!(!talking(&app), "nothing held");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::RightThumb);
+        app.update();
+        assert!(talking(&app), "the bound button is down");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().clear();
+        app.update();
+        assert!(talking(&app), "still held on the next frame");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().release(GamepadButton::RightThumb);
+        app.update();
+        assert!(!talking(&app), "let go");
+    }
+
+    #[test]
+    fn push_to_talk_on_a_combo_modifier_sends_while_held() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::{LeftTrigger, RightThumb};
+
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Press(PadInput::Button(LeftTrigger)));
+        b.rebind_pad_binding(Control::TogglePov, PadBinding::Combo { modifier: LeftTrigger, button: RightThumb });
+        let (mut app, pad) = talk_game(b);
+
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(LeftTrigger);
+        app.update();
+        assert!(!talking(&app), "inside the combo window");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().clear();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        assert!(talking(&app), "held past the combo window");
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().release(LeftTrigger);
+        app.update();
+        assert!(!talking(&app), "released after talking");
+    }
+
+    #[test]
+    fn push_to_talk_ignores_a_shared_press_pulse_on_release() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::Select;
+
+        let mut b = Bindings::game_defaults();
+        b.device = InputDevice::Controller;
+        b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Press(PadInput::Button(Select)));
+        b.rebind_pad_binding(Control::Rest, PadBinding::Hold(Select));
+        let (mut app, pad) = talk_game(b);
+
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(Select);
+        app.update();
+        assert!(!talking(&app), "the press is deferred by the shared hold");
+        let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+        gamepad.digital_mut().clear();
+        gamepad.digital_mut().release(Select);
+        app.update();
+        assert!(!talking(&app), "a release pulse must not transmit");
+    }
+
+    #[test]
+    fn push_to_talk_combo_stops_when_either_button_is_released() {
+        use crate::bindings::{Bindings, InputDevice};
+        use GamepadButton::{LeftTrigger, RightThumb};
+
+        for released in [LeftTrigger, RightThumb] {
+            let mut b = Bindings::game_defaults();
+            b.device = InputDevice::Controller;
+            b.rebind_pad_binding(Control::VoicePushToTalk, PadBinding::Combo { modifier: LeftTrigger, button: RightThumb });
+            let (mut app, pad) = talk_game(b);
+
+            let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+            gamepad.digital_mut().press(LeftTrigger);
+            gamepad.digital_mut().press(RightThumb);
+            app.update();
+            assert!(talking(&app), "both buttons are down");
+            let mut gamepad = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
+            gamepad.digital_mut().clear();
+            gamepad.digital_mut().release(released);
+            app.update();
+            assert!(!talking(&app), "released {released:?}");
+        }
+    }
+
+    /// The same on the keyboard (B at first), and a controller's other buttons do not open it.
+    #[test]
+    fn push_to_talk_is_down_while_its_key_is_held() {
+        use crate::bindings::Bindings;
+        let (mut app, pad) = talk_game(Bindings::game_defaults());
+        assert!(!talking(&app));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyB);
+        app.update();
+        assert!(talking(&app), "B held");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyB);
+        app.world_mut().get_mut::<Gamepad>(pad).unwrap().digital_mut().press(GamepadButton::South);
+        app.update();
+        assert!(!talking(&app), "B let go; a controller button does nothing on the keyboard's device");
     }
 
     #[test]
