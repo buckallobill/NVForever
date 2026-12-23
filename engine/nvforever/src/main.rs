@@ -80,6 +80,7 @@ mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
+mod joint_trace;
 mod vehicle_lights;
 mod vehicle_paint;
 mod vehicle_dents;
@@ -1711,6 +1712,9 @@ fn register_codemod_asset_consumers(app: &mut App) {
     if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
         app.add_systems(Last, codemod_vehicles::trace_drawn_cars.run_if(nvf_play::codemods::host_active));
         app.add_systems(Last, player_body::ride::trace_seated_view.run_if(nvf_play::codemods::host_active));
+    }
+    if joint_trace::enabled() {
+        app.add_systems(Last, joint_trace::trace_joints);
     }
     app.add_systems(
         PostUpdate,
