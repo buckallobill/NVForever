@@ -448,6 +448,7 @@ pub(crate) fn draw(
     mut transforms: Query<&mut Transform>,
     mut script: Option<ResMut<ScriptState>>,
     mut tables: Option<ResMut<Tables>>,
+    ragdolled: Query<(), With<crate::ragdoll::Corpse>>,
 ) {
     let cancelled = std::mem::take(&mut state.motion.cancel);
     if profiles.is_empty() && state.motion.keyed.is_empty() {
@@ -491,6 +492,10 @@ pub(crate) fn draw(
             })
         };
         let Some((root, nodes, hip, thighs)) = skeleton else { continue };
+        // A ragdoll has this body (thrown off, shot out of the seat): no way off the seat is drawn over it, and none
+        // is remembered. It writes the bones against the root as last drawn, so what was laid on them here came back
+        // one picture later: the body stayed at the bike, then stood in two places by turns.
+        if ragdolled.contains(root) { continue }
         let Some(mut pose) = sample(root, nodes, hip, thighs, &transforms, &parents) else { continue };
         let seat = state.seats.iter().find_map(|(&key, &occ)|
             (occ == VehicleOccupant::Player(peer)).then_some(key));
@@ -617,6 +622,46 @@ pub(crate) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_off_a_seat_leaves_a_ragdolled_body_alone() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<History>();
+        let seat_at = Vec3::new(0.0, 60.0, 0.0);
+        let bike = world.spawn((Transform::IDENTITY, Routes(BTreeMap::from([(0, Route::KEYED)])))).id();
+        let root = world.spawn(Transform::from_translation(seat_at)).id();
+        let pelvis = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+        let skel = Arc::new(nvf_assets::actor::PreparedSkeleton {
+            by_name: std::collections::HashMap::from([("Bip01 Pelvis".to_string(), 1)]),
+            ..Default::default()
+        });
+        world.entity_mut(root).insert(ActorRig { reference: 0x100, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![root, pelvis], base_scale: 1.0 });
+        let mut state = VehiclePassengersState::default();
+        state.peer_refs.insert(1, 0x100);
+        state.motion.vehicles.insert(7, Vehicle { root: bike, origin: Vec3::ZERO, frame: Quat::IDENTITY, speed: 0.0, ride: true });
+        state.seats.insert((7, 0), VehicleOccupant::Player(1));
+        world.insert_resource(state);
+        world.run_system_once(draw).unwrap();
+        // Thrown off.
+        world.resource_mut::<VehiclePassengersState>().seats.clear();
+        world.entity_mut(root).insert(crate::ragdoll::Corpse::default());
+        let mut drawn_root = seat_at;
+        for i in 0..90 {
+            world.run_system_once(restore).unwrap();
+            // The ragdoll flies in one path, its bone written against the root as last drawn.
+            let thrown = seat_at + Vec3::new(9.0, 0.5, -2.0) * (i + 1) as f32;
+            world.get_mut::<Transform>(pelvis).unwrap().translation = thrown - drawn_root;
+            let dt = [0.007, 0.016, 0.033][i % 3];
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            world.run_system_once(draw).unwrap();
+            let now = *world.get::<Transform>(root).unwrap();
+            let hip = now.transform_point(world.get::<Transform>(pelvis).unwrap().translation);
+            assert!(hip.distance(thrown) < 0.01, "{i}: drawn at {hip}, the ragdoll at {thrown}");
+            drawn_root = now.translation;
+        }
+    }
 
     #[test]
     fn door_stays_open_until_the_body_is_out() {

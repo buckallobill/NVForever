@@ -457,7 +457,7 @@ impl Plugin for PlayerKnockdownPlugin {
             )
             .add_systems(Update, follow.after(crate::ragdoll::pose).after(nvf_play::control::place_camera).run_if(resource_exists::<PhysState>))
             .add_systems(PostUpdate, (hold_pose, keep_head_out.run_if(resource_exists::<PhysState>)).chain().before(TransformSystems::Propagate))
-            .add_systems(Last, (report, crash_trace));
+            .add_systems(Last, report);
     }
 }
 
@@ -897,53 +897,6 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         None => d.held = Some(*t),
     }
     d.view = Some(*t);
-}
-
-/// [temporary: the rider missing from every other picture of a crash, 12d] One line a picture through a
-/// thrown rider's knockdown: who has the body, whether it is drawn, where its pelvis is and the view.
-fn crash_trace(
-    (frame, time): (Res<bevy::diagnostic::FrameCount>, Res<Time<Real>>),
-    kd: Res<PlayerKnockdown>,
-    (phys, ride, layers): (Option<Res<PhysState>>, Option<Res<RideToggle>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>),
-    (globals, children): (Query<&GlobalTransform>, Query<&Children>),
-    roots: Query<(Option<&Visibility>, Option<&InheritedVisibility>, Has<PlayerRig>)>,
-    parts: Query<(&ViewVisibility, &InheritedVisibility, Option<&bevy::camera::visibility::RenderLayers>, Has<bevy::camera::visibility::VisibilityRange>), With<Mesh3d>>,
-    cams: Query<&Transform, With<PlayerCamera>>,
-    control: Option<Res<PlayerControl>>,
-) {
-    let Some(d) = kd.down.as_ref().filter(|d| d.crash_cam.is_some()) else { return };
-    let Some((root, rig)) = d.body.as_ref() else {
-        info!("crash-trace frame={} no body", frame.0);
-        return;
-    };
-    let game = |v: Vec3| space::to_game(v);
-    let (visibility, inherited, ragdoll) = roots.get(*root).map_or((None, None, false), |(v, i, r)| (v.copied(), i.map(|i| i.get()), r));
-    let (mut meshes, mut seen, mut shown, mut ranged, mut layer) = (0, 0, 0, 0, None);
-    for (view, inherited, layers, range) in children.iter_descendants(*root).filter_map(|e| parts.get(e).ok()) {
-        meshes += 1;
-        seen += i32::from(view.get());
-        shown += i32::from(inherited.get());
-        ranged += i32::from(range);
-        layer = layer.or_else(|| layers.cloned());
-    }
-    info!(
-        "crash-trace frame={} ms={:.0} lying={} ragdolled={} held={} rig_ragdoll={ragdoll} root={visibility:?}/{inherited:?} at={:.0?} meshes={meshes} shown={shown} seen={seen} ranged={ranged} layer={layer:?} policy={:?} ride_pose={} mounted={} pelvis={:.0?} ragdoll_at={:.0?} cam={:.0?} look={:.3?} pov={:?} ease_body={:?}",
-        frame.0,
-        time.delta_secs() * 1000.0,
-        matches!(d.phase, Phase::Lying),
-        kd.ragdolled(),
-        kd.hold.is_some(),
-        globals.get(*root).ok().map(|g| game(g.translation())),
-        layers.as_deref().map(|c| c.resolved_body_visibility()),
-        ride.as_deref().is_some_and(|r| r.pose().is_some()),
-        ride.as_deref().is_some_and(|r| r.mounted_root().is_some()),
-        bone_at(rig, &globals, "Bip01 Pelvis").map(game),
-        phys.as_deref().and_then(|p| p.world.ragdoll_center(FormId::PLAYER_REF.0)),
-        cams.single().ok().map(|c| game(c.translation)),
-        cams.single().ok().map(|c| c.rotation * Vec3::NEG_Z),
-        control.as_deref().map(|c| c.pov),
-        control.as_deref().and_then(|c| c.ease_body),
-    );
 }
 
 fn report(mut exit: MessageReader<AppExit>, kd: Res<PlayerKnockdown>) {
