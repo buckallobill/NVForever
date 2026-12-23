@@ -87,7 +87,7 @@ mod hex {
                 }
                 let digit = |c: u8| DIGITS.iter().position(|&d| d == c).map(|n| n as u8);
                 s.as_bytes().chunks_exact(2)
-                    .map(|c| Some(digit(c[0])? << 4 | digit(c[1])?))
+                    .map(|c| Some((digit(c[0])? << 4) | digit(c[1])?))
                     .collect::<Option<_>>()
                     .ok_or_else(|| E::custom("not hex"))
             }

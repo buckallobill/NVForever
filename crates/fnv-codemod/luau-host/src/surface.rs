@@ -224,7 +224,7 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
     })?)?;
     lib.set("add", lua.create_function(|lua, (of, t): (Value, Table)| {
         match api::add_mark(&target(&of)?, &mark(&t)?) {
-            Ok(id) => Ok(MultiValue::from_iter([Value::Integer(id.into())])),
+            Ok(id) => Ok(MultiValue::from_iter([Value::Number(id.into())])),
             Err(e) => multi_err(lua, e),
         }
     })?)?;

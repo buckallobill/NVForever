@@ -184,6 +184,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
+                Phase2dCommand::Surface { .. } => "surface".into(),
                 Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
                 Phase2dCommand::AttachActor { .. } => "attach-actor".into(),
                 Phase2dCommand::UpdateAttachment { .. } => "update-attachment".into(),

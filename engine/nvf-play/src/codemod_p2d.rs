@@ -3809,7 +3809,8 @@ impl Plugin for CodemodPhase2dPlugin {
                 (surfaces::link, crate::coop_surfaces::sync)
                     .chain()
                     .in_set(crate::ScriptStep::CodeModVehicles)
-                    .after(post_physics_vehicles),
+                    .after(post_physics_vehicles)
+                    .after(crate::coop_vehicles::sync),
             )
                 .run_if(crate::codemods::host_active_or_standalone),
         );

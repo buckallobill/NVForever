@@ -117,7 +117,7 @@ impl Phase2dState {
         }
     }
 
-    fn link_surfaces(&mut self) {
+    pub(super) fn link_surfaces(&mut self) {
         let links = self.bindings.keys().chain(self.vehicles.keys())
             .filter_map(|&token| Some((token, self.surface_key(token)?)))
             .collect();
@@ -136,7 +136,7 @@ impl Phase2dBridge {
         self.lock().coop_guest_mode
     }
 
-    fn with_surfaces<R>(&self, f: impl FnOnce(&mut Phase2dState) -> R) -> R {
+    pub(super) fn with_surfaces<R>(&self, f: impl FnOnce(&mut Phase2dState) -> R) -> R {
         let mut st = self.lock();
         let out = f(&mut st);
         self.publish_activity(&st);

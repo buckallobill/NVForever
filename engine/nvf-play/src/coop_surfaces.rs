@@ -48,15 +48,11 @@ pub(crate) fn sync(time: Res<Time>, bridge: Option<Res<Phase2dBridge>>, tables: 
 
 fn host(share: &mut HostShare, tables: &mut Tables, bridge: &Phase2dBridge, dt: f32) {
     let me = tables.me.unwrap_or(0);
-    // Untouched while nothing came, so the lobby is not told of a change each frame.
-    if heard(tables) {
-        for (from, _, blob) in tables.take_actions(game::SURFACES) {
-            let Some(msg) = Msg::decode(&blob).filter(|m| !m.from_host()) else { continue };
-            if let Some((key, wipe)) = share.receive(from, &msg) {
-                if let Some(&(_, feet)) = tables.spots.get(&from) {
-                    bridge.wipe_for_guest(key, wipe, feet, WIPE_REACH);
-                }
-            }
+    for (from, _, blob) in tables.take_actions(game::SURFACES) {
+        let Some(msg) = Msg::decode(&blob).filter(|m| !m.from_host()) else { continue };
+        let Some((key, wipe)) = share.receive(from, &msg) else { continue };
+        if let Some(&(_, feet)) = tables.spots.get(&from) {
+            bridge.wipe_for_guest(key, wipe, feet, WIPE_REACH);
         }
     }
     if share.idle() && !bridge.surfaces_active() {
@@ -69,12 +65,10 @@ fn host(share: &mut HostShare, tables: &mut Tables, bridge: &Phase2dBridge, dt: 
 }
 
 fn guest(share: &mut GuestShare, tables: &mut Tables, bridge: &Phase2dBridge, dt: f32) {
-    if heard(tables) {
-        for (from, _, blob) in tables.take_actions(game::SURFACES) {
-            let Some(msg) = Msg::decode(&blob).filter(|m| from == 0 && m.from_host()) else { continue };
-            if let Some((key, state, dirty)) = share.receive(msg) {
-                bridge.receive_surface(key, state, dirty);
-            }
+    for (from, _, blob) in tables.take_actions(game::SURFACES) {
+        let Some(msg) = Msg::decode(&blob).filter(|m| from == 0 && m.from_host()) else { continue };
+        if let Some((key, state, dirty)) = share.receive(msg) {
+            bridge.receive_surface(key, state, dirty);
         }
     }
     for (key, wipe) in bridge.take_surface_asks() {
@@ -83,10 +77,6 @@ fn guest(share: &mut GuestShare, tables: &mut Tables, bridge: &Phase2dBridge, dt
     for blob in share.tick(dt) {
         tables.send(0, game::SURFACES, blob);
     }
-}
-
-fn heard(tables: &Tables) -> bool {
-    tables.actions_in.iter().any(|(_, _, g, _)| *g == game::SURFACES)
 }
 
 #[cfg(test)]
