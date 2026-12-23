@@ -148,6 +148,12 @@ pub const DROP_GAP: f32 = 100.0;
 pub const LIFTED_TIME: f32 = 1.0;
 pub const LIFTED_SPEED: f32 = 1200.0;
 pub const LIFTED_SPIN: f32 = 20.0;
+/// A launched body whose bones are on average farther than this from its launch pivot
+/// (game units) holds a pose from somewhere else: it is moved there.
+const STALE_POSE: f32 = 200.0;
+/// How much faster than its throw a launched body may get in [`LIFTED_TIME`] (game units a
+/// second): its spin and a second's fall, not a push out of something it overlaps.
+const THROW_MARGIN: f32 = 1500.0;
 
 /// Minimum surface clearance (metres) when pushing a freshly crashed ragdoll out of
 /// its bike's collision shapes before the first physics step [design].
@@ -361,7 +367,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, cap_speed: 0.0, place: None })
     }
 }
 
@@ -418,6 +424,8 @@ pub struct Corpse {
     /// Seconds left of the speed cap after it started again lifted or set down
     /// ([`LIFTED_TIME`]).
     capped: f32,
+    /// The speed those seconds cap it at (game units a second).
+    cap_speed: f32,
     /// Shown dead without its ragdoll: by the death handling (`deaths.rs`, `knockouts.rs`,
     /// when it did not fall: its death pose, or laid on its back), or by [`show_unbuilt`].
     /// Cleared when its ragdoll starts (the ragdoll has the pose from then on).
@@ -726,6 +734,12 @@ fn start(
         let velocity = std::mem::take(&mut c.velocity);
         let rigid = c.rigid.take();
         let clear_ref = c.clear_ref.take();
+        let mut nodes = nodes;
+        if let Some((pivot, _)) = rigid.filter(|_| !asleep) {
+            if let Some(off) = onto_pivot(&mut nodes, [pivot[0], pivot[1], pivot[2] + z_shift]) {
+                warn!("ragdoll: actor {:08X}: its pose was {off:.0} units from where it was thrown: moved there", rig.reference);
+            }
+        }
         let start = RagdollStart { form_id: rig.reference, ragdoll: &c.data, scale, nodes: &nodes, velocity, parts: &parts, asleep };
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
@@ -789,7 +803,17 @@ fn start(
         c.hits = 0;
         c.settle_contacts = None;
         let launched = velocity != [0.0; 3] || rigid.is_some();
-        c.capped = if !launched && (lifted || dropped || c.lifts > 0) { LIFTED_TIME } else { 0.0 };
+        let restarted = !launched && (lifted || dropped || c.lifts > 0);
+        c.capped = if restarted || rigid.is_some() {
+            LIFTED_TIME
+        } else {
+            0.0
+        };
+        c.cap_speed = if rigid.is_some() {
+            Vec3::from(velocity).length() + THROW_MARGIN
+        } else {
+            LIFTED_SPEED
+        };
         ragdolls.falling.remove(&rig.reference);
         if let Some(m) = ragdolls.calm.get_mut(&rig.reference) {
             m.wake_breakers.clear();
@@ -835,6 +859,26 @@ fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying
 /// foundation on it: `PhysState::surface_over`), moved straight down until that bone is
 /// [`LIFT_ABOVE`] over it. Outdoors only (no terrain indoors). Returns the pose and
 /// whether it moved.
+/// Move a pose whose bones are on average more than [`STALE_POSE`] from `pivot` onto it,
+/// whole. Returns how far off it was.
+fn onto_pivot(nodes: &mut [Iso], pivot: [f32; 3]) -> Option<f32> {
+    let count = nodes.len().max(1) as f32;
+    let middle = nodes
+        .iter()
+        .map(|n| Vec3::from(n.translation))
+        .sum::<Vec3>()
+        / count;
+    let by = Vec3::from(pivot) - middle;
+    let off = by.length();
+    if nodes.is_empty() || !off.is_finite() || off <= STALE_POSE {
+        return None;
+    }
+    for n in nodes {
+        n.translation = (Vec3::from(n.translation) + by).to_array();
+    }
+    Some(off)
+}
+
 fn set_down(phys: &mut PhysState, id: u32, nodes: Vec<Iso>) -> (Vec<Iso>, bool) {
     let Some(first) = nodes.first().map(|n| n.translation) else { return (nodes, false) };
     let Some(t) = phys.terrain_z(first[0], first[1]) else { return (nodes, false) };
@@ -1033,9 +1077,9 @@ pub(crate) fn pose(
         seen.insert(id);
         if c.capped > 0.0 {
             c.capped -= dt;
-            let slowed = phys.world.cap_ragdoll_speed(id, LIFTED_SPEED, LIFTED_SPIN);
+            let slowed = phys.world.cap_ragdoll_speed(id, c.cap_speed, LIFTED_SPIN);
             if slowed > 0 {
-                debug!("ragdoll: actor {id:08X}: {slowed} bodies slowed to {LIFTED_SPEED} units/s after it started again");
+                debug!("ragdoll: actor {id:08X}: {slowed} bodies slowed to {:.0} units/s after it started", c.cap_speed);
             }
         }
         let now = rest();
@@ -1400,6 +1444,24 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thrown_pose_left_behind_is_moved_to_the_throw() {
+        let at = |translation| Iso {
+            translation,
+            ..Iso::IDENTITY
+        };
+        let mut left = [at([0.0, 6000.0, 40.0]), at([0.0, 6000.0, 100.0])];
+        let off = onto_pivot(&mut left, [0.0, 0.0, 70.0]).expect("far off");
+        assert!((off - 6000.0).abs() < 1.0, "{off}");
+        assert_eq!(
+            left.map(|n| n.translation),
+            [[0.0, 0.0, 40.0], [0.0, 0.0, 100.0]]
+        );
+        let mut seated = left;
+        assert!(onto_pivot(&mut seated, [0.0, 30.0, 60.0]).is_none());
+        assert_eq!(seated.map(|n| n.translation), left.map(|n| n.translation));
+    }
 
     #[test]
     fn a_ragdoll_built_in_another_place_is_not_here() {

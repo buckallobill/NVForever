@@ -541,6 +541,10 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
     out
 }
 
+/// The longest lever arm [`PhysWorld::set_ragdoll_rigid_velocity`] gives a body about its
+/// pivot (game units): all of a person's bones are within this of their seat.
+pub const RIGID_ARM_MAX: f32 = 150.0;
+
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
     /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
@@ -1151,7 +1155,8 @@ impl PhysWorld {
             if !body.is_dynamic() {
                 continue;
             }
-            let r_arm = body.center_of_mass() - p0;
+            // A bone far from the pivot is a pose left behind, not a long lever.
+            let r_arm = (body.center_of_mass() - p0).clamp_length_max(RIGID_ARM_MAX * k);
             body.set_linvel(v0 + w.cross(r_arm), true);
             body.set_angvel(w, true);
             any = true;

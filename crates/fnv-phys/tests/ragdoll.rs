@@ -1442,3 +1442,28 @@ fn a_dropped_person_comes_to_rest_by_itself() {
     eprintln!("calm by 3 s: {} of 16, by 4 s: {}; {times:?}", by(3.0), by(4.0));
     assert!(by(3.0) >= 10, "calm by 3 s: {} of 16 ({times:?})", by(3.0));
 }
+
+#[test]
+fn a_launch_about_a_far_pivot_is_no_faster_than_one_at_its_side() {
+    let mut w = ground();
+    let ball = || Shape::Sphere { radius: 8.0 };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("pelvis", ball(), 10.0, [0.0; 3]),
+            body("head", ball(), 4.0, [0.0, 0.0, 35.0]),
+        ],
+        joints: vec![],
+        problems: vec![],
+    });
+    let pose = [at([0.0, 6000.0, 50.0]), at([0.0, 6000.0, 85.0])];
+    w.add_ragdoll(&start(0x14, &rag, &pose));
+    // A bike's crash, 6000 units from where the pose was left.
+    assert!(w.set_ragdoll_rigid_velocity(
+        0x14,
+        [0.0, 0.0, 50.0],
+        [0.0, -1931.0, 126.0],
+        [3.3, 0.0, 0.0]
+    ));
+    let (speed, _) = w.ragdoll_speed(0x14).unwrap();
+    assert!(speed <= 1936.0 + 3.3 * 150.0, "{speed}");
+}

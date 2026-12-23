@@ -4019,17 +4019,6 @@ pub fn bike_frame_from_rotation(rotation: Quat) -> Quat {
     ))
 }
 
-fn crash_push_dir(throw_vel: Vec3, forward: Vec3) -> Vec3 {
-    let horiz = throw_vel
-        .with_z(0.0)
-        .try_normalize()
-        .or_else(|| forward.with_z(0.0).try_normalize())
-        .unwrap_or(Vec3::X);
-    // Bias upward as well as forward along the throw so overlapping limbs lift
-    // cleanly clear of the seat/tank without pushing into a front impact wall.
-    (horiz * 0.5 + Vec3::Z).normalize()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TipOutcome {
     Clear,
@@ -4439,7 +4428,8 @@ fn crash_mounted(
             pivot: kinematics.pivot.to_array(),
             angvel: kinematics.angvel.to_array(),
             chassis: chassis_id,
-            push_dir: crash_push_dir(kinematics.throw_vel, forward).to_array(),
+            // Straight up: forward of the seat may be the wall that was hit.
+            push_dir: Vec3::Z.to_array(),
             throw_dir: throw_dir.to_array(),
         });
         ride.crash_monitor = chassis_id.map(CrashMonitor::new);

@@ -153,6 +153,8 @@ impl PlayerKnockdown {
 }
 
 struct Down {
+    /// The player's feet as they fell: where they get up if the body ends up in the air.
+    fell_at: [f32; 3],
     /// The view was first person when the player fell.
     was_first: bool,
     /// The view was from outside when the player fell: the third-person view comes back
@@ -202,6 +204,11 @@ enum Phase {
     /// idle once it is seen playing.
     Rising { idle: Option<FormId>, lay: Option<([f32; 3], [f32; 3])>, aligned: bool, frames: u32, since: f32, seen: bool },
 }
+
+/// How far under the body the ground may be for the player to get up there (game units).
+const GETUP_DROP: f32 = 1000.0;
+/// How far down the ground is looked for under where the player fell (game units).
+const FELL_DROP: f32 = 100_000.0;
 
 pub struct PlayerKnockdownPlugin;
 
@@ -385,6 +392,7 @@ fn watch(
         let outside_view = body.is_some() || chase.is_some() || !was_first;
         control.knockdown_cam = outside_view;
         kd.down = Some(Down {
+            fell_at: player.feet,
             was_first: was_first && body.is_some(),
             outside: !was_first,
             outside_view,
@@ -435,7 +443,10 @@ fn watch(
         }
         Phase::Lying => {
             // Its time is over: the ragdoll goes and the get-up clip plays.
-            let lay = d.body.as_ref().and_then(|(_, rig)| pelvis_head(rig, &globals));
+            let mut lay = d
+                .body
+                .as_ref()
+                .and_then(|(_, rig)| pelvis_head(rig, &globals));
             if let Some((root, _)) = d.body.as_ref() {
                 commands.entity(*root).remove::<(PlayerRig, Corpse)>();
                 if let Some(p) = phys.as_deref_mut() {
@@ -449,8 +460,16 @@ fn watch(
                 // Stand on the ground under the pelvis, facing along the body (the clip's
                 // own turn is laid over it once it plays).
                 if let Some(p) = phys.as_deref_mut() {
-                    p.place_player(pelvis, 60.0, 1000.0);
-                    player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
+                    if p.ground_below(pelvis, 60.0, GETUP_DROP).is_some() {
+                        p.place_player(pelvis, 60.0, GETUP_DROP);
+                        player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
+                    } else {
+                        warn!("player knockdown: nothing under the body at ({:.0}, {:.0}, {:.0}): up where the player fell", pelvis[0], pelvis[1], pelvis[2]);
+                        p.place_player(d.fell_at, 60.0, FELL_DROP);
+                        player.feet = p.player.as_ref().map_or(d.fell_at, |c| c.feet);
+                        // Not laid back over a body in the air.
+                        lay = None;
+                    }
                 }
                 let dir = Vec2::new(head[0] - pelvis[0], head[1] - pelvis[1]);
                 if dir.length() > 1.0 {
@@ -639,6 +658,7 @@ mod tests {
         let revive = chase.is_some();
         PlayerKnockdown {
             down: Some(Down {
+                fell_at: [0.0; 3],
                 was_first: true,
                 outside: false,
                 outside_view,
