@@ -631,6 +631,7 @@ pub struct CameraAttachPlugin;
 impl Plugin for CameraAttachPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AttachedCamera>()
+            .add_plugins(crate::view_ease::ViewEasePlugin)
             .configure_sets(
                 PostUpdate,
                 CameraAttachSet

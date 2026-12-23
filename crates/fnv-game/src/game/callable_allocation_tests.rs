@@ -336,6 +336,22 @@ fn code_mod_view_calls_file_the_scripted_view_request() {
     assert_eq!(g.gaps.view_request, None, "a bad argument changes nothing");
 }
 
+/// `SetCameraEase` files the view change's move for the engine, with or without the aim.
+#[test]
+fn a_code_mod_camera_ease_files_the_move() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.7)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ease_request, Some((0.7, false)));
+    assert_eq!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.5), XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ease_request, Some((0.5, true)));
+    g.gaps.ease_request = None;
+    assert!(matches!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.0)]), Some(Err(_))));
+    assert_eq!(g.gaps.ease_request, None, "a bad argument changes nothing");
+}
+
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
 /// and on a co-op guest (whose DisablePlayerControls does nothing).
 #[test]

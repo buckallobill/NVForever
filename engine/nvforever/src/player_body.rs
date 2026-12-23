@@ -110,6 +110,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
 use nvf_play::camera_attach::{AttachedCamera, CameraAttachSet};
+use nvf_play::view_ease::{ViewEase, ViewEaseSet};
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -1401,7 +1402,7 @@ const ARMS_FOLLOW_REACH: f32 = 100.0;
 /// posed on a seat stay on it.
 fn carry_arms_with_camera(
     state: Res<PlayerBody>,
-    attached: Option<Res<AttachedCamera>>,
+    (attached, ease): (Option<Res<AttachedCamera>>, Option<Res<ViewEase>>),
     player: Option<Res<Player>>,
     cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
     mut transforms: Query<&mut Transform>,
@@ -1409,7 +1410,9 @@ fn carry_arms_with_camera(
     mut last: Local<Option<(Transform, bevy::math::Affine3A)>>,
 ) {
     let carried = (|| {
-        let shift = attached?.shift().filter(|_| !state.seat_arms)?;
+        // The attachment's move, then the view change's.
+        let moves = [attached.as_ref().and_then(|a| a.shift()), ease.as_ref().and_then(|e| e.shift())];
+        let shift = moves.into_iter().flatten().reduce(|first, then| then * first).filter(|_| !state.seat_arms)?;
         let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
         let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
         if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
@@ -2772,6 +2775,7 @@ impl Plugin for PlayerBodyPlugin {
                 PostUpdate,
                 carry_arms_with_camera
                     .after(CameraAttachSet)
+                    .after(ViewEaseSet)
                     .after(crate::nif_mirror::MirrorSystems)
                     .before(follow_script_nodes)
                     .before(ride::lock_rendered_seat)
@@ -6289,7 +6293,8 @@ fn drive_body(
             })
             .unwrap_or_else(|| knock.third_person_view(&control))
     } else {
-        knock.third_person_view(&control)
+        // A view change on the move (`view_ease`) is drawn by where the camera is.
+        control.ease_body.unwrap_or_else(|| knock.third_person_view(&control))
     };
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.

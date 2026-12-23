@@ -241,7 +241,8 @@ impl Game<'_> {
     /// NVSE function makes, taken in `nvf_play::control::tell_scripts`). The getter is the
     /// ordinary `IsPC1stPerson`, which reads the view the engine last showed, so a view
     /// asked for this frame reads back from the next. `SetNextHolsterSpeed speed` files how
-    /// fast the player's next holster plays, taken at the same place.
+    /// fast the player's next holster plays, taken at the same place. `SetCameraEase seconds
+    /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`).
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -251,6 +252,15 @@ impl Game<'_> {
                     Some(_) => return Some(Err("ToggleFirstPerson takes 0 or 1".to_string())),
                 };
                 self.gaps.view_request = Some(first);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setcameraease" => {
+                let seconds = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n > 0.0 => *n as f32,
+                    _ => return Some(Err("SetCameraEase takes seconds above 0".to_string())),
+                };
+                let keep_aim = matches!(args.get(1), Some(XVal::Num(n)) if *n != 0.0);
+                self.gaps.ease_request = Some((seconds, keep_aim));
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setnextholsterspeed" => {
