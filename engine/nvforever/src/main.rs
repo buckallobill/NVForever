@@ -57,6 +57,7 @@ mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
 mod native_crash_unix;
+mod camera_anchor;
 mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
@@ -3061,6 +3062,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::codemods::host_active),
     )
     .add_plugins(register_codemod_asset_consumers)
+    .add_plugins(nvf_play::camera_attach::CameraAttachPlugin)
+    .add_systems(PostUpdate, camera_anchor::resolve.before(nvf_play::camera_attach::CameraAttachSet))
     .add_systems(
         PostUpdate,
         (

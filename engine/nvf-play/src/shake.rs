@@ -84,7 +84,7 @@ pub fn felt_radius(e: &ExplosionFx, combat: Option<&fnv_combat::CombatForms>, fx
 
 /// The shakes under way: strength (0 to 1), seconds left, their whole length.
 #[derive(Resource, Default)]
-struct Shakes(Vec<(f32, f32, f32)>);
+pub(crate) struct Shakes(Vec<(f32, f32, f32)>);
 
 /// The shake's strength now (0 to 1 for one full shake; more when several add up).
 fn strength(shakes: &[(f32, f32, f32)]) -> f32 {
@@ -98,7 +98,7 @@ pub fn turn(amount: f32, t: f32) -> (f32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shake(
+pub(crate) fn shake(
     time: Res<Time>,
     state: Res<State<crate::PlayState>>,
     scale: Res<ShakeScale>,
