@@ -13,7 +13,9 @@ use nvf_play::space;
 
 use crate::codemod_anim_ik::AnimIkRuntime;
 use crate::codemod_vehicles::{chassis_frame, CodemodVehiclesRenderState};
+use crate::death_cam::DeathCam;
 use crate::limbs::ActorRig;
+use crate::player_knockdown::PlayerKnockdown;
 
 type Nodes<'w, 's> = Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>;
 
@@ -133,10 +135,18 @@ pub(crate) fn resolve(
     p4b: Option<Res<Phase4bBridge>>,
     ride: Option<Res<RideToggle>>,
     rigs: Option<Res<AnimIkRuntime>>,
+    knockdown: Option<Res<PlayerKnockdown>>,
+    death: Option<Res<DeathCam>>,
     actors: Query<(Entity, &ActorRig)>,
     nodes: Nodes,
 ) {
-    let Some(anchor) = attached.spec().map(|s| s.anchor.clone()) else {
+    // The engine's own knockdown and death views keep the camera.
+    let engine_view = knockdown.is_some_and(|k| k.active()) || death.is_some_and(|d| d.down());
+    let Some(anchor) = attached
+        .spec()
+        .filter(|_| !engine_view)
+        .map(|s| s.anchor.clone())
+    else {
         attached.anchor = None;
         return;
     };

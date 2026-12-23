@@ -217,6 +217,8 @@ pub struct AttachedCamera {
     /// The camera as the player's own placement left it, and as the other cameras did.
     base: Option<(Vec3, Quat)>,
     taken: Option<(Vec3, Quat)>,
+    /// Where the shake left it.
+    shaken: Option<Vec3>,
     shift: Option<Affine3A>,
 }
 
@@ -333,6 +335,7 @@ fn note_base(mut attached: ResMut<AttachedCamera>, cameras: Query<&Transform, Wi
         .map(|t| (t.translation, t.rotation));
     attached.base = now;
     attached.taken = None;
+    attached.shaken = None;
 }
 
 /// The camera once the other cameras (free, scripted, photo, conversation) have had it, and the
@@ -363,6 +366,19 @@ fn note_taken(
     }
 }
 
+/// Where the camera stands after the shake: whatever moves it later in the frame is another
+/// camera (a table game's, a staged scene's).
+fn note_shaken(
+    mut attached: ResMut<AttachedCamera>,
+    cameras: Query<&Transform, With<PlayerCamera>>,
+) {
+    let now = attached
+        .spec()
+        .and(cameras.single().ok())
+        .map(|t| t.translation);
+    attached.shaken = now;
+}
+
 /// Put the camera on its anchor.
 fn place(
     time: Res<Time>,
@@ -376,6 +392,7 @@ fn place(
     attached.shift = None;
     let was = std::mem::take(&mut attached.attached);
     let (base, taken) = (attached.base.take(), attached.taken.take());
+    let shaken = attached.shaken.take();
     let Ok(mut camera) = cameras.single_mut() else {
         return;
     };
@@ -406,7 +423,8 @@ fn place(
     };
     // Resting: a conversation, the Pip-Boy where asked, or another camera has this frame.
     let talking = state.is_some_and(|s| *s.get() == PlayState::Dialogue);
-    let taken_over = matches!((base, taken), (Some(a), Some(b)) if a != b);
+    let taken_over = matches!((base, taken), (Some(a), Some(b)) if a != b)
+        || shaken.is_some_and(|at| at != camera.translation);
     if talking || taken_over || (spec.rests_under_pipboy && attached.full_pipboy) {
         attached.following = None;
         return;
@@ -503,6 +521,8 @@ impl Plugin for CameraAttachPlugin {
             .configure_sets(
                 PostUpdate,
                 CameraAttachSet
+                    // The kill cam places its own view after, and keeps it.
+                    .before(crate::kill_cam::KillCamPlace)
                     .before(bevy::transform::TransformSystems::Propagate)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
@@ -529,6 +549,12 @@ impl Plugin for CameraAttachPlugin {
                         .after(crate::photo_mode::place),
                 )
                     .before(crate::shake::shake)
+                    .in_set(PlaySet::Physics),
+            )
+            .add_systems(
+                Update,
+                note_shaken
+                    .after(crate::shake::shake)
                     .in_set(PlaySet::Physics),
             )
             .add_systems(PostUpdate, place.in_set(CameraAttachSet));
@@ -731,6 +757,16 @@ mod tests {
         world.resource_mut::<AttachedCamera>().full_pipboy = false;
         frame(&mut world, 0.016);
         assert!(world.resource::<AttachedCamera>().is_attached());
+        // One that writes after the shake keeps its view too.
+        world
+            .run_system_once(note_shaken)
+            .expect("note_shaken runs");
+        world.get_mut::<Transform>(camera).unwrap().translation = Vec3::splat(4.0);
+        frame(&mut world, 0.016);
+        assert_eq!(
+            world.get::<Transform>(camera).unwrap().translation,
+            Vec3::splat(4.0)
+        );
     }
 
     #[test]
