@@ -4,8 +4,8 @@
 //! the engine draws there. Between them the hips follow their keys, the back bends to bring the
 //! head to its keys, and the arms and legs reach theirs at their own length. Everything is a
 //! function of the time asked for: no state, no step rate.
-use bevy::prelude::{Quat, Transform, Vec3};
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+use bevy::prelude::{Mat3, Quat, Transform, Vec3};
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{BodyKey, SeatAnchor, SeatKey, SeatMotion, SeatPart};
 
 /// Bone indices of a body whose bone 0 is its root. Parents come before their children.
 #[derive(Clone, Debug, Default)]
@@ -135,6 +135,38 @@ fn heading(motion: &SeatMotion, t: f32) -> f32 {
     if points.first().is_none_or(|p| p.0 > 1e-4) { points.insert(0, (0.0, Vec3::ZERO)); }
     if points.last().is_none_or(|p| p.0 < motion.duration - 1e-4) { points.push((motion.duration, Vec3::ZERO)); }
     curve(&points, t).x
+}
+
+/// Which way a body faces and its back goes up, as a turn from facing forward upright.
+fn facing(front: Vec3, up: Vec3) -> Quat {
+    let up = up.normalize_or(Vec3::Z);
+    let right = front.cross(up).normalize_or(up.any_orthonormal_vector());
+    Quat::from_mat3(&Mat3::from_cols(right, up.cross(right), up))
+}
+
+/// The hips' own turn while a body stands facing forward: what [`facing`] leaves out.
+fn hips_rest(limbs: &Limbs, standing: &Body) -> Quat {
+    let hips = standing.world[limbs.pelvis].rotation;
+    let [Some(l), Some(r)] = limbs.legs else { return hips };
+    let across = standing.world[r[0]].translation - standing.world[l[0]].translation;
+    facing(Vec3::Z.cross(across), Vec3::Z).inverse() * hips
+}
+
+/// The hips' turn `t` seconds in, from `from` to `to` through `body`.
+fn lying(body: &[BodyKey], rest: Quat, frame: Quat, from: Quat, to: Quat, duration: f32, t: f32) -> Quat {
+    let turns = std::iter::once((0.0, from))
+        .chain(body.iter().map(|k| (k.time, frame * facing(Vec3::from_array(k.front), Vec3::from_array(k.up)) * rest)))
+        .chain(std::iter::once((duration, to)));
+    let (mut axes, mut reals) = (Vec::with_capacity(body.len() + 2), Vec::with_capacity(body.len() + 2));
+    let mut last = from;
+    for (time, q) in turns {
+        // The short way from each to the next.
+        last = if last.dot(q) < 0.0 { -q } else { q };
+        axes.push((time, last.xyz()));
+        reals.push((time, Vec3::X * last.w));
+    }
+    let v = curve(&axes, t);
+    Quat::from_xyzw(v.x, v.y, v.z, curve(&reals, t).x).normalize()
 }
 
 struct Track {
@@ -294,10 +326,20 @@ pub(crate) struct Start {
     pub open: f32,
 }
 
-/// The pose `t` seconds into `motion`, between `stand` and `sit` (bone transforms, the root's in
-/// the space of `place`).
+/// [`pose_by`] with the hips turned straight from the one pose to the other.
+#[cfg(test)]
 pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
     start: Start, place: &Place, t: f32) -> Posed
+{
+    pose_by(limbs, stand, sit, motion, &[], start, place, t)
+}
+
+/// The pose `t` seconds into `motion`, between `stand` and `sit` (bone transforms, the root's in
+/// the space of `place`). `turns` says how the hips lie on the way, where a body does not stay
+/// upright along the vehicle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pose_by(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion: &SeatMotion,
+    turns: &[BodyKey], start: Start, place: &Place, t: f32) -> Posed
 {
     let Start { entering, open } = start;
     let t = t.clamp(0.0, motion.duration);
@@ -313,8 +355,14 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
     // poses hold in different bones would add up to the long way round.
     let hips = |b: &Body| b.world[limbs.pelvis].rotation;
     let above = locals[0].rotation.inverse() * hips(&body(limbs, &locals));
-    locals[0].rotation = (hips(&standing).slerp(hips(&seated), toward) * above.inverse()).normalize();
-    let further = |share: f32| Quat::from_axis_angle(place.frame * Vec3::Z, (heading(motion, t) * share).to_radians());
+    let rest = hips_rest(limbs, &standing);
+    let turned = if turns.is_empty() { hips(&standing).slerp(hips(&seated), toward) } else {
+        let (from, to) = if entering { (&standing, &seated) } else { (&seated, &standing) };
+        lying(turns, rest, place.frame, hips(from), hips(to), motion.duration, t)
+    };
+    locals[0].rotation = (turned * above.inverse()).normalize();
+    let heading = if turns.is_empty() { heading(motion, t) } else { 0.0 };
+    let further = |share: f32| Quat::from_axis_angle(place.frame * Vec3::Z, (heading * share).to_radians());
     locals[0].rotation = (further(1.0) * locals[0].rotation).normalize();
     let mut posed = body(limbs, &locals);
     // `own` is where the part is now, and for the hips the straight way to the other pose.
@@ -358,8 +406,8 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         }
         off[0] = posed.world[head].translation.distance(goal.at);
     }
-    // The way the hips face.
-    let up = place.frame * Vec3::Z;
+    // The way the hips face. A body that lies down has its own up.
+    let up = if turns.is_empty() { place.frame * Vec3::Z } else { turned * rest.inverse() * Vec3::Z };
     let forward = match limbs.legs {
         [Some(l), Some(r)] => up.cross(posed.world[r[0]].translation - posed.world[l[0]].translation).normalize_or(place.frame * Vec3::Y),
         _ => place.frame * Vec3::Y,
@@ -369,8 +417,10 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part, &posed)) else { continue };
         let bend = knee(forward, up, out(n), goal.at - posed.world[leg[0]].translation);
         off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, bend, natural);
-        let want = further(goal.turned) * stood.slerp(sat, goal.seated);
         let now = posed.world[leg[2]].rotation;
+        let want = if turns.is_empty() { further(goal.turned) * stood.slerp(sat, goal.seated) }
+            // The seat's sole is no guide for a foot under a lying body: it stays as the shin has it.
+            else { stood.slerp(now, goal.seated) };
         turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
     }
     for (n, part) in [SeatPart::LeftHand, SeatPart::RightHand].into_iter().enumerate() {
@@ -451,6 +501,48 @@ pub(crate) mod tests {
                 }
                 assert!((total - 84.0).abs() < 1.0, "split {split}, entering {entering}: turned {total} degrees");
             }
+        }
+    }
+
+    #[test]
+    fn a_body_hanging_upside_down_crawls_out_and_stands_up() {
+        let (limbs, stand) = person();
+        // The car lies on its roof: its up is the ground's down.
+        let frame = Quat::from_rotation_y(std::f32::consts::PI);
+        let mut sit = sitting(&limbs, &stand);
+        sit[0] = Transform { translation: Vec3::new(30.0, 0.0, 110.0), rotation: frame, scale: Vec3::ONE };
+        let turn = |time: f32, front: [f32; 3], up: [f32; 3]| BodyKey { time, front, up };
+        // On hands and knees, head out to the car's right (the ground's left).
+        let turns = [turn(0.8, [0.7, 0.7, 0.0], [0.0, 0.7, 0.7]), turn(1.2, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), turn(2.0, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])];
+        let motion = SeatMotion { duration: 3.0, keys: Vec::new() };
+        let door = |p: Vec3, _: f32| p;
+        let place = Place { origin: Vec3::Z * 100.0, frame, door: &door };
+        let at = |t: f32| pose_by(&limbs, &stand, &sit, &motion, &turns, Start { entering: false, open: 0.0 }, &place, t);
+        let world = |t: f32| body(&limbs, &at(t).locals).world;
+        let up = |w: &[Transform]| (w[limbs.back[2]].translation - w[limbs.pelvis].translation).normalize();
+        assert!(up(&world(0.0)).z < -0.99, "starts as it hangs");
+        assert!(up(&world(1.6)).dot(Vec3::NEG_X) > 0.95, "lies with its head outward: {}", up(&world(1.6)));
+        assert!(up(&world(3.0)).z > 0.99, "ends on its feet");
+        let real = body(&limbs, &sit).world;
+        for (a, b) in world(0.0).iter().zip(&real) {
+            assert!(a.translation.distance(b.translation) < 0.01 && a.rotation.angle_between(b.rotation) < 0.01);
+        }
+        let own = lengths(&limbs, &stand);
+        let mut last: Option<(f32, Vec<Transform>)> = None;
+        // Uneven frames: no jump, no stretch, and the same pose whatever came before.
+        let mut t = 0.0_f32;
+        for i in 0.. {
+            let now = world(t);
+            for (a, b) in lengths(&limbs, &at(t).locals).iter().zip(&own) { assert!((a - b).abs() < 0.05, "{t}: {a} for {b}"); }
+            if let Some((was, before)) = &last {
+                for (a, b) in now.iter().zip(before) {
+                    let speed = a.translation.distance(b.translation) / (t - was);
+                    assert!(speed < 700.0, "{t}: {speed} units a second");
+                }
+            }
+            last = Some((t, now));
+            if t >= 3.0 { break; }
+            t = (t + [0.007, 0.016, 0.033][i % 3]).min(3.0);
         }
     }
 

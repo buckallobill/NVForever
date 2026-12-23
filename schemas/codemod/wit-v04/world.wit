@@ -869,6 +869,20 @@ interface vehicle-motion {
     // drawn frame with the limbs at their own lengths. A part without keys goes from one pose to
     // the other. `none` gives the seat its built-in motion back. Moves no body and no seat.
     set-seat-motion: func(handle: owned-handle, seat: u8, entering: bool, motion: option<seat-motion>) -> result<_, error>;
+
+    // How the hips lie `time` seconds into a way out: which way they face, and which way the back
+    // goes up from them. Directions along the vehicle's right, forward and up, of any length.
+    record body-key { time: f32, front: vec3, up: vec3 }
+    // A place to stand after leaving a seat (from the vehicle's origin, right, forward, up) and
+    // the way there. With `through` set, nothing solid may stand between that point and `pos`.
+    // `body` turns a body that does not go upright from the seat to its feet; its `turn` keys
+    // then only mix the two poses. `door` is the seat whose door it goes through, where not its
+    // own. A `door` key at the very end leaves that door open until the exits are taken back.
+    record seat-exit { pos: vec3, through: option<vec3>, motion: option<seat-motion>, body: list<body-key>, door: option<u8> }
+    // Where bodies get out of this seat of a declared vehicle, in the order tried: the first with
+    // ground and room is taken, and its motion is drawn. Set it on every side. An empty list
+    // gives the seat its own `exit-offset` and way out back.
+    set-seat-exits: func(handle: owned-handle, seat: u8, exits: list<seat-exit>) -> result<_, error>;
 }
 
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.

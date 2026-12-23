@@ -4,7 +4,7 @@
 //! Track the final rendered skeleton, including procedural overrides, in game space.
 use super::*;
 use bevy::math::Affine3A;
-use nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatMotion;
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{BodyKey, SeatExit, SeatMotion};
 use std::sync::Arc;
 
 mod keyed;
@@ -110,6 +110,8 @@ pub(super) struct Frame {
     vehicles: HashMap<u32, Vehicle>,
     /// A mod's own way into (`true`) or out of a seat.
     keyed: HashMap<(Seat, bool), Arc<SeatMotion>>,
+    /// A mod's own places to get out of a seat, and the ways there.
+    exits: HashMap<Seat, Arc<Vec<SeatExit>>>,
     /// How often a mod has put a seat somewhere else.
     moves: HashMap<Seat, u32>,
     pub(super) cancel: BTreeMap<u8, (u32, u8)>,
@@ -119,6 +121,7 @@ impl Frame {
     pub(super) fn collect(&mut self, live: &[LiveVehicleInfo], render: Option<&CodemodVehiclesRenderState>) {
         self.vehicles.clear();
         self.keyed.clear();
+        self.exits.clear();
         self.moves.clear();
         for v in live {
             let root = match v.kind {
@@ -134,6 +137,9 @@ impl Frame {
             });
             for (&(seat, entering), motion) in v.motions.iter() {
                 self.keyed.insert(((v.vehicle_id, usize::from(seat)), entering), motion.clone());
+            }
+            for (&seat, exits) in v.exits.iter() {
+                self.exits.insert((v.vehicle_id, usize::from(seat)), exits.clone());
             }
             for (&seat, &count) in v.moves.iter() {
                 self.moves.insert((v.vehicle_id, usize::from(seat)), count);
@@ -161,6 +167,44 @@ struct Travel {
     settling: bool,
     /// How far open the door stays once a turned-back body is in its seat.
     rest: f32,
+    /// Which of the seat's own exits, as they were on leaving, the body takes, and whether it
+    /// was seen there.
+    out: Option<(Arc<Vec<SeatExit>>, usize, bool)>,
+}
+
+/// The exit whose place `body` is at, across the ground.
+fn exit_at(v: Vehicle, exits: &[SeatExit], body: Vec3) -> Option<usize> {
+    let away = |e: &SeatExit| {
+        let d = body - (v.origin + v.frame * Vec3::from_array(e.pos));
+        d.truncate().length()
+    };
+    exits.iter().map(away).enumerate().min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|(_, d)| *d < EXIT_NEAR).map(|(i, _)| i)
+}
+
+/// A body this near an exit went there.
+const EXIT_NEAR: f32 = 0.8 * UNITS_PER_M;
+/// Another player's body may show in its new place a little after it left the seat: until then
+/// (seconds) the exit may still change. All of a seat's ways out begin alike for that long.
+const EXIT_LATE: f32 = 0.2;
+
+impl Travel {
+    /// The way out a mod gave the exit taken.
+    fn way_out(&self) -> Option<(&SeatMotion, &[BodyKey])> {
+        let (exits, at, _) = self.out.as_ref()?;
+        let exit = exits.get(*at)?;
+        Some((exit.motion.as_ref()?, &exit.body))
+    }
+
+    /// No exit was free, so the body stands at one of the usual places: none of the ways fits.
+    fn elsewhere(&self) -> bool {
+        self.elapsed >= EXIT_LATE && self.out.as_ref().is_some_and(|(.., seen)| !seen)
+    }
+
+    fn door(&self) -> Option<Seat> {
+        let (exits, at, _) = self.out.as_ref()?;
+        Some((self.seat.0, usize::from(exits.get(*at)?.door?)))
+    }
 }
 
 /// The two forms, the number and the two flags that mark one impact.
@@ -181,6 +225,8 @@ pub(crate) struct History {
     riders: HashMap<u8, Rider>,
     original: Vec<(Entity, Transform)>,
     panels: HashMap<Entity, f32>,
+    /// Doors a way out left open, and the seat it was: open for as long as that seat has exits.
+    left: HashMap<Entity, (PanelOpen, f32, Seat)>,
 }
 
 // Never feed a visual interpolation back into an animator, a sleeping part or physics.
@@ -386,7 +432,7 @@ fn panel_space(root: Entity, panel: Entity, transforms: &Query<&mut Transform>, 
 /// [`blend`] by a mod's keys. `None` leaves this body to the built-in motion.
 #[allow(clippy::too_many_arguments)]
 fn follow(
-    travel: &Travel, motion: &SeatMotion, pose: &mut Pose, v: Vehicle, r: Route,
+    travel: &Travel, motion: &SeatMotion, turns: &[BodyKey], pose: &mut Pose, v: Vehicle, r: Route,
     bone: &dyn Fn(&str) -> Option<Entity>,
     parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, history: &mut History,
 ) -> Option<f32> {
@@ -409,7 +455,7 @@ fn follow(
     let foot = if travel.entering { travel.from.hip } else { pose.hip };
     let other = (v.ride && (v.frame.inverse() * (foot - v.origin)).x > 0.0).then(|| keyed::mirrored(motion));
     let motion = other.as_ref().unwrap_or(motion);
-    let posed = keyed::pose(&limbs, stand, sit, motion,
+    let posed = keyed::pose_by(&limbs, stand, sit, motion, turns,
         keyed::Start { entering: travel.entering, open: travel.start_open }, &place, travel.elapsed);
     if trace() {
         let at = keyed::body(&limbs, &posed.locals).world;
@@ -451,9 +497,10 @@ pub(crate) fn draw(
     ragdolled: Query<(), With<crate::ragdoll::Corpse>>,
 ) {
     let cancelled = std::mem::take(&mut state.motion.cancel);
-    if profiles.is_empty() && state.motion.keyed.is_empty() {
+    if profiles.is_empty() && state.motion.keyed.is_empty() && state.motion.exits.is_empty() {
         history.riders.clear();
         history.panels.clear();
+        history.left.clear();
         return;
     }
     // Guest snapshots can lead the rendered chassis. Use its drawn origin just
@@ -469,7 +516,7 @@ pub(crate) fn draw(
         let v = *state.motion.vehicles.get(&seat.0)?;
         let keyed = keyed_for(seat, entering);
         let mut route = profiles.get(v.root).ok().and_then(|p| p.0.get(&seat.1).copied())
-            .or_else(|| keyed.map(|_| Route::KEYED))?;
+            .or_else(|| (keyed.is_some() || !entering && state.motion.exits.contains_key(&seat)).then_some(Route::KEYED))?;
         if let Some(m) = keyed {
             if entering { route.enter = m.duration } else { route.leave = m.duration }
         }
@@ -515,7 +562,7 @@ pub(crate) fn draw(
                         let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: true,
-                            elapsed: 0.0, start_open, settling: false, rest: resting(key),
+                            elapsed: 0.0, start_open, settling: false, rest: resting(key), out: None,
                         });
                     }
                 }
@@ -526,10 +573,11 @@ pub(crate) fn draw(
                         travel = Some(Travel {
                             seat: key, vehicle, from: old.pose.clone(), entering: seat.is_some(),
                             elapsed: 0.0, start_open, rest: if seat.is_some() { resting(key) } else { 0.0 },
+                            out: if seat.is_some() { None } else { state.motion.exits.get(&key).map(|e| (e.clone(), 0, false)) },
                             // Only a body still on its way turns back; a door left
                             // swinging shut after it does not stop the next move.
                             settling: old.travel.as_ref().is_some_and(|t| t.settling || t.entering
-                                || lookup(t.seat, false).is_some_and(|(_, r)| t.elapsed < r.leave)),
+                                || lookup(t.seat, false).is_some_and(|(_, r)| t.elapsed < t.way_out().map_or(r.leave, |m| m.0.duration))),
                         });
                     }
                 }
@@ -537,7 +585,18 @@ pub(crate) fn draw(
             let hit = hp.zip(old.hp).is_some_and(|(now, was)| now < was)
                 || (impact.is_some() && impact != old.impact);
             if let Some(mut active) = travel.take() {
-                if let Some((v, r)) = lookup(active.seat, active.entering) {
+                if let Some((v, mut r)) = lookup(active.seat, active.entering) {
+                    let choosing = active.out.is_some() && active.elapsed < EXIT_LATE;
+                    if let Some((exits, at, seen)) = active.out.as_mut().filter(|_| choosing) {
+                        if let Some(i) = exit_at(v, exits, pose.hip) { (*at, *seen) = (i, true); }
+                    }
+                    if let Some((m, _)) = active.way_out() { r.leave = m.duration; }
+                    if let Some((_, other)) = active.door().and_then(|s| lookup(s, false)) {
+                        (r.panel, r.open) = (other.panel, other.open);
+                    }
+                    if choosing {
+                        active.start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
+                    }
                     let vehicle = active.seat.0;
                     // Once out, the body is free: only the door is still waiting.
                     let arrived = !active.entering && active.elapsed >= r.leave;
@@ -563,9 +622,15 @@ pub(crate) fn draw(
                         active.elapsed = 0.0;
                         active.from = old.pose.clone();
                         active.start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
+                    } else if !active.settling && active.elsewhere() {
+                        active.settling = true;
+                        active.elapsed = 0.0;
+                        active.from = old.pose.clone();
                     }
                     {
-                        let keyed = keyed_for(active.seat, active.entering).filter(|_| !active.settling);
+                        let keyed = active.way_out()
+                            .or_else(|| keyed_for(active.seat, active.entering).map(|m| (&**m, &[][..])))
+                            .filter(|_| !active.settling);
                         let bone = |name: &str| if peer == local {
                             crate::player_body::ride::third_bone(body.as_deref()?, name)
                         } else {
@@ -582,8 +647,8 @@ pub(crate) fn draw(
                         {
                             active.elapsed = active.elapsed.min(r.leave);
                         }
-                        let followed = keyed.and_then(|m|
-                            follow(&active, m, &mut pose, v, r, &bone, &parents, &mut transforms, &mut history));
+                        let followed = keyed.and_then(|(m, turns)|
+                            follow(&active, m, turns, &mut pose, v, r, &bone, &parents, &mut transforms, &mut history));
                         let by_keys = followed.is_some();
                         let amount = followed.unwrap_or_else(||
                             blend(&active, &mut pose, hip, v, r, &parents, &mut transforms, &mut history));
@@ -596,6 +661,9 @@ pub(crate) fn draw(
                             else { r.leave + SHUT_AFTER };
                         if before < duration {
                             travel = Some(active);
+                        } else if let (Some(e), Some((m, _))) = (r.panel.filter(|_| !active.settling), active.way_out()) {
+                            let open = keyed::resting(m);
+                            if open > 0.0 { history.left.insert(e, (r.open, open, active.seat)); }
                         }
                     }
                 }
@@ -611,6 +679,14 @@ pub(crate) fn draw(
         }
         history.riders.insert(peer, Rider { pose, seat, hp, impact, travel, moves });
     }
+    let shut = time.delta_secs() / SHUT_AFTER;
+    history.left.retain(|&e, (open, amount, seat)| {
+        if !state.motion.exits.contains_key(seat) { *amount -= shut; }
+        if *amount <= 0.0 || !transforms.contains(e) { return false; }
+        let slot = panels.entry(e).or_insert((*open, 0.0));
+        slot.1 = slot.1.max(*amount);
+        true
+    });
     history.panels.clear();
     for (entity, (open, amount)) in panels {
         if let Ok(mut t) = transforms.get_mut(entity) {
@@ -704,6 +780,41 @@ mod tests {
         let shut = door_open(false, 0.6 + SHUT_AFTER, 0.6, 0.3, 0.0);
         assert!(shut.abs() < 1e-6, "{shut}");
         assert_eq!(door_open(true, 0.8, 0.8, 0.3, 0.0), 0.0);
+    }
+
+    #[test]
+    fn the_exit_taken_is_the_one_the_body_is_at() {
+        // On its left side, on a slope.
+        let v = Vehicle {
+            origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1) * Quat::from_rotation_y(-1.4),
+            root: Entity::PLACEHOLDER, speed: 0.0, ride: false,
+        };
+        let exit = |pos: [f32; 3]| SeatExit { pos, through: None, motion: None, body: Vec::new(), door: None };
+        let exits = [exit([-60.0, 0.0, 160.0]), exit([-60.0, 0.0, -70.0]), exit([-60.0, 260.0, 40.0])];
+        for (i, e) in exits.iter().enumerate() {
+            let hips = v.origin + v.frame * Vec3::from_array(e.pos) + Vec3::new(9.0, -6.0, 67.0);
+            assert_eq!(exit_at(v, &exits, hips), Some(i));
+        }
+        assert_eq!(exit_at(v, &exits, v.origin), None, "still in the seat");
+    }
+
+    #[test]
+    fn a_body_put_at_a_usual_place_takes_none_of_the_ways() {
+        let v = Vehicle { origin: Vec3::ZERO, frame: Quat::IDENTITY, root: Entity::PLACEHOLDER, speed: 0.0, ride: false };
+        let exits = Arc::new(vec![SeatExit { pos: [90.0, 0.0, 0.0], through: None, motion: None, body: Vec::new(), door: None }]);
+        let from = Pose { root: Entity::PLACEHOLDER, hip: Vec3::ZERO, joints: Vec::new(), thighs: [None; 2] };
+        let mut t = Travel {
+            seat: (1, 0), vehicle: v, from, entering: false, elapsed: 0.0, start_open: 0.0, settling: false, rest: 0.0,
+            out: Some((exits.clone(), 0, false)),
+        };
+        assert_eq!(exit_at(v, &exits, Vec3::new(0.0, -140.0, 60.0)), None);
+        assert!(!t.elsewhere(), "it may still show late");
+        t.elapsed = EXIT_LATE;
+        assert!(t.elsewhere());
+        t.out = Some((exits, 0, true));
+        assert!(!t.elsewhere());
+        t.out = None;
+        assert!(!t.elsewhere(), "a seat with no exits of its own keeps its way out");
     }
 
     #[test]

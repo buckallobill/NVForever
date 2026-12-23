@@ -863,6 +863,18 @@ type SeatMotion = {
     } },
 }
 
+-- A place to stand after leaving a seat, x, y, z from the vehicle's origin, and the way there.
+type SeatExit = {
+    pos: Vec3,
+    -- Nothing solid may stand between this point and pos.
+    through: Vec3?,
+    motion: SeatMotion?,
+    -- Which way the hips face and the back goes up from them, along the vehicle.
+    body: { { time: number, front: Vec3, up: Vec3 } }?,
+    -- The seat whose door it goes through, where not its own.
+    door: number?,
+}
+
 declare vehicles: {
     local_seat: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_passenger_pose: ((handle: OwnedHandle, seat: number, offset: Vec3, yaw_node: string) -> (Vec3?, HostError?))?,
@@ -871,6 +883,9 @@ declare vehicles: {
     -- hips, head, hands and feet, worked out for each drawn frame. x, y, z are right, forward and
     -- up of the vehicle; for "turn" and "door" x is the fraction, and turn's y degrees further left on the way. No motion: the built-in one.
     set_seat_motion: ((handle: OwnedHandle, seat: number, entering: boolean, motion: SeatMotion?) -> (boolean?, HostError?))?,
+    -- API 0.4. Up to 8 places to get out of a seat, tried in order: the first with ground and room
+    -- is taken and its motion drawn. Set it on every side. No list: the seat's own exit_offset.
+    set_seat_exits: ((handle: OwnedHandle, seat: number, exits: { SeatExit }?) -> (boolean?, HostError?))?,
     -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
     -- while "pressed": unread for half a second, or pressed again, it mounts as usual.
     hold_use: ((handle: OwnedHandle, hold: boolean) -> (boolean?, HostError?))?,

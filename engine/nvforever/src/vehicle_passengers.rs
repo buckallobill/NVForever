@@ -27,7 +27,7 @@ use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEATS};
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatRole, VehicleControls};
 use nvf_play::codemod_p2d::{
-    find_safe_dismount_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
+    find_safe_dismount_spot, find_seat_exit_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
 };
 use nvf_play::codemod_ride::{
     bike_frame_from_rotation, bike_rotation_from_frame, pillion_world_pos_bevy, wheel_pose, RideMesh, RidePose, RideToggle,
@@ -487,6 +487,7 @@ struct LiveVehicleInfo {
     velocity: [f32; 3],
     seats: Vec<LiveSeatInfo>,
     motions: nvf_play::codemod_p2d::SeatMotions,
+    exits: nvf_play::codemod_p2d::SeatExits,
     moves: nvf_play::codemod_p2d::SeatMoves,
 }
 
@@ -1192,6 +1193,7 @@ fn collect_live_vehicles(
                 velocity: snap.linear_vel,
                 seats,
                 motions: snap.seat_motions,
+                exits: snap.seat_exits,
                 moves: snap.seat_moves,
             });
         }
@@ -1289,6 +1291,7 @@ fn collect_live_vehicles(
             motions: world_p.bridge2d.as_deref()
                 .and_then(|b| Some(b.ride_motions(world_p.handle_tokens.get(root).ok()?.0)))
                 .unwrap_or_default(),
+            exits: Default::default(),
             moves: Default::default(),
         });
     }
@@ -2380,7 +2383,8 @@ fn handle_guest_coop_sync(
             if let (Some(phys), Some(player)) =
                 (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
             {
-                let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit);
+                let exits = v.exits.get(&(prev_sidx as u8)).map(|e| e.as_slice());
+                let spot = find_seat_exit_spot(phys, v.pos_game, v.rot_game, exit, exits);
                 place_dismounted_player(phys, player, spot);
             }
         }
@@ -2527,7 +2531,8 @@ fn drive_companions(
                         .map(|s| s.door_world_game)
                         .unwrap_or(v.pos_game);
                     let spot = if let Some(phys) = world_p.phys.as_deref_mut() {
-                        let safe = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, exit_offset);
+                        let exits = v.exits.get(&(sidx as u8)).map(|e| e.as_slice());
+                        let safe = find_seat_exit_spot(phys, v.pos_game, v.rot_game, exit_offset, exits);
                         // Prefer door marker's horizontal position if safe spot fell back cleanly.
                         let _ = raw_door;
                         safe

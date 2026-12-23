@@ -1796,6 +1796,30 @@ impl dust::Host for Data {
     }
 }
 
+fn seat_motion(m: vehicle_motion::SeatMotion) -> crate::phase2d::SeatMotion {
+    use crate::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+    use vehicle_motion::{SeatAnchor as A, SeatPart as P};
+    SeatMotion {
+        duration: m.duration,
+        keys: m.keys.into_iter().map(|k| SeatKey {
+            part: match k.part {
+                P::Hips => SeatPart::Hips, P::Head => SeatPart::Head,
+                P::LeftHand => SeatPart::LeftHand, P::RightHand => SeatPart::RightHand,
+                P::LeftFoot => SeatPart::LeftFoot, P::RightFoot => SeatPart::RightFoot,
+                P::Turn => SeatPart::Turn, P::Door => SeatPart::Door,
+            },
+            time: k.time,
+            anchor: match k.anchor {
+                A::Standing => SeatAnchor::Standing, A::Seated => SeatAnchor::Seated,
+                A::Vehicle => SeatAnchor::Vehicle, A::Door => SeatAnchor::Door,
+                A::Body => SeatAnchor::Body,
+            },
+            pos: from_vec3(k.pos),
+            lift: k.lift,
+        }).collect(),
+    }
+}
+
 impl vehicle_motion::Host for Data {
     fn define_tracked(&mut self, spec: super::v02::vehicles::VehicleSpec) -> Result<(), types::Error> {
         self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
@@ -1835,38 +1859,43 @@ impl vehicle_motion::Host for Data {
     fn set_seat_motion(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: u8, entering: bool,
         motion: Option<vehicle_motion::SeatMotion>) -> Result<(), types::Error>
     {
-        use crate::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
-        use vehicle_motion::{SeatAnchor as A, SeatPart as P};
         self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
         let (token, seats) = if HandleKind::from(handle.kind) == HandleKind::Vehicle {
             (self.check_handle(handle, HandleKind::Vehicle)?, 8)
         } else {
             (self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?, 2)
         };
-        let motion = motion.map(|m| SeatMotion {
-            duration: m.duration,
-            keys: m.keys.into_iter().map(|k| SeatKey {
-                part: match k.part {
-                    P::Hips => SeatPart::Hips, P::Head => SeatPart::Head,
-                    P::LeftHand => SeatPart::LeftHand, P::RightHand => SeatPart::RightHand,
-                    P::LeftFoot => SeatPart::LeftFoot, P::RightFoot => SeatPart::RightFoot,
-                    P::Turn => SeatPart::Turn, P::Door => SeatPart::Door,
-                },
-                time: k.time,
-                anchor: match k.anchor {
-                    A::Standing => SeatAnchor::Standing, A::Seated => SeatAnchor::Seated,
-                    A::Vehicle => SeatAnchor::Vehicle, A::Door => SeatAnchor::Door,
-                    A::Body => SeatAnchor::Body,
-                },
-                pos: from_vec3(k.pos),
-                lift: k.lift,
-            }).collect(),
-        });
+        let motion = motion.map(seat_motion);
         if let Some(m) = &motion { m.validate().map_err(invalid_arg)?; }
         if seat >= seats { return Err(invalid_arg("no such seat")); }
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatMotion {
             token, seat, entering, motion,
+        });
+        Ok(())
+    }
+
+    fn set_seat_exits(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: u8,
+        exits: Vec<vehicle_motion::SeatExit>) -> Result<(), types::Error>
+    {
+        use crate::phase2d::{BodyKey, SeatExit, MAX_SEAT_EXITS};
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        if exits.len() > MAX_SEAT_EXITS { return Err(invalid_arg("too many seat exits")); }
+        let exits: Vec<_> = exits.into_iter().map(|e| SeatExit {
+            pos: from_vec3(e.pos),
+            through: e.through.map(from_vec3),
+            motion: e.motion.map(seat_motion),
+            body: e.body.into_iter().map(|k| BodyKey {
+                time: k.time, front: from_vec3(k.front), up: from_vec3(k.up),
+            }).collect(),
+            door: e.door,
+        }).collect();
+        for e in &exits { e.validate().map_err(invalid_arg)?; }
+        if seat >= 8 { return Err(invalid_arg("no such seat")); }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatExits {
+            token, seat, exits,
         });
         Ok(())
     }

@@ -100,11 +100,15 @@ pub struct VehicleSeatSnapshot {
     /// What the `[E]` prompt offers on it (`vehicles.set-use-prompt`).
     pub use_prompt: VehicleUsePrompt,
     pub seat_motions: SeatMotions,
+    pub seat_exits: SeatExits,
     pub seat_moves: SeatMoves,
 }
 
 /// How a mod has bodies get into (`true`) and out of each seat (`vehicles.set-seat-motion`).
 pub type SeatMotions = Arc<BTreeMap<(u8, bool), Arc<fnv_codemod::phase2d::SeatMotion>>>;
+
+/// Where a mod has bodies get out of each seat, in the order tried (`vehicles.set-seat-exits`).
+pub type SeatExits = Arc<BTreeMap<u8, Arc<Vec<fnv_codemod::phase2d::SeatExit>>>>;
 
 /// How often a mod has put each seat somewhere else at one stroke (`vehicles.set-passenger-pose`).
 pub type SeatMoves = Arc<BTreeMap<u8, u32>>;
@@ -217,6 +221,7 @@ struct LiveVehicle {
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
     seat_motions: SeatMotions,
+    seat_exits: SeatExits,
     seat_moves: SeatMoves,
     part_transforms: BTreeMap<String, PartTransform>,
     /// The last writes of the parts a mod writes, for drawing them between movement ticks.
@@ -436,6 +441,7 @@ impl LiveVehicle {
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
             seat_motions: SeatMotions::default(),
+            seat_exits: SeatExits::default(),
             seat_moves: SeatMoves::default(),
             remote_riders: BTreeMap::new(),
             pivots: None,
@@ -509,6 +515,7 @@ struct PendingDismount {
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
     exit_offset: [f32; 3],
+    exits: Option<Arc<Vec<fnv_codemod::phase2d::SeatExit>>>,
 }
 
 type NativeRideView = (bool, [f32; 3], [f32; 4]);
@@ -693,6 +700,7 @@ impl Phase2dState {
                     veh_pos: v.last_state.pos,
                     veh_rot: v.last_state.rot,
                     exit_offset: exit,
+                    exits: v.seat_exits.get(&(idx as u8)).cloned(),
                 });
             }
         }
@@ -931,6 +939,17 @@ impl Phase2dState {
             Phase2dCommand::SetRideRise { token, rise } => self.set_ride_rise(owner, token, rise),
             Phase2dCommand::SetSeatMotion { token, seat, entering, motion } => {
                 self.set_seat_motion(owner, token, (seat, entering), motion);
+            }
+            Phase2dCommand::SetSeatExits { token, seat, exits } => {
+                if let Some(v) = self.vehicles.get_mut(&token)
+                    .filter(|v| v.owner == owner && usize::from(seat) < v.spec.seats.len())
+                {
+                    if !exits.is_empty() {
+                        Arc::make_mut(&mut v.seat_exits).insert(seat, Arc::new(exits));
+                    } else if v.seat_exits.contains_key(&seat) {
+                        Arc::make_mut(&mut v.seat_exits).remove(&seat);
+                    }
+                }
             }
             Phase2dCommand::SetPassengerPose { token, seat, local_pos } => {
                 // Instance-only. Keep the original occupancy and dismount point.
@@ -1644,6 +1663,7 @@ impl Phase2dBridge {
                 has_trunk: v.spec.trunk_capacity.is_some(),
                 use_prompt: v.use_prompt.clone(),
                 seat_motions: v.seat_motions.clone(),
+                seat_exits: v.seat_exits.clone(),
                 seat_moves: v.seat_moves.clone(),
                 seats: v
                     .spec
@@ -2781,6 +2801,45 @@ pub fn find_safe_dismount_spot(
     candidates[0]
 }
 
+/// [`find_safe_dismount_spot`] for a seat a mod gave its own `exits`: the first with ground, room
+/// and nothing solid on the way. With none, the usual spots, and at last on top of the vehicle:
+/// a tipped one has its usual spots inside it or under the ground.
+pub fn find_seat_exit_spot(
+    phys: &mut crate::phys::PhysState,
+    veh_pos: [f32; 3],
+    veh_rot: [f32; 4],
+    exit_offset: [f32; 3],
+    exits: Option<&[fnv_codemod::phase2d::SeatExit]>,
+) -> [f32; 3] {
+    const CHEST: f32 = 60.0;
+    const ON_TOP: f32 = 100.0;
+    let Some(exits) = exits.filter(|e| !e.is_empty()) else {
+        return find_safe_dismount_spot(phys, veh_pos, veh_rot, exit_offset);
+    };
+    let Some(ch) = phys.player.as_ref() else { return transform_point(veh_pos, veh_rot, exits[0].pos) };
+    let solid = fnv_phys::world::Filter { no_dynamic: true, no_actors: true, ..Default::default() };
+    for exit in exits {
+        let Ok(spot) = phys.world.character_spot(ch, transform_point(veh_pos, veh_rot, exit.pos)) else { continue };
+        let open = exit.through.is_none_or(|p| {
+            let (a, b) = (transform_point(veh_pos, veh_rot, p), [spot[0], spot[1], spot[2] + CHEST]);
+            let d: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
+            let far = d.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let q = phys.world.queries();
+            // Both ways: a wall the first point is inside of shows only its far side.
+            q.ray(a, d, far, &solid).is_none() && q.ray(b, d.map(|x| -x), far, &solid).is_none()
+        });
+        if open {
+            return spot;
+        }
+    }
+    for cand in dismount_candidates(veh_pos, veh_rot, exit_offset) {
+        if let Ok(spot) = phys.world.character_spot(ch, cand) {
+            return spot;
+        }
+    }
+    [veh_pos[0], veh_pos[1], veh_pos[2] + ON_TOP]
+}
+
 pub fn place_dismounted_player(
     phys: &mut crate::phys::PhysState,
     player: &mut crate::player::Player,
@@ -3218,15 +3277,17 @@ pub(crate) fn pre_physics_vehicles(
                             .get(idx)
                             .map(|s| s.exit_offset)
                             .unwrap_or([-90.0, 0.0, 24.0]),
+                        v.seat_exits.get(&(idx as u8)).cloned(),
                     ));
                 }
             }
-            if let Some((vp, vr, exit)) = found_exit {
+            if let Some((vp, vr, exit, exits)) = found_exit {
                 st.pending_dismount_actors.push(PendingDismount {
                     actor,
                     veh_pos: vp,
                     veh_rot: vr,
                     exit_offset: exit,
+                    exits,
                 });
             }
         }
@@ -3235,7 +3296,7 @@ pub(crate) fn pre_physics_vehicles(
     // 5. Execute all queued dismounts (player AND companion/NPCs, including on despawn/unload/reload!).
     let dismounts = std::mem::take(&mut st.pending_dismount_actors);
     for d in dismounts {
-        let spot = find_safe_dismount_spot(&mut phys, d.veh_pos, d.veh_rot, d.exit_offset);
+        let spot = find_seat_exit_spot(&mut phys, d.veh_pos, d.veh_rot, d.exit_offset, d.exits.as_deref().map(Vec::as_slice));
         if d.actor == PLAYER_REF {
             seat.hold = None;
             seat.seated = false;

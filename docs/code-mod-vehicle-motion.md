@@ -163,6 +163,29 @@ seat and the vehicle standing, the body goes there by those keys: `standing` is 
 left. Give the keys for that way before the call, and the seat's usual ones again when it is over.
 Smaller changes, such as a seat on a turning turret, move the body as they always did.
 
+`vehicles.set_seat_exits(handle, seat, exits)` gives a seat of a declared vehicle its own places
+to get out, for when the usual one does not do, such as a car on its roof or side. Up to 8, tried
+in order; the first with walkable ground, room for a person and nothing solid on the way is taken.
+Without it, or with no list, the seat keeps its `exit_offset` and way out. Each exit has:
+
+| Field | Meaning |
+|---|---|
+| `pos` | where the feet go, from the vehicle's origin, along the vehicle like the keys |
+| `through` | nothing solid may stand between this point and `pos` (a wall beside the door); left out, only the place itself counts |
+| `motion` | the way there, as for `set_seat_motion`; left out, the seat's usual way out is drawn |
+| `body` | `{time, front, up}` keys: which way the hips face and which way the back goes up from them, as directions along the vehicle |
+| `door` | the seat whose door the way goes through and its `door` keys move, such as the one on the upper side; left out, the seat's own |
+
+With `body` keys the hips go from the seated pose through those turns to the standing one, so a
+body can hang upside down, crawl and stand up; keep neighbours under a third of a turn apart. The
+`turn` part then only mixes the bones of the two poses. Knees and elbows bend by the body's own up.
+Let all of a seat's exits begin alike for the first 0.2 s: another player's body may reach its new
+place that much later, and only then is it known which exit they took. A `door` key at the very
+end leaves the door open until the seat's exits are taken back; without one it shuts. If no exit is
+free, the usual places are tried, and then the top of the vehicle: nobody stays shut in, and the
+body goes there without your motion. Set the exits on every side,
+and give the seat its own back once the vehicle is upright.
+
 The motion is worked out for each drawn frame, for every player's body on this screen. It is not
 sent: run the same mod on every side, and set it again after a vehicle respawns. It only draws;
 who sits where, the walk to the door and the exit point stay as they are. A hit, a move of the

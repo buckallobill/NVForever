@@ -434,6 +434,54 @@ impl SeatMotion {
     }
 }
 
+/// How the hips lie at one moment of a way out: which way they face and which way the back goes
+/// up from them, along the vehicle's right, forward and up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyKey {
+    pub time: f32,
+    pub front: [f32; 3],
+    pub up: [f32; 3],
+}
+
+/// A place to stand after leaving a seat, and the way there (API 0.4 `vehicle-motion`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatExit {
+    pub pos: [f32; 3],
+    /// Nothing solid may stand between this point and `pos`.
+    pub through: Option<[f32; 3]>,
+    pub motion: Option<SeatMotion>,
+    /// In time order, for a body that does not go from the seat to its feet upright.
+    pub body: Vec<BodyKey>,
+    /// The seat whose door it goes through, where not its own.
+    pub door: Option<u8>,
+}
+
+pub const MAX_SEAT_EXITS: usize = 8;
+pub const MAX_BODY_KEYS: usize = 32;
+
+impl SeatExit {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.door.is_some_and(|s| s >= 8) { return Err("no such seat"); }
+        let near = |p: &[f32; 3]| p.iter().all(|x| x.is_finite() && x.abs() <= 1024.0);
+        if !near(&self.pos) || self.through.is_some_and(|p| !near(&p)) { return Err("seat exit out of range"); }
+        let Some(motion) = &self.motion else {
+            return if self.body.is_empty() { Ok(()) } else { Err("body keys need a motion") };
+        };
+        motion.validate()?;
+        if self.body.len() > MAX_BODY_KEYS { return Err("too many body keys"); }
+        for (i, k) in self.body.iter().enumerate() {
+            if !(k.time > 0.0 && k.time < motion.duration) { return Err("body key time outside the motion"); }
+            if i > 0 && self.body[i - 1].time >= k.time { return Err("body keys must go forward in time"); }
+            if !near(&k.front) || !near(&k.up) { return Err("body key out of range"); }
+            let len = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let [a, b] = [k.front, k.up];
+            let across = len([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]);
+            if across < 0.1 * len(a) * len(b) || across < 1e-3 { return Err("a body key's front and up must be two directions"); }
+        }
+        Ok(())
+    }
+}
+
 /// Resolved per-ride settings. See API 0.4 ride-crash for units and ranges.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RideFeel {
@@ -601,6 +649,12 @@ pub enum Phase2dCommand {
         seat: u8,
         entering: bool,
         motion: Option<SeatMotion>,
+    },
+    /// Where bodies get out of a seat, in the order tried; none is the seat's own `exit_offset`.
+    SetSeatExits {
+        token: HandleToken,
+        seat: u8,
+        exits: Vec<SeatExit>,
     },
     SetPassengerPose {
         token: HandleToken,
