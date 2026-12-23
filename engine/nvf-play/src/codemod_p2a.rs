@@ -45,6 +45,33 @@ struct BridgeQueues {
     live_sounds: BTreeSet<(OwnerScope, HandleToken)>,
 }
 
+/// Most of a mod's sound files, in bytes as shipped, decoded ahead as it loads.
+const MAX_AHEAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Sounds decoded ahead and not yet asked for, by mod and asset path.
+type Ahead = Arc<Mutex<HashMap<(String, String), PcmSound>>>;
+
+/// The `.ogg` and `.wav` files under `root/assets`, as the paths a mod names them by, sorted.
+fn sound_assets(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec!["assets".to_string()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&folder)) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            let path = format!("{folder}/{name}");
+            if kind.is_dir() {
+                folders.push(path);
+            } else if path.to_ascii_lowercase().ends_with(".ogg") || path.to_ascii_lowercase().ends_with(".wav") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Shared lock-free-snapshot + queued-command bridge connecting `fnv_codemod::Host`
 /// to `nvf-play` (`audio-3d`) and `nvforever` (`weather-sky`, `vfx-render`).
 #[derive(Resource, Clone, Default)]
@@ -52,15 +79,46 @@ pub struct Phase2aBridge {
     queues: Arc<Mutex<BridgeQueues>>,
     weather: Arc<RwLock<WeatherStateSnapshot>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
+    ahead: Ahead,
 }
 
 impl Phase2aBridge {
-    /// Register a loaded mod's canonical root directory for confined `assets/...` reads.
+    /// Register a loaded mod's canonical root directory for confined `assets/...` reads,
+    /// and decode its sounds in the background: decoded at first play, a vehicle's engine
+    /// loops held up the frame that started them.
     pub fn register_package_root(&self, mod_id: impl Into<String>, root: PathBuf) {
+        let mod_id = mod_id.into();
         self.package_roots
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(mod_id.into(), root);
+            .insert(mod_id.clone(), root.clone());
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, _), _| *owner != mod_id);
+        let paths = sound_assets(&root);
+        if paths.is_empty() {
+            return;
+        }
+        let bridge = self.clone();
+        let spawned = std::thread::Builder::new().name("mod sounds".into()).spawn(move || bridge.decode_ahead(&mod_id, paths));
+        if let Err(e) = spawned {
+            debug!("codemod audio: sounds are decoded at first play: {e}");
+        }
+    }
+
+    fn decode_ahead(&self, mod_id: &str, paths: Vec<String>) {
+        let started = std::time::Instant::now();
+        let (mut bytes_read, mut count) = (0, 0);
+        for path in paths {
+            let Ok(bytes) = self.read_mod_asset(mod_id, &path, &[".ogg", ".wav"], MAX_AHEAD_BYTES - bytes_read) else { continue };
+            bytes_read += bytes.len();
+            let Ok(pcm) = decode_asset_bytes(&path, bytes) else { continue };
+            self.ahead.lock().unwrap_or_else(PoisonError::into_inner).insert((mod_id.to_string(), path), pcm);
+            count += 1;
+        }
+        info!("codemod audio: {count} sounds of {mod_id} decoded ahead in {} ms", started.elapsed().as_millis());
+    }
+
+    fn take_ahead(&self, key: &(String, String)) -> Option<PcmSound> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner).remove(key)
     }
 
     /// Read a confined asset (`assets/...`) from `mod_id`'s registered package root.
@@ -494,8 +552,19 @@ fn load_pcm_handle(
     if let Some(handle) = state.cached_pcm.get(&cache_key) {
         return Ok((handle.clone(), display_path));
     }
-    let (path, bytes) = load_sound_bytes(bridge, owner, source, sfx, game_data)?;
-    let pcm = decode_asset_bytes(&path, bytes)?;
+    let (path, pcm) = match bridge.take_ahead(&cache_key) {
+        Some(pcm) => (display_path, pcm),
+        None => {
+            let (path, bytes) = load_sound_bytes(bridge, owner, source, sfx, game_data)?;
+            let started = std::time::Instant::now();
+            let pcm = decode_asset_bytes(&path, bytes)?;
+            let ms = started.elapsed().as_millis();
+            if ms >= 5 {
+                info!("codemod audio: {path} decoded at first play in {ms} ms");
+            }
+            (path, pcm)
+        }
+    };
     let handle = pcm_assets.add(pcm);
     state.cached_pcm.insert(cache_key, handle.clone());
     Ok((handle, path))
@@ -1352,6 +1421,27 @@ mod tests {
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::owned_handles::OwnedResource;
     use fnv_codemod::RetireReason;
+
+    #[test]
+    fn a_mods_sounds_are_decoded_as_it_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("assets/sounds")).unwrap();
+        // 16-bit mono PCM at 8000 Hz, two samples.
+        let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data".to_vec();
+        wav.extend([4, 0, 0, 0, 0, 64, 0, 192]);
+        std::fs::write(dir.path().join("assets/sounds/idle.wav"), wav).unwrap();
+        assert_eq!(sound_assets(dir.path()), ["assets/sounds/idle.wav"]);
+        let bridge = Phase2aBridge::default();
+        bridge.register_package_root("demo", dir.path().to_path_buf());
+        let key = ("demo".to_string(), "assets/sounds/idle.wav".to_string());
+        let decoded = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bridge.ahead.lock().unwrap().contains_key(&key)
+        });
+        assert!(decoded, "not decoded ahead");
+        assert!(bridge.take_ahead(&key).is_some());
+        assert!(bridge.take_ahead(&key).is_none());
+    }
 
     #[test]
     fn dev_reload_preserves_other_packages_and_shared_audio() {
