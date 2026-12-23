@@ -651,6 +651,7 @@ struct Mount {
     view_bridge: Option<crate::codemod_p2d::Phase2dBridge>,
     bank: Bank,
     slip: f32,
+    slide: Slide,
     throttle_cut: f32,
     contact: Option<fnv_phys::Owner>,
     sweep: Sweep,
@@ -1375,7 +1376,7 @@ impl CrashCamera {
 
 impl RideToggle {
     /// What `SetRideHandling` asked for, taken for every ridden bike until asked again.
-    pub fn set_handling(&mut self, asked: [f32; 7]) {
+    pub fn set_handling(&mut self, asked: [f32; 9]) {
         let handling = RideHandling::from_script(asked);
         if handling != self.handling {
             info!("mod ride: handling {asked:?}");
@@ -2726,6 +2727,60 @@ struct RideHandling {
     air: f32,
     /// Radians off the ground a touchdown survives.
     land: f32,
+    /// Seconds the rear takes to let go under the handbrake; 0 lets go at once.
+    slide: f32,
+    /// Seconds it takes to grip again, with `slide` above 0.
+    regrip: f32,
+}
+
+/// The rear wheel under a handbrake that takes hold over time: how far it has locked, 0..1, and swung
+/// out to the side steered for, -1..1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Slide {
+    lock: f32,
+    swing: f32,
+}
+
+/// The speed from which the slide builds quicker, how much more speed until it is quickest, and the
+/// share of its time that takes off.
+const SLIDE_QUICK_FROM: f32 = 320.0;
+const SLIDE_QUICK_SPAN: f32 = 800.0;
+const SLIDE_QUICKER: f32 = 0.25;
+/// Below the first speed a building slide hardly turns the bike; the second more has all of it.
+const SLIDE_SLOW: f32 = 100.0;
+const SLIDE_SLOW_SPAN: f32 = 220.0;
+
+fn ease_in_out(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// `now` moved toward `want`: away from 0 over `out` seconds, back toward it over `back`.
+fn slide_toward(now: f32, want: f32, out: f32, back: f32, dt: f32) -> f32 {
+    let leaving = now != 0.0 && (now * want <= 0.0 || want.abs() < now.abs());
+    let (goal, seconds) = if leaving {
+        (if now * want > 0.0 { want } else { 0.0 }, back)
+    } else {
+        (want, out)
+    };
+    if seconds <= 0.0 {
+        return goal;
+    }
+    now + (goal - now).clamp(-dt / seconds, dt / seconds)
+}
+
+impl Slide {
+    /// Moves on by `dt` and gives how locked and how far swung out the rear is over that time.
+    fn step(&mut self, held: bool, steer: f32, speed: f32, handling: RideHandling, dt: f32) -> (f32, f32) {
+        let before = *self;
+        let quick = ((speed - SLIDE_QUICK_FROM) / SLIDE_QUICK_SPAN).clamp(0.0, 1.0);
+        let out = handling.slide * (1.0 - SLIDE_QUICKER * quick);
+        let (lock, swing) = if held { (1.0, steer) } else { (0.0, 0.0) };
+        self.lock = slide_toward(self.lock, lock, out, handling.regrip, dt);
+        self.swing = slide_toward(self.swing, swing, out, handling.regrip, dt);
+        // The middle of the step, so a slow frame slides as far as a quick one.
+        let swung = 0.5 * (before.swing + self.swing);
+        (ease_in_out(0.5 * (before.lock + self.lock)), ease_in_out(swung.abs()).copysign(swung))
+    }
 }
 
 /// How long the stick is held back at full throttle before a wheel lifts, and how far back that is.
@@ -2748,7 +2803,7 @@ const AIR_LEVEL_RATE: f32 = 2.0;
 
 impl RideHandling {
     /// The script's numbers: angles in degrees.
-    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land]: [f32; 7]) -> Self {
+    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land, slide, regrip]: [f32; 9]) -> Self {
         Self {
             accel,
             turn_g,
@@ -2757,6 +2812,8 @@ impl RideHandling {
             lift: lift.to_radians(),
             air,
             land: land.to_radians(),
+            slide,
+            regrip,
         }
     }
 
@@ -5897,6 +5954,7 @@ fn drive(
                 }
             }
             let heading = *m.flight_yaw.get_or_insert(old);
+            m.slide = Slide::default();
             m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
         } else {
             m.air_elapsed = 0.0;
@@ -5931,15 +5989,26 @@ fn drive(
             }
             // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
             // rear slip angle sliding out smoothly (no low-speed crash).
-            if controls.handbrake && m.speed > 40.0 {
+            let held = controls.handbrake && m.speed > 40.0;
+            let (lock, swing) = if handling.slide > 0.0 {
+                m.slide.step(held, controls.steer, m.speed, handling, dt)
+            } else if held {
+                (1.0, controls.steer)
+            } else {
+                (0.0, 0.0)
+            };
+            if (lock > 0.0 || swing != 0.0) && m.speed > 40.0 {
                 const HANDBRAKE_DECEL: f32 = 520.0;
                 const HANDBRAKE_YAW_KICK: f32 = 1.45;
                 const HANDBRAKE_MAX_SLIP: f32 = 0.34;
-                m.speed = (m.speed - HANDBRAKE_DECEL * dt).max(0.0);
-                let speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
-                let yaw_kick = controls.steer * HANDBRAKE_YAW_KICK * speed_factor;
+                m.speed = (m.speed - HANDBRAKE_DECEL * lock * dt).max(0.0);
+                let mut speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
+                if handling.slide > 0.0 {
+                    speed_factor *= ease_in_out(((m.speed - SLIDE_SLOW) / SLIDE_SLOW_SPAN).clamp(0.0, 1.0));
+                }
+                let yaw_kick = swing * HANDBRAKE_YAW_KICK * speed_factor;
                 m.yaw += yaw_kick * dt;
-                let target_slip = -controls.steer * HANDBRAKE_MAX_SLIP * speed_factor;
+                let target_slip = -swing * HANDBRAKE_MAX_SLIP * speed_factor;
                 m.slip += (target_slip - m.slip) * (8.0 * dt).clamp(0.0, 1.0);
             }
         }
@@ -7417,6 +7486,7 @@ fn mount(
         view_bridge: rider.vehicles.as_deref().cloned(),
         bank: default(),
         slip: 0.0,
+        slide: Slide::default(),
         throttle_cut: 0.0,
         contact: None,
         sweep: Sweep::Idle,
@@ -11569,7 +11639,43 @@ mod tests {
 
     /// A mod's `SetRideHandling 0.42 0.8 1070 80 55 0.7 60`.
     fn handling() -> RideHandling {
-        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0])
+        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0])
+    }
+
+    /// Yaw the handbrake adds in `seconds` of full left steering, at `fps`, and the slide it ends in.
+    fn slid(seconds: f32, fps: f32, speed: f32) -> (f32, Slide) {
+        let handling = RideHandling { slide: 0.8, regrip: 0.3, ..handling() };
+        let (mut slide, mut yaw) = (Slide::default(), 0.0);
+        for _ in 0..(seconds * fps).round() as u32 {
+            yaw += slide.step(true, 1.0, speed, handling, 1.0 / fps).1 / fps;
+        }
+        (yaw, slide)
+    }
+
+    #[test]
+    fn a_handbrake_slide_builds_up_and_is_caught_over_time() {
+        assert!(slid(0.1, 60.0, 300.0).0 < 0.002, "a tap turns the bike a little");
+        assert!(slid(0.7, 60.0, 300.0).1.swing < 1.0);
+        assert_eq!(slid(0.85, 60.0, 300.0).1, Slide { lock: 1.0, swing: 1.0 });
+        assert_eq!(slid(0.65, 60.0, 1200.0).1.swing, 1.0, "quicker when fast");
+        assert!((slid(1.0, 30.0, 300.0).0 - slid(1.0, 144.0, 300.0).0).abs() < 0.01);
+
+        let handling = RideHandling { slide: 0.8, regrip: 0.3, ..handling() };
+        let mut slide = Slide { lock: 1.0, swing: 1.0 };
+        let mut last = 1.0;
+        for _ in 0..18 {
+            let (_, swing) = slide.step(false, 1.0, 300.0, handling, 1.0 / 60.0);
+            assert!(swing <= last && last - swing < 0.1, "no snap: {last} to {swing}");
+            last = swing;
+        }
+        slide.step(false, 1.0, 300.0, handling, 1.0 / 60.0);
+        assert_eq!(slide, Slide::default());
+
+        let mut straight = Slide::default();
+        assert_eq!(straight.step(true, 0.0, 300.0, handling, 0.1).1, 0.0, "no steering, no turn");
+        let mut across = Slide { lock: 1.0, swing: 1.0 };
+        across.step(true, -1.0, 300.0, handling, 0.15);
+        assert!(across.swing > 0.0, "the other way goes back through straight first");
     }
 
     /// Ticks a handled bike on flat road, returning whether the rider was thrown.
