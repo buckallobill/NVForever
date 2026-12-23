@@ -14,7 +14,8 @@
 //!   first person too), and a first-person view comes back once the player stands. The view
 //!   stays while the body's pose eases from how it lay into the get-up clip's, laid over
 //!   the body ([`PoseHold`]); then the view changes in one cut. A bike crash has one camera of its own
-//!   from the throw to the rider standing ([`CrashCamera`]). Once up, the camera eases back
+//!   from the throw to the rider standing ([`CrashCamera`]), as does someone thrown out of a
+//!   vehicle; a view change asked for as they left the seat is not eased then. Once up, the camera eases back
 //!   to the player's view [design].
 //! - **Controls**: all held from the fall until the get-up clip is over
 //!   (`nvf_play::script::ScriptState::locks`).
@@ -660,6 +661,7 @@ impl Plugin for PlayerKnockdownPlugin {
                     .after(nvf_play::control::enforce_locks),
             )
             .add_systems(Update, follow.after(crate::ragdoll::pose).after(nvf_play::control::place_camera).run_if(resource_exists::<PhysState>))
+            .add_systems(PostUpdate, cut_to_crash_camera.before(nvf_play::view_ease::ViewEaseSet))
             .add_systems(PostUpdate, (hold_pose, keep_head_out.run_if(resource_exists::<PhysState>)).chain().before(TransformSystems::Propagate))
             .add_systems(Last, report);
     }
@@ -1201,6 +1203,15 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
     d.view = Some(*t);
 }
 
+/// The crash camera leaves the eyes in one cut and eases what follows itself. A mod that asks for an eased view change
+/// as the player leaves the seat had that cut drawn out: the lens went out through the car's window beside the
+/// tumbling body, a leg across the picture.
+fn cut_to_crash_camera(kd: Res<PlayerKnockdown>, ease: Option<ResMut<nvf_play::view_ease::ViewEase>>) {
+    if let Some(mut ease) = ease.filter(|e| e.busy() && kd.down.as_ref().is_some_and(|d| d.crash_cam.is_some())) {
+        ease.cut();
+    }
+}
+
 fn report(mut exit: MessageReader<AppExit>, kd: Res<PlayerKnockdown>) {
     if exit.read().last().is_none() || kd.shown == 0 {
         return;
@@ -1524,6 +1535,33 @@ mod tests {
         assert!(!no_body.camera_outside() && !no_body.third_person_view(&held) && no_body.hides_first_person());
         let third = PlayerControl { pov: Pov::Third, ..default() };
         assert!(PlayerKnockdown::default().third_person_view(&third));
+    }
+
+    #[test]
+    fn a_view_change_asked_for_on_the_way_out_does_not_ease_the_crash_camera() {
+        use nvf_play::codemod_ride::RideCrash;
+        use nvf_play::view_ease::ViewEase;
+        let asked = |kd: PlayerKnockdown| {
+            let mut app = App::new();
+            let mut ease = ViewEase::default();
+            ease.ask(0.7, true);
+            app.insert_resource(kd).insert_resource(ease).add_systems(Update, cut_to_crash_camera);
+            app.update();
+            app.world().resource::<ViewEase>().busy()
+        };
+        let mut thrown = down(None, true, Phase::Lying);
+        thrown.down.as_mut().unwrap().crash_cam = Some(CrashCamera::new(&RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        }));
+        assert!(!asked(thrown));
+        assert!(asked(PlayerKnockdown::default()), "on their feet the ask stands");
+        assert!(asked(down(None, true, Phase::Lying)), "and in a knockdown without that camera");
     }
 
     /// With no room under the body, a thrown player looks back the way they came first and
