@@ -23,6 +23,67 @@ pub(super) struct BodyCheck {
     pub leg_penetration: f32,
 }
 
+/// Whether a camera at `at` looks from a seat whose eye is at one of `eyes`.
+pub(super) fn from_the_seat(at: Vec3, eyes: &[Vec3]) -> bool {
+    eyes.iter().any(|eye| at.distance_squared(*eye) <= 55.0 * 55.0)
+}
+
+/// A code-mod car's view is a camera layer its script writes after the body is posed, so
+/// the camera [`drive_body`] read was last frame's: draw the arms or the body by the one
+/// that draws this frame. The eye they were posed on counts too, for a layer placed a
+/// frame behind.
+pub(crate) fn show_drawn_car_view(
+    mut body: ResMut<PlayerBody>,
+    mut commands: Commands,
+    mut visibility: Query<&mut Visibility>,
+    transforms: Query<&mut Transform>,
+    parents: Query<&ChildOf>,
+    cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+) {
+    let Some(view) = body.car_view.take() else { return };
+    let (Some(bridge), Some(cars)) = (phase2d.as_deref(), cars.as_deref()) else { return };
+    let Some(now) = cars.player_ride_pose(bridge, &|e| placed_now(e, &transforms, &parents)) else { return };
+    let camera = cameras.iter().next().and_then(|e| placed_now(e, &transforms, &parents));
+    let Some((_, at)) = camera else { return };
+    let seated = from_the_seat(Vec3::from_array(nvf_play::space::to_game(at)), &[now.eye, view.pose.eye]);
+    let Some(rigs) = body.body.as_mut() else { return };
+    let third = view.third && !seated;
+    let seen = Seen { body: third, head: third, arms: third, weapon: false };
+    show_rigs(rigs, &mut commands, &mut visibility, seen, view.first && seated, view.hidden);
+}
+
+/// `NVF_INTERP_TRACE=1`: once a frame while the player rides, what of them is drawn and
+/// how far the camera is from the seat's eye.
+pub(crate) fn trace_seated_view(
+    frame: Res<bevy::diagnostic::FrameCount>,
+    body: Option<Res<PlayerBody>>,
+    ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+    cameras: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
+    globals: Query<&GlobalTransform>,
+    shown: Query<&InheritedVisibility>,
+) {
+    let place = |e: Entity| -> Option<(Quat, Vec3)> {
+        let (_, rotation, at) = globals.get(e).ok()?.to_scale_rotation_translation();
+        Some((rotation, at))
+    };
+    let car = phase2d.as_deref().zip(cars.as_deref()).and_then(|(bridge, cars)| cars.player_ride_pose(bridge, &place));
+    let bike = ride.as_deref().and_then(|r| r.pose());
+    let Some((kind, pose)) = bike.map(|p| ("bike", p)).or(car.map(|p| ("car", p))) else { return };
+    let (Ok(camera), Some(rigs)) = (cameras.single(), body.as_deref().and_then(|b| b.body.as_ref())) else { return };
+    let at = Vec3::from_array(nvf_play::space::to_game(camera.translation()));
+    let drawn = |e: Entity| shown.get(e).is_ok_and(|v| v.get());
+    let arms = rigs.first.as_ref().is_some_and(|f| drawn(f.root));
+    let third = rigs.third.seen.is_some_and(|seen| seen.body) && drawn(rigs.third.root);
+    let driver = pose.grips.iter().any(Option::is_some);
+    info!(
+        "view-trace frame={} ride={kind} driver={driver} eye_cm={:.1} arms={arms} body={third}",
+        frame.0,
+        at.distance(pose.eye) / 0.7
+    );
+}
+
 // Check the actual entity chains after pose edits, before propagation.
 // Animator::model_space alone cannot see edits made to ECS bones or the bike.
 pub(crate) fn lock_rendered_seat(
