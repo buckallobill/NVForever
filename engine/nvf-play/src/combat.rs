@@ -2690,6 +2690,16 @@ impl Combat {
         })
     }
 
+    /// The blows of one V.A.T.S. attack with the melee weapon in hand: an automatic one's
+    /// (the Ripper's) as many as a burst of its blow rate has rounds
+    /// (`fnv_combat::vats::burst_shots`), else one (vats-mode.md §22) [design].
+    pub fn player_vats_blows(&self) -> u32 {
+        match self.weapon.filter(|_| self.melee).and_then(|id| self.player_stats(id)) {
+            Some(w) if w.automatic => fnv_combat::vats::burst_shots(1.0 / automatic_blow_interval(&w)),
+            _ => 1,
+        }
+    }
+
     /// GetAnimAction's code for what the player's weapon does now
     /// (`fnv_game::anim_state`): drawing (0) and putting away (1) as the body says, a
     /// gun's shot by its firing cycle (2 from the pull to the shot and while an automatic
@@ -5188,7 +5198,10 @@ pub(crate) fn fire(
         vats_dismember = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
-    let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
+    let trigger = control.trigger && !broken_in_hand(&sim, id);
+    let input = Input { trigger, reload: reload && !god, dt: own_dt, carried };
+    let mut before_rt = vats.as_deref().filter(|v| v.real_time_active()).map(|_| cycle.clone());
+    let events = cycle.step(&c.tuning, input);
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.
     let fired_now = events.iter().any(|e| matches!(e, Event::Fired { .. }));
@@ -5206,6 +5219,14 @@ pub(crate) fn fire(
     } else {
         (vats_shot, vats_crit, vats_dismember)
     };
+    // Real-time V.A.T.S.: the rounds that left on the trigger go at its point (a hit
+    // straight at the lit part, a miss wide of it); the mode spends their AP.
+    let winding = matches!(cycle.phase, fnv_combat::attack::Phase::WindUp { .. });
+    let rt_aim = vats.as_deref_mut().filter(|v| v.real_time_active() && !c.self_ammo && vats_shot.is_none()).and_then(|v| {
+        let rounds = events.iter().filter(|e| matches!(e, Event::Fired { .. })).count() as u32;
+        v.rt_gun_cycle(id, was_winding, winding, trigger, rounds)
+    });
+    let vats_shot = vats_shot.or(rt_aim);
     // A pull whose shot waits for the clip's `Hit` key: the clip starts now (`wind_ups`).
     if !was_winding && cycle.timing.fire_delay > 0.0 && matches!(cycle.phase, fnv_combat::attack::Phase::WindUp { .. }) {
         anim.wind_ups += 1;
@@ -5249,6 +5270,7 @@ pub(crate) fn fire(
         throw_casing(&mut casings, &anim, weapon_fx, id, &c.rules);
         info!("combat: a script's EjectCasing throws {}'s casing", w.edid.as_deref().unwrap_or("?"));
     }
+    let mut processed = 0;
     for e in events {
         match e {
             Event::SpinUp => {
@@ -5256,6 +5278,7 @@ pub(crate) fn fire(
                 debug!("combat: {} spins up, first shot in {:.2} s", w.edid.as_deref().unwrap_or("?"), cycle.timing.spin_up);
             }
             Event::Fired { rounds } => {
+                processed += 1;
                 anim.attacks += 1;
                 c.last_shot = c.time;
                 stats.shots += 1;
@@ -5558,9 +5581,23 @@ pub(crate) fn fire(
                     let fresh = std::mem::take(&mut c.fresh_reload) && w.has_flag("No Jam After Reload");
                     // The player's tweak: no jams in god mode [design: docs/design/tweaks.md].
                     let no_jam = god && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.god_mode_no_jams);
-                    let jams = !no_jam && !fresh && vats_shot.is_none() && c.ammo.is_some() && c.rng.next_f32() < condition::jam_chance(&c.tuning, item_condition(&sim, FormId::PLAYER_REF, id));
+                    // A queued V.A.T.S. shot does not jam; Real Time's rounds leave on the
+                    // weapon's own cycle, so they do.
+                    let can_jam = vats_shot.is_none() || rt_aim.is_some();
+                    let jams = !no_jam && !fresh && can_jam && c.ammo.is_some() && c.rng.next_f32() < condition::jam_chance(&c.tuning, item_condition(&sim, FormId::PLAYER_REF, id));
                     let points = weapon_wear(&c.rules, script.as_deref(), id, &w, &effects);
-                    if wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None).is_some_and(|w| w.broke) {
+                    let broke = wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None).is_some_and(|w| w.broke);
+                    if (broke || jams) && rt_aim.is_some() {
+                        // The cycle may already have consumed later shots or begun a reload.
+                        if let Some(mut prior) = before_rt.take() {
+                            let _ = prior.step_through(&c.tuning, input, processed);
+                            *cycle = prior;
+                        }
+                        if let Some(v) = vats.as_deref_mut() {
+                            v.rt_interrupt(processed);
+                        }
+                    }
+                    if broke {
                         break;
                     }
                     if jams {
@@ -6989,6 +7026,15 @@ pub fn player_melee_reach(radius: f32, nominal: f32, multiplier: f32) -> f32 {
     nominal * multiplier + radius
 }
 
+/// None falls back to a normal swing. An empty list is an assisted miss.
+fn aimed_blow<T>(real_time: bool, lands: bool, trace: impl FnOnce() -> Option<T>) -> Option<Vec<T>> {
+    if !lands && !real_time {
+        return Some(Vec::new());
+    }
+    let hit = trace()?;
+    Some(if lands { vec![hit] } else { Vec::new() })
+}
+
 /// Melee and unarmed attacks (see the module notes).
 #[allow(clippy::too_many_arguments)]
 fn melee(
@@ -7157,7 +7203,7 @@ fn melee(
         let mut struck_world: Option<WorldHit> = None;
         // VATS mode's swing lands on its mark when the mark is still close and the first
         // thing on the line from the eye to it (100 % accuracy, vats-mode.md §16.2).
-        let vats_mark = vats.as_deref().and_then(|v| v.melee_mark());
+        let vats_mark = vats.as_deref().filter(|v| !v.real_time_active() || v.rt_weapon_matches(id)).and_then(|v| v.melee_mark());
         // The blow is a queued special attack of the classic style: its damage multiplier
         // and the effect it puts on the target (docs/design/vats-classic.md §9).
         let vats_special = vats.as_deref().and_then(|v| v.swing_special());
@@ -7170,24 +7216,27 @@ fn melee(
             // and the look ahead for an impact) stop on the Transparent layer (#2340).
             let mut world = view(&mut phys, script.as_deref(), Some(&sim)).for_melee();
             world.protect(script.as_deref(), FormId::PLAYER_REF);
+            let real_time = vats.as_deref().is_some_and(|v| v.real_time_active());
             let straight = vats_mark.and_then(|(target, point, close, lands)| {
-                // The hit roll missed (vats-mode.md §17.4): the blow lands on no one.
-                if !lands {
-                    info!("combat: vats mode blow on {target:08X}: missed (the hit roll)");
-                    return Some(Vec::new());
-                }
-                let flat = ((point[0] - eye[0]).powi(2) + (point[1] - eye[1]).powi(2)).sqrt();
-                let d = vec::sub(point, eye);
-                let end = vec::add(eye, vec::scale(vec::normalize(d), vec::len(d) + VATS_BLOW_PAST));
-                let hit = (flat <= close).then(|| world.ray(eye, end, &[PLAYER])).flatten().filter(|h| h.actor == Some(target as ActorId));
-                info!(
-                    "combat: vats mode blow on {target:08X} ({}): {:.0} units across, {}",
-                    hit.as_ref().and_then(|h| h.part).map_or("whole".to_string(), |p| format!("part {p}")),
-                    flat,
-                    if hit.is_some() { "struck" } else { "not in reach or not first on the line: an ordinary swing" }
-                );
-                hit.map(|h| vec![(target as ActorId, h)])
+                aimed_blow(real_time, lands, || {
+                    let flat = ((point[0] - eye[0]).powi(2) + (point[1] - eye[1]).powi(2)).sqrt();
+                    let d = vec::sub(point, eye);
+                    let end = vec::add(eye, vec::scale(vec::normalize(d), vec::len(d) + VATS_BLOW_PAST));
+                    let hit = (flat <= close).then(|| world.ray(eye, end, &[PLAYER])).flatten().filter(|h| h.actor == Some(target as ActorId));
+                    info!(
+                        "combat: vats mode blow on {target:08X} ({}): {:.0} units across, {}",
+                        hit.as_ref().and_then(|h| h.part).map_or("whole".to_string(), |p| format!("part {p}")),
+                        flat,
+                        if hit.is_some() && !lands { "missed (the hit roll)" } else if hit.is_some() { "struck" } else { "not in reach or not first on the line: an ordinary swing" }
+                    );
+                    hit.map(|h| (target as ActorId, h))
+                })
             });
+            // A real-time V.A.T.S. blow, landed or missed, spends its AP; an ordinary swing
+            // takes none (vats-mode.md §22).
+            if let Some(v) = vats.as_deref_mut().filter(|v| v.rt_weapon_matches(id)) {
+                v.rt_blow_out(straight.is_some());
+            }
             if let Some(hits) = straight {
                 hits
             } else {
@@ -9648,6 +9697,16 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocked_real_time_blows_fall_back_on_either_roll() {
+        for lands in [false, true] {
+            assert_eq!(super::aimed_blow(true, lands, || None::<u8>), None);
+        }
+        assert_eq!(super::aimed_blow(true, false, || Some(1)), Some(vec![]));
+        assert_eq!(super::aimed_blow(true, true, || Some(1)), Some(vec![1]));
+        assert_eq!(super::aimed_blow(false, false, || None::<u8>), Some(vec![]));
+    }
+
     #[test]
     fn a_scripts_degradation_mult_sets_a_shots_wear() {
         // SetWeaponDegradationMult (#9157): the wear the combat code takes off a weapon
