@@ -143,7 +143,7 @@ fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transfor
 /// Seconds the lying pose is held at most: the clip is laid over it in about a quarter of one.
 const HOLD_MAX: f32 = 1.0;
 /// Seconds the lying pose takes to become the get-up clip's.
-const BLEND: f32 = 0.35;
+const BLEND: f32 = 0.45;
 
 /// The pose the ragdoll lay in, kept on the third-person body while the get-up clip fades in from the standing
 /// pose and is turned to lie over it, so that none of that is seen: the view then changes and the body eases over.
