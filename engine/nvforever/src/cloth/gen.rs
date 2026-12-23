@@ -261,6 +261,9 @@ pub(super) struct Panel {
     pub top: f32,
 }
 
+/// How far below a folded hem's lowest vertex a neighbour may still sit.
+const FOLD_SLACK: f32 = 0.01;
+
 /// A connected mesh piece with more than this share of its skin weight on the calves
 /// is trousers, boots or leg wrappings and follows the skeleton, unless it also spans
 /// both legs low down, as a long coat or dress does.
@@ -458,20 +461,34 @@ pub(super) fn classify(
         let hem = (0..points.len()).any(|u| {
             points[u].z <= band && near(u) && boundary[u].iter().any(|&v| points[v].z <= band)
         });
+        // A lined coat or robe is closed at the bottom: its surface turns back on itself,
+        // so it has no open edge there, only a lowest vertex with nothing below it.
+        let fold = (0..points.len()).any(|u| {
+            points[u].z <= band && near(u) && !adjacent[u].is_empty()
+                && adjacent[u].iter().all(|&v| points[v].z >= points[u].z - FOLD_SLACK)
+        });
         regions += 1;
         if panel.len() > biggest.0 {
             biggest = (panel.len(), top - bottom, supported || strip, hem);
         }
-        found.push((panel, top - bottom, supported || strip, hem));
+        found.push((panel, top - bottom, supported || strip, hem, fold));
     }
     // A coat's skirt breaks into several regions where it touches the legs, and only the
     // pieces holding the free hem would pass on their own. Once the shape has a hem, the
     // rest that hang from above and reach as deep take part too.
-    let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= rules.min_panel as usize && *depth >= tuning.drape.min_len && *supported && *hem);
+    // Only a shape without a usable open hem falls back to its folded one, so shapes
+    // with an open hem are cut up as before.
+    let usable = |panel: &[usize], depth: f32, supported: bool| panel.len() >= rules.min_panel as usize && depth >= tuning.drape.min_len && supported;
+    if !found.iter().any(|(panel, depth, supported, hem, _)| usable(panel, *depth, *supported) && *hem) {
+        for (_, _, _, hem, fold) in &mut found {
+            *hem |= *fold;
+        }
+    }
+    let has_hem = found.iter().any(|(panel, depth, supported, hem, _)| usable(panel, *depth, *supported) && *hem);
     let mut blend_depth = vec![tuning.drape.blend; points.len()];
     let mut pending = Vec::new();
     let mut kept = [0usize; 4];
-    for (panel, depth, supported, hem) in found {
+    for (panel, depth, supported, hem, _) in found {
         if panel.len() < rules.min_panel as usize {
             kept[0] += 1;
         } else if depth < tuning.drape.min_len {
@@ -943,6 +960,25 @@ mod tests {
         fn classify(&self, legs: Option<[LegSegment; 4]>) -> Result<Vec<f32>, &'static str> {
             classify(&self.points, &self.weights, &self.indices, 0, Vec3::Z * 40.0, legs, &defaults()).map(|panel| panel.looseness)
         }
+    }
+
+    #[test]
+    fn a_lined_hem_without_an_open_edge_still_moves() {
+        let mut mesh = Fixture::fitted_legs();
+        let start = mesh.points.len();
+        for radius in [3.0, 2.5] {
+            mesh.grid(8, 12, true, |row, col| {
+                let angle = col as f32 * std::f32::consts::TAU / 12.0;
+                Vec3::new(2.0 + angle.cos() * radius, 12.0 + angle.sin() * radius, 40.0 - row as f32 * 3.0)
+            }, &[(0, 0.7), (2, 0.3)]);
+        }
+        // Join the two bottom rings: the hem is a fold, not an edge.
+        for col in 0..12 {
+            let (a, b) = (start + 7 * 12 + col, start + 7 * 12 + (col + 1) % 12);
+            mesh.indices.extend([a, b, a + 96, b, b + 96, a + 96]);
+        }
+        let loose = mesh.classify(Some(legs())).unwrap();
+        assert!(loose[start + 7 * 12..start + 96].iter().all(|&l| l > 0.0));
     }
 
     #[test]

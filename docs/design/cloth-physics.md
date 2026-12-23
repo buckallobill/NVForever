@@ -177,6 +177,10 @@ skin weights and hem rules still apply. Inherited regions blend from
 original skin. The example enables this for ARMO `0x00020429` and the
 other registered outfits.
 
+A free hem is an open mesh edge low in a region. A lined coat or robe has
+none: its surface turns back at the bottom. When no region of a shape has an
+open hem, a lowest vertex with nothing below it counts instead.
+
 `cloth.set_wind{...}` sets one outdoor field for outfits, placed sheets
 and secondary chains. The last mod to set it wins, even if it registers
 no meshes. Reloading or removing that layer reveals the preceding field.
