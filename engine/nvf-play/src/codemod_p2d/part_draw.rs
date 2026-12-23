@@ -8,8 +8,12 @@ use crate::tick_interp::{Blend, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS, SPI
 use bevy::prelude::{Quat, Vec3};
 use fnv_codemod::owned_handles::HandleToken;
 
-/// A part moved farther than this (game units) in one step was placed, not moved.
+/// A part moved farther than this (game units) in one step was placed, not moved, beyond
+/// what its turn alone can move an origin [`ARM_UNITS`] from what it turns about.
 const JUMP_UNITS: f32 = 100.0;
+const ARM_UNITS: f32 = 400.0;
+/// A turn smaller than this (radians) is blended as a straight move.
+const STRAIGHT: f32 = 1e-3;
 /// A scale changed by more than this in one step hides or shows a part.
 const JUMP_SCALE: f32 = 0.5;
 
@@ -20,17 +24,43 @@ fn turn(q: [f32; 4]) -> Option<Quat> {
 }
 
 impl Blend for PartTransform {
+    /// A turning part's origin need not be on what it turns about (a wheel written with its
+    /// origin at the hull), so position and turn are one screw motion: the line that stays
+    /// still between the two writes stays still in between and past them. Blended apart, such
+    /// a wheel cuts the corner off its axle.
     fn blend(&self, newer: &Self, f: f32) -> Self {
         let mix = |a: [f32; 3], b: [f32; 3]| Vec3::from_array(a).lerp(Vec3::from_array(b), f).to_array();
-        let local_rot = match (turn(self.local_rot), turn(newer.local_rot)) {
-            (Some(a), Some(b)) if a.angle_between(b) <= SPIN_LIMIT => a.slerp(b, f).normalize().to_array(),
-            _ => newer.local_rot,
+        let local_scale = mix(self.local_scale, newer.local_scale);
+        let (Some(a), Some(b)) = (turn(self.local_rot), turn(newer.local_rot)) else {
+            return Self { local_pos: mix(self.local_pos, newer.local_pos), local_rot: newer.local_rot, local_scale };
         };
-        Self { local_pos: mix(self.local_pos, newer.local_pos), local_rot, local_scale: mix(self.local_scale, newer.local_scale) }
+        // Near half a turn there is no telling which way it went: both halves as written.
+        if a.angle_between(b) > SPIN_LIMIT {
+            return Self { local_scale, ..*newer };
+        }
+        let mut step = (b * a.conjugate()).normalize();
+        if step.w < 0.0 {
+            step = -step;
+        }
+        let (axis, angle) = step.to_axis_angle();
+        if angle < STRAIGHT {
+            return Self { local_pos: mix(self.local_pos, newer.local_pos), local_rot: a.slerp(b, f).normalize().to_array(), local_scale };
+        }
+        let (from, to) = (Vec3::from_array(self.local_pos), Vec3::from_array(newer.local_pos));
+        let moved = to - step * from;
+        let along = axis * axis.dot(moved);
+        let across = moved - along;
+        let centre = 0.5 * (across + axis.cross(across) / (0.5 * angle).tan());
+        let part = Quat::from_axis_angle(axis, angle * f);
+        Self { local_pos: (centre + part * (from - centre) + along * f).to_array(), local_rot: (part * a).normalize().to_array(), local_scale }
     }
 
     fn jumped(&self, newer: &Self) -> bool {
-        Vec3::from_array(self.local_pos).distance(Vec3::from_array(newer.local_pos)) > JUMP_UNITS
+        let angle = match (turn(self.local_rot), turn(newer.local_rot)) {
+            (Some(a), Some(b)) => a.angle_between(b),
+            _ => 0.0,
+        };
+        Vec3::from_array(self.local_pos).distance(Vec3::from_array(newer.local_pos)) > JUMP_UNITS + 2.0 * ARM_UNITS * (0.5 * angle).sin()
             || (Vec3::from_array(self.local_scale) - Vec3::from_array(newer.local_scale)).abs().max_element() > JUMP_SCALE
     }
 }
@@ -126,6 +156,30 @@ mod tests {
         assert!(half.angle_between(Quat::from_rotation_x(1.0)) < 1e-2);
         let t = track(&[turned(0.0), turned(2.9)]);
         assert_eq!(drawn(&t, &turned(2.9), clock(2, 0.5)).local_rot, turned(2.9).local_rot);
+    }
+
+    #[test]
+    fn a_wheel_written_with_its_origin_far_from_its_axle_stays_on_it() {
+        let axle = Vec3::new(46.0, 163.0, 88.0);
+        // Spun about the axle (and steered): the origin swings round it.
+        let wheel = |spin: f32, steer: f32| {
+            let rot = Quat::from_rotation_x(steer) * Quat::from_rotation_z(spin);
+            PartTransform { local_pos: (axle - rot * axle).to_array(), local_rot: rot.to_array(), local_scale: [1.0; 3] }
+        };
+        let off = |p: &PartTransform| (Vec3::from_array(p.local_pos) + Quat::from_array(p.local_rot) * axle).distance(axle);
+        // A slow step, one that swings the origin over 100 units, and a steered one.
+        for (first, second) in [(wheel(0.0, 0.0), wheel(0.25, 0.0)), (wheel(0.3, 0.0), wheel(2.3, 0.0)), (wheel(1.0, 0.1), wheel(1.6, 0.2))] {
+            let t = track(&[first, second]);
+            // Between the writes, and run on past the newest.
+            for (tick, alpha) in [(2, 0.25), (2, 0.5), (3, 0.5)] {
+                let shown = drawn(&t, &second, clock(tick, alpha));
+                assert!(off(&shown) < 0.05, "{} off its axle at {tick} {alpha}", off(&shown));
+                assert_ne!(shown.local_rot, second.local_rot, "not blended at {tick} {alpha}");
+            }
+        }
+        // Near half a turn a step it is drawn as written, on the axle.
+        let fast = wheel(2.9, 0.0);
+        assert_eq!(drawn(&track(&[wheel(0.0, 0.0), fast]), &fast, clock(2, 0.5)), fast);
     }
 
     #[test]
