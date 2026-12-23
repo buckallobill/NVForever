@@ -92,6 +92,9 @@ pub struct AttachSpec {
 /// a roof or an overhang between does not leave the camera above it.
 const BODY_UNITS: f32 = 100.0;
 
+/// How long the camera takes to move back out once a wall lets it go, seconds.
+const LET_OUT: f32 = 0.5;
+
 /// A move in one write beyond these is a cut, drawn as written.
 const CUT_UNITS: f32 = 40.0;
 const CUT_RADIANS: f32 = 0.35;
@@ -204,6 +207,37 @@ impl Follow {
     }
 }
 
+/// How far short of its place a wall holds the camera: taken up at once, so nothing is seen
+/// through, and given back gently (critically damped toward what the wall still asks), so
+/// passing a wall's end is no jump.
+#[derive(Clone, Copy, Debug, Default)]
+struct Held {
+    short: f32,
+    speed: f32,
+}
+
+impl Held {
+    fn step(&mut self, wall: f32, dt: f32) -> f32 {
+        let w = 2.0 / LET_OUT;
+        let off = self.short - wall;
+        let j = self.speed + w * off;
+        let decay = (-w * dt).exp();
+        let short = wall + (off + j * dt) * decay;
+        if off <= 0.0 || short <= wall {
+            *self = Self {
+                short: wall,
+                speed: 0.0,
+            };
+        } else {
+            *self = Self {
+                short,
+                speed: (self.speed - w * j * dt) * decay,
+            };
+        }
+        self.short
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct LookState {
     yaw: f32,
@@ -235,6 +269,10 @@ struct Following {
     anchor: Anchor,
     axes: [Follow; 3],
     look: LookState,
+    /// What walls hold back of the pivot's and the eye's reach, and the offset they were
+    /// held at.
+    held: [Held; 2],
+    offset: Vec3,
     /// Where the camera was put and what it was pulled toward, game space.
     eye: Vec3,
     pivot: Vec3,
@@ -504,6 +542,8 @@ fn place(
                 Follow::new(goal.z),
             ],
             look: LookState::default(),
+            held: [Held::default(); 2],
+            offset: Vec3::from_array(spec.offset),
             eye: goal,
             pivot: goal,
         });
@@ -525,10 +565,16 @@ fn place(
     if let Look::Free(limits) = spec.look {
         following.look.step(attached.turn, &limits, dt);
     }
+    // A cut to another place takes nothing of the last one's walls with it.
+    let offset = Vec3::from_array(spec.offset);
+    if offset.distance(following.offset) > CUT_UNITS {
+        following.held = [Held::default(); 2];
+    }
+    following.offset = offset;
     // Toward the point of the anchor under (or over) the eye.
     let mut pivot = anchor.pos + frame * Vec3::new(0.0, 0.0, spec.offset[2]);
     if let (true, Some(phys)) = (spec.collide, phys.as_deref_mut()) {
-        let mut reach = |from: Vec3, to: Vec3| {
+        let mut reach = |from: Vec3, to: Vec3, held: &mut Held| {
             let along = to - from;
             let length = along.length();
             if length <= 1e-3 {
@@ -547,12 +593,19 @@ fn place(
                 length + WALL_MARGIN,
                 filter,
             );
-            pulled_in(from, to, hit.map(|h| h.distance))
+            let wall = length - (pulled_in(from, to, hit.map(|h| h.distance)) - from).length();
+            let short = held.step(wall, dt).min(length);
+            from + along * ((length - short) / length)
         };
+        let [under, behind] = &mut following.held;
         if spec.offset[2] > BODY_UNITS {
-            pivot = reach(anchor.pos + frame * Vec3::new(0.0, 0.0, BODY_UNITS), pivot);
+            pivot = reach(
+                anchor.pos + frame * Vec3::new(0.0, 0.0, BODY_UNITS),
+                pivot,
+                under,
+            );
         }
-        eye = reach(pivot, eye);
+        eye = reach(pivot, eye, behind);
     }
     following.eye = eye;
     following.pivot = pivot;
@@ -863,6 +916,44 @@ mod tests {
         frame(&mut world, 0.016);
         let at = eye(&world, camera);
         assert!((at.y - (-120.0 + WALL_MARGIN)).abs() < 1.0, "{at}");
+    }
+
+    #[test]
+    fn a_wall_that_lets_go_gives_the_camera_back_gently() {
+        const WALL: u32 = 0xFF10_0004;
+        let (mut world, camera) = world();
+        let mut phys = PhysState::default();
+        let v = vec![
+            [-500.0, -120.0, -500.0],
+            [500.0, -120.0, -500.0],
+            [500.0, -120.0, 500.0],
+            [-500.0, -120.0, 500.0],
+        ];
+        assert!(phys
+            .world
+            .add_query_trimesh(WALL, &v, &[[0, 1, 2], [0, 2, 3]]));
+        phys.world.update_queries();
+        world.insert_resource(phys);
+        let mut spec = chase(1);
+        spec.collide = true;
+        world
+            .resource_mut::<AttachedCamera>()
+            .set(Want::Attached(spec));
+        world.resource_mut::<AttachedCamera>().anchor = Some(anchor(Vec3::ZERO));
+        frame(&mut world, 0.016);
+        let held = -eye(&world, camera).y;
+        assert!((held - (120.0 - WALL_MARGIN)).abs() < 1.0, "{held}");
+        // Past the wall: the camera is still as near the anchor as it was, and backs away.
+        world.resource_mut::<AttachedCamera>().anchor = Some(anchor(Vec3::new(0.0, 300.0, 0.0)));
+        let mut last = held;
+        for i in 0..180 {
+            frame(&mut world, UNEVEN[i % 3]);
+            let now = 300.0 - eye(&world, camera).y;
+            assert!(now >= last - 0.01, "{now} after {last}");
+            assert!(now - last < 15.0, "{now} after {last}");
+            last = now;
+        }
+        assert!((last - 200.0).abs() < 1.0, "{last}");
     }
 
     #[test]
