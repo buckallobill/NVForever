@@ -244,6 +244,9 @@ impl Game<'_> {
     /// fast the player's next holster plays, taken at the same place. `SetCameraEase seconds
     /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`), and
     /// `SetViewKeyEase seconds` every later first/third change, 0 ending that.
+    /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
+    /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
+    /// of the damping off after a hard landing.
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -270,6 +273,27 @@ impl Game<'_> {
                     _ => return Some(Err("SetViewKeyEase takes seconds, 0 for none".to_string())),
                 };
                 self.gaps.view_key_ease_request = Some(seconds);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridelean" => {
+                let mut limits = [0.0_f32; 4];
+                let most = [720.0, 720.0, 720.0, 20000.0];
+                for (i, (limit, most)) in limits.iter_mut().zip(most).enumerate() {
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (0.0..=most).contains(n) => *limit = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideLean takes into [up flick 0..720] [accel 0..20000]".to_string())),
+                    }
+                }
+                self.gaps.ride_lean_request = Some(limits);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setriderebound" => {
+                let share = match args.first() {
+                    Some(XVal::Num(n)) if (0.0..=1.0).contains(n) => *n as f32,
+                    _ => return Some(Err("SetRideRebound takes a share, 0 to 1".to_string())),
+                };
+                self.gaps.ride_rebound_request = Some(share);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setnextholsterspeed" => {

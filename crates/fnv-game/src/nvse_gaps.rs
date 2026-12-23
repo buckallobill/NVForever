@@ -104,6 +104,10 @@ pub struct GapsState {
     /// SetViewKeyEase's ask: the seconds every first/third change moves over from now on, 0 for
     /// none.
     pub view_key_ease_request: Option<f32>,
+    /// SetRideLean's ask: the lean's rate limits, degrees a second, and its acceleration limit.
+    pub ride_lean_request: Option<[f32; 4]>,
+    /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
+    pub ride_rebound_request: Option<f32>,
     pub sneak_request: Option<bool>,
     /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
     /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).

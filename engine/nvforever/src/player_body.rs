@@ -5632,6 +5632,11 @@ fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Ve
     if own_view && reach < near {
         return crate::fade::STEPS;
     }
+    // A move that stays outside (asked and not yet begun, or from one outside view to another) takes nothing away,
+    // however close behind the body that camera is.
+    if ends.is_some_and(|(from, to)| off(from).min(off(to)) >= near) {
+        return crate::fade::STEPS;
+    }
     // By the body as drawn, not the eye: getting off puts the player beside the seat while the body is still on it,
     // and a camera passing that spot took the body away for a picture.
     let far = head.map_or(at.distance(eye), |h| at.distance(h));
@@ -8889,6 +8894,9 @@ mod tests {
         // A short move starts with the body whole at its far end.
         let near_orbit = to + Vec3::Y * 130.0;
         assert_eq!(own_body_step(near_orbit, eye, Some(head), Some((near_orbit, to)), false), whole);
+        // An asked move that has not begun, with the camera close behind the body: nothing is taken away.
+        let behind = to + Vec3::Y * 182.0;
+        assert_eq!(own_body_step(behind, eye, Some(head), Some((behind, behind)), false), whole);
         // The first-person rig: only at the eye.
         assert_eq!(own_rig_step(None), whole);
         assert_eq!(own_rig_step(Some(3.0)), whole);

@@ -738,7 +738,7 @@ pub fn enforce_locks(
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
 /// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
-pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>), mut ease: Option<ResMut<crate::view_ease::ViewEase>>) {
+pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>), mut ease: Option<ResMut<crate::view_ease::ViewEase>>, mut ride: Option<ResMut<crate::codemod_ride::RideToggle>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
     if let Some(first) = g.gaps.view_request.take() {
@@ -752,6 +752,16 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     if let Some(seconds) = g.gaps.view_key_ease_request.take() {
         if let Some(ease) = ease.as_deref_mut() {
             ease.keep(seconds);
+        }
+    }
+    if let Some(limits) = g.gaps.ride_lean_request.take() {
+        if let Some(ride) = ride.as_deref_mut() {
+            ride.set_lean_limits(limits);
+        }
+    }
+    if let Some(share) = g.gaps.ride_rebound_request.take() {
+        if let Some(ride) = ride.as_deref_mut() {
+            ride.set_landing_rebound(share);
         }
     }
     if let Some(sneak) = g.gaps.sneak_request.take() {
