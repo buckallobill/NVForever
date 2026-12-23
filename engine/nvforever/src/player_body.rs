@@ -5586,14 +5586,16 @@ fn own_body_step(far: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 
 fn fade_own_body(
     control: Option<Res<nvf_play::control::PlayerControl>>,
     layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
-    player: Option<Res<Player>>,
+    (player, ease): (Option<Res<Player>>, Option<Res<ViewEase>>),
     body: Option<Res<PlayerBody>>,
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
     mut meshes: Query<(&RenderLayers, &mut bevy::camera::visibility::VisibilityRange)>,
 ) {
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
-    let far = control.ease_body.map(|_| camera.translation.distance(nvf_play::space::to_bevy(player.eye())));
+    // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
+    let moving = control.ease_body.is_some() || ease.is_some_and(|e| e.busy());
+    let far = moving.then(|| camera.translation.distance(nvf_play::space::to_bevy(player.eye())));
     let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     for d in &body.third.drawn {
         let Ok((layer, mut range)) = meshes.get_mut(d.entity) else { continue };

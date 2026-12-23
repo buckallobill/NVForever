@@ -177,6 +177,12 @@ impl ViewEase {
         }
     }
 
+    /// Asked, or on the move: the camera may be between views. Known from the moment of the ask,
+    /// before `ease_body` is told.
+    pub fn busy(&self) -> bool {
+        self.moving || self.armed > 0.0
+    }
+
     #[cfg(test)]
     pub(crate) fn asked(&self) -> bool {
         self.armed > 0.0
