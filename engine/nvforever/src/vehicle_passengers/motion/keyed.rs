@@ -108,7 +108,8 @@ struct Track {
     seated: f32,
 }
 
-fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, entering: bool, place: &Place, open: f32, t: f32) -> Track {
+#[allow(clippy::too_many_arguments)]
+fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, own: Vec3, entering: bool, place: &Place, open: f32, t: f32) -> Track {
     let end = |seated: bool| if seated { sit } else { stand };
     let mut points = Vec::new();
     let mut turned = Vec::new();
@@ -119,6 +120,7 @@ fn track(motion: &SeatMotion, part: SeatPart, stand: Vec3, sit: Vec3, entering: 
         let (at, seated) = match k.anchor {
             SeatAnchor::Standing => (stand + place.frame * offset, 0.0),
             SeatAnchor::Seated => (sit + place.frame * offset, 1.0),
+            SeatAnchor::Body => (own + place.frame * offset, 1.0),
             SeatAnchor::Vehicle => (place.origin + place.frame * offset, 1.0),
             SeatAnchor::Door => ((place.door)(place.origin + place.frame * offset, open), 1.0),
         };
@@ -208,16 +210,21 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         scale: a.scale.lerp(b.scale, toward),
     }).collect();
     let mut posed = body(limbs, &locals);
-    let goal = |part| {
+    // `own` is where the part is now, and for the hips the straight way to the other pose.
+    let goal = |part, posed: &Body| {
         let (a, b) = (standing.part(limbs, part)?, seated.part(limbs, part)?);
-        Some((track(motion, part, a.translation, b.translation, entering, place, open, t), a.rotation, b.rotation))
+        let own = match part {
+            SeatPart::Hips => a.translation.lerp(b.translation, toward),
+            _ => posed.part(limbs, part)?.translation,
+        };
+        Some((track(motion, part, a.translation, b.translation, own, entering, place, open, t), a.rotation, b.rotation))
     };
-    if let Some((hips, ..)) = goal(SeatPart::Hips) {
+    if let Some((hips, ..)) = goal(SeatPart::Hips, &posed) {
         locals[0].translation += hips.at - posed.world[limbs.pelvis].translation;
         posed = body(limbs, &locals);
     }
     let mut off = [0.0; 5];
-    if let (Some(head), Some((goal, ..))) = (limbs.head, goal(SeatPart::Head)) {
+    if let (Some(head), Some((goal, ..))) = (limbs.head, goal(SeatPart::Head, &posed)) {
         // The whole back shares the bend, the upper bones most of what is left each time.
         for _ in 0..8 {
             for (n, &bone) in limbs.back.iter().enumerate() {
@@ -236,14 +243,14 @@ pub(crate) fn pose(limbs: &Limbs, stand: &[Transform], sit: &[Transform], motion
         _ => place.frame * Vec3::Y,
     };
     for (n, part) in [SeatPart::LeftFoot, SeatPart::RightFoot].into_iter().enumerate() {
-        let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part)) else { continue };
+        let (Some(leg), Some((goal, stood, sat))) = (limbs.legs[n], goal(part, &posed)) else { continue };
         off[3 + n] = reach(limbs, &mut locals, &mut posed, leg, goal.at, forward);
         let want = stood.slerp(sat, goal.seated);
         let now = posed.world[leg[2]].rotation;
         turn(limbs, &mut locals, &mut posed, leg[2], want * now.inverse());
     }
     for (n, part) in [SeatPart::LeftHand, SeatPart::RightHand].into_iter().enumerate() {
-        let (Some(arm), Some((goal, ..))) = (limbs.arms[n], goal(part)) else { continue };
+        let (Some(arm), Some((goal, ..))) = (limbs.arms[n], goal(part, &posed)) else { continue };
         off[1 + n] = reach(limbs, &mut locals, &mut posed, arm, goal.at, (-forward - up).normalize());
     }
     Posed { locals, open, off }

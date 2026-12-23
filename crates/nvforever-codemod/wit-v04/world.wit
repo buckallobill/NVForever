@@ -834,8 +834,9 @@ interface vehicle-motion {
     // its seated one (`turn`), or how far open the seat's door is (`door`).
     enum seat-part { hips, head, left-hand, right-hand, left-foot, right-foot, turn, door }
     // What a key's `pos` is measured from: where the part is in the standing pose or in the
-    // seated pose, the vehicle's origin, or the shut door, which carries the point as it opens.
-    enum seat-anchor { standing, seated, vehicle, door }
+    // seated pose, the vehicle's origin, the shut door, which carries the point as it opens, or
+    // where the moving body itself has the part (`body`: an arm that just hangs along).
+    enum seat-anchor { standing, seated, vehicle, door, body }
     // `pos` is right, forward and up along the vehicle, game units. For `turn` and `door` its x
     // is the fraction, 0 to 1, and the anchor is unused. `lift` raises the way from the key
     // before to this one. Two keys in one place hold the part still between them.

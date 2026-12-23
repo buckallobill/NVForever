@@ -3722,6 +3722,7 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                             Some("standing") => SeatAnchor::Standing,
                             Some("seated") => SeatAnchor::Seated,
                             Some("door") => SeatAnchor::Door,
+                            Some("body") => SeatAnchor::Body,
                             Some(other) => return Err(mlua::Error::RuntimeError(format!("unknown seat anchor '{other}'"))),
                         };
                         let zero = |x: Option<f32>| x.unwrap_or(0.0);

@@ -126,6 +126,7 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 | `vehicle` | the vehicle's origin (when left out) |
 | `standing`, `seated` | the same joint in the body's real standing or seated pose |
 | `door` | the vehicle's origin with the door shut; the door carries the point as it opens |
+| `body` | where the moving body itself has the joint: an arm that just hangs along |
 
 - Parts pass smoothly through their keys. Two keys in one place hold the part still between
   them, which plants a foot. `lift` raises the way from the key before.

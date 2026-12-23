@@ -1841,6 +1841,7 @@ impl vehicle_motion::Host for Data {
                 anchor: match k.anchor {
                     A::Standing => SeatAnchor::Standing, A::Seated => SeatAnchor::Seated,
                     A::Vehicle => SeatAnchor::Vehicle, A::Door => SeatAnchor::Door,
+                    A::Body => SeatAnchor::Body,
                 },
                 pos: from_vec3(k.pos),
                 lift: k.lift,

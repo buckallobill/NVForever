@@ -849,7 +849,7 @@ type SeatMotion = {
         part: "hips" | "head" | "left-hand" | "right-hand" | "left-foot" | "right-foot" | "turn" | "door",
         time: number,
         -- What x, y, z are measured from; "vehicle" when left out.
-        anchor: ("standing" | "seated" | "vehicle" | "door")?,
+        anchor: ("standing" | "seated" | "vehicle" | "door" | "body")?,
         x: number?, y: number?, z: number?,
         lift: number?,
     } },

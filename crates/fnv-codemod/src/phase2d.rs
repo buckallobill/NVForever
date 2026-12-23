@@ -376,7 +376,7 @@ pub enum SeatPart { Hips, Head, LeftHand, RightHand, LeftFoot, RightFoot, Turn, 
 
 /// What a [`SeatKey`]'s `pos` is measured from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeatAnchor { Standing, Seated, Vehicle, Door }
+pub enum SeatAnchor { Standing, Seated, Vehicle, Door, Body }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeatKey {
