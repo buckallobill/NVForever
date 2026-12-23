@@ -643,6 +643,14 @@ impl DialogueScreen {
         self.keyed
     }
 
+    /// No conversation runs. A party guest's ask still `waiting` for the host's answer
+    /// (`PartyState::opening`: the actor asked) keeps the aid's steps for it.
+    fn no_conversation(&mut self, waiting: Option<FormId>) {
+        if waiting.is_none() || self.aid.driver.as_ref().map(|d| d.actor) != waiting {
+            self.conversation_over();
+        }
+    }
+
     fn conversation_over(&mut self) {
         if let Some(d) = self.aid.driver.take() {
             if !d.steps.is_empty() {
@@ -900,7 +908,7 @@ pub(crate) fn input(
 
     // The aid's conversations whose time has come, on the world aids' clock
     // (`crate::pause::WorldAidClock`).
-    if let Some(s) = time.0.world_secs().and_then(|w| sc.aid.due(&rt.game, w, rt.game.dialogue.is_none())) {
+    if let Some(s) = time.0.world_secs().and_then(|w| sc.aid.due(&rt.game, w, rt.game.dialogue.is_none() && rt.game.party.opening.is_none())) {
         let who = s.who.clone().unwrap_or_default();
         let r = with_world(rt, &mut sim, |rt| {
             let r = fnv_game::runner::resolve(&rt.game, &who)?;
@@ -910,6 +918,12 @@ pub(crate) fn input(
             Ok((r, ByHand::Talk(_))) => {
                 info!("test aid NVF_PLAY_TEST_TALK: the player activated {who} ({r}); {} steps answer the conversation", s.steps.len());
                 sc.aid.driver = rt.game.dialogue_actor().map(|actor| Driver { actor, steps: s.steps.into() });
+                None
+            }
+            // A party guest: nothing opens until the host answers (`fnv_game::coop_party`).
+            Ok((r, ByHand::Greeted)) if rt.game.party.opening.is_some() => {
+                info!("test aid NVF_PLAY_TEST_TALK: the player activated {who} ({r}); the host is asked, {} steps wait for its answer", s.steps.len());
+                sc.aid.driver = rt.game.party.opening.map(|(actor, _)| Driver { actor, steps: s.steps.into() });
                 None
             }
             Ok((r, ByHand::Greeted)) => {
@@ -926,7 +940,7 @@ pub(crate) fn input(
     }
 
     let Some(conv) = rt.game.dialogue.clone() else {
-        sc.conversation_over();
+        sc.no_conversation(rt.game.party.opening.map(|(actor, _)| actor));
         for n in notes {
             st.trace_note(n);
         }
@@ -1363,6 +1377,22 @@ mod tests {
         // ...unless forced (the aids), which break off.
         assert_eq!(resolve(Act::Leave { force: true }, None, false), Act::BreakOff);
         assert_eq!(resolve(Act::Choose(1), None, true), Act::Choose(1), "other acts pass through");
+    }
+
+    /// A party guest's ask opens nothing until the host answers: the aid's steps wait for that
+    /// answer, and go with an ask refused or given up.
+    #[test]
+    fn the_aids_steps_wait_for_the_hosts_answer() {
+        let (asked, other) = (FormId(0x320), FormId(0x321));
+        let mut sc = DialogueScreen::default();
+        sc.aid.driver = Some(Driver { actor: asked, steps: [Step::Leave].into() });
+        sc.no_conversation(Some(asked));
+        assert_eq!(sc.aid.driver.as_ref().map(|d| d.steps.len()), Some(1));
+        sc.no_conversation(Some(other));
+        assert!(sc.aid.driver.is_none(), "steps for another actor are not kept");
+        sc.aid.driver = Some(Driver { actor: asked, steps: [Step::Leave].into() });
+        sc.no_conversation(None);
+        assert!(sc.aid.driver.is_none());
     }
 
     #[test]
