@@ -782,6 +782,9 @@ fn start(
                 }
             }
             phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
+        } else if !asleep && rig.reference == 0x14 {
+            // The player pushed or blown off their feet turns over as they go.
+            phys.world.tumble_ragdoll(rig.reference, velocity);
         }
         c.live = true;
         c.place = Some((phys.space, phys.worldspace));

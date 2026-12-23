@@ -1484,3 +1484,61 @@ fn a_knee_in_the_air_is_left_bent() {
     let angle = rag.joints[0].angles(&n[0], &n[1]).twist;
     assert!(1.22 - angle > 1.6, "still bent past a right angle: {angle}");
 }
+
+/// A man's elbows are stored further down the upper arm than his skeleton's: thrown, his arm must not stretch.
+#[test]
+fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 L Forearm", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [15.0, 0.0, 0.0], radius: 2.0 }, 2.0, [17.0, 0.0, 300.0]),
+            body("Bip01 L UpperArm", Shape::Capsule { a: [0.0, 0.0, 0.0], b: [14.0, 0.0, 0.0], radius: 2.0 }, 3.0, [0.0, 0.0, 300.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [19.4, 0.0, 0.0], JointKind::Ball)],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    w.add_ragdoll(&start(9, &rag, &rest));
+    for _ in 0..30 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let (e, s) = (n[0].translation, n[1].translation);
+    let length = ((e[0] - s[0]).powi(2) + (e[1] - s[1]).powi(2) + (e[2] - s[2]).powi(2)).sqrt();
+    assert!((length - 17.0).abs() < 0.3, "the upper arm is {length} long");
+}
+
+/// The share of 0.3 to 1.2 s of a flight a limb thrown flipping, `bend` bent, stays between some 30 and 95 degrees.
+fn thrown_bent(lower: &str, upper: &str, bend: f32) -> f32 {
+    let mut w = ground();
+    let (sin, cos) = 1.22f32.sin_cos();
+    let hinge = JointKind::Hinge { axis_a: Y, perp_a: [cos, 0.0, -sin], axis_b: Y, perp_b: X, limits: Some([-0.87, 1.52]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body(lower, Shape::Capsule { a: [3.0, 0.0, 0.0], b: [28.0, 0.0, 0.0], radius: 4.0 }, 5.0, [20.0, 0.0, 700.0]),
+            body(upper, Shape::Box { half_extents: [20.0, 6.0, 5.0] }, 20.0, [0.0, 0.0, 700.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [20.0, 0.0, 0.0], hinge)],
+        problems: vec![],
+    });
+    let (s, c) = (-bend).sin_cos();
+    let poses = [Iso { translation: [20.0, 0.0, 700.0], rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }, rag.bodies[1].rest()];
+    w.add_ragdoll(&start(9, &rag, &poses));
+    assert!(w.set_ragdoll_rigid_velocity(9, [5.0, 0.0, 700.0], [500.0, 0.0, 0.0], [0.0, 5.0, 0.0]));
+    let mut held = 0;
+    for step in 0..72 {
+        w.step();
+        let n = nodes(&w, 9);
+        let now = 1.22 - rag.joints[0].angles(&n[0], &n[1]).twist;
+        held += i32::from(step >= 18 && now > 0.5 && now < 1.7);
+    }
+    held as f32 / 54.0
+}
+
+/// Thrown, a rider was a stiff doll: the launch's spin drove knees and elbows straight and nothing bent them again.
+#[test]
+fn a_thrown_riders_knees_and_elbows_stay_bent_through_a_flip() {
+    let knee = thrown_bent("Bip01 L Calf", "Bip01 L Thigh", 1.73);
+    let elbow = thrown_bent("Bip01 L Forearm", "Bip01 L UpperArm", 1.26);
+    assert!(knee > 0.75 && elbow > 0.75, "bent for {knee} and {elbow} of the flight");
+}
