@@ -183,6 +183,19 @@ impl ViewEase {
         self.moving || self.armed > 0.0
     }
 
+    /// Units `camera` has left to come into a first-person view: the camera is going to one within [`NEAR_EYE`] of
+    /// `eye`. A mod can set that view back from the eyes (a saddle). `None` on the way to any other view.
+    pub fn into_eye(&self, camera: Vec3, eye: Vec3) -> Option<f32> {
+        self.asked.filter(|to| to.at.distance(eye) < NEAR_EYE).map(|to| to.at.distance(camera))
+    }
+
+    /// How near `camera` is to seeing as the player does: from the eye, or from the first-person view it is coming
+    /// into where that is nearer.
+    pub fn from_eye(&self, camera: Vec3, eye: Vec3) -> f32 {
+        let far = camera.distance(eye);
+        self.into_eye(camera, eye).map_or(far, |left| left.min(far))
+    }
+
     #[cfg(test)]
     pub(crate) fn asked(&self) -> bool {
         self.armed > 0.0
@@ -308,8 +321,8 @@ fn lead(
     }
     let body = ease
         .drawn
-        .filter(|_| ease.moving || ease.armed > 0.0)
-        .map(|seen| seen.at.distance(space::to_bevy(player.eye())) > NEAR_EYE);
+        .filter(|_| ease.busy())
+        .map(|seen| ease.from_eye(seen.at, space::to_bevy(player.eye())) > NEAR_EYE);
     if control.ease_body != body {
         control.ease_body = body;
     }
@@ -421,6 +434,20 @@ mod tests {
         ease.armed = 0.0;
         ease.saw(Pov::First);
         assert_eq!(ease.armed, 0.0);
+    }
+
+    #[test]
+    fn a_first_person_view_set_back_from_the_eyes_counts_as_them() {
+        let mut ease = ViewEase::default();
+        let to = |at| Pose { at, turn: Quat::IDENTITY };
+        ease.step(to(Vec3::new(0.0, 0.0, 30.0)), 0.016);
+        let camera = Vec3::new(0.0, 0.0, 70.0);
+        assert_eq!(ease.into_eye(camera, Vec3::ZERO), Some(40.0));
+        assert_eq!(ease.from_eye(camera, Vec3::ZERO), 40.0);
+        // Going anywhere else, only the eyes count.
+        ease.step(to(Vec3::new(0.0, 0.0, 200.0)), 0.016);
+        assert_eq!(ease.into_eye(camera, Vec3::ZERO), None);
+        assert_eq!(ease.from_eye(camera, Vec3::ZERO), 70.0);
     }
 
     #[test]

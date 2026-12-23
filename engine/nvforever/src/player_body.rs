@@ -5569,15 +5569,21 @@ impl Seen {
 /// A camera on the move sees the whole body from this far off the eye, and none of it at
 /// [`nvf_play::view_ease::NEAR_EYE`].
 const BODY_WHOLE: f32 = 120.0;
+/// The player's own arms come back over this last stretch of a move into first person.
+const ARMS_BACK: f32 = 12.0;
 
 /// The dither step (`fade.rs`) of one mesh of the body, the camera `far` from the eye while the view is on the
 /// move. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
-/// taken off for first person (`own_view`) stay.
-fn own_body_step(far: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
+/// taken off for first person (`own_view`) stay, but for a camera coming in over them (`left` units from the
+/// first-person view): they are back as it arrives.
+fn own_body_step(far: Option<f32>, left: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
     let near = nvf_play::view_ease::NEAR_EYE;
-    match far {
-        Some(far) if seen && !(arm && own_view) => crate::fade::step((far - near) / (BODY_WHOLE - near)),
-        _ => crate::fade::STEPS,
+    let Some(far) = far.filter(|_| seen) else { return crate::fade::STEPS };
+    let body = crate::fade::step((far - near) / (BODY_WHOLE - near));
+    match left {
+        _ if !(arm && own_view) => body,
+        Some(left) => body.max(crate::fade::step((ARMS_BACK - left) / ARMS_BACK)),
+        None => crate::fade::STEPS,
     }
 }
 
@@ -5594,12 +5600,14 @@ fn fade_own_body(
     let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
     let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
-    let moving = control.ease_body.is_some() || ease.is_some_and(|e| e.busy());
-    let far = moving.then(|| camera.translation.distance(nvf_play::space::to_bevy(player.eye())));
+    let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
+    let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
+    let far = moving.then(|| ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye)));
+    let left = ease.as_ref().and_then(|e| e.into_eye(at, eye));
     let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     for d in &body.third.drawn {
         let Ok((layer, mut range)) = meshes.get_mut(d.entity) else { continue };
-        range.set_if_neq(crate::fade::drawn(own_body_step(far, *layer == Seen::layer(true), d.arm, own_view)));
+        range.set_if_neq(crate::fade::drawn(own_body_step(far, left, *layer == Seen::layer(true), d.arm, own_view)));
     }
 }
 
@@ -8749,14 +8757,20 @@ mod tests {
     #[test]
     fn the_body_fades_as_a_moving_view_nears_the_eye() {
         let whole = crate::fade::STEPS;
-        assert_eq!(own_body_step(None, true, false, false), whole);
-        assert_eq!(own_body_step(Some(200.0), true, false, false), whole);
-        assert_eq!(own_body_step(Some(90.0), true, false, false), whole / 2);
-        assert_eq!(own_body_step(Some(40.0), true, false, true), 0);
-        assert_eq!(own_body_step(Some(40.0), true, true, false), 0);
+        assert_eq!(own_body_step(None, None, true, false, false), whole);
+        assert_eq!(own_body_step(Some(200.0), None, true, false, false), whole);
+        assert_eq!(own_body_step(Some(90.0), None, true, false, false), whole / 2);
+        assert_eq!(own_body_step(Some(40.0), None, true, false, true), 0);
+        assert_eq!(own_body_step(Some(40.0), None, true, true, false), 0);
         // The arms of a first-person body stay, and a mesh only the sun sees keeps its shadow.
-        assert_eq!(own_body_step(Some(40.0), true, true, true), whole);
-        assert_eq!(own_body_step(Some(40.0), false, false, false), whole);
+        assert_eq!(own_body_step(Some(40.0), None, true, true, true), whole);
+        assert_eq!(own_body_step(Some(40.0), None, false, false, false), whole);
+        // Coming into first person the own arms get out of the way too, and are back on arrival.
+        assert_eq!(own_body_step(Some(40.0), Some(40.0), true, true, true), 0);
+        assert_eq!(own_body_step(Some(90.0), Some(90.0), true, true, true), whole / 2);
+        assert_eq!(own_body_step(Some(6.0), Some(6.0), true, true, true), whole / 2);
+        assert_eq!(own_body_step(Some(0.0), Some(0.0), true, true, true), whole);
+        assert_eq!(own_body_step(Some(6.0), Some(6.0), true, false, true), 0);
     }
 
     #[test]
