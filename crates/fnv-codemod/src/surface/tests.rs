@@ -35,6 +35,15 @@ fn mark(at: [f32; 3]) -> Mark {
     }
 }
 
+/// A mark with everything one can have.
+fn sign() -> Mark {
+    Mark {
+        sheet: r"textures\signs\a.dds".into(), grid: [1, 1], cell: [0, 0], parts: names(&["lid"]), area: Some([0.1, 0.2, 0.6, 0.9]),
+        background: Some(Background { of: Ground::Color([0.5, 0.1, 0.0]), low: 0.1, high: 0.3 }), tint: Some([0.8, 0.5, 0.1]), painted: true,
+        ..mark([0.4; 3])
+    }
+}
+
 fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|&n| n.to_owned()).collect()
 }
@@ -279,12 +288,24 @@ fn busy() -> SurfaceState {
     s
 }
 
+fn signed() -> SurfaceState {
+    let mut s = SurfaceState::default();
+    s.add_mark(sign()).unwrap();
+    s
+}
+
 #[test]
 fn a_packed_state_comes_back_and_stays_small() {
     let s = busy();
     let bytes = s.pack();
     assert!(bytes.len() < 5000, "{}", bytes.len());
     assert_eq!(SurfaceState::unpack(&bytes).unwrap(), s);
+    let s = signed();
+    assert_eq!(SurfaceState::unpack(&s.pack()).unwrap(), s);
+    let mut there = SurfaceState::default();
+    let delta = SurfaceDelta::between(&there, &s).unwrap().pack();
+    SurfaceDelta::unpack(&delta).unwrap().apply(&mut there).unwrap();
+    assert_eq!(there, s);
 }
 
 #[test]
@@ -311,19 +332,19 @@ fn bytes_that_are_not_a_state_are_refused() {
     long.push(0);
     assert!(SurfaceState::unpack(&long).is_err());
     // One byte changed: refused, or a state inside every bound. Never a panic.
-    let base = busy();
-    for i in (0..400).chain((400..good.len()).step_by(17)) {
-        for v in [0, 1, 127, 128, 255] {
-            let mut bytes = good.clone();
-            bytes[i] = v;
-            if let Ok(s) = SurfaceState::unpack(&bytes) {
+    for (i, v, base) in [busy(), signed()].iter().flat_map(|base| {
+        let places = (0..base.pack().len()).filter(|i| *i < 400 || i % 17 == 0);
+        places.flat_map(move |i| [0, 1, 127, 128, 255].map(|v| (i, v, base)))
+    }) {
+        let mut bytes = base.pack();
+        bytes[i] = v;
+        if let Ok(s) = SurfaceState::unpack(&bytes) {
+            s.validate().unwrap();
+        }
+        if let Ok(d) = SurfaceDelta::unpack(&bytes) {
+            let mut s = base.clone();
+            if d.apply(&mut s).is_ok() {
                 s.validate().unwrap();
-            }
-            if let Ok(d) = SurfaceDelta::unpack(&bytes) {
-                let mut s = base.clone();
-                if d.apply(&mut s).is_ok() {
-                    s.validate().unwrap();
-                }
             }
         }
     }
