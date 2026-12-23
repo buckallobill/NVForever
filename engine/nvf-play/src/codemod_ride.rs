@@ -940,8 +940,6 @@ impl Chase {
 // [design] Bike crash follow camera: tracks the ragdoll pelvis from behind and above
 // the throw direction at ~4.27 m (within 3.5-5 m; 70 game units/m), sphere-cast
 // against the world like `Chase::clip_camera` and eased smoothly.
-const CRASH_CAM_BACK: f32 = 4.0 * 70.0;
-const CRASH_CAM_UP: f32 = 1.5 * 70.0;
 /// Height above the crash camera from which a ray looks down for the ground under it.
 const CRASH_CAM_GROUND_PROBE: f32 = 200.0;
 /// Extra gap kept between the crash camera's lens sphere and the ground.
@@ -950,13 +948,19 @@ const CRASH_CAM_GROUND_CLEARANCE: f32 = 6.0;
 const CRASH_CAM_MAX_GROUND_LIFT: f32 = 120.0;
 const CRASH_CAM_PIVOT_UP: f32 = 18.0;
 const CRASH_CAM_RADIUS: f32 = 10.0;
-const CRASH_CAM_PULL_IN_TAU: f32 = 0.035;
-const CRASH_CAM_PULL_OUT_TAU: f32 = 0.25;
-const CRASH_CAM_POS_TAU: f32 = 0.14;
+/// The arm's full length and its usual elevation: 4 m back and 1.25 m over the point watched.
+const CRASH_CAM_ARM: f32 = 293.0;
+const CRASH_CAM_RISE: f32 = 0.3;
+const CRASH_CAM_STEEPEST: f32 = 1.5;
+/// The nearest a wall or car brings the lens to the rider, and how far over a car or the wreck it passes.
+const CRASH_CAM_NEAREST: f32 = 110.0;
+const CRASH_CAM_PAD: f32 = 30.0;
+/// Seconds a lower elevation stays clear before the camera comes down to it.
+const CRASH_CAM_LOWER_WAIT: f32 = 0.5;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
 
 /// How far to the side of a wreck the crash camera begins to rise over it.
-const OVER_MARGIN: f32 = 40.0;
+const OVER_MARGIN: f32 = 60.0;
 
 /// A solid the crash camera stays out of that its physics body does not cover whole, such
 /// as a car up to its roof: a box in game space.
@@ -1010,8 +1014,9 @@ impl CameraBlock {
     }
 }
 
-/// Bike-only third-person follow camera active while the crashed rider's ragdoll
-/// flies and slides (`nvforever` `player_knockdown::follow`).
+/// Bike-only third-person follow camera for the whole of a crash, from the throw to the rider standing
+/// (`nvforever` `player_knockdown::follow`). It stays behind the throw, on one side; what stands in its way takes it
+/// higher or closer, never round, and everything it does is eased.
 #[derive(Clone, Copy, Debug)]
 pub struct CrashCamera {
     /// The bike that was crashed.
@@ -1020,8 +1025,50 @@ pub struct CrashCamera {
     pub wreck: Option<CameraBlock>,
     throw_dir: Vec2,
     chassis: Option<u32>,
-    pull_in: f32,
-    last: Option<Transform>,
+    view: Option<CrashView>,
+}
+
+/// Where the crash camera is: an arm from the point it watches, each part sprung toward its goal.
+#[derive(Clone, Copy, Debug)]
+struct CrashView {
+    /// The point watched, over the pelvis, and how far it is raised out of a car.
+    aim: [Spring; 3],
+    over: Spring,
+    /// The arm's angle from straight behind the throw, its elevation and its length.
+    turn: Spring,
+    rise: Spring,
+    reach: Spring,
+    /// The elevation being sought, and how long a lower one has been clear.
+    goal: f32,
+    lower_for: f32,
+    /// How far the lens is lifted off the ground.
+    ground: Spring,
+    rot: Quat,
+}
+
+/// A critically damped spring: no overshoot and no step in speed, at any frame time.
+#[derive(Clone, Copy, Debug, Default)]
+struct Spring {
+    at: f32,
+    speed: f32,
+}
+
+impl Spring {
+    fn at(at: f32) -> Self {
+        Self { at, speed: 0.0 }
+    }
+
+    /// Move toward `to`, getting most of the way in about `time` seconds.
+    fn toward(&mut self, to: f32, time: f32, dt: f32) -> f32 {
+        let rate = 2.0 / time;
+        let x = rate * dt;
+        let decay = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+        let off = self.at - to;
+        let pull = (self.speed + rate * off) * dt;
+        self.speed = (self.speed - rate * pull) * decay;
+        self.at = to + (off + pull) * decay;
+        self.at
+    }
 }
 
 impl CrashCamera {
@@ -1034,8 +1081,7 @@ impl CrashCamera {
             wreck: None,
             throw_dir,
             chassis: crash.chassis,
-            pull_in: 0.0,
-            last: None,
+            view: None,
         }
     }
 
@@ -1052,69 +1098,27 @@ impl CrashCamera {
         filter
     }
 
-    fn target_eye(&mut self, phys: &mut PhysState, pelvis: Vec3, blocks: &[CameraBlock], dt: f32) -> (Vec3, Vec3) {
-        let filter = self.filter(phys);
-        let queries = phys.world.queries_no_hitvol();
-        // Lift the sweep origin slightly above the lying pelvis (clamped under low
-        // ceilings) so the probe sphere clears the ground the ragdoll rests on.
-        let lift = match queries.ray(
-            pelvis.to_array(),
-            [0.0, 0.0, 1.0],
-            CRASH_CAM_PIVOT_UP + CRASH_CAM_RADIUS,
-            &filter,
-        ) {
-            Some(hit) => (hit.distance - CRASH_CAM_RADIUS).clamp(0.0, CRASH_CAM_PIVOT_UP),
-            None => CRASH_CAM_PIVOT_UP,
-        };
-        let mut origin = pelvis + Vec3::Z * lift;
-        // Thrown onto a car: look from over its roof, not from inside it.
-        for block in blocks {
-            if block.holds(origin, CRASH_CAM_RADIUS) {
-                origin.z = block.top() + CRASH_CAM_RADIUS + 1.0;
-            }
-        }
-        let arm = Vec3::new(
-            -self.throw_dir.x * CRASH_CAM_BACK,
-            -self.throw_dir.y * CRASH_CAM_BACK,
-            (CRASH_CAM_UP - lift).max(0.0),
-        );
-        let len = arm.length();
-        let dir = arm / len.max(1e-4);
-        let from = fnv_collide::Iso {
-            translation: origin.to_array(),
+    /// How much of the arm from `from` along `dir` is clear of the world and of `blocks`.
+    fn clear(phys: &mut PhysState, filter: &fnv_phys::Filter, from: Vec3, dir: Vec3, blocks: &[CameraBlock]) -> f32 {
+        let start = fnv_collide::Iso {
+            translation: from.to_array(),
             ..fnv_collide::Iso::IDENTITY
         };
-        let clear = match queries.sweep(
-            &fnv_collide::Shape::Sphere {
-                radius: CRASH_CAM_RADIUS,
-            },
-            &from,
-            (dir * len).to_array(),
-            &filter,
+        let clear = match phys.world.queries_no_hitvol().sweep(
+            &fnv_collide::Shape::Sphere { radius: CRASH_CAM_RADIUS },
+            &start,
+            (dir * CRASH_CAM_ARM).to_array(),
+            filter,
         ) {
-            Ok(Some(hit)) => (len * hit.fraction - 2.0).max(0.0),
-            Ok(None) | Err(_) => len,
+            Ok(Some(hit)) => (CRASH_CAM_ARM * hit.fraction - 2.0).max(0.0),
+            Ok(None) | Err(_) => CRASH_CAM_ARM,
         };
-        let clear = blocks.iter().fold(clear, |clear, block| {
-            clear.min(len * block.clear(origin, origin + dir * len, CRASH_CAM_RADIUS))
-        });
-        let target_pull = if clear < len {
-            (len - clear + 6.0).min(len)
-        } else {
-            0.0
-        };
-        let dt = dt.max(0.0);
-        let tau = if target_pull > self.pull_in {
-            CRASH_CAM_PULL_IN_TAU
-        } else {
-            CRASH_CAM_PULL_OUT_TAU
-        };
-        self.pull_in += (target_pull - self.pull_in) * (1.0 - (-dt / tau).exp());
-        self.pull_in = self.pull_in.clamp(len - clear, len);
-        (origin, origin + dir * (len - self.pull_in))
+        blocks.iter().fold(clear, |clear, block| {
+            clear.min(CRASH_CAM_ARM * block.clear(from, from + dir * CRASH_CAM_ARM, CRASH_CAM_RADIUS))
+        })
     }
 
-    /// Track `pelvis_game` (game space) with an eased, sphere-cast follow camera.
+    /// Track `pelvis_game` (game space). The first frame starts from where `t` looks from.
     pub fn update(
         &mut self,
         phys: &mut PhysState,
@@ -1124,93 +1128,93 @@ impl CrashCamera {
         t: &mut Transform,
     ) {
         let pelvis = Vec3::from_array(pelvis_game);
-        if !pelvis.is_finite() {
+        if !pelvis.is_finite() || !t.translation.is_finite() {
             return;
         }
-        let (origin, want_eye_game) = self.target_eye(phys, pelvis, blocks, dt);
-        let want_eye_bevy = space::to_bevy(want_eye_game.to_array());
-        let target_bevy = space::to_bevy(pelvis_game);
-        let dt = dt.max(0.0);
-        let pos_k = 1.0 - (-dt / CRASH_CAM_POS_TAU).exp();
-        let rot_k = 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp();
-        let from = self.last.unwrap_or(*t);
-        let mut out_pos = from.translation.lerp(want_eye_bevy, pos_k);
-        // Keep the eased lens clear of any wall between the pelvis and the eased spot.
-        let out_game = Vec3::from_array(space::to_game(out_pos));
-        let ease_delta = out_game - origin;
-        let ease_len = ease_delta.length();
-        if ease_len > 1e-3 {
-            let filter = self.filter(phys);
-            let from_iso = fnv_collide::Iso {
-                translation: origin.to_array(),
-                ..fnv_collide::Iso::IDENTITY
-            };
-            if let Ok(Some(hit)) = phys.world.queries_no_hitvol().sweep(
-                &fnv_collide::Shape::Sphere {
-                    radius: CRASH_CAM_RADIUS,
-                },
-                &from_iso,
-                ease_delta.to_array(),
-                &filter,
-            ) {
-                let safe = (ease_len * hit.fraction - 2.0).max(0.0);
-                if safe < ease_len {
-                    out_pos =
-                        space::to_bevy((origin + ease_delta * (safe / ease_len)).to_array());
-                }
-            }
+        let dt = dt.clamp(0.0, 0.1);
+        let above = pelvis + Vec3::Z * CRASH_CAM_PIVOT_UP;
+        let side = (-self.throw_dir.y).atan2(-self.throw_dir.x);
+        let out = Vec3::from_array(space::to_game(t.translation)) - above;
+        let flat = out.truncate().length();
+        let mut view = self.view.unwrap_or(CrashView {
+            aim: above.to_array().map(Spring::at),
+            over: Spring::default(),
+            // From the rider's own eyes there is no side to come from.
+            turn: Spring::at(if flat > 30.0 { wrap_angle(out.y.atan2(out.x) - side) } else { 0.0 }),
+            rise: Spring::at(out.z.atan2(flat).min(CRASH_CAM_STEEPEST)),
+            reach: Spring::at(out.length()),
+            goal: CRASH_CAM_RISE,
+            lower_for: 0.0,
+            ground: Spring::default(),
+            rot: t.rotation,
+        });
+        for (spring, to) in view.aim.iter_mut().zip(above.to_array()) {
+            spring.toward(to, 0.08, dt);
         }
-        // Nor may the eased lens cross a car on its way there.
-        {
-            let eye = Vec3::from_array(space::to_game(out_pos));
-            let clear = blocks.iter().fold(1.0_f32, |clear, block| {
-                clear.min(block.clear(origin, eye, CRASH_CAM_RADIUS))
-            });
-            if clear < 1.0 {
-                out_pos = space::to_bevy(origin.lerp(eye, clear).to_array());
-            }
-        }
-        // The sphere sweep can slip under sloped terrain; keep the lens above the ground
-        // under it with a straight-down ray (rays always see the heightfield).
-        {
-            let eye = Vec3::from_array(space::to_game(out_pos));
-            let filter = self.filter(phys);
-            let probe_top = eye + Vec3::Z * CRASH_CAM_GROUND_PROBE;
-            if let Some(hit) = phys.world.queries_no_hitvol().ray(
-                probe_top.to_array(),
-                [0.0, 0.0, -1.0],
-                2.0 * CRASH_CAM_GROUND_PROBE,
-                &filter,
-            ) {
-                let min_z = hit.point[2] + CRASH_CAM_RADIUS + CRASH_CAM_GROUND_CLEARANCE;
-                // A big rise means the ray met a roof or bridge deck above, not the ground.
-                if eye.z < min_z && min_z - eye.z <= CRASH_CAM_MAX_GROUND_LIFT {
-                    out_pos = space::to_bevy(eye.with_z(min_z).to_array());
-                }
-            }
-        }
-        if let Some(wreck) = self.wreck {
-            let eye = Vec3::from_array(space::to_game(out_pos));
-            out_pos = space::to_bevy(eye.with_z(wreck.lifted(eye, CRASH_CAM_RADIUS + 4.0)).to_array());
-        }
-        let want_rot = if (out_pos - target_bevy).length_squared() > 1e-4 {
-            let to = (target_bevy - out_pos).normalize();
-            let up = if to.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-            Transform::from_translation(out_pos)
-                .looking_at(target_bevy, up)
-                .rotation
-        } else {
-            from.rotation
+        let aim = Vec3::new(view.aim[0].at, view.aim[1].at, view.aim[2].at);
+        // Thrown onto a car: watch from over its roof, not from inside it.
+        let over = blocks.iter().fold(0.0_f32, |over, block| over.max(block.lifted(aim, CRASH_CAM_PAD) - aim.z));
+        let pivot = aim + Vec3::Z * view.over.toward(over, 0.1, dt);
+        let turn = view.turn.toward(0.0, 0.4, dt);
+        let filter = self.filter(phys);
+        let along = |rise: f32| {
+            let yaw = side + turn;
+            Vec3::new(yaw.cos() * rise.cos(), yaw.sin() * rise.cos(), rise.sin())
         };
-        let out_rot = from.rotation.slerp(want_rot, rot_k).normalize();
-        if out_pos.is_finite() && out_rot.is_finite() {
-            let out = Transform {
-                translation: out_pos,
-                rotation: out_rot,
-                scale: Vec3::ONE,
-            };
-            self.last = Some(out);
-            *t = out;
+        // The lowest elevation with nearly the whole arm clear, else the clearest. It is taken at once going up, and
+        // only after it has stayed clear going down, so that the camera never swaps between two places.
+        let mut best = (CRASH_CAM_RISE, -1.0_f32);
+        for rise in [CRASH_CAM_RISE, 0.52, 0.79, 1.05, 1.31, CRASH_CAM_STEEPEST] {
+            let clear = Self::clear(phys, &filter, pivot, along(rise), blocks);
+            if clear > best.1 {
+                best = (rise, clear);
+            }
+            if clear >= 0.8 * CRASH_CAM_ARM {
+                best = (rise, clear);
+                break;
+            }
+        }
+        view.lower_for = if best.0 < view.goal { view.lower_for + dt } else { 0.0 };
+        if best.0 > view.goal || view.lower_for > CRASH_CAM_LOWER_WAIT {
+            view.goal = best.0;
+        }
+        let lowering = view.goal < view.rise.at;
+        let rise = view.rise.toward(view.goal, if lowering { 0.6 } else { 0.25 }, dt);
+        let dir = along(rise);
+        let room = Self::clear(phys, &filter, pivot, dir, blocks).max(CRASH_CAM_NEAREST);
+        let closing = room < view.reach.at;
+        let reach = view.reach.toward(room, if closing { 0.1 } else { 0.35 }, dt);
+        let mut eye = pivot + dir * reach;
+        // Never inside a car or the wreck: over them, rising from a little to their side.
+        for block in blocks.iter().chain(&self.wreck) {
+            eye.z = block.lifted(eye, CRASH_CAM_PAD);
+        }
+        // The arm can slip under sloped ground: keep the lens above what lies under it.
+        let mut lift = 0.0;
+        if let Some(hit) = phys.world.queries_no_hitvol().ray(
+            (eye + Vec3::Z * CRASH_CAM_GROUND_PROBE).to_array(),
+            [0.0, 0.0, -1.0],
+            2.0 * CRASH_CAM_GROUND_PROBE,
+            &filter,
+        ) {
+            let need = hit.point[2] + CRASH_CAM_RADIUS + CRASH_CAM_GROUND_CLEARANCE - eye.z;
+            // A big rise means the ray met a roof or bridge deck above, not the ground.
+            if need > 0.0 && need <= CRASH_CAM_MAX_GROUND_LIFT {
+                lift = need;
+            }
+        }
+        let rising = lift > view.ground.at;
+        eye.z += view.ground.toward(lift, if rising { 0.05 } else { 0.3 }, dt);
+        let eye_bevy = space::to_bevy(eye.to_array());
+        let look = space::to_bevy((pivot - Vec3::Z * CRASH_CAM_PIVOT_UP).to_array()) - eye_bevy;
+        if look.length_squared() > 1e-2 {
+            let up = if look.normalize().y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let want = Transform::default().looking_to(look, up).rotation;
+            view.rot = view.rot.slerp(want, 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp()).normalize();
+        }
+        if eye_bevy.is_finite() && view.rot.is_finite() {
+            self.view = Some(view);
+            *t = Transform { translation: eye_bevy, rotation: view.rot, scale: Vec3::ONE };
         }
     }
 }
@@ -9041,8 +9045,8 @@ mod tests {
         // First step eases partway rather than snapping outright.
         cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
         let after_one = Vec3::from_array(space::to_game(view.translation));
-        assert!(view.translation.distance(start) > 1.0);
-        assert!(after_one.x > pelvis[0] - CRASH_CAM_BACK + 10.0);
+        assert!(view.translation.distance(start) < 30.0);
+        assert!(after_one.x > pelvis[0] - CRASH_CAM_ARM + 10.0);
         // After ~1 s the camera settles behind (-X) and above (+Z) the pelvis at 3.5-5 m.
         for _ in 0..80 {
             cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
@@ -9079,13 +9083,47 @@ mod tests {
         }
         let clear = Vec3::from_array(space::to_game(view.translation));
         assert!(clear.x < -270.0, "chassis ignored: {clear:?}");
-        // A world wall behind the throw direction pulls the sphere-cast camera in front of it.
+        // A wall behind the throw direction: the camera comes in front of it or goes over it, keeping its distance.
         assert!(phys.world.add_static_box(501, [-145.0, 0.0, 80.0], [5.0, 80.0, 100.0]));
-        for _ in 0..40 {
+        for _ in 0..90 {
             cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
         }
-        let clipped = Vec3::from_array(space::to_game(view.translation));
-        assert!(clipped.x > -135.0 && clipped.x < -110.0, "pulled clear of wall: {clipped:?}");
+        let held = Vec3::from_array(space::to_game(view.translation));
+        assert!(held.x > -135.0 || held.z > 185.0, "clear of the wall: {held:?}");
+        assert!(held.distance(Vec3::from_array(pelvis)) > 100.0, "not on the rider: {held:?}");
+    }
+
+    /// A rider rocking against a car, so that the arm is blocked one frame and clear the next: the camera takes one
+    /// place and stays, and never steps.
+    #[test]
+    fn crash_camera_does_not_swap_places_against_a_car() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let car = CameraBlock { center: Vec3::new(-150.0, 0.0, 50.0), rot: Quat::IDENTITY, half: Vec3::new(40.0, 80.0, 50.0) };
+        for dt in [0.007_f32, 0.016, 0.033] {
+            let mut cam = CrashCamera::new(&crash);
+            let mut view = Transform::from_translation(space::to_bevy([-280.0, 0.0, 120.0]));
+            let mut last = view.translation;
+            for i in 0..(3.0 / dt) as usize {
+                // The car is there one frame and a hand's width aside the next.
+                let aside = if i % 2 == 0 { 0.0 } else { 200.0 };
+                let blocks = [CameraBlock { center: car.center + Vec3::Y * aside, ..car }];
+                cam.update(&mut phys, [0.0, 0.0, 20.0], &blocks, dt, &mut view);
+                if i as f32 * dt > 2.0 {
+                    let step = view.translation.distance(last);
+                    assert!(step < 120.0 * dt + 1.0, "{dt}: a step of {step} at {i}");
+                }
+                last = view.translation;
+            }
+        }
     }
 
     #[test]
@@ -9100,9 +9138,8 @@ mod tests {
             push_dir: [1.0, 0.0, 0.0],
             throw_dir: [1.0, 0.0],
         };
-        // A car close behind the rider holds the camera in and low, where the wreck lies.
-        let car = CameraBlock { center: Vec3::new(-150.0, 0.0, 60.0), rot: Quat::IDENTITY, half: Vec3::new(60.0, 80.0, 60.0) };
-        let wreck = |x: f32| CameraBlock { center: Vec3::new(x, 0.0, 38.5), rot: Quat::IDENTITY, half: Vec3::new(40.0, 28.0, 38.5) };
+        // A wreck standing higher than the camera's usual place.
+        let wreck = |x: f32| CameraBlock { center: Vec3::new(x, 0.0, 100.0), rot: Quat::IDENTITY, half: Vec3::new(40.0, 28.0, 100.0) };
         let mut cam = CrashCamera::new(&crash);
         let mut view = Transform::from_translation(space::to_bevy([-60.0, 0.0, 110.0]));
         let mut last: Option<Vec3> = None;
@@ -9110,7 +9147,7 @@ mod tests {
         for i in 0..240 {
             let lies = wreck(200.0 - i as f32 * 2.0);
             cam.wreck = Some(lies);
-            cam.update(&mut phys, [0.0, 0.0, 20.0], &[car], 0.016, &mut view);
+            cam.update(&mut phys, [0.0, 0.0, 20.0], &[], 0.016, &mut view);
             let eye = Vec3::from_array(space::to_game(view.translation));
             assert!(!lies.holds(eye, CRASH_CAM_RADIUS), "frame {i}: inside the wreck at {eye:?}");
             if i > 60 {

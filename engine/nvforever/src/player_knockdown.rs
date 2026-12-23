@@ -13,7 +13,9 @@
 //!   person. For the getting up the view is the third-person camera behind the player (in
 //!   first person too), and a first-person view comes back once the player stands. The view
 //!   and the body's pose stay as they lay until the get-up clip is laid over the body
-//!   ([`PoseHold`]), then both change in one cut [design].
+//!   ([`PoseHold`]), then both change in one cut. A bike crash has one camera of its own
+//!   from the throw to the rider standing ([`CrashCamera`]). Once up, the camera eases back
+//!   to the player's view [design].
 //! - **Controls**: all held from the fall until the get-up clip is over
 //!   (`nvf_play::script::ScriptState::locks`).
 //! - **Lying**: the side the body lies on (the knocked-out NPCs' rule, `knockouts.rs`) is
@@ -93,6 +95,45 @@ pub struct PlayerKnockdown {
     first_rig_hidden: bool,
     /// The lying pose kept on the body at the start of a get-up.
     hold: Option<PoseHold>,
+    /// The player is up and the camera is still on its way back to their own view.
+    leaving: Option<Leave>,
+}
+
+/// Seconds the camera takes back to the player's view once they stand.
+const LEAVE_SECONDS: f32 = 0.7;
+/// Nearer the player's eye than this the view has arrived: the body is put away and the first-person arms come back.
+const LEAVE_NEAR: f32 = 45.0;
+
+/// The way back from the knockdown's view.
+#[derive(Clone, Copy)]
+struct Leave {
+    from: Transform,
+    age: f32,
+    /// Still far enough from the player's eye to see them from outside.
+    outside: bool,
+}
+
+/// `share` of the way from `from` to `to`, going round the player's `eye` rather than through the body, and ending
+/// behind it: position and view turn the same way about.
+fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transform {
+    let wrap = |a: f32| a.sin().atan2(a.cos());
+    let (a, b) = (from.translation - eye, to.translation - eye);
+    let back = -(to.rotation * Vec3::NEG_Z);
+    let angle = |v: Vec3, or: Vec3| {
+        let v = if v.xz().length() > 1.0 { v } else { or };
+        v.x.atan2(v.z)
+    };
+    let start = angle(a, back);
+    let turn = wrap(angle(b, back) - start);
+    let at = start + turn * share;
+    let reach = a.xz().length() * (1.0 - share) + b.xz().length() * share;
+    let translation = eye + Vec3::new(at.sin() * reach, a.y * (1.0 - share) + b.y * share, at.cos() * reach);
+    let (yaw, pitch, roll) = from.rotation.to_euler(EulerRot::YXZ);
+    let (to_yaw, to_pitch, to_roll) = to.rotation.to_euler(EulerRot::YXZ);
+    // The view's turn that goes the same way round as the camera does.
+    let turned = turn + wrap(to_yaw - yaw - turn);
+    let rotation = Quat::from_euler(EulerRot::YXZ, yaw + turned * share, pitch + (to_pitch - pitch) * share, roll + wrap(to_roll - roll) * share);
+    Transform { translation, rotation, scale: to.scale }
 }
 
 /// Seconds the lying pose is held at most: the clip is laid over it in about a quarter of one.
@@ -196,13 +237,13 @@ impl PlayerKnockdown {
     /// too: the body is seen from outside, never with the first-person arms drawn over it
     /// (#7449).
     pub fn camera_outside(&self) -> bool {
-        self.down.as_ref().is_some_and(|d| d.outside_view)
+        self.down.as_ref().is_some_and(|d| d.outside_view) || self.leaving.is_some_and(|l| l.outside)
     }
 
     /// Whether the first-person rig (arms and weapon) must stay hidden for this knockdown,
     /// from the fall through lying and getting up until the player stands again.
     pub fn hides_first_person(&self) -> bool {
-        self.down.is_some()
+        self.down.is_some() || self.leaving.is_some_and(|l| l.outside)
     }
 
     /// Whether the camera shows the player from outside this frame: the player's own view
@@ -372,6 +413,9 @@ fn watch(
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let kd = &mut *kd;
+    if kd.leaving.is_some() && (rt.game.is_dead(me) || death.down() || rt.game.knockout(me).is_some()) {
+        kd.leaving = None;
+    }
     // Revived in co-op: down again at once, in the pose the body lies in (no shove), to
     // get up from it. Not while still dead or the death camera still has the body. Only
     // `coop.rs` sets `revived`, so single player never comes here [design].
@@ -630,6 +674,8 @@ fn watch(
                 info!("player knockdown: the player is up {:.1} s after the fall; the controls{} are theirs again", d.real, if was_first { " and the first-person view" } else { "" });
                 control.knockdown_cam = false;
                 d.view_back(&mut control);
+                // The view goes back from where it is, not at once.
+                kd.leaving = d.outside_view.then(|| cams.single().ok().map(|&from| Leave { from, age: 0.0, outside: true })).flatten();
                 kd.down = None;
                 kd.sync_first_rig_log(false);
             }
@@ -655,8 +701,20 @@ type CrashCars<'w, 's> = (
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars,
+    (cars, children, meshes): CrashCars, player: Option<Res<Player>>,
 ) {
+    // Up again: `t` is the player's own view this frame, and the camera is on its way to it.
+    if kd.down.is_none() {
+        let (Some(mut leave), Some(player), Ok(mut t)) = (kd.leaving, player, cams.single_mut()) else { return };
+        leave.age += real.delta_secs();
+        let share = (leave.age / LEAVE_SECONDS).clamp(0.0, 1.0);
+        let eye = space::to_bevy(player.eye());
+        *t = leave_view(eye, leave.from, *t, share * share * (3.0 - 2.0 * share));
+        leave.outside = t.translation.distance(eye) > LEAVE_NEAR;
+        kd.leaving = (share < 1.0).then_some(leave);
+        kd.sync_first_rig_log(false);
+        return;
+    }
     let holding = kd.hold.as_ref().is_some_and(|h| !h.release);
     let Some(d) = kd.down.as_mut() else { return };
     let Ok(mut t) = cams.single_mut() else { return };
@@ -680,15 +738,15 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         }
         return;
     }
-    if !matches!(d.phase, Phase::Lying) {
+    if !matches!(d.phase, Phase::Lying) && d.crash_cam.is_none() {
         // Getting up: the third-person camera takes over only once the clip lies where the body does.
         if let Some(view) = d.view.filter(|_| holding) {
             *t = view;
         }
         return;
     }
-    // Bike crash: follow the ragdoll pelvis from behind/above the throw direction while
-    // flying and sliding, then hand back to the knockdown's get-up view unchanged.
+    // Bike crash: one camera follows the pelvis from behind and above the throw, through the flight, the slide and
+    // the get-up.
     if let Some(crash_cam) = d.crash_cam.as_mut() {
         let pelvis = d
             .body
@@ -697,10 +755,16 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             .map(space::to_game)
             .or_else(|| phys.world.ragdoll_center(FormId::PLAYER_REF.0));
         if let Some(pelvis) = pelvis {
+            // It goes on from the view it had, which the first frame takes from the fall.
+            if let Some(from) = d.view.or(d.held) {
+                *t = from;
+            }
             let blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
             crash_cam.wreck = crate::codemod_vehicles::camera_block(crash_cam.root, &children, &meshes, &globals);
             crash_cam.update(&mut phys, pelvis, &blocks, real.delta_secs(), &mut t);
             d.view = Some(*t);
+        } else if let Some(view) = d.view {
+            *t = view;
         }
         return;
     }
@@ -724,6 +788,24 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn the_way_back_goes_round_the_player_without_a_step() {
+        let eye = Vec3::new(10.0, 90.0, -20.0);
+        // The player faces -Z; the camera is in front of them, looking back.
+        let from = Transform::from_translation(eye + Vec3::new(30.0, 60.0, -280.0)).looking_at(eye, Vec3::Y);
+        for to in [Transform::from_translation(eye), Transform::from_translation(eye + Vec3::new(0.0, 20.0, 150.0))] {
+            let mut last = leave_view(eye, from, to, 0.0);
+            assert!(last.translation.distance(from.translation) < 0.01 && last.rotation.angle_between(from.rotation) < 0.01);
+            for i in 1..=100 {
+                let now = leave_view(eye, from, to, i as f32 / 100.0);
+                assert!(now.translation.distance(last.translation) < 12.0, "{i}: {:?} to {:?}", last.translation, now.translation);
+                assert!(now.rotation.angle_between(last.rotation) < 0.05, "{i}: the view steps");
+                last = now;
+            }
+            assert!(last.translation.distance(to.translation) < 0.01 && last.rotation.angle_between(to.rotation) < 0.01);
+        }
     }
 
     #[test]
