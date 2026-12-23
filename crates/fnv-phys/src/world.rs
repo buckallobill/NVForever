@@ -2077,7 +2077,7 @@ impl PhysWorld {
     /// Scene queries on the current state (updates the broad phase first if needed).
     pub fn queries(&mut self) -> Queries<'_> {
         self.update_queries();
-        Queries { world: self, skip_hit_volumes: false, character: None }
+        Queries { world: self, skip_hit_volumes: false, rig_boxes: false, character: None }
     }
 
     /// Scene queries for callers that ignore `Owner::Actor` hit volumes (e.g. sight rays,
@@ -2085,7 +2085,7 @@ impl PhysWorld {
     /// so actor pose writes do not trigger redundant full-world broad-phase rebuilds [design].
     pub fn queries_no_hitvol(&mut self) -> Queries<'_> {
         self.update_queries_no_hitvol();
-        Queries { world: self, skip_hit_volumes: true, character: None }
+        Queries { world: self, skip_hit_volumes: true, rig_boxes: false, character: None }
     }
 
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
@@ -2458,10 +2458,6 @@ impl Filter {
         if self.no_actors && matches!(owner, Owner::Character { .. } | Owner::Actor { .. }) {
             return false;
         }
-        // A mod rig's box is its hit volume.
-        if c.user_data & crate::rig_collision::RIG_BOX != 0 && self.skips_actor_volumes() {
-            return false;
-        }
         if let Owner::Ref { layer, .. } | Owner::Actor { layer, .. } = owner {
             if self.exclude_layers.contains(layer) {
                 return false;
@@ -2499,10 +2495,23 @@ pub struct SweepHit {
 pub struct Queries<'a> {
     world: &'a PhysWorld,
     skip_hit_volumes: bool,
+    rig_boxes: bool,
     character: Option<(crate::layers::LayerSet, bool)>,
 }
 
 impl Queries<'_> {
+    /// Let rays stop on the boxes round mod rigs ([`PhysWorld::set_rig_box`]). Only for
+    /// weapon fire: every other ray passes them.
+    pub fn meeting_rig_boxes(mut self) -> Self {
+        self.rig_boxes = true;
+        self
+    }
+
+    /// The rig boxes a ray from `origin` (physics units) passes; `None` for all of them.
+    fn ray_boxes(&self, origin: Vector) -> Option<Vec<ColliderHandle>> {
+        self.rig_boxes.then(|| self.world.rig_boxes_holding(origin))
+    }
+
     /// Apply the controller's owner rules in addition to the query filter.
     pub fn for_character(mut self, ignore: crate::layers::LayerSet, passes: bool) -> Self {
         self.character = Some((ignore, passes));
@@ -2518,8 +2527,8 @@ impl Queries<'_> {
         self.with_filter_boxes(filter, None, f)
     }
 
-    /// [`Self::with_filter`] for a ray, which alone meets rig boxes (all but `inside`).
-    /// Without `inside` every rig box is passed: a body, sweep or overlap.
+    /// [`Self::with_filter`] for a ray that may meet rig boxes (all but `inside`).
+    /// Without `inside` every rig box is passed.
     fn with_filter_boxes<R>(&self, filter: &Filter, inside: Option<&[ColliderHandle]>, f: impl FnOnce(QueryFilter) -> R) -> R {
         let w = &self.world.w;
         let pred = |h: ColliderHandle, c: &Collider| {
@@ -2552,8 +2561,8 @@ impl Queries<'_> {
         let dir = vec3(direction).try_normalize()?;
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
-        let inside = self.world.rig_boxes_holding(ray.origin);
-        let (c, hit) = self.with_filter_boxes(filter, Some(&inside), |f| {
+        let inside = self.ray_boxes(ray.origin);
+        let (c, hit) = self.with_filter_boxes(filter, inside.as_deref(), |f| {
             let qp = w.query_pipeline_with_filter(f);
             let found = first_hit(
                 qp.bvh,
@@ -2587,8 +2596,8 @@ impl Queries<'_> {
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
         // Ties as in `ray` (`first_hit`): owner, segment, then the hit's normal and subshape.
-        let inside = self.world.rig_boxes_holding(ray.origin);
-        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter_boxes(filter, Some(&inside), |f| {
+        let inside = self.ray_boxes(ray.origin);
+        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter_boxes(filter, inside.as_deref(), |f| {
             w.intersect_ray(ray, max_distance * self.world.k, true, f).map(|(c, co, hit)| (self.ray_hit(c, &ray, hit), Owner::segment(co.user_data), hit.subshape)).collect()
         });
         hits.sort_by(|(a, sa, ta), (b, sb, tb)| {

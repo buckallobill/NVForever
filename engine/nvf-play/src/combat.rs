@@ -4312,7 +4312,7 @@ impl CombatWorld for PhysView<'_> {
         let mut physics = self.physics.borrow_mut();
         // A ghost's hit volume is passed; counted when it would have been struck.
         if !self.ghosts.is_empty() {
-            let struck = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f).map(|h| h.owner.key());
+            let struck = physics.queries_for_ray(from, d, len, &f).meeting_rig_boxes().ray(from, d, len, &f).map(|h| h.owner.key());
             if struck.is_some_and(|k| self.ghosts.iter().any(|&a| k == Key::Actor(a as u32))) {
                 GHOST_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -4325,7 +4325,8 @@ impl CombatWorld for PhysView<'_> {
                 f.exclude.extend(self.player);
             }
         }
-        let h = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f)?;
+        // Weapon fire is what a mod rig's box is there for.
+        let h = physics.queries_for_ray(from, d, len, &f).meeting_rig_boxes().ray(from, d, len, &f)?;
         let player_hit = can_hit_player && self.player == Some(h.owner.key());
         Some(WorldHit {
             point: h.point,
