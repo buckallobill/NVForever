@@ -68,9 +68,9 @@ pub(crate) fn show_drawn_car_view(
         }
         return;
     }
-    let third = view.third && !seated;
+    let third = view.third && (!seated || view.crossing);
     let seen = Seen { body: third, head: third, arms: third, weapon: false };
-    show_rigs(rigs, &mut commands, &mut visibility, seen, view.first && seated, view.hidden);
+    show_rigs(rigs, &mut commands, &mut visibility, seen, view.first && (seated || view.crossing), view.hidden);
 }
 
 /// `NVF_INTERP_TRACE=1`: once a frame while the player rides, what of them is drawn and
