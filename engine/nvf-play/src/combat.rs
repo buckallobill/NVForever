@@ -4252,6 +4252,10 @@ struct PhysView<'a> {
     /// What the player's grab holds (`crate::grab`): the player's own rays pass it, as
     /// they pass the player (#6943).
     held: Option<Key>,
+    /// The car the player sits in ([`PhysState::seat_car`]): the player's own rays pass it.
+    seat_car: Option<[u32; 2]>,
+    /// The others in that car ([`PhysState::seat_mates`]): passed by them too.
+    seat_mates: &'a [u32],
 }
 
 impl PhysView<'_> {
@@ -4292,6 +4296,8 @@ impl CombatWorld for PhysView<'_> {
         // and swings pass it, or one held (or left held) there stops every shot (#6943).
         if ignore.contains(&PLAYER) {
             f.exclude.extend(self.held);
+            f.exclude.extend(self.seat_car.into_iter().flatten().map(Key::Ref));
+            f.exclude.extend(self.seat_mates.iter().flat_map(|&a| [Key::Actor(a), Key::Character(a)]));
             // The player's own living bodies (a code mod's physical rig, under the player's
             // reference): its shots and swings start inside them [design, owner 2026-12-12].
             f.exclude.push(Key::Actor(FormId::PLAYER_REF.0));
@@ -4498,7 +4504,8 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
+    let seat_car = phys.seat_car;
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car, seat_mates: &phys.seat_mates }
 }
 
 /// An actor's current value as the formulas read it (within its range: S.P.E.C.I.A.L.
@@ -10257,6 +10264,39 @@ mod tests {
         phys.npcs.insert(id, NpcBody { prev_feet: ch.feet, ch, velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
         phys.world.set_actor_volume(id, fnv_phys::HitVolume { feet: [0.0, 0.0, 30.0], radius: 8.0, height: 30.0, dead: false });
         phys
+    }
+
+    #[test]
+    fn a_rider_shoots_past_their_own_car_and_its_riders_only() {
+        // A car the player sits in (a wall at y 100), its driver at y 200, somebody outside it
+        // at y 250 and another car at y 300.
+        let mut phys = PhysState::default();
+        let wall = |y: f32| [[-50.0, y, 0.0], [50.0, y, 0.0], [50.0, y, 120.0], [-50.0, y, 120.0]];
+        for (car, y) in [(0xfe00_0001, 100.0), (0xfe00_0002, 300.0)] {
+            phys.world.add_query_trimesh(car, &wall(y), &[[0, 1, 2], [0, 2, 3]]);
+        }
+        for (id, y) in [(0x1234, 200.0), (0x4321, 250.0)] {
+            phys.world.set_actor_volume(id, fnv_phys::HitVolume { feet: [0.0, y, 0.0], radius: 8.0, height: 100.0, dead: false });
+        }
+        phys.world.update_queries();
+        let shot = |phys: &mut PhysState, shooter: ActorId| {
+            view(phys, None, None).ray([0.0, 0.0, 50.0], [0.0, 400.0, 50.0], &[shooter]).map(|h| (h.actor, h.distance.round()))
+        };
+
+        // Standing outside, the player's shot and another's both stop on the car.
+        assert_eq!(shot(&mut phys, PLAYER), Some((None, 100.0)));
+        assert_eq!(shot(&mut phys, 0x99), Some((None, 100.0)));
+
+        phys.seat_car = Some([0, 0xfe00_0001]);
+        phys.seat_mates = vec![0x1234];
+        // Seated in it: past the car and the driver, to whoever stands beyond.
+        assert_eq!(shot(&mut phys, PLAYER), Some((Some(0x4321), 242.0)));
+        // Another's shot from outside still hits the car.
+        assert_eq!(shot(&mut phys, 0x99), Some((None, 100.0)));
+        // Only that car is passed.
+        phys.world.remove_actor_volume(0x4321);
+        phys.world.update_queries();
+        assert_eq!(shot(&mut phys, PLAYER), Some((None, 300.0)));
     }
 
     #[test]

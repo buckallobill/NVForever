@@ -32,11 +32,14 @@ pub(super) fn from_the_seat(at: Vec3, eyes: &[Vec3]) -> bool {
 /// the camera [`drive_body`] read was last frame's: draw the arms or the body by the one
 /// that draws this frame. The eye they were posed on counts too, for a layer placed a
 /// frame behind.
+///
+/// A passenger's walking arms and weapon are moved whole onto that camera, so they ride
+/// and look with it; from outside the seat the body is drawn in their place.
 pub(crate) fn show_drawn_car_view(
     mut body: ResMut<PlayerBody>,
     mut commands: Commands,
     mut visibility: Query<&mut Visibility>,
-    transforms: Query<&mut Transform>,
+    mut transforms: Query<&mut Transform>,
     parents: Query<&ChildOf>,
     cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
     (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
@@ -45,9 +48,20 @@ pub(crate) fn show_drawn_car_view(
     let (Some(bridge), Some(cars)) = (phase2d.as_deref(), cars.as_deref()) else { return };
     let Some(now) = cars.player_ride_pose(bridge, &|e| placed_now(e, &transforms, &parents)) else { return };
     let camera = cameras.iter().next().and_then(|e| placed_now(e, &transforms, &parents));
-    let Some((_, at)) = camera else { return };
-    let seated = from_the_seat(Vec3::from_array(nvf_play::space::to_game(at)), &[now.eye, view.pose.eye]);
+    let Some((rotation, at)) = camera else { return };
+    let eye = Vec3::from_array(nvf_play::space::to_game(at));
+    let seated = from_the_seat(eye, &[now.eye, view.pose.eye]);
     let Some(rigs) = body.body.as_mut() else { return };
+    if let Some((seen, first)) = view.walking.filter(|_| seated) {
+        show_rigs(rigs, &mut commands, &mut visibility, seen, first, view.hidden);
+        let ahead = Vec3::from_array(nvf_play::space::to_game(rotation * Vec3::NEG_Z));
+        let Some([outer, _]) = rigs.first.as_ref().and_then(|f| f.lens) else { return };
+        if let Ok(mut t) = transforms.get_mut(outer) {
+            t.translation = eye;
+            t.rotation = look_frame(ahead);
+        }
+        return;
+    }
     let third = view.third && !seated;
     let seen = Seen { body: third, head: third, arms: third, weapon: false };
     show_rigs(rigs, &mut commands, &mut visibility, seen, view.first && seated, view.hidden);
@@ -82,6 +96,25 @@ pub(crate) fn trace_seated_view(
         frame.0,
         at.distance(pose.eye) / 0.7
     );
+}
+
+/// A shot is taken before the car is drawn for this frame: move where it starts, at the
+/// eye and at the muzzle, by what the car will have moved by then.
+pub(crate) fn carry_passenger_shot(
+    body: Res<PlayerBody>,
+    time: Res<Time>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+    mut player: ResMut<Player>,
+    mut anim: ResMut<WeaponAnim>,
+) {
+    if !body.carry_shot {
+        return;
+    }
+    let Some(velocity) = phase2d.as_deref().zip(cars.as_deref()).and_then(|(bridge, cars)| cars.seat_velocity(bridge)) else { return };
+    let step = nvf_play::space::to_game(velocity * time.delta_secs());
+    let carried = |p: [f32; 3]| [p[0] + step[0], p[1] + step[1], p[2] + step[2]];
+    player.body_eye = player.body_eye.map(carried);
+    anim.muzzle = anim.muzzle.map(carried);
 }
 
 // Check the actual entity chains after pose edits, before propagation.

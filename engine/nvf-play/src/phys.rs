@@ -88,6 +88,11 @@ pub struct PhysState {
     pub stepper: Stepper,
     /// The player's character, once placed.
     pub player: Option<Character>,
+    /// The physics body and pick box of the code-mod car the player sits in: the player's
+    /// own shots and swings start inside them and pass them.
+    pub seat_car: Option<[u32; 2]>,
+    /// The others seated in that car: the player's own shots and swings pass them too.
+    pub seat_mates: Vec<u32>,
     /// Where the game's own placement last put the player in this space: the start's or
     /// the save's position once its cells are in (`crate::player`'s `place_initial`), a
     /// travel's arrival ([`travel`]) or a seamless crossing's ([`PhysState::swap_place`]).
@@ -289,6 +294,8 @@ impl PhysState {
             sinks_owed: false,
             stepper: Stepper::default(),
             player: None,
+            seat_car: None,
+            seat_mates: Vec::new(),
             npcs: BTreeMap::new(),
             worldspace: 0,
             space: Space::Exterior,

@@ -2101,6 +2101,9 @@ struct CarView {
     third: bool,
     first: bool,
     hidden: bool,
+    /// A passenger, whose arms and weapon are the walking ones: what of the rigs is seen from
+    /// the seat, and whether the arms are.
+    walking: Option<(Seen, bool)>,
 }
 
 #[derive(Resource, Default)]
@@ -2150,6 +2153,9 @@ pub struct PlayerBody {
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
+    /// A code-mod car passenger can shoot this frame: where the shot starts rides with the
+    /// car ([`ride::carry_passenger_shot`]).
+    carry_shot: bool,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
@@ -2703,6 +2709,15 @@ impl Plugin for PlayerBodyPlugin {
                     .before(ride::lock_rendered_seat)
                     .before(sync_codemod_body_visibility_mask)
                     .before(VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                Update,
+                ride::carry_passenger_shot
+                    .after(nvf_play::player::BodySet)
+                    .in_set(nvf_play::PlaySet::Activation)
+                    .before(nvf_play::combat::CombatSteps)
+                    .run_if(resource_exists::<WeaponAnim>)
+                    .run_if(resource_exists::<Player>),
             )
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
@@ -5938,11 +5953,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips, phase2d, vehicle_render, global_tfs, cam_tfs), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, mut knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips, phase2d, vehicle_render, global_tfs, cam_tfs, consumed, cam_layers), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, mut knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&GlobalTransform>, Query<&GlobalTransform, With<nvf_play::PlayerCamera>>),
+        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&GlobalTransform>, Query<&GlobalTransform, With<nvf_play::PlayerCamera>>, Option<Res<nvf_play::codemod_p2b::ControlConsumeState>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>),
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
@@ -5981,6 +5996,7 @@ fn drive_body(
     state.ridden = None;
     state.car_arms = None;
     state.car_view = None;
+    state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let own_body = state.first_person_body && !headless;
@@ -6004,6 +6020,30 @@ fn drive_body(
         None
     };
     let ride = bike_ride.or(car_ride);
+    // A passenger in a code-mod car has no wheel to hold: the arms and the weapon are the
+    // walking ones. Not in a seat whose script holds the attack control (it has a gun of
+    // its own).
+    let vats_on = vats.as_deref().is_some_and(|v| v.active());
+    let armed = phase2d.as_deref().and_then(|b| b.player_seat_company()).is_some_and(|(role, _)| role != nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatRole::Driver)
+        && !consumed.as_deref().is_some_and(|c| c.is_consumed(nvf_play::bindings::Control::Use));
+    // Posed on the camera's eye and aimed by it while the view sits in the seat, else on the
+    // seat's eye. Which is drawn is chosen once the camera is placed.
+    let camera = cam_tfs.iter().next().map(|gt| (Vec3::from_array(nvf_play::space::to_game(gt.translation())), *gt.forward()));
+    let passenger = car_ride.filter(|_| armed).map(|p| match camera {
+        Some((eye, ahead)) if ride::from_the_seat(eye, &[p.eye]) => (p, eye, Some(ahead)),
+        _ => (p, p.eye, None),
+    });
+    // Only a view that is aimed by its script: one that follows the player's own look
+    // already has the heading, and writing it back would stop the look.
+    let own_aim = cam_layers.as_deref().is_some_and(|c| {
+        let view = c.resolve_pose(0.0);
+        view.look_at.or(view.world_target).is_some()
+    });
+    if let Some((_, _, Some(ahead))) = passenger.filter(|_| own_aim && !vats_on) {
+        let ahead = nvf_play::space::to_game(ahead);
+        player.heading = ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU);
+        player.pitch = ahead[2].atan2(ahead[0].hypot(ahead[1]));
+    }
     let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
             return;
@@ -6080,12 +6120,14 @@ fn drive_body(
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
 
     // What the character is doing.
-    let (grounded, swimming, ground_gap) = phys.player.as_ref().map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
+    // A held passenger stands on nothing: not falling.
+    let character = phys.player.as_ref().filter(|_| passenger.is_none());
+    let (grounded, swimming, ground_gap) = character.map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
     // The body's vertical velocity in the air, for the weapon's jump and landing.
-    let vertical = phys.player.as_ref().filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
+    let vertical = character.filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
     let stance = if swimming {
         Stance::Swim
-    } else if control.sneak {
+    } else if control.sneak && passenger.is_none() {
         Stance::Sneak
     } else {
         Stance::Stand
@@ -6112,7 +6154,10 @@ fn drive_body(
     if placed {
         m.third.reset();
     }
-    if dt > 0.0 && !placed {
+    if passenger.is_some() {
+        // Carried, not walking: the car's motion moves no arm.
+        (m.speed, m.velocity, m.turn_rate) = (0.0, Vec2::ZERO, 0.0);
+    } else if dt > 0.0 && !placed {
         // The step's speed, velocity and turn rate, smoothed alike at any frame rate.
         let follow = |tau: f32| 1.0 - (-dt / tau).exp();
         let step = m.last_feet.map_or(Vec2::ZERO, |l| Vec2::new(feet[0] - l[0], feet[1] - l[1]) / dt);
@@ -6133,6 +6178,8 @@ fn drive_body(
     // step, so they climb it smoothly; the feet stay where the character is
     // (`nvf_play::phys::step_lift`, owner's playtest list 7 item 9).
     let feet = [feet[0], feet[1], feet[2] + phys.drawn_lift_of(FormId::PLAYER_REF.0)];
+    // A passenger's arms are built where a standing player's eye would be the camera's.
+    let feet = passenger.map_or(feet, |(_, eye, _)| [eye.x, eye.y, eye.z - player.eye_height]);
     let airborne_before = m.airborne;
     m.airborne = if grounded || swimming { 0.0 } else { m.airborne + dt };
     let was_falling = m.falling;
@@ -6161,7 +6208,9 @@ fn drive_body(
     // From outside throughout a knockdown too (fall, lie and get-up, in solo and co-op),
     // even while `ControlLocks::ALL` holds `control.pov` in first person
     // (`PlayerKnockdown::camera_outside`): no first-person arms drawn over the rising body.
-    let third_view = if let Some(car_pose) = car_ride {
+    let third_view = if passenger.is_some() {
+        false
+    } else if let Some(car_pose) = car_ride {
         cam_tfs
             .iter()
             .next()
@@ -6175,7 +6224,7 @@ fn drive_body(
     };
     // A general attachment locks the feet while the usual gun and pose-claim paths
     // continue to drive the body. Only the legacy vehicle path owns the whole rig.
-    if ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none()) {
+    if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
@@ -6215,7 +6264,7 @@ fn drive_body(
                 }
             }
         }
-        state.car_view = car_ride.map(|pose| CarView { pose, third, first, hidden });
+        state.car_view = car_ride.map(|pose| CarView { pose, third, first, hidden, walking: None });
         // Until the camera is placed, last frame's says which is drawn.
         third &= third_view;
         if either {
@@ -6531,7 +6580,7 @@ fn drive_body(
         // Not while an idle drives the view (the opening's wake-up): the arms rig plays
         // the idle and the body would stand where the view lies [design: owner report
         // 2026-10-16, "the players own body standing over themselves"].
-        upright: own_body && !third_view && body.first.is_some() && idles.held.is_none(),
+        upright: own_body && !third_view && passenger.is_none() && body.first.is_some() && idles.held.is_none(),
         aiming: control.aiming,
         speed: m.speed,
         attack: Some(attack),
@@ -7195,7 +7244,28 @@ fn drive_body(
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
     let first_shown = !headless && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
+    // A passenger, until the camera is placed: last frame's says which is drawn.
+    let walk = (seen, first_shown);
+    let (seen, first_shown) = match passenger {
+        Some((_, _, None)) => (Seen { body: true, head: true, arms: true, weapon: false }, false),
+        _ => walk,
+    };
     show_rigs(body, &mut commands, &mut visibility, seen, first_shown, hidden);
+    if let Some((p, eye, ahead)) = passenger {
+        // The body stays in its seat, for its shadow and for the view from outside.
+        let scale = body.scale * script_scale;
+        let (third, _) = ride::pose(&mut body.third, p, None, None, scale, &mut ctx, &mut transforms);
+        state.ridden = third.then_some(p);
+        state.car_view = Some(CarView { pose: p, third: true, first: false, hidden, walking: Some(walk) });
+        // Shots and swings start at the camera's eye ([`ride::carry_passenger_shot`]). No
+        // shooting with the view outside the seat, unless it is VATS that has the camera.
+        player.body_eye = Some(eye.to_array());
+        state.carry_shot = ahead.is_some() || vats_on;
+        if !state.carry_shot {
+            anim.ready = false;
+            anim.muzzle = None;
+        }
+    }
 
     m.log_elapsed += dt;
     if m.log_elapsed >= 1.0 {
