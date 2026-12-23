@@ -283,6 +283,10 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - It rests during a conversation, while another camera (free, scripted, photo, kill cam) has the view, and, with `rests_under_pipboy = true` (off by default), while the full Pip-Boy is up. If the anchor is gone the player's own camera stands.
 - As with any camera layer, shots, picking and sound come from the player, not from the camera. With `look = "player"` the crosshair and shots follow the camera's line. With `"free"` the player's pitch reads 0, so a mounted gun that aims by the player's look wants `"player"`.
 
+The offset, `look_at` and the angles you write once a movement tick are drawn in between
+the ticks, so a camera you move by script moves evenly. A move of more than 40 units or
+20 degrees in one write is a cut.
+
 ### Audio Control, Live Acoustics & Raycast-Batch (`api = "0.3.1"`)
 
 - **Extended `audio-3d` (`audio-3d-ext`, `audio.play`):** `is-playing`, `stop-sound-fade` (`0..=5000 ms`), read-only `{ vfs-path }`, and optional `category` / `initial-decision` (`32` new sounds/mod/frame, `128` active cap).

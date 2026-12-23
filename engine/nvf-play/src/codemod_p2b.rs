@@ -853,6 +853,8 @@ pub struct CameraLayerState {
     /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
     /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
     pose_tracks: BTreeMap<ModLayerKey, TickTrack<CameraPoseLayer>>,
+    /// The last writes of each attached layer, for drawing it between movement ticks.
+    attach_tracks: BTreeMap<ModLayerKey, TickTrack<AttachSpec>>,
     /// Pose-layer writes so far.
     pose_writes: u64,
     roll_rad: ScalarLayers,
@@ -905,6 +907,8 @@ impl CameraLayerState {
             body_visibility: spec.body_visibility,
             ..Default::default()
         };
+        // `set_layer` drops what the name had; an attached layer written again keeps its writes.
+        let track = self.attach_tracks.remove(&ModLayerKey::new(owner, name));
         if !self.set_layer(owner, name, layer) {
             return false;
         }
@@ -916,6 +920,9 @@ impl CameraLayerState {
             ..Default::default()
         });
         self.pose_tracks.remove(&key);
+        let mut track = track.unwrap_or_default();
+        track.write(attach.clone());
+        self.attach_tracks.insert(key.clone(), track);
         self.attaches.insert(key, attach);
         true
     }
@@ -923,22 +930,26 @@ impl CameraLayerState {
     /// The attachment that has the camera: the highest attached layer, unless a layer above it
     /// places the camera itself.
     fn top_attach(&self) -> Option<&AttachSpec> {
+        self.top_attach_entry().map(|(_, attach)| attach)
+    }
+
+    fn top_attach_entry(&self) -> Option<(&ModLayerKey, &AttachSpec)> {
         fn order<'a>(key: &'a ModLayerKey, layer: &CameraPoseLayer) -> (i32, u32, &'a ModLayerKey) {
             (layer.priority, layer.load_ordinal, key)
         }
-        let (top, attach) = self
+        let (top, key, attach) = self
             .attaches
             .iter()
             .filter_map(|(key, attach)| {
                 let layer = self.pose_layers.get(key).filter(|l| l.weight > 0.0)?;
-                Some((order(key, layer), attach))
+                Some((order(key, layer), key, attach))
             })
             .max_by(|a, b| a.0.cmp(&b.0))?;
         let over = self
             .pose_layers
             .iter()
             .any(|(k, l)| l.override_pos.is_some() && l.weight > 0.0 && order(k, l) > top);
-        (!over).then_some(attach)
+        (!over).then_some((key, attach))
     }
 
     /// Whether the script turns the view itself, so what is fired along the view (a car
@@ -962,8 +973,10 @@ impl CameraLayerState {
         if self.attaches.is_empty() {
             return Want::None;
         }
-        if let Some(attach) = self.top_attach() {
-            return Want::Attached(attach.clone());
+        if let Some((key, attach)) = self.top_attach_entry() {
+            // Between the steps' writes, as the other layers are drawn.
+            let drawn = clock.and_then(|c| self.attach_tracks.get(key)?.sample(c.render_time(), CAMERA_EXTRAPOLATE_TICKS));
+            return Want::Attached(drawn.unwrap_or_else(|| attach.clone()));
         }
         let pose = self.resolve_pose_drawn(150.0, clock);
         match pose.override_pos {
@@ -1076,6 +1089,7 @@ impl CameraLayerState {
         }
         let key = ModLayerKey::new(owner, name);
         self.attaches.remove(&key);
+        self.attach_tracks.remove(&key);
         let has_pose = spec.orbit_distance.is_some()
             || spec.orbit_distance_min.is_some()
             || spec.orbit_distance_max.is_some()
@@ -1201,6 +1215,7 @@ impl CameraLayerState {
         removed |= self.pose_layers.remove(&ModLayerKey::new(owner, name)).is_some();
         self.pose_tracks.remove(&ModLayerKey::new(owner, name));
         self.attaches.remove(&ModLayerKey::new(owner, name));
+        self.attach_tracks.remove(&ModLayerKey::new(owner, name));
         if removed { self.refresh_visibility(); }
         removed |= self.roll_rad.clear_layer(owner, name);
         removed |= self.fov_offset_deg.clear_layer(owner, name);
@@ -1213,6 +1228,7 @@ impl CameraLayerState {
         self.pose_layers.retain(|k, _| k.owner != owner);
         self.pose_tracks.retain(|k, _| k.owner != owner);
         self.attaches.retain(|k, _| k.owner != owner);
+        self.attach_tracks.retain(|k, _| k.owner != owner);
         let mut removed = before_pose - self.pose_layers.len();
         if removed != 0 { self.refresh_visibility(); }
         removed += self.roll_rad.retire_owner(owner);
@@ -1236,6 +1252,9 @@ impl CameraLayerState {
     /// after the scripts ran, with `PhysState::draw_clock().tick`).
     pub fn commit_ticks(&mut self, tick: u64) {
         for track in self.pose_tracks.values_mut() {
+            track.commit_persistent(tick);
+        }
+        for track in self.attach_tracks.values_mut() {
             track.commit_persistent(tick);
         }
     }
@@ -1384,6 +1403,7 @@ impl CameraLayerState {
     /// Clear all explicit body-visibility masks across active camera layers (on travel/exit).
     pub fn clear_body_visibility_overrides(&mut self) {
         self.pose_tracks.clear();
+        self.attach_tracks.clear();
         self.visibility = BodyVisibility::Inherit;
         let attaches = &self.attaches;
         self.pose_layers.retain(|key, layer| {
@@ -4266,6 +4286,24 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attached_layers_place_is_drawn_between_steps_and_cuts_stay_cuts() {
+        let mut cam = CameraLayerState::default();
+        let mut write = |x: f32, tick: u64, alpha: f32| {
+            let mut attach = AttachSpec::new(Anchor::Seated);
+            attach.offset = [x, 0.0, 0.0];
+            assert!(cam.set_attached_layer("m", "cine", CameraLayerSpec { weight: 1.0, ..Default::default() }, attach));
+            cam.commit_ticks(tick);
+            match cam.attach_want(Some(TickClock { tick, alpha })) {
+                Want::Attached(spec) => spec.offset[0],
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(write(0.0, 1, 0.5), 0.0);
+        assert!((write(10.0, 2, 0.5) - 5.0).abs() < 1e-4);
+        assert_eq!(write(300.0, 3, 0.5), 300.0);
+    }
 
     #[test]
     fn an_attached_layer_has_the_camera_until_a_higher_one_takes_it() {
