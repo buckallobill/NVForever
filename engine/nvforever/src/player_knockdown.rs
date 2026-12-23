@@ -12,8 +12,8 @@
 //!   outside (the view leaves first person), and where the third-person camera was in third
 //!   person. For the getting up the view is the third-person camera behind the player (in
 //!   first person too), and a first-person view comes back once the player stands. The view
-//!   and the body's pose stay as they lay until the get-up clip is laid over the body
-//!   ([`PoseHold`]), then the view changes and the pose eases into the clip's. A bike crash has one camera of its own
+//!   stays while the body's pose eases from how it lay into the get-up clip's, laid over
+//!   the body ([`PoseHold`]); then the view changes in one cut. A bike crash has one camera of its own
 //!   from the throw to the rider standing ([`CrashCamera`]). Once up, the camera eases back
 //!   to the player's view [design].
 //! - **Controls**: all held from the fall until the get-up clip is over
@@ -95,6 +95,8 @@ pub struct PlayerKnockdown {
     first_rig_hidden: bool,
     /// The lying pose kept on the body at the start of a get-up.
     hold: Option<PoseHold>,
+    /// The get-up has just turned and moved the player under the body: see [`Self::take_relaid`].
+    relaid: bool,
     /// Keeps the rising head out of a wall.
     off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
@@ -202,22 +204,40 @@ fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&C
     let helper = set.p0();
     let at = |e| helper.compute_global_transform(e).ok().map(|g| space::to_game(g.translation()));
     hold.got = hold.ends.and_then(|(pelvis, head)| Some((at(pelvis)?, at(head)?)));
+    // Each bone turns from how it lay in the world to the clip's, the short way. Bone by bone of its parent's, two
+    // poses holding a turn in different bones met half way with the body standing up.
+    let world = |e| helper.compute_global_transform(e).ok();
     let held: HashMap<Entity, GlobalTransform> = hold.bones.iter().copied().collect();
-    let locals: Vec<Option<Transform>> = hold.bones.iter().map(|(bone, was)| {
-        let parent = parents.get(*bone).ok()?.parent();
-        let over = match held.get(&parent) {
-            Some(g) => *g,
-            None => helper.compute_global_transform(parent).ok()?,
+    // The pelvis and the bones above it carry the body's place; the others keep their joints' places.
+    let mut carries = Vec::new();
+    let mut above = hold.ends.map(|(pelvis, _)| pelvis);
+    while let Some(bone) = above {
+        carries.push(bone);
+        above = parents.get(bone).ok().map(ChildOf::parent);
+    }
+    let mut order: Vec<usize> = (0..hold.bones.len()).collect();
+    order.sort_by_cached_key(|&i| parents.iter_ancestors(hold.bones[i].0).count());
+    let mut drawn: HashMap<Entity, GlobalTransform> = HashMap::new();
+    let mut locals: Vec<Option<Transform>> = vec![None; hold.bones.len()];
+    for i in order {
+        let (bone, was) = hold.bones[i];
+        let Ok(parent) = parents.get(bone).map(ChildOf::parent) else { continue };
+        let (Some(clip), Some(clip_over)) = (world(bone), world(parent)) else { continue };
+        let over = drawn.get(&parent).copied().unwrap_or(clip_over);
+        let was_over = held.get(&parent).copied().unwrap_or(clip_over);
+        let ((was_scale, was_turn, was_at), (scale, turn, at)) = (was.to_scale_rotation_translation(), clip.to_scale_rotation_translation());
+        let place = if carries.contains(&bone) {
+            was_at.lerp(at, share)
+        } else {
+            over.transform_point(was.reparented_to(&was_over).translation.lerp(clip.reparented_to(&clip_over).translation, share))
         };
-        Some(was.reparented_to(&over))
-    }).collect();
+        let now = GlobalTransform::from(Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) });
+        locals[i] = Some(now.reparented_to(&over));
+        drawn.insert(bone, now);
+    }
     let mut transforms = set.p1();
     for (((bone, _), given), local) in hold.bones.iter().zip(&mut hold.given).zip(locals) {
-        if let (Some(mut local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
-            // Joint by joint, each from its angle as it lay to the clip's.
-            local.translation = local.translation.lerp(t.translation, share);
-            local.rotation = local.rotation.slerp(t.rotation, share);
-            local.scale = local.scale.lerp(t.scale, share);
+        if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
             *given = Some((local, *t));
             *t = local;
         }
@@ -297,6 +317,12 @@ fn keep_head_out(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, mut phys: Res
 }
 
 impl PlayerKnockdown {
+    /// Whether the get-up has turned and moved the player since last asked: the third-person body counts that as
+    /// being put there, else it played a standing turn and step over the clip.
+    pub(crate) fn take_relaid(&mut self) -> bool {
+        std::mem::take(&mut self.relaid)
+    }
+
     /// Revived in co-op, the body still lies: about to get up (`coop.rs`; the others'
     /// copies of this player wait for it, `coop/revive.rs`).
     pub fn revive_lying(&self) -> bool {
@@ -747,6 +773,7 @@ fn watch(
                             let moved = Vec2::new(feet[0] - player.feet[0], feet[1] - player.feet[1]).length();
                             let (low, lay_low) = (got.0[2] - player.feet[2], want.0[2] - player.feet[2]);
                             player.heading = heading;
+                            kd.relaid = true;
                             if let Some(p) = phys.as_deref_mut() {
                                 p.place_player(feet, 60.0, 1000.0);
                                 player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
@@ -795,7 +822,7 @@ type CrashCars<'w, 's> = (
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars, player: Option<Res<Player>>,
+    (cars, children, meshes): CrashCars, player: Option<Res<Player>>, mut ease: Option<ResMut<nvf_play::view_ease::ViewEase>>,
 ) {
     // Up again: `t` is the player's own view this frame, and the camera is on its way to it.
     if kd.down.is_none() {
@@ -809,7 +836,7 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         kd.sync_first_rig_log(false);
         return;
     }
-    let holding = kd.hold.as_ref().is_some_and(|h| !h.release);
+    let holding = kd.hold.is_some();
     let Some(d) = kd.down.as_mut() else { return };
     let Ok(mut t) = cams.single_mut() else { return };
     // A co-op revive is followed through the getting up too.
@@ -833,9 +860,12 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         return;
     }
     if !matches!(d.phase, Phase::Lying) && d.crash_cam.is_none() {
-        // Getting up: the third-person camera takes over only once the clip lies where the body does.
+        // Getting up: the third-person camera takes over once the lying pose has become the clip's, in one cut.
+        // Eased over from the start of that, it swung round the body, which leaned over and left the picture.
         if let Some(view) = d.view.filter(|_| holding) {
             *t = view;
+        } else if let Some(ease) = ease.as_mut() {
+            ease.cut();
         }
         return;
     }
@@ -955,6 +985,39 @@ mod tests {
         assert_eq!(world.get::<Transform>(pelvis).unwrap().translation, Vec3::new(0.0, 60.0, 0.0));
         // A bone the clip does not pose has its own transform back.
         assert_eq!(world.get::<Transform>(head).unwrap().translation, Vec3::new(0.0, 50.0, 0.0));
+    }
+
+    #[test]
+    fn a_pose_turns_the_short_way_whatever_bones_hold_the_turn() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        let round = |deg: f32| Quat::from_rotation_y(deg.to_radians());
+        let tip = |deg: f32| Quat::from_rotation_z(deg.to_radians());
+        let root = world.spawn(Transform::IDENTITY).id();
+        // The clip sits him up, with a turn held in the root bone and taken back in the hips.
+        let base = world.spawn((Transform::from_rotation(round(170.0)), ChildOf(root))).id();
+        let hips = Transform::from_xyz(0.0, 14.0, 0.0).with_rotation(round(-170.0) * tip(-30.0));
+        let pelvis = world.spawn((hips, ChildOf(base))).id();
+        let head = world.spawn((Transform::from_xyz(0.0, 50.0, 0.0), ChildOf(pelvis))).id();
+        // Lying flat along x.
+        let at = |p: Vec3, r: Quat| GlobalTransform::from(Transform::from_translation(p).with_rotation(r));
+        let lay = [(base, at(Vec3::ZERO, Quat::IDENTITY)), (pelvis, at(Vec3::new(0.0, 8.0, 0.0), tip(-90.0))), (head, at(Vec3::new(50.0, 8.0, 0.0), tip(-90.0)))];
+        let mut hold = PoseHold::new(lay.into_iter(), Some((pelvis, head)));
+        hold.release = true;
+        world.resource_mut::<PlayerKnockdown>().hold = Some(hold);
+        for _ in 0..9 {
+            world.run_system_once(hold_pose).unwrap();
+            let drawn = |world: &mut World, e: Entity| {
+                world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(e).unwrap().compute_transform()).unwrap()
+            };
+            let (hips, skull) = (drawn(&mut world, pelvis), drawn(&mut world, head));
+            assert!(hips.translation.y <= 14.0 + 3.5, "{}", hips.translation);
+            assert!(skull.translation.y <= 57.4 && skull.translation.z.abs() < 0.1, "{}", skull.translation);
+            assert!(hips.rotation.angle_between(tip(-90.0)) <= 60_f32.to_radians() + 1e-3);
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(BLEND / 10.0));
+        }
     }
 
     #[test]

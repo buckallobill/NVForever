@@ -1259,6 +1259,11 @@ impl CrashCamera {
             let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(ahead, rider), 1.0 - CRASH_CAM_OFF_MOST / off);
             view.rot = (turn * view.rot).normalize();
         }
+        // Easing and turning between two level views leaves a roll in between: it has none.
+        let ahead = view.rot * Vec3::NEG_Z;
+        if ahead.y.abs() < 0.99 {
+            view.rot = Transform::default().looking_to(ahead, Vec3::Y).rotation;
+        }
         if eye_bevy.is_finite() && view.rot.is_finite() {
             self.view = Some(view);
             *t = Transform { translation: eye_bevy, rotation: view.rot, scale: Vec3::ONE };
