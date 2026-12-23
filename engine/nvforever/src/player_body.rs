@@ -93,6 +93,7 @@ use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::math::Affine3A;
 use bevy::mesh::VertexAttributeValues;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::*;
 use fnv_actor::first_person::{self, is_first_person_shape, shape_shows, Show};
 use fnv_actor::player_clips::{
@@ -2743,7 +2744,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
-            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_third_body, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
+            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_third_body, warm_new_body_shapes, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
@@ -5996,6 +5997,66 @@ fn warm_third_body(
     }
 }
 
+/// Frames a warming twin stays ([`warm_new_body_shapes`]). Bevy asks for a mesh's pipelines
+/// the first frame a view sees it with its material ready, and compiles them whether or not it
+/// is drawn again. [design: about a second, longer than a new material takes to be prepared]
+const WARM_TWIN_FRAMES: u32 = 60;
+
+#[derive(Default)]
+struct WarmTwins {
+    /// The third-person rig's shapes that have had a twin.
+    done: std::collections::HashSet<Entity>,
+    /// Twins standing, with the frames each has left.
+    live: Vec<(Entity, u32)>,
+}
+
+/// Each new shape of the third-person body (a change of outfit, hat or weapon) gets a twin
+/// for a while: its mesh and material on the camera's layer with every joint, or itself,
+/// scaled to nothing. No pixel is drawn, and the pipelines the shape wants in third person are
+/// made while the camera is still in first person.
+#[allow(clippy::type_complexity)]
+fn warm_new_body_shapes(
+    state: Res<PlayerBody>,
+    warming: Option<Res<crate::pipeline_prewarm::Warming>>,
+    shapes: Query<(&Mesh3d, &MeshMaterial3d<NifMaterial>, Option<&SkinnedMesh>)>,
+    mut twins: Local<WarmTwins>,
+    mut commands: Commands,
+) {
+    // Under a warming screen they stay: the screen waits for their pipelines.
+    let held = warming.is_some_and(|w| w.0);
+    twins.live.retain_mut(|(twin, left)| {
+        if !held {
+            *left -= 1;
+        }
+        if *left == 0 {
+            commands.entity(*twin).try_despawn();
+        }
+        *left > 0
+    });
+    let Some(third) = state.body.as_ref().map(|b| &b.third) else { return };
+    let current: std::collections::HashSet<Entity> =
+        third.drawn.iter().map(|d| d.entity).chain(third.weapon_parts.iter().map(|p| p.entity)).collect();
+    twins.done.retain(|e| current.contains(e));
+    for &shape in &current {
+        if twins.done.contains(&shape) {
+            continue;
+        }
+        let Ok((mesh, material, skin)) = shapes.get(shape) else { continue };
+        let nothing = Transform::from_scale(Vec3::ZERO);
+        let twin = commands
+            .spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing, Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster))
+            .id();
+        if let Some(skin) = skin {
+            // A skinned mesh is drawn where its joints are, whatever its own transform: one
+            // joint under the twin, at its zero scale, stands for all of them.
+            let joint = commands.spawn((Transform::IDENTITY, ChildOf(twin))).id();
+            commands.entity(twin).insert(SkinnedMesh { inverse_bindposes: skin.inverse_bindposes.clone(), joints: vec![joint; skin.joints.len()] });
+        }
+        twins.live.push((twin, WARM_TWIN_FRAMES));
+        twins.done.insert(shape);
+    }
+}
+
 /// Camera idles hand back their final direction. Gameplay overlays keep player look.
 fn apply_idle_view(player: &mut Player, idle_view: &mut Option<Quat>, view: Option<IdleView>) {
     if let Some(view) = view {
@@ -8585,6 +8646,37 @@ mod tests {
         world.entity_mut(part).insert(Seen::layer(true));
         world.run_system_once(warm_third_body).unwrap();
         assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(true)));
+    }
+
+    #[test]
+    fn a_new_shape_of_the_body_gets_an_unseeable_twin_for_a_while() {
+        let mut world = World::new();
+        let third_root = world.spawn_empty().id();
+        let first_root = world.spawn_empty().id();
+        let bone = world.spawn_empty().id();
+        let shape = world
+            .spawn((Mesh3d::default(), MeshMaterial3d(Handle::<NifMaterial>::default()), SkinnedMesh { inverse_bindposes: Handle::default(), joints: vec![bone, bone] }))
+            .id();
+        let mut pb = PlayerBody::for_extra_camera_test(third_root, first_root, true);
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: shape, head: false, arm: false });
+        world.insert_resource(pb);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(warm_new_body_shapes);
+        schedule.run(&mut world);
+        let mut twins = world.query_filtered::<(&SkinnedMesh, &Transform, &RenderLayers), With<NoFrustumCulling>>();
+        let found: Vec<_> = twins.iter(&world).collect();
+        assert_eq!(found.len(), 1);
+        let (skin, place, layers) = found[0];
+        assert_eq!(place.scale, Vec3::ZERO);
+        assert_eq!(*layers, Seen::layer(true));
+        assert_eq!(skin.joints.len(), 2);
+        assert!(skin.joints.iter().all(|&j| j != bone && j == skin.joints[0]));
+        let joint = skin.joints[0];
+        for _ in 0..WARM_TWIN_FRAMES {
+            schedule.run(&mut world);
+        }
+        assert_eq!(twins.iter(&world).count(), 0, "gone, and not made again for the same shape");
+        assert!(world.get_entity(joint).is_err());
     }
 
     #[test]
