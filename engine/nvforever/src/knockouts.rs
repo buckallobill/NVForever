@@ -60,6 +60,14 @@ pub struct KnockedOut {
     phase: Phase,
 }
 
+impl KnockedOut {
+    /// It lies, or is not yet laid over its ragdoll to get up: nothing but a script's move
+    /// may put its root elsewhere, or turn it.
+    pub(crate) fn stays_put(&self) -> bool {
+        !matches!(self.phase, Phase::Rising { .. })
+    }
+}
+
 enum Phase {
     Down,
     /// Its get-up clip starts this frame: the ragdoll's pelvis and head (world space).

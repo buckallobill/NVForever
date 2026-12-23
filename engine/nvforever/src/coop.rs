@@ -3281,7 +3281,7 @@ fn draw(
         // A player a mod poses (riding, driving) is carried, not walking or falling: its copy
         // takes the pose, not locomotion legs ([`crate::rider_pose`]).
         let riding = newest.more & net::more_flag::RIDING != 0 && p.rider.as_deref().and_then(|b| b.sample(now - DELAY, now)).is_some_and(|pose| pose.controls_legs());
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false };
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false, lying: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
