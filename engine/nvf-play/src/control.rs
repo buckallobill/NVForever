@@ -1680,6 +1680,9 @@ pub enum FreeMode {
     /// A special idle plays: the body keeps its heading and moves the way the keys push, as
     /// the camera sees them.
     Paused,
+    /// A code mod holds the body (`consume-control("turn")`), with the detached camera's row on
+    /// or off: it keeps its heading while the camera turns, then faces where the camera looks.
+    Held,
 }
 
 /// What the detached camera does with the body while it applies: by the rows, the player's
@@ -1754,7 +1757,7 @@ impl FreeTurnStats {
                 self.behind[0] += 1;
                 self.behind[1] += out;
             }
-            FreeMode::Paused => self.paused += 1,
+            FreeMode::Paused | FreeMode::Held => self.paused += 1,
         }
         if moving && mode != FreeMode::Face {
             let off = wrap_angle(yaw).abs();
@@ -1795,7 +1798,8 @@ fn set_free(orbit: &mut Orbit, player: &mut Player, free: bool) {
 /// third person with the player's own view not taken by anything else, and does with the body
 /// what [`free_mode`] says: turning it to the way it moves, which plays the forward clips
 /// whichever way that is, or to face where the camera looks before the camera goes behind it
-/// again, or holding it while a special idle plays. Going off (first person, the switch) turns
+/// again, or holding it while a special idle plays. A code mod's hold does the same without the
+/// row ([`FreeMode::Held`]). Going off (first person, the switch) turns
 /// the player to where the camera looked at once.
 #[allow(clippy::too_many_arguments)]
 pub fn detach_camera(
@@ -1810,16 +1814,29 @@ pub fn detach_camera(
     mut intent: ResMut<MoveIntent>,
     mut turn: ResMut<FreeTurn>,
     mut stats: ResMut<FreeTurnStats>,
+    consumed: Option<Res<crate::codemod_p2b::ControlConsumeState>>,
+    // A mod's hold, until the body has come round after it.
+    mut mod_held: Local<bool>,
 ) {
     if *state.get() != PlayState::Playing {
         return;
     }
     let c = *control;
-    let applies = settings.on && c.pov == Pov::Third && c.portrait.is_none() && !c.cinematic && seat.hold.is_none() && !driven.is_some_and(|d| d.0);
-    let want = if applies { free_mode(&settings, &c, settings.pause_for_idles && special_idle(script.as_deref())) } else { FreeMode::Behind };
+    let own_view = c.pov == Pov::Third && c.portrait.is_none() && !c.cinematic && seat.hold.is_none() && !driven.is_some_and(|d| d.0);
+    let applies = settings.on && own_view;
+    let want = if own_view && consumed.is_some_and(|m| m.holds_turn()) {
+        FreeMode::Held
+    } else if applies {
+        free_mode(&settings, &c, settings.pause_for_idles && special_idle(script.as_deref()))
+    } else if own_view && *mod_held {
+        // The mod let go and the row is off: the body comes round, then the camera is behind it.
+        FreeMode::Face
+    } else {
+        FreeMode::Behind
+    };
     // Detached while it turns to travel, and while a face turn or a pause began detached.
     let free = match want {
-        FreeMode::Travel => true,
+        FreeMode::Travel | FreeMode::Held => true,
         FreeMode::Face | FreeMode::Paused => c.orbit.free,
         FreeMode::Behind => false,
     };
@@ -1827,6 +1844,7 @@ pub fn detach_camera(
         set_free(&mut control.orbit, &mut player, free);
     }
     let mode = if free { want } else { FreeMode::Behind };
+    *mod_held = mode == FreeMode::Held || (*mod_held && !applies && mode == FreeMode::Face);
     if mode != turn.mode {
         if turn.mode == FreeMode::Face {
             // Left before it finished: no turn to log.
@@ -1839,6 +1857,7 @@ pub fn detach_camera(
                 stats.facing = Some((time.elapsed_secs(), wrap_angle(control.orbit.yaw).abs()));
             }
             FreeMode::Paused => info!("detached camera: 360-degree movement paused while a special idle plays ({})", posture(&c)),
+            FreeMode::Held => info!("detached camera: a code mod holds the body, the camera turns alone ({})", posture(&c)),
             FreeMode::Behind => {}
         }
         turn.mode = mode;
@@ -1868,11 +1887,12 @@ pub fn detach_camera(
                 set_free(&mut control.orbit, &mut player, false);
                 turn.mode = FreeMode::Behind;
                 turn.spin = 0.0;
+                *mod_held = false;
             } else {
                 (intent.forward, intent.right) = keys_for_body(intent.forward, intent.right, yaw);
             }
         }
-        FreeMode::Paused => {
+        FreeMode::Paused | FreeMode::Held => {
             turn.spin = 0.0;
             (intent.forward, intent.right) = keys_for_body(intent.forward, intent.right, control.orbit.yaw);
         }
@@ -2646,6 +2666,70 @@ mod tests {
         let s = app.world().resource::<FreeTurnStats>();
         assert!(s.travel[0] > 0 && s.face > 0 && s.behind[1] > 0 && s.travel[2] == 0, "{s:?}");
         assert!(s.away[0] > 170f32.to_radians() && s.away[2] < 1e-3, "{s:?}");
+    }
+
+    /// A code mod's `turn`, the detached camera's row off: the camera turns without the body,
+    /// the keys still walk as the camera sees it, and let go the body comes round, the view still.
+    #[test]
+    fn a_mod_holding_the_turn_leaves_the_body_until_it_lets_go() {
+        use crate::codemod_p2b::ControlConsumeState;
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .init_resource::<Time>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<FreeTurn>()
+            .init_resource::<FreeTurnStats>()
+            .init_resource::<ControlConsumeState>()
+            .insert_resource(DetachedCamera { on: false, ..default() })
+            .insert_resource(PlayerControl { pov: Pov::Third, ..default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .add_systems(Update, detach_camera);
+        let frame = |app: &mut App, held: bool| {
+            let mut c = app.world_mut().resource_mut::<ControlConsumeState>();
+            c.clear_frame();
+            if held {
+                assert!(c.consume_control("doors", "turn"));
+            }
+            *app.world_mut().resource_mut::<MoveIntent>() = MoveIntent { forward: 1.0, ..default() };
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            app.update();
+        };
+        let heading = |app: &App| app.world().resource::<Player>().heading;
+        let mode = |app: &App| app.world().resource::<FreeTurn>().mode;
+        // Unused it does nothing.
+        frame(&mut app, false);
+        assert!(!control(&app).orbit.free && mode(&app) == FreeMode::Behind);
+        assert_eq!(*app.world().resource::<MoveIntent>(), MoveIntent { forward: 1.0, ..default() });
+
+        frame(&mut app, true);
+        assert!(control(&app).orbit.free && mode(&app) == FreeMode::Held);
+        // The mouse, as `mouse_look` turns a free camera: a quarter turn.
+        app.world_mut().resource_mut::<PlayerControl>().orbit.yaw = std::f32::consts::FRAC_PI_2;
+        for _ in 0..30 {
+            frame(&mut app, true);
+        }
+        assert_eq!(heading(&app), 0.0, "the body stays");
+        let i = *app.world().resource::<MoveIntent>();
+        assert!(i.forward.abs() < 1e-4 && (i.right.abs() - 1.0).abs() < 1e-4, "forward is the camera's: {i:?}");
+
+        // Let go: the body turns, no jump in the view or the body, then all is as before.
+        let mut last = 0.0;
+        for n in 0..120 {
+            frame(&mut app, false);
+            let view = control(&app).view_heading(heading(&app));
+            assert!((view - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "frame {n}: the view moved to {view}");
+            let step = heading(&app) - last;
+            assert!((-1e-4..0.35).contains(&step), "frame {n}: the body turned {step} in a frame");
+            last = heading(&app);
+        }
+        assert!(!control(&app).orbit.free && mode(&app) == FreeMode::Behind);
+
+        // First person has no body to leave behind.
+        app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+        frame(&mut app, true);
+        assert!(!control(&app).orbit.free && mode(&app) == FreeMode::Behind);
     }
 
     #[test]

@@ -522,6 +522,9 @@ declare input: {
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- For one frame: ask again every frame. Besides the game's controls, three names are no key:
+    -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
+    -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on).
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 

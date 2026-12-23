@@ -2340,21 +2340,39 @@ pub struct ControlConsumeState {
     entries: Vec<(String, Control)>,
     /// The mods holding the player's stance this frame ([`Self::holds_stance`]).
     stance: Vec<String>,
+    /// The mods holding the player's body this frame while the camera turns ([`Self::holds_turn`]).
+    turn: Vec<String>,
+    /// The mods holding the bike the player rides this frame ([`Self::holds_ride`]).
+    ride: Vec<String>,
 }
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty()
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty()
+    }
+
+    /// The names that are no key: what a mod holds with each.
+    fn hold_named(&mut self, name: &str) -> Option<&mut Vec<String>> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("stance") {
+            Some(&mut self.stance)
+        } else if name.eq_ignore_ascii_case("turn") {
+            Some(&mut self.turn)
+        } else if name.eq_ignore_ascii_case("ride") {
+            Some(&mut self.ride)
+        } else {
+            None
+        }
     }
 
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
-        if control_name.trim().eq_ignore_ascii_case("stance") {
+        if let Some(holders) = self.hold_named(control_name) {
             if owner.is_empty() {
                 return false;
             }
-            if !self.stance.iter().any(|o| o == owner) {
-                self.stance.push(owner.to_string());
+            if !holders.iter().any(|o| o == owner) {
+                holders.push(owner.to_string());
             }
             return true;
         }
@@ -2385,17 +2403,33 @@ impl ControlConsumeState {
         !self.stance.is_empty()
     }
 
+    /// A mod keeps the player's body turned as it is (`turn`): in third person looking around
+    /// turns the camera alone ([`crate::control::detach_camera`]).
+    pub fn holds_turn(&self) -> bool {
+        !self.turn.is_empty()
+    }
+
+    /// A mod holds the bike the player rides (`ride`): no gas, steering or lean, and the
+    /// handbrake is on (`crate::codemod_ride`).
+    pub fn holds_ride(&self) -> bool {
+        !self.ride.is_empty()
+    }
+
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
         self.entries.clear();
         self.stance.clear();
+        self.turn.clear();
+        self.ride.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        self.stance.retain(|o| o != owner);
+        for holders in [&mut self.stance, &mut self.turn, &mut self.ride] {
+            holders.retain(|o| o != owner);
+        }
         before - self.entries.len()
     }
 }
@@ -4894,6 +4928,21 @@ mod tests {
         c.clear_frame();
         assert!(c.is_empty());
         assert!(!c.is_consumed(Control::Block));
+    }
+
+    #[test]
+    fn the_names_that_are_no_key_hold_for_one_frame_and_go_with_their_mod() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.holds_turn() && !c.holds_ride() && !c.holds_stance());
+        assert!(!c.consume_control("", "turn") && !c.consume_control("", "ride"));
+        assert!(c.is_empty());
+        assert!(c.consume_control("doors", " Turn ") && c.consume_control("doors", "RIDE") && c.consume_control("bikes", "ride"));
+        assert!(c.holds_turn() && c.holds_ride() && !c.holds_stance());
+        assert!([Control::Forward, Control::Jump, Control::Use, Control::Block].iter().all(|&k| !c.is_consumed(k)), "no key is taken with them");
+        c.retire_owner("doors");
+        assert!(!c.holds_turn() && c.holds_ride());
+        c.clear_frame();
+        assert!(!c.holds_ride() && c.is_empty());
     }
 
     #[test]

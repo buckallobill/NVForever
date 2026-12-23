@@ -2369,7 +2369,14 @@ impl RideControls {
         self
     }
 
+    /// A code mod holds the bike (`consume-control("ride")`): nothing the rider does reaches it
+    /// and it stands on its handbrake. The foot brake stays off, it would start to reverse.
+    const HELD: Self = Self { gas: 0.0, brake: 0.0, steer: 0.0, weight_shift: 0.0, handbrake: true };
+
     fn read(input: &ControlInput) -> Self {
+        if input.ride_held_by_mod() {
+            return Self::HELD;
+        }
         let (right, forward) = movement_axes(input);
         let gas_trigger = control_analog(input, Control::Use);
         let brake_trigger = control_analog(input, Control::Block);
@@ -2408,7 +2415,7 @@ impl RideControls {
     /// leaves the weight as it was.
     fn with_own_keys(mut self, input: &ControlInput) -> Self {
         let held = |c| control_analog(input, c) > 0.0;
-        if input.controller() || held(Control::Use) || held(Control::Block) {
+        if input.ride_held_by_mod() || input.controller() || held(Control::Use) || held(Control::Block) {
             return self;
         }
         self.weight_shift = if held(Control::Run) {
@@ -11888,6 +11895,21 @@ mod tests {
         assert!((ctrl.brake - 0.60).abs() < 1e-4, "brake={}", ctrl.brake);
         assert!(ctrl.handbrake, "RB must engage handbrake on gamepad");
         assert!(ctrl.weight_shift < -0.2, "weight_shift={}", ctrl.weight_shift);
+
+        // A code mod holds the bike: none of it reaches it, and the handbrake is on. A guest's
+        // controls for the host are read by the same call.
+        for own_keys in [false, true] {
+            app.world_mut().resource_mut::<RideToggle>().handling.lift = f32::from(u8::from(own_keys));
+            assert!(app.world_mut().resource_mut::<ControlConsumeState>().consume_control("doors", "ride"));
+            app.update();
+            let ctrl = app.world().resource::<RideToggle>().mounted.as_ref().unwrap().controls;
+            assert_eq!(ctrl, RideControls { handbrake: true, ..default() });
+            assert_eq!(next_speed(0.0, ctrl.gas, ctrl.brake, true, MAX_SPEED, MAX_DT), 0.0, "it stays where it is");
+            app.world_mut().resource_mut::<ControlConsumeState>().clear_frame();
+            app.update();
+            let ctrl = app.world().resource::<RideToggle>().mounted.as_ref().unwrap().controls;
+            assert!(ctrl.gas > 0.0, "the controls are back the next frame");
+        }
     }
 
     #[test]
