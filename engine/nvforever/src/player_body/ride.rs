@@ -126,8 +126,7 @@ pub(crate) fn carry_passenger_shot(
 // Check the actual entity chains after pose edits, before propagation.
 // Animator::model_space alone cannot see edits made to ECS bones or the bike.
 pub(crate) fn lock_rendered_seat(
-    ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
-    body: Res<PlayerBody>,
+    (ride, body): (Option<Res<nvf_play::codemod_ride::RideToggle>>, Res<PlayerBody>),
     passengers: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
     (bikes, parents): (Query<&nvf_play::codemod_ride::RideMesh>, Query<&ChildOf>),
     mut transforms: Query<&mut Transform>,

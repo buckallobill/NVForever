@@ -11554,7 +11554,7 @@ mod tests {
             ticks += 1;
             assert!(ticks < 480, "never settled: {}", s.pitch);
         }
-        assert!(lowest < -0.04 && lowest >= -NOSE_GIVE_MOST - 1e-4, "{lowest}");
+        assert!((-NOSE_GIVE_MOST - 1e-4..-0.04).contains(&lowest), "{lowest}");
         assert_eq!(s.pitch, 0.0);
         // A level landing dips with its weight; a small hop does not.
         s.land_nose(1000.0);

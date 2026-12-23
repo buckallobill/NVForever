@@ -1174,6 +1174,11 @@ impl PhysWorld {
         ))
     }
 
+    /// The mass a vehicle was spawned with, kilograms.
+    pub fn vehicle_mass(&self, vehicle_id: u32) -> Option<f32> {
+        self.vehicles.get(&vehicle_id).map(|v| v.spec.mass)
+    }
+
     /// Snapshot committed vehicle telemetry (game units).
     pub fn vehicle_state(&self, vehicle_id: u32) -> Option<VehicleTelemetry> {
         let v = self.vehicles.get(&vehicle_id)?;
