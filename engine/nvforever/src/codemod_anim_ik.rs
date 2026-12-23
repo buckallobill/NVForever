@@ -207,6 +207,15 @@ fn draw_ik(track: &TickTrack<IkSample>, time: f64) -> Option<IkSample> {
     Some(value)
 }
 
+/// A joint at `time`. Past its newest write it goes on at no more than the pace of its last two steps
+/// together: one quick step, carried on for two more, throws a head well past where it is going.
+fn draw_joint(track: &TickTrack<JointSample>, time: f64) -> Option<JointSample> {
+    let value = track.sample(time, MAX_EXTRAPOLATE_TICKS)?;
+    let Some((a, b, c, f)) = track.arc_window(time) else { return Some(value) };
+    let quick = b.rotation.angle_between(c.rotation) > 0.5 * a.rotation.angle_between(c.rotation);
+    Some(if f > 1.0 && quick { a.blend(c, 1.0 + 0.5 * (f - 1.0)) } else { value })
+}
+
 #[derive(Default)]
 pub(crate) struct RigTracks {
     root: TickTrack<PoseSample>,
@@ -237,7 +246,7 @@ impl RigTracks {
     }
 
     fn joint(&self, node: usize, latest: RigJointOverride, clock: Option<TickClock>) -> JointSample {
-        clock.and_then(|c| self.joints.get(&node)?.sample(c.render_time(), MAX_EXTRAPOLATE_TICKS))
+        clock.and_then(|c| draw_joint(self.joints.get(&node)?, c.render_time()))
             .unwrap_or_else(|| latest.into())
     }
 }
@@ -1992,6 +2001,25 @@ mod tests {
             let drawn = draw_ik(&track, t).unwrap().target;
             assert!(drawn.distance(point(t as f32)) < 0.01, "{t}: {drawn:?}");
         }
+    }
+
+    #[test]
+    fn a_quick_joint_step_is_not_carried_on_at_full_pace() {
+        let turned = |degrees: f32| JointSample { rotation: Quat::from_rotation_y(degrees.to_radians()), offset: Vec3::ZERO, weight: 1.0 };
+        let shown = |poses: [f32; 3], time: f64| {
+            let mut track = TickTrack::default();
+            for (i, degrees) in poses.into_iter().enumerate() {
+                track.write(turned(degrees));
+                track.commit(i as u64 + 1);
+            }
+            draw_joint(&track, time).unwrap().rotation.to_euler(EulerRot::YXZ).0.to_degrees()
+        };
+        // Still, then 6 degrees in one step: two steps on it is 6 further, not 12.
+        assert!((shown([0.0, 0.0, 6.0], 5.0) - 12.0).abs() < 0.01);
+        // A steady turn goes on at its pace, a stopped one stays, and between writes nothing changes.
+        assert!((shown([0.0, 6.0, 12.0], 5.0) - 24.0).abs() < 0.01);
+        assert!((shown([0.0, 6.0, 6.0], 5.0) - 6.0).abs() < 0.01);
+        assert!((shown([0.0, 0.0, 6.0], 2.5) - 3.0).abs() < 0.01);
     }
 
     #[test]
