@@ -106,11 +106,14 @@
 //! so the next start empties it again; the file's trailer shows its body is whole, not which
 //! build wrote it (#7549). ([`prepare_dir`].)
 //!
-//! **When they are saved:** once every pipeline asked for has been ready for
+//! **When they are saved:** never while the game is being played: a save made a frame wait
+//! as long as the write took, in the open and standing still [observed 2026-12-23, 144 ms
+//! and 147 ms frames]. Behind a loading screen, or with a menu, the pause menu or the main
+//! menu open for [`MENU_SETTLE_SECS`], once every pipeline asked for has been ready for
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
-//! save (`pipeline_gate::PipelineGate`; a run that does not reach the world saves nothing),
-//! so a loading screen's and a new place's compiles are kept soon after they finish and a
-//! quiet game writes nothing. A dedicated worker serializes and writes each cache to a
+//! save (`pipeline_gate::PipelineGate`); and on a normal exit, whatever is not yet saved.
+//! A crash loses what was built since the last save, which costs only the next run's
+//! compiles [design]. A dedicated worker serializes and writes each cache to a
 //! temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
 //! the same one) that is renamed over the old one, so a crash mid-write leaves the previous
@@ -126,7 +129,7 @@ use bevy::render::RenderApp;
 use bevy::shader::nvf_composed::ComposedStore;
 use bevy::tasks::{futures::check_ready, IoTaskPool, Task};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -244,7 +247,7 @@ fn prepare_dir_with(dir: &Path, build: &str, remove: impl Fn(&Path) -> std::io::
 }
 
 /// What this run keeps, and what was saved of it.
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct DiskCache {
     driver: Option<(wgpu::PipelineCache, PathBuf)>,
     composed: Option<(Arc<ComposedStore>, PathBuf)>,
@@ -256,7 +259,10 @@ struct DiskCache {
     last_save: Option<Instant>,
     last_composed_save: Option<Instant>,
     quiet_since: Option<Instant>,
-    writing: Arc<AtomicBool>,
+    /// The save thread last started.
+    writer: Option<std::thread::JoinHandle<()>>,
+    /// Since when a menu has been open.
+    menu_since: Option<Instant>,
     /// The hash of the driver cache's contents last written.
     driver_saved: Arc<AtomicU64>,
     /// The warm-up's mark ([`prepare_dir`]) until [`end_warming`] removes it.
@@ -444,12 +450,14 @@ impl Plugin for PipelineDiskCachePlugin {
             last_save: None,
             last_composed_save: None,
             quiet_since: None,
-            writing: Arc::default(),
+            writer: None,
+            menu_since: None,
             driver_saved: Arc::default(),
             warming: Some(dir.join(WARMING_FILE)),
             screen_done: false,
         })
-        .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain());
+        // After the systems that emit AppExit in Last, so that the exit's save is not missed.
+        .add_systems(Last, (note_screen_end, save_when_quiet, end_warming).chain().after(bevy::window::ExitSystems));
     }
 }
 
@@ -682,31 +690,80 @@ fn composed_save_due(changed: bool, pending_new: u32, since_composed: Option<f64
     changed && (since_composed.is_none_or(|s| s >= COMPOSED_MIN_GAP_SECS) || pending_new >= COMPOSED_NEW_BATCH)
 }
 
-fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>) {
-    let Some(gate) = gate else { return };
+/// How long a menu must have been open before a save [our choice: a menu opened and closed
+/// at once must not leave the write running into play].
+const MENU_SETTLE_SECS: f64 = 1.0;
+
+/// The longest the exit waits for a save still running [our choice: as much as a slow disk
+/// needs for the driver cache].
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Wait for a save thread until [`EXIT_WAIT`] after `since`; whether it ended.
+fn wait_for(writer: &std::thread::JoinHandle<()>, since: Instant) -> bool {
+    while !writer.is_finished() && since.elapsed() < EXIT_WAIT {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    writer.is_finished()
+}
+
+/// Whether the frames now may carry a save: a loading screen is up, or a menu has been open
+/// for [`MENU_SETTLE_SECS`]. Never in play (module notes).
+fn may_save(loading_screen: bool, menu_for: Option<f64>) -> bool {
+    loading_screen || menu_for.is_some_and(|s| s >= MENU_SETTLE_SECS)
+}
+
+fn save_when_quiet(
+    mut exit: MessageReader<AppExit>,
+    gate: Option<Res<PipelineGate>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
+    paused: Option<Res<nvf_play::pause::Paused>>,
+    main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    mut disk: ResMut<DiskCache>,
+) {
+    let exiting = exit.read().count() > 0;
     let now = Instant::now();
-    if gate.busy() > 0 {
-        disk.quiet_since = None;
-        return;
+    // A conversation is play: its camera and faces are being watched.
+    let state = state.map(|s| *s.get()).filter(|s| *s != nvf_play::PlayState::Dialogue);
+    if crate::menu_pace::in_menu(state, paused.is_some_and(|p| p.0), main_menu.is_some_and(|m| m.open)) {
+        disk.menu_since.get_or_insert(now);
+    } else {
+        disk.menu_since = None;
     }
-    let quiet_since = *disk.quiet_since.get_or_insert(now);
-    let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-    let asked = gate.asked().saturating_add(OUTSIDE.load(Relaxed));
-    if disk.writing.load(Relaxed) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
-        return;
+    let asked = gate.as_ref().map_or(0, |g| g.asked()).saturating_add(OUTSIDE.load(Relaxed));
+    if !exiting {
+        if gate.is_none_or(|g| g.busy() > 0) {
+            disk.quiet_since = None;
+            return;
+        }
+        let quiet_since = *disk.quiet_since.get_or_insert(now);
+        let menu_for = disk.menu_since.map(|t| now.duration_since(t).as_secs_f64());
+        let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
+        if !may_save(disk.screen_up, menu_for)
+            || disk.writer.as_ref().is_some_and(|w| !w.is_finished())
+            || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save)
+        {
+            return;
+        }
+    } else if let Some(writer) = disk.writer.take() {
+        // The older snapshot lands first, so that it never replaces the exit's newer one.
+        if !wait_for(&writer, now) {
+            warn!("pipeline cache: the save under way did not end in {EXIT_WAIT:?}: nothing more is saved");
+            return;
+        }
     }
+    let driver_dirty = asked > disk.saved_asked;
     disk.saved_asked = asked;
     disk.last_save = Some(now);
     // The driver cache's contents (up to MAX_DRIVER_BYTES) are copied out on a dedicated
     // background save thread, not on the main thread or IoTaskPool.
     // Once over the cap (`save_driver`) nothing more is written this run: the contents are
     // not copied out only to be thrown away.
-    let driver = disk.driver.clone().filter(|_| disk.driver_saved.load(Relaxed) != OVER_CAP);
+    let driver = disk.driver.clone().filter(|_| driver_dirty && disk.driver_saved.load(Relaxed) != OVER_CAP);
     let since_composed = disk.last_composed_save.map(|t| now.duration_since(t).as_secs_f64());
     let composed = disk.composed.clone().filter(|(store, _)| {
-        composed_save_due(store.changed(), store.pending_new(), since_composed)
+        composed_save_due(store.changed(), store.pending_new(), if exiting { None } else { since_composed })
     });
-    let list = disk.list.clone().filter(|(list, _)| list.changed());
+    let list = disk.list.clone().filter(|(list, _)| list.loaded() && list.changed());
     let at_screen_end = disk.at_screen_end;
     if driver.is_none() && composed.is_none() && list.is_none() {
         return;
@@ -714,20 +771,20 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
     if composed.is_some() {
         disk.last_composed_save = Some(now);
     }
-    let (writing, driver_saved) = (disk.writing.clone(), disk.driver_saved.clone());
-    writing.store(true, Relaxed);
+    let driver_saved = disk.driver_saved.clone();
     // Run disk serialization & ~96 MiB writes on a dedicated background thread rather than
     // `IoTaskPool` so asset/texture/sound streaming never queues behind cache flushes [design].
     let spawned = std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(move || {
-        // Cleared however the task ends, a panic included: else no save would run again.
-        let _writing = ClearOnDrop(writing);
         // `get_data` is a driver call: not while the device is being switched (the gate
         // bevy_render's compile tasks hold for the same reason).
         let data = driver.and_then(|(cache, file)| {
             let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.get_data().map(|d| (d, file))
+            let began = Instant::now();
+            let data = cache.get_data();
+            info!("pipeline cache: get_data took {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+            data.map(|d| (d, file))
         });
         if let Some((data, file)) = data {
             save_driver(&data, &file, &driver_saved, asked);
@@ -753,18 +810,15 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
             save_list(&list, &file, at_screen_end);
         }
     });
-    if let Err(e) = spawned {
-        disk.writing.store(false, Relaxed);
-        warn!("pipeline cache: could not start save thread: {e}");
+    match spawned {
+        Ok(writer) => disk.writer = Some(writer),
+        Err(e) => warn!("pipeline cache: could not start save thread: {e}"),
     }
-}
-
-/// Clears a flag when dropped.
-struct ClearOnDrop(Arc<AtomicBool>);
-
-impl Drop for ClearOnDrop {
-    fn drop(&mut self) {
-        self.0.store(false, Relaxed);
+    if exiting {
+        // Waited for: the process ends after this frame.
+        if let Some(writer) = &disk.writer {
+            wait_for(writer, now);
+        }
     }
 }
 
@@ -1053,6 +1107,48 @@ mod tests {
         let next = PipelineManifest::new();
         assert_eq!(next.load(&std::fs::read(&file).unwrap()), 0, "nothing asked: an empty list");
         assert!(next.loaded());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_saved_while_the_game_is_played() {
+        assert!(!may_save(false, None), "in play");
+        assert!(!may_save(false, Some(0.1)), "a menu just opened");
+        assert!(may_save(false, Some(MENU_SETTLE_SECS)));
+        assert!(may_save(true, None), "behind a loading screen");
+
+        let dir = scratch("not-in-play");
+        let file = dir.join(COMPOSED_FILE);
+        let store = Arc::new(ComposedStore::from_bytes(&[]));
+        store.put("k".into(), "fn main() {}".into(), default());
+        outside_pipelines_made();
+        let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(600));
+        let mut app = App::new();
+        app.init_resource::<PipelineGate>()
+            .insert_resource(DiskCache { composed: Some((store.clone(), file.clone())), quiet_since: long_ago, ..default() })
+            .add_systems(Last, save_when_quiet);
+
+        app.update();
+        assert!(app.world().resource::<DiskCache>().writer.is_none(), "quiet and due, but in play");
+        assert!(!file.exists());
+
+        app.insert_resource(nvf_play::pause::Paused(true));
+        app.update();
+        assert!(app.world().resource::<DiskCache>().writer.is_none(), "the pause menu only just opened");
+        app.world_mut().resource_mut::<DiskCache>().menu_since = long_ago;
+        app.update();
+        let writer = app.world_mut().resource_mut::<DiskCache>().writer.take().expect("saved in the pause menu");
+        writer.join().unwrap();
+        assert_eq!(read_composed(file.clone()).0.len(), 1);
+
+        // Back in play with something new: kept for the exit, which saves it at once.
+        app.insert_resource(nvf_play::pause::Paused(false));
+        store.put("l".into(), "fn main() {}".into(), default());
+        app.update();
+        assert!(app.world().resource::<DiskCache>().writer.is_none());
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(read_composed(file.clone()).0.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
