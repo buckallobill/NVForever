@@ -552,7 +552,9 @@ const CHASE_RATE: f32 = 5.0;
 /// While the body lies, hold the camera where it was when the player fell, and while the
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
-pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>) {
+pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
+    (cars, children, meshes): (Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&Children>, Query<(&GlobalTransform, &bevy::camera::primitives::Aabb)>),
+) {
     let Some(d) = kd.down.as_mut() else { return };
     let Ok(mut t) = cams.single_mut() else { return };
     // A co-op revive is followed through the getting up too.
@@ -588,7 +590,8 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             .map(space::to_game)
             .or_else(|| phys.world.ragdoll_center(FormId::PLAYER_REF.0));
         if let Some(pelvis) = pelvis {
-            crash_cam.update(&mut phys, pelvis, real.delta_secs(), &mut t);
+            let blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
+            crash_cam.update(&mut phys, pelvis, &blocks, real.delta_secs(), &mut t);
         }
         return;
     }
