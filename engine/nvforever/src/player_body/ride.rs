@@ -133,6 +133,7 @@ pub(crate) fn lock_rendered_seat(
     mut transforms: Query<&mut Transform>,
     mut last_check: Local<Option<std::time::Instant>>,
     (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+    (death, knock): (Option<Res<crate::death_cam::DeathCam>>, Option<Res<crate::player_knockdown::PlayerKnockdown>>),
 ) {
     let car = passengers.and_then(|mut state| state.player_car_seat.take());
     // The arms at a car's wheel were solved on the car as last propagated, a frame behind the
@@ -145,6 +146,11 @@ pub(crate) fn lock_rendered_seat(
                 *actual = carried_root(*actual, from, to);
             }
         }
+    }
+    // A ragdoll has the body: a bike thrown off may still count as ridden for a moment, and the seat drew the
+    // flying body back onto it, one picture here and the next there.
+    if death.is_some_and(|d| d.down()) || knock.is_some_and(|k| k.ragdolled()) {
+        return;
     }
     let ridden = body.ridden;
     let Some(body) = body.body.as_ref() else { return };
