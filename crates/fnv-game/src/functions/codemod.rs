@@ -253,7 +253,7 @@ impl Game<'_> {
     /// each 0 leaving the engine's own: a share of its acceleration; the most sideways g in a turn and
     /// the speed (units a second) from which it is there; the degrees of wheelie or stoppie that throw
     /// the rider, on the ground only; the degrees a second a held wheelie rises (above 0 a wheel lifts
-    /// only with full throttle and the stick held back); a share of the air controls and spin; and the
+    /// only with full throttle and the stick held back, which on keys is Run, and Sneak leans forward); a share of the air controls and spin; and the
     /// degrees off the ground a touchdown survives.
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
