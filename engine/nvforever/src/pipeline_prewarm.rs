@@ -117,7 +117,6 @@ fn screen_up(loading: Option<Res<Loading>>, staged: Option<Res<nvf_play::seamles
 /// draw everything unculled once more [observed 2026-11-20: without this, the marks came
 /// off and went back on one frame apart at the `GSDocMitchellHouse` start of smoke's
 /// pipeline-cache scenarios, two "pipeline prewarm" lines 12 ms apart].
-#[allow(clippy::too_many_arguments)]
 fn prewarm(
     In((screen, settling)): In<(bool, bool)>,
     commands: Commands,
@@ -125,8 +124,7 @@ fn prewarm(
     pending: Option<ResMut<PrewarmPending>>,
     unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
     marked: Query<Entity, With<Prewarmed>>,
-    gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
-    warming: Option<ResMut<Warming>>,
+    (gate, warming): (Option<Res<crate::pipeline_gate::PipelineGate>>, Option<ResMut<Warming>>),
 ) {
     if let Some(mut warming) = warming {
         warming.set_if_neq(Warming(screen && !settling && !state.released));

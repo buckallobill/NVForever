@@ -6010,15 +6010,18 @@ struct WarmTwins {
     live: Vec<(Entity, u32)>,
 }
 
+/// What a warming twin copies of a shape ([`warm_new_body_shapes`]).
+type TwinSources<'w, 's> =
+    Query<'w, 's, (&'static Mesh3d, &'static MeshMaterial3d<NifMaterial>, Option<&'static SkinnedMesh>)>;
+
 /// Each new shape of the third-person body (a change of outfit, hat or weapon) gets a twin
 /// for a while: its mesh and material on the camera's layer with every joint, or itself,
 /// scaled to nothing. No pixel is drawn, and the pipelines the shape wants in third person are
 /// made while the camera is still in first person.
-#[allow(clippy::type_complexity)]
 fn warm_new_body_shapes(
     state: Res<PlayerBody>,
     warming: Option<Res<crate::pipeline_prewarm::Warming>>,
-    shapes: Query<(&Mesh3d, &MeshMaterial3d<NifMaterial>, Option<&SkinnedMesh>)>,
+    shapes: TwinSources,
     mut twins: Local<WarmTwins>,
     mut commands: Commands,
 ) {
