@@ -108,6 +108,8 @@ pub(super) struct Frame {
     vehicles: HashMap<u32, Vehicle>,
     /// A mod's own way into (`true`) or out of a seat.
     keyed: HashMap<(Seat, bool), Arc<SeatMotion>>,
+    /// How often a mod has put a seat somewhere else.
+    moves: HashMap<Seat, u32>,
     pub(super) cancel: BTreeMap<u8, (u32, u8)>,
 }
 
@@ -115,6 +117,7 @@ impl Frame {
     pub(super) fn collect(&mut self, live: &[LiveVehicleInfo], render: Option<&CodemodVehiclesRenderState>) {
         self.vehicles.clear();
         self.keyed.clear();
+        self.moves.clear();
         for v in live {
             let root = match v.kind {
                 LiveVehicleRef::Bike(e) => e,
@@ -128,6 +131,9 @@ impl Frame {
             });
             for (&(seat, entering), motion) in v.motions.iter() {
                 self.keyed.insert(((v.vehicle_id, usize::from(seat)), entering), motion.clone());
+            }
+            for (&seat, &count) in v.moves.iter() {
+                self.moves.insert((v.vehicle_id, usize::from(seat)), count);
             }
         }
     }
@@ -163,6 +169,8 @@ struct Rider {
     hp: Option<f64>,
     impact: Option<Impact>,
     travel: Option<Travel>,
+    /// `Frame::moves` of its seat as this body was last drawn.
+    moves: u32,
 }
 
 #[derive(Resource, Default)]
@@ -482,10 +490,21 @@ pub(crate) fn draw(
         let impact = script.as_deref().and_then(|s| s.rt.as_ref())
             .and_then(|rt| rt.game.extra.get(&FormId(actor))?.last_hit.as_ref())
             .map(|h| (h.attacker, h.weapon, h.location, h.critical, h.explosion));
+        let moves = seat.and_then(|s| state.motion.moves.get(&s).copied()).unwrap_or(0);
         let mut travel = None;
         if let Some(old) = previous.remove(&peer).filter(|o| o.pose.root == root) {
             if old.seat == seat {
                 travel = old.travel;
+                // A mod put the seat elsewhere: with keys for the way there the body goes by them.
+                if let Some(key) = seat.filter(|&s| old.moves != moves && keyed_for(s, true).is_some()) {
+                    if let Some((vehicle, r)) = lookup(key, true).filter(|(v, r)| v.speed <= r.speed) {
+                        let start_open = r.panel.and_then(|e| history.panels.get(&e).copied()).unwrap_or_default();
+                        travel = Some(Travel {
+                            seat: key, vehicle, from: old.pose.clone(), entering: true,
+                            elapsed: 0.0, start_open, settling: false, rest: resting(key),
+                        });
+                    }
+                }
             } else if old.seat.is_none() || seat.is_none() {
                 if let Some(key) = seat.or(old.seat) {
                     if let Some((vehicle, r)) = lookup(key, seat.is_some()) {
@@ -514,7 +533,7 @@ pub(crate) fn draw(
                         || (v.frame * Vec3::Y - active.vehicle.frame * Vec3::Y).length() * r.end > r.drift;
                     // Once out, a vehicle driving away takes its own door with it to the frame.
                     if v.root != active.vehicle.root || (!arrived && v.origin.distance(active.vehicle.origin) > r.end) {
-                        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None });
+                        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None, moves });
                         continue;
                     }
                     if !active.settling && !arrived
@@ -574,7 +593,7 @@ pub(crate) fn draw(
                 slot.1 = slot.1.max(open);
             }
         }
-        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel });
+        history.riders.insert(peer, Rider { pose, seat, hp, impact, travel, moves });
     }
     history.panels.clear();
     for (entity, (open, amount)) in panels {

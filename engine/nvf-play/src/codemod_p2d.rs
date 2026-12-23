@@ -98,10 +98,17 @@ pub struct VehicleSeatSnapshot {
     /// What the `[E]` prompt offers on it (`vehicles.set-use-prompt`).
     pub use_prompt: VehicleUsePrompt,
     pub seat_motions: SeatMotions,
+    pub seat_moves: SeatMoves,
 }
 
 /// How a mod has bodies get into (`true`) and out of each seat (`vehicles.set-seat-motion`).
 pub type SeatMotions = Arc<BTreeMap<(u8, bool), Arc<fnv_codemod::phase2d::SeatMotion>>>;
+
+/// How often a mod has put each seat somewhere else at one stroke (`vehicles.set-passenger-pose`).
+pub type SeatMoves = Arc<BTreeMap<u8, u32>>;
+
+/// A seat set at least this far from where it was (game units) has moved, not followed.
+const SEAT_MOVE: f32 = 21.0;
 
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
@@ -208,6 +215,7 @@ struct LiveVehicle {
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
     seat_motions: SeatMotions,
+    seat_moves: SeatMoves,
     part_transforms: BTreeMap<String, PartTransform>,
     /// The last writes of the parts a mod writes, for drawing them between movement ticks.
     part_tracks: BTreeMap<String, crate::tick_interp::TickTrack<PartTransform>>,
@@ -411,6 +419,7 @@ impl LiveVehicle {
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
             seat_motions: SeatMotions::default(),
+            seat_moves: SeatMoves::default(),
             remote_riders: BTreeMap::new(),
             pivots: None,
             part_transforms: BTreeMap::new(),
@@ -911,11 +920,16 @@ impl Phase2dState {
             }
             Phase2dCommand::SetPassengerPose { token, seat, local_pos } => {
                 // Instance-only. Keep the original occupancy and dismount point.
-                if let Some(s) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner)
-                    .and_then(|v| v.spec.seats.get_mut(usize::from(seat)))
-                    .filter(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Passenger))
-                {
-                    s.local_pos = local_pos;
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    if let Some(s) = v.spec.seats.get_mut(usize::from(seat))
+                        .filter(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Passenger))
+                    {
+                        let far = (0..3).map(|i| (local_pos[i] - s.local_pos[i]).powi(2)).sum::<f32>();
+                        s.local_pos = local_pos;
+                        if far >= SEAT_MOVE * SEAT_MOVE {
+                            *Arc::make_mut(&mut v.seat_moves).entry(seat).or_default() += 1;
+                        }
+                    }
                 }
             }
             Phase2dCommand::SetPivot { token, node, pitch, lower, upper, rate, target } => {
@@ -1612,6 +1626,7 @@ impl Phase2dBridge {
                 has_trunk: v.spec.trunk_capacity.is_some(),
                 use_prompt: v.use_prompt.clone(),
                 seat_motions: v.seat_motions.clone(),
+                seat_moves: v.seat_moves.clone(),
                 seats: v
                     .spec
                     .seats
@@ -4015,6 +4030,7 @@ mod tests {
         assert_eq!(bridge.local_seat(&own, tok), Some(0));
         assert!(bridge.passenger_pose(&own, tok, 0, [0.; 3], "").is_err());
         assert!(bridge.passenger_pose(&owner("other"), tok, 1, [0.; 3], "").is_err());
+        let mut moves = 0;
         for pos in [[0., 20., 150.], [0., -60., 45.]] {
             let local_pos = bridge.passenger_pose(&own, tok, 1, pos, "").unwrap();
             bridge.apply_actions(&[Phase2dAction::Command {
@@ -4022,9 +4038,19 @@ mod tests {
                 command: Phase2dCommand::SetPassengerPose { token: tok, seat: 1, local_pos },
             }]);
             assert_eq!(bridge.vehicles_snapshot()[0].seats[1].local_pos, pos);
+            moves += 1;
+            assert_eq!(bridge.vehicles_snapshot()[0].seat_moves.get(&1), Some(&moves));
             assert_eq!(bridge.remote_seat(&own, tok, 2), Some(1));
             assert!(bridge.engine_mount_actor(tok, 1, 100).is_err());
         }
+        // A seat that follows a turning part a little at a time has not moved.
+        for y in [-55., -50., -45., -40., -35.] {
+            bridge.apply_actions(&[Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SetPassengerPose { token: tok, seat: 1, local_pos: [0., y, 45.] },
+            }]);
+        }
+        assert_eq!(bridge.vehicles_snapshot()[0].seat_moves.get(&1), Some(&moves));
         bridge.engine_dismount_actor(tok, 99);
         assert_eq!(bridge.remote_seat(&own, tok, 2), None);
     }
