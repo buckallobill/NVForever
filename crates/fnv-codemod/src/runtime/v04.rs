@@ -1900,6 +1900,30 @@ impl vehicle_motion::Host for Data {
         Ok(())
     }
 
+    fn throw_actor(&mut self, handle: super::v02::modifier_types::OwnedHandle, actor: u32, velocity: types::Vec3,
+        spin: types::Vec3) -> Result<types::Vec3, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        if actor != 0x14 { self.v02_stage("physics-movement", "physics.write", true)?; }
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        crate::phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let capped = |v: types::Vec3, most: f32| {
+            let v = from_vec3(v);
+            let len = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            let k = (f64::from(most) / len.max(1e-6)).min(1.0);
+            v.iter().all(|x| x.is_finite()).then(|| v.map(|x| (f64::from(x) * k) as f32))
+        };
+        let velocity = capped(velocity, crate::phase2b::MAX_CHAR_SPEED).ok_or_else(|| invalid_arg("velocity must be finite"))?;
+        let spin = capped(spin, crate::phase2d::MAX_THROW_SPIN).ok_or_else(|| invalid_arg("spin must be finite"))?;
+        let owner = self.scope.owner.clone();
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let velocity = host.throw_way(&owner, token, actor, velocity).map_err(super::v02::p2b_host_err)?;
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::ThrowActor {
+            token, actor, velocity, spin,
+        });
+        Ok(types::Vec3 { x: velocity[0], y: velocity[1], z: velocity[2] })
+    }
+
     fn remote_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle, peer: u8)
         -> Result<Option<u8>, types::Error>
     {

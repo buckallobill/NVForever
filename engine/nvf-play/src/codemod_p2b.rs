@@ -3067,6 +3067,10 @@ pub trait LivePhase2bQueries {
             .collect()
     }
     fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32;
+    /// Whether a body gets out of a vehicle that way.
+    fn throw_lane_open(&self, _lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        true
+    }
 }
 
 thread_local! {
@@ -3107,6 +3111,11 @@ fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<
             f(unsafe { &*ptr })
         })
     })
+}
+
+/// [`LivePhase2bQueries::throw_lane_open`]; without lent physics the throw itself looks.
+pub(crate) fn lent_throw_lane_open(lane: &crate::codemod_p2d::ThrowLane) -> bool {
+    with_lent_queries(|q| q.throw_lane_open(lane)).unwrap_or(true)
 }
 
 /// Live query implementation backed by a `RefCell<&mut PhysState>` and pre-collected
@@ -3253,6 +3262,10 @@ impl LivePhase2bQueries for AudioDecidePhase2bQueries<'_> {
         None
     }
 
+    fn throw_lane_open(&self, lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        lane.open(&mut self.phys.borrow_mut())
+    }
+
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
         let mut phys = self.phys.borrow_mut();
         cast_ray_batch_on_phys(&mut phys, &[RaySegment { from, to }], RayFilter::Sight)
@@ -3393,6 +3406,10 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         info.map_name
             .or(info.edid)
             .or_else(|| Some(format!("{:#010X}", info.region_id.0)))
+    }
+
+    fn throw_lane_open(&self, lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        lane.open(&mut self.phys.borrow_mut())
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {

@@ -475,6 +475,8 @@ pub struct SeatExit {
 
 pub const MAX_SEAT_EXITS: usize = 8;
 pub const MAX_BODY_KEYS: usize = 32;
+/// The most a throw turns, radians a second [design]: about two turns.
+pub const MAX_THROW_SPIN: f32 = 12.0;
 
 impl SeatExit {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -677,6 +679,13 @@ pub enum Phase2dCommand {
         token: HandleToken,
         seat: u8,
         exits: Vec<SeatExit>,
+    },
+    /// Throw whoever sits in the vehicle out of it as a ragdoll, world space.
+    ThrowActor {
+        token: HandleToken,
+        actor: u32,
+        velocity: [f32; 3],
+        spin: [f32; 3],
     },
     SetPassengerPose {
         token: HandleToken,
@@ -900,6 +909,10 @@ pub trait Phase2dHost: Send + Sync {
         Err("passenger pose unavailable".into())
     }
     fn remote_seat(&self, _owner: &OwnerScope, _token: HandleToken, _peer: u8) -> Option<u8> { None }
+    /// The velocity `actor` can be thrown out of their seat with now, or why they cannot.
+    fn throw_way(&self, _owner: &OwnerScope, _token: HandleToken, _actor: u32, _velocity: [f32; 3]) -> Result<[f32; 3], String> {
+        Err("vehicle host unavailable".into())
+    }
     /// Reading a waiting press tells the engine the mod still has it.
     fn use_state(&self, _owner: &OwnerScope, _token: HandleToken) -> UseState { UseState::Idle }
     fn ride_place(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RidePlace> { None }

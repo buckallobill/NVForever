@@ -37,6 +37,10 @@ impl Phase2dHost for RecordingPhase2dHost {
 
     fn local_seat(&self, _: &OwnerScope, _: HandleToken) -> Option<u8> { Some(2) }
 
+    fn throw_way(&self, _: &OwnerScope, _: HandleToken, actor: u32, velocity: [f32; 3]) -> Result<[f32; 3], String> {
+        if actor == 0x14 { Ok(velocity) } else { Err("not seated in that vehicle".into()) }
+    }
+
     fn use_state(&self, _: &OwnerScope, _: HandleToken) -> crate::phase2d::UseState {
         crate::phase2d::UseState::Pressed
     }
@@ -199,6 +203,9 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("seat-exits:{seat}:{:?}", exits.iter().map(|e| (e.pos[0], e.body.len())).collect::<Vec<_>>())
                 }
                 Phase2dCommand::SetGrips { hold, .. } => format!("grips:{:?}", hold.map(|h| (h.turn, h.open))),
+                Phase2dCommand::ThrowActor { actor, velocity, spin, .. } => {
+                    format!("throw:{actor}:{:.0}:{:.0}", velocity[0], spin[2])
+                }
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
@@ -471,6 +478,12 @@ function on_init()
     assert(vehicles.set_seat_exits(h,1,out)==nil)
     for i=1,9 do out[i]={pos={x=i,y=0,z=0}} end
     assert(vehicles.set_seat_exits(h,1,out)==nil)
+    assert(vehicles.throw_actor(h,0x14,{x=300,y=0,z=80}).x==300)
+    assert(math.abs(vehicles.throw_actor(h,0x14,{x=9000,y=0,z=0},{x=0,y=0,z=99}).x-5000)<1)
+    assert(vehicles.throw_actor(h,0x14,{x=0/0,y=0,z=0})==nil)
+    assert(vehicles.throw_actor(h,0x14,{x=1,y=0,z=0},{x=math.huge,y=0,z=0})==nil)
+    local used,why=vehicles.throw_actor(h,0x99,{x=1,y=0,z=0})
+    assert(used==nil and why~=nil)
     local p={pitch=false, lower=-1, upper=1, target=4, rate=1}
     assert(vehicles.set_pivot_target(h,"mount",p)==0.25)
     p.rate=0

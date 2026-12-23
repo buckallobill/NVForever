@@ -213,6 +213,27 @@ sent: run the same mod on every side, and set it again after a vehicle respawns.
 who sits where, the walk to the door and the exit point stay as they are. A hit, a move of the
 vehicle or a cancelled seat breaks it off as before.
 
+## Throwing someone out
+
+`vehicles.throw_actor(handle, actor, velocity, spin)` takes whoever sits in a declared vehicle out
+of it as a ragdoll: a dive from a moving car, an ejector seat. `velocity` is in the world, units a
+second, at most 5000; `spin`, if given, is a world axis times radians a second, at most 12.
+For a dive give the vehicle's own velocity and some more sideways and up.
+
+- The body starts in its seated pose, moved sideways clear of the vehicle. The player's camera
+  follows it, and they get up by themselves once it has almost stopped.
+- It goes to the side `velocity` leads to against the vehicle, or the seat's own. If something
+  solid is in the way there and nobody else is in the vehicle, it goes to the other side with the
+  sideways part turned round. The call returns the velocity used.
+- It returns `nil` and why, and nobody moves, when both sides are blocked, when `actor` does not
+  sit there, or when the vehicle is going through a door.
+- The seat's own door flies open and shuts again.
+- It does no damage and leaves the vehicle's controls alone: both are the mod's to decide.
+- In co-op the host decides. A guest's mod throws only its own player; the host looks at the sides
+  again and, if the way is shut by then, lets them out as usual. Throwing anyone but the player
+  also needs `physics.write`.
+- A player who cannot be knocked down (god mode, if set so) gets out as usual.
+
 ## Answering Activate on a ride
 
 A ride mesh (a mesh with a `rider` node) is mounted by the engine on Activate. A mod that

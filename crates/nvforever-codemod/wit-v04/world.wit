@@ -793,7 +793,7 @@ interface dust {
 }
 
 interface vehicle-motion {
-    use nvforever:api/types@0.1.0.{error, vec3};
+    use nvforever:api/types@0.1.0.{error, ref-id, vec3};
     use nvforever:api/modifier-types@0.2.0.{owned-handle};
     use nvforever:api/vehicles@0.2.0.{vehicle-spec};
 
@@ -891,6 +891,17 @@ interface vehicle-motion {
     // ground and room is taken, and its motion is drawn. Set it on every side. An empty list
     // gives the seat its own `exit-offset` and way out back.
     set-seat-exits: func(handle: owned-handle, seat: u8, exits: list<seat-exit>) -> result<_, error>;
+
+    // Throw `actor` out of the seat they sit in: a ragdoll from the seated pose, clear of the
+    // vehicle's body, at `velocity` (world, game units a second) and turning at `spin` (world axis
+    // times radians a second). They get up by themselves once they lie still, and the player's
+    // camera follows until then. The side is the one `velocity` leads to against the vehicle, or
+    // the seat's own; if that is blocked and nobody else is in the vehicle, the other one, with the
+    // sideways part turned round. Returns the velocity used. An error, and nobody moves, when both
+    // are blocked or `actor` does not sit there. Lengths are capped at 5000 and 12. In co-op the
+    // host decides; a guest throws only its own player. Anyone but the player also needs
+    // physics.write.
+    throw-actor: func(handle: owned-handle, actor: ref-id, velocity: vec3, spin: vec3) -> result<vec3, error>;
 }
 
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
