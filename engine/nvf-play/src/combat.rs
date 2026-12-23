@@ -1342,6 +1342,16 @@ pub struct RemoteImpact {
     pub no_decal: bool,
 }
 
+impl RemoteImpact {
+    /// What another game's blast at `at` throws up from the ground near under it here: the
+    /// impact its data set `set` names for that ground, as this game's own blasts show.
+    pub fn blast_ground(phys: &mut PhysState, sfx: &Sfx, set: FormId, at: V3) -> Option<Self> {
+        let g = phys.ground_below(at, EXPLOSION_GROUND_UP, EXPLOSION_GROUND_REACH)?;
+        let impact = sfx.forms.impact_id(set, fnv_combat::fx::impact_material(g.material))?;
+        Some(Self { impact, point: g.point, normal: g.normal, actor: None, no_spray: false, no_decal: false })
+    }
+}
+
 /// The most impacts [`CombatStats::shared_impacts`] keeps between two takes [design: a
 /// second of an automatic weapon's and a shotgun's pellets, with room].
 pub const SHARED_IMPACTS_MAX: usize = 64;

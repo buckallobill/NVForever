@@ -2929,11 +2929,14 @@ fn wire_look(look: nvf_play::combat::ExplosionLook) -> u8 {
 }
 
 /// The explosions the other players' games sent: shown as this game's own are (the model,
-/// the light, the screen effect, the shake) and heard at the place, without a blast's
+/// the light, the screen effect, the shake, what it throws up from the ground)
+/// and heard at the place, without a blast's
 /// damage (that is the host's world's, and came as hits).
 pub(super) fn blasts_in(
     mut coop: ResMut<Coop>,
     sfx: Option<Res<nvf_play::sfx::Sfx>>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut impacts: MessageWriter<nvf_play::combat::RemoteImpact>,
     mut booms: MessageWriter<nvf_play::combat::ExplosionFx>,
     mut sounds: MessageWriter<nvf_play::sfx::PlaySound>,
 ) {
@@ -2950,6 +2953,12 @@ pub(super) fn blasts_in(
         if let Some(e) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&id)) {
             for sound in e.sound_1.into_iter().chain(e.sound_2) {
                 sounds.write(nvf_play::sfx::PlaySound { sound, at: Some(b.pos) });
+            }
+            // The dirt it throws up, on this game's own ground; none where it throws up water.
+            let (ExplosionLook::Own, Some(p), Some(s), Some(set)) = (look, phys.as_deref_mut(), sfx.as_deref(), e.impact_dataset) else { continue };
+            if let Some(hit) = nvf_play::combat::RemoteImpact::blast_ground(p, s, set, b.pos) {
+                debug!("replication: explosion {id} of another game strikes the ground here at {:?}: impact {}", hit.point, hit.impact);
+                impacts.write(hit);
             }
         }
     }
@@ -4257,6 +4266,63 @@ mod tests {
         assert_eq!((r.projectile, r.weapon, r.shooter, r.origin, r.dir), (FormId(0x55), FormId(0x77), FormId(0x100), [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]));
         assert!((r.lead - 0.1).abs() < 1e-6);
         assert!((shot_remote(&Shot { age_ms: 60_000, ..s }).lead - 0.25).abs() < 1e-6);
+    }
+
+    /// The ground impacts `blasts` from another game make here, over flat ground at height 0.
+    fn received_ground_impacts(blasts: &[Blast]) -> Vec<nvf_play::combat::RemoteImpact> {
+        use fnv_combat::fx::{ExplosionFx, FxForms, Impact as ImpactData};
+        use nvf_play::{combat::RemoteImpact, phys::PhysState, sfx::Sfx};
+        let mut forms = FxForms::default();
+        let (set, ipct) = (FormId(0x710), FormId(0x711));
+        forms.explosions.insert(FormId(0x700), ExplosionFx { impact_dataset: Some(set), ..Default::default() });
+        forms.explosions.insert(FormId(0x701), ExplosionFx::default());
+        forms.impact_sets.insert(set, [Some(ipct); 12]);
+        forms.impacts.insert(ipct, ImpactData::default());
+        let mut phys = PhysState::default();
+        phys.world.add_terrain((0, 0), &vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE]);
+        phys.world.update_queries();
+        let mut coop = Coop::new(String::new());
+        coop.repl.blasts_in.extend_from_slice(blasts);
+        let mut a = App::new();
+        a.insert_resource(coop)
+            .insert_resource(phys)
+            .insert_resource(Sfx::new(forms))
+            .add_message::<nvf_play::combat::ExplosionFx>()
+            .add_message::<nvf_play::sfx::PlaySound>()
+            .add_message::<RemoteImpact>()
+            .add_systems(Update, blasts_in);
+        a.update();
+        let hits = a.world_mut().resource_mut::<Messages<RemoteImpact>>().drain().collect();
+        a.update();
+        assert!(a.world_mut().resource_mut::<Messages<RemoteImpact>>().drain().next().is_none());
+        hits
+    }
+
+    /// A grenade another player threw goes off just above the ground: its data set's impact
+    /// shows on the ground under it here too (#6477).
+    #[test]
+    fn another_players_blast_strikes_the_ground_under_it() {
+        let hits = received_ground_impacts(&[Blast { explosion: 0x700, pos: [100.0, 200.0, 40.0], look: Blast::OWN }]);
+        assert_eq!(hits.len(), 1);
+        let h = hits[0];
+        assert_eq!((h.impact, h.actor, h.no_spray, h.no_decal), (FormId(0x711), None, false, false));
+        assert_eq!(&h.point[..2], &[100.0, 200.0]);
+        assert!(h.point[2].abs() < 0.01 && h.normal[2] > 0.99);
+    }
+
+    /// None for a blast that throws up water, one without a data set, or one high up.
+    #[test]
+    fn a_blast_over_water_or_far_above_the_ground_strikes_none() {
+        let b = Blast { explosion: 0x700, pos: [100.0, 200.0, 5.0], look: Blast::OWN };
+        let hits = received_ground_impacts(&[
+            Blast { look: Blast::HIDDEN, ..b },
+            Blast { look: Blast::SURFACE, ..b },
+            Blast { explosion: 0x701, ..b },
+            Blast { pos: [100.0, 200.0, 300.0], ..b },
+            Blast { pos: [300.0, 200.0, 5.0], ..b },
+        ]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].point[0], 300.0);
     }
 
     #[test]
