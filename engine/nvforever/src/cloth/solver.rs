@@ -20,6 +20,12 @@ const MAX_SPRING_SHARE: f32 = 0.5;
 /// A bone farther than this many rest lengths from its parent has gone wrong: the
 /// system starts over at rest [design].
 const BLOWN: f32 = 6.0;
+/// The fastest the wearer's travel changes as the cloth feels it, units/s². A run starts
+/// at full speed in one frame; hung on that, a coat's tail swings up over the waist and
+/// its chains part. What the wearer gains or loses beyond this takes the cloth along
+/// with it, so a steady run trails the same [tuned: a start from standing settles in
+/// about a second].
+const FELT_ACCEL: f32 = 300.0;
 /// How far past its rest length a joint may be left at the end of a substep.
 const UNSTRETCHED: f32 = 1.02;
 
@@ -208,6 +214,9 @@ pub struct State {
     pub world: Vec<Affine3A>,
     prev_driven: Vec<Affine3A>,
     prev_drop: f32,
+    /// Where the wearer was last frame, and the travel the cloth has taken up so far.
+    wearer_at: Option<Vec3>,
+    felt: Vec3,
     pub live: bool,
 }
 
@@ -254,6 +263,8 @@ impl State {
         self.rot = self.world.iter().map(rotation).collect();
         self.prev_driven = driven.to_vec();
         self.prev_drop = 0.0;
+        self.wearer_at = None;
+        self.felt = Vec3::ZERO;
         self.live = true;
     }
 
@@ -265,6 +276,8 @@ impl State {
             return;
         }
         let turn = Quat::from_mat3a(&delta.matrix3).normalize();
+        self.wearer_at = None;
+        self.felt = turn * self.felt;
         for p in &mut self.pos {
             *p = delta.transform_point3(*p);
         }
@@ -278,6 +291,31 @@ impl State {
             *w = delta * *w;
         }
         self.prev_driven = driven.to_vec();
+    }
+
+    /// The wearer is at `at` this frame: before the step, take the cloth along with any
+    /// travel it is not to feel (see [`FELT_ACCEL`]), and with the time a long frame drops.
+    pub fn follow(&mut self, rig: &Rig, at: Vec3, env: &Env, dt: f32) {
+        if !(dt > 0.0 && dt.is_finite() && at.is_finite()) {
+            return;
+        }
+        let Some(before) = self.wearer_at.replace(at) else { return };
+        if !self.live || self.pos.len() != rig.bones.len() {
+            return;
+        }
+        let moved = at - before;
+        self.felt += (moved / dt - self.felt).clamp_length_max(FELT_ACCEL * env.scale * dt);
+        let (steps, h) = substeps(dt, env.min_fps, env.max_substeps);
+        let along = moved - self.felt * (steps as f32 * h);
+        for (p, b) in self.pos.iter_mut().zip(&rig.bones) {
+            if b.dynamic {
+                *p += along;
+            }
+        }
+        // The pose the step starts from goes along too.
+        for pose in &mut self.prev_driven {
+            pose.translation += bevy::math::Vec3A::from(along);
+        }
     }
 
     /// Where a link's `b` frame says its `a` belongs: `b`'s own turn when it is not
@@ -747,6 +785,45 @@ mod tests {
         for (p, h) in s.pos.iter().zip(&held).skip(1) {
             assert!((*p - (*h + Vec3::X * 300.0)).length() < 2.0, "jumped: {p} from {h}");
         }
+    }
+
+    /// A five-link tail hanging from a driven root that sets off along +x at a run.
+    fn tail_after_a_start(follow: bool) -> f32 {
+        let mut bones = vec![Bone::driven()];
+        let mut links = Vec::new();
+        let mut rest = vec![Affine3A::IDENTITY];
+        for i in 1..=5 {
+            let local = Affine3A::from_translation(Vec3::NEG_Y * 5.0);
+            bones.push(Bone { parent: Some(i - 1), rest_local: local, driven: false, dynamic: true, inv_mass: 10.0, damping: 0.45, wind: 0.0, radius: 1.5, collide_body: false, collide_ground: false });
+            rest.push(rest[i - 1] * local);
+            links.push(Link { a: i, b: i - 1, kind: LinkKind::Joint { off: Vec3::NEG_Y * 5.0, swing: 1.1, k: 20.0 } });
+        }
+        let rig = Rig::new(bones, links, &rest);
+        let e = env(&[]);
+        let mut state = State::default();
+        let (mut at, mut highest) = (Vec3::ZERO, f32::MIN);
+        for frame in 0..180 {
+            if frame >= 30 {
+                at.x += 300.0 / 60.0;
+            }
+            let mut driven = rest.clone();
+            for pose in &mut driven {
+                pose.translation += bevy::math::Vec3A::from(at);
+            }
+            if follow {
+                state.follow(&rig, at, &e, 1.0 / 60.0);
+            }
+            assert!(!state.step(&rig, &driven, &e, 1.0 / 60.0));
+            highest = highest.max(state.pos[5].y - at.y);
+        }
+        highest
+    }
+
+    #[test]
+    fn a_run_from_standing_does_not_throw_the_tail_up() {
+        let (yanked, followed) = (tail_after_a_start(false), tail_after_a_start(true));
+        assert!(followed < -15.0, "tail tip {followed} below the root at its highest");
+        assert!(yanked > followed + 8.0, "{yanked} against {followed}");
     }
 
     #[test]

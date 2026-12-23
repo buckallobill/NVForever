@@ -489,6 +489,12 @@ loading proceed independently of cloth preparation.
    cache follow-up under churn. Land the vanilla smoke with motion and
    rigid controls, then validate co-op, visual quality and frame cost.
 
+## The wearer's travel
+
+A run starts at full speed in one frame. The cloth feels the wearer's travel change
+at most 300 units/s²; what goes beyond that, and the time a long frame drops, takes
+the simulated bones along with the body. A steady run trails as before.
+
 ## Code-mod chains
 
 An owned skinned glTF rig can carry named [secondary chains](../codemods/api-0.4.md#secondary-chains).
