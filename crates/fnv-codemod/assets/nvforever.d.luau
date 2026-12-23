@@ -522,9 +522,12 @@ declare input: {
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
-    -- For one frame: ask again every frame. Besides the game's controls, three names are no key:
+    -- For one frame: ask again every frame. Besides the game's controls, four names are no key:
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
-    -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on).
+    -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
+    -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open
+    -- menu; register_action takes "Escape" to hear the press. The third press in a row within 3 s
+    -- opens the pause menu whatever a mod asks.
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 

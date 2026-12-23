@@ -2344,11 +2344,52 @@ pub struct ControlConsumeState {
     turn: Vec<String>,
     /// The mods holding the bike the player rides this frame ([`Self::holds_ride`]).
     ride: Vec<String>,
+    pause: PauseHold,
 }
+
+/// `consume-control("pause")`: a code mod's own menu keeps Esc (and a controller's Start,
+/// which is Esc) from the pause menu. The mods run after the keys are read and the pause
+/// menu after the mods, so a press is held by what was asked the frame before: a menu that
+/// closes on the press still keeps it.
+#[derive(Debug, Default, Clone)]
+struct PauseHold {
+    /// The mods asking this frame.
+    asked: Vec<String>,
+    /// The mods that asked the frame before: the hold in effect.
+    held: Vec<String>,
+    /// Presses held back in a row, and when the last one was.
+    presses: u8,
+    last: f64,
+}
+
+/// No mod can lock the player out of the pause menu: this many Esc presses in a row are held
+/// back, and the next one opens it whatever a mod asks [design].
+pub const PAUSE_PRESSES_HELD: u8 = 2;
+/// Presses further apart than this are not in a row, in real seconds [design].
+pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty()
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty()
+    }
+
+    /// Whether this Esc press, at `now` real seconds, is a mod's and opens no pause menu.
+    /// Call it once for a press: it counts them ([`PAUSE_PRESSES_HELD`]).
+    pub fn takes_pause_press(&mut self, now: f64) -> bool {
+        let pause = &mut self.pause;
+        if pause.held.is_empty() {
+            return false;
+        }
+        if now - pause.last > PAUSE_PRESS_WINDOW_SECS {
+            pause.presses = 0;
+        }
+        pause.last = now;
+        if pause.presses >= PAUSE_PRESSES_HELD {
+            pause.presses = 0;
+            return false;
+        }
+        pause.presses += 1;
+        true
     }
 
     /// The names that are no key: what a mod holds with each.
@@ -2367,6 +2408,16 @@ impl ControlConsumeState {
 
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        // Not a control the player binds: the pause menu's key.
+        if control_name.trim().eq_ignore_ascii_case("pause") {
+            if owner.is_empty() {
+                return false;
+            }
+            if !self.pause.asked.iter().any(|o| o == owner) {
+                self.pause.asked.push(owner.to_string());
+            }
+            return true;
+        }
         if let Some(holders) = self.hold_named(control_name) {
             if owner.is_empty() {
                 return false;
@@ -2421,6 +2472,13 @@ impl ControlConsumeState {
         self.stance.clear();
         self.turn.clear();
         self.ride.clear();
+        self.pause.held = std::mem::take(&mut self.pause.asked);
+    }
+
+    /// Drop every hold at once, the pause menu's too: the world is being left.
+    pub fn drop_all(&mut self) {
+        self.clear_frame();
+        self.pause.held.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
@@ -2430,7 +2488,15 @@ impl ControlConsumeState {
         for holders in [&mut self.stance, &mut self.turn, &mut self.ride] {
             holders.retain(|o| o != owner);
         }
+        self.pause.asked.retain(|o| o != owner);
+        self.pause.held.retain(|o| o != owner);
         before - self.entries.len()
+    }
+}
+
+fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
+    if !consumed.is_empty() {
+        consumed.drop_all();
     }
 }
 
@@ -2528,7 +2594,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 PreUpdate,
                 restore_camera_cosmetics.run_if(crate::codemods::host_active_or_standalone),
             )
-            .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
+            .add_systems(OnExit(PlayState::Playing), drop_consumed_controls)
             .add_systems(
                 Update,
                 (
@@ -2861,6 +2927,8 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         return None;
     }
     let key = match norm.as_str() {
+        // To hear the press a menu keeps from the pause menu (`consume-control("pause")`).
+        "escape" | "esc" => Some(KeyCode::Escape),
         "a" | "keya" => Some(KeyCode::KeyA),
         "b" | "keyb" => Some(KeyCode::KeyB),
         "c" | "keyc" => Some(KeyCode::KeyC),
@@ -4902,6 +4970,56 @@ mod tests {
         assert!(ts.is_empty());
         assert_eq!(ts.effective_world_scale(), 1.0);
         assert_eq!(ts.player_compensation(), 1.0);
+    }
+
+    #[test]
+    fn a_menu_keeps_esc_from_the_pause_menu_only_while_it_asks() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.takes_pause_press(0.0), "nothing is held until a mod asks");
+        assert!(!c.consume_control("", "pause"));
+        assert!(c.consume_control("wheel", " Pause ") && c.consume_control("garage", "PAUSE"));
+        assert!(!c.takes_pause_press(0.0), "the keys of this frame were read before the mods asked");
+        assert!([Control::Forward, Control::Jump, Control::MenuMode].iter().all(|&k| !c.is_consumed(k)), "no control is taken with it");
+        // The next frame: held, also by a menu that closes on the press and asks no more.
+        c.clear_frame();
+        assert!(c.takes_pause_press(1.0));
+        c.clear_frame();
+        assert!(!c.takes_pause_press(1.1), "let go: no mod asked the frame before");
+        assert!(c.is_empty());
+        // A mod that is retired (unloaded, reloaded, stopped by an error) lets go at once.
+        assert!(c.consume_control("wheel", "pause") && c.consume_control("garage", "pause"));
+        c.clear_frame();
+        c.retire_owner("wheel");
+        assert!(c.takes_pause_press(10.0), "the other menu still asks");
+        c.retire_owner("garage");
+        assert!(!c.takes_pause_press(20.0));
+        // Leaving the world drops the hold in effect.
+        assert!(c.consume_control("wheel", "pause"));
+        c.clear_frame();
+        c.drop_all();
+        assert!(!c.takes_pause_press(30.0) && c.is_empty());
+    }
+
+    #[test]
+    fn no_mod_can_lock_the_player_out_of_the_pause_menu() {
+        let mut c = ControlConsumeState::default();
+        // A mod that asks every frame whatever happens.
+        let mut press = |now: f64| {
+            c.consume_control("stuck", "pause");
+            c.clear_frame();
+            c.takes_pause_press(now)
+        };
+        assert_eq!([press(0.0), press(0.5), press(1.0)], [true, true, false], "the third press in a row opens the menu");
+        assert!(press(10.0) && press(12.0), "later presses are its again");
+        assert!(!press(14.0), "and again the third gets through");
+        assert!(press(20.0) && press(24.0) && press(28.0), "presses far apart are not in a row");
+    }
+
+    #[test]
+    fn a_mod_can_hear_esc() {
+        for name in ["Escape", "esc"] {
+            assert_eq!(parse_dynamic_bind(name).and_then(|b| b.key), Some(KeyCode::Escape), "{name}");
+        }
     }
 
     #[test]
