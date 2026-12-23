@@ -14,13 +14,16 @@
 //!   once, as a [`Dying`] clip from its first frame. In the frame the clip's first pose is
 //!   on the bones, before it is drawn, the actor is turned and moved so that the clip's
 //!   pelvis and pelvis → head line lie where the ragdoll's did ([`lay_over`]). When the
-//!   clip is over the actor is itself again.
+//!   clip is over the actor is itself again, the clip's last pose fading out over what it
+//!   does next as any idle's does ([`ActorIdle::fade_from`]) [hypothesis: the original's
+//!   get-ups are IDLE records, unconscious.md §1].
 //! - **Knockdowns** (PushActorAway, explosions; unconscious.md §5) fall the same way,
 //!   the ragdoll thrown with the knockdown's velocity (`Game::take_shove`); a body
 //!   already lying that is pushed again is shoved as a hit shoves a corpse.
 //! - Killed while down: it stays a corpse. Killed while getting up (a second blast): it
 //!   falls again from where it is, as a fresh death does (#2218).
 
+use crate::idles::ActorIdle;
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::ragdoll::{Corpse, Ragdolls};
@@ -80,7 +83,7 @@ enum Phase {
     Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
     /// put to start it (`at`) and must not be moved by anything until the end.
-    Rising { until: f32, at: Vec3 },
+    Rising { clip: Arc<BoundClip>, until: f32, at: Vec3 },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -95,6 +98,7 @@ type Shown = (
     Has<Dying>,
     Has<Corpse>,
     Option<&'static crate::outfits::Dressed>,
+    Option<&'static mut ActorIdle>,
 );
 
 /// A bone's world position, by name.
@@ -167,7 +171,7 @@ fn show_knockouts(
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let now = time.elapsed_secs();
-    for (e, r, rig, lo, mut t, gt, ko, dying, corpse, dressed) in &mut actors {
+    for (e, r, rig, lo, mut t, gt, ko, dying, corpse, dressed, idle) in &mut actors {
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
@@ -227,7 +231,7 @@ fn show_knockouts(
             }
             continue;
         }
-        match ko.phase {
+        match &ko.phase {
             Phase::Down if down => {
                 // Pushed again while it lies: shove the body.
                 if let Some(dv) = rt.game.take_shove(id) {
@@ -284,20 +288,29 @@ fn show_knockouts(
             // [`lay_over`] does it once the clip is on the bones. A body the clips do not
             // reach stands up where it stood.
             Phase::Align { until, .. } => {
-                if now >= until {
+                if now >= *until {
                     *t = ko.stood;
                     rt.game.finish_getting_up(id);
                     commands.entity(e).remove::<(Dying, KnockedOut)>();
                 }
             }
-            Phase::Rising { until, at } => {
-                if now >= until {
+            Phase::Rising { clip, until, at } => {
+                if now >= *until {
                     // How far anything moved it along the ground during the clip (0: it
                     // stayed put); its transform is in game space (z up).
-                    let moved = (t.translation - at).truncate().length();
+                    let moved = (t.translation - *at).truncate().length();
                     info!("knockout: {:08X} is up: it may move again (moved {:.1} units while getting up)", r.0, moved);
                     rt.game.finish_getting_up(id);
-                    commands.entity(e).remove::<(Dying, KnockedOut)>();
+                    let mut ec = commands.entity(e);
+                    ec.remove::<(Dying, KnockedOut)>();
+                    match idle {
+                        Some(mut idle) => idle.fade_from(clip.clone()),
+                        None => {
+                            let mut idle = ActorIdle::default();
+                            idle.fade_from(clip.clone());
+                            ec.insert(idle);
+                        }
+                    }
                 }
             }
         }
@@ -358,7 +371,8 @@ fn lay_over(
         if !player.layers[0].as_ref().is_some_and(|l| Arc::ptr_eq(&l.clip, clip)) {
             continue;
         }
-        let (lay, length) = (*lay, clip.clip.length());
+        let (lay, clip) = (*lay, clip.clone());
+        let length = clip.clip.length();
         let world = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(Affine3A::IDENTITY, |g| g.affine());
         let at = |name: &str| {
             let node = *rig.nodes.get(*rig.skel.by_name.get(name)?)?;
@@ -408,7 +422,7 @@ fn lay_over(
         if let Ok(mut root) = transforms.get_mut(e) {
             *root = t;
         }
-        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation };
+        ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation };
     }
 }
 
@@ -487,6 +501,23 @@ mod lay_over_tests {
         }
         let up = (pose.0, pose.0 + Vec3::Z * 60.0);
         assert!(laid_over(stood, world, up, (Vec3::ZERO, Vec3::X * 50.0)).is_none(), "a standing pose has no direction");
+    }
+
+    /// Up again, the clip's last pose shows in full and fades out, unless an idle plays.
+    #[test]
+    fn the_get_up_s_last_pose_fades_out() {
+        let (clip, other) = (crate::ragdoll::tests::clip(), crate::ragdoll::tests::clip());
+        let mut player = BlendPlayer::new(Vec::new(), Arc::new(Vec::new()));
+        let mut idle = ActorIdle::default();
+        idle.fade_from(clip.clone());
+        idle.layers(&mut player);
+        let l = player.layers[crate::idles::IDLE_LAYER].take().expect("shown");
+        assert!(Arc::ptr_eq(&l.clip, &clip) && l.weight == 1.0 && l.phase > 0.99);
+        assert!(idle.0.playing().is_none(), "over: whatever follows may start");
+        let keys = fnv_actor::idle_play::IdleKeys::read(0.0, 1.0, &[]);
+        idle.0.start_clip(fnv_game::idles::IdleSource::Script, other.clone(), fnv_actor::idle_play::IdlePlay::new(keys, None));
+        idle.fade_from(clip);
+        assert!(idle.0.playing().is_some_and(|p| Arc::ptr_eq(&p.clip, &other)));
     }
 
     /// Its body is never drawn where it stood: root and bones lie as they did until the
