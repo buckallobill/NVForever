@@ -47,7 +47,7 @@ use bevy::transform::TransformSystems;
 use fnv_game::idles::IdleSource;
 use fnv_sim::FormId;
 use nvf_assets::data::GameData;
-use nvf_play::codemod_ride::{CrashCamera, RidePose, RideToggle};
+use nvf_play::codemod_ride::{CameraBlock, CrashCamera, RidePose, RideToggle};
 use nvf_play::control::{PlayerControl, Pov};
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
@@ -619,6 +619,8 @@ struct Down {
     /// Bike crash only: third-person follow camera tracking the ragdoll pelvis while
     /// lying/sliding; hands back to the knockdown's get-up view on [`Phase::Rising`].
     crash_cam: Option<CrashCamera>,
+    /// Thrown out of a car, the body has got well away from it: see [`leave_own_car`].
+    off_car: bool,
     /// The side the body was seen lying on.
     face_up: Option<bool>,
     /// A co-op revive's knockdown.
@@ -919,6 +921,7 @@ pub(crate) fn watch(
             view: None,
             chase,
             crash_cam,
+            off_car: false,
             face_up: None,
             revive: reviving,
         });
@@ -1187,8 +1190,9 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             if let Some(from) = d.view.or(d.held) {
                 *t = from;
             }
-            let blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
+            let mut blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
             crash_cam.wreck = crate::codemod_vehicles::camera_block(crash_cam.root, &children, &meshes, &globals);
+            leave_own_car(&mut blocks, crash_cam.wreck, pelvis, &mut d.off_car);
             crash_cam.update(&mut phys, pelvis, &blocks, real.delta_secs(), &mut t);
             d.view = Some(*t);
         } else if let Some(view) = d.view {
@@ -1201,6 +1205,20 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
         None => d.held = Some(*t),
     }
     d.view = Some(*t);
+}
+
+/// How far past its own box's corners a car is left behind.
+const OFF_CAR: f32 = 90.0;
+
+/// A car someone is thrown out of is round them at first, and beside them for a moment. Held to be in the crash
+/// camera's way, it pulled the lens close and over its roof and let it down again within a second: until the body is
+/// well `off` it, it is only what a bike's wreck is, gone over where the lens itself comes to it.
+fn leave_own_car(blocks: &mut Vec<CameraBlock>, own: Option<CameraBlock>, pelvis: [f32; 3], off: &mut bool) {
+    let Some(own) = own.filter(|_| !*off) else { return };
+    *off = own.center.distance(Vec3::from(pelvis)) > own.half.length() + OFF_CAR;
+    if !*off {
+        blocks.retain(|b| b.center != own.center);
+    }
 }
 
 /// The crash camera leaves the eyes in one cut and eases what follows itself. A mod that asks for an eased view change
@@ -1504,6 +1522,7 @@ mod tests {
                 held: None,
                 chase,
                 crash_cam: None,
+                off_car: false,
                 face_up: None,
                 revive,
                 slide_hold: false,
@@ -1562,6 +1581,53 @@ mod tests {
         assert!(!asked(thrown));
         assert!(asked(PlayerKnockdown::default()), "on their feet the ask stands");
         assert!(asked(down(None, true, Phase::Lying)), "and in a knockdown without that camera");
+    }
+
+    /// A dive out of a car at 28 mph: the lens starts well back and never climbs and sinks again.
+    #[test]
+    fn the_crash_camera_does_not_climb_over_the_car_the_player_dives_from() {
+        use nvf_play::codemod_ride::RideCrash;
+        for dt in [0.007_f32, 0.016, 0.033] {
+            let mut phys = PhysState::default();
+            let mut cam = CrashCamera::new(&RideCrash {
+                pose: RidePose::default(),
+                root: Entity::PLACEHOLDER,
+                pivot: [0.0; 3],
+                angvel: [0.0; 3],
+                chassis: None,
+                push_dir: [1.0, 0.0, 0.0],
+                throw_dir: [0.195, -0.981],
+            });
+            let (mut at, mut fall, mut off) = (Vec3::new(0.0, 0.0, 62.0), 73.0, false);
+            let mut car = CameraBlock { center: Vec3::new(-20.0, -10.0, 55.0), rot: Quat::IDENTITY, half: Vec3::new(130.0, 165.0, 52.0) };
+            let other = CameraBlock { center: Vec3::new(5000.0, 0.0, 55.0), ..car };
+            let mut view = Transform::from_translation(space::to_bevy([0.0, -5.0, 111.0]));
+            let (mut last, mut climb) = (None::<f32>, 0.0_f32);
+            for step in 0..(2.0 / dt) as usize {
+                let mut blocks = vec![car, other];
+                cam.wreck = Some(car);
+                leave_own_car(&mut blocks, cam.wreck, at.to_array(), &mut off);
+                assert_eq!(blocks.len(), if off { 2 } else { 1 }, "another car always counts");
+                cam.update(&mut phys, at.to_array(), &blocks, dt, &mut view);
+                let eye = Vec3::from(space::to_game(view.translation));
+                if step == 0 {
+                    assert!(eye.distance(at) > 250.0, "{dt}: starts at {eye:?}");
+                }
+                climb += last.map_or(0.0, |was| (eye.z - was).max(0.0));
+                last = Some(eye.z);
+                // Out of the car, down and sliding, the car driving on.
+                if step == 1 {
+                    at.x += 60.0;
+                }
+                fall -= 686.0 * dt;
+                at.z = (at.z + fall * dt).max(12.0);
+                let slide = 1.0 - step as f32 * dt / 2.0;
+                at += Vec3::new(168.0, -843.0, 0.0) * slide * dt;
+                car.center.y -= 843.0 * dt;
+            }
+            assert!(off, "{dt}: the car has gone");
+            assert!(climb < 12.0, "{dt}: climbed {climb}");
+        }
     }
 
     /// With no room under the body, a thrown player looks back the way they came first and
