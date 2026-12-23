@@ -1248,6 +1248,7 @@ pub fn drive_vfx(
                                                 },
                                                 crate::vehicle_lights::VehicleAssetName(spec.asset.clone()),
                                                 crate::vehicle_paint::VehicleOwnerMod(owner.mod_id.to_string()),
+                                                crate::vehicle_paint::AwaitingPaint::default(),
                                                 nvf_play::vehicle_custom::VehicleHandleToken(token.get()),
                                                 nvf_play::codemod_ride::RideOwner(owner.clone()),
                                             ));

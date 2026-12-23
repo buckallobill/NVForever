@@ -577,6 +577,13 @@ pub fn drive_vehicles(
         }
     }
 
+    // The models the world's cars are made of stay in the cache: thrown out while in use, the next of its
+    // kind read the file again.
+    if let Some(cache) = asset_cache.as_deref_mut() {
+        let legacy_profile = cache.limits.legacy_gltf_import;
+        cache.hold_drawn("cars", snapshot.iter().map(|v| AssetCacheKey { mod_id: v.mod_id.clone(), asset_path: v.asset.clone(), legacy_profile }).collect());
+    }
+
     if state.models.ready() {
         if let (Some(cache), Some(pbr), Some(bindposes)) =
             (asset_cache.as_deref_mut(), pbr_materials.as_deref_mut(), inverse_bindposes.as_deref_mut())
@@ -672,6 +679,7 @@ pub fn drive_vehicles(
             };
             let (model_rot, model_scale) = model_convention(&parts, &item.model);
             crate::vehicle_passengers::motion::install(&mut commands, root, &parts);
+            commands.entity(root).insert(crate::vehicle_paint::AwaitingPaint::default());
             if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {
                 let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
                 commands.entity(root).insert(adjusted_tf);

@@ -3054,6 +3054,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
     .init_resource::<vehicle_lights::VehicleLightsState>()
     .init_resource::<vehicle_paint::VehiclePaintState>()
+    .add_systems(PostUpdate, vehicle_paint::hold_unpainted.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
     .init_resource::<vehicle_dents::VehicleDentsState>()
     .init_resource::<vehicle_passengers::VehiclePassengersState>()
     .init_resource::<codemod_hud::CodemodHudState>()
