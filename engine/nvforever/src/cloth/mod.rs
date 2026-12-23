@@ -617,6 +617,7 @@ fn make_binding(
         own_joints: nodes.len(),
         looseness: &panel.looseness,
         blend_depth: &panel.blend_depth,
+        held: &panel.held,
         center: pelvis_pos.truncate(),
         top: panel.top,
         anchor: anchor_bind,

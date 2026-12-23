@@ -54,6 +54,8 @@ pub struct Shape<'a> {
     pub looseness: &'a [f32],
     /// Per-vertex pin transition distance, or empty for the uniform drape blend.
     pub blend_depth: &'a [f32],
+    /// Vertices that keep their own skin, whatever their looseness. Empty: none.
+    pub held: &'a [bool],
     /// The vertical axis (x, y).
     pub center: Vec2,
     /// The height (z) the chains hang from.
@@ -69,7 +71,7 @@ fn sector(v: Vec3, center: Vec2, sectors: usize) -> f32 {
 
 /// Rig `shape`; `None` when no sector reaches `min_len` below its top.
 pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
-    let Shape { points, own, own_joints, looseness, blend_depth, center, top, anchor } = shape;
+    let Shape { points, own, own_joints, looseness, blend_depth, held, center, top, anchor } = shape;
     let s = p.sectors as usize;
     let sector_of = |v| sector(v, center, s);
     let loose: Vec<f32> = points.iter().zip(looseness).enumerate().map(|(i, (v, l))| {
@@ -152,7 +154,8 @@ pub fn generate(shape: Shape, p: Drape) -> Option<Generated> {
         if chains[kb].is_none() {
             share = 1.0;
         }
-        let chain_w = if chains[ka].is_some() { w } else { 0.0 };
+        // Legwear still shaped the chains above, so the loose pieces hang as they did.
+        let chain_w = if chains[ka].is_some() && !held.get(i).copied().unwrap_or(false) { w } else { 0.0 };
         if chain_w == 0.0 {
             let mut held = [(0, 0.0); 4];
             for (slot, &weight) in held.iter_mut().zip(&own[i]) {
@@ -253,7 +256,54 @@ fn skirt_strip(points: impl Iterator<Item = Vec3> + Clone, hip: f32, min_len: f3
 pub(super) struct Panel {
     pub looseness: Vec<f32>,
     pub blend_depth: Vec<f32>,
+    /// Legwear: drawn vertices of a mesh piece that is skinned to the shins.
+    pub held: Vec<bool>,
     pub top: f32,
+}
+
+/// How far below a folded hem's lowest vertex a neighbour may still sit.
+const FOLD_SLACK: f32 = 0.01;
+
+/// A connected mesh piece with more than this share of its skin weight on the calves
+/// is trousers, boots or leg wrappings and follows the skeleton, unless it also spans
+/// both legs low down, as a long coat or dress does.
+const LEGWEAR_SHIN_SHARE: f32 = 0.05;
+
+/// Marks every vertex of such a piece. `welded` joins coincident vertices. `spans`
+/// says whether the edge between two vertices crosses from one leg to the other.
+fn legwear(welded: &[usize], adjacent: &[Vec<usize>], weights: &[Vec<(u16, f32)>], used: &[bool], shin: impl Fn(u16) -> bool + Copy, spans: impl Fn(usize, usize) -> bool) -> Vec<bool> {
+    let mut held = vec![false; welded.len()];
+    let mut seen = vec![false; welded.len()];
+    let mut members = vec![Vec::new(); welded.len()];
+    for i in (0..welded.len()).filter(|&i| used[i]) {
+        members[welded[i]].push(i);
+    }
+    for start in 0..welded.len() {
+        if seen[start] || members[start].is_empty() {
+            continue;
+        }
+        seen[start] = true;
+        let mut piece = vec![start];
+        let mut next = 0;
+        while let Some(&i) = piece.get(next) {
+            next += 1;
+            for &j in &adjacent[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    piece.push(j);
+                }
+            }
+        }
+        let vertices: Vec<usize> = piece.iter().flat_map(|&i| members[i].iter().copied()).collect();
+        let share = vertices.iter().map(|&i| weight_on(&weights[i], shin)).sum::<f32>() / vertices.len() as f32;
+        let garment = || piece.iter().any(|&i| adjacent[i].iter().any(|&j| spans(i, j)));
+        if share > LEGWEAR_SHIN_SHARE && !garment() {
+            for i in vertices {
+                held[i] = true;
+            }
+        }
+    }
+    held
 }
 
 /// Find supported loose regions of the drawn triangles. Coincident render vertices
@@ -360,6 +410,18 @@ pub(super) fn classify(
             boundary[b].push(a);
         }
     }
+    let shin = |j| legs[2..].iter().any(|l| l.slot == Some(j));
+    // Trouser legs only meet above this height, halfway from the hip to the knees.
+    let crotch = (hip + legs[2].start.z) * 0.5;
+    let spans = |a: usize, b: usize| {
+        let (a, b) = (points[a], points[b]);
+        a.z < crotch && b.z < crotch && a.x != b.x && (a.x - pelvis_pos.x) * (b.x - pelvis_pos.x) <= 0.0
+    };
+    let held = legwear(&welded, &adjacent, weights, &used, shin, spans);
+    let held_count = held.iter().filter(|&&h| h).count();
+    if held_count > 0 {
+        info!("cloth: {held_count} legwear vertices follow the skeleton");
+    }
     let is_loose = |i: usize| loose[i] && eligible[i];
     let mut visited = vec![false; points.len()];
     let mut accepted = vec![false; points.len()];
@@ -399,20 +461,34 @@ pub(super) fn classify(
         let hem = (0..points.len()).any(|u| {
             points[u].z <= band && near(u) && boundary[u].iter().any(|&v| points[v].z <= band)
         });
+        // A lined coat or robe is closed at the bottom: its surface turns back on itself,
+        // so it has no open edge there, only a lowest vertex with nothing below it.
+        let fold = (0..points.len()).any(|u| {
+            points[u].z <= band && near(u) && !adjacent[u].is_empty()
+                && adjacent[u].iter().all(|&v| points[v].z >= points[u].z - FOLD_SLACK)
+        });
         regions += 1;
         if panel.len() > biggest.0 {
             biggest = (panel.len(), top - bottom, supported || strip, hem);
         }
-        found.push((panel, top - bottom, supported || strip, hem));
+        found.push((panel, top - bottom, supported || strip, hem, fold));
     }
     // A coat's skirt breaks into several regions where it touches the legs, and only the
     // pieces holding the free hem would pass on their own. Once the shape has a hem, the
     // rest that hang from above and reach as deep take part too.
-    let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= rules.min_panel as usize && *depth >= tuning.drape.min_len && *supported && *hem);
+    // Only a shape without a usable open hem falls back to its folded one, so shapes
+    // with an open hem are cut up as before.
+    let usable = |panel: &[usize], depth: f32, supported: bool| panel.len() >= rules.min_panel as usize && depth >= tuning.drape.min_len && supported;
+    if !found.iter().any(|(panel, depth, supported, hem, _)| usable(panel, *depth, *supported) && *hem) {
+        for (_, _, _, hem, fold) in &mut found {
+            *hem |= *fold;
+        }
+    }
+    let has_hem = found.iter().any(|(panel, depth, supported, hem, _)| usable(panel, *depth, *supported) && *hem);
     let mut blend_depth = vec![tuning.drape.blend; points.len()];
     let mut pending = Vec::new();
     let mut kept = [0usize; 4];
-    for (panel, depth, supported, hem) in found {
+    for (panel, depth, supported, hem, _) in found {
         if panel.len() < rules.min_panel as usize {
             kept[0] += 1;
         } else if depth < tuning.drape.min_len {
@@ -517,6 +593,7 @@ pub(super) fn classify(
     }
     Ok(Panel {
         blend_depth: welded.iter().map(|&i| blend_depth[i]).collect(),
+        held,
         looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { if clear[i] { 1.0 } else { rules.near_leg_looseness } } else { 0.0 }).collect(),
         top,
     })
@@ -746,7 +823,7 @@ mod tests {
     use crate::cloth::tests::outfit as defaults;
 
     fn shape<'a>(points: &'a [Vec3], own: &'a [Vec<(u16, f32)>], own_joints: usize, looseness: &'a [f32]) -> Shape<'a> {
-        Shape { points, own, own_joints, looseness, blend_depth: &[], center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
+        Shape { points, own, own_joints, looseness, blend_depth: &[], held: &[], center: Vec2::ZERO, top: 5.0, anchor: Affine3A::IDENTITY }
     }
 
     /// A cylindrical drape: 16 vertices around, every unit from z 10 down to z -10.
@@ -886,6 +963,25 @@ mod tests {
     }
 
     #[test]
+    fn a_lined_hem_without_an_open_edge_still_moves() {
+        let mut mesh = Fixture::fitted_legs();
+        let start = mesh.points.len();
+        for radius in [3.0, 2.5] {
+            mesh.grid(8, 12, true, |row, col| {
+                let angle = col as f32 * std::f32::consts::TAU / 12.0;
+                Vec3::new(2.0 + angle.cos() * radius, 12.0 + angle.sin() * radius, 40.0 - row as f32 * 3.0)
+            }, &[(0, 0.7), (2, 0.3)]);
+        }
+        // Join the two bottom rings: the hem is a fold, not an edge.
+        for col in 0..12 {
+            let (a, b) = (start + 7 * 12 + col, start + 7 * 12 + (col + 1) % 12);
+            mesh.indices.extend([a, b, a + 96, b, b + 96, a + 96]);
+        }
+        let loose = mesh.classify(Some(legs())).unwrap();
+        assert!(loose[start + 7 * 12..start + 96].iter().all(|&l| l > 0.0));
+    }
+
+    #[test]
     fn reloaded_panel_threshold_changes_the_next_classification() {
         let mut mesh = Fixture::fitted_legs();
         mesh.add_panel(0.8);
@@ -954,6 +1050,7 @@ mod tests {
             own_joints: 6,
             looseness: &panel.looseness,
             blend_depth: &panel.blend_depth,
+            held: &panel.held,
             center: Vec2::ZERO,
             top: panel.top,
             anchor: Affine3A::IDENTITY,
@@ -984,6 +1081,7 @@ mod tests {
             own_joints: 5,
             looseness: &loose,
             blend_depth: &[],
+            held: &[],
             center: Vec2::ZERO,
             top: 40.0 - defaults().rules.hip_margin,
             anchor,
@@ -1010,6 +1108,19 @@ mod tests {
         let panel = classify(&mesh.points, &mesh.weights, &mesh.indices, 0, Vec3::Z * 40.0, Some(legs()), &defaults()).unwrap();
         assert_eq!(panel.top, 31.0);
         assert_eq!(&panel.looseness[..4], &[0.0; 4]);
+    }
+
+    #[test]
+    fn a_piece_skinned_to_the_shins_is_legwear() {
+        // Two separate triangles: one on a thigh, one with a corner on a calf.
+        let welded = [0, 1, 2, 3, 4, 5];
+        let adjacent = vec![vec![1, 2], vec![0, 2], vec![0, 1], vec![4, 5], vec![3, 5], vec![3, 4]];
+        let weights = vec![vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(1, 1.0)], vec![(3, 1.0)], vec![(1, 1.0)]];
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |_, _| false);
+        assert_eq!(held, [false, false, false, true, true, true]);
+        // A piece reaching across both legs is a garment, whatever it is skinned to.
+        let held = legwear(&welded, &adjacent, &weights, &[true; 6], |j| j >= 3, |a, b| a.min(b) == 3);
+        assert_eq!(held, [false; 6]);
     }
 
     #[test]

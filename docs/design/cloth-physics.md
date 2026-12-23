@@ -133,6 +133,12 @@ With no registrations, all meshes keep their ordinary draws. The
 outfits (including ARMO `0x00020429`) and sixteen placed meshes. Its
 `base_only` argument limits these registrations to the base mesh archive.
 
+A connected mesh piece with more than 5% of its skin weight on the calves is
+legwear (trousers, boots, leg wrappings) and keeps its own skin. It still shapes
+the chains, so loose pieces of the same mesh hang as before. A piece with an
+edge crossing from one leg to the other below mid-thigh is a long coat or dress
+and is exempt.
+
 Use API `0.4` with permission `anim.rig`. During gameplay init, call
 `cloth.register_outfit(path, base_only, region, drape)` or
 `cloth.register_placed(path, base_only, kind, sheet)`. Placed support
@@ -170,6 +176,10 @@ skin weights and hem rules still apply. Inherited regions blend from
 `waist_pin` to `hem_pin` over their full drop. Held vertices keep their
 original skin. The example enables this for ARMO `0x00020429` and the
 other registered outfits.
+
+A free hem is an open mesh edge low in a region. A lined coat or robe has
+none: its surface turns back at the bottom. When no region of a shape has an
+open hem, a lowest vertex with nothing below it counts instead.
 
 `cloth.set_wind{...}` sets one outdoor field for outfits, placed sheets
 and secondary chains. The last mod to set it wins, even if it registers
