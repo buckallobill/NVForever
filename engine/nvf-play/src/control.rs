@@ -1018,6 +1018,26 @@ impl HeldSneakInput {
 /// The controls that are bound but not built yet.
 const NOT_BUILT: [Control; 0] = [];
 
+/// Whether the player is on or in something that carries them, on this machine as host or
+/// guest: a bike (driving or behind), a vehicle's seat, or a mod's attachment seat (a horse).
+pub fn player_is_mounted(
+    ride: Option<&crate::codemod_ride::RideToggle>,
+    vehicles: Option<&crate::codemod_p2d::Phase2dBridge>,
+    seat: Option<&crate::furniture::PlayerSeat>,
+) -> bool {
+    ride.is_some_and(crate::codemod_ride::RideToggle::carries_player)
+        || vehicles.is_some_and(|b| b.player_seat_company().is_some())
+        || seat.is_some_and(|s| s.attached && s.hold.is_some())
+}
+
+/// What may hold the player's stance: a camera layer, or what carries them.
+type StanceHolders<'w> = (
+    Option<Res<'w, crate::codemod_p2b::CameraLayerState>>,
+    Option<Res<'w, crate::codemod_ride::RideToggle>>,
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+    Option<Res<'w, crate::furniture::PlayerSeat>>,
+);
+
 type ControlContext<'w, 's> = (
     ResMut<'w, PlayerControl>, Option<ResMut<'w, HeldSneakInput>>,
     Option<Res<'w, crate::pad::TouchDeviceSwitch>>, Option<Res<'w, crate::controller_aim::Options>>,
@@ -1100,12 +1120,14 @@ pub fn read_controls(
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
-    cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
+    (cam_layers, ride, vehicles, seat): StanceHolders<'_>,
     aim: AimContext<'_, '_>,
-    ride: Option<Res<crate::codemod_ride::RideToggle>>,
 ) {
     control.holstered_by_input = false;
-    let locked = cam_layers.as_deref().is_some_and(|layers| layers.locks_mounted_stance());
+    // Mounted or seated, nobody sneaks: a sneaker stands up, and no press, release or toggle
+    // meanwhile is kept for getting off.
+    let locked = cam_layers.as_deref().is_some_and(|layers| layers.locks_mounted_stance())
+        || player_is_mounted(ride.as_deref(), vehicles.as_deref(), seat.as_deref());
     if locked {
         control.sneak = false;
         *native_sneak_hold = false;
@@ -2913,6 +2935,43 @@ mod tests {
         assert!(!control(&app).sneak);
         tap(&mut app, KeyCode::ControlLeft);
         assert!(control(&app).sneak);
+    }
+
+    #[test]
+    fn nobody_sneaks_mounted_or_is_left_sneaking_by_it() {
+        use crate::furniture::PlayerSeat;
+        let horse = || PlayerSeat { attached: true, hold: Some([0.0; 3]), ..Default::default() };
+        let bike = || {
+            let mut ride = crate::codemod_ride::RideToggle::default();
+            ride.set_local_pillion(Some(World::new().spawn_empty().id()), None);
+            ride
+        };
+        for on_a_bike in [false, true] {
+            let mut app = app();
+            app.init_resource::<HeldSneakInput>();
+            tap(&mut app, KeyCode::ControlLeft);
+            assert!(control(&app).sneak);
+            if on_a_bike {
+                app.insert_resource(bike());
+            } else {
+                app.insert_resource(horse());
+            }
+            app.update();
+            assert!(!control(&app).sneak, "mounting stands up");
+            tap(&mut app, KeyCode::ControlLeft);
+            assert!(!control(&app).sneak);
+            app.world_mut().resource_mut::<HeldSneakInput>().active = true;
+            app.update();
+            assert!(!control(&app).sneak, "a touch hold neither");
+            app.world_mut().resource_mut::<HeldSneakInput>().active = false;
+            app.world_mut().remove_resource::<PlayerSeat>();
+            app.world_mut().remove_resource::<crate::codemod_ride::RideToggle>();
+            app.update();
+            assert!(!control(&app).sneak, "nothing pressed while mounted is kept");
+            tap(&mut app, KeyCode::ControlLeft);
+            assert!(control(&app).sneak, "on foot as ever");
+        }
+        assert!(!player_is_mounted(None, None, Some(&PlayerSeat { hold: Some([0.0; 3]), ..Default::default() })), "furniture is not this rule");
     }
 
     #[test]
