@@ -863,7 +863,7 @@ type CrashCars<'w, 's> = (
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars, player: Option<Res<Player>>, mut ease: Option<ResMut<nvf_play::view_ease::ViewEase>>,
+    (cars, children, meshes): CrashCars, (player, mut ease): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>),
 ) {
     // Up again: `t` is the player's own view this frame, and the camera is on its way to it.
     if kd.down.is_none() {
