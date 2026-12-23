@@ -1730,6 +1730,12 @@ impl Landing {
     }
 }
 
+/// The share of damping a landing at `fall_speed` takes off, of the `asked` share. [design] Nothing below 300 u/s of
+/// fall, all of it from 1000.
+fn landing_bounce(asked: f32, fall_speed: f32) -> f32 {
+    asked * ((fall_speed - 300.0) / 700.0).clamp(0.0, 1.0)
+}
+
 /// A bike root's transforms around the last physics step, and the one this frame drew.
 #[derive(Component)]
 struct DrawnSteps {
@@ -5404,8 +5410,7 @@ fn drive(
             }
             if fall_speed > 0.0 {
                 kick = kick.max(fall_speed * (1.0 - feel.landing_absorption));
-                // [design] Nothing below 300 u/s of fall, all of the asked share from 1000.
-                m.bounce = landing_rebound * ((fall_speed - 300.0) / 700.0).clamp(0.0, 1.0);
+                m.bounce = landing_bounce(landing_rebound, fall_speed);
                 m.bounce_left = 0.8;
             }
             if kick > 0.0 {
@@ -11055,6 +11060,15 @@ mod tests {
         }
         let (view, _) = first_person_frame(w, 0.016);
         assert!(view.abs() < 3_f32.to_radians(), "{}", view.to_degrees());
+    }
+
+    #[test]
+    fn landing_rebound_is_off_until_asked_and_grows_with_the_fall() {
+        assert_eq!(RideToggle::default().landing_rebound, 0.0);
+        assert_eq!(landing_bounce(0.0, 1500.0), 0.0);
+        assert_eq!(landing_bounce(0.6, 300.0), 0.0);
+        assert!((landing_bounce(0.6, 650.0) - 0.3).abs() < 1e-6);
+        assert_eq!(landing_bounce(0.6, 1500.0), 0.6);
     }
 
     #[test]
