@@ -173,6 +173,11 @@ impl Game<'_> {
 
     /// Reserve past clone IDs without restoring the corresponding temporary forms.
     pub(crate) fn next_clone_identity(&mut self, local: bool) -> Result<FormId, String> {
+        // Guests start in the upper half of the smaller alias range, including
+        // scripts run after joining but before the first host placement arrives.
+        if self.coop_guest && self.coop_scene_partition {
+            self.clone_seq = self.clone_seq.max(crate::nvse_data::WIRE_MAX);
+        }
         loop {
             let next = self.clone_seq.checked_add(1).filter(|n| *n <= MAX_SEQUENCE)
                 .ok_or("temporary clone identity space exhausted")?;
@@ -188,6 +193,34 @@ impl Game<'_> {
             {
                 return Ok(id);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod guest_partition_tests {
+    use super::*;
+    use crate::combat_style_session_tests::{fixture, game};
+    use crate::nvse_data::WIRE_MAX;
+
+    #[test]
+    fn both_ranges_keep_the_wire_boundary_and_exhaust_without_wrapping() {
+        let f = fixture();
+        for (local, base, max) in [(true, CLONE_LOCAL, 0x1_FFFF), (false, CLONE_BASE, MAX_SEQUENCE)] {
+            let mut g = game(&f);
+            g.coop_guest = true;
+            g.coop_scene_partition = true;
+            let probe = |g: &Game, seq| g.guest_scene_alias(FormId::FIRST_DYNAMIC, FormId(base + seq), FormId(0xD10));
+            assert!(probe(&g, WIRE_MAX + 1).is_none());
+            assert_eq!(probe(&g, WIRE_MAX), Some(FormId(base + max)));
+            assert_eq!(g.clone_seq, 0);
+            assert_eq!(g.next_clone_identity(local).unwrap(), FormId(base + WIRE_MAX + 1));
+            g.clone_seq = max - 1;
+            assert_eq!(probe(&g, 1), Some(FormId(base + max)));
+            assert_eq!(g.next_clone_identity(local).unwrap(), FormId(base + max));
+            assert!(probe(&g, 1).is_none());
+            assert!(g.next_clone_identity(local).is_err());
+            assert_eq!(g.clone_seq, max);
         }
     }
 }
