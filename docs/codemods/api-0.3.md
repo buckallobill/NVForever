@@ -273,7 +273,7 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 
 ### Attached camera (`api = "0.3.1"`, `input.bind`)
 
-[design] `camera.set_attached_layer(spec, attach, visibility?)` puts the camera on a vehicle, one of its parts, a skinned rig or its bone, an actor, or whatever the local player sits in (`anchor = { seated = true }`, which a co-op guest can use for a host's vehicle). The engine places it once per drawn frame from the pose the anchor is drawn with, so a script does not move it each tick and it cannot step against what it follows. It is in the Luau API only; there is no new WIT version.
+[design] `camera.set_attached_layer(spec, attach, visibility?)` puts the camera on a vehicle, one of its parts, a skinned rig or its bone, an actor, or whatever the local player sits in (`anchor = { seated = true }`, which a co-op guest can use for a host's vehicle). The engine places it once per drawn frame from the pose the anchor is drawn with, so a script does not move it each tick and it cannot step against what it follows. The calls are part of the 0.3.1 `input-camera-ext` interface; there is no new WIT version.
 
 - `offset` and `look_at` are `{x = right, y = forward, z = up}` in the anchor's space, in game units; `yaw_deg` and `pitch_deg` turn the view from the anchor's forward.
 - `look = "fixed"` (default), `"free"` (the player looks around within `yaw_limit_deg`, `pitch_up_deg`, `pitch_down_deg`; `recenter_after` seconds without input swings back at `recenter_rate`), or `"player"` (the player's own aim, with its crosshair). `camera.attached_look()` returns free look's yaw and pitch.
