@@ -154,6 +154,8 @@ pub fn trace_drawn_cars(
     state: Res<CodemodVehiclesRenderState>,
     roots: Query<&Transform>,
     cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+    (body, bridge): (Option<Res<crate::player_body::PlayerBody>>, Option<Res<Phase2dBridge>>),
+    globals: Query<&GlobalTransform>,
 ) {
     let Ok(camera) = cameras.single() else { return };
     let camera = nvf_play::space::to_game(camera.translation);
@@ -162,6 +164,16 @@ pub fn trace_drawn_cars(
         info!("car-trace frame={} token={} pos={:.3?} rot={:.6?} cam={:.3?}", frame.0, token.get(),
             nvf_play::space::to_game(root.translation),
             chassis_frame(root.rotation, rendered.model_rot).to_array(), camera);
+    }
+    // The driver's first-person hands against the wheel's grips, as drawn: the same at
+    // every speed when the arms move with the car.
+    let Some(hands) = body.as_deref().and_then(|b| b.wheel_hands()) else { return };
+    let Some((token, _)) = bridge.as_deref().and_then(Phase2dBridge::player_seat_info) else { return };
+    let Some(car) = state.vehicles.get(&token) else { return };
+    let at = |e: Entity| globals.get(e).ok().map(GlobalTransform::translation);
+    let apart = |hand, grip: &str| Some(at(hand)?.distance(at(car.parts.get(grip)?.0)?) / 0.7);
+    if let (Some(left), Some(right)) = (apart(hands[0], "grip_l"), apart(hands[1], "grip_r")) {
+        info!("car-hands frame={} token={} l_cm={left:.2} r_cm={right:.2}", frame.0, token.get());
     }
 }
 
@@ -225,19 +237,18 @@ impl CodemodVehiclesRenderState {
     pub fn player_ride_pose(
         &self,
         bridge: &Phase2dBridge,
-        globals: &Query<&GlobalTransform>,
+        place: &dyn Fn(Entity) -> Option<(Quat, Vec3)>,
     ) -> Option<nvf_play::codemod_ride::RidePose> {
         let (token, seat_idx) = bridge.player_seat_info()?;
         let rv = self.vehicles.get(&token)?;
-        let root_gt = globals.get(rv.root).ok()?;
-        let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+        let (root_rot, root_pos) = place(rv.root)?;
         let origin = Vec3::from_array(nvf_play::space::to_game(root_pos));
         let bike_frame = chassis_frame(root_rot, rv.model_rot);
         let seat = seat_marker_name(seat_idx)
             .and_then(|name| rv.parts.get(name))
-            .and_then(|&(entity, _)| globals.get(entity).ok());
-        let rider = if let Some(marker) = seat {
-            Vec3::from_array(nvf_play::space::to_game(marker.translation()))
+            .and_then(|&(entity, _)| place(entity));
+        let rider = if let Some((_, marker)) = seat {
+            Vec3::from_array(nvf_play::space::to_game(marker))
         } else {
             let snap = bridge.vehicles_snapshot().into_iter().find(|s| s.token == token)?;
             origin + bike_frame * Vec3::from_array(snap.seats.get(seat_idx)?.local_pos)
@@ -247,8 +258,7 @@ impl CodemodVehiclesRenderState {
         let heading = fwd.x.atan2(fwd.y).rem_euclid(std::f32::consts::TAU);
         let marker_game = |name: &str| -> Option<Vec3> {
             let &(e, _) = rv.parts.get(name)?;
-            let gt = globals.get(e).ok()?;
-            Some(Vec3::from_array(nvf_play::space::to_game(gt.translation())))
+            Some(Vec3::from_array(nvf_play::space::to_game(place(e)?.1)))
         };
         let grips = if seat_idx == 0 {
             [marker_game("grip_l"), marker_game("grip_r")]

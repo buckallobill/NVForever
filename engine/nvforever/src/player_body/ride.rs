@@ -29,12 +29,23 @@ pub(crate) fn lock_rendered_seat(
     ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
     body: Res<PlayerBody>,
     passengers: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
-    bikes: Query<&nvf_play::codemod_ride::RideMesh>,
-    parents: Query<&ChildOf>,
+    (bikes, parents): (Query<&nvf_play::codemod_ride::RideMesh>, Query<&ChildOf>),
     mut transforms: Query<&mut Transform>,
     mut last_check: Local<Option<std::time::Instant>>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
 ) {
     let car = passengers.and_then(|mut state| state.player_car_seat.take());
+    // The arms at a car's wheel were solved on the car as last propagated, a frame behind the
+    // car drawn now and the view that rides in it: move them by what the car has moved.
+    if let (Some(from), Some(bridge), Some(cars)) = (body.car_arms, phase2d.as_deref(), cars.as_deref()) {
+        let now = cars.player_ride_pose(bridge, &|e| placed_now(e, &transforms, &parents));
+        if let (Some(to), Some(rig)) = (now, body.body.as_ref().and_then(|b| b.first.as_ref())) {
+            let node = rig.lens.map_or(rig.root, |[outer, _]| outer);
+            if let Ok(mut actual) = transforms.get_mut(node) {
+                *actual = carried_root(*actual, from, to);
+            }
+        }
+    }
     let ridden = body.ridden;
     let Some(body) = body.body.as_ref() else { return };
     let rig = &body.third;
@@ -89,6 +100,19 @@ pub(crate) fn lock_rendered_seat(
             actual.translation += error;
         }
     }
+}
+
+/// Where `e` stands by the transforms as they are now, ahead of this frame's propagation.
+fn placed_now(mut e: Entity, transforms: &Query<&mut Transform>, parents: &Query<&ChildOf>) -> Option<(Quat, Vec3)> {
+    let mut place = transforms.get(e).ok()?.compute_affine();
+    while let Ok(child) = parents.get(e) {
+        e = child.parent();
+        if let Ok(t) = transforms.get(e) {
+            place = t.compute_affine() * place;
+        }
+    }
+    let (_, rotation, translation) = place.to_scale_rotation_translation();
+    Some((rotation, translation))
 }
 
 /// `root`, solved on the seat of `from`, moved in one piece with the seat to `to`.
