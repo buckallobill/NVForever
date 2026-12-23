@@ -115,6 +115,15 @@ impl Phase2aBridge {
         }
     }
 
+    /// Its sounds were dropped (a live reload, a new session): read them again from disk,
+    /// so an edited one is not replaced by the old and none waits for its first play.
+    pub fn decode_again(&self, mod_id: &str) {
+        let root = self.package_roots.read().unwrap_or_else(PoisonError::into_inner).get(mod_id).cloned();
+        if let Some(root) = root {
+            self.register_package_root(mod_id, root);
+        }
+    }
+
     fn decode_ahead(&self, mod_id: &str, load: u64, paths: Vec<String>) {
         if paths.is_empty() {
             return;
@@ -1202,6 +1211,7 @@ fn drive_codemod_audio(
                     bridge.retire_owner_live_sounds(&owner);
                     state.music_layers.retain(|(o, _), _| o != &owner);
                     state.evict_mod_audio(&owner.mod_id);
+                    bridge.decode_again(&owner.mod_id);
                 }
             },
         }
