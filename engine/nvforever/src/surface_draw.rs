@@ -39,7 +39,7 @@ mod material;
 mod pictures;
 pub(crate) mod rest;
 
-use marks::MarkMaterial;
+use marks::{Art, MarkMaterial};
 use material::{SurfaceExt, SurfaceMaterial, SurfaceUniform};
 use pictures::{Got, Picture, Pictures};
 use rest::{ModelRoot, RestFromMesh, Vertices};
@@ -195,7 +195,8 @@ struct SurfaceDraw {
     objects: BTreeMap<HandleToken, Object>,
     pictures: Pictures,
     blank: Option<Handle<Image>>,
-    sheets: BTreeMap<pictures::PictureKey, Handle<MarkMaterial>>,
+    /// By mod and pictures.
+    sheets: BTreeMap<(String, Art), Handle<MarkMaterial>>,
     reloads: BTreeMap<String, u64>,
 }
 
@@ -208,6 +209,7 @@ struct Models<'w, 's> {
     owners: Query<'w, 's, &'static VehicleOwnerMod>,
     children: Query<'w, 's, (Option<&'static Children>, Has<RestFromMesh>, Has<ModelRoot>)>,
     new: Query<'w, 's, (), Added<ModelRoot>>,
+    names: Query<'w, 's, (Option<&'static Name>, Option<&'static ChildOf>)>,
 }
 
 impl Models<'_, '_> {
@@ -221,6 +223,18 @@ impl Models<'_, '_> {
         }
         let root = self.vehicles.as_ref()?.get_rendered(token)?.root;
         Some((root, self.owners.get(root).ok()?.0.clone()))
+    }
+
+    /// The named nodes from a model's root to one of its parts, outermost first.
+    fn path(&self, root: Entity, part: Entity) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = Some(part);
+        while let Some((name, parent)) = at.and_then(|e| self.names.get(e).ok()) {
+            out.extend(name.map(|n| n.as_str().to_owned()));
+            at = parent.map(ChildOf::parent).filter(|_| at != Some(root));
+        }
+        out.reverse();
+        out
     }
 
     /// The parts of a model, not those of another model on it.
@@ -451,6 +465,7 @@ fn sync(
 
     let mut marked = false;
     let mut sheets_used = BTreeSet::new();
+    let mut reloaded = BTreeSet::new();
     for (&token, object) in &mut draw.objects {
         let found = models.find(token);
         let root = found.as_ref().map(|f| f.0);
@@ -463,6 +478,11 @@ fn sync(
         let reloads = cache.reloads_of(&owner);
         if draw.reloads.insert(owner.clone(), reloads).is_some_and(|was| was != reloads) {
             draw.pictures.forget(&owner);
+            draw.sheets.retain(|(of, _), _| *of != owner);
+            reloaded.insert(owner.clone());
+        }
+        if reloaded.contains(&owner) {
+            (object.look_due, object.marks_due) = (true, true);
         }
         let mut shelf = Shelf { pictures: &mut draw.pictures, owner: &owner, files: &files, limits: &cache.limits, now };
 
@@ -485,20 +505,23 @@ fn sync(
         hold(object, now, &mut commands, &models, &stores);
 
         object.marks_due |= object.marked.iter().any(|(e, mesh)| stores.parts.get(*e).is_ok_and(|p| p.1.id() != *mesh));
-        let sheets: BTreeSet<&str> = object.state.marks.iter().map(|m| m.sheet.as_str()).collect();
+        let arts: BTreeSet<Art> = object.state.marks.iter().map(Art::from).collect();
         let mut ready = BTreeMap::new();
         let mut waiting = false;
-        for sheet in sheets {
-            match shelf.get(Picture::Color(sheet.to_owned())) {
-                Got::Ready(image) => {
-                    let key = (owner.clone(), Picture::Color(sheet.to_owned()));
-                    let material = draw.sheets.entry(key.clone()).or_insert_with(|| stores.marks.add(marks::material(image)));
-                    ready.insert(sheet.to_owned(), material.clone());
-                    sheets_used.insert(key);
-                }
-                Got::Waiting => waiting = true,
-                Got::Failed => {}
+        for art in arts {
+            // A mark goes without a relief or roughness that cannot be had, not without its sheet.
+            let more = [art.relief.clone().map(Picture::Relief), art.orm.clone().map(Picture::Orm)].map(|p| p.map(|p| shelf.get(p)));
+            let sheet = shelf.get(Picture::Color(art.sheet.clone()));
+            if sheet == Got::Waiting || more.contains(&Some(Got::Waiting)) {
+                waiting = true;
+                continue;
             }
+            let Got::Ready(sheet) = sheet else { continue };
+            let [relief, orm] = more.map(|p| if let Some(Got::Ready(image)) = p { Some(image) } else { None });
+            let key = (owner.clone(), art.clone());
+            let material = draw.sheets.entry(key.clone()).or_insert_with(|| stores.marks.add(marks::material(sheet, relief, orm)));
+            ready.insert(art, material.clone());
+            sheets_used.insert(key);
         }
         // One object a frame: a patch reads the whole model.
         if object.marks_due && !waiting && !marked {
@@ -664,7 +687,7 @@ fn nearest_part(mark: &Mark, parts: &[(Entity, Handle<Mesh>, Mat4)], places: &[V
 }
 
 /// Draw the state's marks anew. False when the model is not whole yet.
-fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<String, Handle<MarkMaterial>>, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
+fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<Art, Handle<MarkMaterial>>, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
     for entity in object.marks.drain(..) {
         commands.entity(entity).try_despawn();
     }
@@ -680,17 +703,17 @@ fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<String, Handle<Mark
         .iter()
         .map(|(_, mesh, rest)| stores.meshes.get(mesh).and_then(Vertices::of).map_or_else(Vec::new, |v| v.at.iter().map(|p| rest.transform_point3(Vec3::from(*p))).collect()))
         .collect();
-    let mut groups: BTreeMap<(usize, &str), Vec<&Mark>> = BTreeMap::new();
+    let mut groups: BTreeMap<(usize, Art), Vec<&Mark>> = BTreeMap::new();
     for mark in &object.state.marks {
         if let Some(part) = nearest_part(mark, &parts, &places, &stores.meshes) {
-            groups.entry((part, &mark.sheet)).or_default().push(mark);
+            groups.entry((part, Art::from(mark))).or_default().push(mark);
         }
     }
     let lift = LIFT / root_scale(root, stores);
-    for ((part, sheet), marks) in groups {
+    for ((part, art), marks) in groups {
         let (entity, mesh, rest) = &parts[part];
         object.marked.push((*entity, mesh.id()));
-        let Some(material) = sheets.get(sheet) else { continue };
+        let Some(material) = sheets.get(&art) else { continue };
         let Some(patch) = stores.meshes.get(mesh).and_then(|m| marks::patch(m, *rest, marks.into_iter(), lift)) else { continue };
         let mut spawned = commands.spawn((
             Mesh3d(stores.meshes.add(patch)),
@@ -732,7 +755,7 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     let Some(at) = request.at else { return Some(out) };
     let (at, normal) = (to_bevy(at), request.normal.map(to_bevy));
     let mut best = REACH;
-    let mut found = false;
+    let mut found = None;
     for entity in parts {
         let Ok((rest, mesh, _, _, _, skin)) = stores.parts.get(entity) else { continue };
         let (Some(mesh), Ok(place)) = (stores.meshes.get(&mesh.0), stores.places.get(entity)) else { continue };
@@ -740,12 +763,13 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
         let skin = skin.and_then(|s| Some((s, stores.binds.get(&s.inverse_bindposes)?)));
         let posed = rest::posed(&vertices, place, skin, &stores.places);
         let Some(hit) = rest::nearest(&posed, rest::triangles(mesh, posed.len()), at, normal, best) else { continue };
-        (best, found) = (hit.distance, true);
+        (best, found) = (hit.distance, Some(entity));
         let corners = hit.triangle.map(|i| rest.0.transform_point3(Vec3::from(vertices.at[i])));
         out.at = (corners[0] * hit.weights.x + corners[1] * hit.weights.y + corners[2] * hit.weights.z).to_array();
         out.normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y).to_array();
     }
-    found.then_some(out)
+    out.parts = models.path(root, found?);
+    Some(out)
 }
 
 /// Keeps the marks in view under [`MARKS_DRAWN`]: the farthest objects show none.
@@ -804,7 +828,8 @@ mod tests {
         let root = world.spawn((ModelRoot, at, GlobalTransform::from(at))).id();
         world.spawn((RestFromMesh(Mat4::IDENTITY), Mesh3d(body), Transform::IDENTITY, GlobalTransform::from(at), ChildOf(root)));
         let turned = hinge.with_rotation(Quat::from_rotation_y(open));
-        let door = world.spawn((RestFromMesh(hinge.to_matrix()), Mesh3d(door), turned, GlobalTransform::from(at) * turned, ChildOf(root))).id();
+        let node = world.spawn((Name::new("door"), turned, ChildOf(root))).id();
+        let door = world.spawn((RestFromMesh(hinge.to_matrix()), Mesh3d(door), Transform::IDENTITY, GlobalTransform::from(at) * turned, ChildOf(node))).id();
         (world, root, door)
     }
 
@@ -823,14 +848,15 @@ mod tests {
                 .expect("a place on the door");
             assert!(Vec3::from(hit.at).distance(Vec3::new(0.8, 0.3, 0.0)) < 1e-3, "{open}: {hit:?}");
             assert!(Vec3::from(hit.normal).distance(Vec3::Z) < 1e-3, "{open}: {hit:?}");
+            assert_eq!(hit.parts, ["door"]);
             assert!((hit.per_unit * SCALE - 1.0).abs() < 1e-3);
 
-            let hole = Mark { id: 1, sheet: "holes".into(), grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0 };
+            let hole = Mark { id: 1, sheet: "holes".into(), normal_map: None, orm: None, parts: hit.parts, grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0 };
             let state = Arc::new(SurfaceState { marks: vec![hole], ..default() });
             let on = world
                 .run_system_once(move |mut commands: Commands, models: Models, mut stores: Stores| {
                     let mut object = Object::new(state.clone());
-                    let sheets = BTreeMap::from([("holes".to_owned(), Handle::default())]);
+                    let sheets = BTreeMap::from([(Art { sheet: "holes".into(), relief: None, orm: None }, Handle::default())]);
                     assert!(mark(&mut object, root, &sheets, &mut commands, &models, &mut stores));
                     object.marks
                 })

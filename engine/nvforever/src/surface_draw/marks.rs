@@ -2,15 +2,16 @@
 //!
 //! A mark is drawn on the model's own triangles under it, vertex for vertex and with their bone
 //! weights, so it bends exactly as they do; the shader cuts it to its square. All marks of a part
-//! from one sheet are one mesh. Parts of one model may move on their own, so each has its own.
+//! from the same pictures are one mesh. Parts of one model may move on their own, so each has its own.
 
 use std::collections::HashMap;
 
 use bevy::asset::{embedded_asset, RenderAssetUsages};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 use nvf_play::codemod_p2a::fnv_codemod::surface::Mark;
 
@@ -18,14 +19,59 @@ use super::rest::{triangles, Vertices};
 
 pub(super) type MarkMaterial = ExtendedMaterial<StandardMaterial, MarkExt>;
 
+/// The pictures of a mark, by path.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Art {
+    pub sheet: String,
+    pub relief: Option<String>,
+    pub orm: Option<String>,
+}
+
+impl From<&Mark> for Art {
+    fn from(mark: &Mark) -> Self {
+        Self { sheet: mark.sheet.clone(), relief: mark.normal_map.clone(), orm: mark.orm.clone() }
+    }
+}
+
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[bind_group_data(MarkKey)]
 pub(crate) struct MarkExt {
     #[texture(100)]
     #[sampler(101)]
     sheet: Option<Handle<Image>>,
+    #[texture(102)]
+    relief: Option<Handle<Image>>,
+    #[texture(103)]
+    orm: Option<Handle<Image>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MarkKey {
+    relief: bool,
+    orm: bool,
+}
+
+impl From<&MarkExt> for MarkKey {
+    fn from(ext: &MarkExt) -> Self {
+        Self { relief: ext.relief.is_some(), orm: ext.orm.is_some() }
+    }
 }
 
 impl MaterialExtension for MarkExt {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(fragment) = &mut descriptor.fragment {
+            let MarkKey { relief, orm } = key.bind_group_data;
+            fragment.shader_defs.extend(relief.then(|| "NVF_MARK_RELIEF".into()));
+            fragment.shader_defs.extend(orm.then(|| "NVF_MARK_ORM".into()));
+        }
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://nvforever/surface_mark.wesl".into()
     }
@@ -45,10 +91,10 @@ pub(super) fn plugin(app: &mut App) {
     app.add_plugins(MaterialPlugin::<MarkMaterial>::default());
 }
 
-pub(super) fn material(sheet: Handle<Image>) -> MarkMaterial {
+pub(super) fn material(sheet: Handle<Image>, relief: Option<Handle<Image>>, orm: Option<Handle<Image>>) -> MarkMaterial {
     MarkMaterial {
         base: StandardMaterial { alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.7, depth_bias: 1.0, ..default() },
-        extension: MarkExt { sheet: Some(sheet) },
+        extension: MarkExt { sheet: Some(sheet), relief, orm },
     }
 }
 

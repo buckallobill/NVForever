@@ -49,8 +49,11 @@ fn a_part_without_a_look_has_nothing_of_it() {
 #[test]
 fn a_mark_composes() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
-    for part in [&[][..], &["SKINNED"]] {
-        assert!(compiler.compile("nvforever/surface_mark.wesl", part).wgsl.contains("mark_sheet"));
+    for part in [&[][..], &["SKINNED"], &["NVF_MARK_RELIEF"], &["NVF_MARK_ORM"], &["NVF_MARK_RELIEF", "NVF_MARK_ORM"]] {
+        let wgsl = &compiler.compile("nvforever/surface_mark.wesl", part).wgsl;
+        assert!(wgsl.contains("mark_sheet"));
+        assert_eq!(wgsl.contains("mark_relief"), part.contains(&"NVF_MARK_RELIEF"), "{part:?}");
+        assert_eq!(wgsl.contains("mark_orm"), part.contains(&"NVF_MARK_ORM"), "{part:?}");
     }
 }
 

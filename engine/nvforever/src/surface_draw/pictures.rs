@@ -26,6 +26,10 @@ pub(super) enum Picture {
     /// A picture in place of the file's own; with a cut-off, its alpha keeps its share of the
     /// surface in the smaller mips.
     Base { path: String, cutoff: Option<u8> },
+    /// A mark's relief.
+    Relief(String),
+    /// A mark's shade, roughness and metal.
+    Orm(String),
     /// One slice a mask picture.
     Masks(Vec<String>),
     /// One slice a tile: colour, and in alpha the roughness picture's green (1 without one).
@@ -88,6 +92,8 @@ fn build(what: &Picture, limits: &CodeModAssetBudget, read: impl Fn(&str) -> Res
     let mips = |raw: &DecodedRawRgba, srgb: bool, kind: MipKind| build_mipmapped_gltf_image(raw, srgb, kind, GltfSamplerKey::default());
     let mut image = match what {
         Picture::Color(path) => mips(&decode(path)?, true, MipKind::ColorSrgb)?,
+        Picture::Relief(path) => mips(&decode(path)?, false, MipKind::NormalMap)?,
+        Picture::Orm(path) => mips(&decode(path)?, false, MipKind::LinearData)?,
         Picture::Base { path, cutoff } => {
             let kind = cutoff.map_or(MipKind::ColorSrgb, |cutoff_u8| MipKind::AlphaMask { cutoff_u8 });
             mips(&decode(path)?, true, kind)?
