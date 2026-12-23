@@ -4254,6 +4254,8 @@ struct PhysView<'a> {
     held: Option<Key>,
     /// The car the player sits in ([`PhysState::seat_car`]): the player's own rays pass it.
     seat_car: Option<[u32; 2]>,
+    /// The others in that car ([`PhysState::seat_mates`]): passed by them too.
+    seat_mates: &'a [u32],
 }
 
 impl PhysView<'_> {
@@ -4295,6 +4297,7 @@ impl CombatWorld for PhysView<'_> {
         if ignore.contains(&PLAYER) {
             f.exclude.extend(self.held);
             f.exclude.extend(self.seat_car.into_iter().flatten().map(Key::Ref));
+            f.exclude.extend(self.seat_mates.iter().flat_map(|&a| [Key::Actor(a), Key::Character(a)]));
             // The player's own living bodies (a code mod's physical rig, under the player's
             // reference): its shots and swings start inside them [design, owner 2026-12-12].
             f.exclude.push(Key::Actor(FormId::PLAYER_REF.0));
@@ -4502,7 +4505,7 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
     let seat_car = phys.seat_car;
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car }
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car, seat_mates: &phys.seat_mates }
 }
 
 /// An actor's current value as the formulas read it (within its range: S.P.E.C.I.A.L.

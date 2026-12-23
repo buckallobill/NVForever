@@ -28,6 +28,25 @@ pub(super) fn from_the_seat(at: Vec3, eyes: &[Vec3]) -> bool {
     eyes.iter().any(|eye| at.distance_squared(*eye) <= 55.0 * 55.0)
 }
 
+/// A shot is taken before the car is drawn for this frame: move where it starts, at the
+/// eye and at the muzzle, by what the car will have moved by then.
+pub(crate) fn carry_passenger_shot(
+    body: Res<PlayerBody>,
+    time: Res<Time>,
+    (phase2d, cars): (Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>),
+    mut player: ResMut<Player>,
+    mut anim: ResMut<WeaponAnim>,
+) {
+    if body.seat_eye.is_none() {
+        return;
+    }
+    let Some(velocity) = phase2d.as_deref().zip(cars.as_deref()).and_then(|(bridge, cars)| cars.seat_velocity(bridge)) else { return };
+    let step = nvf_play::space::to_game(velocity * time.delta_secs());
+    let carried = |p: [f32; 3]| [p[0] + step[0], p[1] + step[1], p[2] + step[2]];
+    player.body_eye = player.body_eye.map(carried);
+    anim.muzzle = anim.muzzle.map(carried);
+}
+
 /// A code-mod car passenger's walking arms and weapon, once the camera is placed: moved
 /// whole onto it, so they ride and look with the view. If the view has just left the
 /// seat, the body is drawn in their place.

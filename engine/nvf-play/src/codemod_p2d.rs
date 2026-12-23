@@ -1790,6 +1790,16 @@ impl Phase2dBridge {
         st.attachments.occupied(actor) || st.vehicles.values().any(|v| v.seats.contains(&Some(actor)))
     }
 
+    /// The role of the player's seat and the others seated in the same vehicle.
+    pub fn player_seat_company(&self) -> Option<(fnv_codemod::phase2d::SeatRole, Vec<u32>)> {
+        let st = self.lock();
+        st.vehicles.values().find_map(|v| {
+            let seat = v.seats.iter().position(|s| *s == Some(PLAYER_REF))?;
+            let others = v.seats.iter().flatten().copied().filter(|&a| a != PLAYER_REF).collect();
+            Some((v.spec.seats.get(seat)?.role, others))
+        })
+    }
+
     /// Return `(vehicle_token, seat_index)` if the player is currently seated in a live vehicle.
     pub fn player_seat_info(&self) -> Option<(HandleToken, usize)> {
         let st = self.lock();
