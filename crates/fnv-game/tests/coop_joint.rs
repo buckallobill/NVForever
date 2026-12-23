@@ -218,7 +218,7 @@ fn a_guest_claims_into_its_character_and_its_own_world_replays_once() {
     assert_eq!(own_world.player.reputation.get(&REP).map(|v| v[0]), Some(30.0), "the infamy is replayed");
     assert!(own_world.player.claims.reputation.is_empty());
     assert!(!own_world.coop_replaying);
-    // Replayed once: a second load replays nothing, and the claims stay known.
+    assert!(own_world.coop_replay_hold.is_empty(), "this quest has no GameMode script");
     assert!(own_world.replay_claims().is_empty());
     assert!(own_world.player.claims.claimed(FormId(SIDE), 20));
     // A replay never offers stages on (it is not the host's world).
