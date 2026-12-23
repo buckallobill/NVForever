@@ -5622,7 +5622,9 @@ fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, V
     let off = |p: Vec3| head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)));
     let far = head.map_or(at.distance(eye), |h| at.distance(h));
     let into = ends.filter(|&(_, to)| off(to) < near);
-    let far = into.map_or(far, |(_, to)| far.min(at.distance(to)));
+    // Coming into a view set well back from the head, how near that view is counts too. Not a saddle's, just behind
+    // the head: counted there, the arms were still drawn 47 units behind it on the way in and not on the way out.
+    let far = into.filter(|&(_, to)| off(to) > ARMS_FROM + ARMS_SPAN).map_or(far, |(_, to)| far.min(at.distance(to)));
     // How far the move's first-person end stands from the head: the view it comes to, else the one it left.
     let eyes = into.map(|(_, to)| to).or(ends.map(|(from, _)| from)).map(off).filter(|&d| d < near);
     let from = eyes.map_or(ARMS_FROM, |d| ARMS_FROM.max(d + ARMS_CLEAR));
