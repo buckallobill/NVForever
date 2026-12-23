@@ -598,6 +598,7 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             .or_else(|| phys.world.ragdoll_center(FormId::PLAYER_REF.0));
         if let Some(pelvis) = pelvis {
             let blocks = cars.as_deref().map_or_else(Vec::new, |c| c.camera_blocks(&children, &meshes, &globals));
+            crash_cam.wreck = crate::codemod_vehicles::camera_block(crash_cam.root, &children, &meshes, &globals);
             crash_cam.update(&mut phys, pelvis, &blocks, real.delta_secs(), &mut t);
         }
         return;

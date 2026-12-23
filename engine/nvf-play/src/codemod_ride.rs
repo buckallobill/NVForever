@@ -946,6 +946,9 @@ const CRASH_CAM_PULL_OUT_TAU: f32 = 0.25;
 const CRASH_CAM_POS_TAU: f32 = 0.14;
 const CRASH_CAM_ROT_TAU: f32 = 0.08;
 
+/// How far to the side of a wreck the crash camera begins to rise over it.
+const OVER_MARGIN: f32 = 40.0;
+
 /// A solid the crash camera stays out of that its physics body does not cover whole, such
 /// as a car up to its roof: a box in game space.
 #[derive(Clone, Copy, Debug)]
@@ -964,6 +967,17 @@ impl CameraBlock {
     fn top(&self) -> f32 {
         let (x, y, z) = (self.rot * Vec3::X, self.rot * Vec3::Y, self.rot * Vec3::Z);
         self.center.z + (x.z * self.half.x).abs() + (y.z * self.half.y).abs() + (z.z * self.half.z).abs()
+    }
+
+    /// The height for an eye at `p` that passes `pad` over the box: `p.z` itself well clear of it to the side, and
+    /// eased up over [`OVER_MARGIN`] as the eye comes to it, so that nothing steps.
+    fn lifted(&self, p: Vec3, pad: f32) -> f32 {
+        let (x, y) = (self.rot * Vec3::X, self.rot * Vec3::Y);
+        let z = self.rot * Vec3::Z;
+        let half = x.abs() * self.half.x + y.abs() * self.half.y + z.abs() * self.half.z;
+        let aside = ((p - self.center).truncate().abs() - half.truncate() - pad).max(Vec2::ZERO).length();
+        let near = (1.0 - aside / OVER_MARGIN).clamp(0.0, 1.0);
+        p.z + (self.top() + pad - p.z).max(0.0) * near * near * (3.0 - 2.0 * near)
     }
 
     /// The share of `from` to `to` that is clear before the box, grown by `pad`, is met.
@@ -991,6 +1005,10 @@ impl CameraBlock {
 /// flies and slides (`nvforever` `player_knockdown::follow`).
 #[derive(Clone, Copy, Debug)]
 pub struct CrashCamera {
+    /// The bike that was crashed.
+    pub root: Entity,
+    /// Where its wreck lies now. The lens goes over it; it does not pull the camera in, as a car or a wall does.
+    pub wreck: Option<CameraBlock>,
     throw_dir: Vec2,
     chassis: Option<u32>,
     pull_in: f32,
@@ -1003,6 +1021,8 @@ impl CrashCamera {
             .try_normalize()
             .unwrap_or(Vec2::X);
         Self {
+            root: crash.root,
+            wreck: None,
             throw_dir,
             chassis: crash.chassis,
             pull_in: 0.0,
@@ -1159,6 +1179,10 @@ impl CrashCamera {
                     out_pos = space::to_bevy(eye.with_z(min_z).to_array());
                 }
             }
+        }
+        if let Some(wreck) = self.wreck {
+            let eye = Vec3::from_array(space::to_game(out_pos));
+            out_pos = space::to_bevy(eye.with_z(wreck.lifted(eye, CRASH_CAM_RADIUS + 4.0)).to_array());
         }
         let want_rot = if (out_pos - target_bevy).length_squared() > 1e-4 {
             let to = (target_bevy - out_pos).normalize();
@@ -1663,8 +1687,8 @@ struct DrawnSteps {
     shown: Transform,
 }
 
-/// A step's move longer than this (metres) is a teleport, drawn where it lands.
-const DRAWN_JUMP: f32 = 5.0;
+/// A step's move longer than this (game units: five metres) is a teleport, drawn where it lands.
+const DRAWN_JUMP: f32 = 5.0 * UNITS_PER_M;
 
 /// A bike's wheel or handlebar node, drawn between steps as its root is.
 #[derive(Component)]
@@ -6773,9 +6797,9 @@ mod tests {
         draw(&mut world);
         assert_eq!(x(&world), 5.5, "two steps in a frame blend the last one");
 
-        step(&mut world, 20.0);
+        step(&mut world, 400.0);
         draw(&mut world);
-        assert_eq!(x(&world), 26.0, "a teleport is not blended");
+        assert_eq!(x(&world), 406.0, "a teleport is not blended");
 
         world.get_mut::<Transform>(root).unwrap().translation.x = 3.0;
         draw(&mut world);
@@ -9055,6 +9079,38 @@ mod tests {
     }
 
     #[test]
+    fn crash_camera_goes_over_its_own_wreck_without_a_step() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        // A car close behind the rider holds the camera in and low, where the wreck lies.
+        let car = CameraBlock { center: Vec3::new(-150.0, 0.0, 60.0), rot: Quat::IDENTITY, half: Vec3::new(60.0, 80.0, 60.0) };
+        let wreck = |x: f32| CameraBlock { center: Vec3::new(x, 0.0, 38.5), rot: Quat::IDENTITY, half: Vec3::new(40.0, 28.0, 38.5) };
+        let mut cam = CrashCamera::new(&crash);
+        let mut view = Transform::from_translation(space::to_bevy([-60.0, 0.0, 110.0]));
+        let mut last: Option<Vec3> = None;
+        // The wreck slides along under the camera's place.
+        for i in 0..240 {
+            let lies = wreck(200.0 - i as f32 * 2.0);
+            cam.wreck = Some(lies);
+            cam.update(&mut phys, [0.0, 0.0, 20.0], &[car], 0.016, &mut view);
+            let eye = Vec3::from_array(space::to_game(view.translation));
+            assert!(!lies.holds(eye, CRASH_CAM_RADIUS), "frame {i}: inside the wreck at {eye:?}");
+            if i > 60 {
+                assert!(eye.distance(last.unwrap()) < 10.0, "frame {i}: a step from {last:?} to {eye:?}");
+            }
+            last = Some(eye);
+        }
+    }
+
+    #[test]
     fn crash_camera_stays_out_of_a_car_up_to_its_roof() {
         let mut phys = PhysState::default();
         let crash = RideCrash {
@@ -10642,6 +10698,38 @@ mod tests {
         w.resource_mut::<Time<Fixed>>()
             .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
         w.run_schedule(FixedUpdate);
+    }
+
+    /// The plugin's own schedules at uneven frame times: a ridden bike at speed moves with each frame's time, none
+    /// standing still between steps, and the shift the camera adds is the drawn bike's.
+    #[test]
+    fn a_ridden_bike_at_speed_moves_with_the_time_of_each_frame() {
+        use std::time::Duration;
+
+        let (mut app, root) = air_test_scene();
+        app.add_plugins(bevy::time::TimePlugin);
+        let w = app.world_mut();
+        w.insert_resource(Time::<Fixed>::from_hz(60.0));
+        w.resource_mut::<RideToggle>().mounted.as_mut().expect("riding").speed = 900.0;
+        let mut last: Option<Vec2> = None;
+        let frames = [7u64, 16, 33, 7, 7, 16, 7, 33, 16, 7];
+        for (frame, ms) in frames.into_iter().cycle().take(80).enumerate() {
+            let dt = Duration::from_millis(ms);
+            let gas = RideControls { gas: 1.0, ..default() };
+            w.resource_mut::<RideToggle>().mounted.as_mut().expect("riding").controls = gas;
+            w.resource_mut::<Time<bevy::time::Virtual>>().advance_by(dt);
+            w.run_schedule(RunFixedMainLoop);
+            let at = Vec3::from_array(space::to_game(w.get::<Transform>(root).unwrap().translation));
+            let m = w.resource::<RideToggle>().mounted.as_ref().expect("still riding");
+            // The first frames put the bike on the ground and give it its steps.
+            if frame >= 20 {
+                let rate = last.unwrap().distance(at.truncate()) / dt.as_secs_f32();
+                assert!(m.speed > 600.0, "frame {frame}: at speed, {}", m.speed);
+                assert!((rate / m.speed - 1.0).abs() < 0.15, "frame {frame} ({ms} ms): {rate} u/s at {}", m.speed);
+                assert!(at.distance(m.pos + m.draw_shift) < 0.1, "frame {frame}: {at} {} {}", m.pos, m.draw_shift);
+            }
+            last = Some(at.truncate());
+        }
     }
 
     #[test]
