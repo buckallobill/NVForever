@@ -3665,6 +3665,59 @@ mod tests {
         }
     }
 
+    /// Walks, sprints or jumps a character against a parked Highwayman, upright or on its roof, with the box the
+    /// engine lays over a mod car for aiming; returns how far the car went, game units.
+    fn car_moved_by_a_person(dt: f32, on_roof: bool, speed: f32, jump: bool) -> f32 {
+        let mut w = test_track(5000.0, Some(0));
+        w.params.dt = dt;
+        w.w.integration_parameters.dt = dt;
+        let vid = VEHICLE_PHYS_ID_BASE + 90;
+        let mut spec = highwayman_spec([0.0, 0.0, if on_roof { 110.0 } else { 10.0 }]);
+        if on_roof {
+            spec.rotation = [0.0, 1.0, 0.0, 0.0];
+        }
+        w.add_vehicle(vid, spec).unwrap();
+        let steps = |secs: f32| (secs / dt).ceil() as usize;
+        for _ in 0..steps(4.0) {
+            w.step();
+        }
+        let at = w.vehicle_state(vid).unwrap().pos;
+        // A unit outside the chassis, as a box round a car's mesh is here and there.
+        let (x, y) = (1.05 * 70.0 + 1.0, 2.70 * 70.0);
+        let (lo, hi) = if on_roof { (at[2] - 90.0, at[2]) } else { (at[2], at[2] + 90.0) };
+        let verts: Vec<[f32; 3]> = (0..8)
+            .map(|i| [at[0] + if i & 1 == 0 { -x } else { x }, at[1] + if i & 2 == 0 { -y } else { y }, if i & 4 == 0 { lo } else { hi }])
+            .collect();
+        let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+        let tris: Vec<[u32; 3]> = faces.iter().flat_map(|f| [[f[0], f[1], f[2]], [f[0], f[2], f[3]]]).collect();
+        assert!(w.add_query_trimesh(0xFF00_0090, &verts, &tris));
+        assert!(w.set_vehicle_own_refs(vid, [0xFF00_0090]));
+        w.update_queries();
+        let mut c = w.add_character(0x14, Default::default(), [at[0] - 180.0, at[1], 1.0]);
+        for _ in 0..steps(3.0) {
+            w.move_character(&mut c, crate::CharacterInput { velocity: [speed, 0.0], jump, ..Default::default() });
+            w.step();
+        }
+        assert!(c.feet[0] > at[0] - 180.0 + 40.0, "the character reached the car: {:?}", c.feet);
+        for _ in 0..steps(2.0) {
+            w.step();
+        }
+        let now = w.vehicle_state(vid).unwrap().pos;
+        (now[0] - at[0]).hypot(now[1] - at[1])
+    }
+
+    #[test]
+    fn a_person_cannot_push_a_parked_car() {
+        for dt in [0.007, 0.016, 0.033] {
+            for on_roof in [false, true] {
+                for (how, speed, jump) in [("walking", 150.0, false), ("sprinting", 450.0, false), ("jumping", 450.0, true)] {
+                    let moved = car_moved_by_a_person(dt, on_roof, speed, jump);
+                    assert!(moved < 3.0, "{how} at {dt} s, on the roof {on_roof}: the car moved {moved}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn fusion_flea_launches_straight_on_flat_road_without_saturating_slip() {
         // Moto Fusion Flea, ground origin, 70 units/m. The narrow rear pair alone drives.

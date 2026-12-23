@@ -2173,7 +2173,16 @@ impl PhysWorld {
     pub fn apply_move(&mut self, c: &Character, push: Push) {
         if !push.collisions.is_empty() {
             let solid = solid_for(push.ignore, push.passes, c.carrier);
-            character_filter!(filter, self, c, solid);
+            // The library's push reaches every dynamic body close to the character, not only those the move met:
+            // leave out here too what characters do not push, or a hit on anything beside a car shoves the car.
+            // A heavy body's colliders leave `CHARACTER_SOLVER` out; so do every vehicle's, light ones included,
+            // which are still pushed.
+            let light: Vec<ColliderHandle> = self.vehicle_bodies.keys().filter_map(|&b| self.w.bodies.get(b))
+                .filter(|b| b.mass() <= PUSH_MAX_MASS).flat_map(|b| b.colliders().iter().copied()).collect();
+            let pushed = |h: ColliderHandle, co: &Collider| {
+                solid(h, co) && (co.collision_groups().filter.contains(CHARACTER_SOLVER) || light.contains(&h))
+            };
+            character_filter!(filter, self, c, pushed);
             let w = &mut self.w;
             let mut q = w.broad_phase.as_query_pipeline_mut(
                 w.narrow_phase.query_dispatcher(),
