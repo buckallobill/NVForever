@@ -2421,7 +2421,12 @@ impl ControlInput<'_, '_> {
     /// A playing kill camera holds `c`: every control but those that open a menu or
     /// save, so the game can still be paused or left (`crate::kill_cam`, module notes).
     pub fn held(&self, c: Control) -> bool {
-        self.held_by_game(c) || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
+        self.held_by_game(c) || self.consumed_by_mod(c)
+    }
+
+    /// A code mod consumed `c` for this frame (`consume-control`).
+    pub fn consumed_by_mod(&self, c: Control) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
     }
 
     /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,

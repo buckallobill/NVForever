@@ -307,7 +307,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
     pause/menu/focus loss or owner retirement.
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
-    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`.
+    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. Consuming `vats` every
+    frame keeps V.A.T.S. shut by any key, pad button or touch button, and closes its target
+    screen if it is open (a shot already playing finishes).
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying

@@ -1708,7 +1708,10 @@ fn read_keys(
     let hip_fire = tweaks.as_ref().is_some_and(|t| t.vats_hip_fire) && !vats.aimed_before;
     let pressed = |c: Control| playing && input.just_pressed(c);
     let now = real.elapsed_secs_f64();
-    vats.keys = Keys { toggle: pressed(Control::Vats), mark: pressed(Control::Use), unmark: false, accept: pressed(Control::Activate), target_step: 0, part_step: 0, special: false, hover_part: None, pointer_moved: false, ray: None, near_part: None };
+    // A mod holding the V.A.T.S. control also closes an open target screen: a driver who
+    // takes the wheel in it has the button for something else.
+    let shut = playing && vats.phase == Phase::Marking && input.consumed_by_mod(Control::Vats);
+    vats.keys = Keys { toggle: pressed(Control::Vats) || shut, mark: pressed(Control::Use), unmark: false, accept: pressed(Control::Activate), target_step: 0, part_step: 0, special: false, hover_part: None, pointer_moved: false, ray: None, near_part: None };
     vats.pad = input.controller();
     // The controller's Return (B) on the classic screen, and a click on the screen's
     // Return button, read below.
@@ -5412,6 +5415,25 @@ mod tests {
         let parts = [part(Some(26)), part(None), part(Some(fnv_game::combat::HEAD)), part(Some(27))];
         assert_eq!(head_part(&parts), Some(2));
         assert_eq!(head_part(&parts[..2]), None);
+    }
+
+    #[test]
+    fn a_mod_holding_the_vats_control_closes_only_an_open_target_screen() {
+        use crate::{bindings::InputDevice, codemod_p2b::ControlConsumeState, pad::device::tests::playing_app};
+        for (phase, shut) in [(Phase::Marking, true), (Phase::Off, false), (Phase::Firing, false)] {
+            let (mut app, _) = playing_app(InputDevice::KeyboardMouse);
+            let mut consumed = ControlConsumeState::default();
+            assert!(consumed.consume_control("car_mod", "Vats"));
+            app.insert_resource(VatsMode { phase, ..default() })
+                .insert_resource(consumed)
+                .init_resource::<ControlLocks>().init_resource::<MoveIntent>()
+                .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                .add_message::<PlaySound>().add_message::<LoopSound>().add_message::<ActorFire>()
+                .add_systems(Update, read_keys.after(crate::control::read_controls));
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyV);
+            app.update();
+            assert_eq!(app.world().resource::<VatsMode>().keys.toggle, shut);
+        }
     }
 
     #[test]
