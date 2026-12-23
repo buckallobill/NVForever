@@ -23,6 +23,9 @@ const KEEP_SECS: f32 = 30.0;
 pub(super) enum Picture {
     /// A colour map or a mark sheet.
     Color(String),
+    /// A picture in place of the file's own; with a cut-off, its alpha keeps its share of the
+    /// surface in the smaller mips.
+    Base { path: String, cutoff: Option<u8> },
     /// One slice a mask picture.
     Masks(Vec<String>),
     /// One slice a tile: colour, and in alpha the roughness picture's green (1 without one).
@@ -85,6 +88,10 @@ fn build(what: &Picture, limits: &CodeModAssetBudget, read: impl Fn(&str) -> Res
     let mips = |raw: &DecodedRawRgba, srgb: bool, kind: MipKind| build_mipmapped_gltf_image(raw, srgb, kind, GltfSamplerKey::default());
     let mut image = match what {
         Picture::Color(path) => mips(&decode(path)?, true, MipKind::ColorSrgb)?,
+        Picture::Base { path, cutoff } => {
+            let kind = cutoff.map_or(MipKind::ColorSrgb, |cutoff_u8| MipKind::AlphaMask { cutoff_u8 });
+            mips(&decode(path)?, true, kind)?
+        }
         Picture::Masks(paths) => {
             stack(paths.iter().map(|p| mips(&decode(p)?, false, MipKind::LinearData)).collect::<Result<_, _>>()?)?
         }
@@ -132,6 +139,21 @@ impl Pictures {
         let job = std::thread::spawn(move || build(&what, &limits, |path| bridge.read_mod_asset(&owner, path, &[".png"], limits.max_file_bytes)));
         self.slots.insert(key.clone(), (Slot::Reading(job), now));
         Got::Waiting
+    }
+
+    /// The mask pictures to ask for when `paths` are wanted, in slice order: a set that is there
+    /// or on its way and has them all, so that objects whose looks differ share one.
+    pub(super) fn mask_set(&self, owner: &str, paths: &[String]) -> Vec<String> {
+        let held = self.slots.iter().filter_map(|((o, what), (slot, _))| match what {
+            Picture::Masks(set) if o == owner && !matches!(slot, Slot::Failed) && paths.iter().all(|p| set.contains(p)) => Some(set),
+            _ => None,
+        });
+        held.min_by_key(|set| set.len()).cloned().unwrap_or_else(|| {
+            let mut set = paths.to_vec();
+            set.sort();
+            set.dedup();
+            set
+        })
     }
 
     /// Takes in at most one finished picture, and drops what nothing has used for a while.
@@ -244,6 +266,18 @@ mod tests {
         assert_eq!(data[data.len() / 2..data.len() / 2 + 4], [50, 60, 70, 255]);
         let flat = made(&Picture::TileNormals(vec![Some("a".into()), None])).expect("relief").data.expect("data");
         assert_eq!(flat[flat.len() / 2..flat.len() / 2 + 4], [128, 128, 255, 255]);
+    }
+
+    #[test]
+    fn looks_with_some_of_the_same_masks_share_one_set() {
+        let mut pictures = Pictures::default();
+        let set = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(pictures.mask_set("m", &set(&["legs", "face", "legs"])), set(&["face", "legs"]));
+        let held = Slot::Ready { image: Handle::default(), bytes: 0 };
+        pictures.slots.insert(("m".into(), Picture::Masks(set(&["body", "face", "legs"]))), (held, 0.0));
+        assert_eq!(pictures.mask_set("m", &set(&["legs", "face"])), set(&["body", "face", "legs"]));
+        assert_eq!(pictures.mask_set("other", &set(&["legs"])), set(&["legs"]));
+        assert_eq!(pictures.mask_set("m", &set(&["dirt", "face"])), set(&["dirt", "face"]));
     }
 
     #[test]

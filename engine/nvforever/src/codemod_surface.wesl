@@ -30,7 +30,7 @@ struct SurfaceUniform {
     finish: vec4<f32>,
     // One repeat of each tile, in rest units.
     tile_size: vec4<f32>,
-    // x = layers, y = picture slots, z = the slots (bit 0 to 3) and the colour map (bit 4) on the
+    // x = layers, y = picture slots, from bit 4 on each slot's slice (4 bits), z = the slots (bit 0 to 3) and the colour map (bit 4) on the
     // second texture layout, w: bit 0 = colour map, bits 8 to 11 = tiles with relief
     counts: vec4<u32>,
     layers: array<SurfaceLayer, 16>,
@@ -145,9 +145,9 @@ fn apply(start: Look, pixel: Pixel) -> Look {
 
     // Each picture is read once, whatever number of layers takes a channel of it.
     var masks: array<vec4<f32>, 4>;
-    for (var i = 0u; i < surface.counts.y; i++) {
+    for (var i = 0u; i < (surface.counts.y & 15u); i++) {
         let uv = select(pixel.uv, pixel.uv_b, (second & (1u << i)) != 0u);
-        masks[i] = textureSampleBias(surface_masks, surface_sampler, uv, i, view.mip_bias);
+        masks[i] = textureSampleBias(surface_masks, surface_sampler, uv, (surface.counts.y >> (4u + 4u * i)) & 15u, view.mip_bias);
     }
 
 @if(NVF_REST_POSE)

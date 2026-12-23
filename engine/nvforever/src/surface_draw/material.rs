@@ -150,8 +150,8 @@ pub(super) fn sampler() -> ImageSampler {
     })
 }
 
-/// The distinct pictures behind a look's masks, each with its texture layout: the array's slices.
-/// `None` when they need more slots than there are.
+/// The distinct pictures behind a look's masks, each with its texture layout. `None` when they
+/// need more slots than there are.
 pub(super) fn mask_slots(look: &Look) -> Option<Vec<(&str, u8)>> {
     let mut slots = Vec::new();
     for layer in &look.layers {
@@ -166,8 +166,9 @@ pub(super) fn mask_slots(look: &Look) -> Option<Vec<(&str, u8)>> {
 }
 
 /// The look as the shader reads it. `from_mesh` takes the part's vertices to rest space. A wipe
-/// that is the same all over needs no grid: it weakens the layers here.
-pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>) -> SurfaceUniform {
+/// that is the same all over needs no grid: it weakens the layers here. `slices` names the mask
+/// array's pictures.
+pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>, slices: &[String]) -> SurfaceUniform {
     let slots = mask_slots(look).unwrap_or_default();
     let mut out = SurfaceUniform {
         rest_x: from_mesh.row(0),
@@ -188,7 +189,9 @@ pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>) -> Sur
         out.tint = Vec3::from(look.base_color.unwrap_or([1.0; 3])).extend(1.0);
     }
     let on_second = slots.iter().enumerate().fold(u32::from(look.uv == 1) << SLOTS, |bits, (i, (_, uv))| bits | u32::from(*uv == 1) << i);
-    out.counts = UVec4::new(look.layers.len().min(MAX_LAYERS_PER_MATERIAL) as u32, slots.len() as u32, on_second, u32::from(look.color_map.is_some()));
+    let slice = |path: &str| slices.iter().position(|s| s == path).unwrap_or(0) as u32;
+    let read = slots.iter().enumerate().fold(slots.len() as u32, |bits, (i, (path, _))| bits | slice(path) << (4 + 4 * i));
+    out.counts = UVec4::new(look.layers.len().min(MAX_LAYERS_PER_MATERIAL) as u32, read, on_second, u32::from(look.color_map.is_some()));
     let mut tile = 0;
     for (to, layer) in out.layers.iter_mut().zip(&look.layers) {
         let (mut rule, mut channel, mut span) = (RULE_FULL, 0, [0.0; 2]);
@@ -238,8 +241,9 @@ mod tests {
         let layers = [map("a", 0, 0), map("b", 2, 1), map("a", 3, 0), map("a", 1, 1)].map(|mask| Layer { mask, ..default() });
         let l = look(layers.to_vec());
         assert_eq!(mask_slots(&l), Some(vec![("a", 0), ("b", 1), ("a", 1)]));
-        let u = pack(&l, Mat4::IDENTITY, None);
-        assert_eq!(u.counts, UVec4::new(4, 3, 0b110, 0));
+        let u = pack(&l, Mat4::IDENTITY, None, &["b".into(), "a".into()]);
+        // Three reads of two pictures: a is the second slice, b the first.
+        assert_eq!(u.counts, UVec4::new(4, 0x1013, 0b110, 0));
         let channels: Vec<u32> = u.layers[..4].iter().map(|l| l.source.y).collect();
         assert_eq!(channels, [0, 6, 3, 9]);
         let five = (0..5).map(|i| Layer { mask: map(&i.to_string(), 0, 0), ..default() }).collect();
@@ -248,16 +252,16 @@ mod tests {
 
     #[test]
     fn what_a_look_does_not_name_stays_the_files() {
-        let u = pack(&Look::default(), Mat4::IDENTITY, None);
+        let u = pack(&Look::default(), Mat4::IDENTITY, None, &[]);
         assert_eq!((u.tint.w, u.finish.x, u.finish.y, u.counts), (0.0, KEEP, KEEP, UVec4::ZERO));
-        let u = pack(&Look { color_map: Some("c".into()), uv: 1, roughness: Some(0.0), ..default() }, Mat4::IDENTITY, None);
+        let u = pack(&Look { color_map: Some("c".into()), uv: 1, roughness: Some(0.0), ..default() }, Mat4::IDENTITY, None, &[]);
         assert_eq!((u.tint, u.finish.x, u.counts), (Vec4::ONE, 0.0, UVec4::new(0, 0, 16, 1)));
     }
 
     #[test]
     fn only_the_defs_a_look_needs_are_asked_for() {
         let key = |mask: Mask, wipe: bool| {
-            let ext = SurfaceExt { look: pack(&look(vec![Layer { mask, ..default() }]), Mat4::IDENTITY, None), wipe: wipe.then(Handle::default), ..default() };
+            let ext = SurfaceExt { look: pack(&look(vec![Layer { mask, ..default() }]), Mat4::IDENTITY, None, &[]), wipe: wipe.then(Handle::default), ..default() };
             SurfaceKey::from(&ext).defs().collect::<Vec<_>>()
         };
         assert_eq!(key(map("a", 0, 0), false), ["NVF_SURFACE"]);
@@ -272,7 +276,7 @@ mod tests {
         let dust = Layer { name: "dust".into(), wipe: Some(1), strength: 0.5, ..default() };
         state.materials.insert("m".into(), look(vec![dust, Layer { name: "sock".into(), ..default() }]));
         state.wipe_all(&["dust".into()], 1.0).expect("wipe");
-        let packed = |state: &SurfaceState| pack(&state.materials["m"], Mat4::IDENTITY, state.wipe.as_ref());
+        let packed = |state: &SurfaceState| pack(&state.materials["m"], Mat4::IDENTITY, state.wipe.as_ref(), &[]);
         assert_eq!(packed(&state).layers[0].color.w, 0.0);
         assert_eq!(packed(&state).layers[1].color.w, 1.0);
         state.wipe = None;
@@ -285,7 +289,7 @@ mod tests {
     #[test]
     fn tiles_take_their_slots_in_layer_order() {
         let tile = |size, normal: Option<&str>| Some(Tile { color: "t".into(), normal: normal.map(Into::into), roughness: None, size });
-        let u = pack(&look(vec![Layer::default(), Layer { tile: tile(2.0, None), ..default() }, Layer { tile: tile(3.0, Some("n")), ..default() }]), Mat4::IDENTITY, None);
+        let u = pack(&look(vec![Layer::default(), Layer { tile: tile(2.0, None), ..default() }, Layer { tile: tile(3.0, Some("n")), ..default() }]), Mat4::IDENTITY, None, &[]);
         assert_eq!(u.layers[..3].iter().map(|l| l.source.w >> 3).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!((u.tile_size.x, u.tile_size.y, u.counts.w), (2.0, 3.0, 1 << 9));
     }
