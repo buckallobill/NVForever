@@ -4848,6 +4848,11 @@ fn drive(
             }
             m.stop.step(hit, dt);
             m.pose.lean += (REST_BANK - m.pose.lean) * m.stop.blend();
+            let flown = (
+                m.suspension.pitch,
+                m.suspension.pitch_rate,
+                m.suspension.pitch_mode,
+            );
             let pitch_outcome = m.suspension.step_with_pitch(
                 &mut m.pos.z,
                 road,
@@ -4903,6 +4908,15 @@ fn drive(
             };
             let mut air_landing_crash = false;
             if landed_from_air {
+                // The pitch step may already have eased the bike toward the ground it
+                // met. Judge the landing on the attitude it flew in with; easing starts
+                // next frame.
+                (
+                    m.suspension.pitch,
+                    m.suspension.pitch_rate,
+                    m.suspension.pitch_mode,
+                ) = flown;
+                m.pitch_rate = m.suspension.pitch_rate;
                 let landing_flight = saved_flight_yaw.or(m.flight_yaw);
                 let air_landing = evaluate_air_landing(
                     m.yaw,
@@ -4953,7 +4967,8 @@ fn drive(
             }
             let flip = match limits {
                 Some(t) => tuned_flip(m.suspension.pitch, m.pose.lean, t),
-                None => pitch_outcome.flip,
+                // The air landing check above owns the touchdown frame.
+                None => pitch_outcome.flip.filter(|_| !landed_from_air),
             };
             if let Some(flip_kind) = flip {
                 info!("mod ride: crash cause=flip pitch={:.1} lean={:.1}",
@@ -10173,6 +10188,128 @@ mod tests {
             "holding W in air must rotate nose-down through -360 deg, got {:.1} deg",
             min_pitch.to_degrees()
         );
+    }
+
+    // Set a flying bike onto flat ground at this pitch, as rising ground does when the
+    // bike moves over it: the contact is already there when the pitch step starts.
+    fn touch_down_at(degrees: f32, controls: RideControls) -> (App, Entity) {
+        let (mut app, root) = air_test_scene();
+        let w = app.world_mut();
+        for _ in 0..30 {
+            step_air_scene(w, RideControls::default());
+        }
+        let rest = w.resource::<RideToggle>().mounted.as_ref().unwrap().pos.z;
+        let reply = console_reply(w, "launch 200 1100".into());
+        assert!(reply.contains("launched"), "{reply}");
+        w.flush();
+        for _ in 0..10 {
+            step_air_scene(w, RideControls::default());
+        }
+        {
+            let mut ride = w.resource_mut::<RideToggle>();
+            let m = ride.mounted.as_mut().unwrap();
+            assert!(m.suspension.airborne());
+            m.pos.z = rest;
+            m.suspension.vz = -300.0;
+            m.suspension.pitch = degrees.to_radians();
+            m.suspension.pitch_rate = 0.0;
+        }
+        step_air_scene(w, controls);
+        (app, root)
+    }
+
+    #[test]
+    fn air_touchdown_after_a_loop_is_judged_on_the_flown_pitch() {
+        // 465 deg is one loop and 105 more. Eased toward the ground first, it read as
+        // nearly level and counted as a clean landing.
+        let (mut app, root) = touch_down_at(465.0, RideControls::default());
+        let w = app.world_mut();
+        for _ in 0..3 {
+            if w.resource::<RideToggle>().mounted.is_some() {
+                step_air_scene(w, RideControls::default());
+            }
+        }
+        let ride = w.resource::<RideToggle>();
+        assert!(
+            ride.mounted.is_none(),
+            "105 deg past level must throw the rider"
+        );
+        assert!(ride.downed.contains_key(&root));
+    }
+
+    #[test]
+    fn air_touchdown_near_level_after_a_loop_is_clean_without_a_jump() {
+        let back_and_gas = RideControls {
+            gas: 1.0,
+            weight_shift: -1.0,
+            ..default()
+        };
+        for (degrees, controls) in [
+            (345.0_f32, RideControls::default()),
+            (375.0, RideControls::default()),
+            (375.0, back_and_gas),
+        ] {
+            let (mut app, _) = touch_down_at(degrees, controls);
+            let w = app.world_mut();
+            let attitude = |w: &World| {
+                let ride = w.resource::<RideToggle>();
+                let m = ride
+                    .mounted
+                    .as_ref()
+                    .expect("a near level landing keeps the rider");
+                (m.suspension.pitch, m.suspension.pitch_rate)
+            };
+            // The same attitude as flown, with the full turn taken off.
+            let (landed, rate) = attitude(w);
+            assert!(
+                (landed - (degrees - 360.0).to_radians()).abs() < 1e-3,
+                "{degrees}: landed at {}",
+                landed.to_degrees()
+            );
+            assert!(rate.abs() < 1.0, "{degrees}: rate {rate}");
+            let mut last = landed;
+            for _ in 0..90 {
+                step_air_scene(w, RideControls::default());
+                let (now, _) = attitude(w);
+                assert!(
+                    (now - last).abs() < 6_f32.to_radians(),
+                    "{degrees}: pitch jumped {} to {}",
+                    last.to_degrees(),
+                    now.to_degrees()
+                );
+                last = now;
+            }
+            assert!(
+                last.abs() < 2_f32.to_radians(),
+                "{degrees}: ended at {}",
+                last.to_degrees()
+            );
+        }
+    }
+
+    #[test]
+    fn air_ordinary_hop_still_lands_level() {
+        let (mut app, _) = air_test_scene();
+        let w = app.world_mut();
+        console_reply(w, "launch 200 380".into());
+        w.flush();
+        let (mut flew, mut landed, mut pitch) = (false, false, 0.0_f32);
+        for _ in 0..180 {
+            step_air_scene(w, RideControls::default());
+            let ride = w.resource::<RideToggle>();
+            let m = ride
+                .mounted
+                .as_ref()
+                .expect("an ordinary hop keeps the rider");
+            if m.suspension.airborne() {
+                flew = true;
+            } else if flew {
+                landed = true;
+            }
+            pitch = m.suspension.pitch;
+        }
+        assert!(flew && landed);
+        assert!(pitch.abs() < 2_f32.to_radians(), "{}", pitch.to_degrees());
     }
 
     #[test]
