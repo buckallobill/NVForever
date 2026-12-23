@@ -95,6 +95,8 @@ pub struct PlayerKnockdown {
     first_rig_hidden: bool,
     /// The lying pose kept on the body at the start of a get-up.
     hold: Option<PoseHold>,
+    /// Keeps the rising head out of a wall.
+    off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
     leaving: Option<Leave>,
 }
@@ -203,6 +205,82 @@ fn hold_pose(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, parents: Query<&C
             *given = Some((local, *t));
             *t = local;
         }
+    }
+}
+
+/// Room kept past the head bone to a wall, over [`crate::death_cam::WALL_MARGIN`] (game units).
+const HEAD_ROOM: f32 = 8.0;
+/// The head nearer over the hips than this points nowhere to speak of.
+const HEAD_OUT: f32 = 6.0;
+/// The furthest the rising body is moved off a wall.
+const OFF_WALL_MOST: f32 = 50.0;
+
+/// The get-up clip bends the body well past the character's own collision, so a rider thrown against a wall rose
+/// with head and shoulder inside it: the body as drawn is moved off the wall while that lasts, and eased back.
+struct OffWall {
+    root: Entity,
+    pelvis: Entity,
+    head: Entity,
+    shift: Vec3,
+    /// What the root was last given here and what it had of its own then.
+    given: Option<(Transform, Transform)>,
+    /// Nothing shown of the clip yet: the first move goes with the cut.
+    fresh: bool,
+}
+
+/// The level move that brings a head at `head`, bent out from the hips at `hips`, clear of a wall between them.
+/// `reach` gives how far along a line from over the hips is free.
+fn off_wall(hips: Vec3, head: Vec3, reach: impl FnOnce(Vec3, Vec3) -> Vec3) -> Vec3 {
+    let from = Vec3::new(hips.x, head.y, hips.z);
+    let out = head - from;
+    let len = out.length();
+    if len < HEAD_OUT {
+        return Vec3::ZERO;
+    }
+    let want = from + out / len * (len + HEAD_ROOM);
+    let back = reach(from, want) - want;
+    Vec3::new(back.x, 0.0, back.z).clamp_length_max(OFF_WALL_MOST)
+}
+
+/// After the get-up is posed: keep the head out of walls. Quick to move off, slow to come back, so no step shows.
+fn keep_head_out(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>) {
+    let kd = &mut *kd;
+    let Some(off) = kd.off_wall.as_mut() else { return };
+    let mut transforms = set.p1();
+    if let (Some((given, own)), Ok(mut t)) = (off.given.take(), transforms.get_mut(off.root)) {
+        if *t == given {
+            *t = own;
+        }
+    }
+    // Knocked down again: the ragdoll has the body.
+    if kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying)) && kd.hold.is_none() && !off.fresh {
+        kd.off_wall = None;
+        return;
+    }
+    // Still held as it lay.
+    if kd.hold.is_some() {
+        return;
+    }
+    let rising = kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. }));
+    let helper = set.p0();
+    let at = |e| helper.compute_global_transform(e).ok().map(|g| g.translation());
+    let want = match (rising, at(off.pelvis), at(off.head)) {
+        (true, Some(hips), Some(head)) => off_wall(hips, head, |from, to| crate::death_cam::clear(&mut phys, from, to)),
+        _ => Vec3::ZERO,
+    };
+    let tau = if want.length_squared() > off.shift.length_squared() { 0.08 } else { 0.25 };
+    let k = if off.fresh { 1.0 } else { 1.0 - (-time.delta_secs() / tau).exp() };
+    off.shift += (want - off.shift) * k;
+    off.fresh = false;
+    if !rising && off.shift.length() < 0.1 {
+        kd.off_wall = None;
+        return;
+    }
+    let mut transforms = set.p1();
+    if let Ok(mut t) = transforms.get_mut(off.root) {
+        let own = *t;
+        t.translation += off.shift;
+        off.given = Some((*t, own));
     }
 }
 
@@ -340,7 +418,7 @@ impl Plugin for PlayerKnockdownPlugin {
                     .after(nvf_play::control::enforce_locks),
             )
             .add_systems(Update, follow.after(crate::ragdoll::pose).after(nvf_play::control::place_camera).run_if(resource_exists::<PhysState>))
-            .add_systems(PostUpdate, hold_pose.before(TransformSystems::Propagate))
+            .add_systems(PostUpdate, (hold_pose, keep_head_out.run_if(resource_exists::<PhysState>)).chain().before(TransformSystems::Propagate))
             .add_systems(Last, report);
     }
 }
@@ -573,6 +651,10 @@ fn watch(
                 .as_ref()
                 .and_then(|(_, rig)| pelvis_head(rig, &globals));
             kd.hold = d.body.as_ref().map(|(root, rig)| PoseHold::of(*root, rig, &globals));
+            kd.off_wall = d.body.as_ref().zip(kd.hold.as_ref()).and_then(|((root, _), hold)| {
+                let (pelvis, head) = hold.ends?;
+                Some(OffWall { root: *root, pelvis, head, shift: Vec3::ZERO, given: None, fresh: true })
+            });
             if let Some((root, _)) = d.body.as_ref() {
                 commands.entity(*root).remove::<(PlayerRig, Corpse)>();
                 if let Some(p) = phys.as_deref_mut() {
@@ -788,6 +870,20 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn a_rising_head_is_moved_off_a_wall() {
+        let hips = Vec3::new(0.0, 50.0, 0.0);
+        let head = Vec3::new(0.0, 90.0, -30.0);
+        // A wall 24 units ahead of the hips: the line stops the margin short of it.
+        let stop = -(24.0 - crate::death_cam::WALL_MARGIN);
+        let wall = |_: Vec3, to: Vec3| Vec3::new(to.x, to.y, to.z.max(stop));
+        let shift = off_wall(hips, head, wall);
+        assert_eq!(shift, Vec3::new(0.0, 0.0, stop + 30.0 + HEAD_ROOM));
+        // Open ground, and a head over the hips: left alone.
+        assert_eq!(off_wall(hips, head, |_, to| to), Vec3::ZERO);
+        assert_eq!(off_wall(hips, Vec3::new(2.0, 110.0, 0.0), wall), Vec3::ZERO);
     }
 
     #[test]
