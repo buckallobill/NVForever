@@ -21,6 +21,8 @@
 //! Test aid (unattended runs only; no effect unless set): `NVF_PLAY_TEST_VOICE=<file.wav>`
 //! feeds the file, looped, in place of the microphone and sends it as if Push to Talk were
 //! held, with Voice Chat on, so a host and a guest can be checked without anyone talking.
+//! With `NVF_PLAY_TEST_VOICE_PTT` set too, the file is sent only while the Push to Talk
+//! control is really pressed, so the control itself can be checked.
 
 pub mod capture;
 pub mod codec;
@@ -367,7 +369,7 @@ fn send(
             frames.extend(c.frames.try_iter().take(10));
         }
     }
-    let held = test.is_some() || push_to_talk_down(&input);
+    let held = (test.is_some() && std::env::var_os("NVF_PLAY_TEST_VOICE_PTT").is_none()) || push_to_talk_down(&input);
     let gain = chat.mic_gain();
     for frame in frames {
         let mut pcm: Vec<i16> = Vec::with_capacity(frame.len());
