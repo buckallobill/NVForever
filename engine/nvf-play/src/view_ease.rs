@@ -303,6 +303,16 @@ impl ViewEase {
     }
 }
 
+/// Whether the camera on the move is drawn as outside the body: `out` by where it stands, `into` for a move into
+/// first person, `was` the last picture's answer. One way only: a move out does not come in again because the camera
+/// passes the spot the eye went to (getting off puts the player beside the seat).
+fn outside(was: Option<bool>, into: bool, out: bool) -> bool {
+    match was {
+        Some(was) if was != into => was,
+        _ => out,
+    }
+}
+
 /// Before the camera is placed: take the aim from the screen where asked, and draw the body by
 /// where the moving camera is rather than by the view it is going to.
 fn lead(
@@ -324,10 +334,11 @@ fn lead(
             }
         }
     }
-    let body = ease
-        .drawn
-        .filter(|_| ease.busy())
-        .map(|seen| ease.from_eye(seen.at, space::to_bevy(player.eye())) > NEAR_EYE);
+    let body = ease.drawn.filter(|_| ease.busy()).map(|seen| {
+        let eye = space::to_bevy(player.eye());
+        let into = ease.into_eye(seen.at, eye).is_some();
+        outside(control.ease_body, into, ease.from_eye(seen.at, eye) > NEAR_EYE)
+    });
     if control.ease_body != body {
         control.ease_body = body;
     }
@@ -453,6 +464,19 @@ mod tests {
         ease.step(to(Vec3::new(0.0, 0.0, 200.0)), 0.016);
         assert_eq!(ease.into_eye(camera, Vec3::ZERO), None);
         assert_eq!(ease.from_eye(camera, Vec3::ZERO), 70.0);
+    }
+
+    #[test]
+    fn a_moving_view_changes_sides_once() {
+        // Out: in while still at the head, then out for good.
+        assert!(!outside(Some(false), false, false));
+        assert!(outside(Some(false), false, true));
+        assert!(outside(Some(true), false, false));
+        // In: out while still far, then in for good.
+        assert!(outside(Some(true), true, true));
+        assert!(!outside(Some(true), true, false));
+        assert!(!outside(Some(false), true, true));
+        assert!(outside(None, true, true));
     }
 
     #[test]

@@ -5611,13 +5611,14 @@ fn fade_own_body(
     // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
     let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
     let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
-    // The body is not always where the eye says: a get-off clip starts it on the seat, the player already beside it.
+    // By the body as drawn, not the eye: a get-off puts the player beside the seat while the body is still on it,
+    // and a camera passing that spot took the body away for a picture.
     let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| at.distance(g.translation()));
-    let far = moving.then(|| {
-        let far = ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye));
-        head.map_or(far, |head| head.min(far))
-    });
     let left = ease.as_ref().and_then(|e| e.into_eye(at, eye));
+    let far = moving.then(|| match head {
+        Some(head) => left.map_or(head, |left| head.min(left)),
+        None => ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye)),
+    });
     let own_view = layers.is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
     let third = &body.third;
     let worn = third.drawn.iter().map(|d| (d.entity, d.arm));
