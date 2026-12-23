@@ -4073,6 +4073,10 @@ type PauseOpenBlocks<'w> = (
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
     Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+    // A code mod's menu may keep this press (`consume-control("pause")`), counted in real time.
+    Option<ResMut<'w, crate::codemod_p2b::ControlConsumeState>>,
+    Option<Res<'w, Time<Real>>>,
+    Option<Res<'w, State<PlayState>>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -4087,7 +4091,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
-    (photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
+    (photo, live_tool, phase3f, phase3g, mut consumed, real, state): PauseOpenBlocks<'_>,
 ) {
     let keys = keys.snapshot();
     // The stage's clock: nothing is due before it starts (`AidTime::stage_secs`).
@@ -4124,6 +4128,15 @@ fn open(
         || phase3g.is_some_and(|b| b.is_devtools_open()))
         && !by_aid
         && by_script.is_none()
+    {
+        return;
+    }
+    // Last, so that a press something above already takes is not counted against a mod. Only
+    // in the world itself: over the game's own screens (a conversation) Esc stays the game's.
+    if !by_aid
+        && by_script.is_none()
+        && state.is_none_or(|s| *s.get() == PlayState::Playing)
+        && consumed.as_mut().is_some_and(|c| c.takes_pause_press(real.map_or(0.0, |t| t.elapsed_secs_f64())))
     {
         return;
     }
@@ -7562,6 +7575,28 @@ mod tests {
         esc(&mut app);
         app.world_mut().run_schedule(Update);
         assert!(!app.world().resource::<Paused>().0, "the closing frame: the tool's Esc");
+        esc(&mut app);
+        app.update();
+        assert!(app.world().resource::<Paused>().0, "the next Esc pauses");
+    }
+
+    /// `consume-control("pause")`: a code mod's menu keeps Esc. The mods ask after the pause
+    /// menu's frame is read, so what was asked the frame before counts.
+    #[test]
+    fn esc_a_code_mod_menu_holds_opens_no_pause_menu() {
+        let mut app = pause_open_app();
+        app.init_resource::<crate::codemod_p2b::ControlConsumeState>();
+        let ask = |app: &mut App| {
+            let mut c = app.world_mut().resource_mut::<crate::codemod_p2b::ControlConsumeState>();
+            c.consume_control("wheel", "pause");
+            c.clear_frame();
+        };
+        ask(&mut app);
+        esc(&mut app);
+        app.update();
+        assert!(!app.world().resource::<Paused>().0, "the menu's Esc");
+        // The menu closed on it and asks no more: the next frame's Esc pauses.
+        app.world_mut().resource_mut::<crate::codemod_p2b::ControlConsumeState>().clear_frame();
         esc(&mut app);
         app.update();
         assert!(app.world().resource::<Paused>().0, "the next Esc pauses");

@@ -319,6 +319,14 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     held. `ride` holds the bike the player rides: no gas, reverse, steering or lean, and its
     handbrake is on. A co-op guest's bike is held by the guest's own game, which sends the
     host those controls. Neither takes a key from anyone.
+  - `consume-control("pause")` is not a control: asked every frame while a mod's own menu is
+    open, it keeps Esc (and a controller's Start) from the pause menu. A press is held by what
+    was asked the frame before, so a menu that closes on it still keeps it; `register-action`
+    takes `Escape` so the mod hears the press. It lets go the frame after the mod stops asking,
+    when the mod is unloaded, reloaded or stopped by an error, and on leaving the world. No mod
+    can lock the player out: two presses in a row (within 3 s of each other) are held, the third
+    opens the pause menu [design]. A controller's Menu Mode (B) is held with the `pipboy` name.
+    Engines without it refuse the name and `Escape`, and Esc pauses as before.
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying
