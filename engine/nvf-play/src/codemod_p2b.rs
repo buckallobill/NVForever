@@ -1684,6 +1684,9 @@ impl Phase2bEvent {
 pub struct Phase2bEventQueue {
     /// Last physics step represented by the events drained during Input.
     movement_stamp: Option<u64>,
+    /// A seated player's movement-tick was handed to the scripts this frame, after the
+    /// frame's steps, rather than queued for the next.
+    answered_directly: bool,
     /// Owner -> subscribed hook bitmask.
     subscribers: BTreeMap<String, u16>,
     /// Union of all subscriber masks for O(1) gate checks at commit points.
@@ -1701,6 +1704,17 @@ pub struct Phase2bEventQueue {
 impl Phase2bEventQueue {
     pub fn answered_tick(&self, now: u64) -> u64 {
         self.movement_stamp.unwrap_or(now).min(now)
+    }
+
+    /// The step this frame's writes to a vehicle's parts answer. Scripts told of a
+    /// movement-tick directly have read the steps just taken, so their writes answer `now`;
+    /// stamped a step earlier, a turning wheel is drawn past itself and then held.
+    pub fn part_tick(&self, now: u64) -> u64 {
+        if self.answered_directly { now } else { self.answered_tick(now) }
+    }
+
+    pub(crate) fn answer_directly(&mut self) {
+        self.answered_directly = true;
     }
 
     pub fn vehicle_hit(&mut self, bridge: &crate::codemod_p4b::Phase4bBridge, object: u32, hit: VehicleContact) {
@@ -3640,6 +3654,7 @@ fn sync_phase2b_inputs_and_events(
 ) {
     bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes(), input.pad().clone());
     // Capture before physics advances, even on the first frame of a new claim.
+    hooks.answered_directly = false;
     hooks.movement_stamp = phys.as_deref()
         .filter(|_| hooks.wants(Phase2bHook::MovementTick))
         .map(|p| p.world.steps());
@@ -4420,6 +4435,10 @@ mod tests {
         hooks.movement_stamp = Some(9);
         assert_eq!(hooks.answered_tick(11), 9);
         assert_eq!(hooks.answered_tick(1), 1);
+        assert_eq!(hooks.part_tick(11), 9);
+        hooks.answer_directly();
+        assert_eq!(hooks.part_tick(11), 11);
+        assert_eq!(hooks.answered_tick(11), 9);
     }
 
     #[test]
