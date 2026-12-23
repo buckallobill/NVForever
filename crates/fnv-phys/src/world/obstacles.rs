@@ -69,7 +69,9 @@ impl PhysWorld {
                 let c = &self.w.colliders[h];
                 let owner = Owner::decode(c.user_data);
                 let actor_only = matches!(owner, Some(Owner::Ref { layer, .. }) if crate::layers::actor_only().contains(layer));
-                c.is_enabled() && !c.is_sensor() && (actor_only || c.collision_groups() != crate::actors::NO_CONTACTS)
+                // A rig's box stops no body, but is still where NPCs should not walk.
+                let rig = c.user_data & (crate::rig_collision::TARGET | crate::rig_collision::RIG_BOX) != 0;
+                c.is_enabled() && !c.is_sensor() && (actor_only || rig || c.collision_groups() != crate::actors::NO_CONTACTS)
                     && crate::character::solid_owner(owner, ignored, false)
             });
         }

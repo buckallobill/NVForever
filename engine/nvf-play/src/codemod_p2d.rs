@@ -16,6 +16,7 @@ mod ride_use;
 use objects::Adapter;
 use fnv_codemod::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
 mod attachments;
+pub mod rig_box;
 mod rig_collision;
 mod part_draw;
 pub(crate) use attachments::dry_spot;

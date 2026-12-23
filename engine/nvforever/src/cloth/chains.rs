@@ -455,6 +455,7 @@ mod tests {
             morphs: vec![],
             tracks: Default::default(),
             vats_ref_id: None,
+            bounds: None,
         };
         let mut rt = AnimIkRuntime::default();
         let key = (owner, HandleToken::new(1).unwrap());

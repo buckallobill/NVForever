@@ -20,6 +20,7 @@ use crate::codemod_gltf_pbr::{
 };
 use nvf_play::codemod_p2a::fnv_codemod::phase2a::Rgb;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
+use nvf_play::codemod_p2d::rig_box::RigBounds;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 pub(crate) mod budget;
@@ -658,6 +659,76 @@ pub struct SpawnedGltfRig {
     pub node_parents: BTreeMap<usize, Option<usize>>,
     pub named_nodes: BTreeMap<String, usize>,
     pub animations: Vec<ParsedGltfAnimation>,
+    pub bounds: Option<RigBounds>,
+}
+
+/// The extent of a model at rest (its bind pose for skinned parts) at scale one, in game
+/// axes: the model's up (glTF +Y) is +Z. `None` for a model with no vertices.
+pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
+    fn walk<'a>(
+        node: &'a ParsedGltfNode,
+        parent: Mat4,
+        world: &mut BTreeMap<usize, Mat4>,
+        parts: &mut Vec<(Mat4, Option<usize>, &'a Mesh)>,
+    ) {
+        let here = parent * Mat4::from(node.transform.compute_affine());
+        world.insert(node.node_index, here);
+        parts.extend(node.primitives.iter().map(|p| (here, node.skin, &p.mesh)));
+        for child in &node.children {
+            walk(child, here, world, parts);
+        }
+    }
+    let (mut world, mut parts) = (BTreeMap::new(), Vec::new());
+    for root in &asset.roots {
+        walk(root, Mat4::IDENTITY, &mut world, &mut parts);
+    }
+    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    for (place, skin, mesh) in parts {
+        let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else {
+            continue;
+        };
+        // A skinned part stands where its joints put it, not where its own node is.
+        let bones: Vec<Mat4> = skin.and_then(|s| asset.skins.get(s)).map_or_else(Vec::new, |s| {
+            s.joints
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    let bind = s.inverse_bind_matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                    world.get(j).copied().unwrap_or(Mat4::IDENTITY) * bind
+                })
+                .collect()
+        });
+        let skinned = match (mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)) {
+            (Some(VertexAttributeValues::Uint16x4(j)), Some(VertexAttributeValues::Float32x4(w))) if !bones.is_empty() => {
+                Some((j, w))
+            }
+            _ => None,
+        };
+        for (v, &p) in positions.iter().enumerate() {
+            let p = Vec3::from_array(p);
+            let mut at = place.transform_point3(p);
+            if let Some((joint, weight)) = skinned.and_then(|(j, w)| j.get(v).zip(w.get(v))) {
+                let (mut sum, mut total) = (Vec3::ZERO, 0.);
+                for (&joint, &weight) in joint.iter().zip(weight) {
+                    let Some(bone) = bones.get(joint as usize).filter(|_| weight > 0.) else {
+                        continue;
+                    };
+                    sum += bone.transform_point3(p) * weight;
+                    total += weight;
+                }
+                if total > 1e-6 {
+                    at = sum / total;
+                }
+            }
+            if at.is_finite() {
+                low = low.min(at);
+                high = high.max(at);
+            }
+        }
+    }
+    low.cmple(high)
+        .all()
+        .then(|| (Vec3::new(low.x, -high.z, low.y), Vec3::new(high.x, -low.z, high.y)))
 }
 
 /// Parse and validate a package-local `.glb` or `.gltf` asset using `bridge`
@@ -946,6 +1017,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
     root_transform: Transform,
     visibility: Visibility,
 ) -> SpawnedGltfRig {
+    let bounds = rest_bounds(&asset);
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
@@ -1086,6 +1158,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
         node_parents,
         named_nodes,
         animations: asset.animations,
+        bounds,
     }
 }
 
@@ -1135,6 +1208,8 @@ fn upload_parsed_to_cache_entry(
     images: &mut Assets<Image>,
     inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> CachedGltfEntry {
+    // Read before the images and meshes move out of the asset.
+    let bounds = rest_bounds(&asset);
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
@@ -1213,6 +1288,7 @@ fn upload_parsed_to_cache_entry(
         inverse_bindposes: inverse_bindposes_vec,
         gpu_bytes,
         last_used_seq: 0,
+        bounds,
     }
 }
 
@@ -1585,6 +1661,7 @@ pub fn spawn_cached_gltf_skinned(
         node_parents,
         named_nodes,
         animations: entry.animations.clone(),
+        bounds: entry.bounds,
     }
 }
 
@@ -3946,6 +4023,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rest_bounds_follow_nodes_and_joints_and_put_model_up_on_z() {
+        fn asset(skin: Option<usize>) -> ParsedGltfAsset {
+            // Three corners: 2 across, 4 up, 6 towards the viewer.
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0., 0.], [2., 4., 0.], [0., 0., 6.]]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 3]));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1., 0., 0., 0.]; 3]));
+            let part = ParsedGltfPrimitive {
+                mesh,
+                morphs: None,
+                material_name: None,
+                material: StandardMaterial::default(),
+                pbr_ext: None,
+                base_color_image_idx: None,
+                base_color_image: None,
+                normal_image: None,
+                metallic_roughness_image: None,
+                occlusion_image: None,
+                emissive_image: None,
+            };
+            let node = |node_index, at, skin, primitives| ParsedGltfNode {
+                node_index,
+                name: None,
+                transform: Transform::from_translation(at),
+                skin,
+                primitives,
+                children: Vec::new(),
+            };
+            ParsedGltfAsset {
+                roots: vec![
+                    node(0, Vec3::new(10., 0., 0.), skin, vec![part]),
+                    node(1, Vec3::new(0., 100., 0.), None, Vec::new()),
+                ],
+                images: BTreeMap::new(),
+                skins: vec![ParsedGltfSkin { joints: vec![1], inverse_bind_matrices: vec![Mat4::IDENTITY], skeleton: None }],
+                animations: Vec::new(),
+                total_vertices: 3,
+                total_indices: 0,
+                total_primitives: 1,
+            }
+        }
+        // Unskinned: the mesh's own node places it.
+        assert_eq!(rest_bounds(&asset(None)), Some((Vec3::new(10., -6., 0.), Vec3::new(12., 0., 4.))));
+        // Skinned: the joint places it, not the mesh's node.
+        assert_eq!(rest_bounds(&asset(Some(0))), Some((Vec3::new(0., -6., 100.), Vec3::new(2., 0., 104.))));
+        let mut empty = asset(None);
+        empty.roots[0].primitives.clear();
+        assert_eq!(rest_bounds(&empty), None);
+    }
+
+    #[test]
     fn generated_example_meshes_parse_and_keep_vehicle_part_names() {
         let assets: &[(&str, &[u8])] = &[
             ("kiosk", include_bytes!("../../../examples/codemods/bounty-camp/assets/bounty_kiosk.glb")),
@@ -4784,7 +4912,7 @@ mod tests {
         let key = AssetCacheKey { mod_id: owner.into(), asset_path: path.into(), legacy_profile: false };
         cache.admit(key, bytes, |k| CachedGltfEntry {
             key: k.clone(), roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(),
-            animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0,
+            animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0, bounds: None,
         }).map(|_| ())
     }
 

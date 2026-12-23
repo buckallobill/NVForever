@@ -31,6 +31,8 @@ pub(crate) struct Live {
 
 // The low byte is outside Owner's tags. Index is local to this physics world.
 pub(crate) const TARGET: u128 = 1 << 127;
+/// Marks the box round a mod rig ([`PhysWorld::set_rig_box`]).
+pub(crate) const RIG_BOX: u128 = 1 << 126;
 const TAG: u128 = 0x524947ff;
 pub(crate) fn blocks(rigs: &[Live], data: u128, actor: u32) -> Option<bool> {
     if data & TARGET != 0 {
@@ -44,6 +46,102 @@ pub(crate) fn blocks(rigs: &[Live], data: u128, actor: u32) -> Option<bool> {
 }
 
 impl PhysWorld {
+    /// The box round a mod rig: what shots and V.A.T.S. hit. Upright, turned `yaw`
+    /// radians about +Z at `origin`, with `center` in that turned frame. Made on the first
+    /// call and moved after that; NPCs walk round it.
+    ///
+    /// It is a target only: no body, sweep or overlap meets it, and it counts as an
+    /// actor's hit volume, so rays that skip those (camera, floor, room) pass it. A mod
+    /// that wants the rig solid gives it shapes of its own ([`Self::sync_rig_colliders`]).
+    /// A ray from inside it does not meet it, nor does any ray while someone is in it
+    /// (a rider), so it cannot shield them.
+    pub fn set_rig_box(&mut self, id: u32, origin: [f32; 3], yaw: f32, center: [f32; 3], half: [f32; 3]) -> bool {
+        if !origin.iter().chain(&center).all(|v| v.is_finite())
+            || !half.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !yaw.is_finite()
+        {
+            return false;
+        }
+        let k = self.k;
+        let pose = Pose::from_parts(vec3(origin) * k, Rotation::from_rotation_z(yaw));
+        let local = Pose::from_translation(vec3(center) * k);
+        let half = vec3(half) * k;
+        let mut target = false;
+        if let Some(&(_, handle)) = self.rig_boxes.iter().find(|(r, _)| *r == id) {
+            if let Some(co) = self.w.colliders.get(handle) {
+                target = co.user_data & TARGET != 0;
+                let same = co.shape().as_cuboid().is_some_and(|c| (c.half_extents - half).length_squared() < 1e-8)
+                    && co.position_wrt_parent().is_some_and(|p| (p.translation - local.translation).length_squared() < 1e-8);
+                if let Some(body) = co.parent().filter(|_| same) {
+                    if *self.w.bodies[body].position() != pose {
+                        self.w.bodies[body].set_position(pose, true);
+                        self.body_placed(body);
+                    }
+                    return true;
+                }
+            }
+        }
+        self.remove_ref(id);
+        let owner = crate::world::Owner::Ref { form_id: id, object: 0, layer: crate::layers::STATIC };
+        let body = self.insert_body(RigidBodyBuilder::fixed().pose(pose).user_data(owner.encode()));
+        self.refs.entry(id).or_default().push(body);
+        self.ref_nodes.entry(id).or_default().push(None);
+        let collider = ColliderBuilder::cuboid(half.x, half.y, half.z)
+            .position(local)
+            .collision_groups(crate::actors::NO_CONTACTS)
+            .solver_groups(crate::actors::NO_CONTACTS)
+            .user_data(owner.encode_segment(0) | RIG_BOX);
+        let handle = self.w.insert_collider(collider, Some(body));
+        let colliders = &self.w.colliders;
+        self.rig_boxes.retain(|(r, h)| *r != id && colliders.contains(*h));
+        self.rig_boxes.push((id, handle));
+        self.mark_dirty(crate::world::DirtyBy::Bodies);
+        self.track_npc_obstacle_ref(id);
+        if target {
+            self.set_rig_target(id, true);
+        }
+        true
+    }
+
+    /// Each live rig box: handle, world pose and half extents (physics units).
+    fn rig_box_shapes(&self) -> impl Iterator<Item = (ColliderHandle, Pose, Vector)> + '_ {
+        self.rig_boxes.iter().filter_map(|&(_, h)| {
+            let co = self.w.colliders.get(h)?;
+            let body = self.w.bodies.get(co.parent()?)?;
+            let pose = *body.position() * *co.position_wrt_parent()?;
+            Some((h, pose, co.shape().as_cuboid()?.half_extents))
+        })
+    }
+
+    /// Rig boxes a ray from `p` (physics units) does not meet: those holding `p` and
+    /// those with a character in them.
+    pub(crate) fn rig_boxes_holding(&self, p: Vector) -> Vec<ColliderHandle> {
+        self.rig_box_shapes()
+            .filter_map(|(h, pose, half)| {
+                let l = pose.rotation.inverse() * (p - pose.translation);
+                let holds = l.x.abs() <= half.x && l.y.abs() <= half.y && l.z.abs() <= half.z;
+                (holds || self.rig_box_occupied(&pose, half)).then_some(h)
+            })
+            .collect()
+    }
+
+    /// Whether a character or living actor stands, sits or rides in a box: not only brushing its side.
+    fn rig_box_occupied(&self, pose: &Pose, half: Vector) -> bool {
+        let radius = crate::CharacterParams::default().radius * self.k;
+        let core = rapier3d::parry::shape::Cuboid::new((half - Vector::splat(radius)).max(Vector::splat(1e-4)));
+        let character = |_: ColliderHandle, c: &Collider| {
+            use crate::world::Owner;
+            // A network player on the host is an actor, not a controller.
+            matches!(
+                Owner::decode(c.user_data),
+                Some(Owner::Character { .. } | Owner::Actor { layer: crate::layers::BIPED, .. })
+            )
+        };
+        let filter = QueryFilter::default().predicate(&character);
+        let found = self.w.intersect_shape(*pose, &core, filter).next().is_some();
+        found
+    }
+
     /// Network stand-ins receive target feet directly, bypassing plan_move.
     /// Sweep only the rig primitives, preserving peer authority over terrain.
     pub fn sweep_rig_actor(
@@ -151,6 +249,7 @@ impl PhysWorld {
 mod tests {
     use super::*;
     use crate::{CharacterInput, PhysParams};
+    use fnv_collide::{Iso, Shape};
 
     fn wall() -> Primitive {
         Primitive {
@@ -202,6 +301,123 @@ mod tests {
             walk(&mut w, &mut c);
             assert!(c.feet[0] > 120.);
         }
+    }
+
+    // A horse at scale 70: the box `nvf_play::codemod_p2d::rig_box` gives it.
+    const CENTER: [f32; 3] = [0., -4.9, 49.7];
+    const HALF: [f32; 3] = [26.6, 86.1, 86.1];
+    const EAST: f32 = std::f32::consts::FRAC_PI_2;
+
+    fn still() -> PhysWorld {
+        PhysWorld::new(PhysParams { gravity: 0., dt: 1. / 60., ..Default::default() })
+    }
+    fn walk(w: &mut PhysWorld, c: &mut crate::Character, velocity: [f32; 2], steps: u32) {
+        for _ in 0..steps {
+            w.move_character(c, CharacterInput { velocity, ..Default::default() });
+            w.step();
+        }
+    }
+    fn hit(w: &mut PhysWorld, from: [f32; 3], dir: [f32; 3]) -> bool {
+        w.queries().ray(from, dir, 1000., &Default::default()).is_some()
+    }
+
+    #[test]
+    fn a_rig_box_is_hit_on_the_model_and_not_past_it() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        assert!(hit(&mut w, [500., 0., 50.], [-1., 0., 0.]));
+        // Past its nose, its tail and over its ears.
+        for from in [[500., 100., 50.], [500., -110., 50.], [500., 0., 150.]] {
+            assert!(!hit(&mut w, from, [-1., 0., 0.]), "{from:?}");
+        }
+        // A cast that starts in the box leaves it.
+        assert!(!hit(&mut w, [0., 0., 50.], [1., 0., 0.]));
+        // Turned a quarter, the long side follows.
+        assert!(w.set_rig_box(42, [0.; 3], EAST, CENTER, HALF));
+        assert!(hit(&mut w, [60., 500., 50.], [0., -1., 0.]));
+        assert!(!hit(&mut w, [500., 60., 50.], [-1., 0., 0.]));
+    }
+
+    #[test]
+    fn a_moved_rig_box_keeps_its_collider_and_its_npc_footprint_follows() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        let handle = w.rig_boxes[0].1;
+        let foot = w.npc_obstacles().next().expect("npcs walk round a rig");
+        for (got, want) in foot.half.iter().zip(HALF) {
+            assert!((got - want).abs() < 0.1, "{:?}", foot.half);
+        }
+        assert!(w.set_rig_box(42, [300., 0., 0.], 0., CENTER, HALF));
+        assert_eq!(w.rig_boxes[0].1, handle);
+        assert!(hit(&mut w, [300., 500., 50.], [0., -1., 0.]));
+        assert!(!hit(&mut w, [0., 500., 50.], [0., -1., 0.]));
+        w.refresh_npc_obstacles();
+        let foot = w.npc_obstacles().next().unwrap();
+        assert!((foot.center[0] - 300.).abs() < 0.1 && (foot.center[1] + 4.9).abs() < 0.1, "{:?}", foot.center);
+        // A rig whose box changes size gets a new one, and still only one.
+        assert!(w.set_rig_box(42, [300., 0., 0.], 0., CENTER, [40., 90., 90.]));
+        assert_ne!(w.rig_boxes[0].1, handle);
+        assert_eq!((w.rig_boxes.len(), w.npc_obstacles().count()), (1, 1));
+        w.remove_ref(42);
+        assert!(!hit(&mut w, [300., 500., 50.], [0., -1., 0.]));
+    }
+
+    #[test]
+    fn a_rig_box_is_walked_round_by_npcs() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        assert_eq!(w.npc_obstacles().count(), 1);
+        // Marked and unmarked as a target (a mod's own shapes), and in a new size.
+        for target in [true, false] {
+            w.set_rig_target(42, target);
+            assert_eq!(w.npc_obstacles().count(), 1);
+        }
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, [40., 90., 90.]));
+        assert_eq!(w.npc_obstacles().count(), 1);
+    }
+
+    #[test]
+    fn a_rig_box_is_shot_but_never_in_the_way() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        // Sweeps, overlaps and the rays that skip actors' hit volumes pass it.
+        let ball = Shape::Sphere { radius: 20. };
+        let at = |translation| Iso { translation, ..Iso::IDENTITY };
+        let any = Default::default();
+        let q = w.queries();
+        assert!(q.sweep(&ball, &at([-200., 0., 50.]), [400., 0., 0.], &any).unwrap().is_none());
+        assert!(q.overlap(&ball, &at([0., 0., 50.]), &any).unwrap().is_empty());
+        let camera = crate::Filter { exclude_layers: crate::layers::actor_volumes(), ..Default::default() };
+        let world = crate::Filter { no_actors: true, ..Default::default() };
+        for skips in [&camera, &world] {
+            assert!(q.ray([500., 0., 50.], [-1., 0., 0.], 1000., skips).is_none());
+        }
+        let shot = q.ray([500., 0., 50.], [-1., 0., 0.], 1000., &any).map(|h| h.owner.key());
+        assert_eq!(shot, Some(crate::Key::Ref(42)));
+        // A body walking at its middle goes straight through.
+        let mut c = w.add_character(0x14, Default::default(), [-150., 0., 0.]);
+        walk(&mut w, &mut c, [200., 0.], 90);
+        assert!(c.feet[0] > 100. && c.feet[1].abs() < 0.1, "{:?}", c.feet);
+        // Loose things do not rest on it either.
+        let debris = w.spawn_debris_box([0., 0., 300.], [5.; 3], [0., 0., -600.]).unwrap();
+        for _ in 0..60 {
+            w.step();
+        }
+        assert!(w.debris_pose(debris).unwrap().0[2] < 0.);
+    }
+
+    #[test]
+    fn a_rig_box_with_someone_in_it_does_not_shield_them() {
+        let mut w = still();
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        // Brushing its side is not being in it.
+        w.add_character(5, Default::default(), [-49., 0., 0.]);
+        w.step();
+        assert!(hit(&mut w, [500., 0., 50.], [-1., 0., 0.]));
+        w.add_character(0x14, Default::default(), [0., 0., 60.]);
+        w.step();
+        let shot = w.queries().ray([500., 0., 120.], [-1., 0., 0.], 1000., &Default::default());
+        assert_eq!(shot.map(|h| h.owner), Some(crate::world::Owner::Character { id: 0x14 }));
     }
 
     #[test]

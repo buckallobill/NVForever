@@ -23,6 +23,7 @@ use nvf_assets::actor::LiveSkeleton;
 use nvf_assets::bone_overrides::{BoneOverridePlugin, BoneOverrideSystems, BoneOverrides};
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2c::Phase2cBridge;
+use nvf_play::codemod_p2d::rig_box::{rig_box, RigBounds};
 use nvf_play::codemod_p3e::{
     fnv_codemod, ActiveIkLayer, Phase3eBridge, Phase3eEngineOp,
 };
@@ -310,28 +311,22 @@ pub struct LiveSkinnedRig {
     /// Synthetic world-reference FormID registered in `PhysWorld` and `Phase4bBridge`
     /// so VATS object targeting can discover and hit this rig.
     pub vats_ref_id: Option<u32>,
+    /// The model's extent at rest, which sizes the rig's box.
+    pub bounds: Option<RigBounds>,
 }
 
-fn rig_collider_box(center: [f32; 3], scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let [cx, cy, cz] = center;
-    let s = scale.abs().max(0.25);
-    let (hx, hy, hz) = (24.0 * s, 24.0 * s, 64.0 * s);
-    let verts = vec![
-        [cx - hx, cy - hy, cz],
-        [cx + hx, cy - hy, cz],
-        [cx + hx, cy + hy, cz],
-        [cx - hx, cy + hy, cz],
-        [cx - hx, cy - hy, cz + hz * 2.0],
-        [cx + hx, cy - hy, cz + hz * 2.0],
-        [cx + hx, cy + hy, cz + hz * 2.0],
-        [cx - hx, cy + hy, cz + hz * 2.0],
-    ];
-    let indices = vec![
-        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
-        [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
-        [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
-    ];
-    (verts, indices)
+/// Put the box round a rig where the rig is, sized from its model
+/// ([`nvf_play::codemod_p2d::rig_box`]).
+fn place_rig_box(
+    world: &mut fnv_phys::PhysWorld,
+    id: u32,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    scale: f32,
+    bounds: Option<RigBounds>,
+) {
+    let b = rig_box(rot, scale, bounds);
+    world.set_rig_box(id, pos, b.yaw, b.center.to_array(), b.half.to_array());
 }
 
 impl LiveSkinnedRig {
@@ -1080,6 +1075,7 @@ fn drain_anim_ik_ops(
                             tracks: RigTracks::default(),
                             morphs: spawned.morphs,
                             vats_ref_id: None,
+                            bounds: spawned.bounds,
                         };
                         if let Some(clip) = &spec.initial_clip {
                             live.play_clip(clip, 1.0, spec.speed, spec.looping, 0.0);
@@ -1100,7 +1096,8 @@ fn drain_anim_ik_ops(
                         live.vats_ref_id = Some(ref_id);
                         let key = (owner, token);
                         runtime.chains.remove(&key);
-                        if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); }
+                        let bounds = live.bounds;
+                        if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); m.set_rig_bounds(token,bounds); }
                         if let Some(prev) = runtime.rigs.insert(key, live) {
                             commands.entity(prev.root).try_despawn();
                             if let (Some(old_id), Some(phys)) = (prev.vats_ref_id, phys.as_deref_mut()) {
@@ -1108,10 +1105,7 @@ fn drain_anim_ik_ops(
                             }
                         }
                         if let Some(phys) = phys.as_deref_mut() {
-                            let (verts, indices) = rig_collider_box(spec.pos, spec.scale);
-                            if phys.world.add_static_trimesh(ref_id, &verts, &indices) {
-                                phys.world.track_npc_obstacle_ref(ref_id);
-                            }
+                            place_rig_box(&mut phys.world, ref_id, spec.pos, spec.rot, spec.scale, bounds);
                             phys.world.update_queries();
                         }
                         if let Some(p4b) = p4b.as_deref() {
@@ -1149,21 +1143,8 @@ fn drain_anim_ik_ops(
                             p4b.update_bound_object_pose(ref_id, pos);
                         }
                         if let Some(phys) = phys.as_deref_mut() {
-                            // This collider is an upright square baked in world space.
-                            // Compare to the last installed box so sub-threshold motion accumulates.
-                            let s = scale.abs().max(0.25);
-                            if phys.world.ref_collision_box(ref_id).is_some_and(|(lo, hi)| {
-                                let base = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]];
-                                Vec3::from_array(base).distance(Vec3::from_array(pos)) + (hi[2] - lo[2] - 128.0 * s).abs() <= 2.0
-                            }) {
-                                continue;
-                            }
-                            phys.world.remove_ref(ref_id);
-                            let (verts, indices) = rig_collider_box(pos, scale);
-                            if phys.world.add_static_trimesh(ref_id, &verts, &indices) {
-                                phys.world.track_npc_obstacle_ref(ref_id);
-                            }
-                            phys.world.update_queries();
+                            // Moves the box; queries refresh when next asked.
+                            place_rig_box(&mut phys.world, ref_id, pos, rot, scale, rig.bounds);
                         }
                     }
                 }
@@ -2095,6 +2076,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            bounds: None,
             tracks: RigTracks::default(),
         }
     }
@@ -2293,6 +2275,7 @@ mod tests {
             tracks: RigTracks::default(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            bounds: None,
         };
 
         let poses = evaluate_rig_blend_tree(&rig, None, false);
@@ -2358,6 +2341,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            bounds: None,
             tracks: RigTracks::default(),
         };
 
@@ -2409,6 +2393,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            bounds: None,
             tracks: RigTracks::default(),
         };
         rig.joint_overrides.insert(

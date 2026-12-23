@@ -884,7 +884,7 @@ mod tests {
             owner: owner.clone(), root: rig, root_transform: Transform::IDENTITY,
             node_entities: BTreeMap::from([(0, bone)]), named_nodes: BTreeMap::from([("Hand".into(), 0)]),
             node_base_transforms: default(), node_parents: default(), animations: vec![],
-            active_clips: vec![], joint_overrides: default(), morphs: vec![], vats_ref_id: None,
+            active_clips: vec![], joint_overrides: default(), morphs: vec![], vats_ref_id: None, bounds: None,
             tracks: default(),
         });
         app.insert_resource(vfx).insert_resource(rigs);

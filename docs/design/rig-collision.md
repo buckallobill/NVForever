@@ -18,6 +18,12 @@ assert(rig_collision.clear_rig_colliders(rig))
 
 Each mod can make eight rigs solid. A set takes 1–16 shapes and up to 32 nonzero actor reference IDs to ignore. Attached actors are excluded automatically on their own rig. Clearing is idempotent for a live rig. Releasing or destroying the rig or retiring the owner removes its shapes on the next physics synchronization. Changes participate in the mod transaction.
 
+## The box every spawned rig has
+
+A rig gets one upright box, sized from the model at rest (bind pose for skinned parts) times the rig's scale, and turned with the rig's heading; a tilt only widens it. It is a target only: shots and V.A.T.S. hit it and NPCs walk round it, but it stops no body, sweep or overlap and makes no contacts, and rays that skip actors' hit volumes (camera, floor, room) pass it. A mod that wants the rig solid gives it shapes of its own. A ray from inside the box does not meet it, and while a character or living actor is in it no ray does, so it cannot shield a rider from shots. A model with no vertices gets 48 by 48 by 128 units times its scale, the scale held between 0.25 and 4. The same size decides a mounted rig's use range.
+
+## Sizes of the shapes a mod sets
+
 Offsets and dimensions use game units. Apply any desired model scale in the mod. A missing bone field selects the root. An unresolved named joint contributes no shape that frame. The sampled joint or root rotates the center offset. Optional `local_rot` is an XYZW quaternion applied to the shape around its center. Each offset component has magnitude at most 100000. Dimensions must be finite and between 0.01 and 4096 inclusive.
 
 | Kind | Required dimensions |

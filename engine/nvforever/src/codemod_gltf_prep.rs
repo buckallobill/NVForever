@@ -797,6 +797,7 @@ mod tests {
                     inverse_bindposes: vec![],
                     gpu_bytes: 1,
                     last_used_seq: 0,
+                    bounds: None,
                 })
                 .unwrap();
             pool.inner.0.lock().unwrap().shells.insert(

@@ -480,6 +480,8 @@ pub struct RefreshStats {
 pub struct PhysWorld {
     pub params: PhysParams,
     pub(crate) rig_bodies: Vec<crate::rig_collision::Live>,
+    /// The boxes round mod rigs by reference id ([`PhysWorld::set_rig_box`]).
+    pub(crate) rig_boxes: Vec<(u32, ColliderHandle)>,
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
@@ -613,6 +615,7 @@ impl PhysWorld {
             w,
             k,
             rig_bodies: Vec::new(),
+            rig_boxes: Vec::new(),
             terrain: BTreeMap::new(),
             landless_cells: None,
             land_materials: BTreeMap::new(),
@@ -887,10 +890,10 @@ impl PhysWorld {
     }
 
     /// An opted-in rig keeps its ray target, but the sampled shapes replace the
-    /// stock static box for contacts. Restore the box on clear or sample loss.
+    /// stock box for contacts. Restore the box on clear or sample loss.
     pub fn set_rig_target(&mut self, id: u32, enabled: bool) {
         use crate::rig_collision::TARGET;
-        // The animation bridge installs exactly one static trimesh per rig.
+        // The animation bridge installs exactly one collider per rig.
         let Some(&body) = self.refs.get(&id).and_then(|v| v.first()) else { return };
         let Some(&handle) = self.w.bodies[body].colliders().first() else { return };
         let c = &mut self.w.colliders[handle];
@@ -900,7 +903,8 @@ impl PhysWorld {
             crate::actors::NO_CONTACTS
         } else {
             c.user_data &= !TARGET;
-            InteractionGroups::all()
+            // A rig's box never makes contacts.
+            if c.user_data & crate::rig_collision::RIG_BOX != 0 { crate::actors::NO_CONTACTS } else { InteractionGroups::all() }
         };
         c.set_collision_groups(groups);
         c.set_solver_groups(groups);
@@ -2228,6 +2232,7 @@ impl PhysWorld {
             },
             k: self.k,
             rig_bodies: Vec::new(),
+            rig_boxes: self.rig_boxes.clone(),
             terrain: self.terrain.clone(),
             landless_cells: self.landless_cells.clone(),
             land_materials: self.land_materials.clone(),
@@ -2453,6 +2458,10 @@ impl Filter {
         if self.no_actors && matches!(owner, Owner::Character { .. } | Owner::Actor { .. }) {
             return false;
         }
+        // A mod rig's box is its hit volume.
+        if c.user_data & crate::rig_collision::RIG_BOX != 0 && self.skips_actor_volumes() {
+            return false;
+        }
         if let Owner::Ref { layer, .. } | Owner::Actor { layer, .. } = owner {
             if self.exclude_layers.contains(layer) {
                 return false;
@@ -2506,8 +2515,17 @@ impl Queries<'_> {
     }
 
     fn with_filter<R>(&self, filter: &Filter, f: impl FnOnce(QueryFilter) -> R) -> R {
+        self.with_filter_boxes(filter, None, f)
+    }
+
+    /// [`Self::with_filter`] for a ray, which alone meets rig boxes (all but `inside`).
+    /// Without `inside` every rig box is passed: a body, sweep or overlap.
+    fn with_filter_boxes<R>(&self, filter: &Filter, inside: Option<&[ColliderHandle]>, f: impl FnOnce(QueryFilter) -> R) -> R {
         let w = &self.world.w;
-        let pred = |_: ColliderHandle, c: &Collider| {
+        let pred = |h: ColliderHandle, c: &Collider| {
+            if c.user_data & crate::rig_collision::RIG_BOX != 0 && inside.is_none_or(|i| i.contains(&h)) {
+                return false;
+            }
             if self.skip_hit_volumes
                 && c.collision_groups() == crate::actors::NO_CONTACTS
                 && matches!(Owner::decode(c.user_data), Some(Owner::Actor { .. }))
@@ -2534,7 +2552,8 @@ impl Queries<'_> {
         let dir = vec3(direction).try_normalize()?;
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
-        let (c, hit) = self.with_filter(filter, |f| {
+        let inside = self.world.rig_boxes_holding(ray.origin);
+        let (c, hit) = self.with_filter_boxes(filter, Some(&inside), |f| {
             let qp = w.query_pipeline_with_filter(f);
             let found = first_hit(
                 qp.bvh,
@@ -2568,7 +2587,8 @@ impl Queries<'_> {
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
         // Ties as in `ray` (`first_hit`): owner, segment, then the hit's normal and subshape.
-        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter(filter, |f| {
+        let inside = self.world.rig_boxes_holding(ray.origin);
+        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter_boxes(filter, Some(&inside), |f| {
             w.intersect_ray(ray, max_distance * self.world.k, true, f).map(|(c, co, hit)| (self.ray_hit(c, &ray, hit), Owner::segment(co.user_data), hit.subshape)).collect()
         });
         hits.sort_by(|(a, sa, ta), (b, sb, tb)| {

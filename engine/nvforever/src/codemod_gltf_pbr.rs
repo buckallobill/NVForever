@@ -542,6 +542,8 @@ pub struct CachedGltfEntry {
     pub inverse_bindposes: Vec<Option<(Handle<SkinnedMeshInverseBindposes>, Vec<usize>)>>,
     pub gpu_bytes: usize,
     pub last_used_seq: u64,
+    /// [`crate::codemod_gltf::rest_bounds`] of the model.
+    pub bounds: Option<nvf_play::codemod_p2d::rig_box::RigBounds>,
 }
 
 /// Shared per-package glTF handle cache with bounded LRU eviction (`B1` v0.3.1 / `C5`).

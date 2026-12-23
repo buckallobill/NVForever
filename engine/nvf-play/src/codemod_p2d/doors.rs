@@ -64,6 +64,7 @@ pub(super) struct State {
     policies: BTreeMap<HandleToken, Policy>,
     any_enabled: bool,
     colliders: BTreeMap<HandleToken, u32>,
+    bounds: BTreeMap<HandleToken, super::rig_box::RigBounds>,
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
     pending: Option<Trip>,
     target: Option<(HandleToken, aim::Pick)>,
@@ -160,6 +161,7 @@ impl State {
         }
         self.rigs.remove(&t);
         self.colliders.remove(&t);
+        self.bounds.remove(&t);
         self.worlds.remove(&t);
         if self.frozen(t) {
             self.pending = None;
@@ -181,6 +183,7 @@ impl State {
         }
         self.rigs.remove(&old);
         self.colliders.remove(&old);
+        self.bounds.remove(&old);
     }
     pub(super) fn blocks(&self, c: &Phase2dCommand) -> bool {
         use Phase2dCommand::*;
@@ -263,8 +266,8 @@ impl Phase2dState {
                 let &(pos, rot, scale) = self.doors.rigs.get(&t)?;
                 (pos, rot, scale, None)
             };
-            // Match the axis-aligned synthetic box in codemod_anim_ik::rig_collider_box.
-            let mut half = Vec3::new(24., 24., 64.) * scale.abs().max(0.25);
+            // The same size as the rig's collider.
+            let mut half = super::rig_box::rig_box(rot, scale, self.doors.bounds.get(&t).copied()).footing();
             for a in riders.values() {
                 if let Attachment::Declared(o) = a {
                     half = half.max(Vec3::from_array(*o).abs());
@@ -337,7 +340,7 @@ impl Mount {
         } else {
             (
                 (Vec3::from_array(self.pos) + Vec3::Z * self.half.z).to_array(),
-                Quat::IDENTITY.to_array(),
+                Quat::from_rotation_z(super::rig_box::yaw(self.rot)).to_array(),
             )
         }
     }
@@ -657,6 +660,14 @@ impl Phase2dBridge {
     pub fn bind_mount_collider(&self, t: HandleToken, id: u32) {
         self.lock().doors.colliders.insert(t, id);
     }
+    /// The extent of a spawned rig's model, which sizes its mount.
+    pub fn set_rig_bounds(&self, t: HandleToken, bounds: Option<super::rig_box::RigBounds>) {
+        let mut st = self.lock();
+        match bounds {
+            Some(b) => st.doors.bounds.insert(t, b),
+            None => st.doors.bounds.remove(&t),
+        };
+    }
     pub fn project_door(
         &self,
         sim: &SimState,
@@ -864,11 +875,7 @@ fn placement(
     let shape = fnv_collide::Shape::Box {
         half_extents: half.to_array(),
     };
-    let bounds_rotation = if m.phys.is_some() || m.mesh.is_some() {
-        q
-    } else {
-        Quat::IDENTITY
-    };
+    let bounds_rotation = q;
     let rotation = Mat3::from_quat(bounds_rotation).transpose().to_cols_array();
     let root = search(
         marker,
