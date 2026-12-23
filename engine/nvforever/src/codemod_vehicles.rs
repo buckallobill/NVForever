@@ -259,6 +259,10 @@ pub(crate) fn camera_block(
     })
 }
 
+// [design] Only a car or a truck has a cabin to go over. A tank or an armoured carrier is far heavier, and the box
+// round its meshes takes in its gun: a body under the barrel would be lifted over it.
+const CABIN_MASS_MOST: f32 = 8000.0;
+
 /// The cabin of a car standing on its wheels, from the box round its drawn meshes: its upper half, over the middle of
 /// its length. None for a car on its side or its back.
 fn cabin(car: &nvf_play::codemod_ride::CameraBlock) -> Option<fnv_phys::RoofBox> {
@@ -292,7 +296,13 @@ pub fn ragdoll_over_cars(
     let thrown = knock.is_some_and(|k| k.ragdolled()) && bridge.is_none_or(|b| b.player_seat_info().is_none());
     let Some(mut phys) = phys.filter(|_| thrown || *told) else { return };
     let roofs = if thrown {
-        state.camera_blocks(&children, &meshes, &globals).iter().filter_map(cabin).collect()
+        state
+            .vehicles
+            .values()
+            .filter(|rv| phys.world.vehicle_mass(rv.phys_id).is_none_or(|kg| kg < CABIN_MASS_MOST))
+            .filter_map(|rv| camera_block(rv.root, &children, &meshes, &globals))
+            .filter_map(|block| cabin(&block))
+            .collect()
     } else {
         Vec::new()
     };
