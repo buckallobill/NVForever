@@ -137,6 +137,12 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 - The door shuts by itself at the end. A `door` key at the very end of getting in leaves it that far
   open for as long as the seat is taken, like a hatch the driver looks out of.
 
+`vehicles.set_passenger_pose` can put a seat somewhere else while a body sits in it, such as from
+a deck to a gun. Set at least 21 units (0.3 m) away in one call, with an entering motion on that
+seat and the vehicle standing, the body goes there by those keys: `standing` is then the pose it
+left. Give the keys for that way before the call, and the seat's usual ones again when it is over.
+Smaller changes, such as a seat on a turning turret, move the body as they always did.
+
 The motion is worked out for each drawn frame, for every player's body on this screen. It is not
 sent: run the same mod on every side, and set it again after a vehicle respawns. It only draws;
 who sits where, the walk to the door and the exit point stay as they are. A hit, a move of the

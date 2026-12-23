@@ -484,6 +484,7 @@ struct LiveVehicleInfo {
     velocity: [f32; 3],
     seats: Vec<LiveSeatInfo>,
     motions: nvf_play::codemod_p2d::SeatMotions,
+    moves: nvf_play::codemod_p2d::SeatMoves,
 }
 
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
@@ -1042,6 +1043,7 @@ fn collect_live_vehicles(
                 velocity: snap.linear_vel,
                 seats,
                 motions: snap.seat_motions,
+                moves: snap.seat_moves,
             });
         }
     }
@@ -1133,6 +1135,7 @@ fn collect_live_vehicles(
                 },
             ],
             motions: Default::default(),
+            moves: Default::default(),
         });
     }
 
