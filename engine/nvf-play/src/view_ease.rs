@@ -512,8 +512,8 @@ mod tests {
             at: Vec3::from_array(at),
             turn: Quat::from_xyzw(0.0, y, z, 0.0).normalize(),
         };
-        let seat = logged([33699.996, 138876.922, 4548.856], -0.993396, -0.114736);
-        let between = logged([33700.020, 138874.469, 4560.995], -0.988557, -0.150848);
+        let seat = logged([33699.996, 138876.92, 4548.856], -0.993396, -0.114736);
+        let between = logged([33700.02, 138874.47, 4560.995], -0.988557, -0.150848);
         let on_foot = logged([33791.5, 138640.0, 4498.8], -0.993396, -0.114736);
         let mut ease = ViewEase::default();
         ease.drawn = Some(ease.step(seat, 0.023));
