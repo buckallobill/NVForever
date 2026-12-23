@@ -175,11 +175,22 @@ pub fn build_paint_stage_images(
     Ok((paint_img, mrs_img, decoded_bytes))
 }
 
+type BuiltStage = Result<(Image, Image, usize), String>;
+
+/// A stage on its way into the cache. Reading, decoding and mipmapping it in the frame stopped the game for a fifth of
+/// a second, so a thread does that, and the two textures are then handed over a frame apart to spread the upload.
+enum Loading {
+    Reading(std::thread::JoinHandle<BuiltStage>),
+    /// The paint texture is in; the other follows next frame.
+    Half { paint_kw: Handle<Image>, mrs: Box<Image>, decoded_bytes: usize },
+}
+
 /// Runtime resource caching shared per-stage paint textures and managing host-authoritative
 /// co-op paint replication.
 #[derive(Resource, Default)]
 pub struct VehiclePaintState {
     stage_cache: BTreeMap<PaintStageKey, CachedPaintStage>,
+    loading: BTreeMap<PaintStageKey, Loading>,
     /// Bikes already logged once (diagnostics).
     logged_bikes: BTreeSet<(Entity, Option<u64>)>,
     failed_stages: BTreeSet<PaintStageKey>,
@@ -247,6 +258,8 @@ impl VehiclePaintState {
             .sum()
     }
 
+    /// The cached textures of a stage. `None` while they are being made (the first call starts that) or when they
+    /// cannot be: what is drawn stays as it is until then.
     fn get_or_load_stage(
         &mut self,
         mod_id: &str,
@@ -254,7 +267,6 @@ impl VehiclePaintState {
         stage: u8,
         bridge2a: &Phase2aBridge,
         limits: &CodeModAssetBudget,
-        images: &mut Assets<Image>,
     ) -> Option<CachedPaintStage> {
         if !(PAINT_STAGE_MIN..=PAINT_STAGE_MAX).contains(&stage) {
             return None;
@@ -269,62 +281,53 @@ impl VehiclePaintState {
             existing.last_used_seq = self.access_seq;
             return Some(existing.clone());
         }
-        if self.failed_stages.contains(&key) {
+        if self.failed_stages.contains(&key) || self.loading.contains_key(&key) {
             return None;
         }
         let stage_name = paint_stage_name(stage)?;
         let paint_path = format!("{dir}/{stage_name}_paint.png");
         let mrs_path = format!("{dir}/{stage_name}_mrs.png");
-        let paint_bytes = match bridge2a.read_mod_asset(mod_id, &paint_path, &[".png"], limits.max_file_bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("vehicle_paint[{mod_id}]: failed to read {paint_path}: {e}");
-                self.failed_stages.insert(key);
-                return None;
-            }
-        };
-        let mrs_bytes = match bridge2a.read_mod_asset(mod_id, &mrs_path, &[".png"], limits.max_file_bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("vehicle_paint[{mod_id}]: failed to read {mrs_path}: {e}");
-                self.failed_stages.insert(key);
-                return None;
-            }
-        };
-        let existing_mod_tex = self.mod_cached_texture_count(mod_id);
-        let (paint_img, mrs_img, decoded_bytes) =
-            match build_paint_stage_images(&paint_bytes, &mrs_bytes, limits, existing_mod_tex) {
-                Ok(built) => built,
-                Err(e) => {
-                    warn!("vehicle_paint[{mod_id}]: stage {stage_name} rejected: {e}");
-                    self.failed_stages.insert(key);
-                    return None;
+        let pending = self.loading.keys().filter(|k| k.mod_id == mod_id).count() * 2;
+        let existing_mod_tex = self.mod_cached_texture_count(mod_id) + pending;
+        let (bridge, limits, owner) = (bridge2a.clone(), *limits, mod_id.to_owned());
+        let job = std::thread::spawn(move || {
+            let read = |path: &str| bridge.read_mod_asset(&owner, path, &[".png"], limits.max_file_bytes).map_err(|e| format!("failed to read {path}: {e}"));
+            build_paint_stage_images(&read(&paint_path)?, &read(&mrs_path)?, &limits, existing_mod_tex)
+        });
+        self.loading.insert(key, Loading::Reading(job));
+        None
+    }
+
+    /// Takes one step for the stages on their way: at most one texture goes to the GPU a frame.
+    fn advance_loading(&mut self, limits: &CodeModAssetBudget, images: &mut Assets<Image>) {
+        let half = self.loading.iter().find(|(_, l)| matches!(l, Loading::Half { .. })).map(|(k, _)| k.clone());
+        let ready = || self.loading.iter().find(|(_, l)| matches!(l, Loading::Reading(job) if job.is_finished())).map(|(k, _)| k.clone());
+        let Some(key) = half.or_else(ready) else { return };
+        match self.loading.remove(&key) {
+            Some(Loading::Reading(job)) => match job.join().unwrap_or_else(|_| Err("the reading thread panicked".to_owned())) {
+                Ok((paint, mrs, decoded_bytes)) => {
+                    let paint_kw = images.add(paint);
+                    self.loading.insert(key, Loading::Half { paint_kw, mrs: Box::new(mrs), decoded_bytes });
                 }
-            };
-
-        // Enforce per-mod GPU resident budget with LRU eviction before admitting.
-        while self.mod_cached_bytes(mod_id).saturating_add(decoded_bytes) > limits.max_mod_gpu_resident_bytes {
-            let victim = self
-                .stage_cache
-                .iter()
-                .filter(|(k, _)| k.mod_id == mod_id)
-                .min_by_key(|(_, v)| v.last_used_seq)
-                .map(|(k, _)| k.clone());
-            let Some(vk) = victim else {
-                break;
-            };
-            self.stage_cache.remove(&vk);
+                Err(e) => {
+                    warn!("vehicle_paint[{}]: stage {} rejected: {e}", key.mod_id, key.stage);
+                    self.failed_stages.insert(key);
+                }
+            },
+            Some(Loading::Half { paint_kw, mrs, decoded_bytes }) => {
+                // Enforce per-mod GPU resident budget with LRU eviction before admitting.
+                while self.mod_cached_bytes(&key.mod_id).saturating_add(decoded_bytes) > limits.max_mod_gpu_resident_bytes {
+                    let victim = self.stage_cache.iter().filter(|(k, _)| k.mod_id == key.mod_id).min_by_key(|(_, v)| v.last_used_seq).map(|(k, _)| k.clone());
+                    let Some(vk) = victim else {
+                        break;
+                    };
+                    self.stage_cache.remove(&vk);
+                }
+                self.access_seq = self.access_seq.wrapping_add(1);
+                self.stage_cache.insert(key, CachedPaintStage { paint_kw, mrs: images.add(*mrs), decoded_bytes, last_used_seq: self.access_seq });
+            }
+            None => {}
         }
-
-        self.access_seq = self.access_seq.wrapping_add(1);
-        let cached = CachedPaintStage {
-            paint_kw: images.add(paint_img),
-            mrs: images.add(mrs_img),
-            decoded_bytes,
-            last_used_seq: self.access_seq,
-        };
-        self.stage_cache.insert(key, cached.clone());
-        Some(cached)
     }
 }
 
@@ -369,11 +372,10 @@ struct PaintTarget<'a> {
     desired: Option<&'a VehiclePaintSpec>,
 }
 
-/// The asset stores `apply_paint_to_hierarchy` reads and adds painted materials and textures to.
+/// The asset stores `apply_paint_to_hierarchy` reads and adds painted materials to.
 struct PaintAssets<'a> {
     std_materials: &'a Assets<StandardMaterial>,
     pbr_materials: &'a mut Assets<CodemodPbrMaterial>,
-    images: &'a mut Assets<Image>,
 }
 
 fn apply_paint_to_hierarchy(
@@ -386,7 +388,7 @@ fn apply_paint_to_hierarchy(
     assets: PaintAssets,
 ) {
     let PaintTarget { root, mod_id, desired } = target;
-    let PaintAssets { std_materials, pbr_materials, images } = assets;
+    let PaintAssets { std_materials, pbr_materials } = assets;
     let mut entities = Vec::new();
     entities.push(root);
     for desc in queries.children.iter_descendants(root) {
@@ -442,7 +444,6 @@ fn apply_paint_to_hierarchy(
                         spec.stage,
                         bridge2a,
                         limits,
-                        images,
                     ) else {
                         continue;
                     };
@@ -466,7 +467,6 @@ fn apply_paint_to_hierarchy(
                         spec.stage,
                         bridge2a,
                         limits,
-                        images,
                     ) else {
                         continue;
                     };
@@ -541,6 +541,7 @@ pub fn sync_vehicle_paint(
         .as_deref()
         .map(|b| b.effective())
         .unwrap_or_default();
+    state.advance_loading(&limits, images);
     let is_guest = state.coop_connected && !state.coop_is_host;
     let mut host_next: BTreeMap<u32, VehiclePaintSync> = BTreeMap::new();
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -617,7 +618,7 @@ pub fn sync_vehicle_paint(
                 &limits,
                 &mut commands,
                 &mut queries,
-                PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
+                PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats },
             );
         }
     }
@@ -698,7 +699,7 @@ pub fn sync_vehicle_paint(
             &limits,
             &mut commands,
             &mut queries,
-            PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
+            PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats },
         );
     }
 
@@ -717,7 +718,7 @@ pub fn sync_vehicle_paint(
                     &limits,
                     &mut commands,
                     &mut queries,
-                    PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
+                    PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats },
                 );
             }
         }
@@ -831,6 +832,43 @@ mod tests {
         let mut small_dim = limits;
         small_dim.max_texture_dim = 8;
         assert!(build_paint_stage_images(&p_png, &m_png, &small_dim, 0).is_err());
+    }
+
+    #[test]
+    fn a_stage_is_made_once_off_the_frame_and_lands_a_texture_at_a_time() {
+        let mut state = VehiclePaintState::default();
+        let mut images = Assets::<Image>::default();
+        let limits = CodeModAssetBudget::standard();
+        let key = |stage| PaintStageKey { mod_id: "m".into(), dir: "d".into(), stage };
+        let png = make_solid_png(16, 16, [10, 20, 30, 255]);
+        // Two stages asked for quickly, and nothing drawn wants either any more.
+        for stage in [1, 2] {
+            let png = png.clone();
+            let job = std::thread::spawn(move || build_paint_stage_images(&png, &png, &limits, 0));
+            state.loading.insert(key(stage), Loading::Reading(job));
+        }
+        let mut most_a_frame = 0;
+        while !state.loading.is_empty() {
+            let before = images.len();
+            state.advance_loading(&limits, &mut images);
+            most_a_frame = most_a_frame.max(images.len() - before);
+            std::thread::yield_now();
+        }
+        assert_eq!(most_a_frame, 1);
+        assert_eq!(images.len(), 4);
+        assert!(state.stage_cache.contains_key(&key(1)) && state.stage_cache.contains_key(&key(2)));
+
+        // A stage that cannot be read is asked for once, then given up.
+        let bridge = Phase2aBridge::default();
+        assert!(state.get_or_load_stage("m", "d", 3, &bridge, &limits).is_none());
+        assert!(state.get_or_load_stage("m", "d", 3, &bridge, &limits).is_none());
+        assert_eq!(state.loading.len(), 1);
+        while !state.loading.is_empty() {
+            state.advance_loading(&limits, &mut images);
+            std::thread::yield_now();
+        }
+        assert!(state.failed_stages.contains(&key(3)));
+        assert!(state.get_or_load_stage("m", "d", 3, &bridge, &limits).is_none() && state.loading.is_empty());
     }
 
     #[test]

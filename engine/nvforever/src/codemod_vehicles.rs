@@ -111,7 +111,7 @@ struct Reading {
 
 /// Vehicle models read off the frame, one at a time: reading one there stopped the game for a quarter of a second.
 #[derive(Default)]
-struct ModelReads {
+pub(crate) struct ModelReads {
     reading: Option<Reading>,
     /// What could not be read this way; the ordinary load then says why.
     failed: BTreeSet<AssetCacheKey>,
@@ -119,7 +119,7 @@ struct ModelReads {
 
 impl ModelReads {
     /// Whether `asset` has to wait: where it may come late, a model not yet in the cache is read first.
-    fn waits(&mut self, cache: Option<&CodemodAssetCache>, bridge: Option<&Phase2aBridge>, mod_id: &str, asset: &str, late: bool) -> bool {
+    pub(crate) fn waits(&mut self, cache: Option<&CodemodAssetCache>, bridge: Option<&Phase2aBridge>, mod_id: &str, asset: &str, late: bool) -> bool {
         let (Some(cache), Some(bridge)) = (cache, bridge) else { return false };
         let lower = asset.to_ascii_lowercase();
         if !late || !(lower.ends_with(".glb") || lower.ends_with(".gltf")) {
@@ -137,12 +137,12 @@ impl ModelReads {
         true
     }
 
-    fn ready(&self) -> bool {
+    pub(crate) fn ready(&self) -> bool {
         self.reading.as_ref().is_some_and(|r| r.job.is_finished())
     }
 
     /// Puts the model just read into the shared cache.
-    fn keep(
+    pub(crate) fn keep(
         &mut self,
         cache: &mut CodemodAssetCache,
         meshes: &mut Assets<Mesh>,
