@@ -816,6 +816,7 @@ impl RemoteBike {
 pub struct RideToggle {
     /// What `SetRideLean` and `SetRideRebound` last asked for.
     lean_limits: LeanLimits,
+    handling: RideHandling,
     landing_rebound: f32,
     rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
@@ -1375,6 +1376,14 @@ impl CrashCamera {
 impl RideToggle {
     /// The fastest the lean may go into a turn, come up out of one and cross from one side to the other, degrees a
     /// second, and how fast that rate may build. `into` 0 is the stock ride.
+    pub fn set_handling(&mut self, asked: [f32; 7]) {
+        let handling = RideHandling::from_script(asked);
+        if handling != self.handling {
+            info!("mod ride: handling {asked:?}");
+            self.handling = handling;
+        }
+    }
+
     pub fn set_lean_limits(&mut self, [into, up, flick, accel]: [f32; 4]) {
         let [into, up, flick, accel] = [into, up, flick, accel].map(f32::to_radians);
         self.lean_limits = LeanLimits { into, up, flick, accel };
@@ -2604,6 +2613,15 @@ fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
             || landing.yaw_err > t.max_land_yaw.to_radians())
 }
 
+/// A touchdown under `SetRideHandling`: wheels down within `most` radians of the ground holds,
+/// however far the fall.
+fn handled_landing(landing: &AirLanding, most: f32) -> bool {
+    !landing.wheels_first
+        || landing.pitch_err > most
+        || landing.lean_err > most
+        || landing.yaw_err > most + 10_f32.to_radians()
+}
+
 // Compare the bike's up axis with world up. Combined pitch and roll can cancel.
 fn tuned_flip(pitch: f32, lean: f32, t: CrashTolerance) -> Option<FlipKind> {
     (pitch.cos() * lean.cos() <= t.flip_angle.to_radians().cos()).then_some(
@@ -2640,6 +2658,80 @@ fn landing_throws_rider(landing: &AirLanding, fall_speed: f32) -> bool {
 // [design] Critically damped, 95% of a step in 0.25 seconds.
 const BANK_TIME: f32 = 0.25;
 const BANK_LIMIT: f32 = 40_f32.to_radians();
+
+/// How a mod asks its bikes to handle (`SetRideHandling`). A 0 leaves that part as the engine has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RideHandling {
+    /// Share of the engine's drive acceleration, held nearly flat up to the top speed.
+    accel: f32,
+    /// The most sideways g a turn takes, and the speed (units a second) from which all of it is there.
+    turn_g: f32,
+    turn_speed: f32,
+    /// Radians off the road, in a wheelie or a stoppie, that throw the rider. Never in the air.
+    fall: f32,
+    /// Radians a second a held wheelie comes up. Above 0 a wheel only lifts on purpose.
+    lift: f32,
+    /// Share of the air controls and spin.
+    air: f32,
+    /// Radians off the ground a touchdown survives.
+    land: f32,
+}
+
+/// How long the stick is held back at full throttle before a wheel lifts, and how far back that is.
+const STUNT_HOLD: f32 = 0.3;
+const STUNT_LEAN: f32 = 0.75;
+/// Past this the held wheelie comes up slower, around the balance point.
+const WHEELIE_SLOW_ABOVE: f32 = 40.0_f32.to_radians();
+/// With the stick part way back a wheelie drifts this fast away from the balance point, radians a second.
+const WHEELIE_DRIFT: f32 = 0.2;
+/// How quickly a lifted wheel takes up the rate the rider asks for.
+const STUNT_RESPONSE: f32 = 10.0;
+/// The most a stoppie lifts the rear with the stick at rest, and what full forward adds.
+const STOPPIE_MOST: f32 = 45.0_f32.to_radians();
+const STOPPIE_MOST_FORWARD: f32 = 20.0_f32.to_radians();
+const STOPPIE_LONG_SPEED: f32 = 100.0;
+/// The spin a plain ramp may hand the bike as it leaves the ground, radians a second.
+const AIR_ENTRY_PITCH_RATE: f32 = 15.0_f32.to_radians();
+/// How fast an untouched lean comes upright in the air.
+const AIR_LEVEL_RATE: f32 = 2.0;
+
+impl RideHandling {
+    /// The script's numbers: angles in degrees.
+    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land]: [f32; 7]) -> Self {
+        Self {
+            accel,
+            turn_g,
+            turn_speed,
+            fall: fall.to_radians(),
+            lift: lift.to_radians(),
+            air,
+            land: land.to_radians(),
+        }
+    }
+
+    /// `rate` held to the turn the sideways g asked for allows at `v`.
+    fn turn_rate(self, rate: f32, v: f32, gravity: f32) -> f32 {
+        if self.turn_g <= 0.0 || v <= 0.0 {
+            return rate;
+        }
+        let share = (v / self.turn_speed.max(1.0)).min(1.0);
+        rate.min(self.turn_g * gravity * share / v)
+    }
+
+    /// The pitch rate a rider with the front wheel up is after: `back` is the stick pulled back,
+    /// `lift` the angle off the road, `balance` where the bike balances.
+    fn wheelie_rate(self, power: bool, back: f32, lift: f32, balance: f32) -> f32 {
+        if !power {
+            -1.6 * self.lift
+        } else if back >= STUNT_LEAN {
+            if lift < WHEELIE_SLOW_ABOVE { self.lift } else { 0.45 * self.lift }
+        } else if back >= 0.2 {
+            WHEELIE_DRIFT * ((lift - balance) / 30_f32.to_radians()).clamp(-1.0, 1.0)
+        } else {
+            -0.5 * self.lift
+        }
+    }
+}
 const BANK_SPEED: f32 = 150.0;
 
 /// How fast the lean a steer asks for may move, radians a second (`accel`, a second squared). An `into` of 0 is no
@@ -2667,6 +2759,7 @@ struct Bank {
     angle: f32,
     velocity: f32,
     limits: LeanLimits,
+    handling: RideHandling,
     eased: Option<Eased>,
 }
 
@@ -2756,11 +2849,18 @@ impl Bank {
         let dt = dt.clamp(0.0, MAX_DT);
         let walking =
             *speed <= 0.0 && (controls.gas > 0.0 || (controls.brake > 0.0 && reversing));
-        *speed = next_speed_scaled(*speed, controls.gas, controls.brake, reversing, top, accel_mult, dt);
+        let own = self.handling.accel;
+        *speed = if own > 0.0 && controls.gas > 0.0 && controls.brake <= 0.0 && *speed >= 0.0 {
+            let v = (*speed).min(top);
+            let drive = controls.gas.min(1.0) * ACCEL * own * accel_mult.max(0.1);
+            (v + drive * (1.0 - (v / top).powi(6)) * dt).clamp(0.0, top)
+        } else {
+            next_speed_scaled(*speed, controls.gas, controls.brake, reversing, top, accel_mult, dt)
+        };
         let rate = if walking || *speed < 0.0 {
             TURN_CREEP
         } else {
-            turn_rate(*speed, top)
+            self.handling.turn_rate(turn_rate(*speed, top), *speed, gravity)
         };
         let steer_input = if up {
             controls.steer * WHEELIE_STEER_SCALE
@@ -2819,6 +2919,9 @@ const MAX_GRADE_ANGLE: f32 = 50_f32.to_radians();
 const AXLE_OFFSET: f32 = HALF[0] - 23.2;
 // [design] Step allowance uphill and maximum drop per fixed tick.
 const STEP_HEIGHT: f32 = 25.0;
+/// The clearance while the bike is in the air or has just come down: an edge of the ground under
+/// its level box is no wall then, and a wall still stands well above this.
+const LANDING_CLEARANCE: f32 = 50.0;
 // [design] 256 synthetic IDs after Phase 3B sculpt colliders, below lambdas.
 // Phase 2D uses 6000..7000 and its trunks use 7000..8000.
 const RIDE_IDS: std::ops::Range<u32> = 0xFE7F_F000..0xFE7F_F100;
@@ -2946,7 +3049,7 @@ fn step_parked(
             }
             let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
             let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
-                &mut r.speed, [bike, pillion.get(&root).copied()], &mut r.slip);
+                &mut r.speed, ([bike, pillion.get(&root).copied()], STEP_HEIGHT), &mut r.slip);
             let (road, _, _) = probe_axles_with_normal(&mut phys, to, heading,
                 suspension.pitch, half, bike, 4096.0);
             if road == [None; 2] {
@@ -3252,6 +3355,9 @@ impl Settle {
 
 struct Suspension {
     feel: RideFeel,
+    handling: RideHandling,
+    /// Seconds the stick has been held back at full throttle.
+    stunt_held: f32,
     wheelbase_m: f32,
     vz: f32,
     pitch: f32,
@@ -3275,6 +3381,8 @@ impl Default for Suspension {
     fn default() -> Self {
         Self {
             feel: default(),
+            handling: default(),
+            stunt_held: 0.0,
             wheelbase_m: DEFAULT_WHEELBASE_M,
             vz: 0.0,
             pitch: 0.0,
@@ -3483,8 +3591,17 @@ impl Suspension {
         let wheelie_bal = d_rear.atan2(COM_HEIGHT);
         let stoppie_bal = d_front.atan2(COM_HEIGHT);
         // [owner-feel] Flip only clearly past the neutral balance, whatever the weight shift.
-        let wheelie_flip = self.wheelie_balance(0.0).max(wheelie_bal) + FLIP_MARGIN;
-        let stoppie_flip = self.stoppie_balance(0.0).max(stoppie_bal) + FLIP_MARGIN;
+        let fall = self.handling.fall;
+        let wheelie_flip = if fall > 0.0 {
+            self.grade + fall
+        } else {
+            self.wheelie_balance(0.0).max(wheelie_bal) + FLIP_MARGIN
+        };
+        let stoppie_flip = if fall > 0.0 {
+            fall - self.grade
+        } else {
+            self.stoppie_balance(0.0).max(stoppie_bal) + FLIP_MARGIN
+        };
         let shift = input.weight_shift.clamp(-1.0, 1.0);
 
         let v = input.speed.max(0.0);
@@ -3506,7 +3623,12 @@ impl Suspension {
         } else {
             0.0
         };
-        let stoppie_brake_force = if brake >= STOPPIE_HARD_BRAKE && input.speed > STOPPIE_MIN_SPEED
+        let handling = self.handling;
+        let stunt = handling.lift > 0.0;
+        let pulled = stunt && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -STUNT_LEAN;
+        self.stunt_held = if pulled { self.stunt_held + dt } else { 0.0 };
+        let stoppie_from = if stunt { STOPPIE_LONG_SPEED } else { STOPPIE_MIN_SPEED };
+        let stoppie_brake_force = if brake >= STOPPIE_HARD_BRAKE && input.speed > stoppie_from
         {
             TOTAL_MASS * brake * FRONT_BRAKE_SHARE * (BRAKE_DECEL / UNITS_PER_M)
         } else {
@@ -3544,7 +3666,11 @@ impl Suspension {
         let weight_back = shift <= -WHEELIE_LIFT_WEIGHT_BACK;
         let lift_allowed = drive_force > 0.0
             && v < top
-            && (input.clutch_pop || (gas >= WHEELIE_HARD_THROTTLE && weight_back));
+            && if stunt {
+                self.stunt_held >= STUNT_HOLD || (input.clutch_pop && weight_back)
+            } else {
+                input.clutch_pop || (gas >= WHEELIE_HARD_THROTTLE && weight_back)
+            };
 
         // Ease off the lifting moment as the rider approaches a sustainable angle.
         // Leave stronger restoring moments from gravity or opposite lean intact.
@@ -3557,19 +3683,23 @@ impl Suspension {
             self.pitch_mode = PitchMode::Grounded;
             self.peak_rel_pitch = 0.0;
             self.nod = None;
-            let pitch_accel = -shift * AIR_PITCH_ACCEL * self.feel.air_pitch
-                + gas * AIR_GYRO_GAS_ACCEL
-                - brake * AIR_GYRO_BRAKE_ACCEL;
-            let damping = if shift.abs() < AIR_PITCH_RELEASE_DEADZONE {
+            let share = handling.air;
+            let released = shift.abs() < AIR_PITCH_RELEASE_DEADZONE;
+            // A mod's own air handling: the throttle alone turns nothing, and a spin keeps going.
+            let throttle = if share > 0.0 && released { 0.0 } else { gas };
+            let pitch_accel = (-shift * AIR_PITCH_ACCEL * self.feel.air_pitch
+                + throttle * AIR_GYRO_GAS_ACCEL
+                - brake * AIR_GYRO_BRAKE_ACCEL)
+                * if share > 0.0 { share } else { 1.0 };
+            let damping = if released && share <= 0.0 {
                 AIR_PITCH_RELEASE_DAMPING
             } else {
                 AIR_PITCH_DAMPING
             };
+            let most = AIR_MAX_PITCH_RATE * if share > 0.0 { share } else { 1.0 };
             for _ in 0..steps {
                 self.pitch_rate = (self.pitch_rate + pitch_accel * h) * (-damping * h).exp();
-                self.pitch_rate = self
-                    .pitch_rate
-                    .clamp(-AIR_MAX_PITCH_RATE, AIR_MAX_PITCH_RATE);
+                self.pitch_rate = self.pitch_rate.clamp(-most, most);
                 self.pitch += self.pitch_rate * h;
             }
         } else {
@@ -3578,11 +3708,19 @@ impl Suspension {
                 match self.pitch_mode {
                     PitchMode::Grounded => {
                         let tw = if road[1].is_some() && lift_allowed {
-                            wheelie_torque(self.pitch)
+                            if stunt {
+                                self.pitch = self.pitch.max(self.grade);
+                                self.pitch_rate = self.pitch_rate.max(0.0);
+                                1.0
+                            } else {
+                                wheelie_torque(self.pitch)
+                            }
                         } else {
                             -1.0
                         };
-                        let ts = if road[0].is_some() && stoppie_brake_force > 0.0 {
+                        // A landing's nose settles before the brake may hold the rear up.
+                        let settling = stunt && self.nod.is_some();
+                        let ts = if road[0].is_some() && stoppie_brake_force > 0.0 && !settling {
                             stoppie_torque_theta(-self.pitch)
                         } else {
                             -1.0
@@ -3630,7 +3768,12 @@ impl Suspension {
                         let tw = wheelie_torque(self.pitch);
                         let mut alpha = (tw / i_rear) - PITCH_DAMPING * self.pitch_rate;
                         let lift = self.rel_pitch();
-                        if weight_back && drive_force > 0.0 && gas >= WHEELIE_HARD_THROTTLE {
+                        if stunt {
+                            let power = drive_force > 0.0 && gas >= WHEELIE_FEATHER_THROTTLE;
+                            let balance = self.wheelie_balance(0.0);
+                            let want = handling.wheelie_rate(power, -shift, lift, balance);
+                            alpha = STUNT_RESPONSE * (want - self.pitch_rate);
+                        } else if weight_back && drive_force > 0.0 && gas >= WHEELIE_HARD_THROTTLE {
                             alpha = alpha.min(hold(lift, self.pitch_rate));
                         } else if v >= 0.75 * top
                             && gas >= WHEELIE_HARD_THROTTLE
@@ -3681,7 +3824,12 @@ impl Suspension {
                     PitchMode::Stoppie => {
                         let ts = stoppie_torque_theta(-self.pitch);
                         let mut alpha = -(ts / i_front) - PITCH_DAMPING * self.pitch_rate;
-                        if shift > 0.0 && stoppie_brake_force > 0.0 {
+                        if stunt && stoppie_brake_force > 0.0 {
+                            // The rear comes well up and stays: the brake alone never tips it over.
+                            let most = STOPPIE_MOST + shift.max(0.0) * STOPPIE_MOST_FORWARD;
+                            let held = 36.0 * (most + self.rel_pitch()) + 12.0 * self.pitch_rate;
+                            alpha = alpha.max(-held);
+                        } else if shift > 0.0 && stoppie_brake_force > 0.0 {
                             alpha = alpha.max(-hold(-self.rel_pitch(), -self.pitch_rate));
                         }
                         self.pitch_rate += alpha * h;
@@ -4320,28 +4468,29 @@ fn constrain(
     bike: Option<u32>,
     slip: &mut f32,
 ) -> Sweep {
-    constrain_with_pillion(phys, from, pos, yaw, speed, [bike, None], slip)
+    constrain_with_pillion(phys, from, pos, yaw, speed, ([bike, None], STEP_HEIGHT), slip)
 }
 
 /// Sweep the bike from `from` (the previous tick's `(position, yaw)`) to `pos`/`yaw`.
-/// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep.
+/// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep, and the height its
+/// box starts above the wheels.
 fn constrain_with_pillion(
     phys: &mut PhysState,
     (start, old): (Vec3, f32),
     pos: &mut Vec3,
     yaw: &mut f32,
     speed: &mut f32,
-    [bike, pillion]: [Option<u32>; 2],
+    ([bike, pillion], clearance): ([Option<u32>; 2], f32),
     slip: &mut f32,
 ) -> Sweep {
     // Leave the step clearance out of the sweep only. The parked box reaches the floor.
     let [length, width, half_height] = HALF;
-    let height = half_height - STEP_HEIGHT * 0.5;
+    let height = half_height - clearance * 0.5;
     let shape = fnv_collide::Shape::Box {
         half_extents: [length, width, height],
     };
     let pose = |at: Vec3, angle| fnv_collide::Iso {
-        translation: (at + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
+        translation: (at + Vec3::Z * (clearance + height)).to_array(),
         rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
     };
     // Uphill terrain overlap can return a horizontal wall normal.
@@ -5587,6 +5736,7 @@ fn drive(
         .as_ref()
         .and_then(|m| ride.pillion.get(&m.root).copied());
     let (lean_limits, landing_rebound) = (ride.lean_limits, ride.landing_rebound);
+    let handling = ride.handling;
     let mod_rider = ride.rider_style.is_some();
     if seat.hold.is_none() || seat.on.is_some() {
         return;
@@ -5606,6 +5756,7 @@ fn drive(
             .and_then(|b| b.ride_feel(handle_tokens.get(m.root).ok()?.0))
             .unwrap_or_default();
         m.suspension.feel = feel;
+        m.suspension.handling = handling;
         if m.bounce_left > 0.0 {
             m.bounce_left -= dt;
             m.suspension.feel.damping *= 1.0 - m.bounce;
@@ -5630,6 +5781,12 @@ fn drive(
             m.air_start_pitch = m.suspension.pitch;
             m.air_flips = 0;
             m.stunt_log_timer = 1.0;
+            if handling.air > 0.0 {
+                m.suspension.pitch_rate = m
+                    .suspension
+                    .pitch_rate
+                    .clamp(-AIR_ENTRY_PITCH_RATE, AIR_ENTRY_PITCH_RATE);
+            }
         }
         let limits = ride_limits(m.root, bridge.as_deref(), &handle_tokens);
         let previous_speed = m.speed;
@@ -5658,7 +5815,18 @@ fn drive(
             } else {
                 air_steer_from_stick(controls.steer, controls.weight_shift)
             };
-            step_air_angles(&mut m.yaw, &mut m.air_yaw_rate, &mut m.bank, air_steer, dt);
+            let share = if handling.air > 0.0 { handling.air } else { 1.0 };
+            step_air_angles(&mut m.yaw, &mut m.air_yaw_rate, &mut m.bank, air_steer * share, dt);
+            if handling.air > 0.0 {
+                let roll = AIR_MAX_ROLL_RATE * share;
+                let turn = AIR_MAX_YAW_RATE * share;
+                m.bank.velocity = m.bank.velocity.clamp(-roll, roll);
+                m.air_yaw_rate = m.air_yaw_rate.clamp(-turn, turn);
+                let lean = wrap_angle(m.bank.angle);
+                if air_steer == 0.0 && lean.abs() < 60_f32.to_radians() {
+                    m.bank.angle = lean * (-AIR_LEVEL_RATE * dt).exp();
+                }
+            }
             let heading = *m.flight_yaw.get_or_insert(old);
             m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
         } else {
@@ -5671,6 +5839,7 @@ fn drive(
                 drive_controls.gas = 0.0;
             }
             m.bank.limits = lean_limits;
+            m.bank.handling = handling;
             m.bank.integrate_scaled(
                 gravity,
                 &mut m.pos,
@@ -5726,13 +5895,15 @@ fn drive(
                 m.slip = 0.0;
             }
             let incoming = m.speed.abs();
+            let landing = was_airborne || m.bounce_left > 0.3;
+            let clearance = if landing { LANDING_CLEARANCE } else { STEP_HEIGHT };
             m.sweep = constrain_with_pillion(
                 p,
                 (start, old),
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                [bike, pillion_occ],
+                ([bike, pillion_occ], clearance),
                 &mut m.slip,
             );
             // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
@@ -5914,6 +6085,7 @@ fn drive(
                     road_normal,
                 );
                 air_landing_crash = match limits {
+                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land),
                     Some(t) => tuned_landing(&air_landing, fall_speed, t),
                     None => landing_throws_rider(&air_landing, fall_speed),
                 };
@@ -5964,6 +6136,14 @@ fn drive(
                 m.motion.land(-kick);
             }
             let flip = match limits {
+                // Only the ground throws the rider; the landing check owns the touchdown.
+                _ if handling.fall > 0.0 => {
+                    let lift = m.suspension.rel_pitch();
+                    let over = lift.abs().max(m.pose.lean.abs()) >= handling.fall;
+                    (over && !landed_from_air && !m.suspension.airborne()).then_some(
+                        if lift < 0.0 { FlipKind::Stoppie } else { FlipKind::Wheelie },
+                    )
+                }
                 Some(t) => tuned_flip(m.suspension.pitch, m.pose.lean, t),
                 // The air landing check above owns the touchdown frame.
                 None => pitch_outcome.flip.filter(|_| !landed_from_air),
@@ -11275,6 +11455,153 @@ mod tests {
             peak = peak.max(motion.pitch(0.0, 1.0 / 120.0).abs());
         }
         assert!(peak <= 0.7_f32.to_radians(), "kick={}", peak.to_degrees());
+    }
+
+    /// A mod's `SetRideHandling 0.42 0.8 1070 80 55 0.7 60`.
+    fn handling() -> RideHandling {
+        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0])
+    }
+
+    /// Ticks a handled bike on flat road, returning whether the rider was thrown.
+    fn handled_ride(s: &mut Suspension, z: &mut f32, input: PitchInput, ticks: usize) -> bool {
+        let mut thrown = false;
+        for _ in 0..ticks {
+            let out = s.step_with_pitch(z, [Some(0.0); 2], input, 686.0, 1.0 / 60.0);
+            thrown |= out.flip.is_some();
+        }
+        thrown
+    }
+
+    #[test]
+    fn under_handling_a_wheelie_is_asked_for_held_and_rises_slowly() {
+        let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+        let mut z = 0.0;
+        let input = |gas, weight_shift, clutch_pop| PitchInput {
+            gas,
+            weight_shift,
+            clutch_pop,
+            speed: 200.0,
+            top_speed: MAX_SPEED,
+            ..default()
+        };
+        // A brake let go and the throttle opened, stick at rest: both wheels stay down.
+        handled_ride(&mut s, &mut z, input(1.0, 0.0, true), 90);
+        assert!(!s.is_wheelie());
+        handled_ride(&mut s, &mut z, input(1.0, -1.0, false), 12);
+        assert!(!s.is_wheelie(), "not held long enough");
+        handled_ride(&mut s, &mut z, input(1.0, -1.0, false), 50);
+        let up = s.rel_pitch().to_degrees();
+        assert!(s.is_wheelie() && (10.0..50.0).contains(&up), "{up}");
+        assert!(s.pitch_rate <= 56_f32.to_radians(), "{}", s.pitch_rate);
+        // Part way back holds it.
+        assert!(!handled_ride(&mut s, &mut z, input(1.0, -0.5, false), 120));
+        let held = s.rel_pitch().to_degrees();
+        assert!(s.is_wheelie() && (5.0..55.0).contains(&held), "{held}");
+        // Held right back far too long, the rider goes off the back.
+        assert!(handled_ride(&mut s, &mut z, input(1.0, -1.0, false), 240));
+    }
+
+    #[test]
+    fn under_handling_the_brake_alone_never_tips_the_bike_over() {
+        for (stick, least, most) in [(0.0_f32, 25.0, 52.0), (1.0, 40.0, 72.0)] {
+            let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+            let (mut z, mut deepest) = (0.0, 0.0_f32);
+            for _ in 0..120 {
+                let input = PitchInput {
+                    brake: 1.0,
+                    weight_shift: stick,
+                    speed: 1900.0,
+                    top_speed: DEFAULT_TOP_SPEED,
+                    ..default()
+                };
+                assert!(!handled_ride(&mut s, &mut z, input, 1));
+                deepest = deepest.max(-s.rel_pitch().to_degrees());
+            }
+            assert!((least..most).contains(&deepest), "stick {stick}: {deepest}");
+        }
+    }
+
+    #[test]
+    fn under_handling_the_air_keeps_its_spin_and_still_turns_a_flip() {
+        let airborne = |pitch_rate| Suspension { pitch_rate, handling: handling(), ..default() };
+        let step = |s: &mut Suspension, gas, weight_shift, ticks| {
+            let mut z = 500.0;
+            for _ in 0..ticks {
+                let input = PitchInput { gas, weight_shift, top_speed: MAX_SPEED, ..default() };
+                let _ = s.step_with_pitch(&mut z, [None; 2], input, 686.0, 1.0 / 60.0);
+            }
+        };
+        let mut s = airborne(0.0);
+        step(&mut s, 1.0, 0.0, 60);
+        assert_eq!(s.pitch, 0.0, "the throttle alone turns nothing");
+        let mut s = airborne(1.0);
+        step(&mut s, 0.0, 0.0, 30);
+        assert!(s.pitch_rate > 0.6, "{}", s.pitch_rate);
+        let mut s = airborne(0.0);
+        step(&mut s, 0.0, -1.0, 108);
+        assert!(s.pitch >= std::f32::consts::TAU, "{}", s.pitch.to_degrees());
+        assert!(s.pitch_rate <= 253_f32.to_radians());
+    }
+
+    #[test]
+    fn under_handling_a_landing_holds_up_to_its_angle() {
+        let landing = |degrees: f32| AirLanding {
+            clean: false,
+            wheels_first: true,
+            pitch_err: degrees.to_radians(),
+            lean_err: 0.0,
+            yaw_err: 0.0,
+        };
+        assert!(!handled_landing(&landing(50.0), handling().land));
+        assert!(handled_landing(&landing(79.0), handling().land));
+    }
+
+    #[test]
+    fn under_handling_lean_follows_speed_and_the_launch_is_calmer() {
+        let lean = |v: f32| {
+            let rate = handling().turn_rate(turn_rate(v, DEFAULT_TOP_SPEED), v, 686.0);
+            (v * rate / 686.0).atan().to_degrees()
+        };
+        assert!(lean(97.0) < 6.0, "walking: {}", lean(97.0));
+        assert!((17.0..23.0).contains(&lean(486.0)), "25 km/h: {}", lean(486.0));
+        assert!((35.0..40.0).contains(&lean(1400.0)), "72 km/h: {}", lean(1400.0));
+
+        let mut bank = Bank { handling: handling(), ..default() };
+        let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
+        let gas = RideControls { gas: 1.0, ..default() };
+        let dt = 1.0 / 60.0;
+        for tick in 1..=252 {
+            let step = RideStep::new(gas, false, false, DEFAULT_TOP_SPEED, dt);
+            bank.integrate_scaled(686.0, &mut pos, &mut yaw, &mut speed, step);
+            if tick == 60 {
+                assert!((500.0..650.0).contains(&speed), "{speed}");
+            }
+        }
+        assert!(speed > 0.93 * DEFAULT_TOP_SPEED, "{speed}");
+    }
+
+    #[test]
+    fn a_landing_bike_rolls_over_an_edge_but_not_through_a_wall() {
+        for (half_height, clearance, blocked) in [
+            (20.0, STEP_HEIGHT, true),
+            (20.0, LANDING_CLEARANCE, false),
+            (60.0, LANDING_CLEARANCE, true),
+        ] {
+            let mut phys = PhysState::default();
+            let centre = [102.0, 0.0, half_height];
+            assert!(phys.world.add_static_box(503, centre, [2.0, 100.0, half_height]));
+            let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+            let sweep = constrain_with_pillion(
+                &mut phys,
+                (Vec3::ZERO, 0.0),
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                ([None, None], clearance),
+                &mut 0.0,
+            );
+            assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{half_height} {clearance}: {sweep:?}");
+        }
     }
 
     #[test]
