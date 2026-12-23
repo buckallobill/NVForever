@@ -114,6 +114,8 @@ pub(super) struct Frame {
     exits: HashMap<Seat, Arc<Vec<SeatExit>>>,
     /// How often a mod has put a seat somewhere else.
     moves: HashMap<Seat, u32>,
+    /// Seats somebody was just thrown from, and how long ago.
+    pub(super) flung: HashMap<Seat, f32>,
     pub(super) cancel: BTreeMap<u8, (u32, u8)>,
 }
 
@@ -346,6 +348,14 @@ const SHUT_AFTER: f32 = 0.4;
 // swing through the body.
 const DOOR_CLEAR: f32 = 1.2 * UNITS_PER_M;
 
+// Someone thrown out: their door flies open this fast, stays that long, then shuts as usual.
+const FLUNG_IN: f32 = 0.12;
+const FLUNG_FOR: f32 = 0.7;
+
+fn flung_open(age: f32) -> f32 {
+    smoothstep01((age / FLUNG_IN).clamp(0.0, 1.0)) * shutting(1.0 - (age - FLUNG_FOR) / SHUT_AFTER)
+}
+
 fn in_doorway(v: Vehicle, outside: Vec3, body: Vec3) -> bool {
     let d = body - (v.origin + v.frame * outside);
     let up = v.frame * Vec3::Z;
@@ -507,6 +517,7 @@ pub(crate) fn draw(
     ragdolled: Query<(), With<crate::ragdoll::Corpse>>,
 ) {
     let cancelled = std::mem::take(&mut state.motion.cancel);
+    let mut flung = std::mem::take(&mut state.motion.flung);
     if profiles.is_empty() && state.motion.keyed.is_empty() && state.motion.exits.is_empty() {
         history.riders.clear();
         history.panels.clear();
@@ -699,6 +710,16 @@ pub(crate) fn draw(
         slot.1 = slot.1.max(*amount);
         true
     });
+    flung.retain(|&seat, age| {
+        *age += time.delta_secs();
+        let door = state.motion.exits.get(&seat).and_then(|e| e.first()?.door).map_or(seat, |d| (seat.0, usize::from(d)));
+        if let Some((r, e)) = lookup(door, false).and_then(|(_, r)| Some((r, r.panel?))) {
+            let slot = panels.entry(e).or_insert((r.open, 0.0));
+            slot.1 = slot.1.max(flung_open(*age));
+        }
+        *age < FLUNG_FOR + SHUT_AFTER
+    });
+    state.motion.flung = flung;
     history.panels.clear();
     for (entity, (open, amount)) in panels {
         if let Ok(mut t) = transforms.get_mut(entity) {
@@ -827,6 +848,14 @@ mod tests {
         assert!(!t.elsewhere());
         t.out = None;
         assert!(!t.elsewhere(), "a seat with no exits of its own keeps its way out");
+    }
+
+    #[test]
+    fn a_door_flung_open_shuts_again() {
+        assert_eq!(flung_open(0.0), 0.0);
+        assert_eq!(flung_open(FLUNG_IN), 1.0);
+        assert_eq!(flung_open(FLUNG_FOR), 1.0);
+        assert_eq!(flung_open(FLUNG_FOR + SHUT_AFTER), 0.0);
     }
 
     #[test]

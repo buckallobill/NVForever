@@ -156,9 +156,23 @@ const STALE_POSE: f32 = 140.0;
 /// its bike's collision shapes before the first physics step [design].
 pub const CRASH_CLEAR_MARGIN: f32 = 0.02;
 
+/// How a body leaves a vehicle's seat (`vehicle_passengers::throws`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Thrown {
+    /// The vehicle's physics id: the ragdoll starts clear of it, moved along `out`.
+    pub vehicle: u32,
+    pub out: [f32; 3],
+    /// World axis times radians a second.
+    pub spin: [f32; 3],
+    /// Seconds it still waits for its ragdoll.
+    pub left: f32,
+}
+
 /// The ragdoll data of skeletons, where corpses rest, and counts for the exit report.
 #[derive(Resource, Default)]
 pub struct Ragdolls {
+    /// Bodies about to be thrown out of a vehicle, by reference.
+    pub(crate) thrown: HashMap<u32, Thrown>,
     /// By skeleton path; `None` for a skeleton without a usable ragdoll.
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     /// Ragdoll Templates by path under `meshes\`; `None` for a path the data lacks.
@@ -734,8 +748,10 @@ fn start(
             info!("ragdoll: actor {:08X} starts awake from the pose its reference stores, to settle: a skeleton the stored poses' reading was not checked on", rig.reference);
         }
         let velocity = std::mem::take(&mut c.velocity);
-        let rigid = c.rigid.take();
-        let clear_ref = c.clear_ref.take();
+        let thrown = ragdolls.thrown.remove(&rig.reference);
+        let hips = [nodes[0].translation[0], nodes[0].translation[1], nodes[0].translation[2] - z_shift];
+        let rigid = c.rigid.take().or(thrown.map(|t| (hips, t.spin)));
+        let clear_ref = c.clear_ref.take().or(thrown.map(|t| (t.vehicle, t.out)));
         let start = RagdollStart { form_id: rig.reference, ragdoll: &c.data, scale, nodes: &nodes, velocity, parts: &parts, asleep };
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the

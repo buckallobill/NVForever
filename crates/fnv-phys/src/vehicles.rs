@@ -1103,6 +1103,11 @@ impl PhysWorld {
         true
     }
 
+    /// The reference colliders marked as part of this vehicle.
+    pub fn vehicle_own_refs(&self, vehicle_id: u32) -> impl Iterator<Item = u32> + '_ {
+        self.vehicles.get(&vehicle_id).into_iter().flat_map(|v| v.own_refs.iter().copied())
+    }
+
     pub fn set_vehicle_occupants(&mut self, vehicle_id: u32, occupants: impl IntoIterator<Item = u32>) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
@@ -4783,6 +4788,50 @@ mod tests {
         assert!(anchors[0][1] > 0.0 && anchors[1][1] < 0.0);
         assert!(w.set_vehicle_proxy_pose(id, pos, [0.0, 0.0, 0.0, 1.0]));
         assert!(w.driven_vehicle_anchors().is_empty());
+    }
+
+    #[test]
+    fn a_body_in_a_seat_is_moved_out_of_the_cars_side() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        let mut w = PhysWorld::new(crate::PhysParams::default());
+        let (car, half) = (77, highwayman_spec([0.0; 3]).half_extents);
+        w.add_vehicle(car, highwayman_spec([0.0, 0.0, 200.0])).expect("car");
+        assert!(w.set_vehicle_own_refs(car, [5, 6]));
+        assert_eq!(w.vehicle_own_refs(car).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(w.vehicle_own_refs(1).count(), 0);
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: crate::layers::BIPED,
+                mass: 15.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 7.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let ragdoll = std::sync::Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        // The middle of the shell, which stands over the wheels.
+        let seat = Iso { translation: [-20.0, 0.0, 249.0], ..Iso::IDENTITY };
+        w.add_ragdoll(&crate::ragdoll::RagdollStart {
+            form_id: 0x14, ragdoll: &ragdoll, scale: 1.0, nodes: &[seat], velocity: [0.0; 3], parts: &[], asleep: false,
+        });
+        let by = w.push_ragdoll_out_of_ref(0x14, car, [-1.0, 0.0, 0.0], 0.02).expect("it was inside");
+        assert!(by[1].abs() < 0.01 && by[2].abs() < 0.01, "{by:?}");
+        assert!(-20.0 + by[0] <= -half[0] - 7.0, "{by:?} from a car {half:?}");
+        assert_eq!(w.push_ragdoll_out_of_ref(0x14, car, [-1.0, 0.0, 0.0], 0.0), None);
     }
 
     fn pickup_spec(position: [f32; 3], rotation: [f32; 4]) -> VehicleSpawnSpec {

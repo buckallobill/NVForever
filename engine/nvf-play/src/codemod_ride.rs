@@ -606,7 +606,7 @@ pub struct RideCrash {
     pub root: Entity,
     pub pivot: [f32; 3],
     pub angvel: [f32; 3],
-    /// Physics reference ID of the bike chassis to spawn clear of.
+    /// Physics reference or vehicle ID of the chassis to spawn clear of.
     pub chassis: Option<u32>,
     /// Unit forward/up direction (game space) for initial overlap push-out.
     pub push_dir: [f32; 3],
@@ -662,6 +662,8 @@ struct Mount {
     view_bridge: Option<crate::codemod_p2d::Phase2dBridge>,
     bank: Bank,
     slip: f32,
+    slide: Slide,
+    burnout: Burnout,
     throttle_cut: f32,
     contact: Option<fnv_phys::Owner>,
     sweep: Sweep,
@@ -762,6 +764,7 @@ struct RemoteBike {
     speed: f32,
     steering: f32,
     slip: f32,
+    burnout: Burnout,
     bank: Bank,
     stop: Stop,
     /// The lean it is drawn at, radians.
@@ -1386,7 +1389,7 @@ impl CrashCamera {
 
 impl RideToggle {
     /// What `SetRideHandling` asked for, taken for every ridden bike until asked again.
-    pub fn set_handling(&mut self, asked: [f32; 7]) {
+    pub fn set_handling(&mut self, asked: [f32; 10]) {
         let handling = RideHandling::from_script(asked);
         if handling != self.handling {
             info!("mod ride: handling {asked:?}");
@@ -1896,6 +1899,11 @@ impl RideToggle {
             .and_then(|m| m.surface.as_ref())
     }
 
+    /// The player was thrown from another vehicle: the knockdown just started falls as after a crash.
+    pub fn throw_rider(&mut self, crash: RideCrash) {
+        self.pending_crash = Some(crash);
+    }
+
     pub fn take_crash(&mut self) -> Option<RideCrash> {
         self.pending_crash.take()
     }
@@ -2334,8 +2342,10 @@ fn sync_ride_state(
 }
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
+    let burns = ride.handling.burn > 0.0;
     if ride.coop_guest && ride.local_pillion.is_some() {
-        ride.guest_controls = RideControls::read(&input);
+        let controls = RideControls::read(&input);
+        ride.guest_controls = if burns { controls.with_both_pedals(&input) } else { controls };
     }
     let own_keys = ride.handling.lift > 0.0;
     let Some(m) = ride.mounted.as_mut() else {
@@ -2348,7 +2358,8 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     seat.game = true;
     let controls = RideControls::read(&input);
     let airborne = m.suspension.airborne();
-    m.controls = if own_keys { controls.with_own_keys(&input, airborne) } else { controls };
+    let controls = if own_keys { controls.with_own_keys(&input, airborne) } else { controls };
+    m.controls = if burns { controls.with_both_pedals(&input) } else { controls };
 }
 
 fn control_analog(input: &ControlInput, c: Control) -> f32 {
@@ -2437,6 +2448,20 @@ impl RideControls {
             weight_shift: forward.clamp(-1.0, 1.0),
             handbrake,
         }
+    }
+
+    /// With a burnout to be had, W and S held together are both pedals; on the movement axis the
+    /// two keys cancel. A controller's triggers already give both.
+    fn with_both_pedals(mut self, input: &ControlInput) -> Self {
+        if !input.ride_held_by_mod()
+            && !input.controller()
+            && input.digital_movement_for_mods(Control::Forward)
+            && input.digital_movement_for_mods(Control::Back)
+        {
+            self.gas = 1.0;
+            self.brake = 1.0;
+        }
+        self
     }
 
     /// Under a mod's own handling W and S are throttle and brake only on the ground, so that keys
@@ -2618,6 +2643,8 @@ fn step_air_angles(yaw: &mut f32, yaw_rate: &mut f32, bank: &mut Bank, steer: f3
 struct AirLanding {
     clean: bool,
     wheels_first: bool,
+    /// The front is the end that is high.
+    nose_up: bool,
     pitch_err: f32,
     lean_err: f32,
     yaw_err: f32,
@@ -2647,6 +2674,7 @@ fn evaluate_air_landing(
     } else {
         0.0
     };
+    let nose_up = n_fwd > 0.0;
     let clean = wheels_first
         && pitch_err <= AIR_LAND_MAX_PITCH
         && lean_err <= AIR_LAND_MAX_LEAN
@@ -2676,10 +2704,11 @@ fn tuned_landing(landing: &AirLanding, fall: f32, t: CrashTolerance) -> bool {
 }
 
 /// A touchdown under `SetRideHandling`: wheels down within `most` radians of the ground holds,
-/// however far the fall.
-fn handled_landing(landing: &AirLanding, most: f32) -> bool {
+/// however far the fall. Coming down on the rear wheel with the front high is only setting the front
+/// down, and holds up to `up`, the angle a wheelie may reach.
+fn handled_landing(landing: &AirLanding, most: f32, up: f32) -> bool {
     !landing.wheels_first
-        || landing.pitch_err > most
+        || landing.pitch_err > if landing.nose_up { most.max(up) } else { most }
         || landing.lean_err > most
         || landing.yaw_err > most + 10_f32.to_radians()
 }
@@ -2737,6 +2766,115 @@ struct RideHandling {
     air: f32,
     /// Radians off the ground a touchdown survives.
     land: f32,
+    /// Seconds the rear takes to let go under the handbrake; 0 lets go at once.
+    slide: f32,
+    /// Seconds it takes to grip again, with `slide` above 0.
+    regrip: f32,
+    /// Radians a second the rear swings round in a burnout; 0 has no burnout.
+    burn: f32,
+}
+
+/// The speed below which gas and brake held together spin the rear wheel instead of braking.
+const BURN_BELOW: f32 = 680.0;
+/// How fast the bike comes to a stand as the burnout digs in, units a second each second.
+const BURN_STOP: f32 = 900.0;
+/// How fast the swing takes up what is steered for, radians a second each second.
+const BURN_RAMP: f32 = 8.0;
+/// How fast the spinning rear tyre runs, units a second.
+const BURN_SPIN: f32 = 1400.0;
+/// How far down a pedal counts as held.
+const BURN_PEDAL: f32 = 0.25;
+
+/// A burnout: the front brake holds its wheel, the rear one spins and, steered, swings round it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Burnout {
+    on: bool,
+    /// Radians a second it is swinging round now.
+    turn: f32,
+}
+
+impl Burnout {
+    fn both_pedals(controls: RideControls) -> bool {
+        controls.gas > BURN_PEDAL && controls.brake > BURN_PEDAL && !controls.handbrake
+    }
+
+    /// Whether it burns this step. Both pedals held at little speed start it, and it lasts while
+    /// both stay held. Faster than that the brake alone works: the gas is taken off `controls`.
+    fn held(&mut self, rate: f32, controls: &mut RideControls, speed: f32, grounded: bool) -> bool {
+        let both = rate > 0.0 && grounded && Self::both_pedals(*controls);
+        self.on = both && speed >= 0.0 && (self.on || speed < BURN_BELOW);
+        if !self.on {
+            self.turn = 0.0;
+            if both {
+                controls.gas = 0.0;
+            }
+        }
+        self.on
+    }
+
+    /// One step: the speed dies and the bike turns about its front contact, `half` units ahead.
+    fn step(&mut self, rate: f32, steer: f32, at: (&mut Vec3, &mut f32, &mut f32), half: f32, dt: f32) {
+        let (pos, yaw, speed) = at;
+        *speed = (*speed - BURN_STOP * dt).max(0.0);
+        let want = steer.clamp(-1.0, 1.0) * rate;
+        let before = self.turn;
+        self.turn += (want - self.turn).clamp(-BURN_RAMP * dt, BURN_RAMP * dt);
+        let front = *pos + Vec3::new(yaw.cos(), yaw.sin(), 0.0) * half;
+        // The middle of the step, so a slow frame swings as far as a quick one.
+        *yaw += 0.5 * (before + self.turn) * dt;
+        let ahead = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+        *pos = front - ahead * half + ahead * (*speed * dt);
+    }
+}
+
+/// The rear wheel under a handbrake that takes hold over time: how far it has locked, 0..1, and swung
+/// out to the side steered for, -1..1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Slide {
+    lock: f32,
+    swing: f32,
+}
+
+/// The speed from which the slide builds quicker, how much more speed until it is quickest, and the
+/// share of its time that takes off.
+const SLIDE_QUICK_FROM: f32 = 320.0;
+const SLIDE_QUICK_SPAN: f32 = 800.0;
+const SLIDE_QUICKER: f32 = 0.25;
+/// Below the first speed a building slide hardly turns the bike; the second more has all of it.
+const SLIDE_SLOW: f32 = 100.0;
+const SLIDE_SLOW_SPAN: f32 = 220.0;
+
+fn ease_in_out(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// `now` moved toward `want`: away from 0 over `out` seconds, back toward it over `back`.
+fn slide_toward(now: f32, want: f32, out: f32, back: f32, dt: f32) -> f32 {
+    let leaving = now != 0.0 && (now * want <= 0.0 || want.abs() < now.abs());
+    let (goal, seconds) = if leaving {
+        (if now * want > 0.0 { want } else { 0.0 }, back)
+    } else {
+        (want, out)
+    };
+    if seconds <= 0.0 {
+        return goal;
+    }
+    now + (goal - now).clamp(-dt / seconds, dt / seconds)
+}
+
+impl Slide {
+    /// Moves on by `dt` and gives how locked and how far swung out the rear is over that time.
+    fn step(&mut self, held: bool, steer: f32, speed: f32, handling: RideHandling, dt: f32) -> (f32, f32) {
+        let before = *self;
+        let quick = ((speed - SLIDE_QUICK_FROM) / SLIDE_QUICK_SPAN).clamp(0.0, 1.0);
+        let out = handling.slide * (1.0 - SLIDE_QUICKER * quick);
+        let (lock, swing) = if held { (1.0, steer) } else { (0.0, 0.0) };
+        self.lock = slide_toward(self.lock, lock, out, handling.regrip, dt);
+        self.swing = slide_toward(self.swing, swing, out, handling.regrip, dt);
+        // The middle of the step, so a slow frame slides as far as a quick one.
+        let swung = 0.5 * (before.swing + self.swing);
+        (ease_in_out(0.5 * (before.lock + self.lock)), ease_in_out(swung.abs()).copysign(swung))
+    }
 }
 
 /// How long the stick is held back at full throttle before a wheel lifts, and how far back that is.
@@ -2759,7 +2897,7 @@ const AIR_LEVEL_RATE: f32 = 2.0;
 
 impl RideHandling {
     /// The script's numbers: angles in degrees.
-    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land]: [f32; 7]) -> Self {
+    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land, slide, regrip, burn]: [f32; 10]) -> Self {
         Self {
             accel,
             turn_g,
@@ -2768,6 +2906,9 @@ impl RideHandling {
             lift: lift.to_radians(),
             air,
             land: land.to_radians(),
+            slide,
+            regrip,
+            burn,
         }
     }
 
@@ -2866,6 +3007,13 @@ impl Bank {
             eased.left = self.angle;
         }
         direct + blend * (g * self.angle.tan() / v.max(1.0) - direct)
+    }
+
+    /// Brings the bike upright, for a burnout on the spot.
+    fn stand_up(&mut self, dt: f32) {
+        self.aim = 0.0;
+        self.velocity = 0.0;
+        self.angle *= (-10.0 * dt).exp();
     }
 
     /// `target` held to the lean limits, `dt` being real seconds. Starts again from the lean as it is whenever
@@ -3049,7 +3197,7 @@ fn step_parked(
     // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, lean_limits, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, lean_limits, handling, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         if *local_pillion == Some(root) {
@@ -3072,15 +3220,23 @@ fn step_parked(
             let limit = vehicles.as_deref().and_then(|b| {
                 b.bound_ride_key(tokens.get(root).ok()?.0).map(|key| b.ride_power(&key))
             }).unwrap_or(1.0);
-            let c = r.controls.limited(r.speed, limit);
+            let mut c = r.controls.limited(r.speed, limit);
             let stop = c.handbrake || r.age > 0.4;
             let before = r.speed;
-            r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
-                if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
-            if stop && r.speed < 0.0 { r.speed = 0.0; }
+            let grounded = !suspension.airborne() && !stop;
+            let burning = r.burnout.held(handling.burn, &mut c, r.speed, grounded);
+            if !burning {
+                r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
+                    if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
+                if stop && r.speed < 0.0 { r.speed = 0.0; }
+            }
             r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
             let half = suspension.half_wheelbase_u();
-            let turn = (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2);
+            let turn = if burning {
+                0.0
+            } else {
+                (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2)
+            };
             let mut heading = yaw + turn * dt;
             if r.bars.is_none() {
                 if let Some((node, rest)) = mesh.steer.and_then(|node| Some((node, *bars.get(node).ok()?))) {
@@ -3109,7 +3265,13 @@ fn step_parked(
                     }
                 }
             }
-            let mut to = pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt;
+            let mut to = if burning {
+                let mut to = pos;
+                r.burnout.step(handling.burn, c.steer, (&mut to, &mut heading, &mut r.speed), half, dt);
+                to
+            } else {
+                pos + Vec3::new(heading.cos(), heading.sin(), 0.0) * r.speed * dt
+            };
             let _ = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, ([bike, pillion.get(&root).copied()], STEP_HEIGHT), &mut r.slip);
             let (road, _, _) = probe_axles_with_normal(&mut phys, to, heading,
@@ -3129,6 +3291,10 @@ fn step_parked(
             tf.translation = space::to_bevy(to.to_array());
             tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
             r.roll(suspension.comp, c.handbrake, dt);
+            if burning {
+                r.wheel_speed = [0.0, BURN_SPIN];
+                r.spin[1] = wheel_angle(r.spin[1], BURN_SPIN * dt);
+            }
             for (i, (node, rest)) in r.wheels.iter().enumerate().filter_map(|(i, w)| Some((i, (*w)?))) {
                 if let Ok(mut wheel) = bars.get_mut(node) {
                     *wheel = wheel_pose(rest, r.spin[i], suspension.comp[i] - suspension.sag(i), tf.scale.y);
@@ -3432,6 +3598,9 @@ struct Suspension {
     handling: RideHandling,
     /// Seconds the stick has been held back at full throttle.
     stunt_held: f32,
+    /// Under a mod's air handling: the stick was already held on the ground, so it turns nothing in
+    /// the air until it has been let go once.
+    carried: bool,
     wheelbase_m: f32,
     vz: f32,
     pitch: f32,
@@ -3457,6 +3626,7 @@ impl Default for Suspension {
             feel: default(),
             handling: default(),
             stunt_held: 0.0,
+            carried: false,
             wheelbase_m: DEFAULT_WHEELBASE_M,
             vz: 0.0,
             pitch: 0.0,
@@ -3676,7 +3846,16 @@ impl Suspension {
         } else {
             self.stoppie_balance(0.0).max(stoppie_bal) + FLIP_MARGIN
         };
-        let shift = input.weight_shift.clamp(-1.0, 1.0);
+        let mut shift = input.weight_shift.clamp(-1.0, 1.0);
+        // A stick held back for a wheelie would spin the bike over as soon as a crest lifts it.
+        let held = shift.abs() >= AIR_PITCH_RELEASE_DEADZONE;
+        if !self.airborne() {
+            self.carried = self.handling.air > 0.0 && held;
+        } else if !held {
+            self.carried = false;
+        } else if self.carried {
+            shift = 0.0;
+        }
 
         let v = input.speed.max(0.0);
         let top = input.top_speed.max(1.0);
@@ -5459,7 +5638,8 @@ fn crash_mounted(
         }
     };
     info!(
-        "mod ride: crash lost={lost:.1} throw=[{:.1},{:.1},{:.1}]",
+        "mod ride: crash lost={lost:.1} speed={:.0} pitch={:.1} lean={:.1} stick={:.2} throw=[{:.1},{:.1},{:.1}]",
+        pre_linvel.length(), m.suspension.pitch.to_degrees(), m.pose.lean.to_degrees(), m.controls.weight_shift,
         kinematics.throw_vel.x, kinematics.throw_vel.y, kinematics.throw_vel.z
     );
     let chassis_id = ride.chassis.get(&m.root).copied();
@@ -5883,6 +6063,8 @@ fn drive(
         }
         let (reversing, clutch_pop) = m.assist.step(m.speed, controls, dt);
         let is_up = m.suspension.is_up();
+        let grounded = !m.suspension.airborne();
+        let burning = m.burnout.held(handling.burn, &mut controls, m.speed, grounded);
         if m.suspension.airborne() {
             // No tyre forces in flight, including drag and braking.
             let (distance, _) = airborne_motion(m.speed, controls, top, dt);
@@ -5908,7 +6090,15 @@ fn drive(
                 }
             }
             let heading = *m.flight_yaw.get_or_insert(old);
+            m.slide = Slide::default();
             m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
+        } else if burning {
+            m.air_elapsed = 0.0;
+            m.flight_yaw = None;
+            m.slip = 0.0;
+            m.slide = Slide::default();
+            m.bank.stand_up(dt);
+            m.burnout.step(handling.burn, controls.steer, (&mut m.pos, &mut m.yaw, &mut m.speed), half_wb_u, dt);
         } else {
             m.air_elapsed = 0.0;
             m.flight_yaw = None;
@@ -5942,15 +6132,26 @@ fn drive(
             }
             // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
             // rear slip angle sliding out smoothly (no low-speed crash).
-            if controls.handbrake && m.speed > 40.0 {
+            let held = controls.handbrake && m.speed > 40.0;
+            let (lock, swing) = if handling.slide > 0.0 {
+                m.slide.step(held, controls.steer, m.speed, handling, dt)
+            } else if held {
+                (1.0, controls.steer)
+            } else {
+                (0.0, 0.0)
+            };
+            if (lock > 0.0 || swing != 0.0) && m.speed > 40.0 {
                 const HANDBRAKE_DECEL: f32 = 520.0;
                 const HANDBRAKE_YAW_KICK: f32 = 1.45;
                 const HANDBRAKE_MAX_SLIP: f32 = 0.34;
-                m.speed = (m.speed - HANDBRAKE_DECEL * dt).max(0.0);
-                let speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
-                let yaw_kick = controls.steer * HANDBRAKE_YAW_KICK * speed_factor;
+                m.speed = (m.speed - HANDBRAKE_DECEL * lock * dt).max(0.0);
+                let mut speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
+                if handling.slide > 0.0 {
+                    speed_factor *= ease_in_out(((m.speed - SLIDE_SLOW) / SLIDE_SLOW_SPAN).clamp(0.0, 1.0));
+                }
+                let yaw_kick = swing * HANDBRAKE_YAW_KICK * speed_factor;
                 m.yaw += yaw_kick * dt;
-                let target_slip = -controls.steer * HANDBRAKE_MAX_SLIP * speed_factor;
+                let target_slip = -swing * HANDBRAKE_MAX_SLIP * speed_factor;
                 m.slip += (target_slip - m.slip) * (8.0 * dt).clamp(0.0, 1.0);
             }
         }
@@ -6097,9 +6298,10 @@ fn drive(
                 &mut m.pos.z,
                 road,
                 PitchInput {
-                    gas: controls.gas,
-                    brake: controls.brake,
-                    weight_shift: controls.weight_shift,
+                    // A burnout lifts neither wheel.
+                    gas: if burning { 0.0 } else { controls.gas },
+                    brake: if burning { 0.0 } else { controls.brake },
+                    weight_shift: if burning { 0.0 } else { controls.weight_shift },
                     speed: previous_speed,
                     top_speed: top,
                     clutch_pop,
@@ -6120,7 +6322,7 @@ fn drive(
                     m.contacts[i] = fnv_codemod::phase2d::RideWheel {
                         grounded: true,
                         point: hit.point,
-                        slip: wheel_slip(m.speed, lateral, locked),
+                        slip: if burning && i == 1 { 1.0 } else { wheel_slip(m.speed, lateral, locked) },
                         surface: p.world.wheel_material(&hit).1.as_str(),
                     };
                 }
@@ -6167,11 +6369,15 @@ fn drive(
                     road_normal,
                 );
                 air_landing_crash = match limits {
-                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land),
+                    _ if handling.land > 0.0 => handled_landing(&air_landing, handling.land, handling.fall),
                     Some(t) => tuned_landing(&air_landing, fall_speed, t),
                     None => landing_throws_rider(&air_landing, fall_speed),
                 };
                 let status = if air_landing_crash { "crash" } else { "clean" };
+                if air_landing_crash {
+                    info!("mod ride: crash cause=landing nose_up={} most_deg={:.0}",
+                        air_landing.nose_up, handling.land.to_degrees());
+                }
                 info!(
                     "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0} yaw_err={:.1}",
                     air_landing.pitch_err.to_degrees(),
@@ -6358,7 +6564,10 @@ fn drive(
                 ON.call_once(|| info!("mod ride: animation on"));
             }
             for i in 0..2 {
-                if i == 1 && controls.handbrake && m.suspension.comp[i] > 0.0 {
+                if burning && m.suspension.comp[i] > 0.0 {
+                    m.wheel_speed[i] = if i == 1 { BURN_SPIN } else { 0.0 };
+                    m.wheel_spin[i] = wheel_angle(m.wheel_spin[i], m.wheel_speed[i] * dt);
+                } else if i == 1 && controls.handbrake && m.suspension.comp[i] > 0.0 {
                     // Handbrake locks the rear wheel.
                     m.wheel_speed[i] = 0.0;
                 } else if m.suspension.comp[i] > 0.0 {
@@ -7428,6 +7637,8 @@ fn mount(
         view_bridge: rider.vehicles.as_deref().cloned(),
         bank: default(),
         slip: 0.0,
+        slide: Slide::default(),
+        burnout: Burnout::default(),
         throttle_cut: 0.0,
         contact: None,
         sweep: Sweep::Idle,
@@ -7972,6 +8183,7 @@ mod tests {
             clean: pitch_deg.to_radians() <= AIR_LAND_MAX_PITCH
                 && lean_deg.to_radians() <= AIR_LAND_MAX_LEAN,
             wheels_first: true,
+            nose_up: false,
             pitch_err: pitch_deg.to_radians(),
             lean_err: lean_deg.to_radians(),
             yaw_err: 0.0,
@@ -11580,7 +11792,77 @@ mod tests {
 
     /// A mod's `SetRideHandling 0.42 0.8 1070 80 55 0.7 60`.
     fn handling() -> RideHandling {
-        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0])
+        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0])
+    }
+
+    fn pedals(steer: f32) -> RideControls {
+        RideControls { gas: 1.0, brake: 1.0, steer, ..default() }
+    }
+
+    #[test]
+    fn a_burnout_swings_the_rear_about_a_front_wheel_that_stays() {
+        for fps in [30.0_f32, 144.0] {
+            let (mut burn, mut pos, mut yaw, mut speed) = (Burnout::default(), Vec3::ZERO, 0.0_f32, 0.0_f32);
+            assert!(burn.held(2.5, &mut pedals(1.0), speed, true));
+            let front = Vec3::X * 45.0;
+            for _ in 0..(2.0 * fps) as u32 {
+                burn.step(2.5, 1.0, (&mut pos, &mut yaw, &mut speed), 45.0, 1.0 / fps);
+                let now = pos + Vec3::new(yaw.cos(), yaw.sin(), 0.0) * 45.0;
+                assert!(now.distance(front) < 0.5, "the front wheel went {} units at {fps} fps", now.distance(front));
+            }
+            // Two seconds at 2.5 rad/s, less what getting up to it costs.
+            assert!((yaw - 4.6).abs() < 0.1, "turned {yaw} at {fps} fps");
+        }
+    }
+
+    #[test]
+    fn a_burnout_needs_both_pedals_and_little_speed() {
+        let mut burn = Burnout::default();
+        assert!(!burn.held(0.0, &mut pedals(0.0), 0.0, true), "no rate, no burnout");
+        let mut fast = pedals(0.0);
+        assert!(!burn.held(2.5, &mut fast, 2.0 * BURN_BELOW, true));
+        assert_eq!((fast.gas, fast.brake), (0.0, 1.0), "at speed the brake alone works");
+        assert!(!burn.held(2.5, &mut pedals(0.0), 0.0, false), "not in the air");
+        assert!(burn.held(2.5, &mut pedals(0.0), 0.5 * BURN_BELOW, true));
+        let mut gas = RideControls { gas: 1.0, ..default() };
+        assert!(!burn.held(2.5, &mut gas, 0.0, true), "letting the brake go ends it");
+        assert_eq!(gas.gas, 1.0);
+    }
+
+    /// Yaw the handbrake adds in `seconds` of full left steering, at `fps`, and the slide it ends in.
+    fn slid(seconds: f32, fps: f32, speed: f32) -> (f32, Slide) {
+        let handling = RideHandling { slide: 0.8, regrip: 0.3, ..handling() };
+        let (mut slide, mut yaw) = (Slide::default(), 0.0);
+        for _ in 0..(seconds * fps).round() as u32 {
+            yaw += slide.step(true, 1.0, speed, handling, 1.0 / fps).1 / fps;
+        }
+        (yaw, slide)
+    }
+
+    #[test]
+    fn a_handbrake_slide_builds_up_and_is_caught_over_time() {
+        assert!(slid(0.1, 60.0, 300.0).0 < 0.002, "a tap turns the bike a little");
+        assert!(slid(0.7, 60.0, 300.0).1.swing < 1.0);
+        assert_eq!(slid(0.85, 60.0, 300.0).1, Slide { lock: 1.0, swing: 1.0 });
+        assert_eq!(slid(0.65, 60.0, 1200.0).1.swing, 1.0, "quicker when fast");
+        assert!((slid(1.0, 30.0, 300.0).0 - slid(1.0, 144.0, 300.0).0).abs() < 0.01);
+
+        let handling = RideHandling { slide: 0.8, regrip: 0.3, ..handling() };
+        let mut slide = Slide { lock: 1.0, swing: 1.0 };
+        let mut last = 1.0;
+        for _ in 0..18 {
+            let (_, swing) = slide.step(false, 1.0, 300.0, handling, 1.0 / 60.0);
+            assert!(swing <= last && last - swing < 0.1, "no snap: {last} to {swing}");
+            last = swing;
+        }
+        slide.step(false, 1.0, 300.0, handling, 1.0 / 60.0);
+        assert_eq!(slide, Slide::default());
+
+        let mut straight = Slide::default();
+        assert_eq!(straight.step(true, 0.0, 300.0, handling, 0.1).1, 0.0, "no steering, no turn");
+        let mut across = Slide { lock: 1.0, swing: 1.0 };
+        across.step(true, -1.0, 300.0, handling, 0.15);
+        assert!(across.swing > 0.0, "the other way goes back through straight first");
     }
 
     /// Ticks a handled bike on flat road, returning whether the rider was thrown.
@@ -11669,12 +11951,29 @@ mod tests {
         let landing = |degrees: f32| AirLanding {
             clean: false,
             wheels_first: true,
+            nose_up: false,
             pitch_err: degrees.to_radians(),
             lean_err: 0.0,
             yaw_err: 0.0,
         };
-        assert!(!handled_landing(&landing(50.0), handling().land));
-        assert!(handled_landing(&landing(79.0), handling().land));
+        let (land, up) = (handling().land, handling().fall);
+        assert!(!handled_landing(&landing(50.0), land, up));
+        assert!(handled_landing(&landing(79.0), land, up));
+        // The rear wheel first, front high: a wheelie set down.
+        let rear = |degrees: f32| AirLanding { nose_up: true, ..landing(degrees) };
+        assert!(!handled_landing(&rear(79.0), land, up));
+        assert!(handled_landing(&rear(87.0), land, up));
+    }
+
+    #[test]
+    fn a_wheelie_stick_still_held_does_not_spin_the_bike_in_the_air() {
+        let mut s = airborne(0.1);
+        s.carried = true;
+        step(&mut s, 0.0, -1.0, 60);
+        assert!(s.pitch < 0.2, "{}", s.pitch.to_degrees());
+        step(&mut s, 0.0, 0.0, 1);
+        step(&mut s, 0.0, -1.0, 60);
+        assert!(s.pitch > 0.5, "{}", s.pitch.to_degrees());
     }
 
     #[test]

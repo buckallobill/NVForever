@@ -1438,7 +1438,7 @@ impl PhysWorld {
         min_gap.is_finite().then_some(min_gap)
     }
 
-    /// Push actor `ragdoll_id`'s ragdoll clear of reference `ref_id`'s collision shapes
+    /// Push actor `ragdoll_id`'s ragdoll clear of reference or vehicle `ref_id`'s collision shapes
     /// along `dir` (game space; defaults to `+Z` if zero/non-finite) until every body has
     /// at least `margin_m` metres of surface clearance. Shifts all bodies rigidly so
     /// joints remain intact. Returns the game-space displacement applied, or `None` if
@@ -1454,7 +1454,11 @@ impl PhysWorld {
         let margin = if margin_m.is_finite() { margin_m.max(0.0) } else { 0.0 };
         let total_shift_m = {
             let rag = self.ragdolls.get(&ragdoll_id)?;
-            let ref_bodies = self.refs.get(&ref_id)?;
+            let vehicle = self.vehicles.get(&ref_id).map(|v| v.body);
+            let ref_bodies = match &vehicle {
+                Some(body) => std::slice::from_ref(body),
+                None => self.refs.get(&ref_id)?.as_slice(),
+            };
             let mut total = 0.0_f32;
             for _ in 0..8 {
                 let mut step = 0.0_f32;

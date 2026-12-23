@@ -783,7 +783,7 @@ fn stand_clear(p: &mut PhysState, player: &mut Player, from: Option<[f32; 3]>) -
 
 /// Start, carry on and end the player's knockdown.
 #[allow(clippy::too_many_arguments)]
-fn watch(
+pub(crate) fn watch(
     mut commands: Commands,
     (real, time): (Res<Time<Real>>, Res<Time>),
     mut script: Option<ResMut<ScriptState>>,

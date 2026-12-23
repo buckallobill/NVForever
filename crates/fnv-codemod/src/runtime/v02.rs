@@ -417,7 +417,7 @@ impl Data {
         Ok(())
     }
 
-    fn v02_stage(
+    pub(super) fn v02_stage(
         &self,
         interface: &str,
         permission: &str,

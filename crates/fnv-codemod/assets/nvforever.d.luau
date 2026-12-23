@@ -886,6 +886,11 @@ declare vehicles: {
     -- API 0.4. Up to 8 places to get out of a seat, tried in order: the first with ground and room
     -- is taken and its motion drawn. Set it on every side. No list: the seat's own exit_offset.
     set_seat_exits: ((handle: OwnedHandle, seat: number, exits: { SeatExit }?) -> (boolean?, HostError?))?,
+    -- API 0.4. Throw whoever sits there out as a ragdoll, from the seated pose and clear of the
+    -- vehicle, at velocity (world, units a second) and spin (world axis times radians a second).
+    -- Returns the velocity used: blocked on that side, it may be the other. nil and why when both
+    -- are blocked or the actor does not sit there. A co-op guest throws only its own player.
+    throw_actor: ((handle: OwnedHandle, actor: FormId, velocity: Vec3, spin: Vec3?) -> (Vec3?, HostError?))?,
     -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
     -- while "pressed": unread for half a second, or pressed again, it mounts as usual.
     hold_use: ((handle: OwnedHandle, hold: boolean) -> (boolean?, HostError?))?,

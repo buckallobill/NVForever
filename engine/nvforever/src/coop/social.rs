@@ -463,7 +463,7 @@ impl GameRule for VehicleSeats {
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
-                | V::CancelMotion { .. }) => Verdict::Accept,
+                | V::CancelMotion { .. } | V::Throw { .. }) => Verdict::Accept,
             Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
                 | V::Parts { .. } | V::RiderWeight { .. }) => Verdict::Drop(Reason::HostOnly),
         }
@@ -1479,6 +1479,16 @@ mod tests {
             vehicle_id: 0x1234_5678,
         }
         .encode();
+        let throw = SeatMsg::Throw {
+            vehicle_id: 0x1234_5678,
+            peer: 1,
+            actor: 0x14,
+            velocity: [-170.0, 1800.0, 80.0],
+            spin: [0.0; 3],
+            out: [0.0; 2],
+        }
+        .encode();
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, throw, now), Verdict::Accept);
         let drive = SeatMsg::DriveInput {
             vehicle_id: 0x1234_5678,
             throttle: 0.75,
