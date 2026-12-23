@@ -1706,10 +1706,10 @@ impl Phase2bEventQueue {
         self.movement_stamp.unwrap_or(now).min(now)
     }
 
-    /// The step this frame's writes to a vehicle's parts answer. Scripts told of a
-    /// movement-tick directly have read the steps just taken, so their writes answer `now`;
-    /// stamped a step earlier, a turning wheel is drawn past itself and then held.
-    pub fn part_tick(&self, now: u64) -> u64 {
+    /// The step this frame's drawn writes (vehicle parts, camera layers, bones) answer.
+    /// Scripts told of a movement-tick directly have read the steps just taken, so their
+    /// writes answer `now`; stamped a step earlier, a write is drawn past itself and then held.
+    pub fn write_tick(&self, now: u64) -> u64 {
         if self.answered_directly { now } else { self.answered_tick(now) }
     }
 
@@ -2512,13 +2512,13 @@ fn commit_camera_layer_ticks(
         layers.note_eye(player.feet);
     }
     // The scripts take a step's movement-tick the frame after the step: what they wrote now
-    // answers the steps up to the end of the last frame.
+    // answers the steps up to the end of the last frame, or `now` when told directly.
     if !layers.has_pose_overrides() {
         if placed.target.is_some() { *placed = default(); }
         return;
     }
     let now = phys.world.steps();
-    layers.commit_ticks(hooks.answered_tick(now));
+    layers.commit_ticks(hooks.write_tick(now));
     // Physics saw writes through frame N-2. The rig draws through N-1, so use
     // that same history here without extending prediction across a stall.
     if placed.direct.is_none() && placed.orbit.is_none() { return; }
@@ -4435,9 +4435,9 @@ mod tests {
         hooks.movement_stamp = Some(9);
         assert_eq!(hooks.answered_tick(11), 9);
         assert_eq!(hooks.answered_tick(1), 1);
-        assert_eq!(hooks.part_tick(11), 9);
+        assert_eq!(hooks.write_tick(11), 9);
         hooks.answer_directly();
-        assert_eq!(hooks.part_tick(11), 11);
+        assert_eq!(hooks.write_tick(11), 11);
         assert_eq!(hooks.answered_tick(11), 9);
     }
 
