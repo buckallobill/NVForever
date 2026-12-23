@@ -125,6 +125,8 @@ impl Round {
 const BESIDE: f32 = 30.0;
 /// How far it keeps heading outwards there, so that the turn is round and not a corner.
 const SWING: f32 = 45.0;
+/// How far behind the seat it crosses that window's plane at its widest, clear of the mirror and the front post.
+const BEHIND: f32 = 35.0;
 /// Narrower to a side than this is a bike or the like, with no roof to go through.
 const NARROW: f32 = 40.0;
 /// The pieces the curve beside a car is measured in.
@@ -143,6 +145,8 @@ struct Door {
     /// The car's own axis across it, and the side of it the lens uses.
     across: usize,
     side: f32,
+    /// Towards the car's back, in its frame: away from where the seat's view looked.
+    back: Vec3,
 }
 
 fn in_car(car: &CameraBlock, at: Vec3) -> Vec3 {
@@ -170,9 +174,10 @@ fn across(car: &CameraBlock) -> usize {
 }
 
 /// The point `share` of the way, by length, from `seat` out through the side and round to `far`, all in the car's
-/// frame. `side` is the unit way out and `clear` how far along it the lens is beside the car.
-fn way_out(seat: Vec3, far: Vec3, side: Vec3, clear: f32, share: f32) -> Vec3 {
-    let gate = seat + side * (clear - seat.dot(side));
+/// frame. `side` is the unit way out, `clear` how far along it the lens is beside the car and `back` how far
+/// towards the car's back it has moved by then.
+fn way_out(seat: Vec3, far: Vec3, side: Vec3, clear: f32, back: Vec3, share: f32) -> Vec3 {
+    let gate = seat + side * (clear - seat.dot(side)) + back;
     let swung = gate + side * SWING;
     let beside = far + side * (clear - far.dot(side));
     let curve = |t: f32| {
@@ -207,12 +212,15 @@ fn way_out(seat: Vec3, far: Vec3, side: Vec3, clear: f32, share: f32) -> Vec3 {
 
 impl Door {
     /// The move from `from` to `to`, where exactly one of them is inside one of `cars`.
-    fn between(cars: &[CameraBlock], from: Vec3, to: Vec3) -> Option<Self> {
+    fn between(cars: &[CameraBlock], start: Pose, end: Pose) -> Option<Self> {
+        let (from, to) = (start.at, end.at);
         let car = *cars
             .iter()
             .find(|car| car.half[across(car)] > NARROW && inside(car, from) != inside(car, to))?;
         let inward = inside(&car, to);
         let (seat, far) = if inward { (to, from) } else { (from, to) };
+        let looked = if inward { end.turn } else { start.turn } * Vec3::NEG_Z;
+        let looked = car.rot.inverse() * Vec3::from_array(space::to_game(looked));
         let (seat, far) = (in_car(&car, seat), in_car(&car, far));
         let across = across(&car);
         // The window the seat is nearer; from a middle seat, the one towards the other end.
@@ -221,12 +229,18 @@ impl Door {
         } else {
             far[across]
         };
+        // The car's long axis: of the two that lie flat, the one not across it.
+        let flat = |i: usize| (car.rot * [Vec3::X, Vec3::Y, Vec3::Z][i]).z.abs() < 0.7;
+        let back = (0..3).find(|&i| i != across && flat(i)).map_or(Vec3::ZERO, |i| {
+            [Vec3::X, Vec3::Y, Vec3::Z][i] * -BEHIND.copysign(looked[i])
+        });
         Some(Self {
             car,
             from: in_car(&car, from),
             inward,
             across,
             side: if lean < 0.0 { -1.0 } else { 1.0 },
+            back,
         })
     }
 
@@ -244,9 +258,9 @@ impl Door {
         let side = [Vec3::X, Vec3::Y, Vec3::Z][self.across] * self.side;
         let clear = self.car.half[self.across] + BESIDE;
         let at = if self.inward {
-            way_out(to, self.from, side, clear, 1.0 - done)
+            way_out(to, self.from, side, clear, self.back, 1.0 - done)
         } else {
-            way_out(self.from, to, side, clear, done)
+            way_out(self.from, to, side, clear, self.back, done)
         };
         out_of_car(&self.car, at)
     }
@@ -416,7 +430,7 @@ impl ViewEase {
                     .drawn_chest
                     .zip(self.chest)
                     .and_then(|(was, chest)| Round::between(from, was, target, chest));
-                self.door = Door::between(&self.cars, from.at, target.at);
+                self.door = Door::between(&self.cars, from, target);
                 self.length = self.next;
                 self.age = 0.0;
                 self.moving = true;
@@ -899,13 +913,17 @@ mod tests {
         let at = |p: [f32; 3]| space::to_bevy(p);
         let seat = at([-25.0, 0.0, 110.0]);
         let chase = at([0.0, -340.0, 170.0]);
-        assert!(Door::between(&[car], chase, at([0.0, -300.0, 170.0])).is_none());
-        assert!(Door::between(&[], seat, chase).is_none());
+        let ahead = |p| pose(p, 0.0);
+        assert!(Door::between(&[car], ahead(chase), ahead(at([0.0, -300.0, 170.0]))).is_none());
+        assert!(Door::between(&[], ahead(seat), ahead(chase)).is_none());
         let bike = CameraBlock {
             half: Vec3::new(30.0, 80.0, 70.0),
             ..car
         };
-        assert!(Door::between(&[bike], seat, chase).is_none());
+        assert!(Door::between(&[bike], ahead(seat), ahead(chase)).is_none());
+        // Yaw 0 looks up game y, so the window is crossed behind the seat, down y.
+        let door = Door::between(&[car], ahead(seat), ahead(chase)).expect("out of the car");
+        assert_eq!(door.back, Vec3::new(0.0, -BEHIND, 0.0));
         for (from, to) in [(seat, chase), (chase, seat)] {
             for dt in UNEVEN {
                 let mut ease = ViewEase::default();

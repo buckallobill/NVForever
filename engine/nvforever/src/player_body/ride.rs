@@ -189,7 +189,9 @@ pub(crate) fn lock_rendered_seat(
     // Preserve the solved lift/back clearance in mesh coordinates. The bike is
     // in Bevy space, the rig under WorldRoot is in game coordinates.
     let gap = pose.bike_frame.inverse() * (root.transform_point(point(a, hip)) - pose.rider);
-    let target = rendered_pelvis_target(&tf, marker, gap);
+    // The drawn marker is on the bike's middle line: a mod's shift of the hips to the inside is kept.
+    let target = rendered_pelvis_target(&tf, marker, gap)
+        + Vec3::from_array(nvf_play::space::to_game(tf.rotation * Vec3::Z * hip_shift(pose)));
     if let Ok(mut actual) = transforms.get_mut(rig.root) {
         let before = actual.transform_point(pelvis);
         let error = target - before;
@@ -582,6 +584,19 @@ struct FootTarget<'a> {
     side: f32,
 }
 
+/// How far to the bike's right the hips sit this frame.
+fn hip_shift(pose: RidePose) -> f32 {
+    pose.style.map_or(0.0, |s| s.hips * pose.hang_off)
+}
+
+/// The share of the bike's bank let through to the head, which is otherwise held level.
+fn head_tilt(pose: RidePose, facing: Quat) -> Quat {
+    pose.style.map_or(Quat::IDENTITY, |s| {
+        let right = facing.inverse() * pose.bike_frame * Vec3::X;
+        Quat::from_rotation_y((-right.z).atan2(right.x) * (1.0 - s.level))
+    })
+}
+
 fn apply_posture(
     a: &mut Animator,
     pelvis: usize,
@@ -627,7 +642,8 @@ fn apply_posture(
         });
         a.locals[base_spine].translation += local;
 
-        let roll_step = (HANG_ROLL.to_radians() * pose.hang_off + pose.sway.x) / count as f32;
+        let roll = pose.style.map_or(HANG_ROLL.to_radians(), |s| s.roll);
+        let roll_step = (roll * pose.hang_off + pose.sway.x) / count as f32;
         for (idx, &(bone, bind_rot)) in spine_bones[..count].iter().enumerate() {
             let (curve, breath_share) = match count {
                 1 => (0.0, 1.0),
@@ -690,6 +706,7 @@ fn apply_posture(
         let gaze = -TURN_LOOK.to_radians() * pose.hang_off + motion.gaze - eye_yaw;
         let desired = root_rotation.inverse()
             * facing
+            * head_tilt(pose, facing)
             * Quat::from_rotation_z(gaze)
             * Quat::from_rotation_x(motion.wind)
             * bike.inverse();
@@ -854,6 +871,7 @@ fn pose_third_body(
     );
     // Anchor the animated pelvis after the clip has rotated its ancestors.
     root.translation = seat_target(pose) - root.rotation * (point(a, pelvis) * scale);
+    root.translation += banked * Vec3::X * hip_shift(pose);
     let inverse = affine(*root).inverse();
     let pre_ik = a.locals.clone();
     let legs = [
@@ -1019,7 +1037,7 @@ pub(crate) fn seated_pelvis(marker: Vec3, frame: Quat) -> Vec3 {
 fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {
     let local = pose.bike_frame.inverse() * (root.transform_point(hip) - pose.rider);
     let correction = Vec3::new(
-        -local.x,
+        hip_shift(pose) - local.x,
         0.0,
         (PELVIS_HEIGHT - local.z).max(0.0),
     );

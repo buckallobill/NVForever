@@ -108,6 +108,8 @@ pub struct GapsState {
     pub ride_lean_request: Option<[f32; 4]>,
     /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
     pub ride_rebound_request: Option<f32>,
+    /// SetRideRider's ask: the rider's torso roll (degrees), hip shift (units) and head level share.
+    pub ride_rider_request: Option<[f32; 3]>,
     pub sneak_request: Option<bool>,
     /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
     /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).
