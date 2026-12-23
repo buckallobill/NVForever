@@ -1374,8 +1374,7 @@ impl CrashCamera {
 }
 
 impl RideToggle {
-    /// The fastest the lean may go into a turn, come up out of one and cross from one side to the other, degrees a
-    /// second, and how fast that rate may build. `into` 0 is the stock ride.
+    /// What `SetRideHandling` asked for, taken for every ridden bike until asked again.
     pub fn set_handling(&mut self, asked: [f32; 7]) {
         let handling = RideHandling::from_script(asked);
         if handling != self.handling {
@@ -1384,6 +1383,8 @@ impl RideToggle {
         }
     }
 
+    /// The fastest the lean may go into a turn, come up out of one and cross from one side to the other, degrees a
+    /// second, and how fast that rate may build. `into` 0 is the stock ride.
     pub fn set_lean_limits(&mut self, [into, up, flick, accel]: [f32; 4]) {
         let [into, up, flick, accel] = [into, up, flick, accel].map(f32::to_radians);
         self.lean_limits = LeanLimits { into, up, flick, accel };
@@ -2308,6 +2309,7 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     if ride.coop_guest && ride.local_pillion.is_some() {
         ride.guest_controls = RideControls::read(&input);
     }
+    let own_keys = ride.handling.lift > 0.0;
     let Some(m) = ride.mounted.as_mut() else {
         return;
     };
@@ -2316,7 +2318,8 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     }
     // The furniture games publish this flag afresh each frame.
     seat.game = true;
-    m.controls = RideControls::read(&input);
+    let controls = RideControls::read(&input);
+    m.controls = if own_keys { controls.with_own_keys(&input) } else { controls };
 }
 
 fn control_analog(input: &ControlInput, c: Control) -> f32 {
@@ -2398,6 +2401,26 @@ impl RideControls {
             weight_shift: forward.clamp(-1.0, 1.0),
             handbrake,
         }
+    }
+
+    /// Under a mod's own handling W and S are throttle and brake only, so that keys can ask for a
+    /// wheel: Run leans back, Sneak leans forward. A controller, or the mouse buttons driving,
+    /// leaves the weight as it was.
+    fn with_own_keys(mut self, input: &ControlInput) -> Self {
+        let held = |c| control_analog(input, c) > 0.0;
+        if input.controller() || held(Control::Use) || held(Control::Block) {
+            return self;
+        }
+        self.weight_shift = if held(Control::Run) {
+            -1.0
+        } else if held(Control::CrouchSneak) {
+            1.0
+        } else if self.brake > 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        self
     }
 }
 
@@ -11578,6 +11601,48 @@ mod tests {
             }
         }
         assert!(speed > 0.93 * DEFAULT_TOP_SPEED, "{speed}");
+    }
+
+    #[test]
+    fn under_handling_the_keys_can_ask_for_a_wheelie_and_a_stoppie() {
+        use bevy::ecs::system::RunSystemOnce;
+        fn keyed(input: ControlInput) -> RideControls {
+            RideControls::read(&input).with_own_keys(&input)
+        }
+        let read = |keys: &[KeyCode]| {
+            let mut world = World::new();
+            world.init_resource::<crate::bindings::Bindings>();
+            world.init_resource::<ButtonInput<MouseButton>>();
+            let mut held = ButtonInput::<KeyCode>::default();
+            for key in keys {
+                held.press(*key);
+            }
+            world.insert_resource(held);
+            world.run_system_once(keyed).unwrap()
+        };
+        let wheelie = read(&[KeyCode::KeyW, KeyCode::ShiftLeft]);
+        assert_eq!((wheelie.gas, wheelie.weight_shift), (1.0, -1.0));
+        assert_eq!(read(&[KeyCode::KeyW]).weight_shift, 0.0);
+        assert_eq!(read(&[KeyCode::KeyS]).weight_shift, -1.0);
+        let stoppie = read(&[KeyCode::KeyS, KeyCode::ControlLeft]);
+        assert_eq!((stoppie.brake, stoppie.weight_shift), (1.0, 1.0));
+        // And the bike does both with what the keys send; a controller sends the same numbers.
+        for (controls, speed, nose_up) in [(wheelie, 200.0, true), (stoppie, 1200.0, false)] {
+            let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+            let mut z = 0.0;
+            let input = PitchInput {
+                gas: controls.gas,
+                brake: controls.brake,
+                weight_shift: controls.weight_shift,
+                speed,
+                top_speed: DEFAULT_TOP_SPEED,
+                ..default()
+            };
+            assert!(!handled_ride(&mut s, &mut z, input, 45));
+            let lift = s.rel_pitch().to_degrees();
+            assert_eq!(lift > 0.0, nose_up, "{lift}");
+            assert!(lift.abs() > 8.0, "{lift}");
+        }
     }
 
     #[test]
