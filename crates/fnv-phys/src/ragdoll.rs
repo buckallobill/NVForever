@@ -255,6 +255,8 @@ const BRACE_IN: f32 = 0.1;
 const BRACE_OUT: f32 = 0.25;
 /// How fast a limb follows its pose, rad/s of a critically damped pull.
 const BRACE_RATE: f32 = 10.0;
+/// The fastest turning of the whole body the muscles hold against, rad/s.
+const BRACE_SPIN_MAX: f32 = 10.0;
 
 /// The slowest push that tumbles a body, game units a second, and the fastest it then turns over, rad/s [design].
 const TUMBLE_FROM: f32 = 200.0;
@@ -686,8 +688,10 @@ impl PhysWorld {
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
         let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
-        let cut = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
-        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+        let cut: Vec<usize> = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
+        // Once, from the skeleton: fitted again on every rouse, a corpse's joints would drift by what the solver left open.
+        let data = if s.asleep { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
+        self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
     }
 
     /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
@@ -722,7 +726,6 @@ impl PhysWorld {
         self.remove_ragdoll(form_id);
         let k = self.k;
         let f = scale.max(1e-3);
-        let data = if object || at_rest { data } else { fit_anchors(&data, nodes, &cut, f, k) };
         let mut report = RagdollReport::default();
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
@@ -1763,7 +1766,8 @@ impl PhysWorld {
             let index = |part: &str| (0..r.data.bodies.len()).find(|&i| bone(i).ends_with(part));
             // The whole body's turning (its heaviest part's) and middle: what flings limbs straight in a fast flip.
             let parts: Vec<(f32, Vector, Vector)> = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).map(|b| (b.mass(), b.center_of_mass(), b.angvel())).collect();
-            let whole = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map_or(Vector::ZERO, |p| p.2);
+            // Not once they come down: the blow's own spin would kick the limbs out.
+            let whole = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).filter(|_| brace.landed.is_none()).map_or(Vector::ZERO, |p| p.2).clamp_length_max(BRACE_SPIN_MAX);
             let total: f32 = parts.iter().map(|p| p.0).sum();
             let middle = parts.iter().fold(Vector::ZERO, |sum, p| sum + p.1 * p.0) / total.max(1e-6);
             // The body's own up and forward in the bind pose: forward is the way a shin does not fold.
