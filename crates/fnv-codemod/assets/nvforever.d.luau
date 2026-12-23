@@ -570,6 +570,8 @@ declare anim: {
 -- a menu, a seat or a stun, and reads "blocked" when it gets no nearer. get_walk_state
 -- reads "idle" until the tick after walk_to. After "blocked" or "let-go", ask again only
 -- on a new action of the player's. heading is in radians clockwise from north.
+-- Without a heading the spot is a point on the way: the player turns to where they go and
+-- goes at the pace their own keys would (a run, unless they chose to walk).
 declare class MovementClaim end
 declare movement: {
     claim_movement: (actor: FormId, mode: ("engine-velocity" | "mod-displacement")?) -> (MovementClaim?, HostError?),
