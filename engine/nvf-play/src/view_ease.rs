@@ -201,6 +201,14 @@ impl ViewEase {
         self.into_eye(camera, eye).map_or(far, |left| left.min(far))
     }
 
+    /// How far the move goes from seeing as the player does: the farther of the view it left and the one it is
+    /// coming to, by [`ViewEase::from_eye`].
+    pub fn reach(&self, eye: Vec3) -> Option<f32> {
+        let to = self.asked?.at;
+        let left = if self.moving { to + self.offset } else { to };
+        Some(self.from_eye(to, eye).max(self.from_eye(left, eye)))
+    }
+
     #[cfg(test)]
     pub(crate) fn asked(&self) -> bool {
         self.armed > 0.0
@@ -464,6 +472,13 @@ mod tests {
         ease.step(to(Vec3::new(0.0, 0.0, 200.0)), 0.016);
         assert_eq!(ease.into_eye(camera, Vec3::ZERO), None);
         assert_eq!(ease.from_eye(camera, Vec3::ZERO), 70.0);
+        // The move reaches to its farther end, seen as the player does from the first-person one.
+        assert_eq!(ease.reach(Vec3::ZERO), Some(200.0));
+        ease.moving = true;
+        ease.offset = Vec3::Z * 100.0;
+        assert_eq!(ease.reach(Vec3::ZERO), Some(300.0));
+        ease.offset = Vec3::Z * -170.0;
+        assert_eq!(ease.reach(Vec3::ZERO), Some(200.0));
     }
 
     #[test]

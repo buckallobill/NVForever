@@ -5567,8 +5567,10 @@ impl Seen {
 }
 
 /// A camera on the move sees the whole body from this far off the eye, and none of it at
-/// [`nvf_play::view_ease::NEAR_EYE`].
-const BODY_WHOLE: f32 = 120.0;
+/// [`nvf_play::view_ease::NEAR_EYE`]. A shorter move has it whole at its far end (no nearer than `BODY_WHOLE_LEAST`),
+/// so the body never starts part gone.
+const BODY_WHOLE: f32 = 180.0;
+const BODY_WHOLE_LEAST: f32 = 100.0;
 /// The player's own arms, as seen in first person, are whole within `ARMS_NEAR` units of where the player sees
 /// from and gone from `ARMS_BACK` out.
 const ARMS_NEAR: f32 = 6.0;
@@ -5581,13 +5583,13 @@ fn own_rig_step(far: Option<f32>) -> u8 {
 }
 
 /// The dither step (`fade.rs`) of one mesh of the body, the camera `far` from the eye while the view is on the
-/// move. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
+/// move and the body whole from `whole`. A mesh only the sun sees keeps its whole shadow. Arms that stand for the player's own under a head
 /// taken off for first person (`own_view`) stay, but for a camera coming in over them (`left` units from the
 /// first-person view): they are back as it arrives.
-fn own_body_step(far: Option<f32>, left: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
+fn own_body_step(far: Option<f32>, whole: f32, left: Option<f32>, seen: bool, arm: bool, own_view: bool) -> u8 {
     let near = nvf_play::view_ease::NEAR_EYE;
     let Some(far) = far.filter(|_| seen) else { return crate::fade::STEPS };
-    let body = crate::fade::step((far - near) / (BODY_WHOLE - near));
+    let body = crate::fade::step((far - near) / (whole - near));
     match left {
         _ if !(arm && own_view) => body,
         Some(left) => body.max(own_rig_step(Some(left))),
@@ -5613,8 +5615,12 @@ fn fade_own_body(
     let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
     // By the body as drawn, not the eye: a get-off puts the player beside the seat while the body is still on it,
     // and a camera passing that spot took the body away for a picture.
-    let head = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| at.distance(g.translation()));
-    let left = ease.as_ref().and_then(|e| e.into_eye(at, eye));
+    let skull = body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
+    let head = skull.map(|h| at.distance(h));
+    // By the drawn head too: a saddle's first-person view sits where the rider's head is, well under the eye of a
+    // body standing on the saddle, and the arms stayed solid while the rest of it went.
+    let left = ease.as_ref().and_then(|e| e.into_eye(at, eye).or_else(|| skull.and_then(|h| e.into_eye(at, h))));
+    let whole = ease.as_ref().and_then(|e| e.reach(eye)).map_or(BODY_WHOLE, |r| r.clamp(BODY_WHOLE_LEAST, BODY_WHOLE));
     let far = moving.then(|| match head {
         Some(head) => left.map_or(head, |left| head.min(left)),
         None => ease.as_ref().map_or(at.distance(eye), |e| e.from_eye(at, eye)),
@@ -5625,7 +5631,7 @@ fn fade_own_body(
     for (entity, arm) in worn.chain(third.weapon_parts.iter().map(|p| (p.entity, false))) {
         let Ok((layer, mut range)) = meshes.get_mut(entity) else { continue };
         let seen = layer.is_some_and(|l| *l == Seen::layer(true));
-        range.set_if_neq(crate::fade::drawn(own_body_step(far, left, seen, arm, own_view)));
+        range.set_if_neq(crate::fade::drawn(own_body_step(far, whole, left, seen, arm, own_view)));
     }
     // The first-person rig, shown or about to be.
     let step = own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye)));
@@ -8783,20 +8789,22 @@ mod tests {
     #[test]
     fn the_body_fades_as_a_moving_view_nears_the_eye() {
         let whole = crate::fade::STEPS;
-        assert_eq!(own_body_step(None, None, true, false, false), whole);
-        assert_eq!(own_body_step(Some(200.0), None, true, false, false), whole);
-        assert_eq!(own_body_step(Some(90.0), None, true, false, false), whole / 2);
-        assert_eq!(own_body_step(Some(40.0), None, true, false, true), 0);
-        assert_eq!(own_body_step(Some(40.0), None, true, true, false), 0);
+        assert_eq!(own_body_step(None, 120.0, None, true, false, false), whole);
+        assert_eq!(own_body_step(Some(200.0), 120.0, None, true, false, false), whole);
+        assert_eq!(own_body_step(Some(90.0), 120.0, None, true, false, false), whole / 2);
+        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, false, true), 0);
+        // The longer the move, the more slowly the body goes.
+        assert_eq!(own_body_step(Some(120.0), 180.0, None, true, false, false), whole / 2);
+        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, true, false), 0);
         // The arms of a first-person body stay, and a mesh only the sun sees keeps its shadow.
-        assert_eq!(own_body_step(Some(40.0), None, true, true, true), whole);
-        assert_eq!(own_body_step(Some(40.0), None, false, false, false), whole);
+        assert_eq!(own_body_step(Some(40.0), 120.0, None, true, true, true), whole);
+        assert_eq!(own_body_step(Some(40.0), 120.0, None, false, false, false), whole);
         // Coming into first person the own arms get out of the way too, and are back on arrival.
-        assert_eq!(own_body_step(Some(40.0), Some(40.0), true, true, true), 0);
-        assert_eq!(own_body_step(Some(90.0), Some(90.0), true, true, true), whole / 2);
-        assert_eq!(own_body_step(Some(9.0), Some(9.0), true, true, true), whole / 2);
-        assert_eq!(own_body_step(Some(0.0), Some(0.0), true, true, true), whole);
-        assert_eq!(own_body_step(Some(6.0), Some(6.0), true, false, true), 0);
+        assert_eq!(own_body_step(Some(40.0), 120.0, Some(40.0), true, true, true), 0);
+        assert_eq!(own_body_step(Some(90.0), 120.0, Some(90.0), true, true, true), whole / 2);
+        assert_eq!(own_body_step(Some(9.0), 120.0, Some(9.0), true, true, true), whole / 2);
+        assert_eq!(own_body_step(Some(0.0), 120.0, Some(0.0), true, true, true), whole);
+        assert_eq!(own_body_step(Some(6.0), 120.0, Some(6.0), true, false, true), 0);
         // The first-person rig: only at the eye.
         assert_eq!(own_rig_step(None), whole);
         assert_eq!(own_rig_step(Some(3.0)), whole);
