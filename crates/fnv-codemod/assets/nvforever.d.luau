@@ -1496,11 +1496,17 @@ export type SurfaceMaterial = {
     metallic: number?,
     layers: {SurfaceLayer}?,
 }
+-- What of a picture is left out. Points at low or under it go, those at high or over it stay whole.
+export type SurfaceGround = "alpha" | "dark" | "light" | SurfaceColor
 export type SurfaceMark = {
-    sheet: string,
+    sheet: string, -- assets/... of the mod, or textures\....dds of the player's own game
     normal_map: string?, -- relief, in the same cells
     orm: string?, -- shade, roughness and metal in red, green and blue, in the same cells
-    part: string?, -- a name to remove it by; none: the named nodes a world point lands on
+    part: string?, -- a name to remove it by, and the node it goes on if the model has one; none: the named nodes a world point lands on
+    area: {number}?, -- left, top, right, bottom of what is shown, 0 to 1; size is its longer side
+    background: (SurfaceGround | { of: SurfaceGround, low: number?, high: number? })?,
+    tint: SurfaceColor?, -- its one colour, in place of the picture's
+    painted: boolean?, -- part of the paint: wear, layers and wiping go over it
     grid: {number}?, -- columns and rows
     cell: {number}?, -- column and row, from 1
     at: Vec3,

@@ -78,6 +78,12 @@ fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
+@if(NVF_SURFACE_INK)
+fn linear_to_srgb_vec3(c: vec3<f32>) -> vec3<f32> {
+    let high = 1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
 fn select_raw_uv(in: VertexOutput, channel: f32) -> vec2<f32> {
 @if(VERTEX_UVS && VERTEX_UVS_B)
     if channel >= 0.5 {
@@ -114,6 +120,22 @@ fn fragment(
     let extra_flags = u32(codemod_pbr.scalars.z + 0.5);
     let mip_bias = view.mip_bias;
 
+// A painted mark (surface_draw/marks.rs): its place in the picture and its strength come in the
+// vertex colour, each with 1 added, and the picture is the paint where the part has any.
+@if(NVF_SURFACE_INK)
+    let ink_uv = in.color.xy - 1.0;
+@if(NVF_SURFACE_INK)
+    var ink = codemod_surface::sample_ink(ink_uv);
+@if(NVF_SURFACE_INK)
+    var ink_in_paint = false;
+@if(NVF_SURFACE_INK) {
+    ink.a *= in.color.z - 1.0;
+    if any(ink_uv < vec2<f32>(0.0)) || any(ink_uv > vec2<f32>(1.0)) || ink.a < 1.0 / 255.0 {
+        discard;
+    }
+    pbr_input.material.base_color = vec4<f32>(pbr_input.material.base_color.rgb / in.color.rgb, pbr_input.material.base_color.a);
+}
+
 @if(VERTEX_UVS) {
     // Vehicle paint pass: sRGB-space recolor with color-independent wear/rust/steel (K) and paint weight (W).
     // Off (paint.w <= 0.5) leaves base_color bit-for-bit untouched.
@@ -136,6 +158,13 @@ fn fragment(
         @else
         let mr_smp = pbr_bindings::metallic_roughness_sampler;
         let shade = textureSampleBias(mr_tex, mr_smp, paint_uv, mip_bias).a * 1.45;
+        @if(NVF_SURFACE_INK)
+        let paint_color = linear_to_srgb_vec3(ink.rgb) * 255.0;
+        @if(NVF_SURFACE_INK)
+        ink_in_paint = true;
+        @if(NVF_SURFACE_INK)
+        let tinted = clamp(shade * paint_color, vec3<f32>(0.0), vec3<f32>(255.0));
+        @else
         let tinted = clamp(shade * codemod_pbr.paint.xyz, vec3<f32>(0.0), vec3<f32>(255.0));
         let srgb255 = clamp(kw.rgb * 255.0 + kw.a * tinted, vec3<f32>(0.0), vec3<f32>(255.0));
         let painted_lin = srgb_to_linear_vec3(srgb255 / 255.0);
@@ -227,6 +256,8 @@ fn fragment(
     surface_pixel.mesh_position = in.nvf_mesh_position;
     @if(NVF_REST_POSE)
     surface_pixel.mesh_normal = in.nvf_mesh_normal;
+    @if(NVF_SURFACE_INK)
+    surface_pixel.ink = vec4<f32>(ink.rgb, select(1.0, 0.0, ink_in_paint));
     surface_look.color = pbr_input.material.base_color.rgb;
     surface_look.roughness = pbr_input.material.perceptual_roughness;
     surface_look.metallic = pbr_input.material.metallic;
@@ -235,6 +266,9 @@ fn fragment(
     pbr_input.material.perceptual_roughness = surface_look.roughness;
     pbr_input.material.metallic = surface_look.metallic;
 }
+// Where the part's own picture has no paint left, neither has the mark.
+@if(NVF_SURFACE_INK)
+    pbr_input.material.base_color.a = ink.a * codemod_surface::paint_left(pbr_input.material.base_color.a);
 
 @if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP && (!PREPASS_PIPELINE || NORMAL_PREPASS_OR_DEFERRED_PREPASS)) {
     if (extra_flags & 1u) != 0u {

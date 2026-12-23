@@ -556,7 +556,7 @@ mod tests {
 
     fn mark(id: u32) -> SurfaceOp {
         SurfaceOp::Add {
-            mark: Mark { id, sheet: "assets/m.png".into(), grid: [1, 1], cell: [0, 0], at: [9.0; 3], normal: [0.0, 0.0, 1.0], angle: 0.0, size: 5.0, strength: 1.0, normal_map: None, orm: None, parts: vec![] },
+            mark: Mark { id, sheet: "assets/m.png".into(), grid: [1, 1], cell: [0, 0], at: [9.0; 3], normal: [0.0, 0.0, 1.0], angle: 0.0, size: 5.0, strength: 1.0, normal_map: None, orm: None, parts: vec![], area: None, background: None, tint: None, painted: false },
             space: Space::World,
         }
     }

@@ -81,19 +81,26 @@ pub(crate) struct SurfaceKey {
     pub rest: bool,
     pub wipe: bool,
     pub tiles: bool,
+    /// It draws a painted mark, whose picture is in the colour map's place.
+    pub ink: bool,
 }
+
+/// Of `counts.w`: a painted mark.
+pub(super) const INK: u32 = 2;
+/// Of `counts.w`: the alpha of the part's own picture says where a painted mark is left.
+const INK_WORN: u32 = 4;
 
 impl From<&SurfaceExt> for SurfaceKey {
     fn from(ext: &SurfaceExt) -> Self {
         let layers = &ext.look.layers[..(ext.look.counts.x as usize).min(MAX_LAYERS_PER_MATERIAL)];
         let (wipe, tiles) = (ext.wipe.is_some(), ext.tiles.is_some());
-        Self { rest: wipe || tiles || layers.iter().any(|l| l.source.x >= RULE_HEIGHT), wipe, tiles }
+        Self { rest: wipe || tiles || layers.iter().any(|l| l.source.x >= RULE_HEIGHT), wipe, tiles, ink: ext.look.counts.w & INK != 0 }
     }
 }
 
 impl SurfaceKey {
     fn defs(self) -> impl Iterator<Item = &'static str> {
-        [(true, "NVF_SURFACE"), (self.rest, "NVF_REST_POSE"), (self.wipe, "NVF_SURFACE_WIPE"), (self.tiles, "NVF_SURFACE_TILES")]
+        [(true, "NVF_SURFACE"), (self.rest, "NVF_REST_POSE"), (self.wipe, "NVF_SURFACE_WIPE"), (self.tiles, "NVF_SURFACE_TILES"), (self.ink, "NVF_SURFACE_INK")]
             .into_iter()
             .filter_map(|(on, def)| on.then_some(def))
     }
@@ -115,6 +122,10 @@ impl MaterialExtension for SurfaceExt {
         }
         if let Some(fragment) = &mut descriptor.fragment {
             fragment.shader_defs.extend(key.bind_group_data.defs().map(Into::into));
+        }
+        if let Some(depth) = descriptor.depth_stencil.as_mut().filter(|_| key.bind_group_data.ink) {
+            // The material's own only orders it among what is blended.
+            depth.bias.constant = 1;
         }
         Ok(())
     }
@@ -223,6 +234,24 @@ pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>, slices
     out
 }
 
+/// Before the marks that are not painted: blended things are drawn by the distance of their
+/// middle, and those of one part differ by up to this.
+const INK_BIAS: f32 = -64.0;
+
+/// The material of a painted mark on a part drawn with `under`: all of it, with `picture` for
+/// paint. `worn`: the mod gave the part's picture, so its alpha means something; that of a file
+/// whose material is opaque need not.
+pub(super) fn ink(under: SurfaceMaterial, picture: Handle<Image>, worn: bool) -> SurfaceMaterial {
+    let SurfaceMaterial { mut base, mut extension } = under;
+    let worn = worn || base.alpha_mode != AlphaMode::Opaque;
+    base.alpha_mode = AlphaMode::Blend;
+    base.depth_bias = INK_BIAS;
+    extension.look.tint = Vec4::ZERO;
+    extension.look.counts.w = (extension.look.counts.w & !1) | INK | if worn { INK_WORN } else { 0 };
+    extension.color_map = Some(picture);
+    SurfaceMaterial { base, extension }
+}
+
 /// Part of the way from one look's numbers to another's of the same layers, `t` from 0 to 1.
 pub(super) fn between(from: &SurfaceUniform, to: &SurfaceUniform, t: f32) -> SurfaceUniform {
     let mut out = *to;
@@ -281,6 +310,18 @@ mod tests {
         assert_eq!(key(map("a", 0, 0), false), ["NVF_SURFACE"]);
         assert_eq!(key(Mask::Up, false), ["NVF_SURFACE", "NVF_REST_POSE"]);
         assert_eq!(key(Mask::Full, true), ["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_WIPE"]);
+    }
+
+    #[test]
+    fn a_painted_mark_has_its_parts_look_and_no_colour_map_of_it() {
+        let look = Look { color_map: Some("c".into()), layers: vec![Layer { mask: Mask::Up, ..default() }], ..default() };
+        let part = SurfaceMaterial { base: default(), extension: SurfaceExt { look: pack(&look, Mat4::IDENTITY, None, &[]), ..default() } };
+        assert_eq!(ink(part.clone(), Handle::default(), true).extension.look.counts.w, INK | INK_WORN);
+        let made = ink(part.clone(), Handle::default(), false).extension;
+        assert_eq!((made.look.tint.w, made.look.counts.w), (0.0, INK));
+        assert_eq!(made.look.layers, part.extension.look.layers);
+        assert_eq!(SurfaceKey::from(&made).defs().collect::<Vec<_>>(), ["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_INK"]);
+        assert!(!SurfaceKey::from(&part.extension).ink);
     }
 
     #[test]

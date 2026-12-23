@@ -31,6 +31,7 @@ fn mark(at: [f32; 3]) -> Mark {
         id: 0, sheet: "assets/marks.png".into(), grid: [2, 2], cell: [1, 0], at,
         normal: [0.0, 1.0, 0.0], angle: 0.0, size: 0.1, strength: 1.0,
         normal_map: None, orm: None, parts: vec![],
+        area: None, background: None, tint: None, painted: false,
     }
 }
 
@@ -174,6 +175,25 @@ fn values_out_of_bounds_are_refused() {
     ] {
         assert!(m.validate().is_err(), "{m:?}");
     }
+    let dark = |low, high| Some(Background { of: Ground::Dark, low, high });
+    let game = Mark { sheet: "Textures/signs/a.DDS".into(), grid: [1, 1], cell: [0, 0], ..mark([0.0; 3]) };
+    let cut = Mark { area: Some([0.1, 0.0, 0.5, 1.0]), background: dark(0.2, 0.4), tint: Some([0.5; 3]), painted: true, ..game.clone() };
+    assert_eq!((game.validate(), cut.validate()), (Ok(()), Ok(())));
+    for m in [
+        Mark { sheet: r"textures\..\a.dds".into(), ..game.clone() },
+        Mark { sheet: r"textures\\a.dds".into(), ..game.clone() },
+        Mark { sheet: r"textures\a.png".into(), ..game.clone() },
+        Mark { sheet: r"textures\c:a.dds".into(), ..game.clone() },
+        Mark { sheet: r"meshes\a.dds".into(), ..game.clone() },
+        Mark { orm: Some("assets/orm.png".into()), ..game.clone() },
+        Mark { area: Some([0.5, 0.0, 0.5, 1.0]), ..game.clone() },
+        Mark { area: Some([0.0, 0.0, 1.0, 1.5]), ..game.clone() },
+        Mark { grid: [2, 2], ..cut.clone() },
+        Mark { background: dark(0.4, 0.4), ..game.clone() },
+        Mark { tint: Some([f32::NAN; 3]), ..game },
+    ] {
+        assert!(m.validate().is_err(), "{m:?}");
+    }
     assert_eq!(direction([0.0; 3]), None);
     assert_eq!(direction([0.0, 0.0, 1e30]), Some([0.0, 0.0, 1.0]));
 }
@@ -216,6 +236,18 @@ fn wiping_it_all_uses_the_grid_for_grouped_layers_and_the_strength_for_others() 
     assert_eq!(cell(&s, [0; 3])[0], 204, "cells start from what was left");
     s.wipe_all(&names(&["one"]), 1.0).unwrap();
     assert_eq!(*s.wipe.as_ref().unwrap(), WipeGrid { fill: [0, 255, 255, 255], local: None });
+}
+
+#[test]
+fn a_painted_mark_outlives_those_that_pass_over_it() {
+    let mut s = SurfaceState::default();
+    s.add_mark(Mark { painted: true, ..mark([0.0; 3]) }).unwrap();
+    for _ in 0..MAX_MARKS + 1 {
+        s.add_mark(mark([0.0; 3])).unwrap();
+    }
+    assert_eq!(s.marks.len(), MAX_MARKS);
+    assert_eq!((s.marks[0].id, s.marks[0].painted, s.marks[1].id), (1, true, 4));
+    assert_eq!(SurfaceState::unpack(&s.pack()).unwrap(), s);
 }
 
 #[test]

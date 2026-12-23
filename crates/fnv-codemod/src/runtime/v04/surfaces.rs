@@ -5,7 +5,7 @@ use super::{denied, failed, gameplay, invalid_arg, types, Data, ErrorCode, Handl
 use crate::phase2d::Phase2dCommand;
 use crate::runtime::v02::object_parts;
 use crate::surface::{
-    Blend, Layer, LayerPatch, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
+    Background, Blend, Ground, Layer, LayerPatch, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
     SurfacePatch, SurfaceTarget, Tile, WipeSpec,
 };
 
@@ -31,6 +31,16 @@ fn space(s: api::Space) -> Space {
         api::Space::World => Space::World,
         api::Space::Rest => Space::Rest,
     }
+}
+
+fn background(b: api::Background) -> Background {
+    let of = match b.of {
+        api::Ground::Alpha => Ground::Alpha,
+        api::Ground::Dark => Ground::Dark,
+        api::Ground::Light => Ground::Light,
+        api::Ground::Color(c) => Ground::Color(c.into()),
+    };
+    Background { of, low: b.low, high: b.high }
 }
 
 fn layer(l: api::Layer) -> Layer {
@@ -145,6 +155,10 @@ impl api::Host for Data {
             size: m.size,
             strength: m.strength,
             parts: m.part.into_iter().collect(),
+            area: m.area.map(Into::into),
+            background: m.background.map(background),
+            tint: m.tint.map(Into::into),
+            painted: m.painted,
         };
         let id = self.surface_call(of, SurfaceOp::Add { mark, space: space(m.space) })?;
         id.ok_or_else(|| failed("the mark has no id"))

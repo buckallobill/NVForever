@@ -31,7 +31,7 @@ struct SurfaceUniform {
     // One repeat of each tile, in rest units.
     tile_size: vec4<f32>,
     // x = layers, y = picture slots, from bit 4 on each slot's slice (4 bits), z = the slots (bit 0 to 3) and the colour map (bit 4) on the
-    // second texture layout, w: bit 0 = colour map, bits 8 to 11 = tiles with relief
+    // second texture layout, w: bit 0 = colour map, bit 1 = a painted mark is drawn, bit 2 = the base picture's alpha is where paint is left, bits 8 to 11 = tiles with relief
     counts: vec4<u32>,
     layers: array<SurfaceLayer, 16>,
 }
@@ -62,6 +62,19 @@ struct Pixel {
     // The vertex's own position and normal, before bones and morphs moved it.
     mesh_position: vec3<f32>,
     mesh_normal: vec3<f32>,
+    // A painted mark's colour where a > 0.5.
+    ink: vec4<f32>,
+}
+
+// A painted mark's picture takes the colour map's place.
+@if(NVF_SURFACE_INK)
+fn sample_ink(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleBias(surface_color_map, surface_sampler, uv, view.mip_bias);
+}
+
+@if(NVF_SURFACE_INK)
+fn paint_left(alpha: f32) -> f32 {
+    return select(1.0, alpha, (surface.counts.w & 4u) != 0u);
 }
 
 fn rest_position(p: vec3<f32>) -> vec3<f32> {
@@ -136,6 +149,11 @@ fn apply(start: Look, pixel: Pixel) -> Look {
         }
         look.color = 2.0 * base * tint;
     }
+@if(NVF_SURFACE_INK) {
+    if pixel.ink.a > 0.5 {
+        look.color = pixel.ink.rgb;
+    }
+}
     if surface.finish.x >= 0.0 {
         look.roughness = surface.finish.x;
     }

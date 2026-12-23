@@ -21,6 +21,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::render::renderer::RenderDevice;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use nvf_assets::data::GameData;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2a::fnv_codemod::surface::{Mark, Material as Look, SpaceHit, SpaceRequest, SurfaceState, GRID};
 use nvf_play::codemod_p2a::Phase2aBridge;
@@ -35,6 +36,7 @@ use crate::codemod_vfx::CodemodVfxState;
 use crate::sun_visibility::{fullest_view_key, view_counts, StageCounts};
 use crate::vehicle_paint::VehicleOwnerMod;
 
+mod cut;
 mod marks;
 mod material;
 mod pictures;
@@ -49,8 +51,10 @@ use rest::{ModelRoot, RestFromMesh, Vertices};
 const REACH: f32 = 7.0;
 /// A mark stands this far off its surface: 1.5 mm in game units.
 const LIFT: f32 = 0.105;
-/// Marks are not drawn past this: 25 m in game units, where a bullet hole is two pixels.
+/// Marks are not drawn past this: 25 m in game units, where a bullet hole is two pixels. A larger
+/// one is drawn as far as it is that size, this many times its own.
 const MARK_RANGE: f32 = 1750.0;
+const MARK_RANGE_BY_SIZE: f32 = 580.0;
 /// Marks drawn at once, the nearest objects' first.
 const MARKS_DRAWN: usize = 400;
 /// The longest a new model's parts wait unseen for their pictures, in seconds [design].
@@ -169,6 +173,22 @@ struct Ease {
     over: f32,
 }
 
+/// A painted mark is drawn with all of its part's material, so it changes when that does.
+struct Inked {
+    part: Entity,
+    own: Own,
+    picture: Handle<Image>,
+    material: Handle<SurfaceMaterial>,
+}
+
+/// What a mark is drawn with, once it is there.
+#[derive(Clone)]
+enum Ink {
+    Material(Handle<MarkMaterial>),
+    /// The picture of a painted one.
+    Paint(Handle<Image>),
+}
+
 struct Object {
     state: Arc<SurfaceState>,
     root: Option<Entity>,
@@ -180,6 +200,8 @@ struct Object {
     dressed: Vec<Dressed>,
     wipe: Option<Handle<Image>>,
     marks: Vec<Entity>,
+    /// Those of them that are painted.
+    inked: Vec<Inked>,
     /// The meshes the marks were cut from: a dent swaps one.
     marked: Vec<(Entity, AssetId<Mesh>)>,
     /// Since when a model that just appeared waits for its look, and the parts not shown until
@@ -189,7 +211,7 @@ struct Object {
 
 impl Object {
     fn new(state: Arc<SurfaceState>) -> Self {
-        Self { state, root: None, look_due: true, values_due: false, values_at: None, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), marked: Vec::new(), held: None }
+        Self { state, root: None, look_due: true, values_due: false, values_at: None, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), inked: Vec::new(), marked: Vec::new(), held: None }
     }
 
     fn local_wipe(&self) -> bool {
@@ -347,13 +369,14 @@ struct Shelf<'a> {
     pictures: &'a mut Pictures,
     owner: &'a str,
     files: &'a Phase2aBridge,
+    game: Option<&'a GameData>,
     limits: &'a CodeModAssetBudget,
     now: f32,
 }
 
 impl Shelf<'_> {
     fn get(&mut self, what: Picture) -> Got {
-        self.pictures.get(&(self.owner.to_owned(), what), self.files, self.limits, self.now)
+        self.pictures.get(&(self.owner.to_owned(), what), self.files, self.game, self.limits, self.now)
     }
 }
 
@@ -413,6 +436,7 @@ fn fetch(look: &mut Look, cutoff: Option<u8>, shelf: &mut Shelf) -> Option<LookP
 struct Frame<'w> {
     bridge: Res<'w, SurfaceBridge>,
     files: Option<Res<'w, Phase2aBridge>>,
+    game: Option<Res<'w, GameData>>,
     cache: Option<Res<'w, CodemodAssetCache>>,
     room: Res<'w, Room>,
     time: Res<'w, Time<Real>>,
@@ -426,7 +450,7 @@ fn sync(
     mut stores: Stores,
 ) {
     let draw = &mut *draw;
-    let Frame { bridge, files: Some(files), cache: Some(cache), room, time } = frame else { return };
+    let Frame { bridge, files: Some(files), game, cache: Some(cache), room, time } = frame else { return };
     let now = time.elapsed_secs();
     if room.get() == 0 {
         room.set(Room::ASKED);
@@ -491,10 +515,11 @@ fn sync(
         if reloaded.contains(&owner) {
             (object.look_due, object.marks_due) = (true, true);
         }
-        let mut shelf = Shelf { pictures: &mut draw.pictures, owner: &owner, files: &files, limits: &cache.limits, now };
+        let mut shelf = Shelf { pictures: &mut draw.pictures, owner: &owner, files: &files, game: game.as_deref(), limits: &cache.limits, now };
 
         // The pictures in use count as used, so they stay.
         object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
+        let mut repaint = object.look_due || object.inked.iter().any(|i| touched.contains(&i.own) || stores.own(i.part) != Some(i.own));
         if object.look_due {
             object.look_due = !dress(object, models.parts(root), &blank, &mut shelf, &mut commands, &mut stores);
             object.values_due = false;
@@ -507,7 +532,7 @@ fn sync(
             }
         }
         if !object.look_due {
-            values(object, now, time.delta_secs(), &mut stores);
+            repaint |= values(object, now, time.delta_secs(), &mut stores);
         }
         hold(object, now, &mut commands, &models, &stores);
 
@@ -518,22 +543,36 @@ fn sync(
         for art in arts {
             // A mark goes without a relief or roughness that cannot be had, not without its sheet.
             let more = [art.relief.clone().map(Picture::Relief), art.orm.clone().map(Picture::Orm)].map(|p| p.map(|p| shelf.get(p)));
-            let sheet = shelf.get(Picture::Color(art.sheet.clone()));
+            let sheet = shelf.get(art.cut.clone().map_or_else(|| Picture::Color(art.sheet.clone()), Picture::Cut));
             if sheet == Got::Waiting || more.contains(&Some(Got::Waiting)) {
                 waiting = true;
                 continue;
             }
             let Got::Ready(sheet) = sheet else { continue };
+            if art.painted {
+                ready.insert(art, Ink::Paint(sheet));
+                continue;
+            }
             let [relief, orm] = more.map(|p| if let Some(Got::Ready(image)) = p { Some(image) } else { None });
             let key = (owner.clone(), art.clone());
             let material = draw.sheets.entry(key.clone()).or_insert_with(|| stores.marks.add(marks::material(sheet, relief, orm)));
-            ready.insert(art, material.clone());
+            ready.insert(art, Ink::Material(material.clone()));
             sheets_used.insert(key);
         }
         // One object a frame: a patch reads the whole model.
         if object.marks_due && !waiting && !marked {
             marked = true;
-            object.marks_due = !mark(object, root, &ready, &mut commands, &models, &mut stores);
+            object.marks_due = !mark(object, root, &ready, &blank, &mut commands, &models, &mut stores);
+        } else if repaint {
+            let mut inked = std::mem::take(&mut object.inked);
+            for ink in &mut inked {
+                let Some((own, material)) = ink_on(ink.part, &ink.picture, &object.dressed, &blank, &stores) else { continue };
+                ink.own = own;
+                if let Err(e) = stores.looks.insert(ink.material.id(), material) {
+                    warn!("surface: a painted mark was not updated: {e}");
+                }
+            }
+            object.inked = inked;
         }
     }
     draw.sheets.retain(|key, _| sheets_used.contains(key));
@@ -541,7 +580,9 @@ fn sync(
 
 /// Bring changed numbers of a look to its materials, evenly over the time since they last
 /// changed, at most [`EASE`]: one set each frame shows at once, one heard of now and then moves.
-fn values(object: &mut Object, now: f32, frame: f32, stores: &mut Stores) {
+/// Whether any was brought.
+fn values(object: &mut Object, now: f32, frame: f32, stores: &mut Stores) -> bool {
+    let mut moved = false;
     if std::mem::take(&mut object.values_due) {
         let over = object.values_at.replace(now).map_or(EASE, |last| (now - last).clamp(0.0, EASE));
         let state = object.state.clone();
@@ -561,11 +602,28 @@ fn values(object: &mut Object, now: f32, frame: f32, stores: &mut Stores) {
         let t = if ease.over > 0.0 { ((now - ease.since + frame) / ease.over).min(1.0) } else { 1.0 };
         if let Some(mut material) = stores.looks.get_mut(&part.material) {
             material.extension.look = material::between(&ease.from, &ease.to, t);
+            moved = true;
         }
         if t >= 1.0 {
             part.ease = None;
         }
     }
+    moved
+}
+
+/// The material a painted mark has on a part: the part's look, or what it has of its own.
+fn ink_on(part: Entity, picture: &Handle<Image>, dressed: &[Dressed], blank: &Handle<Image>, stores: &Stores) -> Option<(Own, SurfaceMaterial)> {
+    let own = stores.own(part)?;
+    let look = dressed.iter().find(|d| d.entity == part).and_then(|d| Some((stores.looks.get(&d.material)?.clone(), d.look.base_map.is_some())));
+    let (under, worn) = match look {
+        Some(look) => look,
+        None => {
+            let (base, params, paint_kw) = stores.under(own)?;
+            let look = material::pack(&Look::default(), stores.parts.get(part).ok()?.0 .0, None, &[]);
+            (SurfaceMaterial { base, extension: SurfaceExt { params, paint_kw, look, masks: Some(blank.clone()), ..default() } }, false)
+        }
+    };
+    Some((own, material::ink(under, picture.clone(), worn)))
 }
 
 /// The alpha a material is cut out at.
@@ -679,11 +737,19 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
     done
 }
 
-/// Where a mark belongs: the part whose surface is nearest to it.
-fn nearest_part(mark: &Mark, parts: &[(Entity, Handle<Mesh>, Mat4)], places: &[Vec<Vec3>], meshes: &Assets<Mesh>) -> Option<usize> {
+/// A part as marks need it: its mesh, the way to rest space and its named nodes.
+type Marked = (Entity, Handle<Mesh>, Mat4, Vec<String>);
+
+/// Where a mark belongs: the part whose surface is nearest to it, among those on the node it names
+/// where the model has such a node.
+fn nearest_part(mark: &Mark, parts: &[Marked], places: &[Vec<Vec3>], meshes: &Assets<Mesh>) -> Option<usize> {
+    let on = mark.parts.last().filter(|name| parts.iter().any(|p| p.3.contains(name)));
     let (at, normal) = (Vec3::from(mark.at), Vec3::from(mark.normal));
     let mut best: Option<(f32, usize)> = None;
-    for (i, ((_, mesh, _), places)) in parts.iter().zip(places).enumerate() {
+    for (i, ((_, mesh, _, path), places)) in parts.iter().zip(places).enumerate() {
+        if on.is_some_and(|name| !path.contains(name)) {
+            continue;
+        }
         let Some(mesh) = meshes.get(mesh) else { continue };
         let Some(hit) = rest::nearest(places, rest::triangles(mesh, places.len()), at, Some(normal), mark.size) else { continue };
         if best.is_none_or(|(d, _)| hit.distance < d) {
@@ -694,21 +760,22 @@ fn nearest_part(mark: &Mark, parts: &[(Entity, Handle<Mesh>, Mat4)], places: &[V
 }
 
 /// Draw the state's marks anew. False when the model is not whole yet.
-fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<Art, Handle<MarkMaterial>>, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
+fn mark(object: &mut Object, root: Entity, inks: &BTreeMap<Art, Ink>, blank: &Handle<Image>, commands: &mut Commands, models: &Models, stores: &mut Stores) -> bool {
     for entity in object.marks.drain(..) {
         commands.entity(entity).try_despawn();
     }
     object.marked.clear();
+    object.inked.clear();
     if object.state.marks.is_empty() {
         return true;
     }
-    let parts: Vec<_> = models.parts(root).into_iter().filter_map(|e| stores.parts.get(e).ok().map(|p| (e, p.1 .0.clone(), p.0 .0))).collect();
-    if parts.is_empty() || parts.iter().any(|(_, mesh, _)| !stores.meshes.contains(mesh.id())) {
+    let parts: Vec<_> = models.parts(root).into_iter().filter_map(|e| stores.parts.get(e).ok().map(|p| (e, p.1 .0.clone(), p.0 .0, models.path(root, e)))).collect();
+    if parts.is_empty() || parts.iter().any(|(_, mesh, _, _)| !stores.meshes.contains(mesh.id())) {
         return false;
     }
     let places: Vec<Vec<Vec3>> = parts
         .iter()
-        .map(|(_, mesh, rest)| stores.meshes.get(mesh).and_then(Vertices::of).map_or_else(Vec::new, |v| v.at.iter().map(|p| rest.transform_point3(Vec3::from(*p))).collect()))
+        .map(|(_, mesh, rest, _)| stores.meshes.get(mesh).and_then(Vertices::of).map_or_else(Vec::new, |v| v.at.iter().map(|p| rest.transform_point3(Vec3::from(*p))).collect()))
         .collect();
     let mut groups: BTreeMap<(usize, Art), Vec<&Mark>> = BTreeMap::new();
     for mark in &object.state.marks {
@@ -716,21 +783,33 @@ fn mark(object: &mut Object, root: Entity, sheets: &BTreeMap<Art, Handle<MarkMat
             groups.entry((part, Art::from(mark))).or_default().push(mark);
         }
     }
-    let lift = LIFT / root_scale(root, stores);
+    let scale = root_scale(root, stores);
     for ((part, art), marks) in groups {
-        let (entity, mesh, rest) = &parts[part];
+        let (entity, mesh, rest, _) = &parts[part];
         object.marked.push((*entity, mesh.id()));
-        let Some(material) = sheets.get(&art) else { continue };
-        let Some(patch) = stores.meshes.get(mesh).and_then(|m| marks::patch(m, *rest, marks.into_iter(), lift)) else { continue };
+        let Some(ink) = inks.get(&art) else { continue };
+        let range = MARK_RANGE.max(marks.iter().map(|m| m.size).fold(0.0, f32::max) * scale * MARK_RANGE_BY_SIZE);
+        let Some(patch) = stores.meshes.get(mesh).and_then(|m| marks::patch(m, *rest, &art, marks.into_iter(), LIFT / scale)) else { continue };
         let mut spawned = commands.spawn((
             Mesh3d(stores.meshes.add(patch)),
-            MeshMaterial3d(material.clone()),
             Transform::IDENTITY,
             Visibility::Inherited,
-            VisibilityRange::abrupt(0.0, MARK_RANGE),
+            VisibilityRange::abrupt(0.0, range),
             NotShadowCaster,
             ChildOf(*entity),
         ));
+        match ink {
+            Ink::Material(material) => {
+                spawned.insert(MeshMaterial3d(material.clone()));
+            }
+            Ink::Paint(picture) => {
+                if let Some((own, material)) = ink_on(*entity, picture, &object.dressed, blank, stores) {
+                    let material = stores.looks.add(material);
+                    spawned.insert(MeshMaterial3d(material.clone()));
+                    object.inked.push(Inked { part: *entity, own, picture: picture.clone(), material });
+                }
+            }
+        }
         if let Ok((_, _, _, _, _, Some(skin))) = stores.parts.get(*entity) {
             // The patch's box at rest says nothing of where its bones take it.
             spawned.insert((skin.clone(), NoFrustumCulling));
@@ -871,13 +950,13 @@ mod tests {
             assert_eq!(hit.parts, ["door"]);
             assert!((hit.per_unit * SCALE - 1.0).abs() < 1e-3);
 
-            let hole = Mark { id: 1, sheet: "holes".into(), normal_map: None, orm: None, parts: hit.parts, grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0 };
+            let hole = Mark { id: 1, sheet: "holes".into(), normal_map: None, orm: None, parts: hit.parts, grid: [1, 1], cell: [0, 0], at: hit.at, normal: hit.normal, angle: 0.0, size: 0.1, strength: 1.0, area: None, background: None, tint: None, painted: false };
             let state = Arc::new(SurfaceState { marks: vec![hole], ..default() });
             let on = world
                 .run_system_once(move |mut commands: Commands, models: Models, mut stores: Stores| {
                     let mut object = Object::new(state.clone());
-                    let sheets = BTreeMap::from([(Art { sheet: "holes".into(), relief: None, orm: None }, Handle::default())]);
-                    assert!(mark(&mut object, root, &sheets, &mut commands, &models, &mut stores));
+                    let inks = BTreeMap::from([(Art::from(&state.marks[0]), Ink::Material(Handle::default()))]);
+                    assert!(mark(&mut object, root, &inks, &Handle::default(), &mut commands, &models, &mut stores));
                     object.marks
                 })
                 .expect("system");

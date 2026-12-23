@@ -6,7 +6,7 @@ use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost, VehicleState};
 use crate::surface::store::{Place, SurfaceStore};
-use crate::surface::{Blend, Mask, SurfaceError, SurfaceErrorKind, SurfaceKey, SurfaceOp, SurfaceState, SurfaceTarget};
+use crate::surface::{Background, Blend, Ground, Mask, SurfaceError, SurfaceErrorKind, SurfaceKey, SurfaceOp, SurfaceState, SurfaceTarget};
 use std::fs;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -120,6 +120,13 @@ function on_init()
     assert(surface.remove("one", { part = "lid" }))
     spec.part = "body"
     assert(surface.add("one", spec))
+    local sign = { sheet = "textures/signs/a.dds", area = {0.1, 0.2, 0.6, 0.9}, background = "dark", tint = {0.5, 0.4, 0.3},
+        painted = true, at = {1, 2, 3}, normal = {0, 0, 1}, space = "rest", size = 0.5, part = "lid" }
+    assert(surface.add("one", sign))
+    sign.background, sign.tint = { of = {1, 0, 0}, high = 0.5 }, nil
+    assert(surface.add("one", sign))
+    sign.sheet = "textures/../a.dds"
+    assert(not surface.add("one", sign))
 end
 "#).unwrap();
     let store = store.lock();
@@ -134,7 +141,11 @@ end
     assert_eq!(all.mask, Mask::Map { map: "assets/mask.png".into(), channel: 3, uv: 1 });
     assert_eq!((all.blend, all.strength), (Blend::Multiply, 0.5));
     assert_eq!(all.tile.as_ref().unwrap().size, 0.25);
-    let [mark, body] = state.marks.as_slice() else { panic!("two marks are left: {:?}", state.marks) };
+    let [mark, body, sign, on_red] = state.marks.as_slice() else { panic!("four marks are left: {:?}", state.marks) };
+    assert_eq!((sign.sheet.as_str(), sign.area, sign.tint, sign.painted), ("textures/signs/a.dds", Some([0.1, 0.2, 0.6, 0.9]), Some([0.5, 0.4, 0.3]), true));
+    assert_eq!(sign.background, Some(Background { of: Ground::Dark, low: 0.3, high: 0.45 }));
+    assert_eq!(on_red.background, Some(Background { of: Ground::Color([1.0, 0.0, 0.0]), low: 0.12, high: 0.5 }));
+    assert_eq!((mark.background.is_none(), mark.painted), (true, false));
     assert_eq!((body.parts.as_slice(), body.normal_map.as_deref(), body.orm.as_deref()),
         (["body".to_owned()].as_slice(), Some("assets/relief.png"), Some("assets/orm.png")));
     assert_eq!((mark.id, mark.cell, mark.size, mark.normal), (2, [3, 0], 0.2, [0.0, 0.0, 1.0]));

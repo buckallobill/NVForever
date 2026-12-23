@@ -163,6 +163,27 @@ fn wipe(t: &Table) -> Result<api::WipeSpec> {
     Ok(api::WipeSpec { spot, layers, amount: req_f32(t, "amount")? })
 }
 
+/// A name or a colour alone has the usual limits.
+fn background(v: &Value) -> Result<Option<api::Background>> {
+    let limits = match v {
+        Value::Nil => return Ok(None),
+        Value::Table(t) if t.contains_key("of")? => Some(t),
+        _ => None,
+    };
+    let of = limits.map_or_else(|| Ok(v.clone()), |t| t.get::<Value>("of"))?;
+    let (of, low, high) = match &of {
+        Value::String(s) => match text(s)?.as_str() {
+            "alpha" => (api::Ground::Alpha, 0.0, 1.0),
+            "dark" => (api::Ground::Dark, 0.3, 0.45),
+            "light" => (api::Ground::Light, 0.55, 0.7),
+            _ => return Err(Error::runtime("background must be \"alpha\", \"dark\", \"light\" or a color")),
+        },
+        of => (api::Ground::Color(color(of, "background")?), 0.12, 0.25),
+    };
+    let or = |key: &str, usual: f32| limits.map_or(Ok(None), |t| opt_f32(t, key)).map(|v| v.unwrap_or(usual));
+    Ok(Some(api::Background { of, low: or("low", low)?, high: or("high", high)? }))
+}
+
 fn mark(t: &Table) -> Result<api::MarkSpec> {
     let cells = |key: &str| Ok::<_, Error>(match t.get::<Option<Table>>(key)? {
         Some(t) => pair::<u8>(&t)?,
@@ -182,6 +203,16 @@ fn mark(t: &Table) -> Result<api::MarkSpec> {
         angle: opt_f32(t, "angle")?.unwrap_or(0.0),
         size: req_f32(t, "size")?,
         strength: opt_f32(t, "strength")?.unwrap_or(1.0),
+        area: match t.get::<Option<Table>>("area")? {
+            Some(a) => Some((a.get(1)?, a.get(2)?, a.get(3)?, a.get(4)?)),
+            None => None,
+        },
+        background: background(&t.get::<Value>("background")?)?,
+        tint: match t.get::<Value>("tint")? {
+            Value::Nil => None,
+            v => Some(color(&v, "tint")?),
+        },
+        painted: t.get::<Option<bool>>("painted")?.unwrap_or(false),
     })
 }
 

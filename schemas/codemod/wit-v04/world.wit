@@ -996,14 +996,25 @@ interface surface {
         amount: f32,
     }
 
+    /// Which value of a picture's points tells the background: its alpha, how light, how dark, or
+    /// how far from a colour a point is.
+    variant ground { alpha, dark, light, color(tuple<f32, f32, f32>) }
+
+    /// Points at low or under it are left out, those at high or over it are whole. 0 to 1, of the
+    /// picture's values as stored.
+    record background { of: ground, low: f32, high: f32 }
+
     /// One cell of a picture sheet, laid on the surface at `at`. Size is in the space of `at`.
     record mark-spec {
+        /// An `assets/` picture of the mod, or `textures\....dds` out of the player's own game,
+        /// read only. One the player does not have draws nothing, with one line in the log.
         sheet: string,
         /// Relief, in the same cells as the sheet.
         normal-map: option<string>,
         /// Shade, roughness and metal in red, green and blue, in the same cells.
         orm: option<string>,
-        /// The name `remove-marks` finds it by. None: the named nodes it is put on, for a world point.
+        /// The name `remove-marks` finds it by; when a node of the model has it, the mark goes on that
+        /// node or one under it. None: the named nodes it is put on, for a world point.
         part: option<string>,
         /// Columns and rows of the sheet.
         grid: tuple<u8, u8>,
@@ -1016,6 +1027,15 @@ interface surface {
         angle: f32,
         size: f32,
         strength: f32,
+        /// Left, top, right and bottom of what is shown of the sheet, 0 to 1; the grid is then one
+        /// cell. It keeps its shape: size is its longer side.
+        area: option<tuple<f32, f32, f32, f32>>,
+        /// None: the picture's alpha.
+        background: option<background>,
+        /// Its one colour, in place of the picture's.
+        tint: option<tuple<f32, f32, f32>>,
+        /// It is part of the paint: wear, layers and wiping go over it as they do beside it.
+        painted: bool,
     }
 
     record mark-patch { strength: option<f32>, size: option<f32>, angle: option<f32> }

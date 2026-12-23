@@ -8,8 +8,12 @@ use std::thread::JoinHandle;
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use fnv_dds::Dds;
+use nvf_assets::data::GameData;
+use nvf_play::codemod_p2a::fnv_codemod::surface::is_game_picture;
 use nvf_play::codemod_p2a::Phase2aBridge;
 
+use super::cut::Cut;
 use super::material::sampler;
 use crate::codemod_gltf::CodeModAssetBudget;
 use crate::codemod_gltf_pbr::{build_mipmapped_gltf_image, DecodedRawRgba, GltfSamplerKey, MipKind};
@@ -26,6 +30,8 @@ pub(super) enum Picture {
     /// A picture in place of the file's own; with a cut-off, its alpha keeps its share of the
     /// surface in the smaller mips.
     Base { path: String, cutoff: Option<u8> },
+    /// A mark's picture out of a larger one.
+    Cut(Cut),
     /// A mark's relief.
     Relief(String),
     /// A mark's shade, roughness and metal.
@@ -85,13 +91,41 @@ fn stack(slices: Vec<Image>) -> Result<Image, String> {
     Ok(first)
 }
 
+/// The largest level of a .dds file, points as stored.
+fn decode_dds(bytes: &[u8], limits: &CodeModAssetBudget) -> Result<DecodedRawRgba, String> {
+    let dds = Dds::parse(bytes).map_err(|e| format!("{e:?}"))?;
+    let (width, height) = dds.header.level_dims(0);
+    if width.max(height) > limits.max_texture_dim {
+        return Err(format!("{width}x{height} is over the limit of {}", limits.max_texture_dim));
+    }
+    let level = dds.levels.first().and_then(|face| face.first()).ok_or("no picture in it")?;
+    let rgba = if dds.format.block_bytes().is_some() { fnv_dds::decode_blocks(dds.format, width, height, level) } else { fnv_dds::to_rgba8(dds.format, level) };
+    let rgba = rgba.filter(|rgba| rgba.len() == width as usize * height as usize * 4).ok_or_else(|| format!("{:?} cannot be read", dds.format))?;
+    Ok(DecodedRawRgba { width, height, rgba })
+}
+
+/// A picture file of the mod, or of the player's own game where `path` names one.
+fn read(path: &str, owner: &str, bridge: &Phase2aBridge, game: Option<&GameData>, limits: &CodeModAssetBudget) -> Result<Vec<u8>, String> {
+    if !is_game_picture(path) {
+        return bridge.read_mod_asset(owner, path, &[".png", ".dds"], limits.max_file_bytes);
+    }
+    let game = game.ok_or("no game files are open")?;
+    let bytes = game.vfs.read(path).ok_or("not in this game's files")?.map_err(|e| e.to_string())?;
+    if bytes.len() > limits.max_file_bytes {
+        return Err(format!("{} bytes are over the limit of {}", bytes.len(), limits.max_file_bytes));
+    }
+    Ok(bytes)
+}
+
 fn build(what: &Picture, limits: &CodeModAssetBudget, read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Image, String> {
     let decode = |path: &str| {
-        read(path).and_then(|bytes| decode_paint_png(&bytes, limits)).map_err(|e| format!("{path}: {e}"))
+        let dds = path.to_ascii_lowercase().ends_with(".dds");
+        read(path).and_then(|bytes| if dds { decode_dds(&bytes, limits) } else { decode_paint_png(&bytes, limits) }).map_err(|e| format!("{path}: {e}"))
     };
     let mips = |raw: &DecodedRawRgba, srgb: bool, kind: MipKind| build_mipmapped_gltf_image(raw, srgb, kind, GltfSamplerKey::default());
     let mut image = match what {
         Picture::Color(path) => mips(&decode(path)?, true, MipKind::ColorSrgb)?,
+        Picture::Cut(cut) => mips(&cut.make(&decode(&cut.path)?)?, true, MipKind::ColorSrgb)?,
         Picture::Relief(path) => mips(&decode(path)?, false, MipKind::NormalMap)?,
         Picture::Orm(path) => mips(&decode(path)?, false, MipKind::LinearData)?,
         Picture::Base { path, cutoff } => {
@@ -132,7 +166,7 @@ fn build(what: &Picture, limits: &CodeModAssetBudget, read: impl Fn(&str) -> Res
 
 impl Pictures {
     /// The picture, for the frame at `now` seconds. The first call starts reading it.
-    pub(super) fn get(&mut self, key: &PictureKey, bridge: &Phase2aBridge, limits: &CodeModAssetBudget, now: f32) -> Got {
+    pub(super) fn get(&mut self, key: &PictureKey, bridge: &Phase2aBridge, game: Option<&GameData>, limits: &CodeModAssetBudget, now: f32) -> Got {
         if let Some((slot, used)) = self.slots.get_mut(key) {
             *used = now;
             return match slot {
@@ -141,8 +175,8 @@ impl Pictures {
                 Slot::Failed => Got::Failed,
             };
         }
-        let (bridge, limits, (owner, what)) = (bridge.clone(), *limits, key.clone());
-        let job = std::thread::spawn(move || build(&what, &limits, |path| bridge.read_mod_asset(&owner, path, &[".png"], limits.max_file_bytes)));
+        let (bridge, game, limits, (owner, what)) = (bridge.clone(), game.cloned(), *limits, key.clone());
+        let job = std::thread::spawn(move || build(&what, &limits, |path| read(path, &owner, &bridge, game.as_ref(), &limits)));
         self.slots.insert(key.clone(), (Slot::Reading(job), now));
         Got::Waiting
     }
@@ -272,6 +306,21 @@ mod tests {
         assert_eq!(data[data.len() / 2..data.len() / 2 + 4], [50, 60, 70, 255]);
         let flat = made(&Picture::TileNormals(vec![Some("a".into()), None])).expect("relief").data.expect("data");
         assert_eq!(flat[flat.len() / 2..flat.len() / 2 + 4], [128, 128, 255, 255]);
+    }
+
+    #[test]
+    fn a_dds_is_read_by_its_largest_level() {
+        // 2x1 points of A8R8G8B8, blue first.
+        let mut file = vec![0; 128];
+        let put = |file: &mut Vec<u8>, at: usize, v: u32| file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        file[..4].copy_from_slice(b"DDS ");
+        for (at, v) in [(4, 124), (8, 0x100F), (12, 1), (16, 2), (20, 8), (76, 32), (80, 0x41), (88, 32), (92, 0x00FF_0000), (96, 0xFF00), (100, 0xFF), (104, 0xFF00_0000), (108, 0x1000)] {
+            put(&mut file, at, v);
+        }
+        file.extend([30, 20, 10, 40, 70, 60, 50, 80]);
+        let raw = decode_dds(&file, &CodeModAssetBudget::standard()).expect("dds");
+        assert_eq!((raw.width, raw.height, raw.rgba), (2, 1, vec![10, 20, 30, 40, 50, 60, 70, 80]));
+        assert!(decode_dds(&file[..100], &CodeModAssetBudget::standard()).is_err());
     }
 
     #[test]

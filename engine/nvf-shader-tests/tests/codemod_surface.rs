@@ -16,6 +16,8 @@ const LOOKS: &[&[&str]] = &[
     &["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_WIPE"],
     &["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_TILES"],
     &["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_WIPE", "NVF_SURFACE_TILES"],
+    &["NVF_SURFACE", "NVF_SURFACE_INK", "VERTEX_COLORS"],
+    &["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_WIPE", "NVF_SURFACE_TILES", "NVF_SURFACE_INK", "VERTEX_COLORS"],
 ];
 
 #[test]
@@ -26,6 +28,7 @@ fn every_look_composes_on_every_part() {
             let defs = [*part, *look].concat();
             let wgsl = compiler.compile(FRAGMENT, &defs).wgsl.clone();
             assert!(wgsl.contains("surface_masks"), "{defs:?}");
+            assert_eq!(wgsl.contains("sample_ink"), defs.contains(&"NVF_SURFACE_INK"), "{defs:?}");
             assert_eq!(wgsl.contains("surface_wipe"), defs.contains(&"NVF_SURFACE_WIPE"), "{defs:?}");
             assert_eq!(wgsl.contains("surface_tiles"), defs.contains(&"NVF_SURFACE_TILES"), "{defs:?}");
             if defs.contains(&"NVF_REST_POSE") {

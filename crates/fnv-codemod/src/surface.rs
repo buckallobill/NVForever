@@ -39,6 +39,7 @@ pub const MAX_WRITES_PER_FRAME: usize = 128;
 /// The longest [`SurfaceState::pack`]: a grid with no two equal neighbours, and the rest full.
 pub const MAX_PACKED_BYTES: usize = 256 * 1024;
 
+const MAX_GAME_PATH_BYTES: usize = 260;
 const PICTURES: &[&str] = &[".png", ".jpg", ".jpeg", ".ktx2", ".dds"];
 const PACK_VERSION: u8 = 1;
 
@@ -151,11 +152,33 @@ pub struct Material {
     pub layers: Vec<Layer>,
 }
 
+/// What of a picture is background, by one value of each point: a point at `low` or below is
+/// left out, one at `high` or above is whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Background {
+    pub of: Ground,
+    pub low: f32,
+    pub high: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Ground {
+    /// The value is the picture's alpha.
+    Alpha,
+    /// How light the point is as stored, 0 to 1.
+    Dark,
+    /// How dark it is.
+    Light,
+    /// How far from this colour it is, both as stored: 1 is from black to white.
+    Color(Color),
+}
+
 /// A small picture that stays where it was put on the surface.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     /// Counts up over the object's life, so the lowest is the oldest.
     pub id: u32,
+    /// A picture of the mod, or `textures\....dds` out of the player's own game.
     pub sheet: String,
     /// Relief, in the same cells as `sheet`.
     pub normal_map: Option<String>,
@@ -175,6 +198,14 @@ pub struct Mark {
     pub strength: f32,
     /// The named nodes of the model it is on, outermost first, or the one name its mod gave.
     pub parts: Vec<String>,
+    /// Left, top, right and bottom of the part of `sheet` that is shown, 0 to 1, for a grid of one
+    /// cell. It keeps its shape: `size` is its longer side.
+    pub area: Option<[f32; 4]>,
+    pub background: Option<Background>,
+    /// Its one colour, in place of the picture's; what is light and dark in it stays faintly.
+    pub tint: Option<Color>,
+    /// Part of the surface's paint: wear, layers and wiping go over it as they do beside it.
+    pub painted: bool,
 }
 
 /// Everything one object carries.
@@ -436,6 +467,22 @@ fn picture(path: &str, what: &str) -> Result<(), String> {
     validate_asset_path(path, PICTURES, false, what)
 }
 
+/// Whether a mark's picture is one of the player's own game, not of the mod.
+pub fn is_game_picture(path: &str) -> bool {
+    path.get(..9).is_some_and(|start| start.eq_ignore_ascii_case("textures\\") || start.eq_ignore_ascii_case("textures/"))
+}
+
+fn sheet(path: &str) -> Result<(), String> {
+    if !is_game_picture(path) {
+        return picture(path, "sheet");
+    }
+    let plain = path.len() <= MAX_GAME_PATH_BYTES
+        && path.to_ascii_lowercase().ends_with(".dds")
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7F || matches!(b, b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+        && path.split(['/', '\\']).all(|step| !matches!(step, "" | "." | ".."));
+    if plain { Ok(()) } else { Err(format!("sheet {path:?} is not a texture path of the game")) }
+}
+
 fn layout(uv: u8) -> Result<(), String> {
     if uv > 1 {
         return Err("uv must be 0 or 1".into());
@@ -546,7 +593,31 @@ impl Material {
 
 impl Mark {
     pub fn validate(&self) -> Result<(), String> {
-        picture(&self.sheet, "sheet")?;
+        sheet(&self.sheet)?;
+        if let Some(area) = self.area {
+            area.iter().try_for_each(|&v| within(v, 0.0, 1.0, "area"))?;
+            if area[0] >= area[2] || area[1] >= area[3] {
+                return Err("area is left, top, right, bottom".into());
+            }
+            if self.grid != [1, 1] {
+                return Err("a mark has a grid or an area, not both".into());
+            }
+        }
+        if let Some(b) = &self.background {
+            within(b.low, 0.0, 1.0, "background low")?;
+            within(b.high, 0.0, 1.0, "background high")?;
+            if b.low >= b.high {
+                return Err("background low must be under high".into());
+            }
+            if let Ground::Color(c) = b.of {
+                color(c, "background")?;
+            }
+        }
+        self.tint.map_or(Ok(()), |c| color(c, "tint"))?;
+        let cut = self.painted || self.area.is_some() || self.background.is_some() || self.tint.is_some() || is_game_picture(&self.sheet);
+        if cut && (self.normal_map.is_some() || self.orm.is_some()) {
+            return Err("normal_map and orm go with a plain sheet of the mod only".into());
+        }
         self.normal_map.iter().try_for_each(|p| picture(p, "normal_map"))?;
         self.orm.iter().try_for_each(|p| picture(p, "orm"))?;
         if self.parts.len() > MAX_MARK_PARTS {
@@ -763,7 +834,9 @@ impl SurfaceState {
         self.last_mark = id;
         self.marks.push(mark);
         if self.marks.len() > MAX_MARKS {
-            self.marks.remove(0);
+            // What passes over a surface makes room before what is painted on it.
+            let oldest = self.marks.iter().position(|m| !m.painted).unwrap_or(0);
+            self.marks.remove(oldest);
         }
         Ok((id, Dirty { marks: true, ..Dirty::default() }))
     }

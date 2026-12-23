@@ -170,6 +170,8 @@ surface.wipe(handle, { at = hit, radius = 12, layers = {"dust"}, amount = 0.3 })
 surface.wipe(handle, { layers = {"damp"}, amount = 0.3 })                     -- the whole object
 local id = surface.add(handle, { sheet = "assets/marks.png", grid = {4, 4}, cell = {2, 1},
     at = hit, normal = normal, size = 8 })
+surface.add(handle, { sheet = "textures/signs/sign01.dds", area = {0.1, 0.2, 0.6, 0.9}, background = "dark",
+    tint = {0.8, 0.5, 0.1}, painted = true, part = "lid", space = "rest", at = {0.4, 0.7, 1.1}, normal = {1, 0, 0}, size = 0.5 })
 surface.set_mark(handle, id, { strength = 0.5 })
 surface.remove(handle, "all")                                                 -- or an id, {near, radius} or {part = "lid"}
 surface.set(handle, nil)                                                      -- the file's own look
@@ -190,7 +192,19 @@ surface.set(handle, nil)                                                      --
 - **Marks** can have relief (`normal_map`, green up as in glTF) and shade, roughness and metal (`orm`), pictures with the same cells
   as `sheet`. A mark put on at a world point keeps the names of the model's nodes it lies on, so
   `surface.remove(handle, { part = "lid" })` takes off all on that node and on the nodes under it. With `at` in rest
-  space give the name yourself (`part = "lid"`).
+  space give the name yourself (`part = "lid"`): when the model has a node of that name the mark goes on it,
+  and turns with it.
+- **Signs.** `sheet` may also be a `textures/....dds` of the player's own game or of a mod it has loaded; it is
+  read there and never copied, and a player without the file sees nothing there (one line in the log).
+  `area` is the part of the picture to use, as fractions {left, top, right, bottom}; it keeps its shape and
+  `size` is its longer side. `background` says what to leave out: `"alpha"` (the usual), `"dark"`, `"light"` or a
+  colour, or `{ of = ..., low = ..., high = ... }` with own limits: at `low` or under it a point is left out, at
+  `high` or over it it stays whole. The values are 0 to 1 of the picture as stored: alpha, how light, how dark,
+  how far from the colour. `tint` gives it one colour. All of these work on the mod's own pictures too, without
+  `normal_map` and `orm`.
+- **Painted marks** (`painted = true`) are part of the paint: vehicle paint's wear, the layers and wiping go over
+  them as beside them, and they are the last to go when an object has more than 40 marks. On a look with a
+  `base_map`, that picture's alpha says where paint is left (1) and where the mark is missing with it (0).
 - **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's
   own space in its rest pose (`"rest"`); radius and size go with it. A world point that is not on
   the drawn model is dropped with a line in the log. What is kept, and what `list` tells, is
