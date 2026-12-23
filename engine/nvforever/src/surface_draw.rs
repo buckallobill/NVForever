@@ -178,6 +178,8 @@ struct Inked {
     part: Entity,
     own: Own,
     picture: Handle<Image>,
+    /// How many painted pictures of the part go over it.
+    later: usize,
     material: Handle<SurfaceMaterial>,
 }
 
@@ -566,7 +568,7 @@ fn sync(
         } else if repaint {
             let mut inked = std::mem::take(&mut object.inked);
             for ink in &mut inked {
-                let Some((own, material)) = ink_on(ink.part, &ink.picture, &object.dressed, &blank, &stores) else { continue };
+                let Some((own, material)) = ink_on(ink.part, &ink.picture, ink.later, &object.dressed, &blank, &stores) else { continue };
                 ink.own = own;
                 if let Err(e) = stores.looks.insert(ink.material.id(), material) {
                     warn!("surface: a painted mark was not updated: {e}");
@@ -612,7 +614,7 @@ fn values(object: &mut Object, now: f32, frame: f32, stores: &mut Stores) -> boo
 }
 
 /// The material a painted mark has on a part: the part's look, or what it has of its own.
-fn ink_on(part: Entity, picture: &Handle<Image>, dressed: &[Dressed], blank: &Handle<Image>, stores: &Stores) -> Option<(Own, SurfaceMaterial)> {
+fn ink_on(part: Entity, picture: &Handle<Image>, later: usize, dressed: &[Dressed], blank: &Handle<Image>, stores: &Stores) -> Option<(Own, SurfaceMaterial)> {
     let own = stores.own(part)?;
     let look = dressed.iter().find(|d| d.entity == part).and_then(|d| Some((stores.looks.get(&d.material)?.clone(), d.look.base_map.is_some())));
     let (under, worn) = match look {
@@ -623,7 +625,7 @@ fn ink_on(part: Entity, picture: &Handle<Image>, dressed: &[Dressed], blank: &Ha
             (SurfaceMaterial { base, extension: SurfaceExt { params, paint_kw, look, masks: Some(blank.clone()), ..default() } }, false)
         }
     };
-    Some((own, material::ink(under, picture.clone(), worn)))
+    Some((own, material::ink(under, picture.clone(), worn, later)))
 }
 
 /// The alpha a material is cut out at.
@@ -784,7 +786,10 @@ fn mark(object: &mut Object, root: Entity, inks: &BTreeMap<Art, Ink>, blank: &Ha
         }
     }
     let scale = root_scale(root, stores);
+    let painted: Vec<(usize, u32)> = groups.iter().filter(|((_, art), _)| art.painted).map(|((part, _), marks)| (*part, marks[0].id)).collect();
     for ((part, art), marks) in groups {
+        // Painted pictures lie over each other in the order they came.
+        let later = painted.iter().filter(|(on, id)| *on == part && *id > marks[0].id).count();
         let (entity, mesh, rest, _) = &parts[part];
         object.marked.push((*entity, mesh.id()));
         let Some(ink) = inks.get(&art) else { continue };
@@ -803,10 +808,10 @@ fn mark(object: &mut Object, root: Entity, inks: &BTreeMap<Art, Ink>, blank: &Ha
                 spawned.insert(MeshMaterial3d(material.clone()));
             }
             Ink::Paint(picture) => {
-                if let Some((own, material)) = ink_on(*entity, picture, &object.dressed, blank, stores) {
+                if let Some((own, material)) = ink_on(*entity, picture, later, &object.dressed, blank, stores) {
                     let material = stores.looks.add(material);
                     spawned.insert(MeshMaterial3d(material.clone()));
-                    object.inked.push(Inked { part: *entity, own, picture: picture.clone(), material });
+                    object.inked.push(Inked { part: *entity, own, picture: picture.clone(), later, material });
                 }
             }
         }

@@ -204,7 +204,8 @@ surface.set(handle, nil)                                                      --
   `brightness` (0 to 4, usually 1) makes a dull picture clearer. All of these work on the mod's own pictures too, without
   `normal_map` and `orm`.
 - **Painted marks** (`painted = true`) are part of the paint: vehicle paint's wear, the layers and wiping go over
-  them as beside them, and they are the last to go when an object has more than 40 marks. `remove` with `"all"` or a place takes them
+  them as beside them, and they are the last to go when an object has more than 40 marks. On one part a later picture goes over an
+  earlier one, and bullet holes go over both. `remove` with `"all"` or a place takes them
   too: to clear bullet holes only, remove those by id or part. On a look with a
   `base_map`, that picture's alpha says where paint is left (1) and where the mark is missing with it (0).
 - **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's

@@ -235,17 +235,18 @@ pub(super) fn pack(look: &Look, from_mesh: Mat4, wipe: Option<&WipeGrid>, slices
 }
 
 /// Before the marks that are not painted: blended things are drawn by the distance of their
-/// middle, and those of one part differ by up to this.
+/// middle, and those of one part differ by up to this. What is behind a mark's own surface is
+/// hidden by it, so being early costs nothing.
 const INK_BIAS: f32 = -64.0;
 
 /// The material of a painted mark on a part drawn with `under`: all of it, with `picture` for
 /// paint. `worn`: the mod gave the part's picture, so its alpha means something; that of a file
-/// whose material is opaque need not.
-pub(super) fn ink(under: SurfaceMaterial, picture: Handle<Image>, worn: bool) -> SurfaceMaterial {
+/// whose material is opaque need not. `later`: how many painted pictures of the part go over it.
+pub(super) fn ink(under: SurfaceMaterial, picture: Handle<Image>, worn: bool, later: usize) -> SurfaceMaterial {
     let SurfaceMaterial { mut base, mut extension } = under;
     let worn = worn || base.alpha_mode != AlphaMode::Opaque;
     base.alpha_mode = AlphaMode::Blend;
-    base.depth_bias = INK_BIAS;
+    base.depth_bias = INK_BIAS * (later + 1) as f32;
     extension.look.tint = Vec4::ZERO;
     extension.look.counts.w = (extension.look.counts.w & !1) | INK | if worn { INK_WORN } else { 0 };
     extension.color_map = Some(picture);
@@ -316,8 +317,10 @@ mod tests {
     fn a_painted_mark_has_its_parts_look_and_no_colour_map_of_it() {
         let look = Look { color_map: Some("c".into()), layers: vec![Layer { mask: Mask::Up, ..default() }], ..default() };
         let part = SurfaceMaterial { base: default(), extension: SurfaceExt { look: pack(&look, Mat4::IDENTITY, None, &[]), ..default() } };
-        assert_eq!(ink(part.clone(), Handle::default(), true).extension.look.counts.w, INK | INK_WORN);
-        let made = ink(part.clone(), Handle::default(), false).extension;
+        assert_eq!(ink(part.clone(), Handle::default(), true, 0).extension.look.counts.w, INK | INK_WORN);
+        let made = ink(part.clone(), Handle::default(), false, 0).extension;
+        let bias = |later| ink(part.clone(), Handle::default(), false, later).base.depth_bias;
+        assert!(bias(1) < bias(0) && bias(0) < 0.0, "the older one is drawn first");
         assert_eq!((made.look.tint.w, made.look.counts.w), (0.0, INK));
         assert_eq!(made.look.layers, part.extension.look.layers);
         assert_eq!(SurfaceKey::from(&made).defs().collect::<Vec<_>>(), ["NVF_SURFACE", "NVF_REST_POSE", "NVF_SURFACE_INK"]);
