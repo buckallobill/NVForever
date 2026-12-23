@@ -3665,54 +3665,72 @@ mod tests {
         }
     }
 
-    /// Walks, sprints or jumps a character against a parked Highwayman, upright or on its roof, with the box the
-    /// engine lays over a mod car for aiming; returns how far the car went, game units.
-    fn car_moved_by_a_person(dt: f32, on_roof: bool, speed: f32, jump: bool) -> f32 {
+    /// Has a character make `how` at a parked Highwayman lying as `rotation` says, with the box the engine lays
+    /// over a mod car for aiming (it stays level however the car lies); `wide` lays one a unit outside the chassis
+    /// sides instead, a solid thing to touch right beside the car. Returns the farthest the car went, game units.
+    fn car_moved_by_a_person(dt: f32, rotation: [f32; 4], wide: bool, how: &str) -> f32 {
         let mut w = test_track(5000.0, Some(0));
         w.params.dt = dt;
         w.w.integration_parameters.dt = dt;
         let vid = VEHICLE_PHYS_ID_BASE + 90;
-        let mut spec = highwayman_spec([0.0, 0.0, if on_roof { 110.0 } else { 10.0 }]);
-        if on_roof {
-            spec.rotation = [0.0, 1.0, 0.0, 0.0];
-        }
+        let mut spec = highwayman_spec([0.0, 0.0, if rotation[3] == 1.0 { 10.0 } else { 160.0 }]);
+        spec.rotation = rotation;
         w.add_vehicle(vid, spec).unwrap();
         let steps = |secs: f32| (secs / dt).ceil() as usize;
-        for _ in 0..steps(4.0) {
+        for _ in 0..steps(6.0) {
             w.step();
         }
         let at = w.vehicle_state(vid).unwrap().pos;
-        // A unit outside the chassis, as a box round a car's mesh is here and there.
-        let (x, y) = (1.05 * 70.0 + 1.0, 2.70 * 70.0);
-        let (lo, hi) = if on_roof { (at[2] - 90.0, at[2]) } else { (at[2], at[2] + 90.0) };
+        let aabb = w.w.colliders[w.vehicles[&vid].collider].compute_aabb();
+        let (near, far, top) = (aabb.mins.x / w.k, aabb.maxs.x / w.k, aabb.maxs.z / w.k);
+        let (lo, hi) = if wide {
+            ([near - 1.0, aabb.mins.y / w.k, 0.0], [far + 1.0, aabb.maxs.y / w.k, top + 20.0])
+        } else {
+            ([at[0] - 48.0, at[1] - 90.0, at[2] - 28.0], [at[0] + 48.0, at[1] + 90.0, at[2] + 28.0])
+        };
         let verts: Vec<[f32; 3]> = (0..8)
-            .map(|i| [at[0] + if i & 1 == 0 { -x } else { x }, at[1] + if i & 2 == 0 { -y } else { y }, if i & 4 == 0 { lo } else { hi }])
+            .map(|i| std::array::from_fn(|n| if i & (1 << n) == 0 { lo[n] } else { hi[n] }))
             .collect();
         let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
         let tris: Vec<[u32; 3]> = faces.iter().flat_map(|f| [[f[0], f[1], f[2]], [f[0], f[2], f[3]]]).collect();
         assert!(w.add_query_trimesh(0xFF00_0090, &verts, &tris));
         assert!(w.set_vehicle_own_refs(vid, [0xFF00_0090]));
         w.update_queries();
-        let mut c = w.add_character(0x14, Default::default(), [at[0] - 180.0, at[1], 1.0]);
-        for _ in 0..steps(3.0) {
-            w.move_character(&mut c, crate::CharacterInput { velocity: [speed, 0.0], jump, ..Default::default() });
+        let start = if how == "landing on the edge" { [near, at[1], top + 100.0] } else { [near - 150.0, at[1], 1.0] };
+        let mut c = w.add_character(0x14, Default::default(), start);
+        let mut moved = 0.0f32;
+        let mut reached = start[0];
+        for step in 0..steps(5.0) {
+            let t = step as f32 * dt;
+            let (speed, jump) = match how {
+                "walking" => (150.0, false),
+                "sprinting" => (450.0, false),
+                "jumping into it" => (450.0, true),
+                "jumping while touching" => (150.0, t > 1.5),
+                // Down onto the edge, then hopping there and on across it.
+                _ => (60.0, t > 1.5),
+            };
+            let speed = if t < 3.5 { speed } else { 0.0 };
+            w.move_character(&mut c, crate::CharacterInput { velocity: [speed, 0.0], jump: jump && t < 3.5, ..Default::default() });
             w.step();
+            reached = reached.max(c.feet[0]);
+            let now = w.vehicle_state(vid).unwrap().pos;
+            moved = moved.max((now[0] - at[0]).hypot(now[1] - at[1]));
         }
-        assert!(c.feet[0] > at[0] - 180.0 + 40.0, "the character reached the car: {:?}", c.feet);
-        for _ in 0..steps(2.0) {
-            w.step();
-        }
-        let now = w.vehicle_state(vid).unwrap().pos;
-        (now[0] - at[0]).hypot(now[1] - at[1])
+        assert!(reached > near - 40.0, "{how}: the character never got to the car ({reached} of {near})");
+        moved
     }
 
     #[test]
     fn a_person_cannot_push_a_parked_car() {
+        let side = std::f32::consts::FRAC_1_SQRT_2;
         for dt in [0.007, 0.016, 0.033] {
-            for on_roof in [false, true] {
-                for (how, speed, jump) in [("walking", 150.0, false), ("sprinting", 450.0, false), ("jumping", 450.0, true)] {
-                    let moved = car_moved_by_a_person(dt, on_roof, speed, jump);
-                    assert!(moved < 3.0, "{how} at {dt} s, on the roof {on_roof}: the car moved {moved}");
+            for (lying, rotation) in [("upright", [0.0, 0.0, 0.0, 1.0]), ("on its roof", [0.0, 1.0, 0.0, 0.0]), ("on its side", [0.0, side, 0.0, side])] {
+                for wide in [false, true] {
+                    for how in ["walking", "sprinting", "jumping into it", "jumping while touching", "landing on the edge"] {
+                        let moved = car_moved_by_a_person(dt, rotation, wide, how);
+                        assert!(moved < 3.0, "{how} at {dt} s, {lying}, wide box {wide}: the car moved {moved}");
+                    }
                 }
             }
         }
