@@ -829,10 +829,57 @@ const MAX_EYE_FROM_FEET: f32 = 300.0;
 
 /// Rest the mod layers while the full Pip-Boy has the view and one gives the eye. Before the frame's systems, so
 /// the body, the camera and the visibility mask all see the same answer.
-fn rest_camera_layers(pip: Option<Res<crate::pipboy::PipBoy>>, layers: Option<ResMut<CameraLayerState>>) {
-    if let Some(mut layers) = layers {
-        layers.set_resting(pip.is_some_and(|p| p.has_the_view()));
+///
+/// A first-person layer may look somewhere else than the player does (a rider looking along the horse). The player
+/// then has that look for as long as the layers rest, so the view stays where it was, and their own back after.
+fn rest_camera_layers(
+    pip: Option<Res<crate::pipboy::PipBoy>>,
+    layers: Option<ResMut<CameraLayerState>>,
+    player: Option<ResMut<Player>>,
+    mut kept: Local<Option<KeptLook>>,
+) {
+    let Some(mut layers) = layers else { return };
+    let was = layers.is_resting();
+    let look = layers.eye_look();
+    layers.set_resting(pip.is_some_and(|p| p.has_the_view()));
+    if layers.is_resting() == was {
+        return;
     }
+    if let Some(mut player) = player {
+        let player = &mut *player;
+        turn_for_rest(layers.is_resting(), look, &mut kept, (&mut player.heading, &mut player.pitch));
+    }
+}
+
+/// The player's own heading and pitch from before the layers rested, and the layer's look they took instead
+/// (compass radians; pitch negative looking down).
+#[derive(Debug, Clone, Copy)]
+struct KeptLook {
+    own: (f32, f32),
+    taken: (f32, f32),
+}
+
+/// The player's heading and pitch as the layers start (`resting`) or stop resting.
+fn turn_for_rest(resting: bool, look: Option<(f32, f32)>, kept: &mut Option<KeptLook>, player: (&mut f32, &mut f32)) {
+    let (heading, pitch) = player;
+    if resting {
+        *kept = look.map(|taken| KeptLook { own: (*heading, *pitch), taken });
+        if let Some(taken) = look {
+            (*heading, *pitch) = taken;
+        }
+    } else if let Some(k) = kept.take() {
+        // Turned since (moved by the Pip-Boy's map, say): that stays.
+        if (*heading, *pitch) == k.taken {
+            (*heading, *pitch) = k.own;
+        }
+    }
+}
+
+/// Compass heading and pitch of the view from `from` to `at`, game space; none straight up or down.
+fn look_angles(from: [f32; 3], at: [f32; 3]) -> Option<(f32, f32)> {
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|i| at[i] - from[i]);
+    let flat = x.hypot(y);
+    (flat > 1e-3).then(|| (x.atan2(y).rem_euclid(std::f32::consts::TAU), z.atan2(flat)))
 }
 
 /// Scoped layered camera modifiers (`place_camera` pose overrides + cosmetic roll/FOV/trauma).
@@ -999,6 +1046,19 @@ impl CameraLayerState {
 
     pub(crate) fn is_resting(&self) -> bool {
         self.resting
+    }
+
+    /// Where a first-person view the layers give now looks: none for a chase camera, an attached one, a view that
+    /// follows the player's own look, or layers at rest.
+    fn eye_look(&self) -> Option<(f32, f32)> {
+        if self.top_attach().is_some() {
+            return None;
+        }
+        let view = self.resolve_pose(0.0);
+        if view.body_visibility != BodyVisibility::HideHead {
+            return None;
+        }
+        look_angles(view.override_pos?, view.look_at?)
     }
 
     /// The pose layer that says where the player's own eye is: `override_pos` with hide-head
@@ -4319,6 +4379,45 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_person_look_is_the_players_while_its_layers_rest() {
+        let mut layers = CameraLayerState::default();
+        // Looking west and level, while the player faces south and a little down.
+        let ride = CameraLayerSpec {
+            weight: 1.0,
+            override_pos: Some([10.0, 0.0, 60.0]),
+            look_at: Some([-90.0, 0.0, 60.0]),
+            body_visibility: BodyVisibility::HideHead,
+            ..Default::default()
+        };
+        assert!(layers.set_layer("horse", "eye", ride));
+        layers.note_eye([0.0, 0.0, 10.0]);
+        let own = (std::f32::consts::PI, -0.25);
+        let (mut heading, mut pitch) = own;
+        let mut kept = None;
+        let look = layers.eye_look();
+        layers.set_resting(true);
+        turn_for_rest(true, look, &mut kept, (&mut heading, &mut pitch));
+        assert!((heading - 1.5 * std::f32::consts::PI).abs() < 1e-5 && pitch.abs() < 1e-5, "{heading} {pitch}");
+        assert_eq!(layers.eye_look(), None, "nothing to take while they rest");
+        turn_for_rest(false, None, &mut kept, (&mut heading, &mut pitch));
+        assert_eq!((heading, pitch), own);
+
+        // Moved while the Pip-Boy was up: the new facing stays.
+        turn_for_rest(true, look, &mut kept, (&mut heading, &mut pitch));
+        heading = 0.5;
+        turn_for_rest(false, None, &mut kept, (&mut heading, &mut pitch));
+        assert_eq!(heading, 0.5);
+    }
+
+    #[test]
+    fn a_chase_camera_gives_the_player_no_look() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { weight: 1.0, override_pos: Some([-170.0, 0.0, 140.0]), look_at: Some([0.0, 0.0, 60.0]), ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert_eq!(layers.eye_look(), None);
+    }
 
     #[test]
     fn an_attached_layers_place_is_drawn_between_steps_and_cuts_stay_cuts() {
