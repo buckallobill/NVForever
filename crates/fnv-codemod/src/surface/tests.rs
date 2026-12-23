@@ -258,6 +258,13 @@ fn a_painted_mark_outlives_those_that_pass_over_it() {
     assert_eq!(s.marks.len(), MAX_MARKS);
     assert_eq!((s.marks[0].id, s.marks[0].painted, s.marks[1].id), (1, true, 4));
     assert_eq!(SurfaceState::unpack(&s.pack()).unwrap(), s);
+    // Where all are painted, a new one still finds room.
+    let mut s = SurfaceState::default();
+    for _ in 0..MAX_MARKS {
+        s.add_mark(Mark { painted: true, ..mark([0.0; 3]) }).unwrap();
+    }
+    let (id, _) = s.add_mark(mark([0.0; 3])).unwrap();
+    assert_eq!((s.marks.len(), s.marks[0].id, s.marks.last().map(|m| m.id)), (MAX_MARKS, 2, Some(id)));
 }
 
 #[test]

@@ -837,8 +837,8 @@ impl SurfaceState {
         self.last_mark = id;
         self.marks.push(mark);
         if self.marks.len() > MAX_MARKS {
-            // What passes over a surface makes room before what is painted on it.
-            let oldest = self.marks.iter().position(|m| !m.painted).unwrap_or(0);
+            // What passes over a surface makes room before what is painted on it; the new one stays.
+            let oldest = self.marks[..MAX_MARKS].iter().position(|m| !m.painted).unwrap_or(0);
             self.marks.remove(oldest);
         }
         Ok((id, Dirty { marks: true, ..Dirty::default() }))
