@@ -1559,21 +1559,21 @@ impl PhysWorld {
                     continue;
                 }
                 let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
-                // The hinge's angle (`RagdollJoint::angles`), and the side its stop is on.
+                // The bend from straight. Straight is the bind pose's angle, not zero (a man's knee: 1.22 in -0.87..1.52,
+                // ragdoll.md §3), and it bends to the side with the more room.
+                let Some((bind_a, bind_b)) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)) else { continue };
+                let straight = j.angles(&bind_a.rest(), &bind_b.rest()).twist;
                 let turn = b.position().rotation;
                 let (a1, axis, b1) = (a.position().rotation * vec3(perp_a), turn * vec3(axis_b), turn * vec3(perp_b));
-                let side = if lo.abs() > hi.abs() { -1.0 } else { 1.0 };
-                let bend = a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) * side;
+                let side = if straight - lo > hi - straight { -1.0 } else { 1.0 };
+                let bend = (a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) - straight) * side;
                 let (calf_h, calf, pivot, calf_i) = if calf_is_a { (ha, a, j.pivot_a, j.a) } else { (hb, b, j.pivot_b, j.b) };
                 let (thigh_h, thigh) = if calf_is_a { (hb, b) } else { (ha, a) };
                 if bend <= KNEE_OPEN_FROM || (calf.is_sleeping() && thigh.is_sleeping()) {
                     continue;
                 }
                 let own = |c: ColliderHandle| self.w.colliders.get(c).and_then(|c| c.parent()).and_then(|p| self.ragdoll_of.get(&p)).is_some_and(|o| o.0 == id);
-                let resting = thigh.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })));
-                if !resting {
-                    continue;
-                }
+                let rests = |body: &RigidBody| body.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })));
                 // The shin and what hangs from it: its weight's turn about the knee.
                 let mut mass = calf.mass();
                 let mut moment = calf.center_of_mass() * calf.mass();
@@ -1592,8 +1592,9 @@ impl PhysWorld {
                 let folding = axis.normalize_or_zero() * if calf_is_a { side } else { -side };
                 let pull = lever.cross(gravity * mass).dot(folding);
                 let full = mass * gravity.length() * lever.length();
-                // Gravity opens it well enough by itself.
-                if pull <= -0.25 * full {
+                // It lies: on the thigh, or on the calf by the knee with gravity still folding it. And gravity does not
+                // open it well enough by itself.
+                if !(rests(thigh) || (pull > 0.0 && rests(calf))) || pull <= -0.25 * full {
                     continue;
                 }
                 let ramp = ((bend - KNEE_OPEN_FROM) / (KNEE_OPEN_FULL - KNEE_OPEN_FROM)).clamp(0.0, 1.0);

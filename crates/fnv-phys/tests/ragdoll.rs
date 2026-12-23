@@ -1445,7 +1445,9 @@ fn a_dropped_person_comes_to_rest_by_itself() {
 
 /// A thigh lying flat, `rise` units over the ground, its shin folded back over it past upright.
 fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
-    let knee = JointKind::Hinge { axis_a: Y, perp_a: X, axis_b: Y, perp_b: X, limits: Some([-2.29, 0.1]) };
+    // As a man's: straight at 1.22 of the hinge's own angle, folding downwards from there.
+    let (sin, cos) = 1.22f32.sin_cos();
+    let knee = JointKind::Hinge { axis_a: Y, perp_a: [cos, 0.0, -sin], axis_b: Y, perp_b: X, limits: Some([-0.87, 1.52]) };
     let rag = Arc::new(Ragdoll {
         bodies: vec![
             body("Bip01 L Calf", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [28.0, 0.0, 0.0], radius: 4.0 }, 5.0, [20.0, 0.0, 5.0 + rise]),
@@ -1454,7 +1456,7 @@ fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
         joints: vec![joint(0, 1, [0.0; 3], [20.0, 0.0, 0.0], knee)],
         problems: vec![],
     });
-    let (s, c) = (-2.28f32).sin_cos();
+    let (s, c) = (-2.08f32).sin_cos();
     let poses = [Iso { translation: [20.0, 0.0, 5.0 + rise], rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }, rag.bodies[1].rest()];
     w.add_ragdoll(&start(9, &rag, &poses));
     rag
@@ -1480,5 +1482,5 @@ fn a_knee_in_the_air_is_left_bent() {
     }
     let n = nodes(&w, 9);
     let angle = rag.joints[0].angles(&n[0], &n[1]).twist;
-    assert!(angle < -1.6, "still bent past a right angle: {angle}");
+    assert!(1.22 - angle > 1.6, "still bent past a right angle: {angle}");
 }
