@@ -917,6 +917,21 @@ fn out_of_terrain(phys: &mut PhysState, id: u32, c: &Corpse, nodes: Vec<Iso>, st
     (nodes.into_iter().map(|mut n| { n.translation[2] += lift.up; n }).collect(), true)
 }
 
+/// Where the player's ragdoll lies at rest, bone by bone: its height over the terrain at its own x, y, what the
+/// world has under it and what its body touches, so a leg held off the ground can be told from one lying on something.
+fn note_rest_pose(phys: &mut PhysState, id: u32, c: &Corpse, nodes: &[Option<BodyState>]) {
+    use nvf_play::phys::sinking::{GROUND_RAY_DOWN, GROUND_RAY_UP};
+    for (i, b) in nodes.iter().enumerate() {
+        let Some(b) = b else { continue };
+        let name = c.data.bodies.get(i).and_then(|d| d.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
+        let p = b.translation;
+        let over = phys.terrain_z(p[0], p[1]).map_or_else(|| "-".to_string(), |z| format!("{:.0}", p[2] - z));
+        let under = phys.ground_hits([p[0], p[1], p[2] + GROUND_RAY_UP], GROUND_RAY_DOWN, None);
+        let touches = phys.world.ragdoll_contacts(id, Some(i)).summary();
+        info!("ragdoll: actor {id:08X} rests: {name} at ({:.0}, {:.0}, {:.0}), {over} over the terrain; under it: {under}; touches: {touches}", p[0], p[1], p[2]);
+    }
+}
+
 /// Log, once, a moving corpse's bone sunk under the terrain at its own x, y
 /// (`nvf_play::phys::sinking`, #2753): which bone, how deep, how fast, whether the corpse
 /// settles, and what the physics world has under it. The fell-through guard in [`pose`]
@@ -1251,6 +1266,9 @@ pub(crate) fn pose(
             ragdolls.rested += 1;
             ragdolls.rest.insert(id, rest());
             ragdolls.falling.remove(&id);
+            if id == FormId::PLAYER_REF.0 {
+                note_rest_pose(&mut phys, id, &c, &nodes);
+            }
             // How high its trunk lies over its lowest bone: a corpse lying down is low, one
             // set at rest standing (#1049) about a body's height.
             let trunk = phys.world.ragdoll_center(id).unwrap_or(first);
