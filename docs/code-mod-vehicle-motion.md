@@ -131,6 +131,8 @@ a `time`, an `anchor` and `x, y, z` in game units, right, forward and up along t
 
 - Parts pass smoothly through their keys. Two keys in one place hold the part still between
   them, which plants a foot. `lift` raises the way from the key before.
+- A ride mesh can be got on from either side: write the keys for someone on its left, and
+  whoever stands on the right gets their mirror image.
 - A part starts and ends in the two real poses, so leave the first or last key out for that.
 - Arms and legs keep their length: a hand or foot that cannot reach a key stops short of it, so
   bring the hips along. The back bends to bring the head to its keys.

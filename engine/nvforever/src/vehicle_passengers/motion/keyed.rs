@@ -94,6 +94,27 @@ fn keys(motion: &SeatMotion, part: SeatPart) -> impl Iterator<Item = &SeatKey> {
     motion.keys.iter().filter(move |k| k.part == part)
 }
 
+/// The same motion for someone on the vehicle's other side.
+pub(crate) fn mirrored(motion: &SeatMotion) -> SeatMotion {
+    let mut m = motion.clone();
+    for k in &mut m.keys {
+        k.part = match k.part {
+            SeatPart::LeftHand => SeatPart::RightHand,
+            SeatPart::RightHand => SeatPart::LeftHand,
+            SeatPart::LeftFoot => SeatPart::RightFoot,
+            SeatPart::RightFoot => SeatPart::LeftFoot,
+            other => other,
+        };
+        match k.part {
+            // How far, not where; only the turn on the way has a side.
+            SeatPart::Turn => k.pos[1] = -k.pos[1],
+            SeatPart::Door => {}
+            _ => k.pos[0] = -k.pos[0],
+        }
+    }
+    m
+}
+
 /// A fraction's track, from `from` at the start to `to` at the end unless its keys say other.
 fn fraction(motion: &SeatMotion, part: SeatPart, from: f32, to: f32, t: f32) -> f32 {
     let mut points: Vec<(f32, Vec3)> = keys(motion, part).map(|k| (k.time, Vec3::X * k.pos[0])).collect();
@@ -422,6 +443,31 @@ pub(crate) mod tests {
         let [left, right] = limbs.legs.map(|l| l.unwrap()[2]);
         assert!(yaw(left, 1.0) < 0.1, "a foot still in its real pose stays as it is");
         assert!((yaw(right, 1.0) - 90.0).abs() < 0.1, "one the keys carry goes along");
+    }
+
+    #[test]
+    fn from_the_other_side_everything_is_mirrored() {
+        let (limbs, stand) = person();
+        let sit = sitting(&limbs, &stand);
+        let motion = SeatMotion { duration: 1.5, keys: vec![
+            key(SeatPart::Turn, 0.7, SeatAnchor::Vehicle, [0.4, 30.0, 0.0]),
+            key(SeatPart::Hips, 0.7, SeatAnchor::Standing, [-9.0, 6.0, -4.0]),
+            key(SeatPart::RightFoot, 0.7, SeatAnchor::Standing, [5.0, -20.0, 30.0]),
+            key(SeatPart::LeftHand, 0.7, SeatAnchor::Vehicle, [-14.0, 18.0, 70.0]),
+        ] };
+        let other = mirrored(&motion);
+        assert_eq!(mirrored(&other).keys, motion.keys);
+        let door = |p: Vec3, _: f32| p;
+        let place = Place { origin: Vec3::ZERO, frame: Quat::IDENTITY, door: &door };
+        for t in [0.2, 0.7, 1.1] {
+            let a = body(&limbs, &pose(&limbs, &stand, &sit, &motion, Start { entering: true, open: 0.0 }, &place, t).locals).world;
+            let b = body(&limbs, &pose(&limbs, &stand, &sit, &other, Start { entering: true, open: 0.0 }, &place, t).locals).world;
+            let [left, right] = [0, 1].map(|s| [limbs.arms[s].unwrap()[2], limbs.legs[s].unwrap()[2]]);
+            for (i, j) in left.into_iter().zip(right).chain([(limbs.pelvis, limbs.pelvis)]) {
+                let (p, q) = (a[i].translation, b[j].translation);
+                assert!((p * Vec3::new(-1.0, 1.0, 1.0)).distance(q) < 0.05, "{t}: {p:?} {q:?}");
+            }
+        }
     }
 
     #[test]

@@ -101,6 +101,8 @@ struct Vehicle {
     origin: Vec3,
     frame: Quat,
     speed: f32,
+    /// A ride mesh, which has no side of its own to get on from.
+    ride: bool,
 }
 
 #[derive(Default)]
@@ -128,6 +130,7 @@ impl Frame {
             };
             self.vehicles.insert(v.vehicle_id, Vehicle {
                 root, frame: v.frame, origin: Vec3::from_array(v.pos_game), speed: v.speed_kmh.abs(),
+                ride: matches!(v.kind, LiveVehicleRef::Bike(_)),
             });
             for (&(seat, entering), motion) in v.motions.iter() {
                 self.keyed.insert(((v.vehicle_id, usize::from(seat)), entering), motion.clone());
@@ -402,6 +405,10 @@ fn follow(
         Vec3::from_array(space::to_game(carried.transform_point3(space::to_bevy(point.to_array()))))
     };
     let place = keyed::Place { origin: v.origin, frame: v.frame, door: &door };
+    // Keys for a ride are written from its left; whoever stands on the right gets their mirror image.
+    let foot = if travel.entering { travel.from.hip } else { pose.hip };
+    let other = (v.ride && (v.frame.inverse() * (foot - v.origin)).x > 0.0).then(|| keyed::mirrored(motion));
+    let motion = other.as_ref().unwrap_or(motion);
     let posed = keyed::pose(&limbs, stand, sit, motion,
         keyed::Start { entering: travel.entering, open: travel.start_open }, &place, travel.elapsed);
     if trace() {
@@ -626,7 +633,7 @@ mod tests {
     fn a_body_in_the_doorway_holds_the_door() {
         let v = Vehicle {
             origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1),
-            root: Entity::PLACEHOLDER, speed: 0.0,
+            root: Entity::PLACEHOLDER, speed: 0.0, ride: false,
         };
         let outside = Vec3::new(-120.0, 20.0, 66.0);
         let at = |x: f32, z: f32| v.origin + v.frame * Vec3::new(x, 20.0, z);
@@ -659,7 +666,7 @@ mod tests {
     fn path_meets_actual_endpoints_and_crosses_while_open() {
         let v = Vehicle {
             origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1),
-            root: Entity::PLACEHOLDER, speed: 0.0,
+            root: Entity::PLACEHOLDER, speed: 0.0, ride: false,
         };
         let r = Route {
             panel: Some(v.root), open: PanelOpen { point: Vec3::X, turn: Quat::IDENTITY }, enter: 1.0, leave: 1.0,
@@ -683,7 +690,7 @@ mod tests {
     fn a_seat_with_no_door_is_left_without_a_hurried_last_step() {
         let v = Vehicle {
             origin: Vec3::new(52.0, 3.0, 20.0), frame: Quat::from_rotation_z(1.1),
-            root: Entity::PLACEHOLDER, speed: 0.0,
+            root: Entity::PLACEHOLDER, speed: 0.0, ride: false,
         };
         // A motorcycle's way off: 0.6 s, its points in metres, the player stood 100 units out.
         let m = UNITS_PER_M;
