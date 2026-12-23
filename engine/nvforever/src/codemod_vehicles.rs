@@ -14,8 +14,13 @@ use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2a::fnv_codemod::phase2d::{ModelForward, ModelTransform};
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2d::{PartTransform, Phase2dBridge};
+use nvf_play::player::Player;
 use nvf_play::vehicle_custom::BobbleSpring;
 use std::collections::{BTreeMap, BTreeSet};
+
+use crate::codemod_gltf::{insert_parsed_into_cache, load_mod_gltf, ParsedGltfAsset};
+use crate::codemod_gltf_pbr::{AssetCacheKey, CodemodAssetCache, CodemodPbrMaterial};
+use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 
 pub(crate) mod body_props;
 
@@ -87,6 +92,83 @@ fn vehicle_collider_box(center: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
 pub struct CodemodVehiclesRenderState {
     vehicles: BTreeMap<HandleToken, RenderedVehicle>,
     next_ref_seq: u32,
+    models: ModelReads,
+}
+
+// [design] Nearer the player than this, or with the player in it, a vehicle's models are read there and then: they
+// must not turn up beside them late. Farther out they are read on a thread of their own and placed when ready.
+const LATE_OK_BEYOND: f32 = 2000.0;
+
+/// Whether a vehicle may be drawn, or dressed, a little after its body is there.
+fn may_come_late(player: Option<[f32; 3]>, vehicle: [f32; 3], seated: bool) -> bool {
+    !seated && player.is_some_and(|p| (p[0] - vehicle[0]).hypot(p[1] - vehicle[1]) > LATE_OK_BEYOND)
+}
+
+struct Reading {
+    key: AssetCacheKey,
+    job: std::thread::JoinHandle<Result<ParsedGltfAsset, String>>,
+}
+
+/// Vehicle models read off the frame, one at a time: reading one there stopped the game for a quarter of a second.
+#[derive(Default)]
+struct ModelReads {
+    reading: Option<Reading>,
+    /// What could not be read this way; the ordinary load then says why.
+    failed: BTreeSet<AssetCacheKey>,
+}
+
+impl ModelReads {
+    /// Whether `asset` has to wait: where it may come late, a model not yet in the cache is read first.
+    fn waits(&mut self, cache: Option<&CodemodAssetCache>, bridge: Option<&Phase2aBridge>, mod_id: &str, asset: &str, late: bool) -> bool {
+        let (Some(cache), Some(bridge)) = (cache, bridge) else { return false };
+        let lower = asset.to_ascii_lowercase();
+        if !late || !(lower.ends_with(".glb") || lower.ends_with(".gltf")) {
+            return false;
+        }
+        let key = AssetCacheKey { mod_id: mod_id.to_owned(), asset_path: asset.to_owned(), legacy_profile: cache.limits.legacy_gltf_import };
+        if cache.entries.contains_key(&key) || self.failed.contains(&key) {
+            return false;
+        }
+        if self.reading.is_none() {
+            let (limits, bridge, read) = (cache.limits, bridge.clone(), key.clone());
+            let job = std::thread::spawn(move || load_mod_gltf(limits, &bridge, &read.mod_id, &read.asset_path, None));
+            self.reading = Some(Reading { key, job });
+        }
+        true
+    }
+
+    fn ready(&self) -> bool {
+        self.reading.as_ref().is_some_and(|r| r.job.is_finished())
+    }
+
+    /// Puts the model just read into the shared cache.
+    fn keep(
+        &mut self,
+        cache: &mut CodemodAssetCache,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        pbr_materials: &mut Assets<CodemodPbrMaterial>,
+        images: &mut Assets<Image>,
+        inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
+    ) {
+        let Some(read) = self.reading.take_if(|r| r.job.is_finished()) else { return };
+        if cache.entries.contains_key(&read.key) {
+            return;
+        }
+        let kept = match read.job.join() {
+            Ok(Ok(parsed)) => {
+                let bytes = parsed.upload_bytes();
+                insert_parsed_into_cache(cache, read.key.clone(), bytes, parsed, meshes, materials, pbr_materials, images, inverse_bindposes)
+                    .map(|_| ())
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("the reading thread panicked".to_owned()),
+        };
+        if let Err(e) = kept {
+            warn!("codemod[vehicles]: reading {} off the frame failed: {e}", read.key.asset_path);
+            self.failed.insert(read.key);
+        }
+    }
 }
 
 impl CodemodVehiclesRenderState {
@@ -447,7 +529,7 @@ pub fn drive_vehicles(
     mut images: ResMut<Assets<Image>>,
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
-    (hooks, frame, ride): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>, Option<Res<nvf_play::codemod_ride::RideToggle>>),
+    (hooks, frame, ride, player): (Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>, Option<Res<bevy::diagnostic::FrameCount>>, Option<Res<nvf_play::codemod_ride::RideToggle>>, Option<Res<Player>>),
 ) {
     let Some(bridge2d) = bridge2d else { return };
     let dt = time.delta_secs();
@@ -487,13 +569,31 @@ pub fn drive_vehicles(
         }
     }
 
+    if state.models.ready() {
+        if let (Some(cache), Some(pbr), Some(bindposes)) =
+            (asset_cache.as_deref_mut(), pbr_materials.as_deref_mut(), inverse_bindposes.as_deref_mut())
+        {
+            state.models.keep(cache, &mut meshes, &mut materials, pbr, &mut images, bindposes);
+        }
+    }
+    let state = &mut *state;
+    let seat = bridge2d.player_seat_info().map(|(token, _)| token);
+    let feet = player.as_deref().map(|p| p.feet);
+    let mut placed_late = false;
+
     // 2. Spawn new vehicles and sync chassis + articulated part transforms.
     for item in snapshot {
         let initial_tf = chassis_transform(item.pos, item.rot, Quat::IDENTITY, 1.0);
-        let needs_spawn = match state.vehicles.get(&item.token) {
+        let mut needs_spawn = match state.vehicles.get(&item.token) {
             Some(existing) => existing.asset != item.asset,
             None => true,
         };
+        // Far off, a new model waits until it has been read (an old one stays), and one vehicle a frame is placed.
+        let late = may_come_late(feet, item.pos, seat == Some(item.token));
+        if needs_spawn && late {
+            needs_spawn = !placed_late && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, &item.asset, late);
+            placed_late |= needs_spawn;
+        }
         if needs_spawn {
             if let Some(old) = state.vehicles.remove(&item.token) {
                 commands.entity(old.root).try_despawn();
@@ -650,6 +750,11 @@ pub fn drive_vehicles(
             });
             if let Some(bridge) = bridge2a.as_deref() {
                 for (&token, prop) in item.props.iter() {
+                    if !rv.props.contains_key(&token)
+                        && state.models.waits(asset_cache.as_deref(), Some(bridge), &item.mod_id, &prop.asset, late)
+                    {
+                        continue;
+                    }
                     // Both assets use glTF coordinates. ChildOf inherits model correction,
                     // animated node transforms and despawn through Bevy's hierarchy.
                     let local = Transform {
@@ -695,7 +800,7 @@ pub fn drive_vehicles(
                         Some(existing) => existing.asset != b_asset || existing.marker != b_marker,
                         None => true,
                     };
-                    if needs_bobble {
+                    if needs_bobble && !state.models.waits(asset_cache.as_deref(), bridge2a.as_deref(), &item.mod_id, b_asset, late) {
                         if let Some(old) = rv.bobble.take() {
                             commands.entity(old.root).try_despawn();
                         }
@@ -1241,5 +1346,19 @@ mod cabin_tests {
         assert!((roof.yaw - std::f32::consts::FRAC_PI_2).abs() < 0.01, "{}", roof.yaw);
         assert!((Vec3::from_array(roof.half) - Vec3::new(70.0, 85.5, 25.0)).length() < 0.01);
         assert!(cabin(&car(Quat::from_rotation_y(1.5) * upright)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod late_vehicle_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_far_empty_vehicle_may_appear_late() {
+        let player = Some([0.0, 0.0, 0.0]);
+        assert!(may_come_late(player, [5600.0, 0.0, 0.0], false));
+        assert!(!may_come_late(player, [900.0, 900.0, 0.0], false), "beside the player");
+        assert!(!may_come_late(player, [5600.0, 0.0, 0.0], true), "the player is in it");
+        assert!(!may_come_late(None, [5600.0, 0.0, 0.0], false));
     }
 }
