@@ -189,12 +189,30 @@ struct PoseHold {
     /// Seconds the easing takes, and the longest step of it.
     over: f32,
     step: f32,
+    /// The feet, on a hand-over, until the first picture picks the one to keep.
+    feet: Option<(Entity, Entity)>,
+    plant: Option<Plant>,
 }
+
+/// The front foot over a hand-over: it stays on its spot while the player goes where the standing pose has it there.
+/// Left where the player was, that pose slid the foot half a metre.
+#[derive(Clone, Copy)]
+struct Plant {
+    foot: Entity,
+    /// Where it stays, as drawn.
+    at: Vec3,
+    /// The player's move over the ground, game units, and what of it has been asked for.
+    go: Vec2,
+    asked: Vec2,
+}
+
+/// The longest such move, game units: the two poses do not stand farther apart.
+const PLANT_MAX: f32 = 60.0;
 
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY }
+        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, plant: None }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
@@ -205,8 +223,8 @@ impl PoseHold {
     }
 
     /// Let go of at once: the pose held is the get-up clip's last, eased into what the body does next.
-    fn hand_over(self) -> Self {
-        Self { release: true, over: HANDOVER, step: HANDOVER_STEP, ..self }
+    fn hand_over(self, feet: Option<(Entity, Entity)>) -> Self {
+        Self { release: true, over: HANDOVER, step: HANDOVER_STEP, feet, ..self }
     }
 }
 
@@ -216,13 +234,17 @@ fn hold_pose(
     mut kd: ResMut<PlayerKnockdown>,
     (idles, body): (Option<Res<crate::idles::PlayerIdles>>, Option<Res<PlayerBody>>),
     (parents, drawn): (Query<&ChildOf>, Query<&GlobalTransform>),
+    (mut player, mut phys): (Option<ResMut<Player>>, Option<ResMut<PhysState>>),
     mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
 ) {
     // The get-up clip has stopped showing: ease from its last picture (the propagated transforms are still that
     // frame's), or the standing pose, and the turn to it, arrive all at once.
     if kd.hold.is_none() && kd.clip.is_some() && !in_full(idles.as_deref(), kd.clip) {
         kd.clip = None;
-        kd.hold = body.as_deref().and_then(PlayerBody::third_rig).map(|(root, rig)| PoseHold::of(root, &rig, &drawn).hand_over());
+        kd.hold = body.as_deref().and_then(PlayerBody::third_rig).map(|(root, rig)| {
+            let foot = |name: &str| rig.skel.by_name.get(name).and_then(|&i| rig.nodes.get(i)).copied();
+            PoseHold::of(root, &rig, &drawn).hand_over(foot("Bip01 L Foot").zip(foot("Bip01 R Foot")))
+        });
     }
     let Some(hold) = kd.hold.as_mut() else { return };
     // Bones nothing has posed since they were held get their own transform back first.
@@ -244,7 +266,7 @@ fn hold_pose(
         let u = (b / hold.over).clamp(0.0, 1.0);
         u * u * (3.0 - 2.0 * u)
     });
-    if share >= 1.0 {
+    if share >= 1.0 && hold.plant.is_none_or(|p| p.asked == p.go) {
         kd.hold = None;
         return;
     }
@@ -261,6 +283,18 @@ fn hold_pose(
     while let Some(bone) = above {
         carries.push(bone);
         above = parents.get(bone).ok().map(ChildOf::parent);
+    }
+    // The front foot of the hand-over, picked while the standing pose is still where the player is.
+    if let (Some((left, right)), Some(player)) = (hold.feet.take(), player.as_deref()) {
+        let ahead = Vec2::new(player.heading.sin(), player.heading.cos());
+        let along = |e: &Entity| held.get(e).map(|g| Vec2::from_slice(&space::to_game(g.translation())).dot(ahead));
+        let foot = if along(&left) >= along(&right) { left } else { right };
+        if let (Some(at), Some(standing)) = (held.get(&foot).map(GlobalTransform::translation), world(foot)) {
+            let go = Vec2::from_slice(&space::to_game(at - standing.translation()));
+            if go.length() <= PLANT_MAX {
+                hold.plant = Some(Plant { foot, at, go, asked: Vec2::ZERO });
+            }
+        }
     }
     let mut order: Vec<usize> = (0..hold.bones.len()).collect();
     order.sort_by_cached_key(|&i| parents.iter_ancestors(hold.bones[i].0).count());
@@ -281,6 +315,34 @@ fn hold_pose(
         let now = GlobalTransform::from(Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) });
         locals[i] = Some(now.reparented_to(&over));
         drawn.insert(bone, now);
+    }
+    // The foot goes back on its spot: everything moves with it, which the topmost bones carry.
+    if let Some(plant) = hold.plant {
+        if let Some(now) = drawn.get(&plant.foot) {
+            let back = (plant.at - now.translation()) * Vec3::new(1.0, 0.0, 1.0);
+            for (i, &(bone, _)) in hold.bones.iter().enumerate() {
+                let Ok(parent) = parents.get(bone).map(ChildOf::parent) else { continue };
+                let (false, Some(over), Some(now)) = (drawn.contains_key(&parent), world(parent), drawn.get(&bone)) else { continue };
+                let moved = GlobalTransform::from(Transform { translation: now.translation() + back, ..now.compute_transform() });
+                locals[i] = Some(moved.reparented_to(&over));
+            }
+        }
+    }
+    // The player goes there by degrees, a picture ahead: the move shows with the next one.
+    if let (Some(plant), Some(player)) = (hold.plant.as_mut(), player.as_deref_mut()) {
+        let u = ((hold.blend.map_or(0.0, |b| b + time.delta_secs().min(hold.step))) / hold.over).clamp(0.0, 1.0);
+        let asked = if u >= 1.0 { plant.go } else { plant.go * (u * u * (3.0 - 2.0 * u)) };
+        let step = asked - plant.asked;
+        plant.asked = asked;
+        match phys.as_deref_mut() {
+            Some(p) => {
+                let from = p.player.as_ref().map_or(player.feet, |c| c.feet);
+                let to = [from[0] + step.x, from[1] + step.y, from[2]];
+                p.place_player(to, 60.0, 1000.0);
+                player.feet = p.player.as_ref().map_or(to, |c| c.feet);
+            }
+            None => player.feet = [player.feet[0] + step.x, player.feet[1] + step.y, player.feet[2]],
+        }
     }
     let mut transforms = set.p1();
     for (((bone, _), given), local) in hold.bones.iter().zip(&mut hold.given).zip(locals) {
@@ -364,6 +426,11 @@ fn keep_head_out(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, mut phys: Res
 }
 
 impl PlayerKnockdown {
+    /// Whether a hand-over is moving the player under a foot that stays where it is.
+    pub(crate) fn planting(&self) -> bool {
+        self.hold.as_ref().is_some_and(|h| h.plant.is_some())
+    }
+
     /// Whether the get-up has turned and moved the player since last asked: the third-person body counts that as
     /// being put there, else it played a standing turn and step over the clip.
     pub(crate) fn take_relaid(&mut self) -> bool {
@@ -1058,6 +1125,34 @@ mod tests {
     }
 
     #[test]
+    fn the_front_foot_stays_put_as_the_get_up_hands_over() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PlayerKnockdown>();
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        let root = world.spawn(Transform::IDENTITY).id();
+        let pelvis = world.spawn((Transform::from_xyz(0.0, 70.0, 0.0), ChildOf(root))).id();
+        // Standing, the feet are by the player; the get-up left one a step ahead.
+        let left = world.spawn((Transform::from_xyz(-10.0, -70.0, -5.0), ChildOf(pelvis))).id();
+        let right = world.spawn((Transform::from_xyz(10.0, -70.0, 0.0), ChildOf(pelvis))).id();
+        let spot = Vec3::new(-10.0, 0.0, -35.0);
+        let last = [(pelvis, GlobalTransform::from_xyz(0.0, 60.0, -10.0)), (left, GlobalTransform::from_translation(spot)), (right, GlobalTransform::from_xyz(10.0, 0.0, 5.0))];
+        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(last.into_iter(), Some((pelvis, right))).hand_over(Some((left, right))));
+        for frame in 0..20 {
+            let feet = world.resource::<Player>().feet;
+            world.get_mut::<Transform>(root).unwrap().translation = Vec3::new(feet[0], feet[2], -feet[1]);
+            world.run_system_once(hold_pose).unwrap();
+            let at = world.run_system_once(move |helper: TransformHelper| helper.compute_global_transform(left).unwrap().translation()).unwrap();
+            assert!(at.distance(spot) < 2.0, "frame {frame}: {at}");
+            world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        }
+        assert!(world.resource::<PlayerKnockdown>().hold.is_none());
+        let feet = world.resource::<Player>().feet;
+        assert!((feet[1] - 30.0).abs() < 0.1 && feet[0].abs() < 0.1, "{feet:?}");
+    }
+
+    #[test]
     fn a_slow_frame_does_not_take_the_hand_over_at_once() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
@@ -1066,7 +1161,7 @@ mod tests {
         let root = world.spawn(Transform::IDENTITY).id();
         let pelvis = world.spawn((Transform::from_xyz(0.0, 60.0, 0.0), ChildOf(root))).id();
         let last = [(pelvis, GlobalTransform::from_xyz(30.0, 40.0, 0.0))];
-        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(last.into_iter(), None).hand_over());
+        world.resource_mut::<PlayerKnockdown>().hold = Some(PoseHold::new(last.into_iter(), None).hand_over(None));
         world.run_system_once(hold_pose).unwrap();
         world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(0.5));
         world.run_system_once(hold_pose).unwrap();

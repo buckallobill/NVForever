@@ -6527,8 +6527,8 @@ fn drive_body(
     if placed {
         m.third.reset();
     }
-    if passenger.is_some() {
-        // Carried, not walking: the car's motion moves no arm.
+    if passenger.is_some() || knock.planting() {
+        // Carried, not walking: the car's motion moves no arm, nor a get-up's foot the legs.
         (m.speed, m.velocity, m.turn_rate) = (0.0, Vec2::ZERO, 0.0);
     } else if dt > 0.0 && !placed {
         // The step's speed, velocity and turn rate, smoothed alike at any frame rate.
