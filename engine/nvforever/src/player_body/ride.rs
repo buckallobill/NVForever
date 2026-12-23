@@ -1254,9 +1254,36 @@ fn plant_foot_with_clearance(
         }
     }
 
+    // The foot put down stays on the ground where the leg cannot reach that far out.
+    if side < 0.0 && pose.left_ground.is_some() {
+        let [hip, knee, ankle] = leg.map(|i| point(a, i));
+        let length = (knee - hip).length() + (ankle - knee).length();
+        ankle_target = within_reach(hip, ankle_target, root.rotation.inverse() * Vec3::Z, 0.98 * length);
+    }
     reach(a, leg, ankle_target, knee_pole_dir(bike, side, opening));
     let current = model_rot(a, foot);
     turn(a, foot, straighten * rest * current.inverse());
+}
+
+/// `target`, or if farther than `reach` from `hip`, brought in towards it at its own height.
+fn within_reach(hip: Vec3, target: Vec3, up: Vec3, reach: f32) -> Vec3 {
+    let to = target - hip;
+    if to.length_squared() <= reach * reach {
+        return target;
+    }
+    let rise = to.dot(up);
+    let out = (reach * reach - rise * rise).max(0.0).sqrt();
+    hip + up * rise + (to - up * rise).normalize_or_zero() * out
+}
+
+#[cfg(test)]
+#[test]
+fn a_foot_out_of_reach_comes_in_at_ground_height() {
+    let hip = Vec3::new(0.0, 0.0, 60.0);
+    let foot = within_reach(hip, Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 70.0);
+    assert!(foot.z.abs() < 1e-4 && (foot.distance(hip) - 70.0).abs() < 1e-3 && foot.x > 30.0, "{foot}");
+    let near = Vec3::new(30.0, 0.0, 0.0);
+    assert_eq!(within_reach(hip, near, Vec3::Z, 70.0), near);
 }
 
 #[cfg(test)]
