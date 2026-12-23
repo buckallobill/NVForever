@@ -390,7 +390,7 @@ const CLAVICLE_DROP: f32 = 6.0;
 const NECK_SHARE: f32 = 0.55;
 // [design] Knees tucked near the tank at rest; inside knee opens during hang-off.
 const KNEE_OPENING: f32 = 5.0;
-const KNEE_HANG_OPENING: f32 = 20.0;
+const KNEE_HANG_OPENING: f32 = 30.0;
 // [design] In a turn held hard the body still works: a slow roll of the back, degrees.
 const HELD_ROLL: f32 = 1.6;
 // [design] Against a real bike's mesh the knees are drawn in until they meet it, the pole turned this far inward at
@@ -1188,7 +1188,8 @@ fn leg_lateral_deficit(
     // Sample both links at roughly 2 cm intervals. Taper the calf at
     // the boot so the ball of the foot can still rest on the peg.
     let mut max_def = 0.0_f32;
-    for i in 1..=40 {
+    // Not the upper half of the thigh: it lies on the seat, and no knee angle takes it off without splaying the legs.
+    for i in 10..=40 {
         let t = i as f32 / 20.0;
         let q = if i <= 20 { hip_m.lerp(knee_m, t) } else { knee_m.lerp(ankle_m, t - 1.0) };
         let radius = LEG_CLEARANCE * ((2.0 - t) * 3.0).clamp(0.6, 1.0);
@@ -2431,4 +2432,19 @@ fn weight_shift_bends_torso_forward_and_back_with_forward_tuck() {
     let bwd = sample_spine1(-1.0);
     assert!(((fwd - mid) - WEIGHT_SHIFT_TORSO_DEG).abs() < 0.2, "fwd={fwd} mid={mid}");
     assert!(((mid - bwd) - WEIGHT_SHIFT_TORSO_DEG).abs() < 0.2, "bwd={bwd} mid={mid}");
+}
+
+#[cfg(test)]
+#[test]
+fn a_seat_under_the_thigh_does_not_force_the_knee_out() {
+    let surface = BikeSurface::from_mesh(
+        &Mesh::from(Cuboid::new(0.20, 0.16, 0.30)),
+        Affine3A::from_translation(Vec3::new(-0.35, 0.78, 0.0)),
+    ).unwrap();
+    for side in [-1.0, 1.0] {
+        let hip = Vec3::new(-0.43, 0.98, side * 0.10);
+        let knee = Vec3::new(0.0, 0.75, side * 0.25);
+        let ankle = Vec3::new(-0.30, 0.40, side * 0.25);
+        assert_eq!(leg_lateral_deficit(&surface, hip, knee, ankle, side), 0.0);
+    }
 }
