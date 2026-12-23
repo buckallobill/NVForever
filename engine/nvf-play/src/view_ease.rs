@@ -50,6 +50,76 @@ impl Pose {
     }
 }
 
+/// The chest a move goes round, this far under the eye.
+const CHEST_BELOW_EYE: f32 = 30.0;
+/// Both ends of a move stand at least this far out from the player's upright for it to go round them.
+const ROUND_FROM: f32 = 60.0;
+
+/// The angle round the player's upright, the distance out from it and the height of a camera `rel` from the chest.
+fn around(rel: Vec3) -> (f32, f32, f32) {
+    (rel.x.atan2(rel.z), rel.x.hypot(rel.z), rel.y)
+}
+
+/// A level camera `rel` from the chest, turned to look at it.
+fn at_chest(rel: Vec3) -> Quat {
+    let (yaw, out, up) = around(rel);
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-up.atan2(out))
+}
+
+fn half_turn(angle: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+/// A move between two views from outside the body: the camera goes round the chest by angle and distance, and
+/// turns by how it was turned against looking at the chest, so the body stays in the picture. A straight line
+/// between the two places passes through the body with the camera facing by it (getting into a car).
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    /// The camera from the chest where the move began.
+    yaw: f32,
+    out: f32,
+    up: f32,
+    aim: Quat,
+    /// What the chest's own place had to make up then, added to the chest as it is now.
+    chest: Vec3,
+    /// The angle to go round, followed from frame to frame so that it never changes sides.
+    way: f32,
+}
+
+impl Round {
+    fn between(from: Pose, was: Vec3, target: Pose, chest: Vec3) -> Option<Self> {
+        let rel = from.at - was;
+        let (yaw, out, up) = around(rel);
+        let (to_yaw, to_out, _) = around(target.at - chest);
+        (out > ROUND_FROM && to_out > ROUND_FROM).then(|| Self {
+            yaw,
+            out,
+            up,
+            aim: at_chest(rel).inverse() * from.turn,
+            chest: was - chest,
+            way: half_turn(to_yaw - yaw),
+        })
+    }
+
+    /// The camera with `left` of the move to go to `target`.
+    fn pose(&mut self, target: Pose, chest: Vec3, left: f32) -> Pose {
+        let done = 1.0 - left;
+        let rel = target.at - chest;
+        let (to_yaw, to_out, to_up) = around(rel);
+        self.way += half_turn(to_yaw - self.yaw - self.way);
+        let yaw = self.yaw + self.way * done;
+        let out = self.out + (to_out - self.out) * done;
+        let up = self.up + (to_up - self.up) * done;
+        let now = Vec3::new(out * yaw.sin(), up, out * yaw.cos());
+        let aim = self.aim.slerp(at_chest(rel).inverse() * target.turn, done);
+        Pose {
+            at: chest + self.chest * left + now,
+            turn: (at_chest(now) * aim).normalize(),
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct ViewEase {
     armed: f32,
@@ -58,6 +128,11 @@ pub struct ViewEase {
     /// What the move still has to cover: added to the place, and laid over the turn.
     offset: Vec3,
     swing: Quat,
+    /// Set for a move that goes round the player instead.
+    round: Option<Round>,
+    /// The player's chest this frame, and when the last picture was drawn.
+    chest: Option<Vec3>,
+    drawn_chest: Option<Vec3>,
     moving: bool,
     /// Asked, and no change of view seen since.
     pending: bool,
@@ -134,12 +209,30 @@ impl ViewEase {
                 // From where the view on screen was heading, so a moving view does not stand a frame.
                 self.offset = from.at + step - target.at;
                 self.swing = spin * from.turn * target.turn.inverse();
+                let from = Pose {
+                    at: from.at + step,
+                    turn: spin * from.turn,
+                };
+                self.round = self
+                    .drawn_chest
+                    .zip(self.chest)
+                    .and_then(|(was, chest)| Round::between(from, was, target, chest));
                 self.age = 0.0;
                 self.moving = true;
             }
             _ if jumped => self.moving = false,
             _ => {}
         }
+        // The player put somewhere else during a move, the camera not: the move's own centre stays.
+        let put = self
+            .drawn_chest
+            .zip(self.chest)
+            .map(|(last, chest)| chest - last - step)
+            .filter(|by| !jumped && self.moving && by.length() > JUMP_UNITS);
+        if let (Some(by), Some(round)) = (put, self.round.as_mut()) {
+            round.chest -= by;
+        }
+        self.drawn_chest = self.chest;
         // A jump's own size says nothing about where the view goes next.
         let last = self.asked.filter(|_| !jumped);
         self.carry = last.map_or(Vec3::ZERO, |last| target.at - last.at);
@@ -158,6 +251,9 @@ impl ViewEase {
         }
         // Starts and ends at rest.
         let left = 1.0 - t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+        if let (Some(round), Some(chest)) = (self.round.as_mut(), self.chest) {
+            return round.pose(target, chest, left);
+        }
         Pose {
             at: target.at + self.offset * left,
             turn: (Quat::IDENTITY.slerp(self.swing, left) * target.turn).normalize(),
@@ -199,6 +295,7 @@ fn lead(
 fn ease_view(
     time: Res<Time>,
     control: Option<Res<PlayerControl>>,
+    player: Option<Res<Player>>,
     mut ease: ResMut<ViewEase>,
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
 ) {
@@ -210,6 +307,7 @@ fn ease_view(
         return;
     };
     let now = Pose::of(&camera);
+    ease.chest = player.map(|p| space::to_bevy(p.eye()) - Vec3::Y * CHEST_BELOW_EYE);
     // Nothing placed the camera again: what stands there is last frame's own picture, and the
     // cameras still want what they wanted.
     let target = match ease.asked {
@@ -356,6 +454,39 @@ mod tests {
             assert!(now.at.distance(last.at) < 1.4, "{i}: {} after {}", now.at, last.at);
             assert!(now.turn.angle_between(last.turn) < 0.009, "{i}");
             last = now;
+        }
+    }
+
+    /// Getting into a car: from behind the player to a view from the other side of them.
+    #[test]
+    fn a_move_to_the_other_side_goes_round_the_body_and_keeps_it_in_the_picture() {
+        let from = pose(Vec3::new(0.0, 40.0, 250.0), 0.0);
+        let to = pose(Vec3::new(0.0, 90.0, -380.0), std::f32::consts::PI);
+        for moved_at in [usize::MAX, 5] {
+            let mut ease = ViewEase::default();
+            ease.chest = Some(Vec3::ZERO);
+            ease.drawn = Some(ease.step(from, 0.016));
+            ease.drawn = Some(ease.step(from, 0.016));
+            ease.ask(0.7, false);
+            let mut last = from;
+            for i in 0..60 {
+                // The player put into the seat while the move runs.
+                if i == moved_at {
+                    ease.chest = Some(Vec3::X * 150.0);
+                }
+                let now = ease.step(to, 0.016);
+                ease.drawn = Some(now);
+                if i == 0 || i == moved_at {
+                    assert!(now.at.distance(last.at) < 10.0, "{i}: {} after {}", now.at, last.at);
+                }
+                if moved_at == usize::MAX {
+                    let ahead = now.turn * Vec3::NEG_Z;
+                    assert!(ahead.angle_between(-now.at) < 0.3, "{i}: {}", now.at);
+                    assert!(now.at.x.hypot(now.at.z) > 240.0, "{i}: {}", now.at);
+                }
+                last = now;
+            }
+            assert!(last.at.distance(to.at) < 0.01, "{}", last.at);
         }
     }
 
