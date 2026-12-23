@@ -949,6 +949,8 @@ const CRASH_CAM_GROUND_CLEARANCE: f32 = 6.0;
 /// Most the ground check lifts the crash camera in one frame (game units).
 const CRASH_CAM_MAX_GROUND_LIFT: f32 = 120.0;
 const CRASH_CAM_PIVOT_UP: f32 = 18.0;
+// A view this near the hips when the crash starts is the rider's own eyes (some 50 units), not the chase camera.
+const CRASH_CAM_INSIDE: f32 = 100.0;
 const CRASH_CAM_RADIUS: f32 = 10.0;
 const CRASH_CAM_PULL_IN_TAU: f32 = 0.035;
 const CRASH_CAM_PULL_OUT_TAU: f32 = 0.25;
@@ -1113,7 +1115,14 @@ impl CrashCamera {
         let dt = dt.max(0.0);
         let pos_k = 1.0 - (-dt / CRASH_CAM_POS_TAU).exp();
         let rot_k = 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp();
-        let from = self.last.unwrap_or(*t);
+        let from = self.last.unwrap_or_else(|| {
+            // Out of the rider's own eyes it is one cut to outside: eased out of the head, the back filled the picture.
+            if Vec3::from_array(space::to_game(t.translation)).distance(pelvis) < CRASH_CAM_INSIDE {
+                Transform::from_translation(want_eye_bevy).looking_at(target_bevy, Vec3::Y)
+            } else {
+                *t
+            }
+        });
         let mut out_pos = from.translation.lerp(want_eye_bevy, pos_k);
         // Keep the eased lens clear of any wall between the pelvis and the eased spot.
         let out_game = Vec3::from_array(space::to_game(out_pos));
@@ -1672,7 +1681,7 @@ impl Mount {
 
 // The first-person view in the air eases after the bike's pitch and, once it has caught up,
 // never trails it by more than this.
-const FP_AIR_MAX_LAG: f32 = 10.0_f32.to_radians();
+const FP_AIR_MAX_LAG: f32 = 4.0_f32.to_radians();
 
 /// One frame of the first-person view following a flying bike. `limit` is how far it may trail,
 /// zero on the ground: a view that starts level catches up smoothly and then stays close.
@@ -9203,6 +9212,28 @@ mod tests {
         }
         let clipped = Vec3::from_array(space::to_game(view.translation));
         assert!(clipped.x > -135.0 && clipped.x < -110.0, "pulled clear of wall: {clipped:?}");
+    }
+
+    #[test]
+    fn crash_camera_leaves_the_riders_eyes_in_one_cut() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let mut cam = CrashCamera::new(&crash);
+        let pelvis = [0.0, 0.0, 40.0];
+        let mut view = Transform::from_translation(space::to_bevy([10.0, 0.0, 90.0]));
+        cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
+        let first = Vec3::from_array(space::to_game(view.translation));
+        assert!(first.x < -250.0, "{first:?}");
+        cam.update(&mut phys, pelvis, &[], 0.016, &mut view);
+        assert!(Vec3::from_array(space::to_game(view.translation)).distance(first) < 1.0);
     }
 
     #[test]
