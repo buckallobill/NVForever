@@ -636,6 +636,15 @@ impl RemoteParts {
         parts
     }
 
+    /// A bike's bars and wheels as they are at rest, for when it is no longer drawn from here.
+    fn put_back(&self, transforms: &mut Query<&mut Transform>) {
+        for (node, rest) in self.nodes.into_iter().flatten() {
+            if let Ok(mut tf) = transforms.get_mut(node) {
+                *tf = rest;
+            }
+        }
+    }
+
     /// Turn a bike's bars and wheels to `parts`. `nodes` are its bars, front and rear wheel.
     fn draw_bike(&mut self, parts: &VehicleParts, nodes: [Option<Entity>; 3], scale: f32, transforms: &mut Query<&mut Transform>) {
         for (i, (kept, node)) in self.nodes.iter_mut().zip(nodes).enumerate() {
@@ -1343,10 +1352,8 @@ pub fn drive_passengers(
     }
     if !is_guest {
         // No host turns the bars and wheels any more.
-        for (node, rest) in state.parts.drain().flat_map(|(_, parts)| parts.nodes).flatten() {
-            if let Ok(mut tf) = q.transforms.get_mut(node) {
-                *tf = rest;
-            }
+        for (_, parts) in state.parts.drain() {
+            parts.put_back(&mut q.transforms);
         }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
@@ -2019,7 +2026,13 @@ fn handle_guest_coop_sync(
         }
     }
     state.replicas.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
-    state.parts.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+    state.parts.retain(|id, parts| {
+        let there = vehicles.iter().any(|v| v.vehicle_id == *id);
+        if !there {
+            parts.put_back(transforms);
+        }
+        there
+    });
     state.replica_log_accum += dt;
     let log_now = state.replica_log_accum >= 1.0;
     if log_now {
@@ -2303,6 +2316,12 @@ fn handle_guest_coop_sync(
                             _ => pose,
                         };
                         if let Some(ride) = world_p.ride.as_deref_mut() {
+                            let pose = if sidx == 0 {
+                                let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
+                                ride.rest_on_foot(world_p.phys.as_deref_mut(), root, pose, speed, dt)
+                            } else {
+                                pose
+                            };
                             ride.set_local_pillion(Some(root), Some(pose));
                             ride.set_pillion_driver(state.seats.get(&(vid, 0)).map(|&occupant| match occupant {
                                 VehicleOccupant::Npc(fid) => fid,

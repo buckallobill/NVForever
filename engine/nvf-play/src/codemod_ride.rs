@@ -781,18 +781,16 @@ impl RemoteBike {
     }
 
     /// Lean the bike as its rider's own would for `turn` (radians a second): into the turn on
-    /// the ground, held in the air, onto a foot at a stop. `before` is the speed a step ago.
-    fn lean_over(&mut self, limits: LeanLimits, turn: f32, before: f32, grounded: bool, gravity: f32, dt: f32) {
+    /// the ground, held in the air, onto a foot at a stop. `foot` is the ground under that foot,
+    /// if the bike is stopping and there is any ([`foot_ground`]).
+    fn lean_over(&mut self, limits: LeanLimits, turn: f32, grounded: bool, foot: Option<Vec3>, gravity: f32, dt: f32) {
         self.bank.limits = limits;
         if grounded {
             self.bank.steer_with_limit(turn, self.speed, gravity, BANK_LIMIT, dt, dt);
         } else {
             self.bank.velocity = 0.0;
         }
-        let stopping = grounded
-            && self.speed.abs() < STOP_SPEED
-            && (self.speed == 0.0 || self.speed.abs() < before.abs());
-        self.stop.step(stopping.then_some(Vec3::ZERO), dt);
+        self.stop.step(foot, dt);
         self.lean = self.bank.angle + (REST_BANK - self.bank.angle) * self.stop.blend();
         if let Some(settle) = &mut self.stand {
             let k = settle.step(dt);
@@ -847,6 +845,7 @@ pub struct RideToggle {
     guest_bike_toggle: Option<Entity>,
     /// Bike root this local player is riding as a pillion passenger (co-op guest).
     local_pillion: Option<Entity>,
+    guest_foot: GuestFoot,
     /// Who drives the bike the player sits behind, as an actor on this screen.
     pillion_driver: Option<u32>,
     /// Seated pose when the local player is riding as a pillion passenger.
@@ -1684,6 +1683,29 @@ impl RideToggle {
         }))
     }
 
+    /// A co-op guest at the bars of `root` stands on the left foot when the bike stops, as the
+    /// rider of an own bike does: `pose` with that foot on the ground. `speed` in game units a
+    /// second.
+    pub fn rest_on_foot(&mut self, phys: Option<&mut PhysState>, root: Entity, mut pose: RidePose, speed: f32, dt: f32) -> RidePose {
+        let bike = self.chassis_ref(root);
+        let foot = &mut self.guest_foot;
+        // The speed comes smoothed from the host's packets: near nothing is a stop.
+        let speed = if speed.abs() < 1.0 { 0.0 } else { speed };
+        let left = (pose.bike_frame * Vec3::NEG_X).with_z(0.0).normalize_or_zero();
+        let hit = phys
+            .filter(|_| comes_to_rest(speed, foot.speed))
+            .and_then(|phys| foot_ground(phys, pose.bike_origin, pose.pegs[0], left, bike));
+        // A foot coming up goes along with the bike.
+        if let (None, Some(ground)) = (hit, &mut foot.stop.ground) {
+            *ground += pose.bike_origin - foot.at;
+        }
+        foot.stop.step(hit, dt);
+        foot.speed = speed;
+        foot.at = pose.bike_origin;
+        pose.left_ground = foot.stop.ground.map(|ground| (ground, foot.stop.blend()));
+        pose
+    }
+
     /// The bikes the host says somebody drives, on a co-op guest: their stands are up.
     pub fn set_driven_elsewhere(&mut self, bikes: impl IntoIterator<Item = Entity>) {
         self.driven_elsewhere.clear();
@@ -1804,6 +1826,7 @@ impl RideToggle {
     /// Update the local player's pillion state & rendered `RidePose` (used for co-op guests).
     pub fn set_local_pillion(&mut self, root: Option<Entity>, pose: Option<RidePose>) {
         if root != self.local_pillion {
+            self.guest_foot = default();
             self.guest_controls = default();
         }
         self.guest_driver_speed = None;
@@ -2929,7 +2952,12 @@ fn step_parked(
                 continue;
             }
             suspension.step(&mut to.z, road, 0.0, phys.world.params.gravity, dt);
-            r.lean_over(*lean_limits, turn, before, !suspension.airborne(), phys.world.params.gravity, dt);
+            let foot = if comes_to_rest(r.speed, before) && !suspension.airborne() {
+                foot_ground(&mut phys, to, None, Quat::from_rotation_z(heading) * Vec3::Y, bike)
+            } else {
+                None
+            };
+            r.lean_over(*lean_limits, turn, !suspension.airborne(), foot, phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
             tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
             r.roll(suspension.comp, c.handbrake, dt);
@@ -4700,6 +4728,31 @@ impl Stop {
     }
 }
 
+/// Whether a bike at `speed` that did `before` a step ago is stopping, so its rider puts a foot
+/// down.
+fn comes_to_rest(speed: f32, before: f32) -> bool {
+    speed.abs() < STOP_SPEED && (speed == 0.0 || speed.abs() < before.abs())
+}
+
+/// The ground a rider's left foot reaches beside a bike at `pos`; `left` is level.
+fn foot_ground(phys: &mut PhysState, pos: Vec3, peg: Option<Vec3>, left: Vec3, bike: Option<u32>) -> Option<Vec3> {
+    let origin = peg.unwrap_or(pos + left * 12.6) + left * FOOT_OUT + Vec3::Z * STEP_HEIGHT;
+    let filter = road_filter(phys, bike);
+    phys.world
+        .queries_no_hitvol()
+        .ray(origin.to_array(), Vec3::NEG_Z.to_array(), STEP_HEIGHT + 60.0, &filter)
+        .map(|h| Vec3::from_array(h.point))
+        .filter(|pt| pt.is_finite() && (pt.z - pos.z).abs() <= STEP_HEIGHT)
+}
+
+/// The left foot of a co-op guest at the bars of a bike the host moves, a step ago.
+#[derive(Default)]
+struct GuestFoot {
+    stop: Stop,
+    speed: f32,
+    at: Vec3,
+}
+
 // [owner-feel] Rider pose channels settle to ~95% of a step in this time, with no overshoot.
 const POSE_EASE_TIME: f32 = 0.3;
 /// A mod's rider goes into a turn in half that: half way there before the bike is.
@@ -5761,23 +5814,9 @@ fn drive(
                 info!("mod ride: gravity on");
             });
             m.pose.lean = m.bank.angle;
-            let stopping = m.speed.abs() < STOP_SPEED
-                && (m.speed == 0.0 || m.speed.abs() < previous_speed.abs());
+            let stopping = comes_to_rest(m.speed, previous_speed);
             let hit = if stopping && !m.suspension.airborne() && !m.suspension.is_up() {
-                let left = Quat::from_rotation_z(m.yaw) * Vec3::Y;
-                let peg = m.pose.pegs[0].unwrap_or(m.pos + left * 12.6);
-                let origin = peg + left * FOOT_OUT + Vec3::Z * STEP_HEIGHT;
-                let filter = road_filter(p, bike);
-                p.world
-                    .queries_no_hitvol()
-                    .ray(
-                        origin.to_array(),
-                        Vec3::NEG_Z.to_array(),
-                        STEP_HEIGHT + 60.0,
-                        &filter,
-                    )
-                    .map(|h| Vec3::from_array(h.point))
-                    .filter(|pt| pt.is_finite() && (pt.z - m.pos.z).abs() <= STEP_HEIGHT)
+                foot_ground(p, m.pos, m.pose.pegs[0], Quat::from_rotation_z(m.yaw) * Vec3::Y, bike)
             } else {
                 None
             };
@@ -10296,24 +10335,25 @@ mod tests {
         assert!((last - STAND_LEAN).abs() < 1e-3, "on its stand: {last}");
         assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
 
-        // Straight on, then left and right. Never faster than the spring turns the own bike over
-        // from full lean to full lean, about 0.16 radians a step.
-        let mut run = |steer: f32, brake: bool, ticks: usize| {
+        // Straight on, then left and right. No step is more than `most`: the stand's lean is 0.157
+        // radians, so coming off it in one step would show. The spring turns the own bike over
+        // from upright by about 0.08 a step, and from full lean to full lean by about 0.16.
+        let mut run = |steer: f32, most: f32, ticks: usize| {
             for tick in 0..ticks {
-                guest_steers(&mut world, root, steer, brake);
+                guest_steers(&mut world, root, steer, false);
                 let now = drawn_left(&world, root);
-                assert!((now - last).abs() < 0.18, "jump at {steer} tick {tick}: {last} to {now}");
+                assert!((now - last).abs() < most, "jump at {steer} tick {tick}: {last} to {now}");
                 last = now;
             }
             let bars = world.get::<Transform>(bar).unwrap().rotation.to_scaled_axis().y;
             assert!((bars - world.resource::<RideToggle>().bars_turn(root)).abs() < 1e-4);
             (last, bars)
         };
-        let (straight, _) = run(0.0, false, 180);
+        let (straight, _) = run(0.0, 0.02, 180);
         assert!(straight.abs() < 0.01, "upright on a straight: {straight}");
-        let (left, bars) = run(1.0, false, 60);
+        let (left, bars) = run(1.0, 0.1, 60);
         assert!(left > 0.2 && bars > 0.02, "left: {left}, bars {bars}");
-        let (right, bars) = run(-1.0, false, 60);
+        let (right, bars) = run(-1.0, 0.18, 60);
         assert!(right < -0.2 && bars < -0.02, "right: {right}, bars {bars}");
 
         // Its wheels roll forward at its speed, here and in what the others are sent.
@@ -10391,16 +10431,57 @@ mod tests {
     #[test]
     fn a_bike_another_player_stops_rests_on_a_foot() {
         let mut bike = RemoteBike { speed: 20.0, ..default() };
-        for _ in 0..60 {
-            let before = bike.speed;
-            bike.speed = (bike.speed - 1.0).max(0.0);
-            bike.lean_over(LeanLimits::default(), 0.0, before, true, 686.0, 1.0 / 60.0);
-        }
-        assert!((bike.lean - REST_BANK).abs() < 1e-3, "{}", bike.lean);
+        let mut stop = |ground: Option<Vec3>| {
+            for _ in 0..60 {
+                let before = bike.speed;
+                bike.speed = (bike.speed - 1.0).max(0.0);
+                let foot = ground.filter(|_| comes_to_rest(bike.speed, before));
+                bike.lean_over(LeanLimits::default(), 0.0, true, foot, 686.0, 1.0 / 60.0);
+            }
+            bike.lean
+        };
+        let lean = stop(Some(Vec3::ZERO));
+        assert!((lean - REST_BANK).abs() < 1e-3, "{lean}");
+        // Nothing under the foot: it stays upright.
+        let lean = stop(None);
+        assert!(lean.abs() < 1e-3, "{lean}");
         // In the air it keeps the lean it left the ground with.
         let mut bike = RemoteBike { speed: 900.0, bank: Bank { angle: 0.3, ..default() }, ..default() };
-        bike.lean_over(LeanLimits::default(), -2.0, 900.0, false, 686.0, 1.0 / 60.0);
+        bike.lean_over(LeanLimits::default(), -2.0, false, None, 686.0, 1.0 / 60.0);
         assert_eq!(bike.lean, 0.3);
+    }
+
+    #[test]
+    fn a_guest_at_the_bars_puts_the_left_foot_down_when_the_bike_stops() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let mut ride = RideToggle::default();
+        ride.set_local_pillion(Some(root), None);
+        let mut step = |ride: &mut RideToggle, x: f32, speed: f32| {
+            let pose = RidePose { bike_origin: Vec3::X * x, bike_frame: Quat::IDENTITY, ..default() };
+            let mut phys = world.resource_mut::<PhysState>();
+            ride.rest_on_foot(Some(&mut *phys), root, pose, speed, 1.0 / 60.0).left_ground
+        };
+        assert_eq!(step(&mut ride, 0.0, 400.0), None, "both feet up while riding");
+        let mut last = 0.0;
+        for _ in 0..30 {
+            let (ground, weight) = step(&mut ride, 0.0, 0.0).expect("a foot goes down");
+            assert!(ground.z.abs() < 0.5 && ground.x < -FOOT_OUT, "on the ground at the left: {ground}");
+            assert!(weight >= last && weight - last < 0.1, "from {last} to {weight}");
+            last = weight;
+        }
+        assert_eq!(last, 1.0);
+        // Off again: the foot goes with the bike and comes up.
+        let (ground, weight) = step(&mut ride, 50.0, 200.0).unwrap();
+        assert!(weight < 1.0 && ground.x > 0.0, "{ground} {weight}");
+        for _ in 0..30 {
+            step(&mut ride, 50.0, 400.0);
+        }
+        assert_eq!(step(&mut ride, 50.0, 400.0), None);
+        // Getting off forgets it.
+        step(&mut ride, 50.0, 0.0);
+        ride.set_local_pillion(None, None);
+        assert!(ride.guest_foot.stop.ground.is_none());
     }
 
     #[test]
