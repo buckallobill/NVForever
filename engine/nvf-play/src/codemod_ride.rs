@@ -821,6 +821,8 @@ pub struct RideToggle {
     landing_rebound: f32,
     rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
+    /// Co-op guest: the bikes the host says somebody drives.
+    driven_elsewhere: std::collections::HashSet<Entity>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
     next_generation: u32,
@@ -1680,6 +1682,12 @@ impl RideToggle {
             slip: 0.0,
             grounded: springs.is_none_or(|s| s.comp[i] > 0.0),
         }))
+    }
+
+    /// The bikes the host says somebody drives, on a co-op guest: their stands are up.
+    pub fn set_driven_elsewhere(&mut self, bikes: impl IntoIterator<Item = Entity>) {
+        self.driven_elsewhere.clear();
+        self.driven_elsewhere.extend(bikes);
     }
 
     pub fn bike_input(&self) -> (f32, f32, f32, bool) {
@@ -3810,6 +3818,8 @@ const SETTLE_TIME: f32 = 0.6;
 // riding or once the bike is knocked over, and back down when parked.
 const STAND_FOLD_ANGLE: f32 = 95_f32.to_radians();
 const STAND_SWING_RATE: f32 = STAND_FOLD_ANGLE / 0.3;
+// [design] How upright a bike still is (the height of its up axis) at 45 degrees over.
+const STAND_LYING_UP: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 /// How far the side stand is folded, `0` deployed to `1` folded, stepped toward
 /// `folded` at the swing rate.
@@ -3824,18 +3834,23 @@ fn step_stand_fold(current: f32, folded: bool, dt: f32) -> f32 {
 fn animate_stand(
     time: Option<Res<Time>>,
     ride: Res<RideToggle>,
-    meshes: Query<(Entity, &RideMesh)>,
+    meshes: Query<(Entity, &RideMesh, &Transform)>,
     mut nodes: Query<&mut Transform, Without<RideMesh>>,
     mut fold: Local<std::collections::HashMap<Entity, f32>>,
 ) {
     let Some(time) = time else { return };
     let dt = time.delta_secs();
     fold.retain(|root, _| meshes.contains(*root));
-    for (root, mesh) in &meshes {
+    for (root, mesh, tf) in &meshes {
         let Some((leg, rest)) = mesh.stand else { continue };
+        // A guest has only the host's word for a crash: the bike lies there.
+        let lying = (tf.rotation * Vec3::Y).y < STAND_LYING_UP;
         let folded = ride.mounted.as_ref().is_some_and(|m| m.root == root)
             || ride.downed.contains_key(&root)
-            || !ride.parked.contains_key(&root);
+            || !ride.parked.contains_key(&root)
+            || ride.remote_bikes.contains_key(&root)
+            || ride.driven_elsewhere.contains(&root)
+            || lying;
         let f = fold.entry(root).or_insert(if folded { 1.0 } else { 0.0 });
         *f = step_stand_fold(*f, folded, dt);
         if let Ok(mut tf) = nodes.get_mut(leg) {
@@ -10341,6 +10356,36 @@ mod tests {
         bike.speed = 100.0;
         bike.roll([0.0, 1.0], false, 0.01);
         assert_eq!(bike.wheel_speed, [464.0, 100.0]);
+    }
+
+    #[test]
+    fn the_stand_is_up_while_another_player_rides_or_the_bike_lies_there() {
+        let (mut world, root) = bare_bike_world(&LEDGE_BOXES[..1], Vec3::ZERO);
+        world.init_resource::<Time>();
+        let leg = world.spawn((Transform::default(), ChildOf(root))).id();
+        world.get_mut::<RideMesh>(root).unwrap().stand = Some((leg, Transform::default()));
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        let stand = world.register_system(animate_stand);
+        let folded = |world: &mut World| {
+            for _ in 0..30 {
+                world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+                world.run_system(stand).unwrap();
+            }
+            world.get::<Transform>(leg).unwrap().rotation.angle_between(Quat::IDENTITY) > 1.0
+        };
+        assert!(!folded(&mut world), "down while parked");
+        // On the host: a guest drives it.
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        assert!(folded(&mut world));
+        world.resource_mut::<RideToggle>().release_driver(root);
+        assert!(!folded(&mut world), "down again");
+        // On a guest: the host says somebody drives it.
+        world.resource_mut::<RideToggle>().set_driven_elsewhere([root]);
+        assert!(folded(&mut world));
+        world.resource_mut::<RideToggle>().set_driven_elsewhere([]);
+        assert!(!folded(&mut world));
+        world.get_mut::<Transform>(root).unwrap().rotation = bike_rotation(0.4, 0.0, TIP_ANGLE);
+        assert!(folded(&mut world), "up while it lies there");
     }
 
     #[test]

@@ -1357,6 +1357,7 @@ pub fn drive_passengers(
             }
         }
         ride.set_coop_guest(is_guest);
+        if !is_guest { ride.set_driven_elsewhere([]); }
         if !is_host { ride.clear_remote_drivers(); }
     }
 
@@ -2210,6 +2211,13 @@ fn handle_guest_coop_sync(
             }
         }
     }
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        ride.set_driven_elsewhere(vehicles.iter().filter_map(|v| match v.kind {
+            LiveVehicleRef::Bike(root) if state.seats.contains_key(&(v.vehicle_id, 0)) => Some(root),
+            _ => None,
+        }));
+    }
+
     if let Some(ride) = world_p.ride.as_deref_mut() {
         ride.set_guest_driver_speed(None);
     }
