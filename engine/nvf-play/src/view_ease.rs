@@ -233,6 +233,8 @@ impl Plugin for ViewEasePlugin {
                 Update,
                 // After a script's ask is taken up: the body is hidden from the first picture of the move.
                 lead.after(crate::control::tell_scripts)
+                    // And before the body is posed, so that it reads this frame's `ease_body`.
+                    .before(crate::player::BodySet)
                     .before(crate::control::place_camera),
             )
             .add_systems(PostUpdate, ease_view.in_set(ViewEaseSet));

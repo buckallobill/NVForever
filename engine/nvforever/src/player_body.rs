@@ -5470,6 +5470,13 @@ fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32)
     }
 }
 
+/// Whether a mod's hide-head layer takes the head off this frame. The layer is set with the switch to
+/// first person, which a move of the view (`view_ease`) reaches only later: while the camera on the move
+/// is still out (`ease_body`), the body keeps its head.
+fn layer_hides_head(layers: Option<nvf_play::codemod_p2b::BodyVisibility>, ease_body: Option<bool>) -> bool {
+    layers == Some(nvf_play::codemod_p2b::BodyVisibility::HideHead) && ease_body != Some(true)
+}
+
 /// What of the third-person rig the camera sees. All of it casts the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -6172,7 +6179,7 @@ fn drive_body(
     state.car_view = None;
     state.carry_shot = false;
     // A layer eye must not pull the seated root back under the vanilla arms camera.
-    let headless = layers.as_deref().is_some_and(|l| l.resolved_body_visibility() == nvf_play::codemod_p2b::BodyVisibility::HideHead);
+    let headless = layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.ease_body);
     let own_body = state.first_person_body && !headless;
     let talk = state.talk;
     let seat_look = std::mem::take(&mut seat.look);
@@ -8694,6 +8701,18 @@ mod tests {
         // Back up in first person: shown again; in third person: stays hidden.
         assert!(show_first_person_rig(false, false, false, false, false));
         assert!(!show_first_person_rig(true, false, false, false, false));
+    }
+
+    #[test]
+    fn a_hide_head_layer_waits_for_a_camera_on_the_move() {
+        use nvf_play::codemod_p2b::BodyVisibility::{HideHead, Inherit};
+        // Still out behind the player: the head stays on.
+        assert!(!layer_hides_head(Some(HideHead), Some(true)));
+        // In at the eye, or no move at all: the layer has it.
+        assert!(layer_hides_head(Some(HideHead), Some(false)));
+        assert!(layer_hides_head(Some(HideHead), None));
+        assert!(!layer_hides_head(Some(Inherit), None));
+        assert!(!layer_hides_head(None, Some(false)));
     }
 
     #[test]
