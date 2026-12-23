@@ -411,6 +411,44 @@ end
     assert!(h.gameplay_active("hello-script"));
 }
 
+/// Whole numbers outside an `int`'s range are table keys like any other. They depend on a
+/// compiler flag of the bundled host (`luau-host/README.md`).
+#[test]
+fn luau_tables_find_whole_number_keys_of_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local keys = { 0x7FFFFFFF, 0x80000000, 0xFF000000, 0xFFFFFFFF, 2^53, -2^31, -2^31 - 1, math.huge }
+    local t = {}
+    for i, key in keys do
+        t[key] = 0
+        t[key] = i
+    end
+    for i, key in keys do
+        assert(t[key] == i, `{key}: {t[key]}`)
+        assert(rawget(t, key) == i, `rawget {key}`)
+    end
+    local n = 0
+    for key, value in pairs(t) do
+        n += 1
+        assert(keys[value] == key, `pairs {key}: {value}`)
+    end
+    assert(n == #keys, `{n} entries for {#keys} keys`)
+    for _, key in keys do
+        t[key] = nil
+    end
+    assert(next(t) == nil, "a removed key is still there")
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("hello-script"));
+}
+
 #[test]
 fn js_manifests_are_rejected() {
     let js_runtime = r#"
