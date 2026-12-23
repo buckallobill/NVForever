@@ -25,6 +25,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
+        5218 => Some("Listen to Conversation"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         6661 => Some("Code Mod Sync"),
@@ -231,6 +232,15 @@ mod tests {
         older.features.retain(|f| f.id != 7447);
         assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
+
+    #[test]
+    fn listen_to_conversation_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 5218);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(5218)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(5218)));
     }
 
     #[test]

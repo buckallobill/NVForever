@@ -122,6 +122,9 @@ pub const GOODBYE_WAIT: f64 = 1.0;
 /// inventories and short rapid-click bursts within that budget so asks are not dropped
 /// unanswered].
 pub const MIN_GAP: f64 = 0.35;
+/// Seconds before a refresh the host was too busy for is asked again [design: a host reading a
+/// menu is asked about once a second, each ask being the guest's items again].
+pub const REFRESH_RETRY: f64 = 1.0;
 
 /// Why the host does not run a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +198,10 @@ pub enum Request {
     Activate { reference: FormId },
     /// The button picked on the box the host sent (`crate::coop_party_menu`).
     Button { index: usize },
+    /// Build the choices on screen again ([`Game::party_refresh`]): players began or stopped
+    /// listening to this guest's conversation, so the values it stands with changed
+    /// (`crate::coop_listen`, #5218).
+    Refresh,
 }
 
 /// The host's record of one guest's conversation.
@@ -203,6 +210,9 @@ pub struct HostTalk {
     pub conv: Conversation,
     /// The actor that speaks (`Game::talker`), for who-is-talking-to-whom.
     pub speaker: FormId,
+    /// The line whose choices are on offer, as (actor, topic, line): `Game::listen_offered`
+    /// of this talk, kept apart from the host's own ([`Game::party_swap`]).
+    pub listen_offered: Option<(FormId, FormId, FormId)>,
 }
 
 /// A guest's side of a conversation the host runs.
@@ -213,6 +223,9 @@ pub struct GuestTalk {
     then: Option<Then>,
     /// A request is out: nothing is chosen until the answer.
     waiting: Option<f64>,
+    /// The choices on screen were asked of the host again ([`Request::Refresh`]), and when.
+    /// They stay up and can be picked meanwhile; a pick drops the refresh.
+    refreshing: Option<f64>,
     /// The line being said is one this game runs itself (trade, Caravan, chips), and the
     /// choices that come back after it.
     local: Option<Vec<Choice>>,
@@ -241,6 +254,9 @@ pub enum Notice {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Traits {
     pub stats: BTreeMap<u16, f64>,
+    /// What its listeners lend it (`Game::coop_listen_boost` of the guest's game): read by
+    /// the lines' checks only, never by a result script.
+    pub listen_boost: BTreeMap<u16, f64>,
     pub perks: BTreeMap<FormId, u8>,
     /// Infamy (0) and fame (1) per reputation.
     pub reps: BTreeMap<FormId, [f64; 2]>,
@@ -250,6 +266,8 @@ pub struct Traits {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Told {
     pub stats: Vec<(u16, f32)>,
+    /// The highest value of each skill and attribute among the guest's listeners.
+    pub listen_boost: Vec<(u16, f32)>,
     pub perks: Vec<(FormId, u8)>,
     /// Reputation, infamy, fame.
     pub reps: Vec<(FormId, [f32; 2])>,
@@ -310,8 +328,16 @@ pub struct PartyState {
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
     pub talks: BTreeMap<u8, HostTalk>,
+    /// The host: the line whose choices the last guest run offered ([`HostTalk::listen_offered`]),
+    /// from [`Game::party_swap`] to [`HostTalk`].
+    pub(crate) listen_offered: Option<(FormId, FormId, FormId)>,
     /// A guest: the conversation the host runs for this game.
     pub guest: Option<GuestTalk>,
+    /// A guest: a refresh of its choices was refused as busy, not answered or dropped for a
+    /// pick, so it is asked again (`nvf_play::coop_listen`).
+    pub refresh_again: bool,
+    /// A guest: no refresh goes out before this [`PartyState::clock`] ([`REFRESH_RETRY`]).
+    refresh_after: f64,
     /// A guest: asked to open, with when; waits for the host's answer.
     pub opening: Option<(FormId, f64)>,
     /// A guest: the opening asked for is a script's force greet (`Game::open_dialogue`), with
@@ -517,11 +543,21 @@ impl Game<'_> {
         let traits = self.party.traits.get(&guest).cloned();
         let host_perks = traits.as_ref().map(|t| std::mem::replace(&mut self.player.perks, t.perks.clone()));
         let host_reps = traits.as_ref().map(|t| (std::mem::replace(&mut self.player.reputation, t.reps.clone()), std::mem::take(&mut self.player.reputation_hidden)));
-        self.party.stats = traits.map(|t| t.stats);
+        let (stats, boost) = traits.map_or_else(|| (None, BTreeMap::new()), |t| (Some(t.stats), t.listen_boost));
+        self.party.stats = stats;
+        // Listen to Conversation (`crate::coop_listen`): the host's listeners lend to the
+        // host's own talk, not to a guest's. The guest's own listeners stand in for them
+        // meanwhile: the lines' checks read their boost, a result script the guest's own
+        // values (`party.stats`). The line on offer is the guest's talk's.
+        let host_boost = std::mem::replace(&mut self.coop_listen_boost, boost);
+        let talk_offered = self.party.talks.get(&guest).and_then(|t| t.listen_offered);
+        let host_offered = std::mem::replace(&mut self.listen_offered, talk_offered);
         self.party.acting = Some(guest);
         let r = f(self);
         self.party.acting = None;
         self.party.stats = None;
+        self.party.listen_offered = std::mem::replace(&mut self.listen_offered, host_offered);
+        self.coop_listen_boost = host_boost;
         if let Some(p) = host_perks {
             self.player.perks = p;
         }
@@ -617,10 +653,12 @@ impl Game<'_> {
         match conv {
             Some(c) if !c.choices.is_empty() => {
                 let then = Then::Choices { choices: c.choices.clone(), topic_list: c.topic_list };
-                self.party.talks.insert(guest, HostTalk { conv: c, speaker });
+                let listen_offered = self.party.listen_offered.take();
+                self.party.talks.insert(guest, HostTalk { conv: c, speaker, listen_offered });
                 then
             }
             _ => {
+                self.party.listen_offered = None;
                 self.party.talks.remove(&guest);
                 Then::Ended
             }
@@ -667,6 +705,11 @@ impl Game<'_> {
             };
             t.stats.insert(code, v);
         }
+        for &(code, v) in &told.listen_boost {
+            if crate::coop_listen::lent(code) && (0.0..=255.0).contains(&v) {
+                t.listen_boost.insert(code, f64::from(v));
+            }
+        }
         for &(perk, rank) in perks.iter().take(PERKS_MAX) {
             if let Some(def) = self.data.perks.get(&perk) {
                 if (1..=def.ranks.max(1)).contains(&rank) {
@@ -691,6 +734,9 @@ impl Game<'_> {
             .into_iter()
             .filter_map(|c| crate::functions::actor::actor_value(self, FormId::PLAYER_REF, c).ok().map(|v| (c, v as f32)))
             .collect();
+        // While players listen in, their higher skills and S.P.E.C.I.A.L. are told apart from
+        // this player's own: the host builds this game's choices (`crate::coop_listen`).
+        let listen_boost = self.coop_listen_boost.iter().map(|(&c, &v)| (c, v as f32)).collect();
         let perks = self.player.perks.iter().take(PERKS_MAX).map(|(p, r)| (*p, *r)).collect();
         let held: Vec<FormId> = self.player.reputation.keys().chain(self.player.reputation_hidden.keys()).copied().collect::<std::collections::BTreeSet<_>>().into_iter().take(REPS_MAX).collect();
         let reps = held
@@ -700,7 +746,7 @@ impl Game<'_> {
                 (r, [i as f32, f as f32])
             })
             .collect();
-        Told { stats, perks, reps }
+        Told { stats, listen_boost, perks, reps }
     }
 
     /// Where guest `guest` is: the pose the host heard of it (`party.spots`), else where its actor
@@ -907,6 +953,53 @@ impl Game<'_> {
         }
     }
 
+    /// Guest `guest` asks for the choices of its conversation again, with the values it told
+    /// last ([`Request::Refresh`]): its listeners changed (`crate::coop_listen`). The line on
+    /// offer is built again as [`Game::refresh_listen_choices`] does for the host's own talk;
+    /// nothing is said and no script runs. The reach and the host's menus are checked as for
+    /// a pick.
+    pub fn party_refresh(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>) -> Reply {
+        let Some(talk) = self.party.talks.get(&guest).cloned() else { return Reply::refused(Refusal::NoTalk) };
+        let place = talk.conv.through.unwrap_or(talk.speaker);
+        if let Err(why) = self.party_reach(guest, at, place, PICK_REACH) {
+            self.party.talks.remove(&guest);
+            return Reply::refused(why);
+        }
+        if self.party_held() {
+            return Reply::refused(Refusal::HostBusy);
+        }
+        let actor = talk.conv.actor;
+        self.party.acting_at = at;
+        let (built, conv, items_after) = self.party_swap(guest, items, Some(talk.conv), |g| {
+            let built = g.refresh_listen_choices();
+            g.party_add_services(actor, true);
+            built
+        });
+        self.party.acting_at = None;
+        if built {
+            tracing::info!("party mode: guest {guest}'s choices with {} are built again", self.data.name(actor));
+        }
+        let then = self.party_then(guest, conv, talk.speaker);
+        Reply { lines: Vec::new(), then, items: items_after }
+    }
+
+    /// A guest in a conversation the host runs: ask for its choices again
+    /// ([`Request::Refresh`]), when they are on screen and nothing is waited for, at most one
+    /// request each [`MIN_GAP`]. Whether it was asked. The choices stay on screen until the
+    /// answer ([`Game::party_refresh_reply`]).
+    pub(crate) fn party_ask_refresh(&mut self) -> bool {
+        let now = self.party.clock;
+        let Some(talk) = self.party.guest.as_mut() else { return false };
+        let shown = self.dialogue.as_ref().is_some_and(|c| c.line.is_none() && !c.ending && !c.choices.is_empty());
+        if !shown || now < self.party.next_ask.max(self.party.refresh_after) || talk.refreshing.is_some() || talk.waiting.is_some() || !talk.queue.is_empty() || talk.local.is_some() {
+            return false;
+        }
+        talk.refreshing = Some(now);
+        self.party.refresh_after = now + MIN_GAP;
+        self.party.out.push(Request::Refresh);
+        true
+    }
+
     /// The character guest `guest` plays, by its actor in this world `at`: the leader whose
     /// stand-in that actor is (`Game::coop_party`'s stand-ins, which the engine sets each
     /// frame for the guests in the session).
@@ -1041,6 +1134,22 @@ impl Game<'_> {
         if !reply.items.is_empty() {
             self.party_apply_items(&reply.items);
         }
+    }
+
+    /// The host answered a refresh ([`Request::Refresh`]): the new list takes the place of the
+    /// one on screen. A busy host leaves the list as it is, and the refresh is asked again. An
+    /// answer to a refresh dropped for a pick since is late ([`Game::party_reply_late`]).
+    pub fn party_refresh_reply(&mut self, reply: Reply) {
+        if self.party.guest.as_mut().and_then(|t| t.refreshing.take()).is_none() {
+            self.party_reply_late(&reply);
+            return;
+        }
+        if matches!(reply.then, Then::Refused(Refusal::Busy | Refusal::HostBusy)) {
+            self.party.refresh_again = true;
+            self.party.refresh_after = self.party.clock + REFRESH_RETRY;
+            return;
+        }
+        self.party_reply(reply);
     }
 
     /// The host answered. A guest that waited to open takes the conversation up; one in a
@@ -1195,6 +1304,11 @@ impl Game<'_> {
         let choice = c.choices.get(index).cloned().ok_or_else(|| format!("no choice {index} ({} offered)", c.choices.len()))?;
         let all = c.choices.clone();
         self.emit(EventKind::ChoiceMade { actor, index, topic: choice.topic, info: choice.info });
+        // The player's pick goes before a refresh still out: its answer is not taken, and the
+        // choices shown next are asked for again.
+        if self.party.guest.as_mut().and_then(|t| t.refreshing.take()).is_some() {
+            self.party.refresh_again = true;
+        }
         // A companion's hire or fire line the host offered this guest goes over the
         // companions' wire, as without Party mode (`Game::choose`), and the talk ends: the
         // host runs it with this guest as the leader (module notes, "Companions").
@@ -1229,8 +1343,9 @@ impl Game<'_> {
     }
 
     /// The host did not answer in [`WAIT`] seconds: the talk is given up and the player told;
-    /// a Goodbye it did not answer in [`GOODBYE_WAIT`] closes the talk. Called each frame,
-    /// after the engine set [`PartyState::clock`].
+    /// a Goodbye it did not answer in [`GOODBYE_WAIT`] closes the talk. A refresh it did not
+    /// answer is asked again, the talk goes on. Called each frame, after the engine set
+    /// [`PartyState::clock`].
     pub fn party_tick(&mut self) {
         let now = self.party.clock;
         if self.party.opening.is_some_and(|(_, at)| (now - at).abs() > WAIT) {
@@ -1238,7 +1353,11 @@ impl Game<'_> {
             self.party.opening_forced = None;
             self.party.notice = Some(Notice::NoAnswer);
         }
-        let Some(t) = self.party.guest.as_ref() else { return };
+        let Some(t) = self.party.guest.as_mut() else { return };
+        if t.refreshing.is_some_and(|at| (now - at).abs() > WAIT) {
+            t.refreshing = None;
+            self.party.refresh_again = true;
+        }
         let Some(at) = t.waiting else { return };
         let goodbye = t.picked.is_some_and(|(_, g)| g);
         if goodbye && (now - at).abs() > GOODBYE_WAIT {

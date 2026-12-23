@@ -340,8 +340,9 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
     crate::hud_probe::add(crate::hud_probe::K::SubCalls, 1);
     let mut subs = Vec::new();
     let mut on_screen = Vec::new();
-    // In a conversation with the player only the dialogue menu's own line is on screen.
-    let talking = g.dialogue.is_some();
+    // In a conversation with the player only the dialogue menu's own line is on screen; so
+    // while listening to another player's (`crate::coop_listen`, whose menu shows the line).
+    let talking = g.dialogue.is_some() || crate::coop_listen::holds_input();
     let mut wheel = None;
     let general = crate::voice::general_subtitles();
     for s in &g.speech {

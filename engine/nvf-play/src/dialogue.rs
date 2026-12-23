@@ -314,7 +314,7 @@ pub fn shown_text(text: &str) -> String {
 
 /// The name an actor is shown by: its template's or base form's display name, else its
 /// Editor ID (`SimState::ref_name`).
-fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
+pub(crate) fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
     sim.ref_name(Some(g), actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(actor))
 }
 
@@ -388,6 +388,12 @@ pub(crate) fn challenge_name(data: &GameData, form: FormId) -> String {
     }
 }
 
+/// A choice's check tag as the menu shows it ("[Speech 50]"), if it has one and the
+/// player's tweak does not leave tags off [design: docs/design/tweaks.md].
+pub(crate) fn choice_tag(g: &Game, ch: &Choice) -> Option<String> {
+    ch.challenge.as_ref().filter(|_| !g.tweaks.no_skill_tags).map(|t| tag_of(g, t))
+}
+
 /// The rows the menu offers: the conversation's choices, then the entries scripts added
 /// while the list was built ([`view_named`]).
 fn rows(g: &Game, conv: &fnv_game::dialogue::Conversation) -> usize {
@@ -429,10 +435,9 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         .iter()
         .map(|ch| {
             let fallback = g.data.name(ch.topic);
-            // The player's tweak leaves the skill tags off [design: docs/design/tweaks.md].
-            let tag = ch.challenge.as_ref().filter(|_| !g.tweaks.no_skill_tags).map(|t| tag_of(g, t));
+            let tag = choice_tag(g, ch);
             let short = ch.challenge.as_ref().is_some_and(|t| matches!((t.needed, t.have), (Some(n), Some(h)) if h < n));
-            ChoiceRow { label: row_label(&g.shown_choice_text(ch), &fallback, tag), darkened: ch.darkened, short }
+            ChoiceRow { label: row_label(&g.shown_choice_text(ch), &fallback, tag), darkened: ch.darkened, short, votes: Vec::new() }
         })
         // Scripts' own entries (ITR's AddDialogueTopicEntry) after the list's choices, as rows
         // like theirs: chosen, they go to `Game::itr_topic_selected` ([`chosen_entry`], #9197).
