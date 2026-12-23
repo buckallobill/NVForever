@@ -391,7 +391,9 @@ const CLAVICLE_DROP: f32 = 6.0;
 const NECK_SHARE: f32 = 0.55;
 // [design] Knees tucked near the tank at rest; inside knee opens during hang-off.
 const KNEE_OPENING: f32 = 5.0;
-const KNEE_HANG_OPENING: f32 = 4.0;
+const KNEE_HANG_OPENING: f32 = 20.0;
+// [design] In a turn held hard the body still works: a slow roll of the back, degrees.
+const HELD_ROLL: f32 = 1.6;
 // [design] Against a real bike's mesh the knees are drawn in until they meet it, the pole turned this far inward at
 // most, and each knee staying this far out from the middle (metres).
 const KNEE_IN: f32 = -35.0;
@@ -434,6 +436,7 @@ struct Life {
     wind: f32,
     roll: f32,
     brake: f32,
+    held: f32,
 }
 
 fn life(p: RidePose) -> Life {
@@ -455,6 +458,9 @@ fn life(p: RidePose) -> Life {
         wind: WIND.to_radians() * speed * (0.6 * (phase * 11.0).sin() + 0.4 * (phase * 17.0).sin()),
         roll: WRIST_ROLL.to_radians() * p.throttle,
         brake: BRAKE_CURL.to_radians() * p.brake,
+        // A car's driver has the seat's own sway.
+        held: if p.car { 0.0 } else { p.hang_off.clamp(-1.0, 1.0).powi(2) }
+            * (0.65 * (phase * 0.4).sin() + 0.35 * (phase * 0.95).sin()),
     }
 }
 
@@ -654,7 +660,8 @@ fn apply_posture(
         a.locals[base_spine].translation += local;
 
         let roll = pose.style.map_or(HANG_ROLL.to_radians(), |s| s.roll);
-        let roll_step = (roll * pose.hang_off + pose.sway.x) / count as f32;
+        let held = HELD_ROLL.to_radians() * motion.held;
+        let roll_step = (roll * pose.hang_off + pose.sway.x + held) / count as f32;
         for (idx, &(bone, bind_rot)) in spine_bones[..count].iter().enumerate() {
             let (curve, breath_share) = match count {
                 1 => (0.0, 1.0),
@@ -1714,6 +1721,13 @@ fn feet_follow_exported_pegs_with_knees_forward() {
             }
         }
     }
+}
+
+#[test]
+fn a_held_turn_is_not_a_frozen_pose() {
+    let held = |hang_off, seconds| life(RidePose { hang_off, seconds, ..default() }).held;
+    assert_eq!(held(0.0, 0.7), 0.0);
+    assert!((held(1.0, 0.6) - held(1.0, 1.6)).abs() > 0.3);
 }
 
 #[test]
