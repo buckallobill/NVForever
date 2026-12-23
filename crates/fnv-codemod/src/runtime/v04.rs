@@ -1838,7 +1838,11 @@ impl vehicle_motion::Host for Data {
         use crate::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
         use vehicle_motion::{SeatAnchor as A, SeatPart as P};
         self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
-        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let (token, seats) = if HandleKind::from(handle.kind) == HandleKind::Vehicle {
+            (self.check_handle(handle, HandleKind::Vehicle)?, 8)
+        } else {
+            (self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?, 2)
+        };
         let motion = motion.map(|m| SeatMotion {
             duration: m.duration,
             keys: m.keys.into_iter().map(|k| SeatKey {
@@ -1859,7 +1863,7 @@ impl vehicle_motion::Host for Data {
             }).collect(),
         });
         if let Some(m) = &motion { m.validate().map_err(invalid_arg)?; }
-        if seat >= 8 { return Err(invalid_arg("no such seat")); }
+        if seat >= seats { return Err(invalid_arg("no such seat")); }
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatMotion {
             token, seat, entering, motion,

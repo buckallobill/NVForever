@@ -109,7 +109,8 @@ Rust exposes both functions through `vehicle_motion`.
 ## Getting in and out by keys
 
 `vehicles.set_seat_motion(handle, seat, entering, motion)` says how a body gets into (`true`)
-or out of (`false`) one seat of a declared vehicle. Without it, or with no `motion`, the seat
+or out of (`false`) one seat of a declared vehicle, or of a ride mesh of the mod's own (seat 0
+drives, 1 rides behind). Without it, or with no `motion`, the seat
 keeps its built-in way (its model's `seat_motion:` marker, or none).
 
 A motion is a `duration` in seconds (0.1 to 10) and up to 128 `keys`. Each key names a `part`,

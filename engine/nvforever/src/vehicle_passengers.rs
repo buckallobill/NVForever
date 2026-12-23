@@ -1134,7 +1134,9 @@ fn collect_live_vehicles(
                     occupant: pillion_occ,
                 },
             ],
-            motions: Default::default(),
+            motions: world_p.bridge2d.as_deref()
+                .and_then(|b| Some(b.ride_motions(world_p.handle_tokens.get(root).ok()?.0)))
+                .unwrap_or_default(),
             moves: Default::default(),
         });
     }

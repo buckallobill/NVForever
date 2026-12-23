@@ -1,6 +1,6 @@
 //! A mod answering the local player's Activate on its own ride mesh (API 0.4
 //! `vehicle-motion`: `hold-use`, `get-use`, `seat-player`). With nothing held, Activate is the
-//! engine's own.
+//! engine's own. Also what else a mod sets on a ride mesh's seats.
 
 use super::*;
 use fnv_codemod::phase2d::{RidePlace, UseState, VehicleUsePrompt};
@@ -41,6 +41,31 @@ impl Phase2dState {
         }
     }
 
+    /// Drawing only, so each side keeps its own.
+    pub(super) fn set_seat_motion(
+        &mut self, owner: OwnerScope, token: HandleToken, way: (u8, bool),
+        motion: Option<fnv_codemod::phase2d::SeatMotion>,
+    ) {
+        let motions = if let Some(v) = self.vehicles.get_mut(&token) {
+            if v.owner != owner || usize::from(way.0) >= v.spec.seats.len() {
+                return;
+            }
+            &mut v.seat_motions
+        } else {
+            let (o, motions) = self.ride_motions.entry(token)
+                .or_insert_with(|| (owner.clone(), SeatMotions::default()));
+            if *o != owner {
+                return;
+            }
+            motions
+        };
+        let motions = Arc::make_mut(motions);
+        match motion {
+            Some(m) => { motions.insert(way, Arc::new(m)); }
+            None => { motions.remove(&way); }
+        }
+    }
+
     pub(super) fn hold_use(&mut self, owner: OwnerScope, token: HandleToken, hold: bool) {
         if hold {
             self.uses.insert(token, HeldUse::new(owner, true));
@@ -70,6 +95,13 @@ impl Phase2dBridge {
     pub(crate) fn ride_prompt(&self, token: u64) -> Option<VehicleUsePrompt> {
         let token = HandleToken::new(token)?;
         self.lock().ride_prompts.get(&token).map(|(_, prompt)| prompt.clone())
+    }
+
+    /// Ways a mod has given onto (`true`) and off the seats of ride `token`.
+    pub fn ride_motions(&self, token: u64) -> SeatMotions {
+        HandleToken::new(token)
+            .and_then(|t| self.lock().ride_motions.get(&t).map(|(_, m)| m.clone()))
+            .unwrap_or_default()
     }
 
     pub(crate) fn uses_held(&self) -> bool {
@@ -193,6 +225,34 @@ mod tests {
         })]);
         assert_eq!(bridge.step_uses(0.1, None), None);
         assert!(!bridge.press_use(7));
+    }
+
+    #[test]
+    fn a_ride_keeps_its_own_seat_motions() {
+        use fnv_codemod::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+        let (bridge, own, token) = held();
+        let set = |entering, on: bool| Phase2dCommand::SetSeatMotion {
+            token, seat: 0, entering,
+            motion: on.then(|| SeatMotion {
+                duration: 1.0,
+                keys: vec![SeatKey {
+                    part: SeatPart::Hips, time: 0.5, anchor: SeatAnchor::Seated, pos: [0.0; 3], lift: 0.0,
+                }],
+            }),
+        };
+        tell(&bridge, &own, set(true, true));
+        tell(&bridge, &own, set(false, true));
+        assert_eq!(bridge.ride_motions(7).len(), 2);
+        // Another mod cannot change them, and another ride has none.
+        tell(&bridge, &owner("other"), set(true, false));
+        assert_eq!(bridge.ride_motions(7).len(), 2);
+        assert!(bridge.ride_motions(8).is_empty());
+        tell(&bridge, &own, set(true, false));
+        assert_eq!(bridge.ride_motions(7).keys().copied().collect::<Vec<_>>(), [(0, false)]);
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
+        })]);
+        assert!(bridge.ride_motions(7).is_empty());
     }
 
     #[test]
