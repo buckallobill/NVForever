@@ -2194,6 +2194,8 @@ pub struct PlayerBody {
     /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
     /// by the placed camera ([`ride::show_drawn_car_view`]).
     car_view: Option<CarView>,
+    /// The seated body's give in a code-mod car's turns and braking.
+    seat_sway: nvf_play::codemod_ride::SeatSway,
     /// A code-mod car passenger can shoot this frame: where the shot starts rides with the
     /// car ([`ride::carry_passenger_shot`]).
     carry_shot: bool,
@@ -6316,7 +6318,21 @@ fn drive_body(
             let surface = ride_toggle.as_deref().and_then(|r| r.surface());
             // Also while it is not drawn: a crash builds the ragdoll on this body, which left
             // where the player got on was spun from there into the sky.
-            (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
+            // A car seat gives a little to braking and turns. The body seen from outside
+            // only: the eye and the arms in first person stay where the seat puts them.
+            let velocity = car_ride.and(phase2d.as_deref()).zip(vehicle_render.as_deref())
+                .and_then(|(bridge, render)| render.seat_velocity(bridge));
+            let outside = match velocity {
+                Some(v) => {
+                    let v = Vec3::from_array(nvf_play::space::to_game(v));
+                    nvf_play::codemod_ride::RidePose { sway: state.seat_sway.step(v, p.bike_frame, dt), ..p }
+                }
+                None => {
+                    state.seat_sway = Default::default();
+                    p
+                }
+            };
+            (third, body_check) = ride::pose(&mut body.third, outside, clip, surface, scale, &mut ctx, &mut transforms);
             state.ridden = third.then_some(p);
             if (either || !third_view) && p.grips.iter().any(Option::is_some) {
                 if let Some(f) = body.first.as_mut() {

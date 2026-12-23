@@ -519,6 +519,44 @@ pub struct RidePose {
     pub left_ground: Option<(Vec3, f32)>,
     pub grips: [Option<Vec3>; 2],
     pub pegs: [Option<Vec3>; 2],
+    /// Added torso lean in radians: `x` toward the right, `y` forward ([`SeatSway`]).
+    pub sway: Vec2,
+}
+
+/// The give of a body in a car seat: forward under braking, a little back under
+/// acceleration, outward in a turn. Both what is read from the car and the lean are
+/// eased, so neither a bump nor a frame of any length shakes the body.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeatSway {
+    velocity: [Ease; 2],
+    lean: [Ease; 2],
+    started: bool,
+}
+
+// [design] Seconds to settle, the pull (in g) at which the lean is full, and the lean.
+const SWAY_READ_SETTLE: f32 = 0.25;
+const SWAY_SETTLE: f32 = 0.4;
+const SWAY_BRAKE_G: f32 = 0.6;
+const SWAY_TURN_G: f32 = 0.8;
+const SWAY_FORWARD: f32 = 7.0_f32.to_radians();
+const SWAY_SIDE: f32 = 5.0_f32.to_radians();
+
+impl SeatSway {
+    /// `velocity` is how the car is drawn moving (game units a second) and `frame` its
+    /// body; returns [`RidePose::sway`].
+    pub fn step(&mut self, velocity: Vec3, frame: Quat, dt: f32) -> Vec2 {
+        if !std::mem::replace(&mut self.started, true) {
+            // Boarding a moving car is not being thrown about.
+            self.velocity = [Ease { x: velocity.x, v: 0.0 }, Ease { x: velocity.y, v: 0.0 }];
+        }
+        self.velocity[0].step(velocity.x, SWAY_READ_SETTLE, dt);
+        self.velocity[1].step(velocity.y, SWAY_READ_SETTLE, dt);
+        let pull = frame.inverse() * Vec3::new(self.velocity[0].v, self.velocity[1].v, 0.0);
+        let gravity = 9.81 * 70.0;
+        let side = -(pull.x / (SWAY_TURN_G * gravity)).clamp(-1.0, 1.0) * SWAY_SIDE;
+        let forward = (-pull.y / (SWAY_BRAKE_G * gravity)).clamp(-0.5, 1.0) * SWAY_FORWARD;
+        Vec2::new(self.lean[0].step(side, SWAY_SETTLE, dt), self.lean[1].step(forward, SWAY_SETTLE, dt))
+    }
 }
 
 /// One-shot launch kinematics for the player's knockdown ragdoll after a bike crash.
@@ -7679,6 +7717,37 @@ mod tests {
         assert!(s.pitch.to_degrees() < -1.5, "pitch={}", s.pitch.to_degrees());
         assert!(s.comp[0] > SAG[0]);
         assert!(s.comp[1] < SAG[1]);
+    }
+
+    #[test]
+    fn a_seated_body_gives_to_braking_and_turns_without_a_step() {
+        let mut sway = SeatSway::default();
+        let (mut last, mut t, mut frame) = (Vec2::ZERO, 0.0_f32, 0);
+        // A steady cruise, then braking at 0.6 g, in frames of 7, 16 and 33 ms.
+        let mut run = |sway: &mut SeatSway, secs: f32, at: &dyn Fn(f32) -> (Vec3, Quat)| {
+            let start = t;
+            while t - start < secs {
+                let dt = [0.007, 0.016, 0.033][frame % 3];
+                (frame, t) = (frame + 1, t + dt);
+                let (velocity, body) = at(t - start);
+                let now = sway.step(velocity, body, dt);
+                assert!((now - last).abs().max_element() < 1.5_f32.to_radians(), "a step of {:?}", now - last);
+                last = now;
+            }
+            last
+        };
+        let cruise = run(&mut sway, 1.0, &|_| (Vec3::new(0.0, 900.0, 0.0), Quat::IDENTITY));
+        assert!(cruise.length() < 1e-4, "boarding a moving car throws nobody: {cruise:?}");
+        let braking = run(&mut sway, 1.5, &|s| (Vec3::new(0.0, 900.0 - 0.6 * 686.7 * s, 0.0), Quat::IDENTITY));
+        assert!(braking.y > 5.0_f32.to_radians() && braking.x.abs() < 1e-4, "{braking:?}");
+        let rest = run(&mut sway, 3.0, &|_| (Vec3::new(0.0, 900.0 - 0.6 * 686.7 * 1.5, 0.0), Quat::IDENTITY));
+        assert!(rest.length() < 0.5_f32.to_radians(), "{rest:?}");
+        // A turn to the right: the body goes out to the left.
+        let turning = run(&mut sway, 2.0, &|s| {
+            let heading = 0.5 * s;
+            (Vec3::new(heading.sin(), heading.cos(), 0.0) * 900.0, Quat::from_rotation_z(-heading))
+        });
+        assert!(turning.x < -2.0_f32.to_radians(), "{turning:?}");
     }
 
     #[test]

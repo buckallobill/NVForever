@@ -46,6 +46,10 @@ or S with A/D to turn at 40 degrees/s if there is room.
 A missed ground ray holds the current height. A hit changes it by at most
 25 units per tick. There is no suspension.
 
+In a code-mod car the seated body, seen from outside, gives a little: forward
+under braking, back under acceleration and outward in a turn. The head stays
+level, and the eye does not move.
+
 ## Console
 
 - `bike mount` enables riding and takes the nearest visible bike within 5 m.
