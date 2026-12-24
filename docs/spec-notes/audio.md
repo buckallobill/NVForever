@@ -1276,7 +1276,7 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
   lapping]. The type is the cell's `XCWT`, else the worldspace's, as for radiation
   (`radiation.rs`); a placed water volume's is its PWAT's.
 - **SOUN 2D** (`nvf_play::sfx`, `nvf_play::ambient`): a sound with the 2D flag played at
-  a place is not panned. Nor does its loudness fall with distance, unless it also has 2D
+  a place is not panned, nor is one with 2D Radius (#9507). Nor does its loudness fall with distance, unless it also has 2D
   Radius: §15.6 (until #3444 it did).
 - **Start at Random Position**: a loop with the flag starts at a random point of its
   file instead of its start [documented: the flag's name].
@@ -1483,8 +1483,14 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
 - **As built** (`sfx::no_radii`, `sfx::placed_gain`): a one-shot at a place (object keys,
   PlaySound3D, doors, explosions, random markers in reach; not other actors', below) with
   2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [observed,
-  above]; 2D Radius alone is as before: by its radii, as the original, but panned, which the
-  original's is not. A stereo file with neither flag fades here and not in the original.
+  above]. 2D Radius, alone or with 2D, is not panned (`sfx::unpanned`, #9507) [observed, above],
+  a placed loop's neither [design: loops were not tried]; both channels of its file play as they are.
+- **A stereo file with neither flag** (#9507): as loud at any distance and on no side when a
+  **script** plays it with `PlaySound3D` [observed, above], unless its reference is in no
+  loaded cell [design: its place may be another space's; there it fades as before]. The rest
+  fade and are panned as before [design, not as the original if the rule is the file's]: objects' sound keys, doors, impacts,
+  explosions, other shots, random markers. Whole from any distance, a mistaken guess there
+  would be heard all the time; `fnvtool world sound-files` lists what they would be.
 - **Kept** [design]: a placed loop (a sound marker, an object's own sound) still sounds
   within its maximum distance and falls toward it whatever its flags: heard from anywhere,
   one marker would sound over its whole worldspace. A Play At Random marker is still only
