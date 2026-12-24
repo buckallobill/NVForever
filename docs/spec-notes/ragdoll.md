@@ -652,14 +652,18 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   moves towards a limit: per second 60 at the limit itself, falling with the square of the
   distance to nothing at the edge of the soft part (a share of the range, at most 0.5
   radians). A step takes off what the stretch the joint covers in it takes, so the frame rate
-  does not matter (read once at the start of the step, a joint was half through the soft part
+  does not matter, and none off one slower than 1 radian a second (read once at the start of the step, a joint was half through the soft part
   before it was braked). Its target is no turning, so it only takes speed away. The hard
   limits stay.
 - **Pull.** A pair of turns on a limb and what it hangs from, at most a third of the torque
   the limb's own weight has about the joint, less the faster it already turns that way, and
-  never more in a step than half of what brings the two bodies to that speed (light bodies
-  between several joints would be thrown past it). Off
-  while a thrown rider is braced (§4) and faded out once every part is slow.
+  never more in a step than half of what brings the two bodies to that speed. Off while a
+  thrown rider is braced (§4), at a joint past its stops and those next to it, and faded out
+  within a quarter of a second once the body's middle is slower than 40 units a second: kept
+  up on a body that lay, it worked an arm under it out of its shoulder's stops, where it
+  stayed. In 192 shoved falls at 60 steps a second elbows and knees came to lie 32° from
+  their middle with a pull of 0.2, 52° without, and no more joints stayed past their stops
+  than in the original's falls.
 - **Scatter.** A body thrown at 150 units a second or more: each arm and leg gets a swing of
   its own, from the actor and the number of the throw, so it repeats; somebody upright also
   turns over with the feet behind. Not somebody thrown as a whole (from a ride, the player
