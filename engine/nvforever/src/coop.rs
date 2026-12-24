@@ -5034,20 +5034,21 @@ fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim:
 
 /// The flags of an NPC the host goes on sending from where its AI has it after it stopped
 /// drawing it (`NPC_LINGER`): dead, else seated, and knocked down while its knockdown lies
-/// (a disabled or departed body that lay was sent as standing, and a guest played its
-/// get-up as the host disabled it, which the original does not: Disable only hides it)
-/// [observed: pair run mt6488stray5, 2026-12-15; documented: GECK wiki Disable].
+/// (a disabled or departed body that lay was sent as standing, so in NVForever's own pair
+/// run mt6488stray5, 2026-12-15, a guest played its get-up as the host disabled it).
+/// Disable only hides the actor [documented: GECK wiki Disable], so there is no get-up to
+/// show [design].
 fn linger_flags(dead: bool, seated: bool, knocked: bool) -> u8 {
     let base = if dead { npc_flag::DEAD } else if seated { npc_flag::SEATED } else { 0 };
     base | if knocked && !dead { npc_flag::KNOCKED } else { 0 }
 }
 
 /// A guest's: the knockdowns here of NPCs the host disabled end at once, with no get-up
-/// clip. A disabled actor is not drawn, so nothing of it is seen getting up, and one the
-/// host enables again after `SetUnconscious 0` stands as the host's does (Enable shows
-/// the actor as it is) [documented: GECK wiki Disable, Enable; observed: pair run
-/// mt6488stray5, where the guest played Sunny Smiles' get-up at the host's Disable].
-/// Returns those it ended.
+/// clip. Disable hides an actor and Enable shows it again [documented: GECK wiki Disable,
+/// Enable]. So nothing of a disabled one is seen getting up, and one the host enables again
+/// after `SetUnconscious 0` stands as the host's does [design: no get-up]. In NVForever's own
+/// pair run mt6488stray5, 2026-12-15, the guest played Sunny Smiles' get-up at the host's
+/// Disable. Returns those it ended.
 fn end_disabled_knockdowns<'a>(g: &mut fnv_game::Game, host_disabled: impl IntoIterator<Item = &'a u32>) -> Vec<FormId> {
     let mut ended = Vec::new();
     for &r in host_disabled {
@@ -5085,8 +5086,9 @@ fn end_disabled_knockdowns<'a>(g: &mut fnv_game::Game, host_disabled: impl IntoI
 /// stays unconscious ([`linger_flags`]), so following that flag laid it down again every
 /// snapshot and ended it again at once. Enabled again, it takes the host's state once:
 /// down if still unconscious there, else standing, with no get-up clip (no knockdown is
-/// left here to get up from) [documented: GECK wiki Disable, Enable; observed: pair run
-/// mt6488stray6, 26 lay-downs and ends in the 4 s between the disable and SetUnconscious 0].
+/// left here to get up from) [documented: GECK wiki Disable, Enable; design: no get-up].
+/// NVForever's own pair run mt6488stray6 had 26 lay-downs and ends in the 4 s between the
+/// disable and SetUnconscious 0.
 fn follow_knockdowns(
     g: &mut fnv_game::Game,
     npcs: &HashMap<u32, NpcTrack>,
