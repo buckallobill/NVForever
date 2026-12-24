@@ -78,7 +78,7 @@ scripts = ["main.luau"]
 authors = ["Test"]
 license = "MIT"
 description = "Write surface states"
-permissions = ["anim.rig", "render.material"]
+permissions = ["{permission}"]
 script-permissions = ["{permission}"]
 function-prefix = "SurfaceSample_"
 "#)).unwrap();
@@ -120,6 +120,12 @@ function on_init()
     assert(surface.remove("one", { part = "lid" }))
     spec.part = "body"
     assert(surface.add("one", spec))
+    local away = { sheet = "assets/marks.png", at = {1, 2, 3}, normal = {0, 0, 0}, space = "rest", size = 0.1 }
+    local none, err = surface.add("one", away)
+    assert(none == nil and err.code == "invalid-arg", "a normal without a direction")
+    away.space = "world"
+    none, err = surface.add("one", away)
+    assert(none == nil and err.code == "invalid-arg", "nor in the world")
     local sign = { sheet = "textures/signs/a.dds", area = {0.1, 0.2, 0.6, 0.9}, background = "dark", tint = {0.5, 0.4, 0.3},
         painted = true, at = {1, 2, 3}, normal = {0, 0, 1}, space = "rest", size = 0.5, part = "lid" }
     assert(surface.add("one", sign))
@@ -196,10 +202,25 @@ end
 
 #[test]
 fn the_material_permission_is_needed() {
-    run("anim.rig", r#"
+    let store = run("anim.rig", r#"
+local function denied(what, ok, err)
+    assert(ok == nil and err.code == "denied", what)
+end
 function on_init()
-    local ok, err = surface.set("one", {})
-    assert(ok == nil and err.code == "denied")
+    local rig = assert(anim_ik.spawn_skinned_rig({ asset_path="assets/thing.glb", pos={x=0, y=0, z=0},
+        rot={x=0,y=0,z=0,w=1}, scale=1, speed=1, looping=true }))
+    for _, of in {"one", rig} do
+        denied("set", surface.set(of, { materials = { skin = { layers = { { name = "own" } } } } }))
+        denied("wipe", surface.wipe(of, { layers = {"own"}, amount = 1 }))
+        denied("add", surface.add(of, { sheet = "assets/marks.png", at = {1, 2, 3}, normal = {0, 0, 1}, space = "rest", size = 0.1 }))
+        denied("set_mark", surface.set_mark(of, 1, { size = 0.2 }))
+        denied("remove", surface.remove(of, "all"))
+        denied("list", surface.list(of))
+    end
+    denied("mirror", surface.mirror(rig, "one"))
 end
 "#).unwrap();
+    let store = store.lock();
+    assert!(store.get(&Place::Key(key("one"))).is_none() && store.own().is_empty());
+    assert!(!store.active(), "nothing of it reached the store");
 }

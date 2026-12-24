@@ -5,7 +5,7 @@ use super::{denied, failed, gameplay, invalid_arg, types, Data, ErrorCode, Handl
 use crate::phase2d::Phase2dCommand;
 use crate::runtime::v02::object_parts;
 use crate::surface::{
-    Background, Blend, Ground, Layer, LayerPatch, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
+    direction, Background, Blend, Ground, Layer, LayerPatch, Mark, MarkFilter, MarkPatch, Mask, Material, Space, Spot, SurfaceError, SurfaceErrorKind, SurfaceOp,
     SurfacePatch, SurfaceTarget, Tile, WipeSpec,
 };
 
@@ -150,7 +150,8 @@ impl api::Host for Data {
             grid: m.grid.into(),
             cell: m.cell.into(),
             at: point(m.at),
-            normal: point(m.normal),
+            // One with no direction stays as it is, and is refused below.
+            normal: direction(point(m.normal)).unwrap_or(point(m.normal)),
             angle: m.angle,
             size: m.size,
             strength: m.strength,

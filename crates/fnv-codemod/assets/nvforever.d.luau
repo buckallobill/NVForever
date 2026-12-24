@@ -1542,7 +1542,7 @@ export type SurfaceMark = {
     grid: {number}?, -- columns and rows
     cell: {number}?, -- column and row, from 1
     at: Vec3,
-    normal: Vec3,
+    normal: Vec3, -- away from the surface, of any length but 0
     space: ("world" | "rest")?,
     angle: number?,
     size: number,
