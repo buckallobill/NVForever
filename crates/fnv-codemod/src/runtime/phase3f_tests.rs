@@ -395,7 +395,10 @@ end
         from_slot: 0,
         to_slot: 0,
     });
+    // A mod's menu is told of its clicks while the game stands still, as under any menu.
+    host.set_held(true);
     host.drain_phase3f_events(Some(&mut game));
+    host.set_held(false);
     assert!(is_alive(&host, "owner-mod"));
     assert!(is_alive(&host, "other-mod"));
     assert!(rec

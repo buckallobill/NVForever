@@ -501,6 +501,15 @@ impl PlayerTracks {
         }
     }
 
+    /// Where `w`'s bone was drawn between steps, for a frame in which no time passed.
+    fn again(&self, clock: TickClock, w: &Write) -> Option<Transform> {
+        let (root, claim, track) = self.bones.get(&w.bone)?;
+        if *root != w.root || *claim != w.claim {
+            return None;
+        }
+        track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map(|p| p.0)
+    }
+
     /// The local to draw `w`'s bone with this frame.
     fn local(&mut self, clock: TickClock, stamp: u64, w: &Write, as_written: bool) -> Transform {
         // Made for this frame already: blending it between steps again would move it
@@ -544,7 +553,7 @@ fn pose_finalize(
     }
     // The local player's claimed pose goes to the others while a mod holds it (set below).
     let interpolate = actors.roots.contains_key(&PLAYER)
-        && (camera.as_deref().is_some_and(|c| c.has_pose_overrides())
+        && (camera.as_deref().is_some_and(|c| c.holds_camera())
             || rigs.as_deref().is_some_and(|r| !r.rigs.is_empty()));
     if !interpolate && !tracks.bones.is_empty() { *tracks = PlayerTracks::default(); }
     if !actors.roots.contains_key(&PLAYER) || frame.as_deref().is_none_or(|f| f.suspended.contains(&PLAYER)) || bridge.is_none() || phys.is_none() || player.is_none() {
@@ -579,6 +588,15 @@ fn pose_finalize(
         } = &mut *actors;
         prune_last_writes(last_writes, roots, &claims, None);
         replay_last_writes(last_writes, written, &mut overrides, &frame.suspended, None);
+        // The player's as the last frame drew them, between two steps.
+        if let Some(writes) = last_writes.get(&PLAYER).filter(|_| !frame.suspended.contains(&PLAYER)) {
+            let clock = phys.draw_clock();
+            for w in writes {
+                if let Some(local) = tracks.again(clock, w) {
+                    overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, local);
+                }
+            }
+        }
         return;
     }
     // The actors prepared this frame that have a tracked skeleton.
@@ -881,6 +899,29 @@ mod tests {
         let as_written = ClaimSet::from([(writer.owner.clone(), writer.token)]);
         tracks.draw(clock, 3, std::slice::from_ref(&write), &as_written, &mut overrides);
         assert!(tracks.bones.is_empty(), "an as-written claim keeps none and starts over after");
+    }
+
+    #[test]
+    fn a_frame_without_time_draws_the_player_where_the_last_one_did() {
+        let write = |x: f32| Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: claim(ClaimBones::All, &[]),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(x, 0.0, 0.0),
+        };
+        let clock = TickClock { tick: 4, alpha: 0.5 };
+        let mut tracks = PlayerTracks::default();
+        tracks.local(TickClock { tick: 3, alpha: 0.5 }, 3, &write(0.0), false);
+        let drawn = tracks.local(clock, 4, &write(8.0), false);
+        assert_ne!(drawn.translation.x, 8.0, "between the steps");
+        for _ in 0..300 {
+            assert_eq!(tracks.again(clock, &write(8.0)), Some(drawn));
+        }
+        assert_eq!(tracks.again(clock, &Write { root: Entity::from_raw_u32(7).unwrap(), ..write(8.0) }), None, "another body");
     }
 
     #[test]

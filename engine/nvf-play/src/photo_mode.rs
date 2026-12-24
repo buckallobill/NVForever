@@ -714,6 +714,12 @@ pub struct PhotoMode {
     folder_aid: Option<PathBuf>,
 }
 
+/// Photo mode open, alone or in co-op, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn open_for_test(coop: bool) -> PhotoMode {
+    PhotoMode { on: true, coop, ..Default::default() }
+}
+
 impl PhotoMode {
     /// Alone, photo mode holds the world as a menu does.
     pub fn holds_world(&self) -> bool {

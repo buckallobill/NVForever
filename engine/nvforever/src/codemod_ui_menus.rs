@@ -3209,7 +3209,7 @@ fn apply_phase3f_ops_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ui_menus_mouse_input_system(
     mut state: ResMut<CodemodUiMenusState>,
-    bridge: Option<Res<Phase3fBridge>>,
+    (bridge, photo): (Option<Res<Phase3fBridge>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: MessageReader<MouseMotion>,
     mut wheel_events: MessageReader<MouseWheel>,
@@ -3606,8 +3606,14 @@ fn ui_menus_keyboard_gamepad_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut key_events: MessageReader<KeyboardInput>,
     gamepads: Query<&Gamepad>,
+    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
 ) {
     let Some(bridge) = bridge else { return };
+    // Photo mode hides the panels and has the keys.
+    if photo.is_some_and(|p| p.on) {
+        key_events.clear();
+        return;
+    }
     let Some(panel_key) = state.top_visible_panel_key() else {
         key_events.clear();
         return;

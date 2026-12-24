@@ -531,6 +531,11 @@ declare physics: {
 
 declare input: {
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
+    -- While the game stands still (the pause menu, and photo mode outside co-op) no callback
+    -- runs, so a mod sees no press, release or axis. After it an action still down goes on being
+    -- pressed. One let go of meanwhile is up with neither just_released nor an "input-action"
+    -- event: act on just_released, not on is_pressed going false, for what a release sets off
+    -- (a throw, a shot). A press that began meanwhile counts once the button was up again.
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,

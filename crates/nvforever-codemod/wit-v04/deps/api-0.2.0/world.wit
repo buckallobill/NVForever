@@ -321,6 +321,11 @@ interface input-camera {
     }
 
     register-action: func(name: string, default-bind: string) -> result<owned-handle, error>;
+    // While the game stands still (the pause menu, and photo mode outside co-op) a mod is not
+    // called, so it sees no press, release or axis. After it an action still down goes on being
+    // pressed. One let go of meanwhile is up with neither just-released nor an input-action
+    // event: act on just-released, not on is-pressed going false, for what a release sets off
+    // (a throw, a shot). A press that began meanwhile counts once the button was up again.
     is-pressed: func(name: string) -> bool;
     just-pressed: func(name: string) -> bool;
     just-released: func(name: string) -> bool;

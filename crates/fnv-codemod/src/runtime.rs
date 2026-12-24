@@ -599,6 +599,22 @@ pub struct Host {
     capture: Option<crate::motion_capture::Capture>,
     /// The most motion instances a mod runs (the player's Code Mods › Motion budget › Motion instances).
     motion_workers: usize,
+    /// The game stands still for the mods ([`Host::set_held`]).
+    held: bool,
+    /// Events that came while it did, for the next stage.
+    held_events: Vec<HeldEvent>,
+    held_sound_stops: Vec<u64>,
+}
+
+/// The most events kept over a hold; the oldest go first past it [design].
+const MAX_HELD_EVENTS: usize = 4096;
+
+/// An event the engine told of while the game stood still ([`Host::set_held`]).
+enum HeldEvent {
+    V02(Box<crate::phase2b::EventV02>),
+    V03(Box<crate::phase3a::EventV03>),
+    V031(Box<crate::phase3_1_world::ExtensionEvent>),
+    V04(Box<crate::phase4b::EventV04>),
 }
 
 /// Owns the host borrow while a store runs. The active frame always ends
@@ -784,7 +800,46 @@ impl Host {
             tape: None,
             capture: None,
             motion_workers: 1,
+            held: false,
+            held_events: Vec::new(),
+            held_sound_stops: Vec::new(),
         })
+    }
+
+    /// Hold every mod, or let them go on: photo mode or the pause menu stands the game still.
+    /// While held no guest is told of a tick, a frame, an input or an event, on any tier; the
+    /// events wait for the next stage, in their order. What still passes answers a question of
+    /// the game's own (a hook, a registered function, a sound's start) or ends a mod
+    /// (`GuestCall::waits_for_play`), and a mod's own menu page.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Keep an event told of during a hold. False: there is none, deliver it.
+    fn hold_event(&mut self, event: impl FnOnce() -> HeldEvent) -> bool {
+        if !self.held {
+            return false;
+        }
+        if self.held_events.len() >= MAX_HELD_EVENTS {
+            self.held_events.remove(0);
+        }
+        self.held_events.push(event());
+        true
+    }
+
+    fn deliver_held_events(&mut self, game: &mut Game<'_>) {
+        for event in std::mem::take(&mut self.held_events) {
+            match event {
+                HeldEvent::V02(e) => self.dispatch_event_v02(Some(game), *e),
+                HeldEvent::V03(e) => self.dispatch_event_v03(Some(game), *e),
+                HeldEvent::V031(e) => self.dispatch_event_v031(Some(game), *e),
+                HeldEvent::V04(e) => self.dispatch_event_v04(*e, Some(game)),
+            }
+        }
     }
 
     /// Enable or disable Code Mods 0.3 Pillar 7 (`--codemod-dev`) mode.
@@ -2440,7 +2495,7 @@ impl Host {
         game: Option<&mut Game<'_>>,
         event: crate::phase2b::EventV02,
     ) {
-        if !self.call_stack.is_empty() {
+        if !self.call_stack.is_empty() || self.hold_event(|| HeldEvent::V02(Box::new(event.clone()))) {
             return;
         }
         let kind_bit = event.kind().bit();
@@ -2499,6 +2554,11 @@ impl Host {
         event: crate::phase3a::EventV03,
     ) {
         if !self.call_stack.is_empty() {
+            return;
+        }
+        // A mod's menu runs in ordinary menus too, the pause menu included.
+        let menu = matches!(event, crate::phase3a::EventV03::UiMenu(_));
+        if !menu && self.hold_event(|| HeldEvent::V03(Box::new(event.clone()))) {
             return;
         }
         let kind = event.kind();
@@ -2562,7 +2622,7 @@ impl Host {
         game: Option<&mut Game<'_>>,
         event: crate::phase3_1_world::ExtensionEvent,
     ) {
-        if !self.call_stack.is_empty() {
+        if !self.call_stack.is_empty() || self.hold_event(|| HeldEvent::V031(Box::new(event.clone()))) {
             return;
         }
         let kind_bit = event.kind().bit();
@@ -2599,7 +2659,7 @@ impl Host {
         event: crate::phase4b::EventV04,
         game: Option<&mut Game<'_>>,
     ) {
-        if !self.call_stack.is_empty() {
+        if !self.call_stack.is_empty() || self.hold_event(|| HeldEvent::V04(Box::new(event.clone()))) {
             return;
         }
         let kind_bit = event.kind().bit();
@@ -3311,6 +3371,7 @@ impl Host {
         mut game: Option<&mut Game<'_>>,
         call: GuestCall<'_>,
     ) -> Result<(bridge::GuestOutput, u64)> {
+        ensure!(!self.held || !call.waits_for_play(), "the game stands still; {} waits", call.export_name());
         let module = &mut self.mods[index];
         ensure!(module.gameplay.is_some(), "gameplay instance is unavailable");
         let movement = matches!(call, GuestCall::EventV02(v02::EventCallback::Standard(
@@ -3435,6 +3496,9 @@ impl Host {
         budget: Duration,
         mut elapsed: impl FnMut() -> Duration,
     ) {
+        if self.held {
+            return;
+        }
         let Some(ticker) = &self.ticker else { return };
         let count = self.mods.len();
         if count == 0 {
@@ -3495,6 +3559,16 @@ impl Host {
         stopped: Vec<u64>,
     ) -> Vec<(u64, crate::phase3_1_audio::AudioDecision)> {
         if !self.call_stack.is_empty() || !self.has_audio_control_mods() {
+            return Vec::new();
+        }
+        // Held, a mod is asked how a menu's sound starts and nothing else.
+        self.held_sound_stops.extend(stopped);
+        let (dt, stopped) = if self.held {
+            (0.0, Vec::new())
+        } else {
+            (dt, std::mem::take(&mut self.held_sound_stops))
+        };
+        if self.held && started.is_empty() {
             return Vec::new();
         }
         let Some(ticker) = &self.ticker else {
