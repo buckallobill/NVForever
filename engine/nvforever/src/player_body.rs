@@ -7622,6 +7622,8 @@ fn drive_body(
         // From the feet without the drawn ground's share of the lift, as the eye.
         let base = feet[2] - ground_lift;
         let up = e.z - base;
+        // A lying head is too near the ground for the camera (`KNOCKDOWN_HEAD`).
+        let up = if knock.camera_outside() { up.max(nvf_play::control::KNOCKDOWN_HEAD) } else { up };
         let up = if third_view { m.head.pivot_height(up, dt) } else { up };
         [feet[0], feet[1], base + up + 5.0 + body_motion.pivot_z]
     });
