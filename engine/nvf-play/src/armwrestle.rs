@@ -532,7 +532,7 @@ fn step(time: AidTime, mut screen: ResMut<ArmScreen>, mut flourish: MessageWrite
         let won = b.winner == Some(a.side);
         info!("arm wrestle: {} after {:.1}s, taps {:?}, meter {:.2}", if won { "won" } else { "lost" }, b.ended.unwrap_or(now) - b.started - fnv_game::armwrestle::COUNTDOWN, b.taps, b.meter);
         if won {
-            flourish.write(crate::flourish::Flourish { kind: crate::flourish::Highlight::ArmWrestle, text: tr("YOU WIN").into() });
+            flourish.write(crate::flourish::Flourish { kind: crate::flourish::Highlight::ArmWrestle, text: tr("YOU WIN").into(), rate: 1.0 });
         }
     }
     // Against another player both get up on the winner's schedule, the highlight's

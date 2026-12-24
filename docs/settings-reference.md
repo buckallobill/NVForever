@@ -45,6 +45,8 @@ Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is 
 with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
+- **Casino Speed** (`tweak-casino-speed`), under Tweaks › Quality of Life › Minigames and Machines. Choose 1x (default), 1.5x, 2x or 3x. Each time you open blackjack, roulette or slots, the game uses your local setting for its animations, timed sounds and results. The choice is saved in `NVForever.ini` under `[Settings]`.
+
 The [Android settings supplement](settings-reference-android.md) covers the mobile performance presets, Android-specific rows and HUD compatibility.
 
 ## Gameplay › Game
