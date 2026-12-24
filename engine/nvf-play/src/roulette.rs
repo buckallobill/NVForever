@@ -868,7 +868,8 @@ fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: Re
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
     let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
-    let held = v.seats.iter().any(|x| x.player == me && x.done);
+    // A wheel that turns has taken it: its seats are cleared for the next round then.
+    let held = v.phase != shared::Phase::Betting || v.seats.iter().any(|x| x.player == me && x.done);
     if ask_dropped(c, held, time.elapsed_secs()) {
         info!("roulette: the host does not hold this player's Finish Bet: it can be pressed again");
     }
