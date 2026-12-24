@@ -535,7 +535,7 @@ impl Corpse {
 pub struct ExperimentalRagdolls(pub bool);
 
 /// The row's note, NVForever's own words [design].
-pub(crate) const EXPERIMENTAL_NOTE: &str = "Experimental. On: bodies fall heavier: joints slow before they lock, limbs come to rest in a natural pose, blasts swing each limb its own way. Off: as before. In co-op the host decides.";
+pub(crate) const EXPERIMENTAL_NOTE: &str = "Experimental. On: blasts throw those they kill and swing each limb its own way, and a body on the ground settles in a natural pose. Off: as before. In co-op the host decides.";
 
 /// Whether limp bodies fall the new way in this game: its own row, or as a guest the host's
 /// (off until the host's word, and with a host whose game has no such row).
