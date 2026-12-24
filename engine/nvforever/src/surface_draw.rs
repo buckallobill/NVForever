@@ -5,7 +5,8 @@
 //! own ([`material::SurfaceMaterial`]) which the render world takes instead ([`prefer_looks`]).
 //! Its own stays on it untouched: whatever else changes that one (paint, lamps, a mod's effects)
 //! goes on as before and the look follows, and when the look goes the part is as it was. A model
-//! without a state is never visited, and until a mod makes one nothing here runs.
+//! without a state is never visited, and until a mod makes one nothing here runs but [`early`],
+//! which has a new model's shaders compiled before it is looked at.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -37,6 +38,7 @@ use crate::sun_visibility::{fullest_view_key, view_counts, StageCounts};
 use crate::vehicle_paint::VehicleOwnerMod;
 
 mod cut;
+mod early;
 mod marks;
 mod material;
 mod pictures;
@@ -72,7 +74,7 @@ impl Plugin for SurfaceDrawPlugin {
     fn build(&self, app: &mut App) {
         embed(app);
         let room = Room::default();
-        app.add_plugins((material::plugin, marks::plugin)).init_resource::<SurfaceDraw>().insert_resource(room.clone()).add_systems(
+        app.add_plugins((material::plugin, marks::plugin, early::plugin)).init_resource::<SurfaceDraw>().insert_resource(room.clone()).add_systems(
             Update,
             (sync, limit_marks)
                 .chain()
@@ -674,6 +676,11 @@ fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
     }
 }
 
+/// Whether one look cannot be drawn with the other's pipeline.
+fn other_shader(a: &SurfaceMaterial, b: &SurfaceMaterial) -> bool {
+    a.base.alpha_mode != b.base.alpha_mode || a.bind_group_data() != b.bind_group_data()
+}
+
 /// Put the state's looks on the model's parts. False while something is still on its way.
 fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: &mut Shelf, commands: &mut Commands, stores: &mut Stores) -> bool {
     let mut done = !parts.is_empty();
@@ -727,6 +734,10 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
         };
         let handle = match had {
             Some(had) => {
+                // The same handle, so nothing else tells that it needs another pipeline.
+                if stores.looks.get(&had.material).is_some_and(|old| other_shader(old, &material)) {
+                    commands.entity(entity).try_insert(early::AskEarly::default());
+                }
                 if let Err(e) = stores.looks.insert(had.material.id(), material) {
                     warn!("surface: a look was not updated: {e}");
                 }
