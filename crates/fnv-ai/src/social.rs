@@ -27,7 +27,10 @@
 //!   another for [`IDLE_LINE_GAP`] seconds, and the actor that said it none for
 //!   [`IDLE_LINE_AGAIN`]. An actor the player comes up to while the area waits has
 //!   missed its hello, as one that has said it (so a crowd does not greet one after
-//!   another once the wait is over). No line said of late is said again, by anyone
+//!   another once the wait is over). So has one in a combat state (Alert, Combat, Lost)
+//!   with the player that close, whoever it fights: it greets neither during the fight
+//!   nor right after it [design: a raider fighting the player said hello as soon as its
+//!   battle cry was over]. No line said of late is said again, by anyone
 //!   (`Game::say_hello_fresh`, `fnv_game::dialogue::IDLE_LINE_MEMORY`) [design: owner's
 //!   playtest 2026-11-11, #2156: NPCs "way too talkative", the same line from everyone
 //!   in the Legion's Fort, idle lines through walls, "the proximity cut down 33%"].
@@ -382,6 +385,11 @@ impl Ai {
                 let away = if f.at.space == p.space { dist(f.at.pos, p.pos) } else { f32::INFINITY };
                 if away > HELLO_DISTANCE * HELLO_REARM {
                     self.social.greeted.remove(&f.actor);
+                }
+                // In a fight, with the player or with anyone else: its hello is missed.
+                if away <= HELLO_DISTANCE && in_combat(game, f.actor) {
+                    self.social.greeted.insert(f.actor);
+                    continue;
                 }
                 if game.in_menu() || away > HELLO_DISTANCE || self.social.greeted.contains(&f.actor) || !allows(f.def, fallout::HELLOS_TO_PLAYER) || game.is_talking(f.actor) {
                     continue;
