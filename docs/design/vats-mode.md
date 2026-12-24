@@ -1467,6 +1467,9 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
   little AP. Loading discards the old session's state. The holster tweak applies only to the
   same weapon drawn for entry if no attack took place, even if an attack would have used
   ordinary aim.
+- Co-op: the host's lobby setting "Lock V.A.T.S. style" (`vats-style-lock`) makes one style what
+  every player's V.A.T.S. key starts, and greys each player's own row (`vats_classic::in_use`,
+  docs/design/coop-social.md) [design: the fork owner 2026-12-11].
 - Log: `vats realtime: on (<weapon>, <n> AP a round|blow (<n> an attack), <n> AP)`,
   `vats realtime: shot|blow at <name> <part>: <c>% to hit: hit|missed (rolled <r>)[, <n>
   rounds], <n> AP`, `vats realtime: off (<why>)`.
