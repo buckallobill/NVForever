@@ -1278,7 +1278,8 @@ fn the_hosts_failed_quest_is_kept_for_the_guests() {
 /// A quest completed reaches the guests though its completion pays nothing, and a Fail
 /// Quest stage in the same frame adds no failure: a completed quest stays completed
 /// (docs/spec-notes/scripts.md, "A Fail Quest stage on a quest already completed"). I
-/// FORGOT TO REMEMBER TO FORGET (VMS39) completes at stage 70 and has its fail stage at 80.
+/// FORGOT TO REMEMBER TO FORGET (VMS39) has its Complete Quest flag on stage 70 and its Fail Quest flag on stage 80
+/// [observed: FalloutNV.esm QUST 0x001349A7, fnvtool esm decode, 2026-12-24].
 #[test]
 fn a_quest_completed_then_given_its_fail_stage_reaches_the_guest_as_completed() {
     let Some(dir) = data_dir() else { return };
