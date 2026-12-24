@@ -677,4 +677,7 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
 - **Blasts throw whom they kill**, with the Settings row on only. An explosion pushes
   only bodies that are loose already, so somebody a blast killed dropped where they stood. Their
   body now starts with 300 units a second away from the blast at its edge to 600 at its middle,
-  a quarter of that upwards on top (`nvf_play::combat::blast_throw`, `deaths.rs`).
+  a quarter of that upwards on top (`nvf_play::combat::blast_throw`, `deaths.rs`). In co-op the
+  host works it out, for a guest's blast too (the hit brings where it went off), and tells the
+  others (`coop_vehicle_seats::Msg::Shove`): each game drops the body itself, with the same throw,
+  also when the word comes after the death (`late_throws`). Where it comes to rest is the host's.
