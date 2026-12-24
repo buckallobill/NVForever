@@ -6355,7 +6355,7 @@ fn a_guest_takes_the_hosts_quest_reward() {
     let frame = g.frame;
     g.coop_rewards.completed(frame, FormId(QUEST));
     let due = g.coop_rewards.due(frame + fnv_game::coop_rewards::AFTER);
-    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), xp: 0.0, caps: 40 }]);
+    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), award: 1, xp: 0.0, caps: 40 }]);
 }
 
 // ---- TTW's extender functions (issue #1408, crate::nvse_ttw) -------------------------

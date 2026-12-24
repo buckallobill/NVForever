@@ -101,6 +101,8 @@ pub enum Kind {
     CodemodUnreliable,
     /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
     ItemUse,
+    /// Optional early quest completion rewards (`crate::reward_early`): kind-32 lane, from the host only.
+    RewardEarly,
     /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
     Acts,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
@@ -151,7 +153,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
         Kind::Hello => r(10.0, 5.0),
         Kind::Look => r(10.0, 5.0),
-        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Restarting | Kind::Names => r(10.0, 10.0),
+        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Restarting | Kind::RewardEarly | Kind::Names => r(10.0, 10.0),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
@@ -504,7 +506,7 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Restarting | Msg::RewardEarly(_) | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::JoinDiag(crate::net::DiagPacket::ProfileReq { .. }) => Ok(None),
             Msg::JoinDiag(_) => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
@@ -1227,5 +1229,16 @@ mod tests {
             }
         }
         assert!(limited, "item-use rate bucket must bound floods");
+    }
+
+    #[test]
+    fn reward_early_from_guest_is_dropped_as_host_only() {
+        use crate::reward_early::RewardEarly;
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut msg = Msg::RewardEarly(RewardEarly { quest: 0x0010_4C1D, award: 100, xp: 250, caps: 50 });
+        assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly));
+        assert_eq!(g.bad(1), 1);
+        assert_eq!(g.stats().dropped, vec![(Kind::RewardEarly, Reason::HostOnly, 1)]);
     }
 }
