@@ -235,8 +235,7 @@ impl Page {
     pub const SOCIAL_TAB: usize = 5;
 
     /// The page's tab numbers, left to right as the tab line shows them: in a co-op session
-    /// the DATA page has its Social tab after Quests ("in between quests and whatever else is
-    /// there", the owner's words, #6648), else the five as they are.
+    /// the DATA page has its Social tab after Quests [design, #6648], else the five as they are.
     pub fn order(self, social: bool) -> &'static [usize] {
         if self == Page::Data && social {
             &[0, 1, 2, Self::SOCIAL_TAB, 3, 4]
