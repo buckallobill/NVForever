@@ -82,16 +82,17 @@ pub fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, 
 }
 
 /// A mod's label with its optional parts after [`crate::hud_widget::MARK`]:
-/// `verb MARK name MARK word MARK key MARK pad key`. The name stands for the vehicle's own;
-/// the word is a second action on the prompt's line, kept after the verb for
-/// [`second_action`] [design: "Drive" and, by the wheel's key, "Actions"].
+/// `verb MARK name MARK word MARK key MARK pad key`, the last three once for each added
+/// action. The name stands for the vehicle's own; each word is an action on a line of its
+/// own, kept after the verb for [`added_lines`] [design: "Drive" and, under it, by the
+/// wheel's key, "Actions"].
 fn labelled(own: &str, label: &str) -> (String, String) {
     let mut parts = label.split(crate::hud_widget::MARK);
     let verb = parts.next().unwrap_or_default();
     let name = parts.next().filter(|n| !n.is_empty()).unwrap_or(own);
     let rest: Vec<&str> = parts.collect();
     let mut action = verb.to_string();
-    if rest.len() == 3 {
+    if rest.len().is_multiple_of(3) {
         for p in rest {
             action.push(crate::hud_widget::MARK);
             action.push_str(p);
@@ -100,12 +101,17 @@ fn labelled(own: &str, label: &str) -> (String, String) {
     (name.to_string(), action)
 }
 
-/// The verb and second action of a prompt's action word: the key named for the device in
-/// use, and the word; `None` for an ordinary word.
-pub fn second_action(action: &str, pad: bool) -> Option<(String, (String, String))> {
-    let mut parts = action.split(crate::hud_widget::MARK);
-    let (verb, word, key, pad_key) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    Some((verb.to_string(), (format!("{})", if pad { pad_key } else { key }), word.to_string())))
+/// The verb and added lines of a prompt's action word, `verb MARK word MARK key MARK pad
+/// key` with the last three once for each line: each line's key, named for the device in
+/// use, and word. `None` for an ordinary word. The verb may be empty: the lines alone.
+pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, String)>)> {
+    let parts: Vec<&str> = action.split(crate::hud_widget::MARK).collect();
+    let (verb, rest) = parts.split_first()?;
+    if rest.is_empty() || !rest.len().is_multiple_of(3) {
+        return None;
+    }
+    let lines = rest.chunks_exact(3).map(|c| (format!("{})", if pad { c[2] } else { c[1] }), c[0].to_string()));
+    Some((verb.to_string(), lines.collect()))
 }
 
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
@@ -264,16 +270,21 @@ mod tests {
     }
 
     #[test]
-    fn a_label_may_name_the_vehicle_and_a_second_action() {
+    fn a_label_may_name_the_vehicle_and_added_lines() {
         let m = crate::hud_widget::MARK;
         let mut v = car(false);
         v.use_prompt = VehicleUsePrompt::Label(format!("Drive{m}Dusty{m}Actions{m}G{m}D-Pad Up"));
         let t = prompt_for(&v, VehicleUse::Seat(0), 1.0);
         assert_eq!(t.name, "Dusty");
         let Action::Custom(word) = &t.action else { panic!("a custom action") };
-        assert_eq!(second_action(word, false), Some(("Drive".into(), ("G)".into(), "Actions".into()))));
-        assert_eq!(second_action(word, true).unwrap().1 .0, "D-Pad Up)");
-        assert_eq!(second_action("Drive", false), None);
+        assert_eq!(added_lines(word, false), Some(("Drive".into(), vec![("G)".into(), "Actions".into())])));
+        assert_eq!(added_lines(word, true).unwrap().1[0].0, "D-Pad Up)");
+        assert_eq!(added_lines("Drive", false), None);
+        // Two lines, no verb of its own, and a word cut short.
+        let two = format!("{m}Actions{m}G{m}D-Pad Up{m}Brush{m}H{m}D-Pad Down");
+        let (verb, lines) = added_lines(&two, false).unwrap();
+        assert_eq!((verb.as_str(), lines.len(), lines[1].1.as_str()), ("", 2, "Brush"));
+        assert_eq!(added_lines(&format!("Ride{m}Actions{m}G"), false), None);
     }
 
     #[test]

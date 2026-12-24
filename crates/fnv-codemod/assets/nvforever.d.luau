@@ -1019,6 +1019,10 @@ declare vehicles: {
     set_part_transform: (handle: OwnedHandle, part_name: string, local_pos: Vec3?, local_rot: { x: number, y: number, z: number, w: number }?, local_scale: Vec3?) -> (boolean?, HostError?),
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
+    -- A label may add actions of the mod's own to the game's prompt, each drawn on a line of its
+    -- own under "E)", with M = "\u{2063}": "Drive" M name M word M key M pad_key, the last three
+    -- once for each line; an empty name keeps the vehicle's. The engine shows `key` or, while a
+    -- controller works the controls, `pad_key`. A ride mesh's label has no name part.
     set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
     repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
@@ -1243,6 +1247,9 @@ export type TravelState = {
 export type ExtensionEventKind = "travel-finished" | "asset-finished" | "interactable-activated"
 
 declare world_builder: {
+    -- `action` may add actions of the mod's own, each on a line under it: "Ride" M word M key
+    -- M pad_key with M = "\u{2063}" (see vehicles.set_use_prompt); up to 96 bytes. "Ride" may be
+    -- left empty to show the added lines alone.
     register_interactable: (spec: { key: string, label: string, action: string, world: FormId, interior: FormId?, rig: AnimIkOwnedHandle?, position: Vec3, radius: number }) -> (number?, HostError?),
     unregister_interactable: (handle: number) -> (boolean?, HostError?),
     define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
