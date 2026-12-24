@@ -18,7 +18,8 @@
 //!   body's bone is set where the body is drawn.
 //! - **Stunned** while the rig's root body (the pelvis) is not kinematic: the
 //!   mods see the actor `ragdolled`, it does not walk and it does not attack
-//!   ([`MotionFrame::stunned`]). When the root body is made kinematic again the
+//!   ([`MotionFrame::stunned`]), and how far off it is for the motion range goes by that
+//!   body ([`MotionFrame::stunned_at`]). When the root body is made kinematic again the
 //!   actor's character is moved under the pelvis (the get-up's place; the clip
 //!   is the mod's).
 //! - **Down** ([`RigDown`]) while stunned and for [`RISE_GRACE`] after, the mod's get-up:
@@ -299,6 +300,7 @@ fn drive_rigs(
     let wanted: HashSet<u32> = bridge.as_deref().map(|b| b.rig_actors().into_iter().collect()).unwrap_or_default();
     if wanted.is_empty() && rigs.rigs.is_empty() {
         frame.stunned.clear();
+        frame.stunned_at.clear();
         frame.rising.clear();
         frame.own_reactions.clear();
         frame.death_holds.clear();
@@ -453,6 +455,7 @@ fn drive_rigs(
     }
     // Kinematic bodies to their bones; the states for the mods; who is stunned.
     frame.stunned.clear();
+    frame.stunned_at.clear();
     frame.rising.clear();
     frame.own_reactions = rigs.rigs.iter().filter(|(_, p)| !p.engine_reactions).map(|(&id, _)| id).collect();
     frame.death_holds = rigs.rigs.iter().filter(|(_, p)| p.death_hold > 0.0).map(|(&id, p)| (id, p.death_hold)).collect();
@@ -473,6 +476,9 @@ fn drive_rigs(
         if p.stunned() {
             frame.stunned.insert(id);
             let root = phys.world.ragdoll_nodes(id).and_then(|n| n.get(p.root).copied().flatten());
+            if let Some(r) = root {
+                frame.stunned_at.insert(id, r.translation);
+            }
             if let (Some(last), Some(now)) = (p.last_root_vel, root) {
                 let speed = impact_speed(last, now.linvel, gravity, dt);
                 let height = impact_height(speed, gravity);

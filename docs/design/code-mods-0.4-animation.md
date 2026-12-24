@@ -600,7 +600,10 @@ and its tests named here]
 
 **M1 limits (each is later work).**
 - LOD by distance only (no on-screen size): within 1024 units every frame, within 2048
-  every 2nd, within 4096 every 4th, staggered by reference; farther, not sent. A held
+  every 2nd, within 4096 every 4th, staggered by reference; farther, not sent. An actor
+  stunned in its rig (`physical-rig`, root body powered or limp) is as far off as that
+  body, not as the character it left standing: one dragged along stays in range (unit test
+  `an_npc_dragged_in_its_rig_is_as_far_off_as_its_body`). A held
   actor keeps its last root motion and its last written pose; no `clip-hint` playback.
 - Suspension is the `suspended` frame flag only (with `dead`, `ragdolled`), set for dead
   and out-cold actors and for the player and speaker in a conversation; their root

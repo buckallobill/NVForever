@@ -700,6 +700,10 @@ pub struct MotionFrame {
     /// `ragdolled` to mods, their walking held still and their attacks held
     /// (design §6.5).
     pub stunned: HashSet<u32>,
+    /// Where each [`Self::stunned`] actor's root body is (game units), set by the
+    /// engine's rig system: how far off the actor is goes by it, not by the character
+    /// it left standing (`lod_of`).
+    pub stunned_at: HashMap<u32, [f32; 3]>,
     /// Actors down in their rig or a moment past it (getting up), set by the
     /// engine's rig system: the engine's own idles do not suspend them.
     pub rising: HashSet<u32>,
@@ -770,6 +774,16 @@ impl MotionFrame {
     /// CowerIdles, was suspended and never rose].
     fn busy(&self, actor: u32) -> bool {
         actor != PLAYER && self.npc_busy.contains(&actor) && !self.rising.contains(&actor)
+    }
+
+    /// The LOD of an NPC that stands at `feet`, seen from the player's feet
+    /// ([`lod_for`], level distance). One stunned in its rig is where its root body is: a
+    /// mod may have dragged it far from its character, which stays where it fell until it
+    /// gets up [observed in NVForever, 2026-12-24: somebody dragged behind a horse was no
+    /// longer sent, and lay still, 58 m from where they fell].
+    fn lod_of(&self, actor: u32, feet: [f32; 3], player: [f32; 3]) -> Option<u8> {
+        let at = self.stunned.contains(&actor).then(|| self.stunned_at.get(&actor)).flatten().unwrap_or(&feet);
+        lod_for((at[0] - player[0]).hypot(at[1] - player[1]))
     }
 
     /// Budget left this frame.
@@ -1623,8 +1637,7 @@ pub fn motion_prepare(
                 unsent.insert(actor, "it has no walking body and is not drawn");
                 continue;
             };
-            let d = (f[0] - player.feet[0]).hypot(f[1] - player.feet[1]);
-            let Some(lod) = lod_for(d) else {
+            let Some(lod) = frame.lod_of(actor, f, player.feet) else {
                 unsent.insert(actor, "it is out of the motion range");
                 continue;
             };
@@ -2551,6 +2564,22 @@ mod tests {
         assert!(!frame.busy(7), "a cower does not hold an actor getting up");
         frame.npc_busy.insert(PLAYER);
         assert!(!frame.busy(PLAYER));
+    }
+
+    #[test]
+    fn an_npc_dragged_in_its_rig_is_as_far_off_as_its_body() {
+        let (player, left, hips) = ([5000.0, 0.0, 0.0], [0.0, 0.0, 0.0], [4700.0, 0.0, 10.0]);
+        let mut frame = MotionFrame::default();
+        assert_eq!(frame.lod_of(7, left, player), None, "on its feet: out of range");
+        frame.stunned_at.insert(7, hips);
+        assert_eq!(frame.lod_of(7, left, player), None, "not stunned: its character counts");
+        frame.stunned.insert(7);
+        assert_eq!(frame.lod_of(7, left, player), Some(0), "every frame, beside the player");
+        assert_eq!(frame.lod_of(8, left, player), None, "nobody else");
+        // The other way round: the player beside the character, the body far off.
+        assert_eq!(frame.lod_of(7, left, left), None);
+        frame.stunned_at.clear();
+        assert_eq!(frame.lod_of(7, left, left), Some(0), "no body known: its character");
     }
 
     #[test]
