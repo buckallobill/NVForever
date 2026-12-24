@@ -230,6 +230,17 @@ fn side_of(r: &RagdollBodies, without: usize, from: usize) -> Vec<usize> {
     out
 }
 
+/// How far a hinge that is `straight` in the bind pose rests bent, between its stops `lo` and `hi`: as `told`, or midway.
+/// `None` for a broken file's limits that are not numbers.
+fn hinge_rest(straight: f32, lo: f32, hi: f32, told: Option<f32>) -> Option<f32> {
+    // From straight to the far stop, and as far the other way as the near one.
+    let (most, least) = if straight - lo > hi - straight { (straight - lo, straight - hi) } else { (hi - straight, lo - straight) };
+    if !(most - least).is_finite() {
+        return None;
+    }
+    Some(told.map_or((most + least) * 0.5, |bend| bend.clamp(least.min(most), most.max(least))))
+}
+
 /// The turn (world, an axis times radians, of body `a`) that takes joint `j` to its relaxed place.
 fn relaxed_turn(r: &RagdollBodies, j: &RagdollJoint, s: f32, axes: Option<(Vector, Vector)>, relaxed: &[RelaxedJoint], limb: Vector, turned: (Rotation, Rotation)) -> Option<Vector> {
     let bone = r.data.bodies.get(j.a)?.object.node.as_deref().unwrap_or_default();
@@ -238,13 +249,13 @@ fn relaxed_turn(r: &RagdollBodies, j: &RagdollJoint, s: f32, axes: Option<(Vecto
         JointKind::Hinge { limits: Some([lo, hi]), .. } => {
             let (a, b) = (r.data.bodies.get(j.a)?, r.data.bodies.get(j.b)?);
             let (bend, axis) = hinge_bend(j, (&a.rest(), &b.rest()), turned.0, turned.1)?;
-            // From straight to the far stop, and as far the other way as the near one.
-            let straight = j.angles(&a.rest(), &b.rest()).twist;
-            let (most, least) = if straight - lo > hi - straight { (straight - lo, straight - hi) } else { (hi - straight, lo - straight) };
-            let to = told.map_or((most + least) * 0.5, |t| t.bend.clamp(least.min(most), most));
+            let to = hinge_rest(j.angles(&a.rest(), &b.rest()).twist, lo, hi, told.map(|t| t.bend))?;
             Some(axis * (to - bend))
         }
         JointKind::Ragdoll { twist_a, twist_b, plane_b, cone_max, plane_min, plane_max, .. } => {
+            if cone_max.is_nan() || plane_min.is_nan() || plane_max.is_nan() {
+                return None;
+            }
             if let Some(turn) = told.zip(axes).and_then(|(t, axes)| swing_turn(&r.data, j, s, axes, limb, turned, (t.bend, t.out))) {
                 return Some(turn);
             }
@@ -636,6 +647,20 @@ mod tests {
         assert_eq!(range_brake(1.2, 5.0, -1.0, 1.0, 0.25), BRAKE, "past it");
         for (lo, hi) in [(1.0, -1.0), (f32::NAN, 1.0), (0.0, f32::NAN)] {
             assert_eq!(range_brake(0.5, 5.0, lo, hi, 0.25), 0.0, "broken limits {lo} {hi}");
+        }
+    }
+
+    #[test]
+    fn a_hinge_rests_between_its_stops_or_nowhere() {
+        assert_eq!(hinge_rest(0.0, 0.0, 2.0, None), Some(1.0), "midway");
+        assert_eq!(hinge_rest(0.0, 0.0, 2.0, Some(0.5)), Some(0.5));
+        assert_eq!(hinge_rest(0.0, 0.0, 2.0, Some(3.0)), Some(2.0), "never past the stop");
+        assert_eq!(hinge_rest(0.0, -2.0, 0.0, Some(3.0)), Some(2.0), "one that folds the other way");
+        for told in [None, Some(0.5)] {
+            for (straight, lo, hi) in [(0.0, f32::NAN, 1.0), (0.0, 0.0, f32::NAN), (0.0, f32::NAN, f32::NAN), (f32::NAN, 0.0, 1.0)] {
+                assert_eq!(hinge_rest(straight, lo, hi, told), None, "broken limits {straight} {lo} {hi}");
+            }
+            assert!(hinge_rest(0.0, 1.0, -1.0, told).is_some_and(f32::is_finite), "the wrong way round");
         }
     }
 
