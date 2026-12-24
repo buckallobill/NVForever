@@ -140,6 +140,8 @@ pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
 /// Negotiated: a guest tells the host which terminal item it chose
 /// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
+/// Negotiated optional destruction stages (`engine/nvf-coop/features/destruction-stages.wire`).
+pub const DESTRUCTION_FEATURE: u32 = features::DESTRUCTION;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -454,11 +456,17 @@ pub struct HitAt {
 pub mod hit_flag {
     /// A sneak attack (its damage is in the hit's own).
     pub const SNEAK: u8 = 1;
+    /// The hit is on a gas cloud ([`super::HitView::OBJECT`]): a shot through it, or a blast
+    /// that reached it (`blast`). Set, as [`SPARK`] is, only towards a host that agreed on
+    /// [`super::DESTRUCTION_FEATURE`]; an older one does not parse the hit.
+    pub const GAS: u8 = 2;
+    /// The gas is set alight: a blast, or a gun fired inside the cloud.
+    pub const SPARK: u8 = 4;
     /// On the wire only: [`super::HitView::at`] follows.
     pub(super) const AT: u8 = 0x80;
     /// Every bit a game may set in [`super::HitView::flags`]; a hit with another does not
     /// parse.
-    pub const KNOWN: u8 = SNEAK;
+    pub const KNOWN: u8 = SNEAK | GAS | SPARK;
 }
 
 /// Wire bits of the [`HitView`] hit-kind byte: bit 0 = `critical`, bit 1 = `power`;
@@ -4416,6 +4424,7 @@ mod tests {
             Msg::Npcs { seq: u32::MAX, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() },
             Msg::Hit { id: 65_000, by: 0, hit: hit(0x00AB_C104) },
             Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0x0001_540D, poison: 0, at: None } },
+            Msg::Hit { id: 1, by: 0, hit: HitView { target: 8, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None, flags: hit_flag::GAS | hit_flag::SPARK, ammo: 0, blast: 0x0001_540D, poison: 0, at: None } },
             Msg::Hit { id: 2, by: 0x00AB_C106, hit: HitView { power: true, blast: 0x0001_540D, ..hit(0x00AB_C104) } },
             Msg::Unlock { reference: 0x0001_2345, terminal: true },
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),

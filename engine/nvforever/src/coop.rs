@@ -2850,7 +2850,12 @@ fn hit_view(h: &RelayedHit) -> HitView {
         critical: h.critical,
         power: h.power,
         limb: h.limb.map(|l| LimbView { condition: l.condition, health_percent: l.health_percent, damage: l.damage, points: l.points }),
-        flags: if h.more.sneak_attack { hit_flag::SNEAK } else { 0 },
+        flags: if h.more.sneak_attack { hit_flag::SNEAK } else { 0 }
+            | match h.more.gas {
+                Some(gas) if gas.spark => hit_flag::GAS | hit_flag::SPARK,
+                Some(_) => hit_flag::GAS,
+                None => 0,
+            },
         ammo: h.more.ammo.map_or(0, |a| a.0),
         blast: h.more.blast.map_or(0, |b| b.0),
         poison: h.more.poison.map_or(0, |p| p.0),
@@ -2876,6 +2881,7 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
             sneak_attack: h.flags & hit_flag::SNEAK != 0,
             hit_pos: h.at.map(|at| at.point),
             hit_dir: h.at.map(|at| at.dir),
+            gas: (h.flags & hit_flag::GAS != 0).then(|| nvf_play::combat::GasHit { spark: h.flags & hit_flag::SPARK != 0 }),
         },
     }
 }
@@ -3241,7 +3247,12 @@ fn take_events(
                 let verdict = match (sim.as_deref(), guest_at(coop, id)) {
                     (Some(sim), Some(g)) => {
                         let w = checks::SimWorld { sim, combat: combat.as_deref(), phys: phys.as_deref() };
-                        checks::hit(&w, &g, &hit_view(&h))
+                        let base = sim.base_of(h.target.0);
+                        let struck = checks::Struck {
+                            destructible: base.is_some_and(|b| rt.as_deref().is_some_and(|rt| rt.game.destruction(b).is_some())),
+                            blast: h.more.blast.and_then(|b| combat.as_deref()?.forms.explosions.get(&b)).map(|x| x.damage),
+                        };
+                        checks::hit(&w, &g, &hit_view(&h), &struck)
                     }
                     _ => Err(nvf_coop::world::why::NO_STATE),
                 };
@@ -4555,6 +4566,7 @@ fn follow_npcs(
                 }
                 g.coop_guest = false;
                 g.coop_scene_partition = false;
+                g.coop_host_destruction = false;
                 g.coop_disarms.clear();
                 g.world_logic_off = false;
                 g.coop_standing.host_reputation = None;
@@ -4691,6 +4703,12 @@ fn follow_npcs(
     g.toggles.actors_ai_off = true;
     g.coop_guest = true;
     g.coop_scene_partition = coop.link.as_ref().is_some_and(|l| l.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE));
+    // The host's world alone destroys things, when it tells how far (`nvf_coop::repl::Value::Destruction`).
+    let follows = coop.link.as_ref().is_some_and(|l| l.supports_peer(0, nvf_coop::net::DESTRUCTION_FEATURE));
+    if g.coop_host_destruction != follows {
+        g.coop_host_destruction = follows;
+        info!("co-op: destruction stages are {}", if follows { "the host's" } else { "this game's own: the host does not send its" });
+    }
     // Replication (phase 4): the host runs the world's logic, this game draws it (held
     // already while joining, [`hold_joining_world`]).
     if !g.world_logic_off || std::mem::take(&mut coop.joining_held) {
@@ -4711,7 +4729,11 @@ fn follow_npcs(
                     use checks::HostWorld as _;
                     checks::SimWorld { sim: s, combat: None, phys: None }.thing(h.target.0).is_some_and(|t| matches!(t.kind, checks::ThingKind::Actor | checks::ThingKind::Other))
                 });
-            if scenery || static_thing {
+            // A car is a static by its record, and one the host damages.
+            let takes_damage = g.coop_host_destruction && sim.as_deref().and_then(|s| s.base_of(h.target.0)).is_some_and(|b| g.destruction(b).is_some());
+            // One this game made itself is not in the host's world.
+            let own = h.location == HitView::OBJECT && h.target.0 >= GUEST_CREATED;
+            if scenery || (static_thing && !takes_damage) || own {
                 continue;
             }
             info!("co-op: the host gets this game's hit on {} for {:.1}", h.target, h.dealt);
@@ -8539,9 +8561,10 @@ mod tests {
                 critical: true,
                 power: true,
                 limb: Some(limb),
-                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
+                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]), gas: Some(nvf_play::combat::GasHit { spark: true }) },
             },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore { blast: Some(FormId(0x230)), ..HitMore::default() } },
+            RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: nvf_play::combat::OBJECT_LOCATION, critical: false, power: false, limb: None, more: HitMore { gas: Some(nvf_play::combat::GasHit { spark: false }), ..HitMore::default() } },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() },
         ] {
             let v = hit_view(&h);

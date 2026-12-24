@@ -269,3 +269,84 @@ fn stage_explosion_does_not_self_nuke_emitting_car_but_damages_neighbor_and_burn
     assert!(nuke_blasts.iter().any(|b| b.explosion == EXPL_NUKE), "CAR_A must detonate SmallNukeExplosion after burning down: {nuke_blasts:?}");
     assert_eq!(stage_of(&mut a, CAR_A), (5, true, Some(1.0)), "CAR_A must remain at stage 4 (not self-pushed to stage 5)");
 }
+
+const LAUNCHER: FormId = FormId(0x0000_0E40);
+const GUEST: FormId = FormId(0x0000_0E41);
+
+/// A co-op guest's game: `follows` the host's destruction stages, or not (an older host).
+fn guest_app(follows: bool) -> App {
+    let mut a = make_app();
+    a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_destruction = follows;
+    a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
+    a
+}
+
+/// EXPL_MED goes off between the two cars; the hits that go to the host.
+fn blast_between(a: &mut App, cause: Option<Cause>) -> Vec<RelayedHit> {
+    a.world_mut().resource_mut::<Combat>().boom.push(QueuedBlast { id: EXPL_MED, at: [75.0, 0.0, 20.0], cause, normal: None, source: None, emitter: None, placed: None });
+    step(a, 0.05);
+    std::mem::take(a.world_mut().resource_mut::<CombatStats>().relay.as_mut().unwrap())
+}
+
+/// #5574: a guest's blast damages the host's cars, not its own copies of them.
+#[test]
+fn a_guests_blast_goes_to_the_host_and_leaves_its_own_copies_alone() {
+    let own = Some(Cause { actor: FormId::PLAYER_REF, weapon: LAUNCHER, vats: false });
+    let mut a = guest_app(true);
+    let mut out = blast_between(&mut a, own);
+    out.sort_by_key(|h| h.target);
+    assert_eq!(out.iter().map(|h| h.target).collect::<Vec<_>>(), [CAR_A, CAR_B]);
+    for h in &out {
+        assert_eq!((h.location, h.weapon, h.more.blast, h.more.gas), (OBJECT_LOCATION, Some(LAUNCHER), Some(EXPL_MED), None));
+        assert!(h.dealt > 0.0 && h.dealt <= 75.0, "{}", h.dealt);
+        assert_eq!(stage_of(&mut a, h.target), (0, false, None), "whole until the host says otherwise");
+    }
+    // What nobody here caused, or somebody else did, the host's world has had already.
+    assert!(blast_between(&mut a, None).is_empty());
+    assert!(blast_between(&mut a, Some(Cause { actor: GUEST, weapon: LAUNCHER, vats: false })).is_empty());
+    assert_eq!(stage_of(&mut a, CAR_A).0, 0);
+
+    // With a host that does not send its stages the guest's own copies break, as before.
+    let mut old = guest_app(false);
+    assert!(blast_between(&mut old, own).is_empty());
+    assert!(stage_of(&mut old, CAR_A).0 > 0 && stage_of(&mut old, CAR_B).0 > 0);
+}
+
+/// #5574: the host's car takes a guest's blast, and the stage's own explosion is that
+/// guest's and names the car, so the guests that follow the stages are sent it.
+#[test]
+fn a_guests_blast_breaks_the_hosts_car_and_the_stage_blast_is_the_guests() {
+    let mut a = make_app();
+    a.add_message::<RemoteHit>().add_systems(Update, remote_hits.before(fly));
+    let cause = Cause { actor: FormId::PLAYER_REF, weapon: LAUNCHER, vats: false };
+    let hit = RelayedHit::on_object(CAR_A, 60.0, cause, HitMore { blast: Some(EXPL_NUKE), ..HitMore::default() });
+    a.world_mut().write_message(RemoteHit { from_guest: true, by: GUEST, hit });
+    let blasts = step(&mut a, 0.05);
+    assert_eq!(stage_of(&mut a, CAR_A), (3, false, Some(10.0)));
+    assert_eq!(blasts.iter().map(|b| (b.explosion, b.cause, b.emitter, b.shared)).collect::<Vec<_>>(), [(EXPL_MED, Some(GUEST), Some(CAR_A), false)]);
+}
+
+/// #5574: a gas cloud this guest's player sets alight is set alight in the host's world.
+#[test]
+fn a_gas_cloud_reached_by_a_guest_is_the_hosts_to_set_off() {
+    let reach = |a: &mut App, actor: FormId, blast: Option<FormId>, spark: bool| {
+        a.world_mut().resource_scope(|world, combat: Mut<Combat>| {
+            world.resource_scope(|world, mut sim: Mut<SimState>| {
+                world.resource_scope(|world, mut script: Mut<ScriptState>| {
+                    let mut stats = world.resource_mut::<CombatStats>();
+                    let cause = Some(Cause { actor, weapon: LAUNCHER, vats: false });
+                    gas_reached(&combat, &mut sim, Some(&mut script), &mut stats, CAR_A, cause, blast, spark, "a test");
+                    std::mem::take(stats.relay.as_mut().unwrap())
+                })
+            })
+        })
+    };
+    let mut a = guest_app(true);
+    let out = reach(&mut a, FormId::PLAYER_REF, Some(EXPL_MED), true);
+    assert_eq!(out.len(), 1);
+    assert_eq!((out[0].target, out[0].location, out[0].dealt), (CAR_A, OBJECT_LOCATION, 0.0));
+    assert_eq!((out[0].more.blast, out[0].more.gas), (Some(EXPL_MED), Some(GasHit { spark: true })));
+    assert_eq!(reach(&mut a, FormId::PLAYER_REF, None, false)[0].more.gas, Some(GasHit { spark: false }), "a shot through it");
+    assert!(reach(&mut a, GUEST, None, true).is_empty(), "not this player's doing");
+    assert!(reach(&mut guest_app(false), FormId::PLAYER_REF, None, true).is_empty(), "an older host: here, as before");
+}

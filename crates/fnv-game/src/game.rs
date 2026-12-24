@@ -2090,6 +2090,8 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
+    /// `RefExtra::damage` set, for [`Game::destruction_stages`]: a co-op host asks each tick.
+    pub(crate) damaged: BTreeSet<FormId>,
     /// `RefExtra::destroyed`, for [`Game::destroyed_refs`]: the compass asks every frame.
     pub(crate) destroyed: BTreeSet<FormId>,
     /// References with a critical stage or a pile source for co-op replication.
@@ -2205,6 +2207,7 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
+        set(&mut self.damaged, r, e.is_some_and(|e| e.damage.is_some()));
         set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
         set(&mut self.critical, r, e.is_some_and(|e| e.critical_stage != 0 || e.ash_pile_source.is_some()));
         let package = e.and_then(|e| e.current_package);
@@ -2799,6 +2802,11 @@ pub struct Game<'a> {
     /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
     pub coop_skip_weapon_checks: bool,
     pub coop_no_friendly_fire: bool,
+    /// A co-op guest's, in a lobby whose host sends its destruction stages: the host's world
+    /// alone damages destructibles and burns them down ([`Game::damage_object`],
+    /// [`Game::destruction_tick`]); this game follows ([`Game::follow_destruction_stage`]).
+    /// Off outside co-op, for a host, and with a host that does not send them. Not saved.
+    pub coop_host_destruction: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,
     /// Guest requests awaiting the next network tick. Only the host creates the item.
@@ -4717,6 +4725,7 @@ impl<'a> Game<'a> {
             coop_scene_partition: false,
             coop_skip_weapon_checks: false,
             coop_no_friendly_fire: false,
+            coop_host_destruction: false,
             coop_hit_companions: Default::default(),
             coop_disarms: BTreeSet::new(),
             extra_games: false,

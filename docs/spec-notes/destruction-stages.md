@@ -129,6 +129,32 @@ self-damage) is in `combat-rules.md` (step C7); this note is about the model.
   (`nif-node-audit.md` item 3); creatures' destruction stages (76 stages with debris, the
   robots').
 
+## 5. In co-op (#5574)
+
+- [design] The host's world alone damages destructibles (cars, barrels, gas clouds) and
+  burns them down; a guest's game holds the stage the host's object has reached. Without
+  this each game damaged its own copy: a car a guest blew up stood whole for the host and
+  the other guests, and the other way round.
+- [design] The stage goes to the guests near the object, never its damage: a burning car's
+  damage grows every frame, and what a guest shows (the replacement model, the damage nodes,
+  the collision) depends on the stage alone. It is counted as GetDestructionStage counts it;
+  -1 is whole. A guest keeps the least damage that makes that stage
+  (`fnv_game::Game::follow_destruction_stage`), runs no block and sets off no explosion. A
+  stage reached just now throws its debris; one a guest finds there on arrival does not.
+- [design] A guest's own shot, blow or blast on a destructible, and its shot or blast on a
+  gas cloud, goes to the host as a hit on that one object (`HitView::OBJECT`, with the
+  explosion, or `hit_flag::GAS` and `SPARK`). The host's checks take a blast's reach and
+  damage from its own explosion record, not from the weapon. One hit per object reaches a
+  car whose collision the host has not loaded, which a blast replayed there would not.
+- [design] A stage's own explosion goes to those guests as any blast does, for show and
+  sound; its damage is dealt in the host's world, as the guest's whose hit set it off.
+- [design] Optional feature 5574 (`engine/nvf-coop/features/destruction-stages.wire`). With
+  a player whose build lacks it, both games go on as before: that guest damages its own
+  copies, and is sent no stage and no stage blast.
+- Known limits: with the host far away, a stage blast in the host's world reaches only what
+  the host has collision for, so a row of cars does not chain there; a guest's blast pushes
+  loose objects in its own game alone; a wreck's loose parts fall separately in each game.
+
 ## Wave 6D-9 Live Observations (2026-11-25)
 
 - **`GetDestructionDataHealth` / `SetDestructionDataHealth` & non-destructible `DamageObject`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probes `w6d9_29_destruction_stages_damage_clear_and_health`: `PROBE|w6d9_29_destruction_stages_damage_clear_and_health|hp(50->100)|stg(-1,1=-1,6=-1,16=-1,51=-1:d0)|clr(-1:d0)|hp100d50=-1|nonD(s=-1,st=2)` and `w6d9p2_29_destruction_after_ticks`: `PROBE|w6d9p2_29_destruction_after_ticks|hp=50|s(-1,1=-1,6=-1,16=-1,51=-1:d0)|clr(-1:d0)`]: confirms `GetDestructionDataHealth` reads `50` on `ElectricBox01` (`0x00020D31`), `SetDestructionDataHealth` updates it to `100`, undamaged/non-destructible `GetDestructionStage` returns `-1`, and `DamageObject` on a non-destructible container does not abort the script (`nonD(s=-1,st=2)`).

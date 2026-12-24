@@ -28,6 +28,10 @@ pub(super) const ACTS: u32 = 6398;
 /// `Value::Pile`, `repl::Effect::Shader`, `ShaderStop`). A guest without it is never sent
 /// one: the body stays beside its pile there, as before.
 pub(super) const ASH_PILES: u32 = 6000;
+/// The destruction stages of the host's cars and other destructibles (#5574:
+/// `repl::Value::Destruction`), with a guest's blast and gas hits on them (`hit_flag::GAS`).
+/// A guest without it damages its own copies, as before.
+pub(super) const DESTRUCTION: u32 = 5574;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -42,6 +46,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         ASH_PILES => Some("Ash and Goo Piles"),
         5213 => Some("Casino Tables"),
         5218 => Some("Listen to Conversation"),
+        DESTRUCTION => Some("Destruction Stages"),
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
