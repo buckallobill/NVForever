@@ -181,6 +181,23 @@ pub struct ParticleEmitterSpec {
     pub emit_radius: f32,
 }
 
+/// How a dust puff moves and spreads after it is let go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PuffMotion {
+    /// Diameter at the end of its life over the diameter at the start.
+    pub growth: f32,
+    /// The share of the game's wind it takes on.
+    pub wind: f32,
+    /// How fast it rises once its own speed is gone, units a second.
+    pub rise: f32,
+    /// How fast its own speed gives way to wind and rise, per second.
+    pub drag: f32,
+    /// How fast its parts wander sideways, units a second.
+    pub swirl: f32,
+    /// Closer than this to the camera it thins out; 0 never.
+    pub camera_fade: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecalSpec {
     pub position: [f32; 3],
@@ -304,6 +321,8 @@ pub enum Phase2aCommand {
     },
     EmitDust {
         spec: ParticleEmitterSpec,
+        /// `None` for the plain puff.
+        motion: Option<PuffMotion>,
     },
     BurstParticles {
         owner: OwnerScope,
@@ -901,6 +920,15 @@ pub fn validate_particle_spec(spec: &ParticleEmitterSpec, burst: bool) -> Result
         return Err(format!("burst-count must be <= {MAX_BURST_COUNT}"));
     }
     Ok(())
+}
+
+pub fn validate_puff_motion(m: &PuffMotion) -> Result<(), String> {
+    validate_range(m.growth, 0.1, 16.0, "growth")?;
+    validate_range(m.wind, 0.0, 2.0, "wind")?;
+    validate_range(m.rise, -1000.0, 1000.0, "rise")?;
+    validate_range(m.drag, 0.0, 20.0, "drag")?;
+    validate_range(m.swirl, 0.0, 1000.0, "swirl")?;
+    validate_range(m.camera_fade, 0.0, 4096.0, "camera-fade")
 }
 
 pub fn validate_decal_spec(spec: &DecalSpec) -> Result<(), String> {

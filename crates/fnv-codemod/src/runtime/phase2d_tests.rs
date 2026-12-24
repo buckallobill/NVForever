@@ -432,6 +432,10 @@ function on_init()
     assert(vfx.emit_dust(puff))
     puff.strength = 2
     assert(vfx.emit_dust(puff) == nil)
+    puff.strength, puff.growth = 0.5, 6
+    assert(vfx.emit_dust(puff))
+    puff.wind = -1
+    assert(vfx.emit_dust(puff) == nil)
     local spec = {vehicle_key="crawler",name="Crawler",asset="assets/crawler.glb",
         drive_kind="tracked",half_extents={x=40,y=75,z=20},wheels={}}
     assert(vehicles.define_vehicle(spec)==nil)
@@ -540,9 +544,13 @@ end
     h.set_phase2d_host(rec.clone()).unwrap();
     h.load_package_in_game(&pkg, root, None, &mut game).unwrap();
     use crate::phase2a::{Phase2aAction, Phase2aCommand};
-    assert_eq!(effects.actions().iter().filter(|a| matches!(
-        a, Phase2aAction::Command(Phase2aCommand::EmitDust { .. })
-    )).count(), 1);
+    let puffs: Vec<_> = effects.actions().into_iter().filter_map(|a| match a {
+        Phase2aAction::Command(Phase2aCommand::EmitDust { motion, .. }) => Some(motion),
+        _ => None,
+    }).collect();
+    assert_eq!(puffs, [None, Some(crate::phase2a::PuffMotion {
+        growth: 6.0, wind: 0.24, rise: 0.0, drag: 2.3, swirl: 0.0, camera_fade: 0.0,
+    })], "what is left out keeps the plain puff's value");
     assert!(rec.snapshot().iter().any(|a| matches!(a,
         Phase2dAction::Command { command: Phase2dCommand::DefineVehicle { spec }, .. }
         if spec.drive_kind == crate::phase2d::DriveKind::Tracked

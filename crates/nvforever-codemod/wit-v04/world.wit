@@ -790,6 +790,23 @@ interface dust {
         lifetime: f32,
     }
     emit-dust: func(spec: dust-spec) -> result<_, error>;
+    /// How a puff moves and spreads after it is let go.
+    record puff-motion {
+        /// Diameter at the end of its life over the diameter at the start.
+        growth: f32,
+        /// The share of the game's wind it takes on.
+        wind: f32,
+        /// How fast it rises once its own speed is gone, units a second.
+        rise: f32,
+        /// How fast its own speed gives way to wind and rise, per second.
+        drag: f32,
+        /// How fast its parts wander sideways, units a second.
+        swirl: f32,
+        /// Closer than this to the camera it thins out; 0 never.
+        camera-fade: f32,
+    }
+    /// A dust puff that moves and spreads as asked.
+    emit-puff: func(spec: dust-spec, motion: puff-motion) -> result<_, error>;
 }
 
 interface vehicle-motion {
