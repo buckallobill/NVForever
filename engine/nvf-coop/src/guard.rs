@@ -105,6 +105,9 @@ pub enum Kind {
     RewardEarly,
     /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
     Acts,
+    /// A guest's loading screen ended (`crate::repl::loading_ended`): a reliable item with a
+    /// rate of its own; its rules are those of its [`Kind::Item`].
+    LoadingEnded,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -134,9 +137,11 @@ const TICKS: f32 = 1000.0 / TICK.as_millis() as f32;
 /// again as a guest sends ([`HIT_SEND`]), a burst of 60 and 45 a second; unlocks
 /// 2 a second, doors 4, revives 1. A guest's reliable items: a carried object's poses
 /// (sent 20 times a second) 30 a second, drops and takes 10, a digest's items (one
-/// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, the
-/// only effect a guest sends, one per 5 seconds: each ask makes the host send the
-/// guest's whole area again; its blasts, a launcher's volley or a thrown handful, each
+/// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, one
+/// per 5 seconds: each ask makes the host send the guest's whole area again; the end of a
+/// loading screen, the only other effect a guest sends, a burst of 4 and one a second,
+/// counted apart because a joining guest's ask follows one within a second; its blasts,
+/// a launcher's volley or a thrown handful, each
 /// with a water splash beside it (two items), a burst of 24 and 12 a second; its shared-loot
 /// opens, closes and requests (a take-all of a large container is a few items) a burst of 20 and 10 a second; its mine
 /// messages (a thrown handful of mines, its skills when they change), a burst
@@ -163,6 +168,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
+        Kind::LoadingEnded => r(4.0, 1.0),
         Kind::Item(repl_kind::LOOT) => r(20.0, 10.0),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
         // An automatic weapon's shots, a few a second each with its spark, decal and blood
@@ -489,10 +495,11 @@ impl Guard {
             self.note(kind, Reason::Bounds, Some(id));
             return Verdict::Drop(Reason::Bounds);
         }
-        if let Some(rate) = self.rate(kind) {
-            let b = self.item_buckets.entry((id, kind)).or_insert(Bucket { tokens: rate.burst, at: now });
+        let limited = if crate::repl::loading_ended(item) { Kind::LoadingEnded } else { kind };
+        if let Some(rate) = self.rate(limited) {
+            let b = self.item_buckets.entry((id, limited)).or_insert(Bucket { tokens: rate.burst, at: now });
             if !take_token(b, rate, now) {
-                self.note(kind, Reason::Rate, Some(id));
+                self.note(limited, Reason::Rate, Some(id));
                 return Verdict::Drop(Reason::Rate);
             }
         }

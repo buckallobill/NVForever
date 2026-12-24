@@ -22,7 +22,7 @@ pub mod kind {
     pub const DIGEST: u8 = 2;
     /// World sync's kinds are 0x10-0x2F (each co-op piece has its own range).
     /// Host to guest: script effects ([`super::Effect`]); guest to host, only the
-    /// syncing screen's ask ([`super::Effect::Sync`]).
+    /// syncing screen's ask and the end of a loading screen ([`super::Effect::Sync`]).
     pub const EFFECTS: u8 = 0x10;
     /// Guest to host: an object the guest's physics moves (held, or falling after a
     /// throw or a drop), with its pose ([`super::Carry`]).
@@ -1048,7 +1048,7 @@ impl ShotGate {
 }
 
 /// A visible side effect of a host script, played by each guest; and, the other way,
-/// the syncing screen's ask ([`Effect::Sync`]).
+/// the syncing screen's ask and the end of a loading screen ([`Effect::Sync`]).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// A sound form, at a reference (0: none) or a place, as the host played it.
@@ -1091,7 +1091,9 @@ pub enum Effect {
     /// The syncing screen's hand-shake: a guest that has just joined or come back after
     /// going down asks (`done` false) once it stands in its place; the host sends that
     /// guest its whole area again and then answers (`done` true) with the same
-    /// `serial`, after those changes on the same ordered stream.
+    /// `serial`, after those changes on the same ordered stream. Serial 0 is no ask: the
+    /// guest's loading screen ended, and the host starts its NPCs' stream to it again
+    /// ([`loading_ended`]).
     Sync { serial: u32, done: bool },
     /// The host's "Extra co-op games" choice for the whole party (the Lobby page): whether
     /// the games NVForever adds (player against player Caravan, arm wrestling, drinking)
@@ -1263,6 +1265,12 @@ pub(crate) fn without_weapon_checks(item: Vec<u8>) -> Option<Vec<u8>> {
         return Some(item);
     }
     pack_effects(&effects, item.len()).pop()
+}
+
+/// Whether a guest's item says only that its loading screen ended ([`Effect::Sync`] with
+/// serial 0), which costs the host far less than the syncing screen's ask.
+pub fn loading_ended(item: &[u8]) -> bool {
+    matches!(unpack_effects(item).as_deref(), Some([Effect::Sync { serial: 0, done: false }]))
 }
 
 /// The effects of a [`kind::EFFECTS`] item (None: it does not parse, or a float is not
