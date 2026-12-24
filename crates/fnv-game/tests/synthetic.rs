@@ -1508,6 +1508,37 @@ fn a_disabled_reference_runs_on_load_when_its_cell_loads() {
     assert_eq!(loads(&g), 2.0);
 }
 
+/// #9164: a limb taken by a reference's OnLoad block dresses the place while it loads. The
+/// same block of a reference a script enables during play runs in front of the player, and
+/// the limb it takes goes as any other's.
+#[test]
+fn a_limb_an_onload_block_takes_dresses_the_place_only_as_it_loads() {
+    use fnv_game::combat::CombatRequest;
+    let mut f = fixture();
+    // The activator's script, all of it an OnLoad block that kills the NPC and takes a limb.
+    let mut unit = game(&f).compile_statements("TestNpcREF.KillActor TestNpcREF 3\n", "test", "TEST").unwrap().0.clone();
+    let body = std::mem::take(&mut unit.program.top);
+    unit.program.blocks = vec![fnv_script::ir::Block { event: 0x15, params: None, body }];
+    let id = f.data.scripts[&FormId(ACT_SCRIPT)];
+    f.data.units[id] = unit;
+    let mut g = game(&f);
+    g.new_game();
+    let asked = |g: &mut Game| {
+        let all = std::mem::take(&mut g.combat_requests);
+        all.iter().filter_map(|r| if let CombatRequest::Dismember { location: 3, dressing, .. } = r { Some(*dressing) } else { None }).collect::<Vec<_>>()
+    };
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(asked(&mut g), [true], "the cell's load");
+    g.world.set_enabled(FormId(ACT_REF), false).unwrap();
+    g.world.set_enabled(FormId(ACT_REF), true).unwrap();
+    g.note_enabled(FormId(ACT_REF));
+    g.tick();
+    assert_eq!(asked(&mut g), [false], "enabled during play");
+    // Outside any OnLoad block.
+    g.run_source("TestNpcREF.KillActor TestNpcREF 3\n", Default::default()).unwrap();
+    assert_eq!(asked(&mut g), [false]);
+}
+
 /// #6018: a disabled actor runs no `OnLoad` when its cell loads; an enabled one does, and
 /// enabling the disabled one runs its `OnLoad` then. The cell load is `Game::set_loaded`,
 /// so the enabled NPC's `nOnLoad` is already 1 here and the initially-disabled one's is 0.
@@ -2959,7 +2990,7 @@ fn dismembered_parts_are_kept_and_read_by_scripts() {
     call(&mut g, KILL_ACTOR, &[]);
     assert!(g.combat_requests.is_empty());
     call(&mut g, KILL_ACTOR, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), ArgValue::Value(Value::Num(3.0))]);
-    assert_eq!(g.combat_requests, vec![CombatRequest::Dismember { actor: npc, location: 3, by: Some(FormId::PLAYER_REF), explode: None }]);
+    assert_eq!(g.combat_requests, vec![CombatRequest::Dismember { actor: npc, location: 3, by: Some(FormId::PLAYER_REF), explode: None, dressing: false }]);
     // #1846: ResurrectActor 1 does not update the body; ResurrectActor 0 brings it back whole.
     g.resurrect(npc, true);
     assert_eq!(g.limbs_gone(npc), vec![(1, true), (13, false)], "animate 1 keeps them gone");

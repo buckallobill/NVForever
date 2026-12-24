@@ -286,6 +286,17 @@ tells them apart is the process's exit code, which only another process can read
 - A main loop that stops drawing frames (#5370) [documented: `stall_watch.rs`]:
   - A thread of the game logs `stall: the main loop has drawn no frame for 10 s` and later
     `stall: frames again after N s`.
+  - A second line beside each of the two says what the game was in (#9254) [design]: while no
+    frame has come for a second, the thread looks every half second at the part of the frame
+    the main thread is in, at the sets of the render schedule that are open (begun and not
+    seen to end; more than one can be, and the frame is held by one of them) and at the calls under way that can hold a frame up
+    (a pipeline waited for or compiling, the window's image, a submission, a present, a
+    screenshot's readback, a save, settings or pipeline cache file, the driver's pipeline
+    cache, the ray-traced window's build, the report form's parts), and counts the looks that
+    found each. It adds the processor time each group of threads used, the game files read and
+    the memory. Fixed names and numbers only: no path and nothing typed. The dump goes only
+    with a run that ended uncleanly, so this line is what a report of a stall the game came
+    out of has.
   - Once a run, it asks the watcher for a minidump by writing `<run log>.hang`, which holds
     the dump's path. The watcher writes the dump from its own process (`crash-<stamp>-<pid>.dmp`,
     a native crash's name), because a dump written inside the frozen process can deadlock on

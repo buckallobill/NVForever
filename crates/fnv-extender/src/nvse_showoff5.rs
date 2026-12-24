@@ -454,7 +454,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // the flag, on an inventory reference while the barter menu is open, multiplied
         // by the active trade's buy/sell multiplier (`SetBarterPriceMult` override, else
         // live `BarterView::mult`, else the Barter skill GMST fallback) [documented:
-        // GetCalculatedItemValue; hypothesis: Calculate Buy Price perks outside a live
+        // GetCalculatedItemValue; hypothesis: ShowBarterMenu's discount counts, as in the
+        // price shown (observer check 9879-barter-multiplier-with-a-discount); Calculate Buy Price perks outside a live
         // BarterView are not counted]. -1 for no item.
         "getcalculateditemvalue" => {
             let Some(r) = subject else { return Some(Ok(XVal::Num(-1.0))) };

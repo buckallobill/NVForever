@@ -72,8 +72,10 @@ pub enum CombatRequest {
     Fire { from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]> },
     /// Dismember the part at `location` (GetHitLocation's numbering) of a dead actor:
     /// KillActor's limb argument. The engine knows the actor's body parts
-    /// (docs/spec-notes/dismemberment.md §5).
-    Dismember { actor: FormId, location: i32, by: Option<FormId>, explode: Option<bool> },
+    /// (docs/spec-notes/dismemberment.md §5). `dressing`: asked by a reference's own OnLoad
+    /// block as its place loads (`Game::dressing_place`), to dress it: the part goes with no blast and nothing
+    /// thrown (§5, "Dressing a room", #9164).
+    Dismember { actor: FormId, location: i32, by: Option<FormId>, explode: Option<bool>, dressing: bool },
     /// Set off an explosion placed by a script (PlaceAtMe of an EXPL) where it was placed,
     /// carrying the script caller as `source` for explosion-ref queries and
     /// `ShowOff:OnExplosionHit` without fabricating a weapon `Cause`. `placed` is the

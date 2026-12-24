@@ -149,14 +149,23 @@ The navigation default remains opt-in; unrestricted ledges and
 climbs are routed as described under #9493 below. [hypothesis, #2532] Per-link height is a provisional
 safety estimate, not a measurement of the original (observer check 214).
 
-[design, #5547: `NavGraph::drop_links`, `route_between_with`] The retry above no
+[design, #5547: `reach::Drops`, `route_between_with`] The retry above no
 longer runs one A* over every space (heuristic 0 outside the goal's, so an unreachable
 goal walked the start's worldspace and every interior its load doors lead to, up to
 400,000 triangles). It plans the door route again, with the drops the actor may take
 as one-way links between walkable areas of a space; each leg's A* stays in one space.
 A goal no chain of doors and drops reaches is unreachable with nothing searched.
 
-[design, #9493: `drop_links`, `search_leg`] **Doors first for every actor, and a leg that
+[design, #8592: `reach::Drops`] **Only the ledges of the areas a search meets.** Each such
+search first asked of every ledge in the load order whether the actor may take it, about
+19 ms however short the way; ghouls alarmed in one frame each paid it (163 ms for eight)
+[observed 2026-12-17, #8592]. The ledges are now indexed by the area they leave and the
+one they land in, built when the areas are labelled, and a search asks only about those it
+comes to. The door search with drops also leaves out the doors that lead away from the
+goal once it has checked 1,024, as the one without drops did (#5400). The ways found are
+the same (`tests/drops.rs`).
+
+[design, #9493: `reach::Drops`, `search_leg`] **Doors first for every actor, and a leg that
 runs out of budget.** An actor allowed over ledges (Allow Falls) was still planned with
 one A* over every space; it goes by the door route now too, the ledges it may use (drops,
 and climbs within its reach) joining areas as the safe drops do. A leg that runs into

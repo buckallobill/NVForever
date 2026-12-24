@@ -2915,6 +2915,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Defaults snapshots this command-line/default choice before apply_stored reads the INI.
     .add_plugins(frame_gen::FrameGenPlugin(args.frame_generation.unwrap_or_default()))
     .add_plugins(blit_warm::BlitWarmPlugin)
+    // What the stall watch reads when no frame comes (#9254).
+    .add_plugins(stall_watch::plugin)
     // Bevy's GPU occlusion culling: the Graphics row Occlusion culling, read at the start
     // (the test aid NVF_OCCLUSION_CULLING overrides it).
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })

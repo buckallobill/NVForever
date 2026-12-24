@@ -158,6 +158,25 @@ killed Gibson's dogs.
   - Shot dead after they joined (after 1.8 s and 5.8 s): they fight on to the end of the
     run, 40 s or more, under `[DANGER]`.
   - A death alone starts no fight, and `[CAUTION]` never came after a kill.
+- **The original, the comrades behind a wall** [observed: capture job
+  `p53e_comrades_no_view_9443`, 2026-12-24, open ground, the first at 450 units in sight of the
+  player, the other two at 1,007 units behind a goods wagon, no line to the player, one run each;
+  times from the first one's fight beginning]:
+
+  | Run | The first one | The two behind the wall |
+  |---|---|---|
+  | player sneaking | left alive | both in combat with the player at 2.2 and 2.4 s, without detecting the player, and coming on; they detected the player only at 14.7 and 18.2 s |
+  | player sneaking | dead at 0.7 s | did not join; both went off, to 3,500 units and more; one attacked at 59 s, once it detected the player itself, the other 3 s later without detecting them |
+  | player sneaking | dead at 5.9 s | had not joined by then and did not after; the same, attacks at 62 and 64 s |
+  | player standing | dead at 1.5 s | did not join; one attacked at 39.2 s, the other 0.2 s later |
+  | player standing, all three in the open (815 units) | dead at 1.5 s | in combat in the same reading as the first (0.0 s), before they detected the player (0.4 s), and fought on |
+
+  - So a comrade without a view joins the fight itself (Combat, the player its target); it does
+    not search first. The state read *caution* only in the first 0.2 to 0.5 s of a fight, never
+    after a kill: with the first one dead it was *hidden* until one detected the player.
+  - The delay is not one number: 2.2 s in one run, more than 5.9 s in another of the same
+    set-up. What it depends on was not found.
+  - A standing player in the open gets no delay. Not tried: the same indoors.
 - **NVForever** (`fnv_game::joining`) [design, the simplest rule that fits those runs]: a
   hostile in Normal that perceives a sneaking player while a comrade's fight with that
   player is younger than `JOIN_DELAY`, 1.5 s, waits: no search, no fight. So does one that

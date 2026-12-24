@@ -792,7 +792,7 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if let Some(location) = limb.filter(|_| g.is_dead(r)) {
-        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None });
+        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None, dressing: g.dressing_place() });
     }
     none()
 }

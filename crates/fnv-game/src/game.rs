@@ -3404,6 +3404,10 @@ pub struct Game<'a> {
     /// The reference whose own OnLoad block is running now, if any (the innermost);
     /// not saved. SetUnconscious reads it (`RefExtra::unconscious_on_load`).
     pub onload_of: Option<FormId>,
+    /// The OnLoad blocks of a place are running because it loads ([`Game::set_loaded`]),
+    /// or those left over by a restored save, not one queued by an Enable or a placing
+    /// during play; not saved. See [`Game::dressing_place`].
+    pub place_loading: bool,
     /// Encounter zones given their level so far (`crate::zones`, when a cell loads: the
     /// zone's first entry); not saved. For the game digest test aid.
     pub zone_levels_set: u64,
@@ -4926,6 +4930,7 @@ impl<'a> Game<'a> {
             restored_onload: Vec::new(),
             onload_runs: 0,
             onload_of: None,
+            place_loading: false,
             zone_levels_set: 0,
             scripts_held: BTreeSet::new(),
             door_gates: Default::default(),
@@ -8030,6 +8035,7 @@ impl<'a> Game<'a> {
         }
         // After a restore (`Game::queue_template_onloads`): alive when its turn comes.
         let due = self.restored_onload.clone();
+        let outer_loading = std::mem::replace(&mut self.place_loading, true);
         for r in due {
             if !self.restored_onload.contains(&r) {
                 continue;
@@ -8039,6 +8045,7 @@ impl<'a> Game<'a> {
                 self.ref_event(r, event::ON_LOAD, None, None);
             }
         }
+        self.place_loading = outer_loading;
         for (r, ev, by) in std::mem::take(&mut self.queued_ref_events) {
             if world_logic || r == FormId::PLAYER_REF {
                 self.ref_event(r, ev, Some(Value::Ref(r.0)), by);
@@ -10110,6 +10117,14 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Whether a reference's own OnLoad block is running because its place loads: a limb it
+    /// takes now dresses the place (docs/spec-notes/dismemberment.md §5, #9164). One that a
+    /// script enabled or placed during play runs its OnLoad in front of the player, and its
+    /// limbs go as any other's.
+    pub fn dressing_place(&self) -> bool {
+        self.place_loading && self.onload_of.is_some()
+    }
+
     /// Make `cells` the loaded set; scripted references now in newly loaded cells get
     /// OnLoad, disabled actors except (#6018) [hypothesis: OnLoad runs when the cell a
     /// reference is in now is loaded; observed for a disabled non-actor, below; a moved one
@@ -10190,6 +10205,7 @@ impl<'a> Game<'a> {
                 (refs, others)
             })
             .collect();
+        let outer_loading = std::mem::replace(&mut self.place_loading, true);
         for (refs, others) in chosen {
             for r in refs {
                 // A disabled actor runs no OnLoad here (#6018); Enable queues one
@@ -10212,6 +10228,7 @@ impl<'a> Game<'a> {
                 }
             }
         }
+        self.place_loading = outer_loading;
         (crate::ext_calls::EXTENDER.jg8_loaded)(self, &first_seen, levels_before);
         for cell in left {
             self.queue_code_mod_event(crate::code_mod::Event::Cell { cell, attached: false });

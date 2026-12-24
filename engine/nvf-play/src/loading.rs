@@ -493,6 +493,60 @@ struct Screens(Vec<LoadScreen>);
 #[derive(Component)]
 struct LoadingRoot;
 
+/// The picture of a screen that is down ([`finish`]), kept over the game's first frames in
+/// the place: the scripts' OnLoad blocks run in the first, and what they do to the bodies
+/// there (KillActor's limbs, `crate::dismember`) is drawn in the next, so a room a script
+/// dresses was seen changing 10 ms after the screen (player report, #9164). The game goes
+/// on under it; it goes by [`picture_stays`].
+#[derive(Component)]
+struct ArrivalPicture {
+    since: f64,
+    frames: u32,
+}
+
+/// The game's frames the picture stays over: the OnLoad blocks' and the one that draws what
+/// they asked for [design, #9164].
+const ARRIVAL_FRAMES: u32 = 2;
+
+/// The longest the picture waits for limbs an OnLoad block took to be laid, seconds
+/// [design, #9164: the pieces drop at most a table's height; a place with none waits for
+/// [`ARRIVAL_FRAMES`] only].
+const ARRIVAL_CAP_SECS: f64 = 1.0;
+
+/// Whether the picture stays after `frames` frames of the game and `waited` seconds, with
+/// limbs still being laid or not (`busy`, `crate::dismember::Dressing`).
+fn picture_stays(frames: u32, waited: f64, busy: bool) -> bool {
+    frames < ARRIVAL_FRAMES || (busy && waited < ARRIVAL_CAP_SECS)
+}
+
+/// Take the screen's nodes down as the game goes on: at once without scripts, else once
+/// the place's OnLoad blocks have had their frames ([`ArrivalPicture`]).
+fn uncover(commands: &mut Commands, roots: &Query<Entity, With<LoadingRoot>>, scripts: Option<&crate::script::ScriptState>, now: f64) {
+    for e in roots {
+        if scripts.is_some_and(|s| s.rt.is_some()) {
+            commands.entity(e).remove::<LoadingRoot>().insert(ArrivalPicture { since: now, frames: 0 });
+        } else {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+/// Count the frames under an [`ArrivalPicture`] and take it away.
+fn end_arrival(mut commands: Commands, real: Res<Time<Real>>, dressing: Option<Res<crate::dismember::Dressing>>, mut pictures: Query<(Entity, &mut ArrivalPicture)>) {
+    let busy = dressing.is_some_and(|d| d.busy);
+    for (e, mut p) in &mut pictures {
+        p.frames += 1;
+        let waited = real.elapsed_secs_f64() - p.since;
+        if picture_stays(p.frames, waited, busy) {
+            continue;
+        }
+        if p.frames > ARRIVAL_FRAMES {
+            info!("loading screen: its picture stayed {waited:.2} s more while OnLoad scripts' limbs were laid{}", if busy { " (its cap: not all lie still)" } else { "" });
+        }
+        commands.entity(e).despawn();
+    }
+}
+
 /// Named NVForever option `location-load-screens` (off by default; #3844): when enabled,
 /// prefer location-specific `LSCR` loading screens matching the destination cell or
 /// worldspace over generic screens [documented: JIP LN NVSE v57.30 / Settings INI v56.24
@@ -526,7 +580,7 @@ impl Plugin for LoadingPlugin {
                 hold_input.after(bevy::input::InputSystems).after(crate::pad::menu_keys).after(crate::test_aid::real_presses).before(bevy::ui::UiSystems::Focus),
             )
             .add_systems(Update, (send.in_set(PlaySet::Input), (sync_location_load_screens, begin_start, begin, hold, black_fade, look::fit_tip, look::turn_emblem).chain().in_set(PlaySet::Sync)))
-            .add_systems(Last, finish.in_set(LoadingFinish));
+            .add_systems(Last, (end_arrival, finish).chain().in_set(LoadingFinish));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {
@@ -1107,9 +1161,7 @@ fn finish(
         }
         loading.waiting_click = false;
         info!("loading screen: taken down on a press (tweak)");
-        for e in &roots {
-            commands.entity(e).despawn();
-        }
+        uncover(&mut commands, &roots, scripts.as_deref(), real.elapsed_secs_f64());
         clock.unpause();
         next.set(PlayState::Playing);
         return;
@@ -1239,9 +1291,7 @@ fn finish(
         info!("loading screen: all is in, waiting for a press (tweak)");
         return;
     }
-    for e in &roots {
-        commands.entity(e).despawn();
-    }
+    uncover(&mut commands, &roots, scripts.as_deref(), now);
     clock.unpause();
     next.set(PlayState::Playing);
 }
@@ -1907,6 +1957,48 @@ mod tests {
             app.update();
         }
         app.update();
+    }
+
+    /// #9164: a screen's picture stays over the frames the place's OnLoad blocks run and
+    /// are drawn in, and until the limbs they took lie still, at most its cap; without
+    /// scripts it goes with the screen (the tests above). The game goes on under it.
+    #[test]
+    fn the_picture_stays_while_onload_scripts_dress_the_place() {
+        use bevy::time::TimeUpdateStrategy;
+        assert!(picture_stays(ARRIVAL_FRAMES - 1, 9.0, false), "the OnLoad blocks' frames, however long");
+        assert!(!picture_stays(ARRIVAL_FRAMES, 0.0, false), "nothing to lay");
+        assert!(picture_stays(9, ARRIVAL_CAP_SECS - 0.1, true) && !picture_stays(9, ARRIVAL_CAP_SECS, true));
+
+        let mut app = app();
+        app.init_resource::<crate::dismember::Dressing>();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)));
+        app.insert_resource(crate::script::ScriptState::over_no_plugins());
+        app.update();
+        let pictures = |app: &mut App| app.world_mut().query::<&ArrivalPicture>().iter(app.world()).count();
+        let t = Travel { world: None, interior: Some(0x100), feet: [1.0, 2.0, 3.0], heading_deg: 90.0, pitch_deg: None };
+        app.world_mut().write_message(TravelRequest(t));
+        app.update();
+        for _ in 0..200 {
+            if !app.world().resource::<Loading>().active() {
+                break;
+            }
+            app.update();
+        }
+        assert!(!app.world().resource::<Loading>().active(), "the screen is down");
+        assert_eq!(pictures(&mut app), 1, "its picture is not");
+        app.update();
+        assert_eq!(*app.world().resource::<State<PlayState>>().get(), PlayState::Playing, "the game goes on under it");
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+        // A limb is being laid in the frame that would have shown the place.
+        app.world_mut().resource_mut::<crate::dismember::Dressing>().busy = true;
+        for _ in 0..4 {
+            app.update();
+            assert_eq!(pictures(&mut app), 1);
+        }
+        app.world_mut().resource_mut::<crate::dismember::Dressing>().busy = false;
+        app.update();
+        assert_eq!(pictures(&mut app), 0);
+        assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 0);
     }
 
     #[test]

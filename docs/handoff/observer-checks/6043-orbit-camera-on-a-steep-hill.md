@@ -5,6 +5,11 @@ Needs: the original; a person at the keyboard with a mouse; any save outdoors ne
 Goodsprings; a screenshot at each step, or a video.
 Spec: #6043; the answer goes into [controls.md](../../spec-notes/controls.md).
 
+**Answered** [observed: capture jobs `p53h_orbit_look_6043` and `p53j_orbit_hill_6043`,
+2026-12-24]: the camera comes nearer along its line, at once, and is neither lifted nor put
+through the ground; straight uphill with the view level it keeps 100 of its 126 units, and the
+player stays drawn. The numbers for every step: controls.md §3.1. Not tried: zoomed out further.
+
 What NVForever does now: a ray goes from a point at the player's head sideways to the
 shoulder, then back along the view, and the camera stops just before the first thing it
 hits [observed: the code, `nvf_play::control::place_camera`]. On a hillside of about 46° at

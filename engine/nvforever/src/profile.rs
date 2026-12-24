@@ -1667,11 +1667,21 @@ pub(crate) fn threads_line(before: &[ThreadCpu], after: &[ThreadCpu], frames: u3
     format!("cpu time by thread: {} ms a frame ({threads} threads{changed})", groups.join(", "))
 }
 
+/// The processor time each group used between two samples, whole seconds and tenths, for the
+/// stall watch (stall_watch.rs): the main and render threads always, the others from 0.1 s.
+pub(crate) fn threads_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> String {
+    let (secs, _) = thread_group_secs(before, after);
+    let groups: Vec<String> =
+        THREAD_GROUPS.iter().zip(secs).filter(|((g, _), s)| matches!(*g, "main" | "render") || *s >= 0.05).map(|((g, _), s)| format!("{g} {s:.1}")).collect();
+    groups.join(", ")
+}
+
 /// Every thread of the process with its name and processor time so far: a Toolhelp
 /// snapshot of the threads, then each one opened for `GetThreadTimes` and
 /// `GetThreadDescription` (which std's `thread::Builder::name` sets) and closed. A thread
 /// that ended between the snapshot and its opening is left out. Costs a snapshot of the
-/// machine's threads, so it is only called by the frame-time aid, once a window.
+/// machine's threads, so it is only called by the frame-time aid, once a window, and by the
+/// stall watch while no frame comes (stall_watch.rs).
 #[cfg(windows)]
 pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE};

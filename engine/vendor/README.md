@@ -2252,6 +2252,13 @@ fallbacks (an empty list, e.g. capabilities not read); upstream panics there (`u
 FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan spec,
 `VkPresentModeKHR`]. Nothing else changes.
 
+Marks for the stall watch (marked `NVForever (#9254)` or by `crate::nvf_waits`; the new
+`src/nvf_waits.rs` holds them): counters around the calls that can hold a frame up
+(`block_on_render_pipeline`, a pipeline's compile task from its asking to its end, the
+swapchain's take and present, the frame's submissions, a screenshot's readback) and where the
+main and the render thread are in their frame (`pipelined_rendering.rs`). Relaxed atomics
+only, read by nvforever's `stall_watch.rs` from a thread of its own; nothing else changes.
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
@@ -2627,6 +2634,17 @@ with the change]. Only motion at the head of the queue is taken, so clicks and k
 their order and a click's tracking loop never starts inside the run loop observer; nothing
 is taken outside the default run loop mode (a window dragged or resized, a menu open) [design].
 No other platform changes. Drop it when winit hands over pending events before a redraw.
+
+Fourth change (#9862, Windows), marked `NVForever invalid monitor handle` in
+`src/platform_impl/windows/monitor.rs` and `window.rs`: a monitor handle becomes invalid when
+its monitor is turned off, unplugged or set up anew, and upstream's `name`,
+`native_identifier`, `size` and `set_fullscreen` unwrap the failed `GetMonitorInfoW`
+[observed: crash report, error 1461 "Invalid monitor handle.", in `name`, after the window's
+surface changed size twice in a second]. Now an invalid handle has no name, an empty
+identifier, and the primary monitor's size, position and scale factor (upstream gave the
+origin and 1.0 for the last two); exclusive full screen on it becomes borderless on the
+window's own monitor [design]. Its refresh rate and video modes were none already. A valid
+handle answers as before. Drop it when winit handles these errors itself.
 
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 

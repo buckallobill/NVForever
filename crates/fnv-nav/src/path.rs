@@ -6,6 +6,7 @@
 //! engine choices (docs/design/navmesh.md §3), not game rules.
 
 use crate::graph::{area2, DoorEdge, EdgeKind, NavGraph, Space, NONE};
+use crate::reach::Drops;
 use crate::record::tri_flags;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
@@ -307,7 +308,7 @@ impl Ord for OrdF {
 /// Short weighted routes can finish before a reverse walk of a large connected area
 /// graph pays for itself. Once this many candidate doors have been checked, prune
 /// further expansions with directed reachability [design, #5400].
-const REVERSE_DOOR_CHECK_AFTER: usize = 1024;
+pub(crate) const REVERSE_DOOR_CHECK_AFTER: usize = 1024;
 
 /// A door in the door search (triangle, index), or `None` for the goal.
 type DoorKey = Option<(u32, usize)>;
@@ -354,7 +355,7 @@ struct Piece {
 
 impl NavGraph {
     /// Whether a path may step from triangle `t` over edge `e`.
-    fn passable(&self, t: u32, e: usize, p: &PathParams) -> Option<u32> {
+    pub(crate) fn passable(&self, t: u32, e: usize, p: &PathParams) -> Option<u32> {
         self.passable_for_path(t, e, p, &[])
     }
 
@@ -571,8 +572,9 @@ impl NavGraph {
 
     /// Eligible outgoing doors for areas that can reach `goal`. Traverse the directed
     /// area graph backwards so a branch that cannot lead to the goal never enters
-    /// the weighted door search.
-    fn doors_towards_area(&self, goal: u32, p: &PathParams, excluded: &[(u32, usize)]) -> HashMap<u32, Vec<(u32, usize)>> {
+    /// the weighted door search. With `drops`, an area whose drops lead to one of these
+    /// is one of them too [design, #8592].
+    fn doors_towards_area(&self, goal: u32, p: &PathParams, excluded: &[(u32, usize)], drops: Option<&Drops>) -> HashMap<u32, Vec<(u32, usize)>> {
         let mut outgoing: HashMap<_, Vec<_>> = HashMap::new();
         let mut reachable = HashSet::from([goal]);
         let mut pending = std::collections::VecDeque::from([goal]);
@@ -587,6 +589,11 @@ impl NavGraph {
                     pending.push_back(from);
                 }
             }
+            for from in drops.map(|d| d.leading_to(area)).unwrap_or_default() {
+                if reachable.insert(from) {
+                    pending.push_back(from);
+                }
+            }
         }
         outgoing
     }
@@ -597,58 +604,16 @@ impl NavGraph {
         self.route_between_with(start, s_at, goal, g_at, p, excluded, None)
     }
 
-    /// [design, #5547] The ledge links `p` allows (safe drops; with [`PathParams::ledges`]
-    /// every drop and the climbs within reach, #9493), as one-way links between walkable
-    /// areas: for each area, the areas a link from it leads to. Links stay within a
-    /// space, so a route over these and the doors keeps every leg's A* to one space.
-    fn drop_links(&self, p: &PathParams) -> HashMap<u32, Vec<u32>> {
-        let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
-        let climbs = if p.ledges { self.ledge_up_edges.as_slice() } else { &[] };
-        for &(t, e) in self.ledge_down_edges.iter().chain(climbs) {
-            // From a cut or switched-off triangle there is nothing to go over; `passable`
-            // looks at the triangle beyond.
-            if self.area[t as usize] == NONE {
-                continue;
-            }
-            let Some(n) = self.passable(t, e as usize, p) else { continue };
-            let (a, b) = (self.area[t as usize], self.area[n as usize]);
-            if a == NONE || b == NONE || a == b {
-                continue;
-            }
-            let to = out.entry(a).or_default();
-            if !to.contains(&b) {
-                to.push(b);
-            }
-        }
-        out
-    }
-
-    /// `area` and every area reached from it by drops ([`NavGraph::drop_links`]).
-    fn drop_reach(area: u32, drops: Option<&HashMap<u32, Vec<u32>>>) -> Vec<u32> {
-        let mut out = vec![area];
-        let Some(drops) = drops else { return out };
-        let mut at = 0;
-        while at < out.len() {
-            for &b in drops.get(&out[at]).map_or(&[][..], Vec::as_slice) {
-                if !out.contains(&b) {
-                    out.push(b);
-                }
-            }
-            at += 1;
-        }
-        out
-    }
-
-    /// [`NavGraph::route_between`], with `drops` ([`NavGraph::drop_links`]) joining
+    /// [`NavGraph::route_between`], with `drops` ([`Drops`]) joining
     /// areas too: an area counts as every area its drops reach, so a route may walk
     /// off a drop within a leg. The legs searched for it stay within one space.
     #[allow(clippy::too_many_arguments)]
-    fn route_between_with(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], p: &PathParams, excluded: &[(u32, usize)], drops: Option<&HashMap<u32, Vec<u32>>>) -> Option<Vec<(u32, usize)>> {
+    pub(crate) fn route_between_with(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], p: &PathParams, excluded: &[(u32, usize)], drops: Option<&Drops>) -> Option<Vec<(u32, usize)>> {
         let (a_s, a_g) = (self.area[start as usize], self.area[goal as usize]);
         if a_s == NONE || a_g == NONE {
             return None;
         }
-        if Self::drop_reach(a_s, drops).contains(&a_g) {
+        if a_s == a_g || drops.is_some_and(|d| d.reach(a_s).contains(&a_g)) {
             return Some(Vec::new());
         }
         if !p.doors || !p.opens_doors || (drops.is_none() && !self.incoming_doors_by_area.contains_key(&a_g)) {
@@ -674,16 +639,20 @@ impl NavGraph {
                 return true;
             }
             *cheapest = g;
-            // The reverse door index knows no drops: with drops, every door is tried.
-            if drops.is_none() && outgoing.is_none() && door_checks >= REVERSE_DOOR_CHECK_AFTER {
-                let viable = self.doors_towards_area(a_g, p, excluded);
-                if !viable.contains_key(&a_s) {
+            let alone = [area];
+            let by_drops = drops.map(|d| d.reach(area));
+            let areas = by_drops.as_deref().unwrap_or(&alone);
+            if outgoing.is_none() && door_checks >= drops.map_or(REVERSE_DOOR_CHECK_AFTER, |d| d.prune_after) {
+                let viable = self.doors_towards_area(a_g, p, excluded, drops);
+                // The start's own areas are looked at first, so a goal found already had
+                // its way through them.
+                if !viable.contains_key(&a_s) && !drops.is_some_and(|d| d.reach(a_s).iter().any(|a| viable.contains_key(a))) {
                     return false;
                 }
                 outgoing = Some(viable);
             }
-            for area in Self::drop_reach(area, drops) {
-                let doors = outgoing.as_ref().unwrap_or(&self.area_doors).get(&area).map_or(&[][..], Vec::as_slice);
+            for area in areas {
+                let doors = outgoing.as_ref().unwrap_or(&self.area_doors).get(area).map_or(&[][..], Vec::as_slice);
                 door_checks += doors.len();
                 for &(f, i) in doors {
                     if outgoing.is_none() && (excluded.contains(&(f, i)) || !self.door_open(&self.doors[&f][i], p)) {
@@ -718,7 +687,7 @@ impl NavGraph {
             };
             let d = self.doors[&f][i];
             let a = self.area[d.to as usize];
-            if a == a_g || (drops.is_some() && Self::drop_reach(a, drops).contains(&a_g)) {
+            if a == a_g || drops.is_some_and(|d| d.reach(a).contains(&a_g)) {
                 let g = c + dist(d.arrival, g_at);
                 if best.get(&None).is_none_or(|b| g < b.0) {
                     best.insert(None, (g, k));
@@ -737,10 +706,10 @@ impl NavGraph {
     /// (other spaces, other islands): the door route first ([`NavGraph::door_route`]),
     /// then A* for each leg; a leg that cannot be walked takes its door out of the route
     /// and the route is planned again. With ledges allowed the same, the ledges the actor
-    /// may use joining areas ([`NavGraph::drop_links`], #9493).
+    /// may use joining areas ([`Drops`], #9493).
     /// [design, #2532] With only `safe_drop_max`, try the ordinary route first and
     /// search using harmless downward links only when it is unreachable: the door
-    /// route again, with those drops joining areas ([`NavGraph::drop_links`], #5547).
+    /// route again, with those drops joining areas ([`Drops`], #5547).
     pub fn find_path(&self, from: Place, to: Place, p: &PathParams) -> Result<Path, PathError> {
         // A span for profiling and a count for diagnostics ([`probe`]); the search is
         // the same.
@@ -831,7 +800,7 @@ impl NavGraph {
         // [design, #9493] The same with every ledge allowed (the package's Allow Falls):
         // that was still one search over every space, so a place behind load doors
         // spent the whole budget in the worldspaces on the way.
-        let drops = (p.ledges || p.safe_drop_max.is_some()).then(|| self.drop_links(p));
+        let drops = (p.ledges || p.safe_drop_max.is_some()).then(|| Drops::new(self, p));
         let (chain, expanded) = {
             let mut excluded: Vec<(u32, usize)> = Vec::new();
             let mut expanded = 0usize;
@@ -1728,7 +1697,7 @@ mod tests {
         graph.area_doors.get_mut(&unrelated).unwrap().push((u32::MAX, 0));
         assert_eq!(graph.route_between(0, centre, 1, centre, &params, &[]), route());
         assert_eq!(
-            graph.doors_towards_area(graph.area[1], &params, &[]),
+            graph.doors_towards_area(graph.area[1], &params, &[], None),
             HashMap::from([(graph.area[0], vec![(0, 0)])]),
         );
     }
@@ -1772,7 +1741,7 @@ mod tests {
         let mut graph = door_fixture(3, &[(0, 1, centre), (1, 2, centre)]);
         let mut params = PathParams::default();
         let reverse_reaches = |g: &NavGraph, p: &PathParams, excluded| {
-            g.doors_towards_area(g.area[2], p, excluded).contains_key(&g.area[0])
+            g.doors_towards_area(g.area[2], p, excluded, None).contains_key(&g.area[0])
         };
         graph.set_door_lock(1, Some(crate::graph::DoorLock { level: 25, key: Some(42) }));
         assert_eq!(graph.route_between(0, centre, 2, centre, &params, &[]), None);

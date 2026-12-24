@@ -691,6 +691,22 @@ fn a_pocket_lists_no_carried_light() {
     }
 }
 
+/// ShowBarterMenu's discount is in the prices shown and not in GetBarterPriceMult's figures
+/// [observed: capture job `p53f_discount_prices_7355`, #9879].
+#[test]
+fn the_plain_multipliers_leave_the_discount_out() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut open = |discount: i32| MenuModel::open_barter(&mut w, FormId(BOX_REF), FormId(BOX_REF), FormId(CAPS), 20.0, discount).unwrap().trade.unwrap();
+    let normal = open(0);
+    assert_eq!(normal.plain_mults(), normal.mults());
+    for discount in [20, 50, -50] {
+        let t = open(discount);
+        assert_eq!(t.plain_mults(), normal.mults(), "discount {discount}");
+        assert_ne!(t.mults(), normal.mults(), "discount {discount}");
+    }
+}
+
 #[test]
 fn barter_lists_no_carried_or_loose_light() {
     let f = fixture_with_lights();

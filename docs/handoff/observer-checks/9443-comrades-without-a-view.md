@@ -22,6 +22,12 @@ other two behind a wall, at 500 to 1,500 units:
 4. 1 to 3 again in the interior, the two in the next room;
 5. in the open, the player standing: kill the first about 0.5 s after its fight began.
 
+**Answered, but for step 4** (indoors, not tried) [observed: capture job
+`p53e_comrades_no_view_9443`, 2026-12-24]: with the first alive they join the fight after about
+2 s without having seen the player; with it killed before they joined, at 0.7 s and in another
+run at 5.9 s, they do not join or search. In the open a standing player gets all three at once.
+The numbers: combat-groups.md §5.
+
 Log IsInCombat, GetCombatTarget and GetDetected player of all three and
 GetPCDetectionState four times a second for 60 s after, with the sneak word on screen.
 Report when each comrade joins or searches, and the word after each kill.

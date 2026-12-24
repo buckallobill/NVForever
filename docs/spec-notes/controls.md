@@ -122,6 +122,32 @@ key text [observed: the prefab's `_xbox` switch]. `FalloutPrefs.ini` also holds
 - Not built yet (a line on screen says so): attacking, reloading, VATS, the
   hotkeys and Ammo Swap, Quick Save, Quick Load.
 
+### 3.1 The third-person camera on a steep hill (#6043)
+
+[observed: capture jobs `p53h_orbit_look_6043` and `p53j_orbit_hill_6043`, 2026-12-24, one run
+each, at (-78361, 1413) in WastelandNV on a slope of about 46° (uphill is heading 332°), at the
+distance third person starts with, the mouse moved by script. Distances are from the camera to
+the point 108 units above the player's feet, which is the camera's height with the view level;
+the point the camera really follows was not measured.]
+
+- With nothing in the way the camera stands 120 units off, and 126.5 with Toggle POV held.
+- **It comes nearer along its line, and is not lifted over the slope.** Held and circled with
+  the view level, it comes in to 100 units straight uphill, at an unchanged height, and is back
+  at full distance about 40° to either side.
+- Tilted low on the uphill side, it follows the slope down and inwards to about 79 units from
+  that point; then, further below the player, it stops at the height of the feet, about 45
+  units to the side, looking up. It never went through the ground. The player was drawn all
+  the time.
+- Running uphill with the button held: 118 units at the start, 126 within 0.3 s, and there it
+  stays; the camera's side does not turn with the run. Tilted low: 84 at the start, out to 122
+  within 1.7 s as the slope allows, in again to 85 to 104 where the ground rises.
+- Running uphill without the button: always 120. Downhill, with the camera on the uphill side:
+  120 but for a rock behind the player, where it came in from 120 to 44 between two readings
+  (0.08 s), was 30 at the nearest, with the player still drawn, and went back out over about
+  0.4 s as the rock passed.
+
+Not tried: zoomed out further with the wheel.
+
 ## 4. Captures wanted
 
 - The hold time that holsters with Ready Item, and whether a tap with the weapon out

@@ -171,9 +171,33 @@ angles are degrees unless a name says otherwise.
     chance comes from its parts was not measured.
   - Picking the box lights every part of the group (the cazador's legs of the right side,
     `.cazador_90`; the Gutsy's three eyes, `.gutsy_180`).
-  - Not observed: which leg the shot is aimed at (observer check
-    9449-which-leg-a-vats-shot-is-aimed-at). NVForever groups by the actor value and aims at the
-    nearest in sight [design: docs/design/vats-mode.md §17.5].
+  - **A shot at the legs goes to the front leg of that side** [observed: captures
+    `p53i_vats_legs_shots_9449` and `p53m_vats_left_legs_9449`, 2026-12-24, a giant radscorpion
+    seen from either side at about 400 units, plasma pistol, the projectile's direction against
+    the legs' places]. All 15 shots at the legs of the near side went there (10 right, 5 left),
+    wherever the pointer had been on the box's legs; two attacks queued on the box took the same
+    leg. It is not the nearest: from the left the front leg was the farthest of the four. A post
+    or a wagon that stopped 6 of these shots did not change the leg, and the box still read
+    95 %. Of 7 shots at the legs of the far side 6 pointed at the front leg too, and one lay
+    between the second and the third.
+  - **The part aimed at is the one of the group with the lowest body part type** (`BPND`'s type)
+    [hypothesis: it fits every group tried, three creatures; the original's rule was not seen].
+    It is not the nearest and, taken over the groups, neither the first nor the last listed
+    [observed: captures
+    `p53q_vats_dog_legs_9449` and `p53s_vats_brahmin_heads_9449`, 2026-12-24, with those
+    above; the records by `fnvtool esm decode`]:
+
+    | Group | Shots | Went to | Nearest? | Lowest type? |
+    |---|---|---|---|---|
+    | giant radscorpion, near legs | 15 | front leg, 15 | no (from the left the farthest) | yes |
+    | brahmin, the two heads | 13 | right head, 12; one at neither | no (4 of them with the left head 43 to 66 units nearer) | yes |
+    | brahmin, right legs, from its right | 4 | front leg, 3; one unclear | not read | yes |
+    | Military Cyber Dog, a side's legs | 4 | front leg, 4 | no | yes |
+
+    "The foremost part" fits the legs as well, but not the heads, which are side by side. What
+    is aimed at when that part is crippled, gone or hidden was not tried.
+    NVForever groups by the actor value and aims at the nearest in sight [design:
+    docs/design/vats-mode.md §17.5].
 
 ### 1.6 ENCH, SPEL
 

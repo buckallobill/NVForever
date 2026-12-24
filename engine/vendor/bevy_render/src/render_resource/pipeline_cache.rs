@@ -694,6 +694,7 @@ impl PipelineCache {
 
         let state = &mut self.pipelines[id.id()].state;
         if let CachedPipelineState::Creating(task) = state {
+            let _inside = crate::nvf_waits::PIPELINE_WAIT.enter();
             *state = match bevy_tasks::block_on(task).into_inner() {
                 Ok(p) => CachedPipelineState::Ok(p),
                 Err(e) => CachedPipelineState::Err(e),
@@ -1748,7 +1749,10 @@ fn create_pipeline_task(
 ) -> CachedPipelineState {
     // NVForever Streamline integration: the compilation futures below contain synchronous
     // driver work. Keep the guard inside the task, including while it waits to start.
+    let asked = crate::nvf_waits::PIPELINES_ASKED.enter();
     let task = async move {
+        let _asked = asked;
+        let _inside = crate::nvf_waits::PIPELINES_COMPILING.enter();
         let _gate = RENDER_DEVICE_API_GATE
             .read()
             .unwrap_or_else(PoisonError::into_inner);

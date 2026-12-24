@@ -366,12 +366,14 @@ fn barter_and_item_menus() {
     let mut g = game(&f);
     assert_eq!(n(&mut g, "GetBarterGoldAlt"), 0.0);
     assert_eq!(n(&mut g, "ar_Size (GetBarterItems 0)"), -1.0);
-    g.set_barter_view(Some(BarterView { merchant_caps: 350, stock: FormId(NPC_REF), bought: vec![FormId(MISC)], sold: Vec::new(), mult: [1.5, 0.5] }));
+    g.set_barter_view(Some(BarterView { merchant_caps: 350, stock: FormId(NPC_REF), bought: vec![FormId(MISC)], sold: Vec::new(), mult: [1.2, 0.6], plain_mult: [1.5, 0.5] }));
     assert_eq!(n(&mut g, "GetBarterGoldAlt"), 350.0);
     assert_eq!(n(&mut g, "ar_Size (GetBarterItems 0)"), 1.0);
     assert_eq!(n(&mut g, "ar_Size (GetBarterItems 1)"), -1.0);
     assert_eq!(q(&mut g, "let aList := GetBarterItems 0\nlet rItem := aList[0]\nSetFunctionValue (rItem.GetBaseObject)"), XVal::Ref(MISC));
+    // Without the menu's discount [observed: p53f_discount_prices_7355].
     assert_eq!(n(&mut g, "GetBarterPriceMult 0"), 1.5);
+    assert_eq!(n(&mut g, "GetBarterPriceMult 1"), 0.5);
     // Bought at least 1, sold at most 1 [documented].
     q(&mut g, "SetBarterPriceMult 0 0.5\nSetBarterPriceMult 1 1.25");
     assert_eq!(g.barter_price_mults(), [Some(1.0), Some(1.0)]);

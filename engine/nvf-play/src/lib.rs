@@ -286,6 +286,7 @@ pub mod coop_voice;
 pub mod voice;
 pub mod voice_filter;
 pub mod wait;
+pub mod waits;
 pub mod world_marks;
 pub mod world_sounds;
 pub mod xp_meter;

@@ -136,11 +136,22 @@ screen's height):
   0.0316 and has no exponent, so the page's default 1.5 is used [observed].
 - **Discount** [documented: GECK wiki ShowBarterMenu]: `ShowBarterMenu 50` makes the
   merchant sell at half and buy at one and a half of the normal prices; the parameter is
-  -100 to 100. It is applied after the limits [hypothesis]. A player reports that the
-  original's discount vendors keep prices at or above base value, which would put the
-  discount before the limits [reported: R-GKMZ93AD, #7355; the log does not record the
-  prices shown]. Ours stays as it is until observer check 7355-discount-vendor-prices
-  answers (maintainer decision 2026-12-13 on #7435).
+  -100 to 100. **The discount comes first, then the limits** [observed: capture job
+  `p53f_discount_prices_7355`, 2026-12-24, Chet's menu opened by script, prices read from
+  screenshots, #7355]: bought = value × max(1, (1.55 − 0.45 × skill / 100) × (1 − D / 100)),
+  sold = value × min(1, (0.45 + 0.45 × skill / 100) × (1 + D / 100)). A discount vendor so
+  never sells below an item's value nor buys above it, as a player had reported
+  (R-GKMZ93AD); a surcharge (D below 0) goes past the normal price. The prices
+  seen, as multiples of the item's value (whole caps on the screen), at Barter 87:
+
+  | Item | D 0 | D 50 | D -50 |
+  |---|---|---|---|
+  | bought: `ModNV357RevolverLongBarrel` | 1.16 | 1 | 1.74 |
+  | sold: `PreordArmorVault13Armored` | 0.84 | 1 | 0.41 |
+
+  At Barter 27 and D 20 the two were 1.14 and 0.69. JIP's `GetBarterPriceMult` returns the
+  multiplier without the discount [observed: the same job]. Ours does the same since
+  #9878 (`engine/nvf-play/src/menu/barter.rs`).
 - **The merchant's goods and caps** are its merchant container's (the XMRC of its
   reference) [observed: Chet's `VendorContainerChet` holds his stock and two vendor caps
   lists of 300; his own inventory holds a few items and pocket change]. The merchant's

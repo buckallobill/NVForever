@@ -27,5 +27,10 @@ hostile's sight:
    its sight, stand still at 600 units for 40 s.
 5. Fire one shot past it at 600 units, standing still, with the Stealth Boy on.
 
+**Answered, but for step 1** [observed: capture job `p53d_stealthboy_walk_9149`, 2026-12-24]:
+no fight began in any trial, running, standing close, in touch or after a shot, and a fight that
+was on ended 1 to 2 s after the Stealth Boy; the table is in
+[detection.md](../../design/detection.md) §9. The walk moved at running speed, so step 1 is open.
+
 Report for each trial the distance, the first sample with GetDetected 1, the first with
 IsInCombat 1 and the values of GetPCDetectionState in between.

@@ -50,8 +50,11 @@ pub struct BarterView {
     /// The items put up: bought from the merchant, sold by the player.
     pub bought: Vec<FormId>,
     pub sold: Vec<FormId>,
-    /// The price multipliers shown: buying, selling.
+    /// The price multipliers shown, the discount of ShowBarterMenu counted: buying, selling.
     pub mult: [f32; 2],
+    /// The same without the discount, for GetBarterPriceMult [observed: capture job
+    /// `p53f_discount_prices_7355`, 2026-12-24, #9879].
+    pub plain_mult: [f32; 2],
 }
 
 /// An item menu's list as the engine shows it: each row's index in the menu's whole list,
