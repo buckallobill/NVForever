@@ -266,6 +266,10 @@ impl Game<'_> {
             }
             return false;
         }
+        // A co-op host tells the guests, whoever pushed it and whether it falls or lies.
+        if let (Some(v), Some(throws)) = (shove.filter(|v| r != FormId::PLAYER_REF && *v != [0.0; 3]), self.throws.as_mut()) {
+            throws.insert(r, v);
+        }
         let old = self.knockout(r);
         let replaces = match old {
             None => true,
@@ -430,6 +434,13 @@ impl Game<'_> {
     /// The knockouts and getting up since the last call.
     pub fn take_knockout_news(&mut self) -> Vec<News> {
         std::mem::take(&mut self.knockout_news)
+    }
+
+    /// The velocities knockdowns gave actors' bodies since the last call, the newest of each
+    /// (the player's own not). They are kept from now on while there is somebody to tell
+    /// (`keep`: a co-op host with a guest), and never otherwise.
+    pub fn take_throws(&mut self, keep: bool) -> std::collections::BTreeMap<FormId, [f32; 3]> {
+        std::mem::replace(&mut self.throws, keep.then(Default::default)).unwrap_or_default()
     }
 
     /// The engine saw the knocked-out body come to rest on its back (`up`) or front.

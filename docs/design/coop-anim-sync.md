@@ -110,6 +110,32 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   is put in the host's pose at once.
 - A death with no blow (a script's, a poison's) is told nothing more of.
 
+## Knockdowns that throw
+
+| Tag | Act | What it says |
+|---|---|---|
+| 7 | thrown | The velocity a knockdown gave the NPC's body, in whole game units a second along each axis |
+
+- Whether an NPC lies is its pose's to say (`npc_flag::KNOCKED`), and each game lets the
+  body fall itself. Without the velocity the copy fell where it stood and slid to the host's
+  place as it got up.
+- The host notes each velocity where the rules lay an actor down (`Game::take_throws`), so a
+  blast, `PushActorAway`, a swinging trap and a perk's knockdown all go the same way, and a
+  push on one that lies already too. It notes nothing without a guest. The players' own bodies
+  are left out.
+- The throw and the lying state come in either order. Told first, the throw waits up to a
+  second for the fall and goes with it. Told after the fall began, it is given to the whole
+  body. A copy whose fall had its throw, or that has lain longer than that second, is pushed
+  as the host pushes a body that lies. A throw still waiting when the NPC is seen to get up
+  is dropped: it was of the fall that is over.
+- A throw knocks nobody down, and is not for the dead: an actor that one script pushes and
+  kills (`PushActorAway`, then `KillActor`) is thrown as it dies on the host only, as before
+  there was a throw to tell. Lost, or told by nobody (a host without
+  the tag), the copy falls where it stands and gets up at the host's place, as before. Where it
+  comes to rest is always the host's; the two falls may differ a little.
+- This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
+  is none to tell.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
