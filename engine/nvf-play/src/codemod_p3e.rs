@@ -15,8 +15,8 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3e::{
-    ActiveRagdollSpec, IkTargetSpec, Phase3eAction, Phase3eCommand, Phase3eHost, RagdollBoneGroup,
-    SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
+    ActiveRagdollSpec, IkTargetSpec, JointTie, Phase3eAction, Phase3eCommand, Phase3eHost,
+    RagdollBoneGroup, RigDrawing, SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
 use std::collections::BTreeMap;
@@ -65,6 +65,9 @@ pub enum Phase3eEngineOp {
         token: HandleToken,
         joint_name: String,
     },
+    SetRigDrawing { owner: OwnerScope, token: HandleToken, drawing: RigDrawing },
+    SetRigHitMaterial { owner: OwnerScope, token: HandleToken, material: Option<&'static str> },
+    TieRigJoint { owner: OwnerScope, token: HandleToken, joint: String, tie: Option<JointTie> },
     DestroySkinnedRig {
         owner: OwnerScope,
         token: HandleToken,
@@ -75,6 +78,15 @@ pub enum Phase3eEngineOp {
         bone_group: RagdollBoneGroup,
         impulse: [f32; 3],
         duration_secs: f32,
+    },
+    RigIkWrite {
+        owner: OwnerScope,
+        token: HandleToken,
+        layer: LayerName,
+        restart: bool,
+        target: [f32; 3],
+        pole: Option<[f32; 3]>,
+        weight: f32,
     },
     IkLayersChanged,
     RagdollLayersChanged,
@@ -99,13 +111,25 @@ pub struct ActiveRagdollLayer {
     pub spec: ActiveRagdollSpec,
 }
 
+type BoneKey = (OwnerScope, u32, String);
+type BonePose = fnv_codemod::phase3e::BonePose;
+
 #[derive(Default)]
 struct Inner {
+    bone_requests: std::collections::BTreeSet<BoneKey>,
+    bone_samples: BTreeMap<BoneKey, BonePose>,
     rigs: BTreeMap<(OwnerScope, HandleToken), String>,
     ik_layers: BTreeMap<(OwnerScope, LayerName), IkTargetSpec>,
     ragdoll_layers: BTreeMap<(OwnerScope, LayerName), ActiveRagdollSpec>,
     engine_ops: Vec<Phase3eEngineOp>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
+}
+
+impl Inner {
+    fn remove_rig(&mut self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let key = (owner.clone(), token);
+        self.rigs.remove(&key).is_some()
+    }
 }
 
 /// Thread-safe engine bridge for API 0.3 Pillar 5 (`anim-ik`).
@@ -123,6 +147,22 @@ impl Phase3eBridge {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Only sample renewed requests. Never keep the bridge locked during scene lookup.
+    pub fn sample_actor_bones(&self, mut read: impl FnMut(u32, &str) -> Option<BonePose>) {
+        let requests = {
+            let mut inner = self.lock();
+            inner.bone_samples.clear();
+            if inner.bone_requests.is_empty() {
+                return;
+            }
+            std::mem::take(&mut inner.bone_requests)
+        };
+        let samples = requests.into_iter().filter_map(|key| {
+            read(key.1, &key.2).map(|pose| (key, pose))
+        }).collect();
+        self.lock().bone_samples = samples;
+    }
+
     /// Drain pending engine operations for `CodemodAnimIkPlugin`.
     pub fn drain_engine_ops(&self) -> Vec<Phase3eEngineOp> {
         std::mem::take(&mut self.lock().engine_ops)
@@ -132,7 +172,7 @@ impl Phase3eBridge {
     /// `OwnedHandleRegistry` reclaims it cleanly.
     pub fn report_finished_handle(&self, owner: OwnerScope, token: HandleToken) {
         let mut inner = self.lock();
-        inner.rigs.remove(&(owner.clone(), token));
+        inner.remove_rig(&owner, token);
         inner.finished_handles.push((owner, token));
     }
 
@@ -187,7 +227,34 @@ impl Phase3eBridge {
     }
 }
 
+#[test]
+fn actor_bone_samples_expire_and_stay_with_the_requesting_generation() {
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    let bridge = Phase3eBridge::new();
+    let owner = OwnerScope::new(SessionEpoch(1), "sample", InstanceGeneration(1), TierKind::Gameplay);
+    let mut next = owner.clone();
+    next.generation = InstanceGeneration(2);
+    let pose = BonePose { pos: [1.0; 3], rot: [0.0, 0.0, 0.0, 1.0] };
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), None);
+    bridge.sample_actor_bones(|_, _| Some(pose));
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), Some(pose));
+    assert_eq!(bridge.actor_bone(&next, 20, "Head".into()), None);
+    bridge.sample_actor_bones(|_, _| None);
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), None);
+}
+
 impl Phase3eHost for Phase3eBridge {
+    fn actor_bone(&self, owner: &OwnerScope, actor: u32, name: String) -> Option<BonePose> {
+        let mut inner = self.lock();
+        let key = (owner.clone(), actor, name);
+        if inner.bone_requests.len() < 128
+            && inner.bone_requests.iter().filter(|(scope, _, _)| scope == owner).count() < 16
+        {
+            inner.bone_requests.insert(key.clone());
+        }
+        inner.bone_samples.get(&key).copied()
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         let mut inner = self.lock();
         for action in actions {
@@ -272,17 +339,46 @@ impl Phase3eHost for Phase3eBridge {
                                 joint_name: joint_name.clone(),
                             });
                     }
+                    Phase3eCommand::SetRigDrawing { token, drawing } => {
+                        inner.engine_ops.push(Phase3eEngineOp::SetRigDrawing {
+                            owner: owner.clone(), token: *token, drawing: *drawing,
+                        });
+                    }
+                    Phase3eCommand::SetRigHitMaterial { token, material } => {
+                        inner.engine_ops.push(Phase3eEngineOp::SetRigHitMaterial {
+                            owner: owner.clone(), token: *token, material: *material,
+                        });
+                    }
+                    Phase3eCommand::TieRigJoint { token, joint, tie } => {
+                        inner.engine_ops.push(Phase3eEngineOp::TieRigJoint {
+                            owner: owner.clone(), token: *token, joint: joint.clone(), tie: tie.clone(),
+                        });
+                    }
                     Phase3eCommand::DestroySkinnedRig { token } => {
-                        inner.rigs.remove(&(owner.clone(), *token));
+                        inner.remove_rig(owner, *token);
                         inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                             owner: owner.clone(),
                             token: *token,
                         });
                     }
                     Phase3eCommand::SetIkTarget { layer, spec } => {
-                        inner
-                            .ik_layers
-                            .insert((owner.clone(), layer.clone()), spec.clone());
+                        let previous = inner.ik_layers.insert((owner.clone(), layer.clone()), spec.clone());
+                        // Keep intermediate writes when several movement steps drain together.
+                        if let fnv_codemod::phase3e::IkSubject::Rig(token) = spec.subject {
+                            let restart = previous.is_none_or(|old| {
+                                old.subject != spec.subject || old.solver != spec.solver
+                                    || old.limb != spec.limb || old.chain_bones != spec.chain_bones
+                            });
+                            inner.engine_ops.push(Phase3eEngineOp::RigIkWrite {
+                                owner: owner.clone(),
+                                token,
+                                layer: layer.clone(),
+                                restart,
+                                target: spec.target_pos,
+                                pole: spec.pole_vec,
+                                weight: spec.weight,
+                            });
+                        }
                         inner.engine_ops.push(Phase3eEngineOp::IkLayersChanged);
                     }
                     Phase3eCommand::ClearIkTarget { layer } => {
@@ -333,7 +429,7 @@ impl Phase3eHost for Phase3eBridge {
                     ScopeEvent::HandlesReleased { owner, released } => {
                         for (token, res) in released {
                             if res.kind == HandleKind::SkinnedRig
-                                && inner.rigs.remove(&(owner.clone(), *token)).is_some()
+                                && inner.remove_rig(owner, *token)
                             {
                                 inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                                     owner: owner.clone(),
@@ -372,6 +468,8 @@ impl Phase3eHost for Phase3eBridge {
                         }
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
+                        inner.bone_requests.retain(|(scope, _, _)| scope != owner);
+                        inner.bone_samples.retain(|(scope, _, _), _| scope != owner);
                         let rig_tokens: Vec<HandleToken> = inner
                             .rigs
                             .keys()
@@ -379,7 +477,7 @@ impl Phase3eHost for Phase3eBridge {
                             .map(|(_, t)| *t)
                             .collect();
                         for token in rig_tokens {
-                            inner.rigs.remove(&(owner.clone(), token));
+                            inner.remove_rig(owner, token);
                             inner.engine_ops.push(Phase3eEngineOp::DestroySkinnedRig {
                                 owner: owner.clone(),
                                 token,

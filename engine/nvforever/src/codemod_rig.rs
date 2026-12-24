@@ -18,9 +18,17 @@
 //!   body's bone is set where the body is drawn.
 //! - **Stunned** while the rig's root body (the pelvis) is not kinematic: the
 //!   mods see the actor `ragdolled`, it does not walk and it does not attack
-//!   ([`MotionFrame::stunned`]). When the root body is made kinematic again the
+//!   ([`MotionFrame::stunned`]), and how far off it is for the motion range goes by that
+//!   body ([`MotionFrame::stunned_at`]). When the root body is made kinematic again the
 //!   actor's character is moved under the pelvis (the get-up's place; the clip
 //!   is the mod's).
+//! - **Down** ([`RigDown`]) while stunned and for [`RISE_GRACE`] after, the mod's get-up:
+//!   the actor counts as fallen. The engine's idle on it ends and no new one begins, and
+//!   it is off its furniture, as when knocked out (`furniture::Fallen`); the AI lets go of
+//!   the seat too and takes its package up again once it is up (`Game::rig_down`). A
+//!   script's idle goes on under the body and is seen again afterwards. So a mod may take
+//!   a body over whatever its actor is doing; a command the engine cannot take (dead, out
+//!   cold, in a conversation, no rig) is an error to the mod (`Phase4aHost::rig_refusal`).
 //! - **Handed over**: an actor that gets a corpse (dies, is knocked out) leaves
 //!   its rig to the engine's ragdoll, which is built again from the pose its
 //!   bones have then; a released or destroyed rig leaves the physics world.
@@ -47,7 +55,7 @@ use nvf_play::DrawOnly;
 
 use crate::limbs::{ActorRig, LimbRig};
 use crate::player_body::PlayerBody;
-use crate::ragdoll::{body_parts, game_iso, worn_templates, write_bones, Corpse, Ragdolls};
+use crate::ragdoll::{body_parts, game_iso, worn_templates, write_bones_under, Corpse, Ragdolls};
 
 pub struct CodemodRigPlugin;
 
@@ -60,6 +68,7 @@ impl Plugin for CodemodRigPlugin {
                     .after(bevy::transform::TransformSystems::Propagate)
                     .run_if(resource_exists::<PhysState>),
             )
+            .add_systems(PostUpdate, mark_down.after(drive_rigs))
             .add_systems(
                 PostUpdate,
                 pose_rigs
@@ -67,6 +76,34 @@ impl Plugin for CodemodRigPlugin {
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(resource_exists::<PhysState>),
             );
+    }
+}
+
+/// An actor a code mod has down in its rig, or getting up from it ([`MotionFrame::rising`]):
+/// fallen, as one knocked out (`crate::furniture::Fallen`).
+#[derive(Component)]
+pub(crate) struct RigDown;
+
+/// Mark the actors down in their rigs, and tell the rules who they are.
+fn mark_down(mut commands: Commands, frame: Option<Res<MotionFrame>>, script: Option<ResMut<nvf_play::script::ScriptState>>, actors: Query<(Entity, &ActorRig, Has<RigDown>), Without<DrawOnly>>) {
+    let Some(frame) = frame else { return };
+    for (e, rig, marked) in &actors {
+        let down = frame.rising.contains(&rig.reference);
+        if down && !marked {
+            info!("codemod rig: actor {:08X} is down: its idle ends and it leaves its furniture", rig.reference);
+            commands.entity(e).insert(RigDown);
+        } else if marked && !down {
+            info!("codemod rig: actor {:08X} is up again: the engine's idles and furniture may have it", rig.reference);
+            commands.entity(e).remove::<RigDown>();
+        }
+    }
+    let Some(mut script) = script else { return };
+    let down: std::collections::BTreeSet<fnv_sim::FormId> = frame.rising.iter().filter(|&&a| a != PLAYER).map(|&a| fnv_sim::FormId(a)).collect();
+    // Read first: the script state is marked changed only when this changes.
+    if script.rt.as_ref().is_some_and(|rt| rt.game.rig_down != down) {
+        if let Some(rt) = script.rt.as_mut() {
+            rt.game.rig_down = down;
+        }
     }
 }
 
@@ -204,6 +241,7 @@ type Sources<'w> = (
     Option<Res<'w, crate::actors::ActorWorld>>,
     Option<Res<'w, PlayerBody>>,
     Option<ResMut<'w, Player>>,
+    Option<ResMut<'w, crate::residents::Residents>>,
 );
 
 type Living<'w, 's> = Query<
@@ -221,7 +259,7 @@ fn drive_rigs(
     mut phys: ResMut<PhysState>,
     mut rigs: ResMut<PoweredRigs>,
     mut ragdolls: ResMut<Ragdolls>,
-    (data, actor_world, body, mut player): Sources,
+    (data, actor_world, body, mut player, mut residents): Sources,
     actors: Living,
     player_corpse: Query<(), With<Corpse>>,
     limbs: Query<&LimbRig>,
@@ -233,6 +271,8 @@ fn drive_rigs(
     let wanted: HashSet<u32> = bridge.as_deref().map(|b| b.rig_actors().into_iter().collect()).unwrap_or_default();
     if wanted.is_empty() && rigs.rigs.is_empty() {
         frame.stunned.clear();
+        frame.stunned_at.clear();
+        frame.rising.clear();
         frame.own_reactions.clear();
         frame.death_holds.clear();
         rigs.failed.clear();
@@ -346,7 +386,7 @@ fn drive_rigs(
                     }
                 }
                 if was_stunned && !p.stunned() {
-                    stand_up(&mut phys, player.as_deref_mut(), actor, p.root);
+                    stand_up(&mut phys, player.as_deref_mut(), residents.as_deref_mut(), actor, p.root);
                 }
             }
             RigCommand::SetTargets { actor, targets } => {
@@ -386,6 +426,7 @@ fn drive_rigs(
     }
     // Kinematic bodies to their bones; the states for the mods; who is stunned.
     frame.stunned.clear();
+    frame.stunned_at.clear();
     frame.rising.clear();
     frame.own_reactions = rigs.rigs.iter().filter(|(_, p)| !p.engine_reactions).map(|(&id, _)| id).collect();
     frame.death_holds = rigs.rigs.iter().filter(|(_, p)| p.death_hold > 0.0).map(|(&id, p)| (id, p.death_hold)).collect();
@@ -406,6 +447,9 @@ fn drive_rigs(
         if p.stunned() {
             frame.stunned.insert(id);
             let root = phys.world.ragdoll_nodes(id).and_then(|n| n.get(p.root).copied().flatten());
+            if let Some(r) = root {
+                frame.stunned_at.insert(id, r.translation);
+            }
             if let (Some(last), Some(now)) = (p.last_root_vel, root) {
                 let speed = impact_speed(last, now.linvel, gravity, dt);
                 let height = impact_height(speed, gravity);
@@ -455,7 +499,7 @@ pub(crate) fn body_states(nodes: &[Option<fnv_phys::BodyState>], spins: &[Option
 }
 
 /// The root body is the animation's again: the character stands under it.
-fn stand_up(phys: &mut PhysState, player: Option<&mut Player>, actor: u32, root: usize) {
+fn stand_up(phys: &mut PhysState, player: Option<&mut Player>, residents: Option<&mut crate::residents::Residents>, actor: u32, root: usize) {
     let Some(pelvis) = phys.world.ragdoll_nodes(actor).and_then(|n| n.get(root).copied().flatten()).map(|b| b.translation) else { return };
     let Some(ground) = phys.ground_below(pelvis, 0.0, 256.0) else { return };
     let spot = [pelvis[0], pelvis[1], ground.point[2]];
@@ -463,15 +507,23 @@ fn stand_up(phys: &mut PhysState, player: Option<&mut Player>, actor: u32, root:
         let Some(player) = player else { return };
         phys.place_player(spot, 32.0, 64.0);
         player.feet = phys.player.as_ref().map_or(spot, |c| c.feet);
-    } else if let Ok(feet) = phys.npc_spot(actor, spot) {
-        phys.place_npc(actor, feet);
+    } else if phys.npcs.contains_key(&actor) {
+        if let Ok(feet) = phys.npc_spot(actor, spot) {
+            phys.place_npc(actor, feet);
+        }
+    } else if let Some(res) = residents {
+        // It stood or sat, so it has no character: it is drawn where its walker is.
+        // Left there, a cowering actor dragged away got up where it had cowered.
+        if let Some((_, _, heading)) = res.walker_of(actor) {
+            res.put_walker(fnv_sim::FormId(actor), spot, heading);
+        }
     }
     info!("codemod rig: actor {actor:08X} stands up at ({:.0}, {:.0}, {:.0})", spot[0], spot[1], spot[2]);
 }
 
 /// Bones of bodies that are not kinematic, where the bodies are drawn; bones
 /// of bodies just set kinematic eased from there into the pose ([`EASE_BACK`]).
-pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Res<PhysState>, globals: Query<&GlobalTransform>, mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
+pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Res<PhysState>, mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
     let dt = time.delta_secs();
     for (&id, p) in &mut rigs.rigs {
         ease_back(p, dt, &mut transforms, &parents);
@@ -484,7 +536,8 @@ pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Re
                 *b = None;
             }
         }
-        write_bones(&p.rig, &p.corpse, &bodies, &globals, &mut transforms);
+        let root = world_now(p.rig.nodes[0], &transforms, &parents);
+        write_bones_under(root, &p.rig, &p.corpse, &bodies, &mut transforms);
         // Where physics drew each bone, in the world: an ease back starts there.
         p.ease.resize(p.modes.len(), (0.0, None));
         let world = rig_world(&p.rig, &transforms, &parents);
@@ -613,6 +666,50 @@ mod tests {
         assert!(ease_weight(EASE_BACK * 0.9) > ease_weight(EASE_BACK * 0.1));
     }
 
+    /// The mod turns and moves an actor's root while its bones lie as physics has them.
+    #[test]
+    fn a_limp_body_is_drawn_where_it_lies_in_the_frame_its_root_turns() {
+        use crate::ragdoll::tests::{killed, run_start, KILLED};
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, e) = killed(false, false, false);
+        run_start(&mut world);
+        let rig = world.get::<ActorRig>(e).unwrap().clone();
+        let corpse = world.entity_mut(e).take::<Corpse>().unwrap();
+        let (root, pelvis) = (rig.nodes[0], rig.nodes[1]);
+        let phys = world.resource::<PhysState>();
+        let lies = phys.world.drawn_ragdoll_nodes(KILLED, phys.draw_alpha()).expect("built")[0].expect("its pelvis");
+        let lies = nvf_play::space::to_bevy(lies.translation);
+        // The world root turns game space into the engine's.
+        let place = world.spawn(Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))).id();
+        world.entity_mut(root).insert((Transform::from_xyz(40.0, -25.0, 0.0), ChildOf(place)));
+        world.entity_mut(pelvis).insert((Transform::default(), ChildOf(root)));
+        let powered = Powered { rig, corpse, modes: vec![BodyMode::Limp], root: 0, engine_reactions: true, death_hold: 0.0, last_root_vel: None, motors_told: false, ease: Vec::new(), since_stunned: 0.0 };
+        world.insert_resource(PoweredRigs { rigs: HashMap::from([(KILLED, powered)]), ..Default::default() });
+        world.insert_resource(Time::<()>::default());
+        let at = |world: &World, node: Entity| -> bevy::math::Affine3A {
+            let mut entity = Some(node);
+            let mut all = bevy::math::Affine3A::IDENTITY;
+            while let Some(e) = entity {
+                all = world.get::<Transform>(e).unwrap().compute_affine() * all;
+                entity = world.get::<ChildOf>(e).map(ChildOf::parent);
+            }
+            all
+        };
+        let mut first = None;
+        for (turn, step) in [(0.0, 0.0), (0.05, 1.0), (2.6, 0.0), (-3.0, 60.0)] {
+            // Propagated at the end of the last frame.
+            let old = at(&world, root);
+            world.entity_mut(root).insert(GlobalTransform::from(old));
+            let mut t = world.get_mut::<Transform>(root).unwrap();
+            t.rotate_z(turn);
+            t.translation.x += step;
+            world.run_system_once(pose_rigs).unwrap();
+            let drawn = at(&world, pelvis);
+            assert!(Vec3::from(drawn.translation).distance(lies) < 0.01, "turned {turn}: {drawn:?}, it lies at {lies:?}");
+            assert!(drawn.abs_diff_eq(*first.get_or_insert(drawn), 1e-2), "turned {turn}: {drawn:?}");
+        }
+    }
+
     #[test]
     fn stunned_follows_the_root_body() {
         let mut p = Powered { rig: test_rig(), corpse: Corpse::default(), modes: vec![BodyMode::Kinematic; 3], root: 1, engine_reactions: true, death_hold: 0.0, last_root_vel: None, motors_told: false, ease: Vec::new(), since_stunned: RISE_GRACE };
@@ -621,6 +718,23 @@ mod tests {
         assert!(!p.stunned(), "an arm powered: still on its feet");
         p.modes[1] = BodyMode::Limp;
         assert!(p.stunned());
+    }
+
+    #[test]
+    fn an_actor_down_in_its_rig_is_marked_until_it_is_up() {
+        let mut app = App::new();
+        app.init_resource::<MotionFrame>().insert_resource(nvf_play::script::ScriptState::over_plugins(&[])).add_systems(Update, mark_down);
+        let e = app.world_mut().spawn(test_rig()).id();
+        let down = |app: &App| (app.world().get::<RigDown>(e).is_some(), app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.rig_down.contains(&fnv_sim::FormId(7)));
+        app.update();
+        assert_eq!(down(&app), (false, false));
+        app.world_mut().resource_mut::<MotionFrame>().rising.extend([7, PLAYER]);
+        app.update();
+        assert_eq!(down(&app), (true, true));
+        assert_eq!(app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.rig_down.len(), 1, "not the player");
+        app.world_mut().resource_mut::<MotionFrame>().rising.clear();
+        app.update();
+        assert_eq!(down(&app), (false, false));
     }
 
     #[test]

@@ -12,12 +12,14 @@
 //!
 //! `nvf_play::codemod_p4a` holds the claims and runs `on-motion-prepare`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use bevy::prelude::*;
 use nvf_assets::actor::LiveSkeleton;
 use nvf_assets::bone_overrides::{BoneOverridePlugin, BoneOverrideSystems, BoneOverrides};
+use nvf_play::codemod_p4a::fnv_codemod::modifiers::OwnerScope;
+use nvf_play::codemod_p4a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
     ActorPost, AnimEvent, BonePose, ClaimBones, GroundSample, RootTransform, SkeletonInfo,
 };
@@ -27,6 +29,7 @@ use nvf_play::codemod_p4a::{
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
+use nvf_play::tick_interp::{PoseSample, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS};
 use nvf_play::DrawOnly;
 
 use crate::limbs::ActorRig;
@@ -190,6 +193,7 @@ fn report(mut exit: MessageReader<AppExit>, frame: Option<Res<MotionFrame>>) {
     if exit.read().next().is_none() {
         return;
     }
+    nvf_play::codemod_p4a::fnv_codemod::mod_cache::flush();
     for line in frame.map(|f| f.summary()).unwrap_or_default() {
         info!("{line}");
     }
@@ -266,6 +270,16 @@ fn write_claim_valid(w: &Write, owners: &[PoseClaimInfo]) -> bool {
         .iter()
         .filter(|prior| claim_covers(prior, w.bone, &w.bone_name))
         .all(|prior| w.higher_covering.contains(prior))
+}
+
+/// What `mod_id` left on an actor last frame, for a frame whose finalize call was not made: the bones
+/// its claims still own on the same skeleton. A claimed pose stays on the body until the mod is asked again.
+fn held_bones(writes: &[Write], mod_id: &str, root: Entity, owners: &[PoseClaimInfo]) -> Vec<(u32, BonePose)> {
+    writes
+        .iter()
+        .filter(|w| *w.claim.owner.mod_id == *mod_id && w.root == root && write_claim_valid(w, owners))
+        .map(|w| (w.bone, BonePose { rot: w.local.rotation.to_array(), pos: w.local.translation.to_array() }))
+        .collect()
 }
 
 fn prune_last_writes(
@@ -467,8 +481,64 @@ fn actor_state(actor: u32, player: &Player, phys: &PhysState, frame: &MotionFram
     }
 }
 
+/// Pose claims, by (mod, token).
+type ClaimSet = BTreeSet<(OwnerScope, HandleToken)>;
+
+/// Finalize runs per draw, while the mod's seat and stride inputs answer movement
+/// ticks. Replacing a sample at the same stamp preserves the previous endpoint.
+#[derive(Default)]
+struct PlayerTracks {
+    feet: Option<Vec3>,
+    bones: HashMap<u32, (Entity, PoseClaimInfo, TickTrack<PoseSample>)>,
+}
+
+impl PlayerTracks {
+    fn draw(&mut self, clock: TickClock, stamp: u64, writes: &[Write], as_written: &ClaimSet, overrides: &mut BoneOverrides) {
+        let as_written = |w: &Write| as_written.contains(&(w.claim.owner.clone(), w.claim.token));
+        self.bones.retain(|bone, _| writes.iter().any(|w| w.bone == *bone && !as_written(w)));
+        for w in writes {
+            let local = self.local(clock, stamp, w, as_written(w));
+            overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, local);
+        }
+    }
+
+    /// Where `w`'s bone was drawn between steps, for a frame in which no time passed.
+    fn again(&self, clock: TickClock, w: &Write) -> Option<Transform> {
+        let (root, claim, track) = self.bones.get(&w.bone)?;
+        if *root != w.root || *claim != w.claim {
+            return None;
+        }
+        track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map(|p| p.0)
+    }
+
+    /// The local to draw `w`'s bone with this frame.
+    fn local(&mut self, clock: TickClock, stamp: u64, w: &Write, as_written: bool) -> Transform {
+        // Made for this frame already: blending it between steps again would move it
+        // off the frame's own place whenever the frame held other than one step.
+        if as_written {
+            self.bones.remove(&w.bone);
+            return w.local;
+        }
+        let (root, claim, track) = self.bones.entry(w.bone)
+            .or_insert_with(|| (w.root, w.claim.clone(), TickTrack::default()));
+        if *root != w.root || *claim != w.claim {
+            *root = w.root;
+            *claim = w.claim.clone();
+            track.reset();
+        }
+        track.write(PoseSample(w.local));
+        // One finalize result may span multiple movement steps.
+        track.commit(stamp);
+        track.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map_or(w.local, |p| p.0)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pose_finalize(
+    hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mut tracks: Local<PlayerTracks>,
+    camera: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    rigs: Option<Res<crate::codemod_anim_ik::AnimIkRuntime>>,
     bridge: Option<Res<Phase4aBridge>>,
     script: Option<Res<ScriptState>>,
     player: Option<Res<Player>>,
@@ -477,9 +547,21 @@ fn pose_finalize(
     mut actors: ResMut<MotionActors>,
     mut overrides: ResMut<BoneOverrides>,
     frame: Option<ResMut<MotionFrame>>,
+    mut outgoing: Option<ResMut<crate::rider_pose::OutgoingRiderPose>>,
 ) {
     for key in actors.written.drain() {
         overrides.clear_mod(&key);
+    }
+    // The local player's claimed pose goes to the others while a mod holds it (set below).
+    let interpolate = actors.roots.contains_key(&PLAYER)
+        && (camera.as_deref().is_some_and(|c| c.holds_camera())
+            || rigs.as_deref().is_some_and(|r| !r.rigs.is_empty()));
+    if !interpolate && !tracks.bones.is_empty() { *tracks = PlayerTracks::default(); }
+    if !actors.roots.contains_key(&PLAYER) || frame.as_deref().is_none_or(|f| f.suspended.contains(&PLAYER)) || bridge.is_none() || phys.is_none() || player.is_none() {
+        if tracks.feet.is_some() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut().filter(|o| o.0.is_some()) {
+            out.0 = None;
+        }
     }
     let (Some(bridge), Some(player), Some(mut phys), Some(mut frame)) =
         (bridge, player, phys, frame)
@@ -489,6 +571,8 @@ fn pose_finalize(
     };
     let Some(host) = script.as_deref().and_then(nvf_play::codemods::visual_host) else {
         actors.last_writes.clear();
+        if tracks.feet.is_some() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut() { out.0 = None; }
         return;
     };
     if actors.roots.is_empty() {
@@ -505,6 +589,15 @@ fn pose_finalize(
         } = &mut *actors;
         prune_last_writes(last_writes, roots, &claims, None);
         replay_last_writes(last_writes, written, &mut overrides, &frame.suspended, None);
+        // The player's as the last frame drew them, between two steps.
+        if let Some(writes) = last_writes.get(&PLAYER).filter(|_| !frame.suspended.contains(&PLAYER)) {
+            let clock = phys.draw_clock();
+            for w in writes {
+                if let Some(local) = tracks.again(clock, w) {
+                    overrides.set_local_override(&w.key, w.load_order, w.root, w.bone, local);
+                }
+            }
+        }
         return;
     }
     // The actors prepared this frame that have a tracked skeleton.
@@ -570,6 +663,10 @@ fn pose_finalize(
         &frame.suspended,
         Some(&posed),
     );
+    if !posed.contains_key(&PLAYER) && !actors.last_writes.contains_key(&PLAYER) {
+        if !tracks.bones.is_empty() { *tracks = PlayerTracks::default(); }
+        if let Some(out) = outgoing.as_deref_mut().filter(|out| out.0.is_some()) { out.0 = None; }
+    }
     if posed.is_empty() {
         return;
     }
@@ -583,6 +680,8 @@ fn pose_finalize(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         order = host.motion_mods();
+        // The steps have run: this is the frame `motion-types.draw-clock` answers.
+        bridge.set_draw_clock(phys_cell.borrow().draw_clock().render_time());
         for (mod_id, claimed) in claims_by_mod(&claims) {
             let posts: Vec<ActorPost> = claimed
                 .iter()
@@ -622,6 +721,18 @@ fn pose_finalize(
                     }
                 }
                 Err(nvf_play::codemod_p4a::fnv_codemod::MotionCallError::NoMotionTier) => {}
+                // The frame's motion time was spent before the call (a long frame): the mod
+                // was not asked, so its claimed bones keep their last values.
+                Err(nvf_play::codemod_p4a::fnv_codemod::MotionCallError::NoBudget) => {
+                    frame.fallbacks += 1;
+                    for &actor in claimed.iter() {
+                        let (Some(p), Some(last)) = (posed.get(&actor), actors.last_writes.get(&actor)) else {
+                            continue;
+                        };
+                        let bones = held_bones(last, &mod_id, p.root, &pose_owners(&claims, actor));
+                        results.insert((mod_id.clone(), actor), bones);
+                    }
+                }
                 Err(e) => {
                     frame.fallbacks += 1;
                     if matches!(
@@ -640,6 +751,10 @@ fn pose_finalize(
         // The engine owns a suspended actor's pose; the mod's is dropped.
         if frame.suspended.contains(&actor) {
             actors.last_writes.remove(&actor);
+            if actor == PLAYER {
+                *tracks = PlayerTracks::default();
+                publish_player_pose(outgoing.as_deref_mut(), &[], None);
+            }
             continue;
         }
         let mut taken: HashSet<u32> = HashSet::new();
@@ -667,7 +782,9 @@ fn pose_finalize(
                     rotation: Quat::from_array(local.rot),
                     scale,
                 };
-                overrides.set_local_override(&key, load_order, p.root, bone, local);
+                if actor != PLAYER || !interpolate {
+                    overrides.set_local_override(&key, load_order, p.root, bone, local);
+                }
                 actors.written.insert(key.clone());
                 let higher_covering = owners[..idx]
                     .iter()
@@ -686,7 +803,29 @@ fn pose_finalize(
                 });
             }
         }
+        if actor == PLAYER {
+            if interpolate {
+                let clock = phys.draw_clock();
+                let stamp = hooks.as_deref().map_or(clock.tick, |q| q.write_tick(clock.tick));
+                let feet = Vec3::from_array(player.feet);
+                if tracks.feet.replace(feet).is_some_and(|old| old.distance(feet) > nvf_play::tick_interp::TELEPORT_UNITS) {
+                    tracks.bones.clear();
+                }
+                tracks.draw(clock, stamp, &writes, &bridge.drawn_as_written(), &mut overrides);
+            }
+            publish_player_pose(outgoing.as_deref_mut(), &writes, skeletons.get(p.root).ok());
+        }
         actors.last_writes.insert(actor, writes);
+    }
+}
+
+/// The player's final claimed bones, for the co-op state ([`crate::rider_pose`]).
+fn publish_player_pose(outgoing: Option<&mut crate::rider_pose::OutgoingRiderPose>, writes: &[Write], skeleton: Option<&LiveSkeleton>) {
+    let Some(outgoing) = outgoing else { return };
+    let rest_of = |name: &str| skeleton.and_then(|s| s.bones().find(|(_, b)| b.name.as_deref() == Some(name)).map(|(_, b)| b.bind));
+    let pose = crate::rider_pose::pose_to_send(writes.iter().map(|w| (w.bone_name.as_str(), w.local)), rest_of);
+    if outgoing.0 != pose {
+        outgoing.0 = pose;
     }
 }
 
@@ -739,6 +878,111 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn a_claim_drawn_as_written_is_not_blended_between_steps() {
+        let writer = claim(ClaimBones::All, &[]);
+        let write = Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: writer.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(1.0, 0.0, 0.0),
+        };
+        let clock = TickClock { tick: 3, alpha: 0.5 };
+        let (mut tracks, mut overrides) = (PlayerTracks::default(), BoneOverrides::default());
+        tracks.draw(clock, 3, std::slice::from_ref(&write), &ClaimSet::new(), &mut overrides);
+        assert_eq!(tracks.bones.len(), 1, "blended claims keep their last writes");
+        let as_written = ClaimSet::from([(writer.owner.clone(), writer.token)]);
+        tracks.draw(clock, 3, std::slice::from_ref(&write), &as_written, &mut overrides);
+        assert!(tracks.bones.is_empty(), "an as-written claim keeps none and starts over after");
+    }
+
+    #[test]
+    fn a_frame_without_time_draws_the_player_where_the_last_one_did() {
+        let write = |x: f32| Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: claim(ClaimBones::All, &[]),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(x, 0.0, 0.0),
+        };
+        let clock = TickClock { tick: 4, alpha: 0.5 };
+        let mut tracks = PlayerTracks::default();
+        tracks.local(TickClock { tick: 3, alpha: 0.5 }, 3, &write(0.0), false);
+        let drawn = tracks.local(clock, 4, &write(8.0), false);
+        assert_ne!(drawn.translation.x, 8.0, "between the steps");
+        for _ in 0..300 {
+            assert_eq!(tracks.again(clock, &write(8.0)), Some(drawn));
+        }
+        assert_eq!(tracks.again(clock, &Write { root: Entity::from_raw_u32(7).unwrap(), ..write(8.0) }), None, "another body");
+    }
+
+    #[test]
+    fn pressing_get_off_between_steps_does_not_move_the_drawn_body() {
+        use crate::codemod_anim_ik::SeatTrack;
+        let writer = claim(ClaimBones::All, &[]);
+        let token = writer.token;
+        let write = |x: f32| Write {
+            key: "m".into(),
+            load_order: 0,
+            root: Entity::PLACEHOLDER,
+            bone: 0,
+            bone_name: "Bip01".into(),
+            claim: writer.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(x, 0.0, 0.0),
+        };
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        let clock = |tick, alpha| TickClock { tick, alpha };
+        let (mut tracks, mut seat) = (PlayerTracks::default(), SeatTrack::default());
+        // Along x the body is drawn at the saddle offset plus the bone under it; the target stays at 10.
+        for step in 1..4 {
+            let bone = tracks.local(clock(step, 0.3), step, &write(4.0), false);
+            let root = seat.draw(token, [0.0; 3], at(6.0), Some((clock(step, 0.3), step)));
+            assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "seated, both blended");
+        }
+        // Get off, on a frame between two steps: the pose is laid from another point, so both halves change
+        // at once. Blending only one of them would draw the body somewhere else for this frame.
+        let bone = tracks.local(clock(4, 0.6), 4, &write(12.0), true);
+        let root = seat.draw(token, [0.0; 3], at(-2.0), None);
+        assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "the switch");
+        // Back in the saddle, neither blends with anything from before.
+        let bone = tracks.local(clock(9, 0.5), 9, &write(4.0), false);
+        let root = seat.draw(token, [0.0; 3], at(6.0), Some((clock(9, 0.5), 9)));
+        assert!((root.x + bone.translation.x - 10.0).abs() < 1e-4, "seated again");
+        // Getting on: the offset starts while the pose is already drawn as written.
+        assert_eq!(SeatTrack::default().draw(token, [0.0; 3], at(3.0), None), at(3.0));
+    }
+
+    #[test]
+    fn a_call_not_made_keeps_the_claimed_bones_as_they_were() {
+        let root = Entity::from_raw_u32(1).unwrap();
+        let held = claim(ClaimBones::All, &[]);
+        let write = |bone: u32| Write {
+            key: motion_key("m"),
+            load_order: 0,
+            root,
+            bone,
+            bone_name: format!("bone {bone}"),
+            claim: held.clone(),
+            higher_covering: Vec::new(),
+            local: Transform::from_xyz(bone as f32, 0.0, 0.0),
+        };
+        let last = vec![write(3), write(4)];
+        let bones = held_bones(&last, "m", root, std::slice::from_ref(&held));
+        assert_eq!(bones.iter().map(|(b, p)| (*b, p.pos[0])).collect::<Vec<_>>(), [(3, 3.0), (4, 4.0)]);
+        // Another mod's, a released claim's and another skeleton's bones are not held.
+        assert!(held_bones(&last, "other", root, std::slice::from_ref(&held)).is_empty());
+        assert!(held_bones(&last, "m", root, &[]).is_empty());
+        assert!(held_bones(&last, "m", Entity::from_raw_u32(2).unwrap(), std::slice::from_ref(&held)).is_empty());
     }
 
     #[test]
