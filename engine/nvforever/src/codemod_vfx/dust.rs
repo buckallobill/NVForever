@@ -287,6 +287,82 @@ mod tests {
         assert!(f.fade(1.0, 0.2, 30.0) < 0.05 && f.fade(1.0, 0.2, 300.0) == f.fade(1.0, 0.2, 1e4));
     }
 
+    /// Hoof and wheel dust asks for no motion: place, size, softness, opacity and life have to stay
+    /// what they were before puffs could be asked to move.
+    #[test]
+    fn a_puff_asked_for_nothing_is_the_plain_one() {
+        use bevy::ecs::system::SystemState;
+        type Params<'w, 's> = (
+            Commands<'w, 's>,
+            ResMut<'w, Assets<CodemodPbrMaterial>>,
+            Query<'w, 's, (&'static mut Transform, &'static mut Visibility)>,
+        );
+        let mut world = World::new();
+        world.init_resource::<Assets<CodemodPbrMaterial>>();
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World([0.0; 3]),
+            velocity: [30.0, -12.0, 40.0],
+            spread_angle: 0.15,
+            rate: 0.0,
+            lifetime: 1.0,
+            size_start: 50.0,
+            size_end: 110.0,
+            color_start: Rgb::new(0.6, 0.5, 0.4),
+            color_end: Rgb::new(0.6, 0.5, 0.4),
+            alpha: 0.8,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        let (origin, wind) = (Vec3::new(100.0, 20.0, -300.0), Vec2::new(90.0, -40.0));
+        let mut pool = Pool::default();
+        let mut params = SystemState::<Params>::new(&mut world);
+
+        let mut rng = 77;
+        {
+            let (mut commands, mut materials, _) = params.get_mut(&mut world).unwrap();
+            pool.emit(&mut commands, &mut materials, (Handle::default(), Handle::default()), &spec, None, origin, &mut rng);
+        }
+        params.apply(&mut world);
+
+        // The plain puff, written out once more.
+        let mut like = 77;
+        let mut expected: Vec<(Vec3, Vec3, f32)> = (0..SLICES).map(|i| {
+            let size = 50.0 * (0.8 + next_lcg(&mut like) * 0.4);
+            let offset = if i == 0 { Vec3::ZERO } else { sample_sphere_offset(size * 0.28, &mut like) };
+            (origin + offset + Vec3::Y * size * 0.18, Vec3::new(30.0, 40.0, 12.0) + offset * 0.8, size)
+        }).collect();
+        assert_eq!(rng, like, "it draws the same random numbers");
+
+        let mut age = 0.0;
+        for dt in [0.016, 0.033, 0.007, 0.1, 0.25, 0.4] {
+            {
+                let (mut commands, mut materials, mut transforms) = params.get_mut(&mut world).unwrap();
+                pool.advance(&mut commands, &mut materials, &mut transforms, (origin, Quat::IDENTITY), wind, dt);
+            }
+            params.apply(&mut world);
+            age += dt;
+            assert_eq!(pool.len(), SLICES);
+            for (slice, (pos, vel, size)) in pool.active.iter().zip(&mut expected) {
+                *vel = vel.lerp(Vec3::new(wind.x, 0.0, wind.y) * 0.24, 1.0 - (-2.3 * dt).exp());
+                *pos += *vel * dt;
+                let tf = world.get::<Transform>(slice.entity).unwrap();
+                assert_eq!((tf.translation, tf.scale), (*pos, Vec3::splat(*size * (1.0 + 1.2 * age))));
+                let mat = world.resource::<Assets<CodemodPbrMaterial>>().get(&slice.material).unwrap();
+                let fade = (age * 8.0).min(1.0) * (1.0 - age).powi(2);
+                assert_eq!(mat.base.base_color.alpha(), 0.8 * 0.46 * fade);
+                assert_eq!(mat.extension.params.scalars.w, (*size * 0.32).max(0.1));
+            }
+        }
+        {
+            let (mut commands, mut materials, mut transforms) = params.get_mut(&mut world).unwrap();
+            pool.advance(&mut commands, &mut materials, &mut transforms, (origin, Quat::IDENTITY), wind, 0.25);
+        }
+        assert!(!pool.running(), "its life is over after a second");
+    }
+
     #[test]
     fn dust_caps_and_culls() {
         let pool = Pool::default();
