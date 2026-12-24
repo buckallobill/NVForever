@@ -299,6 +299,12 @@ fn fragment(
     pbr_input.N = normalize(pbr_input.N - surface_slope);
 }
 
+@if(NVF_CODEMOD_DUST && !PREPASS_PIPELINE) {
+    // A puff is a card turned to the camera: lit by its own facing, it is grey against the sun and
+    // bright with it. Lit like the open ground, it is the same from every side.
+    pbr_input.N = vec3<f32>(0.0, 1.0, 0.0);
+}
+
 @if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) {
     let scene = prepass_depth(in.position, 0u);
     let gap = depth_ndc_to_view_z(max(in.position.z, 1e-7)) - depth_ndc_to_view_z(max(scene, 1e-7));
