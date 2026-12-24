@@ -69,7 +69,8 @@
 //!   and back. Not a game behaviour.
 //! - `NVF_PLAY_TEST_LOOK=<seconds>:<heading deg>:<pitch deg>[,...]` turns the view (the
 //!   compass heading, 0 north, 90 east; the pitch, negative looks down) at those times,
-//!   as if the mouse had moved there (ignored, as the mouse is, while an animation
+//!   as if the mouse had moved there: a detached camera turns without the body, as under
+//!   the mouse (ignored, as the mouse is, while an animation
 //!   drives the view, `player::ViewDriven`; and while a zoomed conversation locks the view,
 //!   `dialogue_look::view_locked`).
 //! - `NVF_PLAY_TEST_GOTO=<seconds>:<x>:<y>:<z>[,...]` puts the player's feet on whatever
@@ -1348,6 +1349,12 @@ fn face_reference(time: crate::pause::AidTime, mut aids: ResMut<Aids>, sim: Res<
     }
 }
 
+/// The camera's turn away from the body that makes a detached camera look at compass heading
+/// `to`; `None` while the camera is not detached and a look turns the body.
+fn detached_yaw(control: &PlayerControl, heading: f32, to: f32) -> Option<f32> {
+    (control.orbit.free && control.talk_camera == 0.0).then(|| crate::control::wrap_angle(to - heading))
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn goto_and_look(
     time: crate::pause::AidTime,
@@ -1358,7 +1365,7 @@ fn goto_and_look(
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
-    mut turned: Option<ResMut<crate::player::LookTurn>>,
+    (mut turned, mut control): (Option<ResMut<crate::player::LookTurn>>, Option<ResMut<PlayerControl>>),
 ) {
     let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
@@ -1406,6 +1413,14 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        // As the mouse with the camera detached (`crate::control::detach_camera`).
+        if let Some(yaw) = control.as_deref().and_then(|c| detached_yaw(c, player.heading, h)) {
+            if let Some(c) = control.as_deref_mut() {
+                c.orbit.yaw = yaw;
+            }
+            player.pitch = p;
+            continue;
+        }
         let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
         // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
@@ -1417,6 +1432,20 @@ fn goto_and_look(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_look_turns_a_detached_camera_and_not_the_body() {
+        let mut c = super::PlayerControl { pov: super::Pov::Third, ..Default::default() };
+        assert_eq!(super::detached_yaw(&c, 1.0, 2.0), None, "the body turns as before");
+        c.orbit.free = true;
+        // Past north as well, the short way.
+        for (heading, to) in [(1.0f32, 2.0f32), (6.0, 0.3), (0.3, 6.0)] {
+            let yaw = super::detached_yaw(&c, heading, to).expect("detached");
+            assert!(yaw.abs() <= std::f32::consts::PI, "{yaw}");
+            c.orbit.yaw = yaw;
+            assert!(crate::control::wrap_angle(c.view_heading(heading) - to).abs() < 1e-4, "{heading} to {to}: {yaw}");
+        }
+    }
+
     #[test]
     fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
         use crate::coop_mates::Mate;
