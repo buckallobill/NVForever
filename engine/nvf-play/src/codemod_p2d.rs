@@ -240,6 +240,7 @@ struct LiveVehicle {
     /// Co-op guest: the steering the host sent, -1 to 1.
     remote_steer: f32,
     last_gear: i8,
+    pass_through: Vec<u32>,
     vehicle_owner: crate::vehicle_custom::VehicleOwner,
     engine_stage: u8,
     armor_tier: u8,
@@ -475,6 +476,7 @@ impl LiveVehicle {
             wheel_speeds: Vec::new(),
             remote_steer: 0.0,
             last_gear: 1,
+            pass_through: Vec::new(),
             vehicle_owner: crate::vehicle_custom::VehicleOwner::None,
             engine_stage: 0,
             armor_tier: 0,
@@ -835,6 +837,12 @@ impl Phase2dState {
             }
             Phase2dCommand::DoorPolicy {token,enabled,reach} => self.doors.configure(owner,token,enabled,reach),
             Phase2dCommand::Rider {token,actor,offset} => self.doors.rider(owner,token,actor,offset),
+            Phase2dCommand::SetPassThrough { token, refs } => {
+                let host = !self.coop_guest_mode;
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| host && v.owner == owner) {
+                    v.pass_through = refs;
+                }
+            }
             Phase2dCommand::BindObject {token, persist_id, data, spec} => self.bind(owner, token, persist_id, data, spec),
             Phase2dCommand::SetObjectDefinition {persist_id, asset_path} => {
                 if self.coop_guest_mode { return; }
@@ -3167,6 +3175,7 @@ pub(crate) fn pre_physics_vehicles(
             v.ai_drive_dirty = false;
             continue;
         }
+        phys.world.set_vehicle_pass_through(v.phys_id, v.pass_through.iter().copied());
         phys.world.set_vehicle_power_limit(v.phys_id, v.power_limit);
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;

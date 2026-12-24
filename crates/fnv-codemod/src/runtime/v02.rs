@@ -4495,6 +4495,20 @@ impl vehicles::Host for Data {
         }
     }
 
+    fn set_pass_through(&mut self, handle: modifier_types::OwnedHandle, refs: Vec<u32>) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if refs.len() > 64 {
+            return Err(invalid_arg("a vehicle drives through at most 64 references".into()));
+        }
+        let mut state = self.scope.state();
+        if state.phase2d().is_some_and(|h| h.is_guest()) {
+            return Err(gameplay::error(ErrorCode::Denied, "only the host says what a vehicle drives through"));
+        }
+        state.record_phase2d_command(&self.scope.owner, crate::phase2d::Phase2dCommand::SetPassThrough { token, refs });
+        Ok(())
+    }
+
     fn set_power_limit(&mut self, handle: modifier_types::OwnedHandle, limit: f32) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", false)?;
         let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;

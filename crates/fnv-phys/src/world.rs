@@ -16,7 +16,7 @@ use rapier3d::math::{Pose, Vector};
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::parry::shape::TypedCompositeShape;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 mod obstacles;
@@ -513,6 +513,8 @@ pub struct PhysWorld {
     /// References whose bodies pass through one actor's ragdoll, by reference FormID:
     /// that actor's ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
+    /// References each vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
+    pub(crate) pass_through: HashMap<RigidBodyHandle, BTreeSet<u32>>,
     /// Car cabins one actor's ragdoll goes over ([`PhysWorld::set_ragdoll_roofs`]).
     pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
     /// How actors' bodies fall while they are limp ([`PhysWorld::set_limp_feel`]).
@@ -634,6 +636,7 @@ impl PhysWorld {
             ragdoll_of: HashMap::new(),
             kept_cuts: HashMap::new(),
             passes_ragdoll: HashMap::new(),
+            pass_through: HashMap::new(),
             roofs: (0, Vec::new()),
             limp: Default::default(),
             gore: BTreeMap::new(),
@@ -2281,6 +2284,7 @@ impl PhysWorld {
             ragdoll_of: self.ragdoll_of.clone(),
             kept_cuts: self.kept_cuts.clone(),
             passes_ragdoll: self.passes_ragdoll.clone(),
+            pass_through: self.pass_through.clone(),
             roofs: self.roofs.clone(),
             limp: self.limp.clone(),
             gore: self.gore.clone(),

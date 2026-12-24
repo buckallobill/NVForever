@@ -1364,6 +1364,9 @@ interface vehicles {
         depth-per-kmh: option<f32>,
     }
     set-dent-limits: func(handle: owned-handle, limits: dent-limits) -> result<_, error>;
+    /// Host only. The vehicle drives through these references, at most 64, until the next
+    /// call: its body and wheels miss them, everything else still meets them.
+    set-pass-through: func(handle: owned-handle, refs: list<ref-id>) -> result<_, error>;
     set-power-limit: func(handle: owned-handle, limit: f32) -> result<_, error>;
     get-power-limit: func(handle: owned-handle) -> result<f32, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;

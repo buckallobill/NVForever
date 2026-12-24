@@ -604,6 +604,7 @@ pub enum Phase2dCommand {
     SetPowerLimit { token: HandleToken, limit: f32 },
     DoorPolicy { token: HandleToken, enabled: bool, reach: f32 },
     Rider { token: HandleToken, actor: u32, offset: Option<[f32;3]> },
+    SetPassThrough { token: HandleToken, refs: Vec<u32> },
     BindObject { token: HandleToken, persist_id: String, data: Option<String>, spec: ObjectSpec },
     SetObjectDefinition { persist_id: String, asset_path: String },
     SpawnPersistentVehicle {

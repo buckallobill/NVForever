@@ -785,6 +785,7 @@ impl PhysWorld {
             return false;
         };
         self.vehicle_bodies.remove(&v.body);
+        self.pass_through.remove(&v.body);
         self.remove_body(v.body);
         self.mark_dirty(crate::world::DirtyBy::Other);
         true
@@ -1110,6 +1111,27 @@ impl PhysWorld {
         true
     }
 
+    /// Makes a vehicle drive through these references: its body and wheel rays miss them,
+    /// everything else still meets them. An empty list gives the solid world back.
+    pub fn set_vehicle_pass_through(&mut self, vehicle_id: u32, refs: impl IntoIterator<Item = u32>) -> bool {
+        let Some(body) = self.vehicles.get(&vehicle_id).map(|v| v.body) else {
+            return false;
+        };
+        let refs: BTreeSet<u32> = refs.into_iter().collect();
+        if refs.is_empty() {
+            self.pass_through.remove(&body);
+        } else if self.pass_through.get(&body) != Some(&refs) {
+            let colliders = self.w.bodies.get(body).map(|b| b.colliders().to_vec()).unwrap_or_default();
+            for handle in colliders {
+                if let Some(collider) = self.w.colliders.get_mut(handle) {
+                    collider.set_active_hooks(collider.active_hooks() | ActiveHooks::FILTER_CONTACT_PAIRS);
+                }
+            }
+            self.pass_through.insert(body, refs);
+        }
+        true
+    }
+
     /// The reference colliders marked as part of this vehicle.
     pub fn vehicle_own_refs(&self, vehicle_id: u32) -> impl Iterator<Item = u32> + '_ {
         self.vehicles.get(&vehicle_id).into_iter().flat_map(|v| v.own_refs.iter().copied())
@@ -1423,7 +1445,9 @@ impl PhysWorld {
             if self.hold_over_unloaded_ground(vid) {
                 continue;
             }
-            let own_refs: Vec<u32> = self.vehicles.get(&vid).map(|v| v.own_refs.iter().copied().collect()).unwrap_or_default();
+            let own_refs: Vec<u32> = self.vehicles.get(&vid).map(|v| {
+                v.own_refs.iter().chain(self.pass_through.get(&v.body).into_iter().flatten()).copied().collect()
+            }).unwrap_or_default();
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, power_limit, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
@@ -2799,6 +2823,39 @@ mod tests {
             mk(-46.0, -68.0, false, true),
             mk(46.0, -68.0, false, true),
         ]
+    }
+
+    #[test]
+    fn a_car_drives_through_a_post_only_when_told_to() {
+        for through in [false, true] {
+            let mut w = test_track(20_000.0, None);
+            let post = static_box([8.0, 8.0, 100.0], layers::GROUND);
+            w.add_ref(
+                &RefPose {
+                    form_id: 77,
+                    position: [30.0, 600.0, 100.0],
+                    rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    scale: 1.0,
+                },
+                &[post],
+            );
+            w.update_queries();
+            let id = VEHICLE_PHYS_ID_BASE + 1;
+            w.add_vehicle(id, VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled, mass: 900.,
+                half_extents: [52., 96., 28.], com_offset: [0., 0., -8.],
+                wheels: buggy_wheels(), tuning: VehicleTuning::default(),
+                position: [0., 0., 60.], rotation: [0., 0., 0., 1.],
+            }).unwrap();
+            if through {
+                assert!(w.set_vehicle_pass_through(id, [77]));
+            }
+            for _ in 0..90 { w.step(); }
+            w.set_vehicle_controls(id, VehicleControls { throttle: 1., ..Default::default() });
+            for _ in 0..240 { w.step(); }
+            let y = w.vehicle_state(id).unwrap().pos[1];
+            assert_eq!(y > 800.0, through, "through {through}: the car is at y={y}");
+        }
     }
 
     #[test]

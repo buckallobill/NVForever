@@ -4018,6 +4018,13 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?)?;
     }
+    lib.set("set_pass_through", lua.create_function(|lua, (v, refs): (Value, Table)| {
+        let refs = refs.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
+        match vehicles::set_pass_through(handle(&v)?, &refs) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     lib.set("set_power_limit", lua.create_function(|lua, (v, limit): (Value, f32)| {
         match vehicles::set_power_limit(handle(&v)?, limit) {
             Ok(()) => multi_ok_unit(),

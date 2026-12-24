@@ -34,7 +34,7 @@ use fnv_collide::Iso;
 use rapier3d::math::{Matrix, Pose, Rotation};
 use rapier3d::parry::query;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 mod motors;
@@ -402,6 +402,8 @@ pub(crate) struct RagdollHooks<'a> {
     pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
+    /// References a vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
+    pub through: &'a HashMap<RigidBodyHandle, BTreeSet<u32>>,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
@@ -426,7 +428,12 @@ impl PhysicsHooks for RagdollHooks<'_> {
             }
             (Some((fa, _)), None) => self.meets(fa, owner(c.collider2)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, Some((fb, _))) => self.meets(fb, owner(c.collider1)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
-            (None, None) => Some(SolverFlags::COMPUTE_RIGID_IMPULSES),
+            (None, None) => {
+                let through = |body: Option<RigidBodyHandle>, other: Option<Owner>| matches!(other,
+                    Some(Owner::Ref { form_id, .. }) if body.and_then(|b| self.through.get(&b)).is_some_and(|s| s.contains(&form_id)));
+                let missed = through(c.rigid_body1, o2) || through(c.rigid_body2, o1);
+                (!missed).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+            }
         }
     }
 }
@@ -2032,10 +2039,15 @@ impl PhysWorld {
 
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
-        if self.ragdolls.is_empty() && self.gore.is_empty() {
+        if self.ragdolls.is_empty() && self.gore.is_empty() && self.pass_through.is_empty() {
             self.w.step();
         } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
+            let hooks = RagdollHooks {
+                ragdolls: &self.ragdolls,
+                of_body: &self.ragdoll_of,
+                passes: &self.passes_ragdoll,
+                through: &self.pass_through,
+            };
             self.w.step_with_events(&hooks, &());
         }
     }
