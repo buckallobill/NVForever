@@ -804,7 +804,8 @@ impl RemoteBike {
     fn lean_over(&mut self, limits: LeanLimits, turn: f32, grounded: bool, foot: Option<Vec3>, gravity: f32, dt: f32) {
         self.bank.limits = limits;
         if grounded {
-            self.bank.steer_with_limit(turn, self.speed, gravity, BANK_LIMIT, dt, dt);
+            let limit = self.bank.handling.lean_limit();
+            self.bank.steer_with_limit(turn, self.speed, gravity, limit, dt, dt);
         } else {
             self.bank.velocity = 0.0;
         }
@@ -1393,7 +1394,7 @@ impl CrashCamera {
 
 impl RideToggle {
     /// What `SetRideHandling` asked for, taken for every ridden bike until asked again.
-    pub fn set_handling(&mut self, asked: [f32; 10]) {
+    pub fn set_handling(&mut self, asked: [f32; 12]) {
         let handling = RideHandling::from_script(asked);
         if handling != self.handling {
             info!("mod ride: handling {asked:?}");
@@ -2777,6 +2778,10 @@ struct RideHandling {
     regrip: f32,
     /// Radians a second the rear swings round in a burnout; 0 has no burnout.
     burn: f32,
+    /// The most the bike leans into a turn, radians.
+    lean: f32,
+    /// The handbrake's swing as a share of the engine's own.
+    kick: f32,
 }
 
 /// The speed below which gas and brake held together spin the rear wheel instead of braking.
@@ -2902,7 +2907,9 @@ const AIR_LEVEL_RATE: f32 = 2.0;
 
 impl RideHandling {
     /// The script's numbers: angles in degrees.
-    fn from_script([accel, turn_g, turn_speed, fall, lift, air, land, slide, regrip, burn]: [f32; 10]) -> Self {
+    fn from_script(
+        [accel, turn_g, turn_speed, fall, lift, air, land, slide, regrip, burn, lean, kick]: [f32; 12],
+    ) -> Self {
         Self {
             accel,
             turn_g,
@@ -2914,7 +2921,19 @@ impl RideHandling {
             slide,
             regrip,
             burn,
+            lean: lean.to_radians(),
+            kick,
         }
+    }
+
+    /// The most lean a turn may ask for, radians.
+    fn lean_limit(self) -> f32 {
+        if self.lean > 0.0 { self.lean } else { BANK_LIMIT }
+    }
+
+    /// The handbrake's swing, as a share of the engine's own.
+    fn swing_share(self) -> f32 {
+        if self.kick > 0.0 { self.kick } else { 1.0 }
     }
 
     /// `rate` held to the turn the sideways g asked for allows at `v`.
@@ -3082,7 +3101,7 @@ impl Bank {
         } else {
             controls.steer
         };
-        let lean_limit = if up { WHEELIE_LEAN_LIMIT } else { BANK_LIMIT };
+        let lean_limit = if up { WHEELIE_LEAN_LIMIT } else { self.handling.lean_limit() };
         let direct = steer_input * rate * feel.steering;
         *yaw += self.steer_with_limit(direct, *speed, gravity, lean_limit, dt * feel.lean_response, dt) * dt;
         let (s, c) = yaw.sin_cos();
@@ -6166,7 +6185,7 @@ fn drive(
                 if handling.slide > 0.0 {
                     speed_factor *= ease_in_out(((m.speed - SLIDE_SLOW) / SLIDE_SLOW_SPAN).clamp(0.0, 1.0));
                 }
-                let yaw_kick = swing * HANDBRAKE_YAW_KICK * speed_factor;
+                let yaw_kick = swing * HANDBRAKE_YAW_KICK * handling.swing_share() * speed_factor;
                 m.yaw += yaw_kick * dt;
                 let target_slip = -swing * HANDBRAKE_MAX_SLIP * speed_factor;
                 m.slip += (target_slip - m.slip) * (8.0 * dt).clamp(0.0, 1.0);
@@ -11830,7 +11849,27 @@ mod tests {
 
     /// A mod's `SetRideHandling 0.42 0.8 1070 80 55 0.7 60`.
     fn handling() -> RideHandling {
-        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0])
+        RideHandling::from_script([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    }
+
+    #[test]
+    fn a_mod_may_ask_for_more_lean_and_handbrake_swing() {
+        let mut asked = [0.42, 1.55, 1080.0, 80.0, 55.0, 0.7, 60.0, 0.8, 0.3, 2.6, 0.0, 0.0];
+        let unasked = RideHandling::from_script(asked);
+        assert_eq!((unasked.lean_limit(), unasked.swing_share()), (BANK_LIMIT, 1.0), "unasked, as the engine has it");
+        asked[10..].copy_from_slice(&[55.0, 1.35]);
+        let more = RideHandling::from_script(asked);
+        assert_eq!((more.lean_limit(), more.swing_share()), (55_f32.to_radians(), 1.35));
+        // A full steer at speed leans the bike to what it asks for, or to the limit.
+        for (handling, lean) in [(unasked, 40.0_f32), (more, 52.8)] {
+            let mut bank = Bank { handling, ..default() };
+            let (gravity, v, dt) = (686.0, 1944.0, 1.0 / 60.0);
+            let rate = handling.turn_rate(2.0, v, gravity) * 0.85;
+            for _ in 0..240 {
+                bank.steer_with_limit(rate, v, gravity, handling.lean_limit(), dt, dt);
+            }
+            assert!((bank.angle.to_degrees() - lean).abs() < 0.3, "leaned {} for {lean}", bank.angle.to_degrees());
+        }
     }
 
     fn pedals(steer: f32) -> RideControls {
