@@ -640,10 +640,13 @@ heights read for 30 s.
   exit: <ref> (floats|sinks, its top N units from the surface), ...`. Smoke
   `ragdoll-floats`, `loose-items-float`.
 
-## 9. A limp body a code mod asked for [design]
+## 9. Experimental ragdolls [design]
 
-`PhysWorld::set_limp_feel` (`crates/fnv-phys/src/ragdoll/soft.rs`), per actor, off for
-everyone no mod asked for: their ragdolls take the same steps bit for bit.
+`crates/fnv-phys/src/ragdoll/soft.rs`. Switched on in two ways, for the same code: for
+everyone by the Settings row `experimental-ragdolls` (`PhysWorld::set_limp_feel_of_all`,
+with `LimpFeel::natural`), and by a code mod for one actor (`PhysWorld::set_limp_feel`),
+whose own values go before the row's. Whoever neither names takes the same steps as without
+it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
 
 - **Soft stops.** The motor that holds a joint's friction (§4) is turned up while the joint
   moves towards a limit: per second 60 at the limit itself, falling with the square of the
@@ -654,5 +657,6 @@ everyone no mod asked for: their ragdolls take the same steps bit for bit.
   while a thrown rider is braced (§4) and faded out once every part is slow.
 - **Scatter.** A body thrown at 150 units a second or more: each arm and leg gets a swing of
   its own, from the actor and the number of the throw, so it repeats; somebody upright also
-  turns over with the feet behind. The mean velocity of the swings is taken out and all
+  turns over with the feet behind. Not somebody thrown as a whole (from a ride, the player
+  off their feet) while braced: that throw swings the limbs already (§4). The mean velocity of the swings is taken out and all
   speeds are scaled down to the energy the throw had.

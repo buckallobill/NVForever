@@ -357,7 +357,9 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 ## How a limp body falls
 
 A corpse, somebody knocked out (`physics.set_ragdoll`) and the limp bodies of a
-`physical-rig` fall as the original game's do. A mod may ask for another fall, per actor
+`physical-rig` fall as the original game's do, or, with the player's setting Experimental
+ragdolls on, all of them the way described here. A mod may ask for it per actor, whatever
+the setting, and its own values then go first
 (`limp-bodies@0.4.0`, `physics.write`):
 
 ```luau
@@ -370,10 +372,11 @@ assert(physics.set_limp_feel(actor, {
         { bone = "L Thigh", bend = 0.5, out = 0.2 },
     },
 }))
-physics.set_limp_feel(actor, nil)   -- the original's fall again
+physics.set_limp_feel(actor, nil)   -- as the player's setting has it again
 ```
 
-- Each part is off when it is 0 or left out. Other actors are never touched.
+- Each part is off when it is 0 or left out, and an actor with every part off falls as the
+  player's setting has it. Other actors are never touched.
 - The skeleton's own joint limits stay. `soft` only slows a joint on its way to one.
 - The pull lifts no limb against gravity and fades as the body comes to rest.
 - `scatter` makes a throw no bigger. A mod hears of an `explosion` a frame after it threw

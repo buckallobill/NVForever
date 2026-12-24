@@ -169,7 +169,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 |---|---|---|
 | Gameplay | Game | `difficulty`, `hardcore`, `kill-camera`, `vats-style`, `vats-slowdown`, `reload-slows`, `UsePipBoy`, `npc-weapon-mods` (#3876), `sneak-bounding-box` (#3845) |
 | Gameplay | Saving | `autosave-travel`, `autosave-fast-travel`, `autosave-wait`, `autosave-sleep`, `autosave-scripts` |
-| Gameplay | Combat | `localized-dt-dr` (#3843) |
+| Gameplay | Combat | `localized-dt-dr` (#3843), `experimental-ragdolls` |
 | Gameplay | Menus | `quantity-select-short-keys` (#3799), `restart-prompt` (#5091) |
 | Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
 | Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |

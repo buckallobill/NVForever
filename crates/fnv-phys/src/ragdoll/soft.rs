@@ -1,5 +1,6 @@
-//! How a limp body falls when a code mod asks for it ([`PhysWorld::set_limp_feel`], docs/spec-notes/ragdoll.md §9)
-//! [design]. An actor no mod asked for is never touched: its ragdoll is the original's.
+//! How a limp body falls when it is asked for, for everyone (the setting Experimental ragdolls,
+//! [`PhysWorld::set_limp_feel_of_all`]) or by a code mod for one actor ([`PhysWorld::set_limp_feel`], which goes before
+//! it); docs/spec-notes/ragdoll.md §9 [design]. Nobody else is ever touched: their ragdolls are the original's.
 //!
 //! - **Soft stops.** A joint slows as it nears a limit instead of meeting it at full speed. The brake is the motor that
 //!   already holds the joint's friction (`super::joint`), turned up with the joint's own speed while it moves towards the
@@ -17,6 +18,7 @@ use crate::world::PhysWorld;
 use fnv_collide::ragdoll::{JointKind, RagdollJoint};
 use rapier3d::math::Rotation;
 use rapier3d::prelude::*;
+use std::collections::BTreeMap;
 
 /// The most of a joint's range that may be soft at each stop, and the most of a limb's weight the pull may have: past
 /// a third of it, limbs on the ground push the body about.
@@ -51,6 +53,8 @@ const LAG_MOST: f32 = 2.5;
 /// A limb's swing, rad/s for each metre a second it is thrown with, and the most of it.
 const SWING: f32 = 0.7;
 const SWING_MOST: f32 = 6.0;
+/// How far up a skeleton's trunk points in the bind pose when it stands on two legs (the cosine).
+const UPRIGHT: f32 = 0.7;
 /// What hangs on a joint is a limb when it has between these shares of the body's mass.
 const LIMB_MASS: [f32; 2] = [0.03, 0.3];
 
@@ -64,7 +68,7 @@ pub struct RelaxedJoint {
     pub out: f32,
 }
 
-/// How a code mod has an actor's limp body fall. Each part is off at 0.
+/// How a limp body falls. Each part is off at 0.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LimpFeel {
     /// The share of each joint's range, at each stop, over which it slows (up to [`MAX_SOFT`]).
@@ -77,10 +81,63 @@ pub struct LimpFeel {
     pub relaxed: Vec<RelaxedJoint>,
 }
 
-/// An actor's [`LimpFeel`] and what it needs from step to step.
+impl LimpFeel {
+    /// The setting's own. The angles are a weightless person's relaxed pose, hips and shoulders less far as this body
+    /// lies on the ground, the two sides a little apart.
+    pub fn natural() -> Self {
+        let joint = |bone: &str, bend, out| RelaxedJoint { bone: bone.into(), bend, out };
+        LimpFeel {
+            soft: 0.25,
+            pull: 0.15,
+            scatter: 1.0,
+            relaxed: vec![
+                joint("L Calf", 0.82, 0.0),
+                joint("R Calf", 0.75, 0.0),
+                joint("L Forearm", 1.01, 0.0),
+                joint("R Forearm", 1.1, 0.0),
+                joint("L Thigh", 0.5, 0.18),
+                joint("R Thigh", 0.42, 0.2),
+                joint("L UpperArm", 0.5, 0.7),
+                joint("R UpperArm", 0.55, 0.65),
+            ],
+        }
+    }
+
+    /// Every value within its limits; `None` when that leaves every part off.
+    fn held(self) -> Option<Self> {
+        let held = |v: f32, most: f32| if v.is_finite() { v.clamp(0.0, most) } else { 0.0 };
+        let feel = LimpFeel {
+            soft: held(self.soft, MAX_SOFT),
+            pull: held(self.pull, MAX_PULL),
+            scatter: held(self.scatter, 1.0),
+            relaxed: self.relaxed.into_iter().filter(|r| r.bend.is_finite() && r.out.is_finite()).collect(),
+        };
+        (feel.soft > 0.0 || feel.pull > 0.0 || feel.scatter > 0.0).then_some(feel)
+    }
+}
+
+/// Who falls how, and where each body is with it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Limp {
-    feel: LimpFeel,
+    /// Everybody without one of their own.
+    all: Option<LimpFeel>,
+    asked: BTreeMap<u32, LimpFeel>,
+    states: BTreeMap<u32, State>,
+}
+
+impl Limp {
+    fn of(&self, form_id: u32) -> Option<&LimpFeel> {
+        self.asked.get(&form_id).or(self.all.as_ref())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.all.is_none() && self.asked.is_empty()
+    }
+}
+
+/// What one body needs from step to step.
+#[derive(Debug, Clone, Default)]
+struct State {
     /// How long the body has been quiet, seconds.
     quiet: f32,
     /// How often it was scattered, for the next throw's own directions, and when last.
@@ -235,37 +292,43 @@ impl PhysWorld {
     /// rig, until this is called again; `None` gives it back the original's fall. Kept while it has no ragdoll and through
     /// every new one. A body already flying is scattered as it starts. Values are kept within their limits; one that is not a number is 0.
     pub fn set_limp_feel(&mut self, form_id: u32, feel: Option<LimpFeel>) {
-        let held = |v: f32, most: f32| if v.is_finite() { v.clamp(0.0, most) } else { 0.0 };
-        let feel = feel
-            .map(|f| LimpFeel {
-                soft: held(f.soft, MAX_SOFT),
-                pull: held(f.pull, MAX_PULL),
-                scatter: held(f.scatter, 1.0),
-                relaxed: f.relaxed.into_iter().filter(|r| r.bend.is_finite() && r.out.is_finite()).collect(),
-            })
-            .filter(|f| f.soft > 0.0 || f.pull > 0.0 || f.scatter > 0.0);
-        if feel.as_ref().is_none_or(|f| f.soft <= 0.0) && self.limp.get(&form_id).is_some_and(|l| l.feel.soft > 0.0) {
+        let part = |w: &PhysWorld, of: fn(&LimpFeel) -> f32| w.limp.of(form_id).map_or(0.0, of);
+        let (soft, scatter) = (part(self, |f| f.soft), part(self, |f| f.scatter));
+        match feel.and_then(LimpFeel::held) {
+            Some(feel) => self.limp.asked.insert(form_id, feel),
+            None => self.limp.asked.remove(&form_id),
+        };
+        if soft > 0.0 && part(self, |f| f.soft) <= 0.0 {
             self.release_brakes(form_id);
         }
-        match feel {
-            Some(feel) => {
-                let limp = self.limp.entry(form_id).or_default();
-                let late = limp.feel.scatter <= 0.0 && feel.scatter > 0.0;
-                limp.feel = feel;
-                // A mod hears of a blast a frame after it threw them.
-                if late {
-                    self.scatter_limbs(form_id);
-                }
-            }
-            None => {
-                self.limp.remove(&form_id);
-            }
+        // A mod hears of a blast a frame after it threw them.
+        if scatter <= 0.0 && part(self, |f| f.scatter) > 0.0 {
+            self.scatter_limbs(form_id);
         }
     }
 
     /// How a code mod has the actor's limp body fall ([`PhysWorld::set_limp_feel`]).
     pub fn limp_feel(&self, form_id: u32) -> Option<&LimpFeel> {
-        self.limp.get(&form_id).map(|l| &l.feel)
+        self.limp.asked.get(&form_id)
+    }
+
+    /// Have every actor's limp body fall as `feel` says, but for those a code mod asked for
+    /// ([`PhysWorld::set_limp_feel`]); `None`, as at first: the original's fall.
+    pub fn set_limp_feel_of_all(&mut self, feel: Option<LimpFeel>) {
+        let soft = |f: &Option<LimpFeel>| f.as_ref().is_some_and(|f| f.soft > 0.0);
+        let was = soft(&self.limp.all);
+        self.limp.all = feel.and_then(LimpFeel::held);
+        if was && !soft(&self.limp.all) {
+            let ids: Vec<u32> = self.ragdolls.keys().copied().filter(|id| !self.limp.asked.contains_key(id)).collect();
+            for id in ids {
+                self.release_brakes(id);
+            }
+        }
+    }
+
+    /// How every actor's limp body falls ([`PhysWorld::set_limp_feel_of_all`]).
+    pub fn limp_feel_of_all(&self) -> Option<&LimpFeel> {
+        self.limp.all.as_ref()
     }
 
     /// Put the joints' motors back to their own friction or damping.
@@ -321,7 +384,7 @@ impl PhysWorld {
         }
     }
 
-    /// Before a step: brake the joints that near their stops and pull the limbs of every body a mod asked for.
+    /// Before a step: brake the joints that near their stops and pull the limbs of every body this is asked for.
     pub(crate) fn soften_limbs(&mut self) {
         let (k, dt) = (self.k, self.w.integration_parameters.dt);
         if self.limp.is_empty() || dt <= 0.0 {
@@ -330,11 +393,15 @@ impl PhysWorld {
         let gravity = self.w.gravity.length();
         let mut brakes = Vec::new();
         let mut turns = Vec::new();
-        for (&id, limp) in &mut self.limp {
-            let Some(r) = self.ragdolls.get(&id).filter(|r| !r.at_rest && !r.object) else {
+        let Limp { all, asked, states } = &mut self.limp;
+        for (&id, r) in &self.ragdolls {
+            let own = asked.get(&id);
+            let Some(feel) = own.or(all.as_ref()).filter(|_| !r.object) else { continue };
+            let limp = states.entry(id).or_default();
+            if r.at_rest {
                 limp.quiet = 0.0;
                 continue;
-            };
+            }
             let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
             let loose = || r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).filter(|b| b.is_dynamic());
             if loose().all(|b| b.is_sleeping()) {
@@ -344,9 +411,12 @@ impl PhysWorld {
             limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_WAIT + QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
             let braced = r.brace.is_some_and(|b| !b.done);
             let fade = (1.0 - (limp.quiet - QUIET_WAIT) / QUIET_FADE).clamp(0.0, 1.0) * (1.0 - r.settle.unwrap_or(0.0));
-            let pull = if braced { 0.0 } else { limp.feel.pull * fade };
+            let pull = if braced { 0.0 } else { feel.pull * fade };
             let s = r.scale.max(1e-3) * k;
-            let axes = (pull > 0.0 && !limp.feel.relaxed.is_empty()).then(|| person_axes(&r.data, s)).flatten();
+            // On four legs nothing hangs along the spine: only somebody upright has these angles.
+            let axes = (pull > 0.0 && !feel.relaxed.is_empty()).then(|| person_axes(&r.data, s)).flatten().filter(|(_, up)| up.z > UPRIGHT);
+            // The setting's own angles are a person's, a mod's are for whom it named.
+            let relaxed: &[RelaxedJoint] = if own.is_some() || axes.is_some() { &feel.relaxed } else { &[] };
             for (ji, j) in r.data.joints.iter().enumerate() {
                 if r.cut.contains(&ji) || r.powered.contains(&j.a) {
                     continue;
@@ -366,12 +436,12 @@ impl PhysWorld {
                 };
                 let (own, rest) = (side(j.a), side(j.b));
                 let spin = a.angvel() - b.angvel();
-                if limp.feel.soft > 0.0 {
+                if feel.soft > 0.0 {
                     let pair = |axis: Vector| {
                         let give = |b: &RigidBody| axis.dot(b.mass_properties().effective_world_inv_inertia * axis);
                         1.0 / (give(a) + give(b)).max(1e-9)
                     };
-                    let axes = joint_brakes(j, turned, spin, limp.feel.soft, (&own, &rest), &pair);
+                    let axes = joint_brakes(j, turned, spin, feel.soft, (&own, &rest), &pair);
                     brakes.push(Braked { joint, friction: joint_friction(j.max_friction, 7.0 * s), axes });
                 }
                 let light = if own.mass <= rest.mass { &own } else { &rest };
@@ -380,7 +450,7 @@ impl PhysWorld {
                     continue;
                 }
                 let limb = (a.center_of_mass() - anchor).normalize_or_zero();
-                let Some(turn) = relaxed_turn(r, j, s, axes, &limp.feel.relaxed, limb, turned) else { continue };
+                let Some(turn) = relaxed_turn(r, j, s, axes, relaxed, limb, turned) else { continue };
                 let Some(way) = turn.try_normalize() else { continue };
                 // Towards its place, less the faster it already goes there; against it when it turns away.
                 let share = ((turn.length() / PULL_FULL).min(1.0) - spin.dot(way) / PULL_SPEED).clamp(-1.0, 1.0);
@@ -402,12 +472,19 @@ impl PhysWorld {
         }
     }
 
-    /// Scatter the limbs of a body that was just thrown (built moving, or struck by a blast), when a mod asked for it.
+    /// Scatter the limbs of a body that was just thrown (built moving, or struck by a blast), when that is asked for.
     pub(crate) fn scatter_limbs(&mut self, form_id: u32) {
         let (k, now) = (self.k, self.stepped_secs());
-        let Some(limp) = self.limp.get(&form_id).filter(|l| l.feel.scatter > 0.0 && l.thrown_at.is_none_or(|t| now - t >= SCATTER_AGAIN || now < t)) else { return };
-        let (scatter, throw) = (limp.feel.scatter, limp.throws);
+        let scatter = self.limp.of(form_id).map_or(0.0, |f| f.scatter);
+        let (throw, thrown_at) = self.limp.states.get(&form_id).map_or((0, None), |s| (s.throws, s.thrown_at));
+        if scatter <= 0.0 || thrown_at.is_some_and(|t| now >= t && now - t < SCATTER_AGAIN) {
+            return;
+        }
         let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest && !r.object && r.powered.is_empty()) else { return };
+        // One thrown as a whole (from a ride, the player off their feet) has its limbs' swings already, and is braced.
+        if r.brace.is_some_and(|b| !b.done) {
+            return;
+        }
         // Nor a code mod's rig that still holds some of its bodies.
         if r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).any(|b| !b.is_dynamic()) {
             return;
@@ -479,11 +556,10 @@ impl PhysWorld {
                 b.set_angvel(w, true);
             }
         }
-        if let Some(l) = self.limp.get_mut(&form_id) {
-            l.throws = l.throws.wrapping_add(1);
-            l.thrown_at = Some(now);
-            l.quiet = 0.0;
-        }
+        let state = self.limp.states.entry(form_id).or_default();
+        state.throws = state.throws.wrapping_add(1);
+        state.thrown_at = Some(now);
+        state.quiet = 0.0;
     }
 }
 

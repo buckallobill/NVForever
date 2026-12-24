@@ -2005,3 +2005,54 @@ fn eight_soft_bodies_cost() {
     let (off, on) = (run(None), run(Some(feel(0.25, 0.2, 1.0))));
     eprintln!("a step with eight bodies: {off:.0} us, soft {on:.0} us");
 }
+
+/// The setting and a mod's asking are one thing: the same feel gives the same fall bit for bit either way, a mod's goes
+/// before the setting, and the setting switched off again gives everybody the original's.
+#[test]
+fn the_setting_for_everyone_is_the_same_fall_as_a_mods() {
+    let rag = person();
+    let fall = |set: &dyn Fn(&mut PhysWorld)| {
+        let mut w = ground();
+        set(&mut w);
+        for id in [0x10, 0x11] {
+            let mut at = leaning(&rag, 3, 4.0);
+            at.iter_mut().for_each(|n| n.translation[0] -= (id - 0x10) as f32 * 600.0);
+            w.add_ragdoll(&RagdollStart { velocity: [300.0, 0.0, 200.0], ..start(id, &rag, &at) });
+        }
+        for _ in 0..180 {
+            w.step();
+        }
+        (nodes(&w, 0x10), nodes(&w, 0x11))
+    };
+    let plain = fall(&|_| {});
+    let all = fall(&|w| w.set_limp_feel_of_all(Some(LimpFeel::natural())));
+    assert!(all.0 != plain.0 && all.1 != plain.1, "everybody");
+    let asked = fall(&|w| [0x10, 0x11].into_iter().for_each(|id| w.set_limp_feel(id, Some(LimpFeel::natural()))));
+    assert_eq!(all, asked);
+    let mods = fall(&|w| {
+        w.set_limp_feel_of_all(Some(LimpFeel::natural()));
+        w.set_limp_feel(0x10, Some(feel(0.4, 0.0, 0.0)));
+    });
+    assert!(mods.0 != all.0 && mods.1 == all.1, "a mod's own goes first");
+    let off = fall(&|w| {
+        w.set_limp_feel_of_all(Some(LimpFeel::natural()));
+        w.set_limp_feel_of_all(None);
+    });
+    assert_eq!(off, plain);
+}
+
+/// Somebody thrown as a whole (from a ride, the player off their feet) has the swings of that throw and its brace: the
+/// setting adds none of its own to them.
+#[test]
+fn a_braced_throw_is_not_scattered_as_well() {
+    let rag = person();
+    let spins = |on: bool| {
+        let mut w = ground();
+        w.add_ragdoll(&start(0x14, &rag, &leaning(&rag, 0, 40.0)));
+        assert!(w.tumble_ragdoll(0x14, [500.0, 0.0, 250.0]));
+        w.set_limp_feel_of_all(on.then(LimpFeel::natural));
+        w.set_limp_feel(0x14, on.then(LimpFeel::natural));
+        w.ragdoll_spins(0x14)
+    };
+    assert_eq!(spins(false), spins(true));
+}

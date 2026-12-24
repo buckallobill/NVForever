@@ -1210,9 +1210,10 @@ interface item-looks {
 
 // Gated by `physics.write` (api = "0.4"). How an actor's body falls while it is limp: a
 // corpse, knocked out (`physics-movement.set-ragdoll`), or the limp bodies of a
-// `physical-rig`. Off unless a mod asks, per actor; the original game's fall otherwise.
-// Gameplay tier. An interface of its own: `set-ragdoll` is in the 0.2 package, which stays as
-// it is, and `physical-rig` needs `physics.rig` and a rig, which a corpse has not.
+// `physical-rig`. Per actor, and before the player's setting Experimental ragdolls, which has
+// everyone fall the same way; without either, the original game's fall. Gameplay tier.
+// An interface of its own: `set-ragdoll` is in the 0.2 package, which stays as it is, and
+// `physical-rig` needs `physics.rig` and a rig, which a corpse has not.
 interface limp-bodies {
     use nvforever:api/types@0.1.0.{error};
 

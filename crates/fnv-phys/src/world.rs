@@ -515,9 +515,8 @@ pub struct PhysWorld {
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
     /// Car cabins one actor's ragdoll goes over ([`PhysWorld::set_ragdoll_roofs`]).
     pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
-    /// How code mods have an actor's body fall while it is limp
-    /// ([`PhysWorld::set_limp_feel`]), by actor reference FormID.
-    pub(crate) limp: BTreeMap<u32, crate::ragdoll::Limp>,
+    /// How actors' bodies fall while they are limp ([`PhysWorld::set_limp_feel`]).
+    pub(crate) limp: crate::ragdoll::Limp,
     /// Gore pieces by their id (`crate::gore`).
     pub(crate) gore: BTreeMap<u32, RigidBodyHandle>,
     /// Code Mods 0.4 dynamic destructible debris chunks by monotonic id.
@@ -636,7 +635,7 @@ impl PhysWorld {
             kept_cuts: HashMap::new(),
             passes_ragdoll: HashMap::new(),
             roofs: (0, Vec::new()),
-            limp: BTreeMap::new(),
+            limp: Default::default(),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
             next_debris_id: 1,

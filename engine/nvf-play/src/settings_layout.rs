@@ -405,6 +405,7 @@ mod shared_table_tests {
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
         ("localized-dt-dr", "Gameplay"),
+        ("experimental-ragdolls", "Gameplay"),
         ("grass-fire", "Gameplay"),
         ("quick-loot", "Gameplay"),
         ("quick-loot-scale", "Gameplay"),
@@ -1025,6 +1026,7 @@ mod shared_table_tests {
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
         assert_eq!(at("localized-dt-dr"), "Gameplay > Combat", "#3843");
+        assert_eq!(at("experimental-ragdolls"), "Gameplay > Combat");
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Game", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Gameplay > Menus", "#3799");

@@ -544,7 +544,7 @@ declare physics: {
     apply_radial_impulse: (origin: Vec3, radius: number, force: number, falloff: FalloffMode?, upward_lift: number?, affect_actors: boolean?) -> (number?, HostError?),
     set_ragdoll: (r: FormId, enabled: boolean) -> (boolean?, HostError?),
     -- How this actor's body falls whenever it is limp (dead, knocked out, a rig's limp bodies).
-    -- Kept until nil or the mod's end. None: the original game's fall. Set it in every player's game.
+    -- Kept until nil or the mod's end. None: as the player's setting has it. Set it in every player's game.
     set_limp_feel: ((r: FormId, feel: LimpFeel?) -> (boolean?, HostError?))?,
     grab_ref: (r: FormId, hold_point: Vec3, stiffness: number, damping: number) -> (OwnedHandle?, HostError?),
     update_grab: (handle: OwnedHandle, hold_point: Vec3) -> (boolean?, HostError?),

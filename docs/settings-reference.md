@@ -630,6 +630,24 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   (`docs/spec-notes/localized-dt-dr.md`, #3843).
 - Registered in `engine/nvf-play/src/combat.rs`
 
+### `experimental-ragdolls`: Experimental ragdolls
+
+- On the page: Experimental. On: bodies fall heavier: joints slow before they lock, limbs
+  come to rest in a natural pose, blasts swing each limb its own way. Off: as before. In
+  co-op the host decides.
+- In full: Off by default. On: everybody limp falls the new way, the dead, the knocked down,
+  the thrown and the player. A joint slows down as it nears its limit instead of meeting it
+  at full speed (the limits stay the skeleton's own); a weak pull, never enough to lift a
+  limb, brings limbs to a relaxed pose; a body thrown by a blast or a hard hit swings each
+  arm and leg its own way, somebody standing with the feet behind, and is thrown no further.
+  Changes immediately, for bodies already falling too. In co-op every player's game works
+  out the fall itself, so a guest follows the host's row. A guest whose game has no such row
+  sees bodies fall as before, and lie where the host's lie once they are at rest. A code mod
+  can ask for the same of single actors with this row off (docs/codemods/api-0.4.md, "How a
+  limp body falls"). Not in the original.
+- Registered in `engine/nvforever/src/ragdoll.rs` (the bodies:
+  `crates/fnv-phys/src/ragdoll/soft.rs`)
+
 ## Gameplay › Menus
 
 ### `quantity-select-short-keys`: Quantity select shortcuts
