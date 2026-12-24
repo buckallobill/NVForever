@@ -640,7 +640,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         // Left, closed or dropped: over for the tables open here too (`Tables::over`).
         coop.restarts.clear();
         if tables.on || !tables.over {
-            *tables = Tables { over: true, ..Tables::default() };
+            *tables = Tables::default();
+            tables.over = true;
         }
         return;
     };
@@ -846,7 +847,11 @@ mod tests {
         let session = nvf_coop::net::Session::join_on(Box::new(Silent), secret, &["127.0.0.1:7777".parse().unwrap()], 0, "A", 9);
         let mut app = App::new();
         app.insert_resource(Coop::new("A".into()));
-        app.insert_resource(Tables { on: true, me: Some(1), around: vec![0], ..Tables::default() });
+        app.init_resource::<Tables>();
+        let mut tables = app.world_mut().resource_mut::<Tables>();
+        tables.on = true;
+        tables.me = Some(1);
+        tables.around = vec![0];
         app.add_systems(Update, pump);
         app.world_mut().resource_mut::<Coop>().link = Some(nvf_coop::net::Link::new(session).unwrap());
         app.update();

@@ -967,7 +967,7 @@ mod tests {
 
     #[test]
     fn a_leaving_player_waits_for_the_owners_word() {
-        let bets = |agreed, gone: Vec<u8>| StakeView { seats: Vec::new(), agreed, end: (!gone.is_empty()).then(|| End::Left(gone)) };
+        let bets = |agreed, gone: Vec<u8>| StakeView { seats: Vec::new(), agreed, end: (!gone.is_empty()).then_some(End::Left(gone)) };
         assert!(!leave_told(&[0, 1], Some(&bets(None, Vec::new())), 1), "the owner has not heard the Leave yet");
         assert!(!leave_told(&[0, 1], Some(&bets(Some(50), Vec::new())), 1), "agreed meanwhile: the stake is taken first, then the answer");
         assert!(leave_told(&[0, 1], Some(&bets(Some(50), vec![1])), 1), "left a staked match: its stake is lost");
