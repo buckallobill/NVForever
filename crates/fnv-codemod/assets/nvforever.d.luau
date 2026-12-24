@@ -590,6 +590,8 @@ declare input: {
     -- scope or aim zoom while aim is held.
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
     -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
+    -- "first-person-arms" draws the first-person arms and gun at a camera of the mod's that stands
+    -- for the player's eye (a position and hide-head) while a gun is drawn,
     -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open
     -- menu; register_action takes "Escape" to hear the press. The third press in a row within 3 s
     -- opens the pause menu whatever a mod asks.
@@ -601,7 +603,7 @@ declare input: {
 }
 
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
---- With a position and a gun drawn, the first-person arms and gun are drawn at that eye instead of the body's arms and weapon.
+--- To see a drawn gun from that eye as on foot, also call input.consume_control("first-person-arms") each frame.
 export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all" | "hide-head"
 
 -- camera.set_attached_layer (api 0.3.1). Points are {x = right, y = forward, z = up} in the

@@ -1403,7 +1403,9 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
 const ARMS_FOLLOW_REACH: f32 = 100.0;
 
 /// [design] A mod camera that stands for the player's own eye (hide-head with a position, as
-/// on a mount) with a gun out: that eye sees its arms as on foot. The first-person arms and gun
+/// on a mount) whose mod asks for it each frame (`consume_control("first-person-arms")`), with
+/// a gun out: that eye sees its arms as on foot. Only this screen's picture changes: other
+/// players draw their own stand-in, and the unseen body keeps casting the shadow. The first-person arms and gun
 /// are drawn, and the body's own arms and weapon are not, so the hip hold and the sights are the
 /// ones on foot. A melee weapon, a thrown one or empty hands stay the body's.
 fn gun_for_own_eye(own_eye: bool, phase: WeaponPhase, prefix: &str) -> bool {
@@ -2253,6 +2255,8 @@ pub struct PlayerBody {
     /// The eye the first-person arms were posed about this frame (game space), when they are
     /// drawn for a mod's own eye ([`gun_for_own_eye`]).
     own_eye_arms: Option<Vec3>,
+    /// A mod asks for those arms (`first-person-arms`): as asked before a pause while one lasts.
+    eye_arms_asked: bool,
     /// The seat whose grips the first-person arms were last seen on.
     arms_seat: Option<nvf_play::codemod_ride::RidePose>,
     /// The view is on its way out of the player's eyes or into them over a seat with arms of its own.
@@ -6462,8 +6466,13 @@ fn drive_body(
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.ease_body);
     let own_body = state.first_person_body && !headless;
-    // A mod's camera that stands for the player's eye, from the feet ([`gun_for_own_eye`]).
-    let own_eye = layers.as_deref().and_then(|l| l.own_eye()).filter(|_| headless);
+    // A mod's camera that stands for the player's eye, from the feet, where the mod asks for the
+    // first-person arms there ([`gun_for_own_eye`]). Mods do not tick while the game is paused,
+    // so what was asked before a pause holds through it.
+    if !paused.as_deref().is_some_and(|p| p.0) {
+        state.eye_arms_asked = consumed.as_deref().is_some_and(|c| c.holds_first_person_arms());
+    }
+    let own_eye = layers.as_deref().and_then(|l| l.own_eye()).filter(|_| headless && state.eye_arms_asked);
     let talk = state.talk;
     let seat_look = std::mem::take(&mut seat.look);
     // A footfall since the body was last posed is used this frame or dropped, never kept

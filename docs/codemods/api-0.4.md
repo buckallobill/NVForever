@@ -154,9 +154,11 @@ reloads or fails lets go at once. Call them each frame.
 See `examples/codemods/hold-fire`.
 
 A mod camera that stands for the player's own eye (a layer with a position and `hide-head`)
-sees a gun as on foot: while a gun is drawn, the first-person arms and gun are drawn at that
-camera and the body's own arms and weapon are not, so the hip hold and the sights are the usual
-ones. Holstered, and with a melee or thrown weapon, the view shows the body's arms.
+can see a gun as on foot. While it calls `input.consume_control("first-person-arms")` each
+frame (`input.bind`) and a gun is drawn, the first-person arms and gun are drawn at that camera
+and the body's own arms and weapon are not, so the hip hold and the sights are the usual ones.
+Holstered, with a melee or thrown weapon, and without the call, the view shows the body's arms.
+Only this screen's picture changes: other players see the whole body as before.
 
 ## Added lines on the game's prompt
 
