@@ -74,9 +74,9 @@ fn script_unit(table: &FunctionTable, kind: u16, source: &str) -> Vec<fnv_esm::r
     sr
 }
 
-fn script_record(table: &FunctionTable) -> Vec<u8> {
+fn script_record(table: &FunctionTable, source: &str) -> Vec<u8> {
     let mut sr = vec![sub(b"EDID", z("SynthFuseScript"))];
-    sr.extend(script_unit(table, 1, SOURCE));
+    sr.extend(script_unit(table, 1, source));
     record(b"SCPT", 0, SCRIPT.0, &sr)
 }
 
@@ -87,6 +87,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_of(SOURCE)
+}
+
+/// The fixture with `source` as the quest's script.
+fn fixture_of(source: &str) -> Fixture {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
     let path = root.join("script/functions.json");
     let table = FunctionTable::load(&path).unwrap();
@@ -102,8 +107,16 @@ fn fixture() -> Fixture {
     q.push(sub(b"INDX", 10i16.to_le_bytes().to_vec()));
     q.push(sub(b"QSDT", vec![fnv_game::quest::STAGE_FAIL]));
     q.extend(script_unit(&table, 0, "player.KillActor\n"));
+    for stage in [20i16, 30, 40] {
+        q.push(sub(b"INDX", stage.to_le_bytes().to_vec()));
+        q.push(sub(b"QSDT", vec![0]));
+    }
+    for objective in [1i32, 2] {
+        q.push(sub(b"QOBJ", objective.to_le_bytes().to_vec()));
+        q.push(sub(b"NNAM", z("Made up")));
+    }
     let quest = record(b"QUST", 0, QUEST.0, &q);
-    let bytes = [tes4(), top(b"GLOB", &globals), top(b"NPC_", &player), top(b"SCPT", &script_record(&table)), top(b"QUST", &quest)].concat();
+    let bytes = [tes4(), top(b"GLOB", &globals), top(b"NPC_", &player), top(b"SCPT", &script_record(&table, source)), top(b"QUST", &quest)].concat();
     let plugins = vec![Plugin::parse(&bytes, "SyntheticScriptedDeath.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(root.join("fnv")).unwrap();
@@ -478,4 +491,187 @@ fn reviving_a_second_death_keeps_the_first_scripts_hold() {
     let context = RunCtx { quest: Some(QUEST), ..Default::default() };
     assert!(!g.run_event(key, SCRIPT, event::GAME_MODE, None, context));
     assert!(!g.is_dead(FormId::PLAYER_REF));
+}
+
+/// Play until the script has killed the player.
+fn play_until_dead(g: &mut Game<'_>) {
+    g.world.set_global(NEAR, 1.0).unwrap();
+    for _ in 0..1200 {
+        g.frames(1);
+        if g.is_dead(FormId::PLAYER_REF) {
+            return;
+        }
+    }
+    panic!("the script did not kill the player");
+}
+
+/// A stage and an objective set by others while the player is down stay; what the killing
+/// script did itself (its counter, its stopped quest) is still undone.
+#[test]
+fn a_stage_set_while_the_player_is_dead_survives_the_revive() {
+    let f = fixture();
+    let mut g = game(&f, true);
+    play_to_the_blast(&mut g);
+    g.run_source("SetStage SynthFuseQuest 20", Default::default()).unwrap();
+    g.run_source("SetObjectiveDisplayed SynthFuseQuest 1 1", Default::default()).unwrap();
+    assert!(g.quest_state(QUEST).stages_done.contains(&20));
+    revive(&mut g);
+    let quest = g.quest_state(QUEST);
+    assert!(quest.stages_done.contains(&20), "the stage stays");
+    assert!(quest.objectives[&1].displayed, "and so does the objective");
+}
+
+/// The killing script zeroes its counter after the kill (3 to 0). A step by another script is
+/// counted from the value before the kill; a value it sets stays, the script's own 0 too.
+#[test]
+fn a_variable_another_script_lowers_while_the_player_is_dead_stays_lowered() {
+    let f = fixture();
+    for (line, lowered, back) in [
+        ("set SynthFuseQuest.left to SynthFuseQuest.left - 1", -1.0, 2.0),
+        ("set SynthFuseQuest.left to SynthFuseQuest.left + 1", 1.0, 4.0),
+        ("set SynthFuseQuest.left to 1", 1.0, 1.0),
+        ("set SynthFuseQuest.left to 0", 0.0, 0.0),
+    ] {
+        let mut g = game(&f, true);
+        play_to_the_blast(&mut g);
+        assert_eq!(var(&g, 3), 1.0);
+        g.run_source(line, Default::default()).unwrap();
+        assert_eq!(left(&g), lowered, "{line}");
+        g.resurrect_coop_player();
+        assert_eq!(left(&g), back, "{line}");
+        assert_eq!(var(&g, 3), 0.0, "the script's own flag is undone");
+        assert!(g.quest_state(QUEST).running, "and its stopped quest runs again");
+    }
+}
+
+/// A script whose work after the kill, in every kind of state it owns, goes on after a
+/// ScriptWait.
+const WAITING: &str = "scn SynthFuseScript\nint left\nref who\nint done\nBegin GameMode\n\
+if SynthNear == 1 && done == 0\nset left to 3\nplayer.KillActor\nset done to 1\nset left to 0\n\
+set who to SynthFuseQuest\nSetStage SynthFuseQuest 20\nSetObjectiveDisplayed SynthFuseQuest 1 1\n\
+ScriptWait 4\nset left to 7\nSetStage SynthFuseQuest 30\nendif\nEnd\n";
+
+#[test]
+fn a_revive_during_the_scripts_wait_undoes_its_work_and_drops_the_rest() {
+    let f = fixture_of(WAITING);
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    let key = InstKey::Quest { quest: QUEST };
+    assert_eq!(left(&g), 0.0);
+    assert_eq!(g.var(key, 2), Value::Ref(QUEST.0));
+    assert!(g.quest_state(QUEST).objectives[&1].displayed);
+    assert!(g.jip.waits.contains_key(&key));
+
+    g.resurrect_coop_player();
+    g.world.set_global(NEAR, 0.0).unwrap();
+    play(&mut g, SCRIPTED_DEATH_HOLD + 4.0);
+    assert!(!g.is_dead(FormId::PLAYER_REF));
+    assert_eq!(left(&g), 3.0, "the rest of the run never comes");
+    assert_eq!(var(&g, 3), 0.0);
+    assert_eq!(g.var(key, 2), Value::ZERO, "the reference is empty again");
+    let quest = g.quest_state(QUEST);
+    assert!(quest.stages_done.is_empty(), "{:?}", quest.stages_done);
+    assert!(!quest.objectives.get(&1).is_some_and(|o| o.displayed));
+}
+
+#[test]
+fn what_the_script_does_after_its_wait_is_undone_to_what_others_left() {
+    let f = fixture_of(WAITING);
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    g.run_source("set SynthFuseQuest.left to 5", Default::default()).unwrap();
+    assert!(g.set_stage(QUEST, 40));
+    play(&mut g, 4.0);
+    assert_eq!(left(&g), 7.0, "the script went on after its wait");
+    assert!(g.quest_state(QUEST).stages_done.contains(&30));
+
+    g.resurrect_coop_player();
+    assert_eq!(left(&g), 5.0);
+    assert_eq!(g.quest_state(QUEST).stages_done.into_iter().collect::<Vec<_>>(), [40]);
+}
+
+/// The run that killed is over when all its blocks are.
+#[test]
+fn a_later_block_of_the_same_run_is_the_scripts_own_work() {
+    let f = fixture_of(
+        "scn SynthFuseScript\nint left\nfloat fuse\nint done\nBegin GameMode\n\
+if SynthNear == 1 && done == 0\nset left to 3\nplayer.KillActor\nset done to 1\nendif\nEnd\n\
+Begin GameMode\nif done == 1\nset left to 0\nStopQuest SynthFuseQuest\nendif\nEnd\n",
+    );
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    assert_eq!(left(&g), 0.0);
+    assert!(!g.quest_state(QUEST).running);
+    revive(&mut g);
+    assert_eq!(var(&g, 3), 0.0);
+}
+
+/// A script with no guard: it kills and zeroes its counter again in every run.
+const UNGUARDED: &str = "scn SynthFuseScript\nint left\nfloat fuse\nint done\nBegin GameMode\n\
+if SynthNear == 1\nset left to 3\nplayer.KillActor\nset left to 0\nendif\nEnd\n";
+
+#[test]
+fn an_unguarded_teardown_in_later_runs_is_undone() {
+    let f = fixture_of(UNGUARDED);
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    play(&mut g, 3.0);
+    assert_eq!(left(&g), 0.0);
+    revive(&mut g);
+}
+
+#[test]
+fn a_teardown_in_the_run_after_the_kill_is_undone() {
+    let f = fixture_of(
+        "scn SynthFuseScript\nint left\nfloat fuse\nint done\nBegin GameMode\n\
+if player.GetDead == 1\nset left to 0\nStopQuest SynthFuseQuest\n\
+elseif SynthNear == 1\nset left to 3\nplayer.KillActor\nendif\nEnd\n",
+    );
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    assert_eq!(left(&g), 3.0, "the run that killed left all as it was");
+    assert!(g.quest_state(QUEST).running);
+    play(&mut g, 3.0);
+    assert_eq!(left(&g), 0.0);
+    assert!(!g.quest_state(QUEST).running, "the next run stopped the quest");
+    revive(&mut g);
+}
+
+/// What others change between two runs of the killing script stays, also when its next run
+/// writes over it.
+#[test]
+fn a_change_between_two_runs_of_the_killing_script_stays() {
+    let f = fixture_of(UNGUARDED);
+    for (line, back) in [("set SynthFuseQuest.left to 5", 5.0), ("set SynthFuseQuest.left to SynthFuseQuest.left - 1", 2.0)] {
+        let mut g = game(&f, true);
+        play_until_dead(&mut g);
+        play(&mut g, 1.5);
+        g.run_source(line, Default::default()).unwrap();
+        assert!(g.set_stage(QUEST, 20));
+        assert_ne!(left(&g), 0.0, "{line}");
+        play(&mut g, 1.5);
+        assert_eq!(left(&g), 0.0, "the script ran again");
+        g.resurrect_coop_player();
+        assert_eq!(left(&g), back, "{line}");
+        assert!(g.quest_state(QUEST).stages_done.contains(&20));
+    }
+}
+
+/// An event block of the killing script is caused by others: what it does stays.
+#[test]
+fn what_an_event_block_of_the_killing_script_does_stays() {
+    let f = fixture_of(
+        "scn SynthFuseScript\nint left\nfloat fuse\nint done\nBegin GameMode\n\
+if SynthNear == 1\nset left to 3\nplayer.KillActor\nset left to 0\nendif\nEnd\n\
+Begin OnActivate\nset done to 1\nEnd\n",
+    );
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    play(&mut g, 1.5);
+    let key = InstKey::Quest { quest: QUEST };
+    let context = RunCtx { quest: Some(QUEST), ..Default::default() };
+    assert!(g.run_event(key, SCRIPT, event::ON_ACTIVATE, None, context));
+    play(&mut g, 1.5);
+    revive(&mut g);
+    assert_eq!(var(&g, 3), 1.0);
 }
