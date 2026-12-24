@@ -499,7 +499,7 @@ fn the_hosts_strip_reaches_its_guest_before_the_collar() {
     assert_eq!((held(&mut sharer, collar), held(&mut sharer, pistol), held(&mut sharer, slugs)), (1, 0, 0));
 }
 
-// [observed: FalloutNV.esm SCPT 0x0015E57A and INFO 0x000E2849, strip_containers_of].
+// [observed: FalloutNV.esm SCPT 0x0015E57A and INFO 0x000E2849, fnvtool script decompile, 2026-12-24].
 const VALLEY_CHECKPOINT: FormId = FormId(0x000E_3669);
 
 #[test]
@@ -894,7 +894,7 @@ fn dead_moneys_gear_stays_in_the_sierra_madre() {
 
     // The leaving save of a sharer, loaded in its own world: the claimed bunker stage is
     // replayed with where the original has the player at that stage, the Villa's start
-    // marker (REFR 0x0100527B, `player.MoveTo DLC01StartMarker` in SCPT 0x01010AF0), collared.
+    // marker (REFR 0x0100527B, where SCPT 0x01010AF0 moves the player), collared.
     let mut arrives = fnv_extender::restore(&l.data, World::restore(&l.forms, &l.refs, &back.sim).unwrap(), saver.cfg, &back).unwrap();
     arrives.player.claims.stages.entry(mq01).or_default().push(fnv_game::coop_joint::ClaimedStage { stage: 5, line: None });
     arrives.player.claims.order.push(mq01);
@@ -919,7 +919,7 @@ fn dead_moneys_gear_stays_in_the_sierra_madre() {
 
     // A sharer that was elsewhere while its host set the bunker stage: its own world gets
     // the stage replayed with the item lines muted, and they are owed. Its own trip to the
-    // fountain (SCPT 0x010118E3: `SetStage NVDLC01MQ01 5`) hands them out there, once.
+    // fountain (SCPT 0x010118E3, which sets that stage) hands them out there, once.
     let holorifle = l.data.by_edid("NVDLC01WeapHolorifle").expect("the holorifle");
     let cells = l.data.by_edid("AmmoMicroFusionCellBulk").expect("its cells");
     let drained = l.data.by_edid("DrainedMicrofusionCell").expect("the drained cells");

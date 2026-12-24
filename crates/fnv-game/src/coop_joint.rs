@@ -619,11 +619,11 @@ impl Game<'_> {
     }
 
     /// A replayed NVDLC01MQ01 stage 5 comes with where the original game has the player at
-    /// that stage: in the Villa, at the add-on's arrival marker. The intro's last step is
-    /// `player.MoveTo DLC01StartMarker` (SCPT 0x01010AF0 NVDLC01VillaTransitionTimerScript;
+    /// that stage: in the Villa, at the add-on's arrival marker. The intro's last step moves
+    /// the player to DLC01StartMarker (SCPT 0x01010AF0 NVDLC01VillaTransitionTimerScript;
     /// the marker is REFR 0x0100527B in the Villa's cell 0x010012B2), and stage 5 is set
-    /// there by the fountain's start sequence (SCPT 0x010118E3) [observed: DeadMoney.esm's
-    /// script records]. Only when the strip is kept ([`Game::coop_strip_kept_on_solo_load`]:
+    /// there by the fountain's start sequence (SCPT 0x010118E3) [observed: DeadMoney.esm,
+    /// fnvtool script decompile, 2026-12-24]. Only when the strip is kept ([`Game::coop_strip_kept_on_solo_load`]:
     /// shared progression, between the bunker and the way out) on a character that left stripped: the player is collared and
     /// stripped, and the only way on is the add-on's own, so it stands where that begins
     /// [design, owner 2026-12-09: nobody soft-locked]. Every other load stays where the

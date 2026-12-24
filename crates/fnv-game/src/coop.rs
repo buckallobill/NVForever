@@ -36,11 +36,12 @@ const HAND_OUT_GONE: f64 = 3.0;
 /// [design: both go out within a second].
 const GEAR_LATE: f64 = 5.0;
 /// Dead Money's bunker stage (NVDLC01MQ01), which hands out its gear, and the stage of its way
-/// out (NVDLC01MQ03) [observed: DeadMoney.esm QUST 0x01000FBF and 0x01000FC1].
+/// out (NVDLC01MQ03) [observed: DeadMoney.esm QUST 0x01000FBF and 0x01000FC1,
+/// fnvtool script decompile, 2026-12-24].
 const BUNKER_STAGE: i32 = 5;
 const WAY_OUT_STAGE: i32 = 100;
 /// The stage of NVDLC01MQ00 the bunker's trap sets as it springs, seconds before it strips the
-/// player [observed: DeadMoney.esm SCPT 0x0100C59E].
+/// player [observed: DeadMoney.esm SCPT 0x0100C59E, fnvtool script decompile, 2026-12-24].
 const TRAP_STAGE: i32 = 100;
 
 /// ShowBarterMenu and ShowCaravanMenu (`crate::functions`).
@@ -1927,7 +1928,8 @@ impl Game<'_> {
 
     /// A co-op guest equips the hand-outs it just took that a script also equipped on the
     /// host's player, locked on where the host's is (Dead Money's collar, QUST 0x01000FBF
-    /// stage 5 [observed: DeadMoney.esm]). `host` is the host's [`Game::story_gear`], heard
+    /// stage 5 [observed: DeadMoney.esm, fnvtool script decompile, 2026-12-24]).
+    /// `host` is the host's [`Game::story_gear`], heard
     /// again and again. Only a hand-out this guest took counts: what it refused or had already
     /// is left alone. A locked one comes off here once the host's script has taken it off
     /// there, and never stays locked in the guest's own save
@@ -2305,7 +2307,8 @@ impl Game<'_> {
     /// character shared quest progress there (its claim ledger, `coop_joint::ClaimLedger`,
     /// has the bunker quest NVDLC01MQ01) and its own world is at that state now (NVDLC01MQ01
     /// stage 5 done, where the bunker takes the items and hands the collar; NVDLC01MQ03 stage
-    /// 100, the way out, not done) [observed: DeadMoney.esm QUST and SCPT records]. Otherwise
+    /// 100, the way out, not done) [observed: DeadMoney.esm QUST 0x01000FBF and
+    /// 0x01000FC1, SCPT 0x0100C59E, fnvtool script decompile, 2026-12-24]. Otherwise
     /// its own world has no way out to play, so the load returns the add-on's held items
     /// ([`Game::coop_check_out_on_solo_load`]) and nobody is soft-locked [design, owner 2026-12-09: strip kept on a solo load only with shared progression at that quest state, so nobody is soft-locked].
     pub fn coop_strip_kept_on_solo_load(&self) -> bool {
@@ -2334,8 +2337,9 @@ impl Game<'_> {
     /// shared quest progress there (its claim ledger has Still in the Dark, VMS55), its own
     /// world is at that state (VMS55 stage 1 or 2 done, set where the escort's box takes
     /// the gear) and that world can still open the container (HVStripContainer enabled,
-    /// or VMS55 stage 10 not done yet: the deal's line enables it) [observed: FalloutNV.esm
-    /// SCPT 0x0015E57A, INFO 0x000E2849, INFO 0x0016329B, SCPT 0x00176982, script records].
+    /// or VMS55 stage 10 not done yet: the deal's line sets that stage and enables it; the arrival
+    /// script after the capture enables it too) [observed: FalloutNV.esm SCPT 0x0015E57A,
+    /// INFO 0x000E2849, INFO 0x0016329B, SCPT 0x00176982, fnvtool script decompile, 2026-12-24].
     /// Otherwise it gives the gear back ([`hidden_valley_strip_kept_on_solo_load`]).
     pub fn coop_hidden_valley_kept_on_solo_load(&self) -> bool {
         let Some(quest) = self.data.by_edid("VMS55") else { return false };
@@ -2605,14 +2609,16 @@ impl Game<'_> {
     }
 
     /// The container Dead Money's bunker strips the player into and its way out gives back
-    /// from (SCPT 0x0100C59E and 0x01013FB4) [observed: DeadMoney.esm script records].
+    /// from [observed: DeadMoney.esm SCPT 0x0100C59E and 0x01013FB4,
+    /// fnvtool script decompile, 2026-12-24].
     pub fn coop_dead_money_strip(&self) -> Option<FormId> {
         self.data.by_edid("NVDLC01PlayerEquipmentContainerRef")
     }
 
     /// A guest at a checkpoint's own way out ([`Game::coop_check_out`]). At Dead Money's the
     /// collar goes first: the host's quest script takes the host's before the gear comes back
-    /// (NVDLC01MQ03 stage 100 [observed: DeadMoney.esm QUST 0x01000FC1]), and nothing runs
+    /// (NVDLC01MQ03 stage 100 [observed: DeadMoney.esm QUST 0x01000FC1,
+    /// fnvtool script decompile, 2026-12-24]), and nothing runs
     /// that script for a guest. A guest that holds nothing there keeps what it has.
     pub fn coop_check_out_at_way_out(&mut self, container: FormId) -> i32 {
         if self.coop_checked.contains_key(&container) && self.coop_dead_money_strip() == Some(container) {
@@ -2741,7 +2747,8 @@ impl WeaponCheck {
 
 /// Every weapon check the load order's scripts make on the player ([`WeaponCheck`]), by container.
 /// Not into a whole-gear strip's container ([`strip_containers_of`]): Dead Money's lost ending
-/// (SCPT 0x01001D1D) puts weapons into the bunker's [observed: DeadMoney.esm script records],
+/// puts weapons into the bunker's [observed: DeadMoney.esm SCPT 0x01001D1D,
+/// fnvtool script decompile, 2026-12-24],
 /// and a guest disarmed for it at the bunker's door would count as stripped with the rest of
 /// its gear still on it.
 pub fn weapon_checks_of(data: &GameData) -> Vec<WeaponCheck> {
