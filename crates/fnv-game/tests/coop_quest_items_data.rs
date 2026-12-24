@@ -411,12 +411,13 @@ fn quest_objects_scripts_hand_out_for_their_quest() {
     }
 }
 
-/// Dead Money's checkpoint: the bunker's `player.RemoveAllItems` into
+/// Dead Money's checkpoint: where the bunker puts the player's items,
 /// NVDLC01PlayerEquipmentContainerRef (SCPT 0x0100C59E) [observed: the data].
 const DM_CHECKPOINT: FormId = FormId(0x0100_EFCC);
 
-/// The bunker's strip, as its script calls it.
-const BUNKER_STRIP: &str = "Begin Function { }\nplayer.RemoveAllItems NVDLC01PlayerEquipmentContainerRef\nEnd\n";
+/// A script of this test's own that does what the bunker's does: all of the player's items go
+/// into the checkpoint's container.
+const BUNKER_STRIP: &str = "ref checkpoint\nBegin Function {}\nlet checkpoint := NVDLC01PlayerEquipmentContainerRef\nplayer.RemoveAllItems checkpoint\nEnd\n";
 
 /// What the engine does on a guest with what the host's game recorded (`coop::replication`):
 /// a strip only while nothing is held there, a give-back at the way out.
