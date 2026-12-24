@@ -74,6 +74,10 @@ pub mod game {
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
+    /// Listen to Conversation (`crate::coop_listen`; the conversation's own part of the
+    /// action kind's range [design: 0x58-0x5F]; to the speaker, table its id, and from it,
+    /// table its own id).
+    pub const LISTEN: u8 = 0x58;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 

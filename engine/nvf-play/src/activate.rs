@@ -700,7 +700,12 @@ impl TargetPicker<'_,'_,'_>{
                         let action = match actor_action(rt.as_deref_mut(), sim, id, talkers) {
                             // Another player talks to it: wait for that one, by name
                             // (`crate::coop_talk`).
-                            Action::HostOnly { host } => Action::HostOnly { host: talk.and_then(|t| t.talkers.get(&id).cloned()).unwrap_or(host) },
+                            // Or, when it is known who, listen to that player's conversation
+                            // (`crate::coop_listen`).
+                            Action::HostOnly { host } => match talk.and_then(|t| t.talker_of(id)) {
+                                Some(player) => Action::Listen { player },
+                                None => Action::HostOnly { host: talk.and_then(|t| t.talkers.get(&id).cloned()).unwrap_or(host) },
+                            },
                             a => a,
                         };
                         (name, action)
@@ -1354,6 +1359,11 @@ pub(crate) fn activate(
         info!("activate: ignored, a seamless door is moving the player");
         return;
     }
+    // Nor while this player listens to another's conversation: E votes there
+    // (`crate::coop_listen`).
+    if crate::coop_listen::holds_input() {
+        return;
+    }
     // Scripts turned the player's movement off: world objects cannot be activated
     // [documented: GECK wiki DisablePlayerControls, MovementFlag]. The crossing's hold may
     // outlast it by a frame; that is the crossing's, not a script's (#5771).
@@ -1467,6 +1477,11 @@ pub(crate) fn activate(
             }
             return;
         }
+    }
+    if let Action::Listen { player } = t.action {
+        info!("activate 0x{:08X} {}: listen to the conversation of player {}", t.form_id, t.name, player + 1);
+        crate::coop_listen::ask(player);
+        return;
     }
     if let Action::HostOnly { host } = &t.action {
         info!("activate 0x{:08X} {}: in another player's conversation, or its talk is the host's: wait for {host}", t.form_id, t.name);

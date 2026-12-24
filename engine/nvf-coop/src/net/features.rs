@@ -40,6 +40,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         GUEST_PLACE => Some("Guest Placement"),
         ASH_PILES => Some("Ash and Goo Piles"),
         5213 => Some("Casino Tables"),
+        5218 => Some("Listen to Conversation"),
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
@@ -263,6 +264,15 @@ mod tests {
         older.features.retain(|f| f.id != 7447);
         assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
+
+    #[test]
+    fn listen_to_conversation_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 5218);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(5218)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(5218)));
     }
 
     #[test]

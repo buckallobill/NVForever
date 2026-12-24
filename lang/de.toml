@@ -3888,3 +3888,11 @@ name = "Deutsch"
 "And {n} more. The log names them all: {log}" = "Und {n} weitere. Das Protokoll nennt sie alle: {log}"
 "And {n} more." = "Und {n} weitere."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "Um sie zu laden, installieren oder aktivieren Sie das Benötigte oder verschieben Sie sie in der Ladereihenfolge darunter. Dann NVForever neu starten. Erscheint erst wieder, wenn sich die Liste ändert."
+
+
+# [design; engine/nvf-play/src/coop_listen.rs, lobby_settings.rs] Listen to Conversation (#5218): the prompt and the Lobby menu rows.
+"Listen to Conversation" = "Gespräch mitverfolgen"
+"Listen to Conversations" = "Gespräche mithören"
+"On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you." = "Ein: Sie können Gespräche anderer Spieler mithören und diese Ihre. Aus: keins von beidem; andere sehen „Warten auf“ Sie."
+"Listeners' skills count in conversations" = "Fähigkeiten der Zuhörer zählen in Gesprächen"
+"On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all." = "An: Die höheren Fähigkeiten und S.P.E.C.I.A.L.-Werte eines Zuhörers zählen bei den Prüfungen des Gesprächs, dem er zuhört. Aus: Nur die des Sprechers zählen. Die Wahl des Gastgebers gilt für alle."

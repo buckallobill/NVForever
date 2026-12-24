@@ -8,7 +8,7 @@ use crate::common;
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, WAIT};
+use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, REFRESH_RETRY, WAIT};
 use fnv_game::data::{info_flag, topic_type};
 use fnv_game::game::{menus, Game, GameConfig};
 use fnv_game::trace::EventKind;
@@ -195,6 +195,8 @@ struct Opts {
     /// quest is at stage 10, to a player in the clerk's cell (`GetStage QClerk >= 10`,
     /// `GetInSameCell PlayerRef == 1`, both on the clerk).
     hello_story: bool,
+    /// The Speech response also requires the player to be in the clerk's cell.
+    speech_in_cell: bool,
     /// Two triggers beside the clerk that take the player's controls every frame the player
     /// is inside, as V22AngelaWilliamsTalkTrigger does (#6807): one while the clerk lives (its
     /// script names the clerk), one whatever the clerk does.
@@ -211,7 +213,7 @@ fn source_script(fid: u32, edid: &str, source: &str) -> Vec<u8> {
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, boxes, delivery_rewards } = o;
+    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, speech_in_cell, boxes, delivery_rewards } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let reward = |value: i32| st(0x1204, &[le16(1), vec![b'n'], value.to_le_bytes().to_vec()].concat());
     let mut quest = vec![sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
@@ -272,12 +274,16 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     };
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
+    let mut speech_conds = vec![speaks_well()];
+    if speech_in_cell {
+        speech_conds.push(on_speaker(0x00, 1.0, GET_IN_SAME_CELL, FormId::PLAYER_REF.0));
+    }
     let dial = [
         topic(GREETING, "GREETING", topic_type::TOPIC, 0, [intro, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))].concat()),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, goodbye_line),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
-        topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", vec![speaks_well()], unit(0, &[], &[], &[]))),
+        topic(T_SPEECH, "TestSpeech", topic_type::TOPIC, top_level, info(I_SPEECH, 0, "Let me persuade you", speech_conds, unit(0, &[], &[], &[]))),
         if no_repair { Vec::new() } else { topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)) },
         trade_topic,
         ask,
@@ -905,10 +911,11 @@ fn what_a_guest_tells_of_itself_is_kept_within_the_games_ranges() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 100.0);
     // Speech past 100, a number that is not one, a code that is not told, a perk the data lacks.
-    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])] });
+    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])], listen_boost: vec![(SPEECH as u16, 80.0), (36, f32::NAN), (23, 100.0), (32, 900.0)] });
     let t = &host.party.traits[&1];
     assert_eq!(t.stats.get(&(SPEECH as u16)), Some(&100.0));
     assert_eq!(t.stats.get(&23), Some(&-1000.0), "karma is kept within its range");
+    assert_eq!(t.listen_boost, [(SPEECH as u16, 80.0)].into_iter().collect(), "only a skill or attribute a player can have is lent");
     assert_eq!(t.stats.get(&5), Some(&1.0), "S.P.E.C.I.A.L. is at least 1");
     assert!(!t.stats.contains_key(&36) && !t.stats.contains_key(&16));
     assert!(t.perks.is_empty() && t.reps.is_empty(), "a perk or reputation the data lacks is left out");
@@ -1624,6 +1631,95 @@ fn check_guest_goodbye_trade(f: &Fixture) {
     }
     assert!(matches!(open_for_next(&mut host).then, Then::Choices { .. }));
     assert_eq!(guest.menu, Some(menus::BARTER));
+}
+
+// ---- Listen to Conversation in Party mode (#5218) -------------------------------------
+
+#[test]
+fn the_hosts_listeners_lend_to_its_own_talk_and_not_to_a_guests() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    // A player listening to the host lends Speech 80 (`Game::coop_listen_boost`).
+    host.coop_listen_boost = [(SPEECH as u16, 80.0)].into_iter().collect();
+    // The guest told nothing: its talk is not offered the Speech line, the host's listener
+    // notwithstanding.
+    let r = open(&mut host, guest, &[]);
+    assert!(!choices(&r).contains(&FormId(I_SPEECH)), "the host's listener does not lend to the guest");
+    assert_eq!(host.coop_listen_boost.get(&(SPEECH as u16)), Some(&80.0), "the host's boost is put back after the guest's run");
+    // The host's own talk is offered it.
+    host.party_leave(1);
+    host.start_dialogue(clerk(), None).unwrap();
+    for _ in 0..8 {
+        if host.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            host.skip_response();
+        }
+    }
+    assert!(shown(&host).contains(&FormId(I_SPEECH)), "the host's listener lends to the host's own talk");
+}
+
+#[test]
+fn a_guest_asks_for_its_choices_again_when_its_listeners_change() {
+    let f = fixture_opts(Opts { speech_in_cell: true, ..Opts::default() });
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    host.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(0x201));
+    let mut guest = talking(&f, &mut host, stand_in);
+    assert!(!shown(&guest).is_empty() && !shown(&guest).contains(&FormId(I_SPEECH)), "alone, the guest is not offered the Speech line");
+    // A listener with Speech 80 joins the guest: the guest asks the host, and tells it the
+    // listener's value beside its own.
+    guest.coop_listen_boost = [(SPEECH as u16, 80.0)].into_iter().collect();
+    assert!(guest.refresh_listen_choices(), "the host is asked");
+    assert_eq!(guest.party.out, vec![Request::Refresh]);
+    let told = guest.party_my_traits();
+    assert!(told.stats.iter().any(|&(c, v)| c == SPEECH as u16 && v < 80.0), "a result script reads the guest's own Speech: {:?}", told.stats);
+    assert_eq!(told.listen_boost, vec![(SPEECH as u16, 80.0)], "the listener's Speech is told apart");
+    // The host builds the same line's choices again with it: nothing is said again.
+    host.party_set_traits(1, &told);
+    let r = host.party_refresh(1, Some(stand_in), &items(&[]));
+    assert!(r.lines.is_empty(), "no line is said again: {:?}", r.lines);
+    assert!(choices(&r).contains(&FormId(I_SPEECH)), "the boosted Speech passes in the guest's cell");
+    assert_eq!(host.party.acting_at, None, "the guest's place only applies during the refresh");
+    guest.party_refresh_reply(r.clone());
+    assert!(shown(&guest).contains(&FormId(I_SPEECH)), "the guest shows the new list");
+    // A busy host: the choices stay, nothing is said on screen, and it is asked again later.
+    guest.party.out.clear();
+    guest.party.clock += MIN_GAP;
+    assert!(guest.refresh_listen_choices());
+    guest.party_refresh_reply(Reply::refused(Refusal::HostBusy));
+    assert!(std::mem::take(&mut guest.party.refresh_again));
+    assert!(guest.party.notice.is_none() && shown(&guest).contains(&FormId(I_SPEECH)));
+    guest.party.clock += MIN_GAP;
+    assert!(!guest.refresh_listen_choices(), "not at once");
+    guest.party.clock += REFRESH_RETRY;
+    assert!(guest.refresh_listen_choices());
+    // No answer: the talk goes on and it is asked again.
+    guest.party.clock += WAIT + 0.1;
+    guest.party_tick();
+    assert!(std::mem::take(&mut guest.party.refresh_again));
+    assert!(guest.party.notice.is_none() && shown(&guest).contains(&FormId(I_SPEECH)));
+    // A pick while a refresh is out goes to the host, and the refresh's answer is not taken.
+    assert!(guest.refresh_listen_choices());
+    // Pick immediately, before the refresh's own cooldown expires.
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_SPEECH)).unwrap();
+    guest.choose(at).unwrap();
+    assert!(matches!(guest.party.out.last(), Some(Request::Pick { .. })), "{:?}", guest.party.out);
+    assert!(guest.party.refresh_again, "the choices shown next are asked for again");
+    guest.party_refresh_reply(r);
+    assert!(shown(&guest).is_empty(), "the pick is still waited for");
+    // Asked again while its answer is not yet shown, or with no choices on screen, nothing goes.
+    guest.party.out.clear();
+    guest.dialogue.as_mut().unwrap().choices.clear();
+    assert!(!guest.refresh_listen_choices());
+    assert!(guest.party.out.is_empty());
+}
+
+#[test]
+fn a_refresh_without_a_talk_or_out_of_reach_is_refused() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    assert_eq!(host.party_refresh(1, Some(guest), &items(&[])).then, Then::Refused(Refusal::NoTalk));
+    let _ = open(&mut host, guest, &[]);
+    host.world.get(guest).unwrap().pos = [100_000.0, 0.0, 0.0];
+    assert_eq!(host.party_refresh(1, Some(guest), &items(&[])).then, Then::Refused(Refusal::OutOfReach));
 }
 
 /// #8918: a story greeting the host gives a guest beside the NPC while the host stands

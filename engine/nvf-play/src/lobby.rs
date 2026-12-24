@@ -3218,7 +3218,7 @@ mod tests {
         run_take(&mut host, &state, &[tabs[2]]);
         let list = acts(&host, &open);
         assert!(list.contains(&Act::Emotes));
-        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode", "chat-limit"]);
+        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode", "listen", "listen-skills", "chat-limit"]);
         assert!(pieces(&host, &open).contains(&Piece::Off("Username: (Courier / character name)".into())));
         // A press asks for the row turned over; the store keeps it next frame.
         let games = ROWS.iter().position(|r| r.key == "extra-coop-games").unwrap();
@@ -3246,7 +3246,8 @@ mod tests {
         run_take(&mut guest, &gs, &[Act::Back]);
         assert!(!guest.lines && guest.mode == Some(Mode::Options));
         run_take(&mut guest, &gs, &[tabs[2]]);
-        assert_eq!(acts(&guest, &gs), [tabs.clone(), vec![Act::Emotes, Act::Back]].concat(), "Social: only Emotes during a session");
+        let listen = ROWS.iter().position(|r| r.key == "listen").unwrap();
+        assert_eq!(acts(&guest, &gs), [tabs.clone(), vec![Act::Emotes, Act::Setting(listen), Act::Back]].concat(), "Social: Emotes and its own listening row; the games options are the host's, the username is locked during a session");
         let p = pieces(&guest, &gs);
         assert!(p.contains(&Piece::Off("Extra co-op games: On".into())));
         assert!(fits(&p));
@@ -3376,17 +3377,22 @@ mod tests {
                 }
             }
         }
-        // Social (host) keeps Username on its own line and pairs chat length with Back.
+        // Social (host): Username has its own line under Emotes; the games options, the two
+        // listening rows, the chat length and Back follow in even rows (as many across as the
+        // longest words leave room for, `place`).
         host.lobby_tab = LobbyTab::Social;
         let list = acts(&host, &host_state);
         host.selected = list.iter().position(|a| *a == Act::Emotes).unwrap();
         let p = pieces(&host, &host_state);
         let grid: Vec<Slot> = slots_of(&p).into_iter().zip(&p).filter(|(_, x)| matches!(x, Piece::Button(..) | Piece::Input(..))).map(|(s, _)| s).collect();
-        assert_eq!(grid.len(), 6);
+        assert_eq!(grid.len(), 8);
         assert!(grid[0].y < grid[1].y && grid[1].y < grid[2].y, "Username has its own line");
-        assert_eq!(grid[2].y, grid[3].y, "the games options share a line");
-        assert!(grid[4].y > grid[3].y, "chat length is below the games options");
-        assert_eq!(grid[4].y, grid[5].y, "chat length and Back share a line");
+        let rest = &grid[2..];
+        let across = rest.iter().filter(|s| s.y == rest[0].y).count();
+        for (k, s) in rest.iter().enumerate() {
+            assert_eq!(s.y, rest[k - k % across].y, "rows of {across}: {grid:?}");
+        }
+        assert!(rest[5].y > rest[0].y, "Back is on the last row: {grid:?}");
         assert!(matches!(p.last(), Some(Piece::Note(t, _)) if t.starts_with("Emotes:")), "{p:?}");
         assert!(!p.iter().any(|x| matches!(x, Piece::Line(t, _) if t.starts_with("Emotes:"))), "no note above the grid");
         host.selected = 0;
