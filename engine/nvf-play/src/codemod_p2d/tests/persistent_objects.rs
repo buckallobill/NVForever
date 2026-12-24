@@ -248,7 +248,9 @@ fn host_identity_and_small_data_cross_the_wire_without_guest_writes() {
     );
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
-    assert!(guest.build_save_section(&sim).is_none());
+    let kept: Vec<_> = guest.build_save_section(&sim).unwrap().vehicles.into_iter()
+        .map(|v| (v.pos[0], v.object.unwrap().data.unwrap())).collect();
+    assert_eq!(kept, [(3.0, "initial-3".into()), (4.0, "initial-4".into())], "its own, not the host's");
     host.lock().apply_command(
         own.clone(),
         Phase2dCommand::SetObjectData {
@@ -265,4 +267,69 @@ fn host_identity_and_small_data_cross_the_wire_without_guest_writes() {
         Some("initial-4")
     );
     assert_eq!(guest.lock().vehicles[&left].last_state.pos[0], 4.0);
+}
+
+fn misc_item(id: FormId) -> BaseForm {
+    use fnv_sim::forms::{Item, ItemKind};
+    BaseForm {
+        id, sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
+        data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
+            slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
+            weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
+            thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None,
+            cant_be_taken: false, modulates_voice: false, weapon_traits: None }),
+    }
+}
+
+/// Named and nameless vehicles, one with a trunk that was opened, joined before and after
+/// the save was read back.
+#[test]
+fn a_guest_saves_its_own_vehicles_and_trunks_whatever_the_host_does_to_them() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let own = owner("objects");
+    let (host, guest) = (Phase2dBridge::new(), Phase2dBridge::new());
+    define(&host, &own, true);
+    define(&guest, &own, true);
+    persistent(&host, &own, 1, "both");
+    persistent(&host, &own, 2, "theirs");
+    spawn(&host, &own, 3);
+    let both = persistent(&guest, &own, 4, "both");
+    let nameless = spawn(&guest, &own, 5);
+    guest.test_set_vehicle_pose(nameless, [7.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    let trunk = ensure_vehicle_trunk(&guest, &mut sim, both, None).unwrap();
+    sim.world.add_item(trunk, item, 3).unwrap();
+    let home = guest.build_save_section(&sim).unwrap();
+    assert_eq!(home.vehicles.len(), 2);
+    assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: item.0, count: 3 }]);
+
+    guest.set_coop_guest_mode(true);
+    for rec in heard_from(&host) {
+        guest.coop_apply_host_vehicle(&rec);
+    }
+    assert_eq!(guest.lock().vehicles[&nameless].last_state.pos[0], 100.0, "it shows the host's");
+    for _ in 0..2 {
+        assert_eq!(guest.build_save_section(&sim).as_ref(), Some(&home));
+    }
+
+    // A save read back once the link to a host is there is the guest's own too.
+    guest.restore_from_save(Some(home.clone()));
+    define(&guest, &own, true);
+    persistent(&guest, &own, 6, "both");
+    spawn(&guest, &own, 7);
+    for rec in heard_from(&host) {
+        guest.coop_apply_host_vehicle(&rec);
+    }
+    assert_eq!(guest.build_save_section(&sim).as_ref(), Some(&home));
+    // So they are when the mod that made them starts again meanwhile.
+    guest.lock().apply_scope(ScopeEvent::OwnerRetired {
+        owner: own,
+        reason: fnv_codemod::RetireReason::Reload,
+        targets: vec![],
+        released: vec![],
+    });
+    assert_eq!(guest.build_save_section(&sim).as_ref(), Some(&home));
 }

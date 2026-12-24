@@ -166,16 +166,17 @@ impl Phase2dBridge {
 
     // ---- Saves -------------------------------------------------------------------------
 
-    /// The states of persistent objects; none while a guest, whose objects are the host's.
+    /// The states of this game's own persistent objects; on a guest, never the host's.
     pub fn build_surfaces_section(&self) -> Option<SurfacesSection> {
         if !self.surfaces_active() {
             return None;
         }
         let st = self.lock();
-        if st.coop_guest_mode {
-            return None;
-        }
-        let objects = st.surface_objects();
+        let objects: BTreeSet<_> = if st.coop_guest_mode {
+            st.own_at_join.as_ref()?.ids().map(|(mod_id, id)| object_key(mod_id, id)).collect()
+        } else {
+            st.surface_objects()
+        };
         let (mut surfaces, mut bytes, mut left_out) = (Vec::new(), 0, 0);
         for (key, state) in st.surfaces.own().iter().filter(|(key, s)| !s.is_empty() && objects.contains(*key)) {
             let SurfaceKey::Object(mod_id, persist_id) = key else { continue };

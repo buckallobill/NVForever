@@ -176,7 +176,10 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
     assert!(b
         .validate_object_write(&next, ObjectTarget::Handle(token))
         .is_err());
-    assert!(b.build_save_section(&sim).is_none());
+    let kept = b.build_save_section(&sim).unwrap().vehicles;
+    assert_eq!(kept.len(), 1, "a guest saves its own");
+    assert_eq!(kept[0].object.as_ref().unwrap().data.as_deref(), Some("state"));
+    assert_eq!(kept[0].owner_id, Some(42), "not the host's owner");
     use crate::coop_vehicles::Msg;
     let msg = Msg::ObjectData {
         mod_id: "sample".into(),
