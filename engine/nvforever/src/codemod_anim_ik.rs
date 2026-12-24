@@ -2005,18 +2005,23 @@ fn apply_anim_ik_actor_overrides(
     }
 }
 
+/// Bones are read off a body that lies as a ragdoll too: the physics moves the same skeleton.
 fn sample_actor_bones(
     bridge: Option<Res<Phase3eBridge>>,
     p2c: Option<Res<Phase2cBridge>>,
-    rigs: LivingActorRigQuery,
+    rigs: Query<(Entity, &ActorRig), (With<LiveSkeleton>, Without<DrawOnly>)>,
     player: Option<Res<PlayerBody>>,
-    skeletons: Query<(), (With<LiveSkeleton>, Without<Corpse>)>,
-    live: Query<&LiveSkeleton, Without<Corpse>>,
+    live: Query<&LiveSkeleton>,
     globals: Query<&GlobalTransform>,
 ) {
     let Some(bridge) = bridge else { return };
     bridge.sample_actor_bones(|actor, name| {
-        let root = resolve_actor_entity(actor, p2c.as_deref(), &rigs, player.as_deref(), &skeletons)?;
+        let actor = p2c.as_deref().map_or(actor, |b| b.resolve_world_ref(actor));
+        let root = if actor == PLAYER_REF {
+            player.as_deref()?.third_person_root()?
+        } else {
+            rigs.iter().find(|(_, rig)| rig.reference == actor)?.0
+        };
         let skel = live.get(root).ok()?;
         let bone = skel.get(find_live_bone_index(skel, name)?)?;
         let global = globals.get(bone.entity).ok()?;
