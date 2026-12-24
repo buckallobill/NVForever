@@ -24,10 +24,22 @@
 //! then takes the copy as it is ([`flush`], [`resync`]).
 //!
 //! Not a game's own business: nothing here runs without a lobby, and a game with the switch
-//! off (the host's word for a guest) does nothing. What the original's scripts see of a
+//! off (the host's word for a guest) shares nothing. What the original's scripts see of a
 //! guest's take (an OnRemove, a theft's crime) is the guest's own game's as before; the host's
 //! world applies the move as a plain add and remove (no scripts), so a host with a script on
 //! the container is not told of a guest's take.
+//!
+//! **An item whose pickup moves a story** (#6105, `fnv_game::coop_story_items`) is the one
+//! exception to both, switch on or off [design]: the host's game runs the story half of the
+//! item's script when a guest takes one, once for each unit of the host's own copy ([`Story`],
+//! [`tell_story`]). With the switch off nothing else is shared: a guest says only that it took
+//! such an item, from the world (`Loose::Took`, [`story_picks`]) or out of a container or body
+//! it had open in the menu or the Quick Loot list (`Loot::Request`, [`story_takes`]); the host
+//! checks the take as with the switch on, moves nothing and answers no request. A host of an
+//! older build ignores the request and answers the pickup with a refusal of nothing.
+//! The switch can go on while such a word is under way: the host then refuses it as a take of
+//! the shared copy, and the guest, whose item came from its own copy, keeps it
+//! ([`State::own_take_refused`]). The story of a request refused so is not counted [design].
 
 use super::*;
 use fnv_game::ext_state::nvse_data::is_clone_alias;
@@ -35,6 +47,7 @@ use nvf_coop::loot::{self as wire, Fix, Holder, Loot, Out};
 use nvf_play::menu::model::Mode;
 use nvf_play::menu::ActiveMenu;
 use nvf_play::lobby_settings::LobbySettings;
+use std::collections::BTreeSet;
 
 /// What this game keeps of shared loot (`replication::Repl::loot`).
 #[derive(Default)]
@@ -43,17 +56,49 @@ pub(super) struct State {
     pub shared: wire::Shared,
     /// A guest's: what the host confirmed and what it asked for.
     pub guest: wire::Guest,
+    /// The host's: what guests took and put since the game was last told ([`tell_story`]).
+    pub story: Vec<Story>,
+    /// A guest's, the switch off: the container or body it has open and what its copy held
+    /// when last read ([`story_takes`]).
+    story_open: Option<(u32, BTreeMap<u32, i32>)>,
+    /// A guest's, the switch off: the takes out of its own copies it told the host about last
+    /// (the container or body and the moves), and the items picked up it told of and has no
+    /// answer for ([`State::own_take_refused`]).
+    own_takes: Vec<(u32, Vec<(u32, i32)>)>,
+    pub own_picks: BTreeSet<u32>,
     /// Takes and puts applied by the host, and refused (both whole: a move applied in part
     /// counts in the first).
     applied: u64,
     refused: u64,
 }
 
+/// What a guest did with an item of the host's world, checked by the host, for the story the
+/// item's pickup moves (`fnv_game::coop_story_items`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Story {
+    /// `guest` took `count` of `item` from `source` (the item lying there, or its container or
+    /// body). `gone`: the host's copy lost them too; else the guest took its own.
+    Took { guest: u8, source: u32, item: u32, count: i32, gone: bool },
+    /// A guest put `count` of `item` into the container `source`, or dropped it as `source`.
+    Put { source: u32, item: u32, count: i32 },
+    /// A guest took the player's drop `source` of `item`: it moves no story, and one counted
+    /// stays so when it is dropped again.
+    TookDrop { source: u32, item: u32 },
+}
+
+/// How many takes out of a guest's own copies are remembered ([`State::own_take_refused`]):
+/// more than are ever under way at once.
+const OWN_TAKES_MAX: usize = 32;
+
 impl State {
     /// Forget the guests' views (the stream starts again, or the switch went off).
     pub fn reset(&mut self) {
         self.shared = wire::Shared::default();
         self.guest.clear();
+        self.story.clear();
+        self.story_open = None;
+        self.own_takes.clear();
+        self.own_picks.clear();
     }
 
     /// A guest's stream to the host starts again (`guest` left or came back): the host forgets
@@ -66,6 +111,29 @@ impl State {
     /// menu is next up.
     pub fn host_restarted(&mut self) {
         self.guest.clear();
+        self.own_takes.clear();
+        self.own_picks.clear();
+    }
+
+    /// A guest's: whether `l` refuses a take out of its own copy, told to the host while the
+    /// switch was off and heard there with it on. It is not to be followed: the item did not
+    /// come from the shared copy, so it is not given back. The words of both sides keep their
+    /// order, so the answer to such a take comes before the host's first word on the same
+    /// container's opening; from that word on, a refusal is one of a shared take.
+    fn own_take_refused(&mut self, l: &Loot) -> bool {
+        match l {
+            Loot::Stock { reference, .. } | Loot::Refused { reference } => {
+                self.own_takes.retain(|(r, _)| r != reference);
+                false
+            }
+            Loot::Result { reference, moves } if moves.iter().all(|m| m.2 == 0) => {
+                let told = |(r, told): &(u32, Vec<(u32, i32)>)| r == reference && told.iter().copied().eq(moves.iter().map(|m| (m.0, m.1)));
+                let Some(i) = self.own_takes.iter().position(told) else { return false };
+                self.own_takes.remove(i);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Whether this guest has `reference` open.
@@ -118,8 +186,8 @@ pub(super) const KEY: &str = "shared-loot";
 pub(super) fn tick(
     mut coop: ResMut<Coop>,
     sim: Option<ResMut<nvf_play::sim::SimState>>,
-    script: Option<Res<nvf_play::script::ScriptState>>,
-    mut active: Option<ResMut<ActiveMenu>>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
+    (mut active, quick): (Option<ResMut<ActiveMenu>>, Option<Res<nvf_play::quick_loot::QuickLoot>>),
     lobby: Option<Res<LobbySettings>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
     time: Res<Time>,
@@ -142,12 +210,106 @@ pub(super) fn tick(
         let guests: Vec<(u8, Place, [f32; 3])> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet))).collect();
         let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x) || rt.game.starts_dead(x));
         host_tick(link, &mut coop.repl.loot, &mut coop.checks, &guests, &mut sim, active.as_deref_mut(), &dead, on, inbox, time.elapsed_secs());
+        if !coop.repl.loot.story.is_empty() {
+            tell_story(&mut coop.repl.loot, &mut sim, script.as_deref_mut());
+        }
     } else {
         guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
         if on {
+            coop.repl.loot.story_open = None;
             ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
+        } else {
+            let rt = script.as_deref().and_then(|s| s.rt.as_ref());
+            let story = |item: FormId| rt.is_some_and(|rt| rt.game.story_item(item));
+            for k in story_picks(&sim, &picks, &story) {
+                info!("replication: this player took {} {k:#010X}, whose pickup moves a story: the host is told", sim.ref_name(None, k).as_deref().unwrap_or("?"));
+                coop.repl.loot.own_picks.insert(k);
+                coop.repl.send_kept(link, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
+            }
+            let current = open_container(active.as_deref()).or_else(|| quick_open(quick.as_deref()));
+            if let Some(l) = story_takes(&mut coop.repl.loot, &mut sim, current, &story) {
+                info!("replication: this player took an item whose pickup moves a story: the host is told ({l:?})");
+                coop.repl.send_kept(link, wire::pack_loot(&l));
+            }
         }
     }
+}
+
+/// The container or body whose menu is open (not a pocket being picked).
+fn open_container(active: Option<&ActiveMenu>) -> Option<u32> {
+    active.and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
+        Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
+        _ => None,
+    })
+}
+
+/// The container or body the Quick Loot list shows (not a pocket).
+fn quick_open(quick: Option<&nvf_play::quick_loot::QuickLoot>) -> Option<u32> {
+    quick.and_then(|q| q.shown.as_ref()).filter(|s| s.kind != nvf_play::quick_loot::Kind::Pocket).map(|s| s.holder.0)
+}
+
+/// A guest, shared loot off: of the references its player picked up (`picks`), the items the
+/// plugins placed whose pickup moves a story (`story`). A player's drop has its own path, and
+/// a reference made in play has no number both games are sure to share.
+fn story_picks(sim: &nvf_play::sim::SimState, picks: &[u32], story: &dyn Fn(FormId) -> bool) -> Vec<u32> {
+    picks.iter().copied().filter(|&k| !FormId(k).is_dynamic() && sim.world.peek(FormId(k)).is_some_and(|s| !s.player_drop && story(s.base))).collect()
+}
+
+/// A guest, shared loot off: what left the container or body it had open since the last read,
+/// of the items whose pickup moves a story (`story`), as a request; `current` is the one open
+/// now. The one that was open is read once more after its menu closed: a Take All takes and
+/// closes in one frame.
+fn story_takes(st: &mut State, sim: &mut nvf_play::sim::SimState, current: Option<u32>, story: &dyn Fn(FormId) -> bool) -> Option<Loot> {
+    let took = st.story_open.take().and_then(|(reference, had)| {
+        let now = local_items(&mut sim.world, reference);
+        let moves: Vec<(u32, i32)> = had
+            .iter()
+            .map(|(&item, &n)| (item, n - now.get(&item).copied().unwrap_or(0)))
+            .filter(|&(item, n)| n > 0 && story(FormId(item)))
+            .map(|(item, n)| (item, -n.min(wire::COUNT_MAX)))
+            .take(wire::MOVES_MAX)
+            .collect();
+        (!moves.is_empty()).then_some((reference, moves))
+    });
+    st.story_open = current.map(|r| (r, local_items(&mut sim.world, r)));
+    let (reference, moves) = took?;
+    if st.own_takes.len() >= OWN_TAKES_MAX {
+        st.own_takes.remove(0);
+    }
+    st.own_takes.push((reference, moves.clone()));
+    Some(Loot::Request { reference, moves })
+}
+
+/// The host: what guests took and put goes to the game, which runs the story half of an
+/// item's script for a take not counted yet (`Game::guest_took`). Without a running game
+/// (one is loading) it waits.
+fn tell_story(st: &mut State, sim: &mut nvf_play::sim::SimState, script: Option<&mut nvf_play::script::ScriptState>) {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
+    let mut news = std::mem::take(&mut st.story);
+    // A drop that was taken is gone from the world already, and a put forgets the counts of
+    // drops that are gone (`Game::guest_put`): the takes of drops go first.
+    news.sort_by_key(|n| !matches!(n, Story::TookDrop { .. }));
+    nvf_play::script::with_world(rt, sim, |rt| {
+        for n in news {
+            match n {
+                Story::Took { guest, source, item, count, gone } => {
+                    let item = FormId(item);
+                    if !rt.game.story_item(item) {
+                        continue;
+                    }
+                    let ran = rt.player_action(|g| g.guest_took(FormId(source), item, count, gone));
+                    let what = rt.game.data.name(item);
+                    if ran == Some(true) {
+                        info!("replication: player {} took {what} {item} x{count} from {source:#010X}: its story is counted in this game", guest + 1);
+                    } else {
+                        info!("replication: player {} took {what} {item} x{count} from {source:#010X}: its story was counted already", guest + 1);
+                    }
+                }
+                Story::Put { source, item, count } => rt.game.guest_put(FormId(source), FormId(item), count),
+                Story::TookDrop { source, item } => rt.game.guest_took_drop(FormId(source), FormId(item)),
+            }
+        }
+    });
 }
 
 fn send(link: &Link, to: Option<u8>, l: &Loot) {
@@ -198,9 +360,17 @@ fn host_tick(link: &Link, st: &mut State, checks: &mut checks::HostChecks, guest
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, Place, [f32; 3])], sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, dead: &dyn Fn(FormId) -> bool, on: bool, inbox: Vec<(u8, Loot)>, now: f32) -> Vec<Out> {
     if !on {
-        // Off: nobody looks at anything, and what a guest asked is not heard.
+        // Off: nobody looks at anything, and what a guest asked is not heard, but for its
+        // takes of items whose pickup moves a story (module notes): checked, nothing moved.
         if st.shared.watched().next().is_some() {
             st.shared = wire::Shared::default();
+        }
+        for (id, l) in inbox {
+            let Loot::Request { reference, moves } = l else { continue };
+            match may_loot(sim, guests, id, reference, dead) {
+                Ok(()) => st.story.extend(moves.iter().filter(|m| m.1 < 0).map(|&(item, n)| Story::Took { guest: id, source: reference, item, count: n.saturating_neg(), gone: false })),
+                Err(why) => super::refused_by(checks, id, why, now),
+            }
         }
         return Vec::new();
     }
@@ -210,14 +380,9 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
     // The containers a guest's request changed: the host's own open menu lists them again.
     let mut changed: Vec<u32> = Vec::new();
     for (id, l) in inbox {
-        let guest = guests.iter().find(|g| g.0 == id).map(|&(_, place, feet)| checks::Guest { space: super::space_of(place), feet });
         match l {
             Loot::Open { reference } => {
-                let verdict = match &guest {
-                    Some(g) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
-                    None => Err(checks::why::LOOT_TARGET),
-                };
-                match verdict {
+                match may_loot(sim, guests, id, reference, dead) {
                     Ok(()) => {
                         out.extend(st.shared.open(&mut Inventories(&mut sim.world), id, reference));
                         info!("replication: player {} looks into {} {reference:#010X}: it sees the host's contents", id + 1, sim.ref_name(None, reference).as_deref().unwrap_or("?"));
@@ -230,11 +395,7 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
             }
             Loot::Close { reference } => st.shared.close(id, reference),
             Loot::Request { reference, moves } => {
-                let verdict = match &guest {
-                    Some(g) => checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, g, reference, dead(FormId(reference))),
-                    None => Err(checks::why::LOOT_TARGET),
-                };
-                let answer = match verdict {
+                let answer = match may_loot(sim, guests, id, reference, dead) {
                     Ok(()) => st.shared.request(&mut Inventories(&mut sim.world), id, reference, &moves, is_item),
                     Err(why) => {
                         super::refused_by(checks, id, why, now);
@@ -263,7 +424,14 @@ fn host_decide(st: &mut State, checks: &mut checks::HostChecks, guests: &[(u8, P
     out
 }
 
-/// Count and log what a request came to.
+/// Whether guest `id` may loot `reference` where it stands (`checks::loot`).
+fn may_loot(sim: &nvf_play::sim::SimState, guests: &[(u8, Place, [f32; 3])], id: u8, reference: u32, dead: &dyn Fn(FormId) -> bool) -> checks::Verdict {
+    let Some(&(_, place, feet)) = guests.iter().find(|g| g.0 == id) else { return Err(checks::why::LOOT_TARGET) };
+    let guest = checks::Guest { space: super::space_of(place), feet };
+    checks::loot(&checks::SimWorld { sim, combat: None, phys: None }, &guest, reference, dead(FormId(reference)))
+}
+
+/// Count and log what a request came to, and note what moved for the items' stories.
 fn note_moves(st: &mut State, sim: &nvf_play::sim::SimState, id: u8, reference: u32, answer: &[Out]) {
     for (to, l) in answer {
         let Loot::Result { moves, .. } = l else { continue };
@@ -276,6 +444,11 @@ fn note_moves(st: &mut State, sim: &nvf_play::sim::SimState, id: u8, reference: 
             let from = sim.ref_name(None, reference);
             let from = from.as_deref().unwrap_or("?");
             let verb = if asked < 0 { "took" } else { "put" };
+            match applied {
+                n if n < 0 => st.story.push(Story::Took { guest: id, source: reference, item: base, count: n.saturating_neg(), gone: true }),
+                0 => {}
+                n => st.story.push(Story::Put { source: reference, item: base, count: n }),
+            }
             if applied == 0 {
                 st.refused += 1;
                 info!("replication: player {} {verb} {what} x{} {} {from} {reference:#010X}: refused ({})", id + 1, asked.abs(), if asked < 0 { "from" } else { "into" }, if asked < 0 { "gone, or not there" } else { "not accepted" });
@@ -340,6 +513,10 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
     // The host's words first: the copies follow them, and the player's moves since the last
     // read are read after.
     for l in &words {
+        if st.own_take_refused(l) {
+            info!("replication: the host refused a take this player made from its own copy, before shared loot went on: it keeps the item");
+            continue;
+        }
         let fixes = st.guest.hear(l);
         apply_fixes(st, sim, active.as_deref_mut(), &fixes);
     }
@@ -350,10 +527,7 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
     // Which container's menu is open.
-    let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
-        Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
-        _ => None,
-    });
+    let current = open_container(active.as_deref());
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
     }
@@ -582,6 +756,110 @@ mod tests {
         assert!(st.shared.watched().next().is_none());
     }
 
+    /// Off, a guest's take out of a container it told the host about: noted for the item's
+    /// story, with nothing moved and nothing answered; a put is not heard.
+    #[test]
+    fn off_a_guests_take_is_noted_for_its_story_and_moves_nothing() {
+        for holder in [CAN, NPC_BODY, ANIMAL_BODY] {
+            let mut sim = host_world();
+            let mut st = State::default();
+            let out = decide(&mut st, &mut sim, false, vec![(1, Loot::Request { reference: holder, moves: vec![(STIMPAK, -1), (CAPS, 5)] })]);
+            assert!(out.is_empty());
+            assert_eq!(st.story, vec![Story::Took { guest: 1, source: holder, item: STIMPAK, count: 1, gone: false }], "{holder:#x}");
+            assert_eq!(held(&mut sim, holder), BTreeMap::from([(CAPS, 100), (STIMPAK, 2)]), "the host's copy is untouched");
+        }
+    }
+
+    /// Off, a take the host's world does not allow is refused and counted as a refusal, and
+    /// nothing is noted: too far away, a living NPC, a guest the host does not know.
+    #[test]
+    fn off_a_take_out_of_reach_or_from_the_living_notes_no_story() {
+        let mut sim = host_world();
+        let place = Place::Interior(CELL);
+        let ask = |reference: u32| vec![(0u8, Loot::Request { reference, moves: vec![(STIMPAK, -1)] })];
+        let (near, far) = ([(0u8, place, [0.0; 3])], [(0u8, place, [5000.0, 0.0, 0.0])]);
+        for (guests, reference, dead) in [(&far[..], CAN, true), (&near[..], NPC_BODY, false), (&near[..0], CAN, true), (&near[..], 0x0010_9999, true)] {
+            let mut st = State::default();
+            let mut checks = checks::HostChecks::default();
+            let out = host_decide(&mut st, &mut checks, guests, &mut sim, None, &|_| dead, false, ask(reference), 0.0);
+            assert!(out.is_empty() && st.story.is_empty(), "{reference:#x}");
+            assert!(!checks.refused.is_empty(), "{reference:#x}: the refusal is counted");
+        }
+    }
+
+    /// On, each take and put the host applied is noted once, as much as it applied.
+    #[test]
+    fn on_what_the_host_applied_is_noted_once_for_the_items_stories() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN }), (1, Loot::Open { reference: CAN })]);
+        let ask = |n: i32| Loot::Request { reference: CAN, moves: vec![(STIMPAK, n)] };
+        decide(&mut st, &mut sim, true, vec![(0, ask(-2)), (1, ask(-2)), (0, ask(1))]);
+        assert_eq!(
+            st.story,
+            vec![Story::Took { guest: 0, source: CAN, item: STIMPAK, count: 2, gone: true }, Story::Put { source: CAN, item: STIMPAK, count: 1 }],
+            "the second player's take came too late"
+        );
+    }
+
+    /// Off, a guest's game says only what left an open container of the items whose pickup
+    /// moves a story, also when a Take All closes the menu in the same frame, and says it once.
+    #[test]
+    fn off_a_guest_tells_only_its_takes_of_story_items() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let story = |item: FormId| item.0 == STIMPAK;
+        assert_eq!(story_takes(&mut st, &mut sim, Some(CAN), &story), None, "opened");
+        sim.world.remove_item(FormId(CAN), FormId(CAPS), 40).unwrap();
+        assert_eq!(story_takes(&mut st, &mut sim, Some(CAN), &story), None, "caps move no story");
+        sim.world.remove_item(FormId(CAN), FormId(STIMPAK), 2).unwrap();
+        let said = story_takes(&mut st, &mut sim, None, &story);
+        assert_eq!(said, Some(Loot::Request { reference: CAN, moves: vec![(STIMPAK, -2)] }), "taken as the menu closed");
+        assert_eq!(story_takes(&mut st, &mut sim, None, &story), None);
+        // Putting it back is no take.
+        assert_eq!(story_takes(&mut st, &mut sim, Some(CAN), &story), None);
+        sim.world.add_item(FormId(CAN), FormId(STIMPAK), 1).unwrap();
+        assert_eq!(story_takes(&mut st, &mut sim, Some(CAN), &story), None);
+    }
+
+    /// A guest's take from its own copy, told with the switch off and heard by a host whose
+    /// switch went on: the refusal takes nothing from the guest, also when it has the
+    /// container open again by then. A shared take refused after that is given back.
+    #[test]
+    fn a_take_told_off_and_refused_on_leaves_the_guest_its_item() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        let (mut host_st, mut guest_st) = (State::default(), State::default());
+        let story = |item: FormId| item.0 == STIMPAK;
+        assert_eq!(story_takes(&mut guest_st, &mut guest, Some(CAN), &story), None, "opened");
+        guest.world.remove_item(FormId(CAN), FormId(STIMPAK), 1).unwrap();
+        let told = story_takes(&mut guest_st, &mut guest, Some(CAN), &story).expect("the take is told");
+        // The switch goes on: the guest asks for the contents, the host hears both words.
+        let mut said = vec![(0, told)];
+        said.extend(guest_reads(&mut guest_st, &mut guest, Some(CAN)).into_iter().map(|l| (0, l)));
+        let out = decide(&mut host_st, &mut host, true, said);
+        assert_eq!(results_to(&out, 0), vec![(STIMPAK, -1, 0)], "refused: the guest was not looking there");
+        assert!(host_st.story.is_empty(), "and its story is not counted");
+        assert!(guest_st.own_take_refused(&out[0].1), "the refusal of its own take");
+        assert!(!guest_st.own_take_refused(&out[0].1), "once");
+        // From the contents on, the same refusal is one of a shared take.
+        guest_st.own_takes.push((CAN, vec![(STIMPAK, -1)]));
+        for (_, l) in &out[1..] {
+            assert!(!guest_st.own_take_refused(l));
+        }
+        assert!(!guest_st.own_take_refused(&Loot::Result { reference: CAN, moves: vec![(STIMPAK, -1, 0)] }));
+    }
+
+    /// What guests did waits for a running game, and is not lost without one.
+    #[test]
+    fn what_guests_took_waits_while_no_game_runs() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let took = Story::Took { guest: 0, source: CAN, item: STIMPAK, count: 1, gone: false };
+        st.story.push(took);
+        tell_story(&mut st, &mut sim, None);
+        assert_eq!(st.story, vec![took]);
+    }
+
     /// What the host's world allows: a locked container, a living NPC, a guest out of reach.
     #[test]
     fn the_host_refuses_what_is_not_lootable_or_not_in_reach() {
@@ -780,6 +1058,9 @@ mod tests {
         sim.world.activate(FormId::PLAYER_REF, FormId(WORLD_CAPS)).unwrap();
         sim.world.activate(FormId::PLAYER_REF, FormId(PLAYER_DROP)).unwrap();
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap_or(0), 4);
+        // Shared loot off: the host is told of the placed one only when its pickup moves a story.
+        assert_eq!(story_picks(&sim, &[WORLD_CAPS, PLAYER_DROP], &|_| true), vec![WORLD_CAPS], "a player's drop has its own path");
+        assert!(story_picks(&sim, &[WORLD_CAPS, PLAYER_DROP], &|_| false).is_empty(), "an item without a story: nothing is said");
         let mut r = replication::Repl::default();
         let asked = take_world_picks(&mut r, &mut sim, &[WORLD_CAPS, PLAYER_DROP], 2.0);
         assert_eq!(asked, vec![WORLD_CAPS], "only the placed world item, not the player drop");

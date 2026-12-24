@@ -27,6 +27,8 @@
 //!   not replicated nor compared). With Shared loot on, an item of the world is the host's
 //!   one copy like a player's drop: its `deleted` flag goes to everyone, and a guest's pickup
 //!   of it is asked of the host ([`Loose::Took`]); containers and bodies are `super::loot`.
+//!   Off, a guest still says so when it takes an item whose pickup moves a story: the host
+//!   counts the story once and nothing else changes ([`story_take`], `super::loot`, #6105).
 //! - **Players' drops are shared [design].** An item a player
 //!   drops (`RefState::player_drop`) has one copy, in the host's world: every player sees
 //!   it ([`Value::Item`]) and its `deleted` flag goes to all, so whoever takes it takes it
@@ -2926,6 +2928,7 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                     info!("replication: player {} dropped {} x{count}{} at {pos:?} in cell {:#010X}: made here as {made}, every player sees it", id + 1, sim.name(FormId(base)).as_deref().unwrap_or("?"), if data.is_plain() { String::new() } else { format!(" ({data:?})") }, cell_of.map_or(0, |c| c.0));
                     // Its collision and drawing at once, as a drop of this game's own.
                     r.refreshed.push(made.0);
+                    r.loot.story.push(super::loot::Story::Put { source: made.0, item: base, count });
                     send_loose(link, &mut r.loose_out, Some(id), &Loose::Made { local, host: made.0 });
                     // A guest's drops lying here are bounded: its oldest goes.
                     if let Some(old) = host_checks.dropped(id, made.0) {
@@ -2937,8 +2940,25 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                 Err(e) => warn!("replication: player {}'s dropped {base:#010X} cannot be made here: {e:?}", id + 1),
             }
         }
+        // An item of the world while each player loots their own copy: the guest has it, and
+        // only the story its pickup moves is the host's (`loot::Story`, #6105).
+        Loose::Took { reference } if !r.shared_items && world_item(sim, reference).is_some() => match story_take(sim, guest, phys, reference) {
+            Ok(took) => {
+                if let Some((item, count)) = took {
+                    r.loot.story.push(super::loot::Story::Took { guest: id, source: reference, item, count, gone: false });
+                } else {
+                    info!("replication: player {} took its own copy of {reference:#010X}, gone from this world already", id + 1);
+                }
+                send_loose(link, &mut r.loose_out, Some(id), &Loose::Granted { reference });
+            }
+            Err(why) => {
+                super::refused_by(host_checks, id, why, now);
+                send_loose(link, &mut r.loose_out, Some(id), &Loose::Refused { reference, base: 0, count: 0, data: ItemData::default() });
+            }
+        },
         Loose::Took { reference } => {
             r.loose += 1;
+            let of_world = world_item(sim, reference);
             // Lying, but not where this guest can take it: given back as a late one is.
             let reach = match guest {
                 Some(g) => checks::took(&checks::SimWorld { sim, combat: None, phys }, g, reference, r.shared_items),
@@ -2950,6 +2970,11 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                     info!("replication: player {} took {name} x{count} {reference:#010X}: gone for every player", id + 1);
                     // Gone here: its collision and drawing go with it.
                     r.refreshed.push(reference);
+                    if let Some(w) = of_world {
+                        r.loot.story.push(super::loot::Story::Took { guest: id, source: reference, item: w.base, count, gone: true });
+                    } else if let Some(s) = sim.world.peek(FormId(reference)) {
+                        r.loot.story.push(super::loot::Story::TookDrop { source: reference, item: s.base.0 });
+                    }
                     send_loose(link, &mut r.loose_out, Some(id), &Loose::Granted { reference });
                 }
                 Take::Refuse { base, count, data, why } => {
@@ -2977,6 +3002,14 @@ fn receive_hit_companion(roster: &mut Option<BTreeSet<FormId>>, actor: u32, last
         roster.as_mut()?.insert(FormId(actor));
     }
     if last { roster.take() } else { None }
+}
+
+impl Repl {
+    /// A guest's word to the host on the reliable stream, kept to go again when the stream is
+    /// full ([`LooseOut`]).
+    pub(super) fn send_kept(&mut self, link: &Link, item: Vec<u8>) {
+        self.loose_out.send(None, item, |to, item| link.send_reliable(to, item));
+    }
 }
 
 /// How many refused loose messages wait at most; past it the oldest goes, with a warning.
@@ -3041,6 +3074,39 @@ fn host_make_drop(sim: &mut nvf_play::sim::SimState, base: u32, cell: Option<For
         s.extra = extra_of(data);
     }
     Ok(made)
+}
+
+/// An item of the host's world that is no player's drop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WorldItem {
+    base: u32,
+    count: i32,
+    /// Still there to take.
+    lying: bool,
+}
+
+fn world_item(sim: &nvf_play::sim::SimState, reference: u32) -> Option<WorldItem> {
+    let (w, rf) = (&sim.world, FormId(reference));
+    // One nobody has touched has no state yet: it is what the plugins place.
+    let (base, count, deleted, drop) = match w.peek(rf) {
+        Some(s) => (s.base, s.count, s.deleted(), s.player_drop),
+        None => w.placed.get(rf).map(|p| (p.base, p.count.unwrap_or(1), false, false))?,
+    };
+    (!drop && sim.forms.item(base).is_some()).then(|| WorldItem { base: base.0, count: count.max(1), lying: !deleted && w.is_enabled(rf).unwrap_or(false) })
+}
+
+/// The host, shared loot off: a guest says it took its own copy of the item `reference`. What
+/// it is and how many is this world's word, and the guest must be within reach of it
+/// (`checks::took`, as with shared loot on). `Ok(None)`: this world's copy is gone, so its
+/// story was counted when it went. Nothing in the world changes.
+fn story_take(sim: &nvf_play::sim::SimState, guest: Option<&checks::Guest>, phys: Option<&nvf_play::phys::PhysState>, reference: u32) -> Result<Option<(u32, i32)>, &'static str> {
+    let Some(item) = world_item(sim, reference) else { return Err(checks::why::TAKE_TARGET) };
+    if !item.lying {
+        return Ok(None);
+    }
+    let guest = guest.ok_or(checks::why::TAKE_TARGET)?;
+    checks::took(&checks::SimWorld { sim, combat: None, phys }, guest, reference, true)?;
+    Ok(Some((item.base, item.count)))
 }
 
 /// What the host's world says of a guest's pickup.
@@ -3167,6 +3233,7 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
         }
         Loose::Granted { reference } => {
             r.loose += 1;
+            r.loot.own_picks.remove(&reference);
             match r.held.remove(&reference) {
                 Some(held) => {
                     let n = settle_pickup(sim, held, true);
@@ -3179,6 +3246,9 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
         }
         Loose::Refused { reference, base, count, data } => {
             r.loose += 1;
+            // Its own copy, picked up before shared loot went on: nothing to give back,
+            // whatever the refusal names (`loot::State::own_picks`).
+            let base = if r.loot.own_picks.remove(&reference) { 0 } else { base };
             guest_refused(r, sim, reference, base, count, &data);
         }
         Loose::Dropped { .. } | Loose::Took { .. } => {}
@@ -3223,6 +3293,9 @@ fn guest_refused(r: &mut Repl, sim: &mut nvf_play::sim::SimState, reference: u32
         // Held out of the inventory: nothing to give back, and nothing doubled.
         let _ = settle_pickup(sim, held, false);
         info!("replication: another player took {reference:#010X} first: this player does not get it");
+    } else if base == 0 {
+        // Its own copy, kept: only the story it moves was asked (`loot::story_picks`).
+        info!("replication: the host did not count this player's pickup of {reference:#010X} (not in reach there, or not known)");
     } else {
         // Not held (its units went back after the 30 s, or its own drop taken back
         // before the host made it): exactly the units the refusal names come out,
@@ -5785,6 +5858,28 @@ mod tests {
         // A player's drop is the guests' own as before, shared loot or not.
         host.world.get(FormId(SHELF_BOX)).unwrap().player_drop = true;
         assert_eq!(take_world(&mut host, &mut hc, false, Some(&near()), None, SHELF_BOX), Take::Grant { count: 1 });
+    }
+
+    /// Shared loot off, a guest's word that it took its own copy of an item of the world: the
+    /// host answers with what lies there in its own world, and changes nothing.
+    #[test]
+    fn a_guests_own_copy_is_checked_for_its_story_and_the_hosts_stays() {
+        let mut host = shared_world();
+        assert_eq!(world_item(&host, PLATE), Some(WorldItem { base: 0x30, count: 1, lying: true }), "nobody touched it yet");
+        assert_eq!(story_take(&host, Some(&near()), None, PLATE), Ok(Some((0x30, 1))));
+        assert!(!host.world.peek(FormId(PLATE)).is_some_and(|s| s.deleted()));
+        // Too far, in another space, no known guest, no item: refused.
+        let far = checks::Guest { feet: [4000.0, 0.0, 0.0], ..near() };
+        assert_eq!(story_take(&host, Some(&far), None, PLATE), Err(checks::why::TAKE_REACH));
+        assert!(story_take(&host, Some(&checks::Guest { space: WORLD_CELL + 1, ..near() }), None, PLATE).is_err());
+        assert_eq!(story_take(&host, None, None, PLATE), Err(checks::why::TAKE_TARGET));
+        assert_eq!(story_take(&host, Some(&near()), None, CRATE_REF), Err(checks::why::TAKE_TARGET));
+        // The host took its copy already: nothing to count, and no fault of the guest's.
+        host.world.set_deleted(FormId(PLATE), true).unwrap();
+        assert_eq!(story_take(&host, Some(&near()), None, PLATE), Ok(None));
+        // A player's drop is not an item of the world.
+        host.world.get(FormId(SHELF_BOX)).unwrap().player_drop = true;
+        assert_eq!(world_item(&host, SHELF_BOX), None);
     }
 
     const GUN: u32 = 0x0001_4EA9;
