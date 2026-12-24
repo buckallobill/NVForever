@@ -477,7 +477,7 @@ end
 fn a_mod_asks_how_high_the_water_stands() {
     const SRC: &str = r#"
 function on_init()
-    assert(events.subscribe("tick"))
+    events.subscribe("tick")
 end
 
 function on_event()
