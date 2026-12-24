@@ -382,6 +382,21 @@ pub const REST_TOLERANCE: f32 = 0.5;
 /// make, within a few units; beyond this band an actor stands on something else].
 pub const TERRAIN_STAND_BAND: f32 = 32.0;
 
+/// A downward ray that meets something this close to its start began inside a solid
+/// shape (such a hit is reported at the start itself), game units [engineering choice].
+const INSIDE_SOLID: f32 = 0.01;
+
+/// The ground a body can stand on ([`PhysState::standing_ground`]), heights in game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandingGround {
+    /// The collision's bare surface.
+    pub bare: f32,
+    /// Where the feet of a character standing there are: its contact shell above it.
+    pub feet: f32,
+    /// Where its body is drawn: the drawn ground.
+    pub drawn: f32,
+}
+
 /// The ground under a point ([`PhysState::ground_drawn`]): the bare collision surface,
 /// the drawn ground and the collision's contact shell.
 struct GroundUnder {
@@ -1104,6 +1119,14 @@ impl PhysState {
     /// characters still stand on dynamic bodies through `ground_drawn` [design, #2149].
     pub fn fixed_ground_drawn(&mut self, at: [f32; 3], down: f32) -> Option<(f32, f32)> {
         self.ground_under(at, down, None, true).map(|g| (g.bare, g.drawn))
+    }
+
+    /// The ground a body can stand on under `at` within `down`, characters (the body's own
+    /// included), hit volumes and corpses left out: `None` too when `at` is inside
+    /// something solid, whose top is then not known.
+    pub fn standing_ground(&mut self, at: [f32; 3], down: f32) -> Option<StandingGround> {
+        let g = self.ground_under(at, down, None, false)?;
+        (g.bare < at[2] - INSIDE_SOLID).then_some(StandingGround { bare: g.bare, feet: g.bare + g.shell.max(0.0), drawn: g.drawn })
     }
 
     fn ground_under(&mut self, at: [f32; 3], down: f32, exclude: Option<fnv_phys::Key>, no_dynamic: bool) -> Option<GroundUnder> {

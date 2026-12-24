@@ -31,7 +31,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use nvf_assets::anim_play::{BlendPlayer, BoundClip};
 use nvf_assets::data::GameData;
-use nvf_play::phys::PhysState;
+use nvf_play::phys::{PhysState, StandingGround};
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
 use std::sync::Arc;
@@ -74,6 +74,16 @@ impl KnockedOut {
     pub(crate) fn stays_put(&self) -> bool {
         !matches!(self.phase, Phase::Rising { .. })
     }
+
+    /// How far over the ground its feet come to stand on its body is drawn at `now`
+    /// (`Time::elapsed_secs`): getting up it goes from the height of the ground it lay on
+    /// to that of the ground it stands on, which on a slope are not the same. 0 otherwise.
+    pub(crate) fn lift(&self, now: f32) -> f32 {
+        let Phase::Rising { clip, until, lift, .. } = &self.phase else { return 0.0 };
+        let left = (until - now) / clip.clip.length().max(1e-3);
+        let left = left.clamp(0.0, 1.0);
+        lift * left * left * (3.0 - 2.0 * left)
+    }
 }
 
 enum Phase {
@@ -82,8 +92,9 @@ enum Phase {
     /// pelvis and head were there (world space).
     Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
-    /// put to start it (`at`) and must not be moved by anything until the end.
-    Rising { clip: Arc<BoundClip>, until: f32, at: Vec3 },
+    /// put to start it (`at`) and must not be moved by anything until the end. Its body
+    /// began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]).
+    Rising { clip: Arc<BoundClip>, until: f32, at: Vec3, lift: f32 },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -294,7 +305,7 @@ fn show_knockouts(
                     commands.entity(e).remove::<(Dying, KnockedOut)>();
                 }
             }
-            Phase::Rising { clip, until, at } => {
+            Phase::Rising { clip, until, at, .. } => {
                 if now >= *until {
                     // How far anything moved it along the ground during the clip (0: it
                     // stayed put); its transform is in game space (z up).
@@ -380,38 +391,48 @@ fn lay_over(
         };
         let laid = at("Bip01 Pelvis").zip(at("Bip01 Head")).and_then(|pose| laid_over(ko.stood, world, pose, lay));
         let mut t = ko.stood;
+        let mut lift = 0.0;
         if let Some((there, angle, moved)) = laid {
             t = there;
             let id = fnv_sim::FormId(r.0);
             info!("knockout: {:08X} laid over its ragdoll: turned {:.0}°, moved {:.0} units", r.0, angle.to_degrees(), moved);
-            // The body may have fallen to another level while limp: it gets up
-            // on the ground under where it lies, not at the height it stood at
-            // (#5331: Calvert Mansion's last wave is knocked out above the hole
-            // in the ceiling for 3 seconds, to drop into the room; they stood
-            // up again in the ceiling). Its ragdoll has left the physics world
-            // by now, so the ray meets the floor. A body still on its way down
-            // when its time is up (pushed over a cliff, it can be hundreds of
-            // units above the slope) gets up at the ground under it too
-            // ([`GROUND_LOOK_DOWN`]).
+            // The body may lie higher or lower than where it stood when it fell: dragged
+            // or thrown along a slope, or fallen to another level (#5331: Calvert
+            // Mansion's last wave is knocked out above the hole in the ceiling for 3
+            // seconds, to drop into the room; they stood up again in the ceiling). It
+            // gets up on the ground under where it lies, and comes to stand on the ground
+            // under its feet ([`get_up_ground`]). Its ragdoll has left the physics world
+            // by now, so the rays meet the floor.
             let lying = nvf_play::space::to_game(lay.0);
-            let ground = phys.as_deref_mut().and_then(|p| p.ground_below(lying, GROUND_LOOK_UP, GROUND_LOOK_DOWN)).map(|h| h.point[2]);
+            let stood = t.translation.z;
+            let ground = phys.as_deref_mut().and_then(|p| get_up_ground(lying, [t.translation.x, t.translation.y], |at, down| p.standing_ground(at, down)));
+            let mut feet = t.translation.to_array();
             let mut elsewhere = false;
             match ground {
-                Some(z) if got_up_elsewhere(z, t.translation.z) => {
-                    info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, t.translation.z - z, z, t.translation.z);
-                    t.translation.z = z;
-                    elsewhere = true;
+                Some((under, stands)) => {
+                    elsewhere = got_up_elsewhere(under.drawn, stood);
+                    if elsewhere {
+                        info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, stood - under.drawn, under.drawn, stood);
+                    } else {
+                        info!("knockout: {:08X} gets up on the ground it lies on, z {:.0} (stood at z {:.0}, pelvis at z {:.0}, its feet come to z {:.0})", r.0, under.drawn, stood, lying[2], stands.drawn);
+                    }
+                    lift = under.drawn - stands.drawn;
+                    t.translation.z = under.drawn;
+                    feet[2] = stands.feet;
                 }
-                _ => info!("knockout: {:08X} gets up at the height it stood at, z {:.0} (pelvis at z {:.0}, ground under it {})", r.0, t.translation.z, lying[2], ground.map_or("not found".to_string(), |z| format!("at z {z:.0}"))),
+                None => info!("knockout: {:08X} gets up at the height it stood at, z {:.0} (pelvis at z {:.0}, no ground found under it)", r.0, stood, lying[2]),
             }
             // A resident is drawn where its walker is, or its physics character
             // when it has one: the walker comes along, and the character is made
             // again where it stands when it next walks.
             if let Some(res) = residents.as_deref_mut() {
-                res.put_walker(id, t.translation.to_array(), crate::nav::tr_heading(&t));
+                // Only a resident's height goes over to its feet's while it gets up.
+                if !res.put_walker(id, feet, crate::nav::tr_heading(&t)) {
+                    lift = 0.0;
+                }
                 // On another level the way it was on is gone: it takes up its
                 // package afresh from where it stands (#7421).
-                if elsewhere && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| res.got_up_elsewhere(&mut rt.game, id, t.translation.to_array(), crate::nav::tr_heading(&t))) {
+                if elsewhere && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| res.got_up_elsewhere(&mut rt.game, id, feet, crate::nav::tr_heading(&t))) {
                     info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
                 }
             }
@@ -422,13 +443,13 @@ fn lay_over(
         if let Ok(mut root) = transforms.get_mut(e) {
             *root = t;
         }
-        ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation };
+        ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation, lift };
     }
 }
 
-/// A body lying this far, or further, from the height it stood at gets up at the height
-/// of the ground under it, game units [engineering choice: well over what a pose on a
-/// slope or a step differs by, under a storey].
+/// A body lying this far, or further, from the height it stood at lies on another level,
+/// game units [engineering choice: well over what a pose on a slope or a step differs by,
+/// under a storey]: the way it was on is gone.
 const GOT_UP_ELSEWHERE: f32 = 48.0;
 
 /// How far above and below the lying pelvis the ground under a body getting up is looked
@@ -441,10 +462,38 @@ const GOT_UP_ELSEWHERE: f32 = 48.0;
 const GROUND_LOOK_UP: f32 = 8.0;
 const GROUND_LOOK_DOWN: f32 = 4096.0;
 
-/// Whether a body whose ground lies at `ground` gets up there rather than at the height
-/// it stood at, `stood`: when that is another level ([`GOT_UP_ELSEWHERE`]).
+/// The ground is followed from under the pelvis to where the actor comes to stand in
+/// pieces of at most this length, rising at most as much in each, game units [engineering
+/// choice: a slope of 45 degrees and a stair, and not the seat of a chair, which one look
+/// from high enough for the slope would take for the ground].
+const GROUND_PIECE: f32 = 12.0;
+
+/// Whether a body whose ground lies at `ground` lies on another level than the one it
+/// stood on at `stood` ([`GOT_UP_ELSEWHERE`]).
 fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
     (ground - stood).abs() >= GOT_UP_ELSEWHERE
+}
+
+/// The ground under a body whose pelvis lies at `pelvis` (game space), and the ground at
+/// `feet`, where the actor stands once it is up. `ground` finds the ground under a place
+/// within a distance. From the pelvis to the feet the ground is followed piece by piece
+/// ([`GROUND_PIECE`]): off the edge of a table it goes down to the floor; at a wall, or at
+/// a drop as deep as another level, it is not followed further and the feet come to the
+/// last ground there was. `None` with no ground under the pelvis.
+fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 3], f32) -> Option<StandingGround>) -> Option<(StandingGround, StandingGround)> {
+    let under = ground([pelvis[0], pelvis[1], pelvis[2] + GROUND_LOOK_UP], GROUND_LOOK_UP + GROUND_LOOK_DOWN)?;
+    let from = Vec2::new(pelvis[0], pelvis[1]);
+    let way = Vec2::from_array(feet) - from;
+    let pieces = (way.length() / GROUND_PIECE).ceil() as usize;
+    let mut stands = under;
+    for i in 1..=pieces {
+        let at = from + way * (i as f32 / pieces as f32);
+        match ground([at.x, at.y, stands.bare + GROUND_PIECE], GROUND_PIECE + GOT_UP_ELSEWHERE) {
+            Some(next) => stands = next,
+            None => break,
+        }
+    }
+    Some((under, stands))
 }
 
 fn report(mut exit: MessageReader<AppExit>, shows: Res<KnockoutShows>) {
@@ -459,12 +508,71 @@ mod got_up_tests {
     use super::*;
 
     #[test]
-    fn only_another_level_moves_the_height() {
+    fn only_another_level_is_elsewhere() {
         assert!(!got_up_elsewhere(100.0, 100.0));
         assert!(!got_up_elsewhere(80.0, 100.0));
         assert!(!got_up_elsewhere(130.0, 100.0));
         assert!(got_up_elsewhere(-150.0, 100.0));
         assert!(got_up_elsewhere(160.0, 100.0));
+    }
+
+    /// The first surface under a place among those `at` has there, as a ray down finds it.
+    fn look(at: impl Fn(f32) -> Vec<f32>) -> impl FnMut([f32; 3], f32) -> Option<StandingGround> {
+        move |p, down| {
+            let z = at(p[0]).into_iter().filter(|z| *z < p[2] && *z >= p[2] - down).fold(f32::NEG_INFINITY, f32::max);
+            z.is_finite().then_some(StandingGround { bare: z, feet: z + 3.5, drawn: z })
+        }
+    }
+
+    /// The heights of the ground under a body lying at x 0, its pelvis 9 units over
+    /// `lies`, and under its feet 60 units along x.
+    fn heights(lies: f32, at: impl Fn(f32) -> Vec<f32>) -> Option<(f32, f32)> {
+        get_up_ground([0.0, 0.0, lies + 9.0], [60.0, 0.0], look(at)).map(|(under, stands)| (under.drawn, stands.drawn))
+    }
+
+    /// However little the ground it lies on differs from where it stood, it gets up on it.
+    #[test]
+    fn it_gets_up_on_the_ground_it_lies_on() {
+        for (stood, lies) in [(4269.0, 4223.0), (4200.0, 4220.0), (4240.0, 4240.0), (8315.0, 7242.0)] {
+            assert_eq!(heights(lies, |_| vec![lies]), Some((lies, lies)), "stood at {stood}");
+        }
+        assert_eq!(heights(100.0, |_| Vec::new()), None, "no ground: it keeps its height");
+    }
+
+    /// On a slope its feet come to stand higher or lower than its body lay.
+    #[test]
+    fn its_feet_follow_a_slope() {
+        for slope in [0.5_f32, -0.5, 0.9, -0.9] {
+            let (under, stands) = heights(0.0, |x| vec![x * slope]).unwrap();
+            assert!(under == 0.0 && (stands - 60.0 * slope).abs() < 1e-3, "slope {slope}: {under} {stands}");
+        }
+    }
+
+    #[test]
+    fn furniture_and_ledges_are_not_the_ground() {
+        // Lying on a table, its feet over the edge: from the table down to the floor.
+        assert_eq!(heights(36.0, |x| if x < 20.0 { vec![36.0, 0.0] } else { vec![0.0] }), Some((36.0, 0.0)));
+        // Lying before a chair or a counter: not up onto it.
+        for top in [30.0, 78.0] {
+            assert_eq!(heights(0.0, |x| if x > 20.0 { vec![top, 0.0] } else { vec![0.0] }), Some((0.0, 0.0)));
+        }
+        // Lying at the edge of a cliff: its feet stay at the edge's height.
+        assert_eq!(heights(0.0, |x| if x > 20.0 { vec![-1000.0] } else { vec![0.0] }), Some((0.0, 0.0)));
+        // Still falling when its time is up: the ground far below.
+        assert_eq!(get_up_ground([0.0, 0.0, 600.0], [0.0, 0.0], look(|_| vec![0.0])).map(|g| g.0.drawn), Some(0.0));
+    }
+
+    /// Getting up it goes from the ground it lay on to the one it stands on, without a jump.
+    #[test]
+    fn the_height_goes_over_while_the_clip_plays() {
+        let clip = crate::ragdoll::tests::clip();
+        let length = clip.clip.length();
+        let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
+        let rising = ko(Phase::Rising { clip, until: 10.0 + length, at: Vec3::ZERO, lift: 20.0 });
+        assert_eq!((rising.lift(10.0), rising.lift(10.0 + length), rising.lift(11.0 + length)), (20.0, 0.0, 0.0));
+        let steps: Vec<f32> = (0..=60).map(|i| rising.lift(10.0 + length * i as f32 / 60.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.6), "{steps:?}");
+        assert_eq!(ko(Phase::Down).lift(10.0), 0.0);
     }
 }
 
