@@ -832,12 +832,20 @@ impl Plugin for CoopPlugin {
                         // settle on their own when the link goes, so they run always too.
                         checkpoint::guest_checkout,
                         checkpoint::guest_door,
+                        checkpoint::strips_in_step.run_if(coop_runs),
                     )
                         .chain(),
                     (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
+            )
+            .add_systems(
+                Update,
+                checkpoint::strip_opened
+                    .in_set(nvf_play::PlaySet::Ui)
+                    .after(nvf_play::menu::ContainerOpenSet::Requests)
+                    .before(nvf_play::menu::ContainerOpenSet::Build),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
@@ -881,7 +889,9 @@ impl Plugin for CoopPlugin {
             // `progress` always: it empties `nvf_play::coop_progress`'s outbox and keeps its
             // role current, in single player too. `codemod_sync::pump` always: it dispatches
             // the code mods' local events in single player too.
-            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events));
+            // After `replicate`: a frame that brings Dead Money's strip and the hand-outs behind
+            // it (a guest coming out of a loading screen) has to hold the gear first (`checkpoint`).
+            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(replication::replicate));
         add_story_offer(app);
         error_dialog::add(app);
     }
@@ -1223,6 +1233,7 @@ impl Coop {
                     // The host's place as its new run sends it, not the old run's.
                     self.host = None;
                     self.host_place = None;
+                    self.story.host_run = Default::default();
                     Some(trf("Reconnected to {host}: back in their game", &[("host", &host)]))
                 } else {
                     Some(tr("Reconnected to the host").into())
@@ -6377,6 +6388,7 @@ mod tests {
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
         g.scene.waiting = Some(((7, vec![1]), 0.0));
         g.repl.summon = Some((7, 0, [0.0; 3], 0.0));
+        g.story.host_run.hear_quest(7);
         let told = g.host_event(&Event::HostRestarting).expect("a note");
         assert!(g.scene.waiting.is_none() && g.repl.summon.is_none());
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
@@ -6386,6 +6398,7 @@ mod tests {
         assert!(back.contains("Reconnected to Courier"), "{back}");
         assert!(!g.host_lost && !g.host_restarting && g.trip_again);
         assert!(g.host_place.is_none() && g.host.is_none(), "the new run's place, not the old one's");
+        assert!(!g.story.host_run.heard(FormId(7)), "the new run's story too");
         assert_eq!(g.host_event(&Event::HostLost).as_deref(), Some("Lost the host: reconnecting"));
         assert_eq!(g.host_event(&Event::HostBack).as_deref(), Some("Reconnected to the host"));
     }

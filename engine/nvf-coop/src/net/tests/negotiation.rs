@@ -448,6 +448,40 @@ fn mixed_weapon_check_builds_join_and_omit_joining() {
 }
 
 #[test]
+fn a_mixed_link_keeps_the_bunker_trip_but_neither_half_of_a_strip() {
+    use crate::repl::{pack_effects, unpack_effects, Effect};
+    for host_has_checks in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if host_has_checks {
+            guest.offer.without(WEAPON_CHECK_FEATURE);
+        } else {
+            host.offer.without(WEAPON_CHECK_FEATURE);
+        }
+        let mut now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        let trip = Effect::Summon { interior: 4, world: 0, pos: [1.0; 3], yaw: 0.0 };
+        let strip = |back| Effect::Checkpoint { container: 5, code: -1, except: 0, back };
+        let item = pack_effects(&[strip(false), trip.clone(), strip(true)], crate::rel::ITEM_MAX).remove(0);
+        if host_has_checks {
+            assert!(host.send_reliable(Some(1), item));
+        } else {
+            // An old sender cannot be relied on to filter its own stream.
+            assert!(host.peers[0].rel.push(item));
+        }
+        let seen = settle(&mut [&mut host, &mut guest], &mut now, Duration::from_millis(10));
+        let heard: Vec<_> = seen[1].iter().filter_map(|e| match e {
+            Event::Reliable { item, .. } => unpack_effects(item),
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(heard, [trip]);
+    }
+}
+
+#[test]
 fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
     use crate::repl::{pack_effects, Effect};
     let hub = Hub::new();
@@ -469,6 +503,8 @@ fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
     let checks = [
         Effect::DoorCheck { container: 3, cell: 4 },
         Effect::Checkpoint { container: 3, code: 40, except: 0, back: false },
+        Effect::Checkpoint { container: 5, code: -1, except: 0, back: false },
+        Effect::Checkpoint { container: 5, code: -1, except: 0, back: true },
         Effect::Checkpoint { container: 3, code: -1, except: 0, back: true },
     ];
     let item = pack_effects(&checks, crate::rel::ITEM_MAX).remove(0);
