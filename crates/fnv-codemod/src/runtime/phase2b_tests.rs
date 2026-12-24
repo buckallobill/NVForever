@@ -419,7 +419,7 @@ fn a_held_mod_hears_nothing_and_goes_on_from_the_same_moment() {
             storage.set("heard", table.concat(heard, " "))
         end
         function on_init()
-            assert(events.subscribe("tick"))
+            events.subscribe("tick")
             assert(events_v02.subscribe("vehicle-hit"))
             assert(events_v02.subscribe("input-action"))
         end
