@@ -167,6 +167,8 @@ enum Fall {
 struct State {
     /// Its first fall, and for how long its middle has been level before or in it, seconds.
     fall: Fall,
+    /// It was thrown into this fall and scattered: braked all the way ([`PhysWorld::limp_flies`]).
+    thrown: bool,
     level: f32,
     /// How long the body has been quiet, seconds.
     quiet: f32,
@@ -492,7 +494,7 @@ impl PhysWorld {
                     }
                 }
             }
-            let falling = !hangs && limp.fall == Fall::Falling;
+            let falling = !hangs && limp.fall == Fall::Falling && !limp.thrown;
             let quiet = !falling && push.length() < QUIET_SPEED * k * mass;
             limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
             // It falls as the original's does.
@@ -582,8 +584,16 @@ impl PhysWorld {
     /// Actor `form_id`'s body starts to fall, whatever an earlier one of theirs did.
     pub(super) fn limp_falls(&mut self, form_id: u32) {
         if let Some(limp) = self.limp.states.get_mut(&form_id) {
-            (limp.fall, limp.level, limp.quiet) = (Fall::Before, 0.0, 0.0);
+            (limp.fall, limp.thrown, limp.level, limp.quiet) = (Fall::Before, false, 0.0, 0.0);
         }
+    }
+
+    /// Whether actor `form_id`'s limp body was thrown and scattered and has not landed since. Never without a feel that
+    /// scatters.
+    pub fn limp_flies(&self, form_id: u32) -> bool {
+        self.limp.of(form_id).is_some_and(|f| f.scatter > 0.0)
+            && self.ragdolls.get(&form_id).is_some_and(|r| !r.at_rest)
+            && self.limp.states.get(&form_id).is_some_and(|s| s.thrown && s.fall == Fall::Falling)
     }
 
     /// Scatter the limbs of a body that was just thrown (built moving, or struck by a blast), when that is asked for.
@@ -672,7 +682,7 @@ impl PhysWorld {
         }
         let state = self.limp.states.entry(form_id).or_default();
         // It flies as far whatever its joints do, and the swings must be braked before they reach the stops.
-        state.fall = Fall::Over;
+        (state.fall, state.thrown, state.level) = (Fall::Falling, true, 0.0);
         state.throws = state.throws.wrapping_add(1);
         state.thrown_at = Some(now);
         state.quiet = 0.0;
