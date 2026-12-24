@@ -158,6 +158,9 @@ pub struct Prompt {
     /// A second action on the action line, its key ("R)") and word: a cold campfire's
     /// "Light fire" (`crate::campfire`).
     pub second: Option<(String, String)>,
+    /// Code mods' actions, each on a line of its own under the action line, its key ("G)")
+    /// and word (`crate::vehicle_prompt::added_lines`).
+    pub lines: Vec<(String, String)>,
 }
 
 /// Under the name of an empty container or body [owner 2026-10-27].
@@ -198,12 +201,13 @@ impl Prompt {
     }
 
     /// With the second action of a cold campfire (`crate::campfire`): Activate's word is
-    /// "Craft" and Ready Item's "Light fire". Anything else is left as it is.
+    /// "Craft" and Ready Item's "Light fire". And with the lines a code mod's action word
+    /// carries ([`crate::vehicle_prompt::added_lines`]). Anything else is left as it is.
     pub(crate) fn with_second(mut self, t: &Targeted, campfires: Option<&crate::campfire::Campfires>, bindings: Option<&crate::bindings::Bindings>) -> Prompt {
         let pad = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller);
-        if let Some((verb, second)) = crate::vehicle_prompt::second_action(&self.action, pad) {
+        if let Some((verb, lines)) = crate::vehicle_prompt::added_lines(&self.action, pad) {
             self.action = verb;
-            self.second = Some(second);
+            self.lines = lines;
         }
         if let Some((action, second)) = crate::campfire::prompt_actions(campfires, t.form_id, bindings) {
             self.action = action.into();
@@ -250,7 +254,7 @@ impl Prompt {
         if grey {
             note = Some(fnv_util::words::tr(NOTHING_TO_REVIVE_WITH).into());
         }
-        Prompt { action, name, figures, crime: t.crime, key: String::new(), note, grey, second: None }
+        Prompt { action, name, figures, crime: t.crime, key: String::new(), note, grey, second: None, lines: Vec::new() }
     }
 }
 
@@ -309,7 +313,9 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = p.key_text().strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face()).filter(|_| !p.action.is_empty());
     let key = line(if glyph.is_some() { ")" } else { p.key_text() });
     let name = line(&p.name);
-    let name_base = ACTION_BASE + LINE_PITCH;
+    // The action's line and the mods' under it; the name follows the last [design].
+    let first_added = usize::from(!p.action.is_empty());
+    let name_base = ACTION_BASE + LINE_PITCH * (first_added + p.lines.len()).max(1) as f32;
     // The second action's key and word, when there is one (a cold campfire).
     // Its key gets a glyph the same way as the first [design, #1452].
     let face = |k: &str| k.strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face());
@@ -328,21 +334,34 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
         }
     };
     let key_x = action_x - KEY_GAP - key.width;
+    let added: Vec<(Line, Line)> = p.lines.iter().map(|(k, a)| (line(k), line(a))).collect();
+    // The added lines start where the action line does (its glyph, else its key); with no
+    // action their first is centred where the action would be [design].
+    let left = match (p.action.is_empty(), added.first()) {
+        (false, _) => key_x - if glyph.is_some() { GLYPH_GAP + font.size * GLYPH_SHARE } else { 0.0 },
+        (true, Some((k, a))) => ACTION_X - (k.width + KEY_GAP + a.width) / 2.0,
+        (true, None) => 0.0,
+    };
     // No action (an actor shown by name only, `Action::Name`): the name alone, on its
     // own line [hypothesis: the line stays where it is with an action].
-    let mut texts = if p.action.is_empty() {
-        vec![set(name.clone(), NAME_X - name.width / 2.0, name_base)]
-    } else {
-        let mut texts = vec![set(key.clone(), key_x, ACTION_BASE), set(action.clone(), action_x, ACTION_BASE)];
+    let mut texts = Vec::new();
+    if !p.action.is_empty() {
+        texts.push(set(key.clone(), key_x, ACTION_BASE));
+        texts.push(set(action.clone(), action_x, ACTION_BASE));
         if let Some((key2, action2)) = second {
             let key2_x = action_x + action.width + gap2;
             let action2_x = key2_x + key2.width + KEY_GAP;
             texts.push(set(key2, key2_x, ACTION_BASE));
             texts.push(set(action2, action2_x, ACTION_BASE));
         }
-        texts.push(set(name.clone(), NAME_X - name.width / 2.0, name_base));
-        texts
-    };
+    }
+    for (i, (k, a)) in added.into_iter().enumerate() {
+        let base = ACTION_BASE + LINE_PITCH * (first_added + i) as f32;
+        let word_x = left + k.width + KEY_GAP;
+        texts.push(set(k, left, base));
+        texts.push(set(a, word_x, base));
+    }
+    texts.push(set(name.clone(), NAME_X - name.width / 2.0, name_base));
     // The note on its own line under the name, centred as the name is [design].
     if let Some(note) = p.note.as_deref().map(line) {
         texts.push(set(note.clone(), NAME_X - note.width / 2.0, name_base + LINE_PITCH));
@@ -387,9 +406,12 @@ pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
     let span = |set: &Set| ink.span(font, &set.line).map_or((set.x, set.x + set.line.width), |(a, b)| (set.x + a, set.x + b));
     // The texts in `layout`'s order: the key's row, the name, the note, the four figures.
     let (row, named, figures) = text_groups(p, l.divider.is_some());
+    // The first line sets the shift, so the action stands where it does without added
+    // lines, and those keep its left edge.
+    let head = if p.action.is_empty() { row.min(2) } else { 2 + 2 * usize::from(p.second.is_some()) };
     let on_row: Vec<usize> = (0..row).chain(figures..l.texts.len()).collect();
     let glyphs = [l.glyph.as_ref(), l.glyph2.as_ref()].into_iter().flatten().map(|(_, at, side)| (at.x, at.x + side));
-    if let Some((lo, hi)) = on_row.iter().map(|&i| span(&l.texts[i])).chain(glyphs).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+    if let Some((lo, hi)) = on_row.iter().filter(|&&i| i < head || i >= figures).map(|&i| span(&l.texts[i])).chain(glyphs).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
         let dx = MIDDLE - (lo + hi) / 2.0;
         for &i in &on_row {
             l.texts[i].x += dx;
@@ -410,10 +432,10 @@ pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
     l
 }
 
-/// Where [`layout`]'s texts end: the key's row (`0..row`), the name and note
+/// Where [`layout`]'s texts end: the key's rows (`0..row`), the name and note
 /// (`row..named`), the figures (`named..figures`).
 fn text_groups(p: &Prompt, figures: bool) -> (usize, usize, usize) {
-    let row = if p.action.is_empty() { 0 } else { 2 + 2 * usize::from(p.second.is_some()) };
+    let row = if p.action.is_empty() { 0 } else { 2 + 2 * usize::from(p.second.is_some()) } + 2 * p.lines.len();
     let named = row + 1 + usize::from(p.note.is_some());
     (row, named, named + if figures { 4 } else { 0 })
 }
@@ -1097,6 +1119,9 @@ fn draw(
                 Some((key, second)) => info!("reticle: prompt \"{}\" and \"{key} {second}\" on \"{}\"", p.action, p.name),
                 None => info!("reticle: prompt \"{}\" on \"{}\"", p.action, p.name),
             }
+            for (key, word) in &p.lines {
+                info!("reticle: prompt line \"{key} {word}\" on \"{}\"", p.name);
+            }
         }
         *shown = want;
     }
@@ -1213,7 +1238,7 @@ mod tests {
     }
 
     fn prompt(action: &str, name: &str, figures: Option<[&str; 2]>) -> Prompt {
-        Prompt { action: action.into(), name: name.into(), figures: figures.map(|f| f.map(String::from)), crime: false, key: String::new(), note: None, grey: false, second: None }
+        Prompt { action: action.into(), name: name.into(), figures: figures.map(|f| f.map(String::from)), crime: false, key: String::new(), note: None, grey: false, second: None, lines: Vec::new() }
     }
 
     #[test]
@@ -1250,6 +1275,31 @@ mod tests {
         assert!(((l.texts[0].x + action2.x + action2.line.width) / 2.0 - ACTION_X).abs() < 0.01);
         // Without a second action the line is as before.
         assert_eq!(one.texts.len(), 3);
+    }
+
+    #[test]
+    fn a_mods_lines_stand_under_the_action_at_its_left_edge() {
+        let one = layout(&prompt("Ride", "Shedwin", None), &font());
+        let two = Prompt { lines: vec![("G)".into(), "Actions".into())], ..prompt("Ride", "Shedwin", None) };
+        let l = layout(&two, &font());
+        let [key, action, key2, word, name] = &l.texts[..] else { panic!("{:?}", l.texts) };
+        // The action line as it was; the added line under it at the same left edge.
+        assert_eq!((key, action), (&one.texts[0], &one.texts[1]));
+        assert_eq!((key2.x, key2.base, word.base), (key.x, ACTION_BASE + LINE_PITCH, ACTION_BASE + LINE_PITCH));
+        assert_eq!(key2.x + key2.line.width, word.x - KEY_GAP);
+        // The name one line lower, across as before.
+        assert_eq!((name.x, name.base), (one.texts[2].x, one.texts[2].base + LINE_PITCH));
+        // With no action the added line takes the action's line, centred, the name under it.
+        let alone = Prompt { lines: vec![("G)".into(), "Actions".into())], ..prompt("", "Shedwin", None) };
+        let l = layout(&alone, &font());
+        let [key, word, name] = &l.texts[..] else { panic!("{:?}", l.texts) };
+        assert_eq!((key.base, name.base), (ACTION_BASE, ACTION_BASE + LINE_PITCH));
+        assert!(((key.x + word.x + word.line.width) / 2.0 - ACTION_X).abs() < 0.01);
+        // A PlayStation glyph before the action's key is the block's left edge.
+        let ps = Prompt { key: "Cross)".into(), ..two };
+        let l = layout(&ps, &font());
+        let (_, corner, _) = l.glyph.expect("a glyph");
+        assert!((l.texts[2].x - corner.x).abs() < 0.01);
     }
 
     #[test]

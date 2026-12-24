@@ -155,6 +155,31 @@ A mod camera that stands for the player's own eye (a layer with a position and `
 takes the first-person sights with it: as the gun comes up, the arms move to that camera, so the
 sights lie on the middle of the picture. The hip hold stays where the body has it.
 
+## Added lines on the game's prompt
+
+A mod's own actions can stand in the prompt the game draws under the crosshair, in its font,
+size, colour and place:
+
+```
+E) Ride
+G) Actions
+Shedwin
+```
+
+No new call: the action word the mod already gives carries them, split by U+2063
+(`"\u{2063}"`, M below), three parts for each line: word, keyboard or mouse key, controller
+button. The engine shows the key of the device in use and adds the ")".
+
+- A vehicle (`vehicles.set_use_prompt`, label of 1..=160 bytes):
+  `verb M name M word M key M pad_key`. An empty name keeps the vehicle's own. A ride mesh
+  takes no name part: `verb M word M key M pad_key`.
+- An interactable or activator prompt (`world_builder.register_interactable`, `action` of up to
+  96 bytes): `verb M word M key M pad_key`.
+
+The lines appear and go with the prompt and stay under "E)" at its left edge. With an empty
+verb they show alone, the first one where "E)" would be. The mod still reads its own key and
+does the action. Engines without this draw the first added action on the "E)" line.
+
 ## The player's HUD colour (`crosshair`, `ui.overlay`)
 
 `crosshair.hud-color()`, in Luau `hud_overlay.color()`, gives `{ r, g, b }`, 0 to 1 each: the

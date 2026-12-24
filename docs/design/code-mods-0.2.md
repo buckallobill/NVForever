@@ -549,7 +549,8 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
 - **Use prompt:** [documented] `vehicles.set_use_prompt(handle, prompt)` (`vehicles.control`)
   sets what the `[E]` prompt offers on one of the mod's vehicles: `"default"` (the nearest free
   seat or the trunk, as before), `"none"` (no prompt: a loose part or prop that only needs a
-  seat to be defined) or `{ label = text }` (1..=64 bytes in place of the seat or trunk verb).
+  seat to be defined) or `{ label = text }` (1..=160 bytes in place of the seat or trunk verb;
+  it may add lines of the mod's own, see api-0.4.md, "Added lines on the game's prompt").
   The prompt only labels; the mod still decides what E does
   (engine/nvf-play/src/vehicle_prompt.rs). `define-vehicle` also takes `seats = {}` for a body
   nobody rides; with no seats and no trunk it offers no prompt either.
