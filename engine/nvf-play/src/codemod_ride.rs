@@ -1353,6 +1353,7 @@ impl CrashCamera {
         }
         // The arm can slip under sloped ground: keep the lens above what lies under it.
         let mut lift = 0.0;
+        let mut floor = f32::NEG_INFINITY;
         if let Some(hit) = phys.world.queries_no_hitvol().ray(
             (eye + Vec3::Z * CRASH_CAM_GROUND_PROBE).to_array(),
             [0.0, 0.0, -1.0],
@@ -1361,8 +1362,9 @@ impl CrashCamera {
         ) {
             let need = hit.point[2] + CRASH_CAM_RADIUS + CRASH_CAM_GROUND_CLEARANCE - eye.z;
             // A big rise means the ray met a roof or bridge deck above, not the ground.
-            if need > 0.0 && need <= CRASH_CAM_MAX_GROUND_LIFT {
-                lift = need;
+            if need <= CRASH_CAM_MAX_GROUND_LIFT {
+                lift = need.max(0.0);
+                floor = hit.point[2] + CRASH_CAM_RADIUS;
             }
         }
         if inside {
@@ -1370,6 +1372,8 @@ impl CrashCamera {
         }
         let rising = lift > view.ground.at;
         eye.z += view.ground.toward(lift, if rising { 0.05 } else { 0.3 }, dt);
+        // The lift trails ground that rises fast: the lens itself never goes in.
+        eye.z = eye.z.max(floor);
         let eye_bevy = space::to_bevy(eye.to_array());
         let look = space::to_bevy((pivot - Vec3::Z * CRASH_CAM_PIVOT_UP).to_array()) - eye_bevy;
         if look.length_squared() > 1e-2 {
@@ -10684,6 +10688,66 @@ mod tests {
                 cam.update(&mut phys, pelvis, &[car], 0.016, &mut view);
                 let eye = Vec3::from_array(space::to_game(view.translation));
                 assert!(!car.holds(eye, 0.0), "inside the car at {eye:?} for a rider at {pelvis:?}");
+            }
+        }
+    }
+
+    /// A rider thrown fast over a crest and down a steep slope: the camera trails over the crest, where the ground
+    /// comes up at it faster than the lift, and still never goes in.
+    #[test]
+    fn crash_camera_never_goes_into_the_ground_behind_a_crest() {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        let (half_len, half_z) = (2500.0, 20.0);
+        let slab = CollisionObject {
+            node: None,
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Static,
+            layer: fnv_phys::layers::STATIC,
+            mass: 10.0,
+            friction: 0.5,
+            restitution: 0.0,
+            shape: Shape::Box { half_extents: [half_len, 600.0, half_z] }.into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        for (deg, speed) in [(35.0_f32, 700.0), (40.0, 1200.0), (50.0, 2000.0)] {
+            // Level ground up to x = 0, and the slope down from there.
+            let (sn, cs) = (-deg).to_radians().sin_cos();
+            let mut phys = PhysState::default();
+            for (form_id, position, rotation) in [
+                (901, [-half_len, 0.0, -half_z], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+                (
+                    902,
+                    [half_len * cs + half_z * sn, 0.0, half_len * sn - half_z * cs],
+                    [cs, 0.0, -sn, 0.0, 1.0, 0.0, sn, 0.0, cs],
+                ),
+            ] {
+                let pose = fnv_phys::RefPose { form_id, position, rotation, scale: 1.0 };
+                assert_eq!(phys.world.add_ref(&pose, std::slice::from_ref(&slab)).colliders, 1);
+            }
+            let ground = |x: f32| x.max(0.0) * sn / cs;
+            let crash = RideCrash {
+                pose: RidePose::default(),
+                root: Entity::PLACEHOLDER,
+                pivot: [0.0; 3],
+                angvel: [0.0; 3],
+                chassis: None,
+                push_dir: [1.0, 0.0, 0.0],
+                throw_dir: [1.0, 0.0],
+            };
+            for dt in [0.007_f32, 0.016, 0.033] {
+                let mut cam = CrashCamera::new(&crash);
+                let mut view = Transform::from_translation(space::to_bevy([-280.0, 0.0, 120.0]));
+                for i in 1..=(1.5 / dt) as usize {
+                    let x = speed * dt * i as f32;
+                    cam.update(&mut phys, [x, 0.0, ground(x) + 15.0], &[], dt, &mut view);
+                    let eye = Vec3::from_array(space::to_game(view.translation));
+                    let over = eye.z - ground(eye.x);
+                    assert!(over > CRASH_CAM_RADIUS - 0.5, "{deg} deg, {speed}, {dt}: {over} over the ground at {i}");
+                }
             }
         }
     }
