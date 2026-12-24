@@ -109,6 +109,7 @@ fn snapshot(rows: Vec<RowShown>, ysi_icons: bool) -> Snapshot {
         take_all: false,
         take_all_hint: String::new(),
         note: None,
+        refusal: false,
         ysi_icons,
     }
 }

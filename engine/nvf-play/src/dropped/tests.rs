@@ -429,6 +429,33 @@ fn a_created_marker_or_explosion_draws_nothing_and_items_their_models() {
     assert!(model_path(&play, FormId(NOTHING), 0).is_none());
 }
 
+/// A weapon a code mod defined lies on the ground as the one it was cloned from, or as its
+/// own model; without either it draws nothing, as before.
+#[test]
+fn a_code_mods_weapon_lies_on_the_ground_as_its_look_says() {
+    use crate::script_draw::tests::{play_over, record, sub, top};
+    use fnv_sim::forms::RuntimeLook;
+    const RIFLE: u32 = 0x130;
+    let string = |sig: &[u8; 4], s: &str| sub(sig, [s.as_bytes(), &[0]].concat());
+    let play = play_over(&[top(b"WEAP", &record(b"WEAP", 0, RIFLE, &[string(b"MODL", "Weapons\\Rifle.NIF"), string(b"MWD2", "Weapons\\RifleScope.NIF")]))]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let id = FormId(0xFE7F_8000);
+    let path = |mods: u8| created_model_path(&play, &sim.world, id, None, mods);
+    assert_eq!(path(0), None);
+    let before = sim.forms.runtime_look_gen();
+    sim.forms.set_runtime_look(id, Some(RuntimeLook { source: Some(FormId(RIFLE)), model: None }));
+    assert_ne!(sim.forms.runtime_look_gen(), before, "what lies there is drawn again");
+    assert_eq!(path(0).as_deref(), Some(r"meshes\weapons\rifle.nif"));
+    assert_eq!(path(2).as_deref(), Some(r"meshes\weapons\riflescope.nif"));
+    assert!(created_draws_model(&play, &sim.world, id, None, 0));
+    let own = r"meshes\codemod\provided\a.nif";
+    sim.forms.set_runtime_look(id, Some(RuntimeLook { source: Some(FormId(RIFLE)), model: Some(own.into()) }));
+    assert_eq!((path(0).as_deref(), path(2).as_deref()), (Some(own), Some(own)));
+    assert!(created_draws_model(&play, &sim.world, id, None, 2));
+    sim.forms.set_runtime_look(id, None);
+    assert_eq!(path(0), None);
+}
+
 /// Drawing and add_created's collision path share created_model_path. These
 /// metadata fixtures do not claim to load a NIF or create a collision body.
 #[test]
@@ -513,7 +540,7 @@ fn a_clone_placed_again_after_a_model_change_draws_each_placement_s_own_model() 
 
 #[test]
 fn pending_spawn_keeps_dropped_sync_cache_open_until_model_loads() {
-    let key_before_spawn = DroppedSyncKey { epoch: 1, non_actor_gen: 7, cell_count: 1, cell_sig: 0x1234, drawn_len: 0 };
+    let key_before_spawn = DroppedSyncKey { epoch: 1, non_actor_gen: 7, cell_count: 1, cell_sig: 0x1234, drawn_len: 0, look_gen: 0 };
     // Model still loading or missing during spawn: cache must stay None so the next frame retries.
     let last_sync = next_sync_key(true, key_before_spawn);
     assert_eq!(last_sync, None);

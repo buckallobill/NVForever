@@ -46,6 +46,7 @@ use super::menus::{SizesWritten, Tiled};
 use crate::menu::look;
 use crate::menu::model::{MenuModel, Mode, Side};
 use crate::pipboy::items::Info;
+use fnv_ui::expr::{Arg, Op, OpKind};
 use fnv_ui::{Ui, Value};
 
 pub use super::item_menu::{MenuTiles as ContainerTiles, MenuTile as ContainerTile, TileWheelTitle,
@@ -56,6 +57,10 @@ pub const CONTAINER_MENU: &str = "ContainerMenu";
 
 const BACKGROUND: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Background";
 const SUBTITLE: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Subtitle";
+/// How far a refusal's line stands above the file's place for the line under the menu, in the
+/// layout's units: on the window's backing below the figures, where it reads on bright ground
+/// too [design].
+const REFUSAL_RISE: f64 = 62.0;
 const WEIGHT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_CapsLabel";
 const ARROW: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ArrowIcon";
 const ICON: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemIcon";
@@ -167,6 +172,7 @@ impl Snapshot {
             icon: selected.and_then(|r| r.icon.clone()),
             take_all: !m.list(Side::Container).rows.is_empty(),
             take_all_hint,
+            refusal: m.refusal.is_some() && note == m.refusal,
             note,
             ysi_icons: m.ysi_icons,
         }
@@ -188,9 +194,35 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     super::item_card::write(ui, CARD, s.card.as_ref());
     // The file's own one blank without a note [documented].
     set(ui, SUBTITLE, "string", Value::Str(s.note.clone().unwrap_or_else(|| " ".into())));
+    place_note(ui, s.refusal, st);
     set(ui, TAKE_ALL, "target", on(s.take_all));
     set(ui, TAKE_ALL, "_PCButtonText", Value::Str(s.take_all_hint.clone()));
     set(ui, BACKGROUND, "alpha", Value::Num(BACKGROUND_ALPHA));
+}
+
+/// Raise the line under the menu into the window for a refusal, and put it back after. The file
+/// works its `y` out from the line's height [documented: container_menu.xml `CM_Subtitle`], so a
+/// plain number there lasts only until the words change it: the rise goes on the end of the file's
+/// own sum.
+fn place_note(ui: &mut Ui, refusal: bool, st: &mut ContainerTiles) {
+    let (Some(menu), Some(tile)) = (ui.menu(CONTAINER_MENU), ui.find_tile(SUBTITLE)) else { return };
+    if refusal == (st.note_moved == Some(menu)) {
+        return;
+    }
+    let rise = Op { kind: OpKind::Sub, arg: Arg::Const(Value::Num(REFUSAL_RISE)) };
+    let of = ui.tile(tile);
+    let y = of.trait_index("y").map(|i| &of.traits[i]);
+    let mut ops = y.and_then(|y| y.expr.clone()).unwrap_or_else(|| {
+        let plain = y.map_or(Value::Num(0.0), |y| y.value.clone());
+        vec![Op { kind: OpKind::Copy, arg: Arg::Const(plain) }]
+    });
+    if refusal {
+        ops.push(rise);
+    } else if ops.last() == Some(&rise) {
+        ops.pop();
+    }
+    ui.set_trait_expr(tile, "y", ops);
+    st.note_moved = refusal.then_some(menu);
 }
 
 /// [design] Use the shared measuring, row placement and scrolling path.
@@ -324,6 +356,7 @@ mod tests {
             take_all: !right.is_empty(),
             take_all_hint: "[R]".into(),
             note: None,
+            refusal: false,
             ysi_icons: true,
         }
     }
@@ -370,6 +403,36 @@ mod tests {
 
     fn refs(v: &[(u32, String)]) -> Vec<(u32, &str)> {
         v.iter().map(|(i, s)| (*i, s.as_str())).collect()
+    }
+
+    /// A refusal stands in the window; any other line, and the same menu after it, where the
+    /// file has it. The file's sum for `y` reads the line's height, which its words change.
+    #[test]
+    fn a_refusal_stands_in_the_window() {
+        let line = r#"<rect name="CM_Subtitle"><string> </string>
+            <height><copy src="child(button_text)" trait="height"/><add>20</add></height>
+            <y><copy src="me()" trait="height"/><div>2</div><add>800</add></y>
+            <text name="button_text"><string><copy src="parent()" trait="string"/></string></text></rect>"#;
+        let mut ui = menu_changed(|xml| xml.replace(r#"<rect name="CM_Subtitle"/>"#, line));
+        let mut st = ContainerTiles::default();
+        let mut s = snapshot(&[(1, "9mm Pistol")], &[], Side::Player, 0);
+        // The line's place without what its height adds, a few frames on.
+        let mut place = |note: Option<&str>, refusal: bool| {
+            (s.note, s.refusal) = (note.map(str::to_owned), refusal);
+            for _ in 0..3 {
+                frame(&mut ui, &s, &mut st);
+                ui.update();
+            }
+            let height = at(&ui, &format!("{SUBTITLE}/height"));
+            assert_eq!(height, 20.0 + 30.0 * note.map_or(1, |n| n.split('|').count()) as f64);
+            at(&ui, &format!("{SUBTITLE}/y")) - height / 2.0
+        };
+        assert_eq!(place(Some("It comes back empty."), false), 800.0);
+        assert_eq!(place(Some("Not|in here."), true), 800.0 - REFUSAL_RISE);
+        // Refused again with another line: no higher.
+        assert_eq!(place(Some("One is enough."), true), 800.0 - REFUSAL_RISE);
+        assert_eq!(place(None, false), 800.0);
+        assert_eq!(place(Some("Not in here."), true), 800.0 - REFUSAL_RISE);
     }
 
     #[test]

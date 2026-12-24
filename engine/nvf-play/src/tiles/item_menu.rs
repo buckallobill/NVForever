@@ -89,6 +89,8 @@ pub struct Snapshot {
     /// The container adapter's Take All hint.
     pub take_all_hint: String,
     pub note: Option<String>,
+    /// `note` is a container rule's refusal, which stands in the window itself.
+    pub refusal: bool,
     /// Whether `apply_row_icon` should instantiate `ySIImage` row tiles (`yUI.ini`
     /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`) [design:
     /// `docs/spec-notes/yui-ini.md`].
@@ -146,6 +148,8 @@ pub struct MenuTiles {
     views: [ListView<RowKey>; 2],
     shown: Option<Snapshot>,
     written_in: Option<TileId>,
+    /// The menu whose line under it stands in the window for a refusal.
+    pub(super) note_moved: Option<TileId>,
     pub sizes: SizesWritten,
     text_scale:f32,
     /// A press on a marker, held.
@@ -205,7 +209,7 @@ impl MenuTiles {
 
     pub fn new(paths: &'static Paths) -> Self {
         Self { paths, menu: None, rows: Default::default(), windows: Default::default(), virtualize: false, row_offsets: Default::default(), failed_measurements: Default::default(), last_key_focus: None, views: Default::default(), shown: None,
-            written_in: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2],
+            written_in: None, note_moved: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2],
             written_rows: [(false, Vec::new()), (false, Vec::new())], written_titles: [None, None],
             written_filtered: [None, None], warned: false }
     }
@@ -864,6 +868,7 @@ mod tests {
             take_all: false,
             take_all_hint: String::new(),
             note: None,
+            refusal: false,
             ysi_icons: false,
         };
         model.lists[side as usize].rows = (1..=64).map(|id| RowShown {
