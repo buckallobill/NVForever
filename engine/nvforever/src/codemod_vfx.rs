@@ -1050,7 +1050,7 @@ pub fn drive_vfx(
                             let tex = state.particle_tex.get_or_insert_with(|| {
                                 images.add(crate::codemod_weather::soft_radial_puff_image())
                             }).clone();
-                            state.dust.emit(&mut commands, mats, (mesh, tex), &spec, motion, origin, &mut rng);
+                            state.dust.emit(&mut commands, mats, (mesh, tex), (&spec, motion), origin, &mut rng);
                             state.particles_emitted = state.particles_emitted.wrapping_add(count as u32);
                         }
                     }

@@ -149,8 +149,7 @@ impl Pool {
         commands: &mut Commands,
         materials: &mut Assets<CodemodPbrMaterial>,
         assets: (Handle<Mesh>, Handle<Image>),
-        spec: &ParticleEmitterSpec,
-        motion: Option<PuffMotion>,
+        (spec, motion): (&ParticleEmitterSpec, Option<PuffMotion>),
         origin: Vec3,
         rng: &mut u64,
     ) {
