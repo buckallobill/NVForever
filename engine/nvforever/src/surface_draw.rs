@@ -4,9 +4,10 @@
 //! The state is `nvf_play::surface`'s. Here a part with a look gets a second material beside its
 //! own ([`material::SurfaceMaterial`]) which the render world takes instead ([`prefer_looks`]).
 //! Its own stays on it untouched: whatever else changes that one (paint, lamps, a mod's effects)
-//! goes on as before and the look follows, and when the look goes the part is as it was. A model
-//! without a state is never visited, and until a mod makes one nothing here runs but [`early`],
-//! which has a new model's shaders compiled before it is looked at.
+//! goes on as before and the look follows, and when the look goes the part is as it was. While a
+//! look's shader is still to be compiled the part goes on being drawn as it was ([`Waiting`]). A
+//! model without a state is never visited, and until a mod makes one nothing here runs but
+//! [`early`], which has a new model's shaders compiled before it is looked at.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -16,6 +17,7 @@ use bevy::asset::embedded_asset;
 use bevy::camera::visibility::{NoFrustumCulling, VisibilityRange};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
+use bevy::mesh::morph::MeshMorphWeights;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::pbr::{late_sweep_material_instances, MaterialExtractionSystems, MeshPipelineViewLayouts, RenderMaterialInstance, RenderMaterialInstances};
 use bevy::prelude::*;
@@ -34,6 +36,7 @@ use crate::codemod_gltf::{is_dynamic_lens_material, CodeModAssetBudget, GltfMate
 use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial, CodemodPbrUniform};
 use crate::codemod_vehicles::CodemodVehiclesRenderState;
 use crate::codemod_vfx::CodemodVfxState;
+use crate::pipeline_gate::PipelineGate;
 use crate::sun_visibility::{fullest_view_key, view_counts, StageCounts};
 use crate::vehicle_paint::VehicleOwnerMod;
 
@@ -64,6 +67,9 @@ const MARK_RANGE_BY_SIZE: f32 = 580.0;
 const MARKS_DRAWN: usize = 400;
 /// The longest a new model's parts wait unseen for their pictures, in seconds [design].
 const HOLD: f32 = 1.0;
+/// The longest a part keeps what it had while its new look's shader is compiled, in seconds
+/// [design: 0.8 s observed 2026-12-24].
+const COMPILING: f32 = 3.0;
 /// The longest a change of a look's numbers takes to show, in seconds: a guest hears of one five
 /// times a second.
 const EASE: f32 = 0.2;
@@ -178,6 +184,27 @@ struct Ease {
     over: f32,
 }
 
+/// A part whose new look needs another shader. Put on at once, the look would show as a flat shape
+/// until that is compiled [observed 2026-12-24, a horse's blanket and bags for 0.7 s], and nothing
+/// is compiled that is not drawn. So a twin of the part is drawn with it in the same place: what
+/// the twin cannot draw yet, the part still does.
+struct Waiting {
+    entity: Entity,
+    twin: Entity,
+    material: Handle<SurfaceMaterial>,
+    since: f32,
+    /// The render frame then.
+    frame: u32,
+}
+
+impl Waiting {
+    /// Whether the twin's shaders are compiled, or have taken too long.
+    fn over(&self, gate: &PipelineGate, now: f32) -> bool {
+        let asked = gate.frames().wrapping_sub(self.frame) >= early::FRAMES && gate.pending_uploads() == 0;
+        now - self.since >= COMPILING || (asked && gate.busy() == 0)
+    }
+}
+
 /// A painted mark is drawn with all of its part's material, so it changes when that does.
 struct Inked {
     part: Entity,
@@ -205,6 +232,7 @@ struct Object {
     values_at: Option<f32>,
     marks_due: bool,
     dressed: Vec<Dressed>,
+    waiting: Vec<Waiting>,
     wipe: Option<Handle<Image>>,
     marks: Vec<Entity>,
     /// Those of them that are painted.
@@ -218,7 +246,7 @@ struct Object {
 
 impl Object {
     fn new(state: Arc<SurfaceState>) -> Self {
-        Self { state, root: None, look_due: true, values_due: false, values_at: None, marks_due: true, dressed: Vec::new(), wipe: None, marks: Vec::new(), inked: Vec::new(), marked: Vec::new(), held: None }
+        Self { state, root: None, look_due: true, values_due: false, values_at: None, marks_due: true, dressed: Vec::new(), waiting: Vec::new(), wipe: None, marks: Vec::new(), inked: Vec::new(), marked: Vec::new(), held: None }
     }
 
     fn local_wipe(&self) -> bool {
@@ -316,6 +344,7 @@ struct Stores<'w, 's> {
     places: Query<'w, 's, &'static GlobalTransform>,
     transforms: Query<'w, 's, &'static Transform>,
     shown: Query<'w, 's, &'static Visibility>,
+    morphs: Query<'w, 's, (), With<MeshMorphWeights>>,
     standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
     pbr_events: MessageReader<'w, 's, AssetEvent<CodemodPbrMaterial>>,
 }
@@ -447,6 +476,7 @@ struct Frame<'w> {
     cache: Option<Res<'w, CodemodAssetCache>>,
     room: Res<'w, Room>,
     time: Res<'w, Time<Real>>,
+    gate: Option<Res<'w, PipelineGate>>,
 }
 
 fn sync(
@@ -457,7 +487,7 @@ fn sync(
     mut stores: Stores,
 ) {
     let draw = &mut *draw;
-    let Frame { bridge, files: Some(files), game, cache: Some(cache), room, time } = frame else { return };
+    let Frame { bridge, files: Some(files), game, cache: Some(cache), room, time, gate } = frame else { return };
     let now = time.elapsed_secs();
     if room.get() == 0 {
         room.set(Room::ASKED);
@@ -532,7 +562,7 @@ fn sync(
         object.look_due |= object.dressed.iter().any(|d| touched.contains(&d.own) || stores.own(d.entity) != Some(d.own));
         let mut repaint = object.look_due || object.inked.iter().any(|i| touched.contains(&i.own) || stores.own(i.part) != Some(i.own));
         if object.look_due {
-            object.look_due = !dress(object, models.parts(root), &blank, &mut shelf, &mut commands, &mut stores);
+            object.look_due = !dress(object, models.parts(root), &blank, &mut shelf, gate.as_deref(), &mut commands, &mut stores);
             object.values_due = false;
         } else {
             for part in &object.dressed {
@@ -671,6 +701,9 @@ fn clear(commands: &mut Commands, stores: &mut Stores, object: Object) {
     for part in object.dressed {
         stores.undress(commands, part.entity);
     }
+    for waiting in object.waiting {
+        commands.entity(waiting.twin).try_despawn();
+    }
     for entity in object.marks {
         commands.entity(entity).try_despawn();
     }
@@ -681,8 +714,31 @@ fn other_shader(a: &SurfaceMaterial, b: &SurfaceMaterial) -> bool {
     a.base.alpha_mode != b.base.alpha_mode || a.bind_group_data() != b.bind_group_data()
 }
 
+/// Wait for the shader of a part's new look, with `had` what waits for it already. `None` when it
+/// can be put on.
+fn wait(had: Option<Waiting>, entity: Entity, material: &SurfaceMaterial, gate: &PipelineGate, now: f32, commands: &mut Commands, stores: &mut Stores) -> Option<Waiting> {
+    if let Some(had) = had {
+        let same = stores.looks.get(&had.material).is_some_and(|drawn| !other_shader(drawn, material));
+        if same && !had.over(gate, now) {
+            return Some(had);
+        }
+        commands.entity(had.twin).try_despawn();
+        if same {
+            return None;
+        }
+    }
+    let (_, mesh, _, _, _, skin) = stores.parts.get(entity).ok()?;
+    let (mesh, skin) = (mesh.clone(), skin.cloned());
+    let material = stores.looks.add(material.clone());
+    let mut twin = commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Inherited, NoFrustumCulling, ChildOf(entity)));
+    if let Some(skin) = skin {
+        twin.insert(skin);
+    }
+    Some(Waiting { entity, twin: twin.id(), material, since: now, frame: gate.frames() })
+}
+
 /// Put the state's looks on the model's parts. False while something is still on its way.
-fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: &mut Shelf, commands: &mut Commands, stores: &mut Stores) -> bool {
+fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: &mut Shelf, gate: Option<&PipelineGate>, commands: &mut Commands, stores: &mut Stores) -> bool {
     let mut done = !parts.is_empty();
     let state = object.state.clone();
     let grid = state.wipe.as_ref();
@@ -699,6 +755,7 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
         }
     });
     let mut before = std::mem::take(&mut object.dressed);
+    let mut waited = std::mem::take(&mut object.waiting);
     for entity in parts {
         let Ok((rest, _, Some(name), _, _, _)) = stores.parts.get(entity) else { continue };
         let Some(look) = state.materials.get(&name.0).filter(|_| !is_dynamic_lens_material(Some(&name.0))) else { continue };
@@ -732,6 +789,19 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
                 tile_normals: pictures.tile_normals,
             },
         };
+        let other = had.as_ref().is_none_or(|had| stores.looks.get(&had.material).is_some_and(|old| other_shader(old, &material)));
+        // Not a model that is still unseen, nor what would be seen twice through itself. A twin
+        // of a part with morph targets would not follow them.
+        let solid = matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
+        if let Some(gate) = gate.filter(|_| other && solid && object.held.is_none() && !stores.morphs.contains(entity)) {
+            let on = waited.iter().position(|w| w.entity == entity).map(|i| waited.swap_remove(i));
+            if let Some(waiting) = wait(on, entity, &material, gate, shelf.now, commands, stores) {
+                object.waiting.push(waiting);
+                object.dressed.extend(had);
+                done = false;
+                continue;
+            }
+        }
         let handle = match had {
             Some(had) => {
                 // The same handle, so nothing else tells that it needs another pipeline.
@@ -753,6 +823,9 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
     }
     for part in before {
         stores.undress(commands, part.entity);
+    }
+    for waiting in waited {
+        commands.entity(waiting.twin).try_despawn();
     }
     done
 }
@@ -977,6 +1050,46 @@ mod tests {
             assert!(std::time::Instant::now() < end, "not there");
             app.update();
         }
+    }
+
+    #[test]
+    fn a_part_keeps_what_it_had_until_its_new_looks_shader_is_there() {
+        let (mut world, _, door) = car(0.0);
+        let gate = PipelineGate::default();
+        gate.set_busy_for_test(1);
+        let step = |world: &mut World, had: Option<Waiting>, material: SurfaceMaterial, now: f32| {
+            let gate = gate.clone();
+            let mut had = Some(had);
+            world.run_system_once(move |mut commands: Commands, mut stores: Stores| wait(had.take().flatten(), door, &material, &gate, now, &mut commands, &mut stores)).expect("system")
+        };
+        let plain = SurfaceMaterial::default();
+        let first = step(&mut world, None, plain.clone(), 0.0).expect("nothing is compiled yet");
+        let twin = first.twin;
+        assert_eq!(world.get::<ChildOf>(twin).map(ChildOf::parent), Some(door));
+        assert!(!world.entity(door).contains::<MeshMaterial3d<SurfaceMaterial>>(), "the part is left alone");
+        for _ in 0..early::FRAMES {
+            gate.set_busy_for_test(1);
+        }
+        let first = step(&mut world, Some(first), plain.clone(), 0.5).expect("still compiling");
+        assert_eq!(first.twin, twin);
+
+        // Another shader meanwhile: from the start, with another twin.
+        let mut cut_out = plain;
+        cut_out.base.alpha_mode = AlphaMode::Mask(0.5);
+        gate.set_busy_for_test(0);
+        let second = step(&mut world, Some(first), cut_out.clone(), 0.6).expect("not asked for yet");
+        assert!(world.get_entity(twin).is_err());
+        for _ in 0..early::FRAMES {
+            gate.set_busy_for_test(0);
+        }
+        let twin = second.twin;
+        assert!(step(&mut world, Some(second), cut_out.clone(), 0.7).is_none());
+        assert!(world.get_entity(twin).is_err());
+
+        // One that never comes does not keep the old look for ever.
+        gate.set_busy_for_test(1);
+        let third = step(&mut world, None, cut_out.clone(), 1.0).expect("compiling");
+        assert!(step(&mut world, Some(third), cut_out, 1.0 + COMPILING).is_none());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::pipeline_prewarm::Prewarmed;
 
 /// Frames a part is drawn unculled: its material reaches the render world a frame or two late, and
 /// so does what the gate says of uploads [design].
-const FRAMES: u32 = 8;
+pub(super) const FRAMES: u32 = 8;
 /// The most, when pictures keep being uploaded.
 const FRAMES_AT_MOST: u32 = 600;
 
