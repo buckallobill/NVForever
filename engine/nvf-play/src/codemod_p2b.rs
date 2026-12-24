@@ -986,6 +986,12 @@ impl CameraLayerState {
         !self.silent() && !self.pose_layers.is_empty()
     }
 
+    /// Whether a layer says where the camera is now (a position with a weight), so nothing
+    /// else is to move it.
+    pub fn places_camera(&self) -> bool {
+        !self.silent() && self.pose_layers.values().any(|l| l.override_pos.is_some() && l.weight > 0.0)
+    }
+
     /// Whether a mod holds the camera, photo mode over it or not.
     pub fn holds_camera(&self) -> bool {
         !self.resting && !self.pose_layers.is_empty()

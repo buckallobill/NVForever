@@ -47,6 +47,7 @@ use bevy::transform::TransformSystems;
 use fnv_game::idles::IdleSource;
 use fnv_sim::FormId;
 use nvf_assets::data::GameData;
+use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::codemod_ride::{CameraBlock, CrashCamera, RidePose, RideToggle};
 use nvf_play::control::{PlayerControl, Pov};
 use nvf_play::phys::PhysState;
@@ -1135,17 +1136,23 @@ type CrashCars<'w, 's> = (
 
 /// While the body lies, hold the camera where it was when the player fell, and while the
 /// player gets up leave it to the third-person camera; a co-op revive is followed
-/// throughout (see the module notes).
+/// throughout (see the module notes). A code mod's layer that places the camera keeps it,
+/// except in a bike crash and a co-op revive; when the mod lets go, the view goes on from there.
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars, (player, mut ease): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>),
+    (cars, children, meshes): CrashCars, (player, mut ease, layers): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>, Option<Res<CameraLayerState>>),
 ) {
+    let placed = layers.is_some_and(|l| l.places_camera());
     // Up again: `t` is the player's own view this frame, and the camera is on its way to it.
     if kd.down.is_none() {
         let (Some(mut leave), Some(player), Ok(mut t)) = (kd.leaving, player, cams.single_mut()) else { return };
         leave.age += real.delta_secs();
         let share = (leave.age / LEAVE_SECONDS).clamp(0.0, 1.0);
         let eye = space::to_bevy(player.eye());
-        *t = leave_view(eye, leave.from, *t, share * share * (3.0 - 2.0 * share));
+        if placed {
+            leave.from = *t;
+        } else {
+            *t = leave_view(eye, leave.from, *t, share * share * (3.0 - 2.0 * share));
+        }
         leave.outside = t.translation.distance(eye) > LEAVE_NEAR;
         kd.leaving = (share < 1.0).then_some(leave);
         kd.sync_first_rig_log(false);
@@ -1172,6 +1179,10 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
             *last = Some(out);
             *t = out;
         }
+        return;
+    }
+    if placed && d.crash_cam.is_none() {
+        (d.held, d.view) = (Some(*t), Some(*t));
         return;
     }
     if !matches!(d.phase, Phase::Lying) && d.crash_cam.is_none() {
@@ -1539,6 +1550,37 @@ mod tests {
             }),
             ..default()
         }
+    }
+
+    /// A code mod's layer with a position keeps the camera while the player lies; without one
+    /// the camera stays where it was at the fall, and once the mod lets go, where the mod left it.
+    #[test]
+    fn a_mods_camera_is_kept_while_the_player_lies() {
+        use nvf_play::codemod_p2b::CameraLayerSpec;
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<PhysState>()
+            .insert_resource(down(None, true, Phase::Lying))
+            .insert_resource(CameraLayerState::default())
+            .add_systems(Update, follow);
+        let cam = app.world_mut().spawn((Transform::from_xyz(0.0, 100.0, 0.0), PlayerCamera)).id();
+        let shown = |app: &mut App, at: Vec3| {
+            app.world_mut().get_mut::<Transform>(cam).unwrap().translation = at;
+            app.update();
+            app.world().get::<Transform>(cam).unwrap().translation
+        };
+        let fall = Vec3::new(0.0, 100.0, 0.0);
+        assert_eq!(shown(&mut app, fall), fall);
+        assert_eq!(shown(&mut app, Vec3::ZERO), fall);
+        // A layer without a weight places nothing.
+        let spec = CameraLayerSpec { override_pos: Some([5.0, 6.0, 7.0]), weight: 0.0, ..default() };
+        assert!(app.world_mut().resource_mut::<CameraLayerState>().set_layer("mod", "fall", spec.clone()));
+        assert_eq!(shown(&mut app, Vec3::ZERO), fall);
+        assert!(app.world_mut().resource_mut::<CameraLayerState>().set_layer("mod", "fall", CameraLayerSpec { weight: 1.0, ..spec }));
+        let low = Vec3::new(3.0, 12.0, 4.0);
+        assert_eq!(shown(&mut app, low), low);
+        app.insert_resource(CameraLayerState::default());
+        assert_eq!(shown(&mut app, Vec3::ZERO), low);
     }
 
     /// Revived from first person: the held controls keep the player's own view in first

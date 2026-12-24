@@ -151,6 +151,11 @@ reloads or fails lets go at once. Call them each frame.
 
 See `examples/codemods/hold-fire`.
 
+While the player lies knocked down and gets up, the camera stays where it was at the fall. A
+camera layer with a position (`override_pos`, weight above 0) has the camera then too, so a mod
+can let the view go down with the body; when the layer is cleared, the view goes on from where
+the layer left it. A bike crash and a co-op revive keep their own camera.
+
 A mod camera that stands for the player's own eye (a layer with a position and `hide-head`)
 takes the first-person sights with it: as the gun comes up, the arms move to that camera, so the
 sights lie on the middle of the picture. The hip hold stays where the body has it.
