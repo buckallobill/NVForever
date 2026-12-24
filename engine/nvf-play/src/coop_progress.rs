@@ -671,14 +671,15 @@ fn take_inbox(
             }
             let caps_i32 = r.caps.min(i32::MAX as u32) as i32;
             let taken = match sim.as_deref_mut() {
-                Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_early_reward(r.award, f64::from(r.xp), caps_i32)),
+                Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_early_reward(quest, r.award, f64::from(r.xp), caps_i32)),
                 None => Err("no simulation world".to_string()),
             };
             match taken {
                 Ok(None) => info!("co-op: the host's early reward for {name} (award {}, {} XP, {} caps): already taken", r.award, r.xp, r.caps),
-                Ok(Some(gained)) => {
+                Ok(Some((gained, 0))) if gained <= 0.0 => info!("co-op: the host's early reward for {name} ({} XP, {} caps): this player's own terminal choice paid it", r.xp, r.caps),
+                Ok(Some((gained, caps))) => {
                     let shown = rt.game.data.quests.get(&quest).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
-                    say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps_i32 as u32));
+                    say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps.max(0) as u32));
                 }
                 Err(e) => warn!("co-op: the early reward for {name} could not be given: {e}"),
             }
@@ -697,6 +698,7 @@ fn take_inbox(
                 // XP, caps and loose script XP (docs/design/coop-quest-sync.md §3).
                 if !rt.game.coop_takes_quest_reward((FormId(quest) != fnv_game::coop_rewards::SCRIPT_XP).then_some(FormId(quest))) {
                     info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): not taken, this player does not sync it");
+                    rt.game.coop_rewards.choice.left(rt.game.frame, FormId(quest), xp as f64, caps as i32);
                     continue;
                 }
                 // Completed in this player's own game: its reward was this player's then
@@ -715,15 +717,17 @@ fn take_inbox(
                 };
                 match taken {
                     Ok(None) => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): already taken for this completion"),
+                    // (`fnv_game::coop_rewards::ChoicePay`.)
+                    Ok(Some((gained, 0))) if gained <= 0.0 => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): this player's own terminal choice paid it"),
                     // Script XP no completion claimed (`fnv_game::coop_rewards::SCRIPT_XP`).
                     Ok(Some((gained, _))) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
                     // The host by its character's name (its name in the lobby).
                     // The quest's COMPLETED line came with its own message ([`Shared::QuestEnded`]).
                     // By the quest's shown name (its FULL), never its editor ID ("VMS19" on
                     // screen [design: a found bug]); a quest with none: "a quest".
-                    Ok(Some((gained, rem_caps))) => {
+                    Ok(Some((gained, caps))) => {
                         let shown = rt.game.data.quests.get(&FormId(quest)).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
-                        say(&mut corner, reward_line(&host, shown.as_deref(), gained, rem_caps.max(0) as u32))
+                        say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps.max(0) as u32))
                     }
                     Err(e) => warn!("co-op: the reward for {name} could not be given: {e}"),
                 }
@@ -781,6 +785,11 @@ fn take_inbox(
                 let how = if failed { "failed" } else { "completed" };
                 if !rt.game.coop_host_quest_ended(FormId(quest), failed) {
                     info!("co-op: the host {how} {name}: told already");
+                    continue;
+                }
+                // This player's own terminal choice ended it here too, with its line.
+                if rt.game.coop_rewards.choice.told(rt.game.frame, FormId(quest), failed) {
+                    info!("co-op: the host {how} {name}: this player's own choice showed the line");
                     continue;
                 }
                 // Listed as the host's world has it; sync off still gets the "Quest completed"

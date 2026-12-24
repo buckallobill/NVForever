@@ -323,3 +323,53 @@ Needs a two-player run to prove: see the pull request.
 Skill, S.P.E.C.I.A.L., karma, perk and fame and infamy conditions in a guest's talk read the guest, not the host: the guest tells its values (`Msg::Stats`) before each request and the host seats them for the player while it runs the guest's line (`Game::party_set_traits`, `party.stats`). The host keeps the values within the game's ranges and the perks the data knows; it cannot see the guest's save, so the guest's word stands within them. Fame and infamy (per reputation, within 0 to 100000) are told with them.
 
 The guest's perks stand for the player's only as conditions read them: while a guest's line runs (`party_swap`, and a companion leader's turn, `coop_with_leader`) the player's perk abilities and perk weights are not brought up to date (`Game::guest_acting`), so the host's own trait abilities stay on and no guest trait's ability is cast on the host's player (#8166). [documented: #6142] Old World Blues' Skilled's ability runs `player.ModActorValue` +5 on every skill in its ScriptEffectStart and never takes it back, so before this each guest open or pick that swapped left the host another +5 on every skill [observed: report R-ZTLSEJES, `perks: 0x00000014: NVDLC03TraitSkilled's ability NVDLC03TraitSkilledAE on` around a guest's `party mode: … asks to talk`]. Tests: `coop_party_perk_tests.rs`.
+
+## 9. A guest's choice in a terminal
+
+A terminal's menu item runs a result script, and most of these change the world: they unlock a
+linked door or safe, switch turrets off, enable or disable references, move a quest [observed:
+FalloutNV.esm and the add-on masters, TERM result scripts, read with `fnvtool script decode`:
+384 items in 236 terminals; 64 call Unlock, e.g. DefaultUnlockTerm's TERM 0x00064B85, 44 SetUnconscious, 28
+SetStage]. A guest's game ran the script in its own copy of the world only, so the host's door
+stayed locked and the host's state then locked the guest's again.
+
+[design] With or without Party mode:
+
+1. **The guest runs the item as before** (its items, notes, messages, the menu) and tells the host
+   its choice (`Msg::Terminal`, `T_TERMINAL = 9`, action game 41): the terminal, the menu (its own
+   form or a sub menu), the item's index and whether it holds the terminal's password note. Its
+   character and items as they were before the script ran go first (`Msg::Stats`, `Msg::Items`).
+   Nothing is answered.
+2. **The host runs that item's script in its own world** (`Game::coop_terminal_choose`,
+   `crates/fnv-game/src/coop_terminal.rs`) when the reference is a terminal that is there and within
+   400 units of the guest, is open (unlocked, hacked, or the guest says it holds its password note and
+   the terminal has one), leads to that menu, and lists that item now with the guest in the player's
+   place. A condition on the player's notes (GetHasNote) is the guest's word: the host does not know
+   its notes. The message names an item, never a script, so a guest runs only what the terminal offers.
+3. **What the script does to its user is the guest's alone**: the script's own calls for a note,
+   experience, a perk, reputation, a map marker, a message, a sound, a menu or the player's controls do
+   nothing on the host (`Game::terminal_users_own`), and item changes are made on the guest's items and
+   dropped. A script it sets off (a stage's, an activated object's) runs whole. A stage it sets runs
+   with the host's own perks, karma and reputation (`Game::terminal_stage`; VES34Vault's stage 30 changes a
+   reputation [observed: FalloutNV.esm, QUST stage scripts, read with `fnvtool script decode`]); the items such a
+   stage gives go to the guests as hand-outs, and the host's own items never change.
+4. **Once**: the items sent with a choice are used up by it, so the same message again does nothing.
+5. **Paid once, sync on or off.** A stage the choice sets runs in both games: the guest's own run pays
+   the guest, and the host's reward for that quest comes too (§3). What the guest's run gave (XP, caps)
+   comes off the host's reward, and a quest it ended shows its line once
+   (`fnv_game::coop_rewards::ChoicePay`). A guest whose own game had done the stage takes the host's
+   reward whole. When the host's game had done the stage, or the host lacks the feature, only the
+   guest's own run pays.
+
+Declared as the optional wire feature in `engine/nvf-coop/features/guest-terminal-choice.wire`: builds
+that differ still join, and a guest tells only a host that has it; else the choice stays the guest's
+own, as before.
+
+**Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
+host's player; an item listed by the guest's own quest variables but not by the host's is refused
+(logged as `co-op terminal: ...`); an item a stage gives reaches the guests but not the host's player
+(no stage a terminal sets in the masters gives one [observed: the same read]).
+
+Tests: `crates/fnv-game/tests/coop_terminal.rs`, `engine/nvf-play/src/coop_party.rs`,
+`engine/nvforever/src/coop/social.rs`, `engine/nvf-coop/src/net/tests/negotiation.rs`. Needs a
+two-player run to prove.
