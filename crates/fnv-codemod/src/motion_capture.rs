@@ -18,13 +18,15 @@ use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
 use crate::phase4a::{
     ActorFrameIn, ActorPost, Phase4aAction, Phase4aHost, RigBalance, RigBodyState, RigInfo,
+    RigRefusal,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Format version of a capture file.
-pub const CAPTURE_VERSION: u32 = 1;
+/// Format version of a capture file (2: whether each rig command was refused is
+/// taped too).
+pub const CAPTURE_VERSION: u32 = 2;
 
 /// Calls kept in one capture at most (about a minute of two stages at 60
 /// frames a second for a few mods); later calls are not kept.
@@ -39,6 +41,7 @@ pub enum Answer {
     MotionLoad(Option<f32>),
     DebugShown(Option<bool>),
     DrawClock(Option<f64>),
+    RigRefusal(Option<RigRefusal>),
 }
 
 /// What a captured call sent.
@@ -227,6 +230,18 @@ impl Phase4aHost for TapeHost {
             Answer::RigInfo,
             |a| match a {
                 Answer::RigInfo(v) => Some(v),
+                _ => None,
+            },
+            || None,
+        )
+    }
+
+    fn rig_refusal(&self, actor: u32) -> Option<RigRefusal> {
+        self.answer(
+            || self.inner.rig_refusal(actor),
+            Answer::RigRefusal,
+            |a| match a {
+                Answer::RigRefusal(v) => Some(v),
                 _ => None,
             },
             || None,

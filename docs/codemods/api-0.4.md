@@ -48,6 +48,11 @@ motion tier design and budgets.
 | `debug.draw` | `motion-debug` | Motion-tier debug shapes (development only) |
 | `anim.assets` | `anim-assets` | Read package animation assets and engine clip data |
 
+Rig commands are taken whatever the actor is doing, one `suspended` by the engine's idle or
+on furniture too: with its root body powered or limp the idle ends and it leaves the
+furniture, as when knocked out. A command the engine cannot take returns an error: `denied`
+for an actor dead, out cold or in a conversation, `not-found` while no rig is built.
+
 All API `0.1`–`0.3.1` tokens (including `net.sync` and consent-gated
 `render.shader`) remain available under `api = "0.4"`.
 

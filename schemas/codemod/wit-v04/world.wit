@@ -400,6 +400,10 @@ interface physical-rig {
 
     // Motion tier, for an actor sent in the current call; at most 64 bodies a
     // command and 256 commands a call.
+    // Taken whatever the actor is doing, suspended by an idle of the engine's or
+    // on furniture too: with its root body powered or limp the idle ends and it
+    // leaves the furniture, as when knocked out. `denied` for one dead, out cold
+    // or in a conversation, `not-found` while no rig is built.
     set-modes: func(actor: u32, modes: list<tuple<u16, body-mode>>) -> result<_, error>;
     set-targets: func(actor: u32, targets: list<motor-target>) -> result<_, error>;
     impulse-at: func(actor: u32, body: u16, point: vec3, impulse: vec3) -> result<_, error>;

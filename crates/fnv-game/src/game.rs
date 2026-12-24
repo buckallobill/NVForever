@@ -2927,6 +2927,10 @@ pub struct Game<'a> {
     /// layer that moves actors last took them ([`Game::take_teleported`]): it has to
     /// start them again from where they are now. Not saved.
     pub teleported: BTreeSet<FormId>,
+    /// Actors a code mod has down in its physical rig, or just getting up from it: the
+    /// engine tells it each frame. Off their furniture, and their package waits for them,
+    /// as for one knocked out (`fnv_ai`, `Ai::let_go_if_fallen`). Not saved.
+    pub rig_down: BTreeSet<FormId>,
     /// Rotate: this frame's turn per reference (axis 0–2, degrees per second); the last
     /// call of the frame counts. Applied at the end of [`Game::tick`]. Not saved.
     pub rotations: BTreeMap<FormId, (usize, f64)>,
@@ -4448,6 +4452,7 @@ impl<'a> Game<'a> {
             moved: BTreeSet::new(),
             placed_scripted: PlacedScripted::default(),
             teleported: BTreeSet::new(),
+            rig_down: BTreeSet::new(),
             rotations: BTreeMap::new(),
             turned: BTreeSet::new(),
             player_heading: None,

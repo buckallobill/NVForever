@@ -194,6 +194,44 @@ pub enum RigCommand {
     DeathHold { actor: u32, seconds: f32 },
 }
 
+impl RigCommand {
+    /// The actor whose rig it is for.
+    pub fn actor(&self) -> u32 {
+        match self {
+            Self::SetModes { actor, .. }
+            | Self::SetTargets { actor, .. }
+            | Self::Impulse { actor, .. }
+            | Self::HitReactions { actor, .. }
+            | Self::DeathHold { actor, .. } => *actor,
+        }
+    }
+}
+
+/// Why the engine takes no rig command for an actor now: told to the mod as the
+/// command's error, never dropped without a word (design §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RigRefusal {
+    /// No rig is built for it (not yet, or its skeleton has no ragdoll).
+    NotBuilt,
+    /// Dead: the corpse's ragdoll has the body.
+    Dead,
+    /// Knocked out or unconscious.
+    OutCold,
+    /// In a conversation.
+    Talking,
+}
+
+impl std::fmt::Display for RigRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotBuilt => "no rig built for this actor",
+            Self::Dead => "the actor is dead: the engine has its body",
+            Self::OutCold => "the actor is out cold: the engine has its body",
+            Self::Talking => "the actor is in a conversation: the engine has its body",
+        })
+    }
+}
+
 /// A rig's bodies: their bones' names and each one's joint parent body
 /// (-1 for the root).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -756,6 +794,11 @@ pub trait Phase4aHost: Send + Sync {
     }
 
     fn rig_info(&self, _actor: u32) -> Option<RigInfo> {
+        None
+    }
+
+    /// Why a rig command for `actor` is not taken now; `None`: it is.
+    fn rig_refusal(&self, _actor: u32) -> Option<RigRefusal> {
         None
     }
 

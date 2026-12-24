@@ -775,8 +775,23 @@ bodies' poses. [design]
   applies), its root motion is held at zero (`RootMotionOverride`) and an NPC does not
   attack (`npc_combat.rs`). Powering only an arm leaves the actor on its feet. Setting
   the root body kinematic again moves the character under the pelvis (the ground below
-  it, checked as `npc_spot` checks a spot; for the player `place_player`); the get-up
-  clip is the mod's to play.
+  it, checked as `npc_spot` checks a spot; for the player `place_player`; an NPC that stood
+  or sat has no character, and its walker is put there); the get-up clip is the mod's to
+  play.
+- **Over the engine's own animation** (2026-12-24). An NPC playing one of the engine's idles
+  or on furniture is sent `suspended`: its pose is the engine's, its rig still the mod's.
+  Rig commands for it are taken, so a mod need not wait for the flag to go. With the root
+  body powered or limp the NPC counts as fallen (`codemod_rig::RigDown`, while stunned and
+  for the 3 s of `RISE_GRACE` after): its idle ends and none begins, it is off its
+  furniture as when knocked out (`furniture::Fallen`), and its AI lets go of the seat and
+  takes its package up again once it is up (`Game::rig_down`). An idle a script asked for
+  (`PlayIdle`, `PickIdle`) goes on under the body and is seen again afterwards; a
+  package's begin, end or change idle asked for meanwhile starts once the NPC is up. An arm
+  or leg alone ends nothing. Before, these commands were dropped without a word
+  [observed: the lasso mod's film of 2026-12-23, a cowering settler roped and not dragged].
+- **Refused, not dropped.** A rig command the engine cannot take is the call's error:
+  `denied` for an actor dead (outside a death hold), out cold or in a conversation,
+  `not-found` while no rig is built (`Phase4aHost::rig_refusal`).
 - Death and knock-outs: an actor that gets a corpse leaves its rig to the engine's
   ragdoll, built again from the bones' pose then (the bodies' velocity is not carried
   over). After a knock-out the rig is built again while the mod holds it. Nothing of a
@@ -786,7 +801,8 @@ bodies' poses. [design]
 stunned and impacts did not damage the actor: both built since (§24); there is no
 hit-reaction hook (a mod reacts to `hit-taken` events, §14, alongside the engine's own
 stagger); the
-velocity is not handed over to a corpse; rigs are not replicated in co-op.
+velocity is not handed over to a corpse; rigs are not replicated in co-op: a guest without the mod
+sees the host's NPC leave its furniture and stand where it went down, then where it got up.
 
 
 ## 17. M5 record and replay as built (2026-12-09)
@@ -798,7 +814,7 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
   batches, rig layout and body states) and a digest of its checked result (keys and rig
   commands included). Skeletons are sent again when it starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
-  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 1).
+  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 2).
   [design]
 - **Replay.** `fnvtool codemod motion-replay <mod folder> <capture> [--budget-ms N]` loads
   the mod without a game (its settings from the engine home's `codemods.ini`; package
@@ -974,6 +990,7 @@ foot rays and look points faced north. An NPC the engine animates itself for now
 furniture (getting on, on it, getting off) or playing a special idle (`ActorIdle`), is sent
 suspended, its `pose-suspended` reason `scripted` (`MotionFrame::npc_busy`,
 `derive_events_scripted`), so a locomotion mod leaves sitting and package idles to the game.
+Its rig still takes commands (§16, "Over the engine's own animation").
 Unit test `an_npc_busy_with_the_engines_own_animation_is_suspended_as_scripted`. [design]
 
 **NPCs standing without a walking body** (2026-12-12). The residents keep a character (a

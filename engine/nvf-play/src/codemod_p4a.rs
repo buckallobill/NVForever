@@ -24,8 +24,8 @@ use fnv_codemod::phase4a::WalkState;
 use fnv_codemod::phase4a::{
     ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, DebugShape, FrameFlags,
     GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
-    RigBodyState, RigCommand, RigInfo, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
-    Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
+    RigBodyState, RigCommand, RigInfo, RigRefusal, RootMotionMode, RootTransform, SkeletonInfo,
+    SpeedClass, Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
 };
 use fnv_codemod::phase4a::{
     GameClip, GameClipTrack, GAME_CLIP_RATE, MAX_GAME_CLIP_SECONDS, MAX_GAME_CLIP_TRACKS,
@@ -90,6 +90,8 @@ struct Inner {
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
     balances: HashMap<u32, RigBalance>,
+    /// Actors whose rig takes no command this frame, and why.
+    rig_owned: HashMap<u32, RigRefusal>,
     /// Each mod's share of the motion budget the last frame (`motion-load`).
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
@@ -214,6 +216,12 @@ impl Phase4aBridge {
                 inner.balances.remove(&actor);
             }
         }
+    }
+
+    /// The actors whose bodies the engine has for itself this frame: rig commands for
+    /// them are refused with the reason ([`Phase4aHost::rig_refusal`]).
+    pub fn set_rig_owned(&self, owned: HashMap<u32, RigRefusal>) {
+        self.lock().rig_owned = owned;
     }
 
     /// Publish an actor's rig bodies after a physics step.
@@ -500,6 +508,12 @@ impl Phase4aHost for Phase4aBridge {
         self.lock().layouts.get(&actor).cloned()
     }
 
+    fn rig_refusal(&self, actor: u32) -> Option<RigRefusal> {
+        let inner = self.lock();
+        let owned = inner.rig_owned.get(&actor).copied();
+        owned.or_else(|| (!inner.layouts.contains_key(&actor)).then_some(RigRefusal::NotBuilt))
+    }
+
     fn rig_body_states(&self, actor: u32) -> Option<Vec<RigBodyState>> {
         self.lock().body_states.get(&actor).cloned()
     }
@@ -650,6 +664,12 @@ pub struct MotionFrame {
     /// still sent, flagged `suspended`, but their root motion and pose are
     /// not used (design §6.2 Suspension).
     pub suspended: HashSet<u32>,
+    /// Those of [`Self::suspended`] whose bodies the engine has too (dead, out cold, in
+    /// conversation), and why: their rigs take no commands. Not one only playing the
+    /// engine's idle or on furniture: the engine has its pose, the rig is still the
+    /// mod's, and a rig going limp ends the idle and takes it off its seat
+    /// (`nvforever::codemod_rig::RigDown`).
+    pub rig_owned: HashMap<u32, RigRefusal>,
     /// Actors whose physical rig has its root body out of the animation's
     /// hands (powered or limp), set by the engine's rig system: flagged
     /// `ragdolled` to mods, their walking held still and their attacks held
@@ -761,17 +781,11 @@ impl MotionFrame {
         self.stats.entry(mod_id.to_owned()).or_default().keys += taken;
     }
 
-    /// Keep a call's rig commands, except for actors the engine owns now.
+    /// Keep a call's rig commands, except for actors whose bodies the engine has
+    /// ([`Self::rig_owned`]): the mod was told so when it asked.
     pub fn take_rig(&mut self, mod_id: &str, commands: Vec<RigCommand>) {
         for c in commands {
-            let actor = match &c {
-                RigCommand::SetModes { actor, .. }
-                | RigCommand::SetTargets { actor, .. }
-                | RigCommand::Impulse { actor, .. }
-                | RigCommand::HitReactions { actor, .. }
-                | RigCommand::DeathHold { actor, .. } => *actor,
-            };
-            if !self.suspended.contains(&actor) {
+            if !self.rig_owned.contains_key(&c.actor()) {
                 self.rig.push((mod_id.to_owned(), c));
             }
         }
@@ -1300,6 +1314,21 @@ fn actor_suspension(script: Option<&ScriptState>, actor: u32) -> u8 {
     suspension_flags(g.is_dead(a), g.is_out_cold(a), talking)
 }
 
+/// Why an actor with these [`suspension_flags`] has its body in the engine's hands, if it
+/// has: its rig takes no commands then.
+fn rig_owner(flags: u8) -> Option<RigRefusal> {
+    let has = |bit| flags & bit != 0;
+    if !has(FrameFlags::SUSPENDED) {
+        None
+    } else if has(FrameFlags::DEAD) {
+        Some(RigRefusal::Dead)
+    } else if has(FrameFlags::RAGDOLLED) {
+        Some(RigRefusal::OutCold)
+    } else {
+        Some(RigRefusal::Talking)
+    }
+}
+
 /// Each mod's claimed actors, by mod id.
 pub fn claims_by_mod(claims: &[PoseClaimInfo]) -> BTreeMap<String, Vec<u32>> {
     let mut out: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -1503,6 +1532,7 @@ pub fn motion_prepare(
     frame.rig.clear();
     frame.debug.clear();
     frame.suspended.clear();
+    frame.rig_owned.clear();
     frame.spent = Duration::ZERO;
     frame.dt = time.delta_secs();
     frame.prepared_root.clear();
@@ -1582,10 +1612,13 @@ pub fn motion_prepare(
             (input, lod_runs(lod, frame.tick, actor))
         };
         let busy = frame.busy(actor);
-        let mut suspension = actor_suspension(script.as_deref(), actor) | if busy { FrameFlags::SUSPENDED } else { 0 };
+        let owned = actor_suspension(script.as_deref(), actor);
+        let mut suspension = owned | if busy { FrameFlags::SUSPENDED } else { 0 };
         // Killed and held: the mod plays its death on the rig (`set-death-hold`).
         if frame.death_held.contains(&actor) {
             suspension &= !FrameFlags::SUSPENDED;
+        } else if let Some(why) = rig_owner(owned) {
+            frame.rig_owned.insert(actor, why);
         }
         let scripted = busy && suspension & (FrameFlags::DEAD | FrameFlags::RAGDOLLED) == 0 && !actor_talking(script.as_deref(), actor);
         input.flags.0 |= suspension;
@@ -1653,6 +1686,7 @@ pub fn motion_prepare(
     if inputs.is_empty() {
         return;
     }
+    bridge.set_rig_owned(frame.rig_owned.clone());
     let dt = frame.dt;
     let mut displacements: HashMap<(String, u32), MotionResult> = HashMap::new();
     {
@@ -2900,9 +2934,11 @@ mod tests {
     }
 
     #[test]
-    fn rig_commands_of_suspended_actors_are_dropped() {
+    fn rig_commands_are_kept_through_an_idle_but_not_for_a_body_the_engine_has() {
         let mut frame = MotionFrame::default();
-        frame.suspended.insert(2);
+        // 1 cowers (the engine's idle has its pose); 2 is in a conversation.
+        frame.suspended.extend([1, 2]);
+        frame.rig_owned.insert(2, RigRefusal::Talking);
         let impulse = |actor| RigCommand::Impulse {
             actor,
             body: 0,
@@ -2911,6 +2947,22 @@ mod tests {
         };
         frame.take_rig("m", vec![impulse(1), impulse(2)]);
         assert_eq!(frame.rig, vec![("m".to_owned(), impulse(1))]);
+    }
+
+    #[test]
+    fn a_rig_command_the_engine_cannot_take_is_refused_with_its_reason() {
+        assert_eq!(rig_owner(suspension_flags(false, false, false)), None);
+        assert_eq!(rig_owner(suspension_flags(true, false, false)), Some(RigRefusal::Dead));
+        assert_eq!(rig_owner(suspension_flags(false, true, false)), Some(RigRefusal::OutCold));
+        assert_eq!(rig_owner(suspension_flags(false, false, true)), Some(RigRefusal::Talking));
+        let bridge = Phase4aBridge::default();
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::NotBuilt));
+        bridge.set_rig_layout(7, Some(RigInfo::default()));
+        assert_eq!(bridge.rig_refusal(7), None);
+        bridge.set_rig_owned(HashMap::from([(7, RigRefusal::Talking)]));
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::Talking));
+        bridge.set_rig_owned(HashMap::new());
+        assert_eq!(bridge.rig_refusal(7), None, "the talk is over");
     }
 
     #[test]

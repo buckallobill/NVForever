@@ -3871,6 +3871,27 @@ fn death_knockout_and_disable_let_go_of_furniture_but_set_unconscious_does_not()
     assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
 }
 
+/// A code mod's rig pulls a sitter off its chair: the chair is free while it is down and
+/// the actor stays where it is put; up again, its package seats it again.
+#[test]
+fn a_sitter_down_in_a_mods_rig_lets_go_of_its_chair_and_takes_it_again_once_up() {
+    let f = fixture();
+    let (sitter, sleeper) = (FormId(R_TO_CHAIR), FormId(R_SLEEP_C));
+    let mut s = seated(&f);
+    s.game.rig_down.insert(sitter);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    let lay = s.feet(R_TO_CHAIR);
+    s.run(30.0);
+    assert_eq!(s.ai.furniture_of(sitter), None, "still down: it keeps no seat");
+    assert_eq!(s.feet(R_TO_CHAIR), lay, "and walks nowhere");
+    assert_eq!(s.ai.furniture_of(sleeper), Some(FormId(BED_C)), "others are left alone");
+    s.game.rig_down.clear();
+    s.run(30.0);
+    assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
+}
+
 /// Out of the high process, where it is updated only every 120 s, a sitter killed or
 /// disabled lets go of its chair at once, not at its next update (#7043).
 #[test]

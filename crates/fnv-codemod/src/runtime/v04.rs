@@ -605,10 +605,22 @@ impl Data {
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
-        let Some(buffer) = self.keys.as_mut() else {
+        if self.keys.is_none() {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
+        }
+        // What the engine would not do is said here, while the mod can act on it.
+        let refusal = self.phase4a_host().ok().and_then(|h| h.rig_refusal(command.actor()));
+        if let Some(why) = refusal {
+            let code = match why {
+                phase4a::RigRefusal::NotBuilt => ErrorCode::NotFound,
+                _ => ErrorCode::Denied,
+            };
+            return Err(gameplay::error(code, why.to_string()));
+        }
+        let Some(buffer) = self.keys.as_mut() else {
+            return Err(wrong_stage("the motion call is over"));
         };
         buffer
             .push_rig(command)

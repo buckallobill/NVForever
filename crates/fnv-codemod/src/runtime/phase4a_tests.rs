@@ -19,6 +19,8 @@ pub(super) struct RecordingPhase4aHost {
     actions: Mutex<Vec<Phase4aAction>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
     walk: Mutex<crate::phase4a::WalkState>,
+    /// Why every rig command is refused; `None`: they are taken.
+    refusal: Mutex<Option<crate::phase4a::RigRefusal>>,
 }
 
 impl RecordingPhase4aHost {
@@ -47,6 +49,10 @@ impl RecordingPhase4aHost {
 impl Phase4aHost for RecordingPhase4aHost {
     fn walk_state(&self, _owner: &OwnerScope, _token: crate::owned_handles::HandleToken) -> crate::phase4a::WalkState {
         *self.walk.lock().unwrap()
+    }
+
+    fn rig_refusal(&self, _actor: u32) -> Option<crate::phase4a::RigRefusal> {
+        *self.refusal.lock().unwrap()
     }
 
     fn apply_actions(&self, actions: &[Phase4aAction]) {
@@ -548,6 +554,25 @@ fn rigs_are_created_from_gameplay_and_driven_from_the_motion_tier() {
         .load_package_in_game(&pkg, tmp.path(), None, &mut game)
         .unwrap_err();
     assert!(format!("{err:#}").contains("physics.rig"), "{err:#}");
+}
+
+/// The fixture goes on to targets and an impulse only when its `set-modes` succeeds: one
+/// the engine cannot take is an error to the mod, not a command lost on the way.
+#[test]
+fn a_rig_command_the_engine_cannot_take_is_an_error_to_the_mod() {
+    use crate::phase4a::RigRefusal;
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-refused", "0.4", ALL_PERMS);
+    let (mut host, rec, _fixture) = load(tmp.path(), &pkg);
+    let mut queued = |refusal| {
+        *rec.refusal.lock().unwrap() = refusal;
+        let prepared = host.motion_prepare("m1-refused", 0.5, vec![frame(0x14, [0.0; 3])], BUDGET);
+        prepared.unwrap().rig.len()
+    };
+    for why in [RigRefusal::NotBuilt, RigRefusal::Dead, RigRefusal::OutCold, RigRefusal::Talking] {
+        assert_eq!(queued(Some(why)), 0, "{why}");
+    }
+    assert_eq!(queued(None), 3, "taken again");
 }
 
 #[test]

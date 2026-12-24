@@ -1047,6 +1047,25 @@ fn stops_when_fallen(source: IdleSource) -> bool {
     !matches!(source, IdleSource::Script | IdleSource::Picked)
 }
 
+/// What becomes of an idle asked for while a code mod has its actor down in its rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhileDown {
+    /// Under the limp body, and seen again once it is up: a script's, a quest's or scene's.
+    Plays,
+    /// Starts once it is up: its package's own.
+    Waits,
+    /// Not played: a passing one, which its actor is given again when it calls for it.
+    Drops,
+}
+
+fn while_down(source: IdleSource) -> WhileDown {
+    match source {
+        s if !stops_when_fallen(s) => WhileDown::Plays,
+        IdleSource::PackageBegin | IdleSource::PackageEnd | IdleSource::PackageChange => WhileDown::Waits,
+        _ => WhileDown::Drops,
+    }
+}
+
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
@@ -1120,7 +1139,7 @@ pub fn drive(
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     // One parameter for two: a system takes at most 16.
-    (fallen, mut scratch): (Query<(), crate::furniture::Fallen>, Local<DriveScratch>),
+    (fallen, rig_down, mut scratch): (Query<(), crate::furniture::Fallen>, Query<(), With<crate::codemod_rig::RigDown>>, Local<DriveScratch>),
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1320,6 +1339,12 @@ pub fn drive(
             }
         }
         busy.insert(v.0, idle.0.playing().is_some());
+    }
+    // Down in a code mod's rig: nothing new of its own is picked for it.
+    for (e, v, ..) in &actors {
+        if rig_down.contains(e) {
+            busy.insert(v.0, true);
+        }
     }
     // The player stands still with a weapon ready in third person: may fidget [design,
     // owner 2026-10-16]; a fidget playing ends otherwise.
@@ -1800,6 +1825,20 @@ pub fn drive(
                 st.stats.not_drawn += 1;
                 failed(st, "the actor is not drawn");
                 continue;
+            }
+            if drawn.get(&actor.0).is_some_and(|e| rig_down.contains(*e)) {
+                match while_down(source) {
+                    WhileDown::Plays => {}
+                    WhileDown::Waits => {
+                        held_up.insert(actor.0);
+                        st.waiting.push((request, std::time::Instant::now()));
+                        continue;
+                    }
+                    WhileDown::Drops => {
+                        failed(st, "a code mod's rig has the actor down");
+                        continue;
+                    }
+                }
             }
             // Its clip read on a worker thread rather than in this frame (#1429).
             let ready = clip_ready(&mut ctx, game, actor, pov, idle);
@@ -2282,6 +2321,21 @@ mod tests {
         }
         for source in [IdleSource::Script, IdleSource::Picked] {
             assert!(!stops_when_fallen(source), "{source:?}");
+        }
+    }
+
+    /// Down in a code mod's rig: what it was doing ends or is not begun, its package's
+    /// idle waits until it is up, and a script's goes on.
+    #[test]
+    fn idles_asked_for_while_a_rig_has_the_actor_down() {
+        for source in [IdleSource::Script, IdleSource::Picked] {
+            assert_eq!(while_down(source), WhileDown::Plays, "{source:?}");
+        }
+        for source in [IdleSource::PackageBegin, IdleSource::PackageEnd, IdleSource::PackageChange] {
+            assert_eq!(while_down(source), WhileDown::Waits, "{source:?}");
+        }
+        for source in [IdleSource::Cower, IdleSource::Fidget, IdleSource::PackageIdles, IdleSource::MarkerIdles, IdleSource::Gesture] {
+            assert_eq!(while_down(source), WhileDown::Drops, "{source:?}");
         }
     }
 

@@ -4209,7 +4209,7 @@ impl Core {
             // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
             // sleeper in bed, `RefExtra::fallen`).
             let extra = game.extra.get(&r.actor);
-            let fallen = extra.is_some_and(|e| e.fallen());
+            let fallen = extra.is_some_and(|e| e.fallen()) || game.rig_down.contains(&r.actor);
             r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
