@@ -146,6 +146,13 @@ It skips disabled and dynamic references, filters by 1–64 nonzero bases and
 3D distance in game units (0–100,000), then sorts by distance and reference ID.
 The result limit defaults to 64 and accepts 1–256.
 
+### Items on the ground
+
+What `content.define_misc`, `define_armor`, `define_ammo` and
+`define_consumable` make is drawn, when it is dropped, by its own `model` or,
+without one, as the item `clone_from` names. It used to be there without being
+seen.
+
 ### Weapons
 
 With `content.define`, `content.define_weapon` makes a weapon of the mod's own.

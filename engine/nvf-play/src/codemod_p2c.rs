@@ -712,7 +712,7 @@ impl Phase2cBridge {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).visual_epoch
     }
 
-    /// The looks the mods asked for their weapons and pictured items, with their count of
+    /// The looks the mods asked for their items, with their count of
     /// changes; `None` while that is still `seen`.
     pub fn defined_looks(&self, seen: Option<u64>) -> Option<(u64, Vec<DefinedLook>)> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -724,10 +724,10 @@ impl Phase2cBridge {
             .iter()
             .filter_map(|(&form_id, r)| {
                 let icon = st.item_icons.get(&form_id).cloned();
-                let model = match &r.spec {
-                    RuntimeFormSpec::Weapon(w) => w.model.clone(),
-                    _ if icon.is_none() => return None,
-                    _ => None,
+                let model = match r.spec.item_model() {
+                    Some(model) => model.cloned(),
+                    None if icon.is_none() => return None,
+                    None => None,
                 };
                 Some(DefinedLook {
                     form_id,
@@ -1831,9 +1831,9 @@ pub(crate) fn sync_phase2c_world(
             _ => Vec::new(),
         };
         sim.forms.upsert_runtime_base_with_items(base, items);
-        if let Some(RuntimeFormSpec::Weapon(w)) = &spec_opt {
-            // On the ground it is drawn as the weapon it was cloned from, or by its own model.
-            sim.forms.set_runtime_look(fid, Some(RuntimeLook { source: w.clone_from.map(FormId), model: look.model }));
+        if let Some(spec) = spec_opt.as_ref().filter(|s| s.item_model().is_some()) {
+            // On the ground it is drawn as the item it was cloned from, or by its own model.
+            sim.forms.set_runtime_look(fid, Some(RuntimeLook { source: spec.clone_from().map(FormId), model: look.model }));
         }
 
         // Mirror metadata (and ActorDef for NPCs) into `GameData`.
@@ -3201,6 +3201,34 @@ mod tests {
         bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
         assert!(bridge.held_hidden().is_empty(), "undone with the mod");
         assert!(bridge.defined_looks(Some(epoch)).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn every_kind_of_item_has_a_look_on_the_ground() {
+        use bevy::ecs::system::RunSystemOnce;
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let item = bridge.allocate_runtime_form("tools", "tin", RuntimeFormKind::Misc).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: test_owner("tools", 1),
+            token: HandleToken::new(u64::from(item)).unwrap(),
+            form_id: item,
+            spec: RuntimeFormSpec::Misc(fnv_codemod::phase2c::MiscDef {
+                key: "tin".into(), clone_from: Some(0x500), name: "Tin".into(), model: Some("assets/tin.glb".into()), value: Some(1), weight: Some(1.0),
+            }),
+        })]);
+        let (_, looks) = bridge.defined_looks(None).unwrap();
+        assert_eq!((looks[0].weapon, looks[0].model.as_deref()), (false, Some("assets/tin.glb")));
+        // Before its file is read it lies there as what it was cloned from.
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let look = world.resource::<crate::sim::SimState>().forms.runtime_look(FormId(item)).unwrap();
+        assert_eq!((look.source, look.model.as_deref()), (Some(FormId(0x500)), None));
+        let own = r"meshes\codemod\provided\t.nif";
+        bridge.set_resolved_looks(BTreeMap::from([(item, ResolvedLook { model: Some(own.into()), icon: None })]));
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let look = world.resource::<crate::sim::SimState>().forms.runtime_look(FormId(item)).unwrap();
+        assert_eq!(look.model.as_deref(), Some(own));
     }
 
     /// A save with such a weapon carried and equipped loads without the mod: the weapon is

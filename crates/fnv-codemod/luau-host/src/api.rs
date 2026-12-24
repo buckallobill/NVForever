@@ -507,6 +507,19 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             Ok(nvforever_codemod::forms::by_editor_id(&text(&name)?))
         })?,
     )?;
+    // What a form is, read only.
+    forms_tbl.set(
+        "name",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::name(id)))?,
+    )?;
+    forms_tbl.set(
+        "weight",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::weight(id)))?,
+    )?;
+    forms_tbl.set(
+        "keywords_or_flags",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::keywords_or_flags(id)))?,
+    )?;
     forms_tbl.set(
         "value",
         lua.create_function(|lua, id: u32| payload::lua_value(lua, types::Value::Form(id)))?,
