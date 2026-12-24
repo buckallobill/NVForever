@@ -473,12 +473,16 @@ pub fn ray_segment_distance(origin: Vec3, dir: Vec3, max_t: f32, a: Vec3, b: Vec
 /// space (`center`, `half`) placed by `to_world`; 0 inside. Exact for a uniform scale.
 /// `None` for a degenerate transform.
 pub fn box_distance(p: Vec3, to_world: &Affine3A, center: Vec3, half: Vec3) -> Option<f32> {
+    nearest_box_point(p, to_world, center, half).map(|near| p.distance(near))
+}
+
+pub(crate) fn nearest_box_point(p: Vec3, to_world: &Affine3A, center: Vec3, half: Vec3) -> Option<Vec3> {
     if to_world.matrix3.determinant().abs() < 1e-12 {
         return None;
     }
     let local = to_world.inverse().transform_point3(p) - center;
     let near = center + local.clamp(-half, half);
-    Some(p.distance(to_world.transform_point3(near)))
+    Some(to_world.transform_point3(near))
 }
 
 /// Distance along a ray (`origin`, unit `dir`, world space) at which it enters a box

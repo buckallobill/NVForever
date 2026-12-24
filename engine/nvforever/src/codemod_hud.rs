@@ -21,6 +21,7 @@ use fnv_codemod::ScopeEvent;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2b1::{CameraProjectionSnapshot, Phase2b1Bridge};
 use nvf_play::hud::HudView;
+use nvf_play::hud_widget::{self, HudWidget};
 use std::collections::BTreeMap;
 
 /// Maximum cumulative decoded icon RGBA bytes cached across all mods (64 MiB).
@@ -46,7 +47,8 @@ enum HudElementKind {
     Stroke { spec: HudRectSpec, radius: Option<f32> },
     Rect,
     Bar(BarRefs),
-    Text,
+    Text { prompt: bool, hidden: bool },
+    Widget(nvf_play::hud_widget::HudWidget),
     Icon,
     Radial(RadialRefs),
 }
@@ -177,6 +179,23 @@ fn load_hud_icon(
     Some(handle)
 }
 
+/// The HUD row a marked text asks for, with the mod's own pictures and the spec's colour.
+fn hud_row(
+    state: &mut CodemodHudState,
+    p2a: Option<&Phase2aBridge>,
+    mod_id: &str,
+    spec: &HudTextSpec,
+    images: &mut Assets<Image>,
+) -> Option<HudWidget> {
+    let row = hud_widget::parse(&spec.text)?;
+    let icons = row
+        .icons
+        .iter()
+        .filter_map(|asset| load_hud_icon(state, p2a?, mod_id, asset, images))
+        .collect();
+    Some(HudWidget { row, icons, color: rgba_to_color(spec.color) })
+}
+
 fn apply_rect_node(node: &mut Node, spec: &HudRectSpec) {
     node.left = Val::Percent(spec.x * 100.0);
     node.top = Val::Percent(spec.y * 100.0);
@@ -293,6 +312,73 @@ fn spawn_bar(commands: &mut Commands, root: Entity, spec: &HudBarSpec) -> (Entit
             label_entity,
         },
     )
+}
+
+/// Words that end in [`hud_widget::MARK`] and are no row are drawn in the HUD's letters and
+/// the player's HUD colour [design]. Their maker lays them out on a 1600x900 screen in the
+/// plain letters: they grow with the view's height, and centred words keep the middle of the
+/// line the plain letters would draw from `x`. A greyed colour stays greyed.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct HudLetters {
+    text: String,
+    x: f32,
+    centred: bool,
+    size: f32,
+    color: Color,
+}
+
+/// Takes the mark off `spec`'s words and says how to draw them; `None` leaves them as they are.
+fn hud_letters(spec: &mut HudTextSpec) -> Option<HudLetters> {
+    if spec.text.starts_with(hud_widget::MARK) {
+        return None;
+    }
+    let letters = spec.text.strip_suffix(hud_widget::MARK)?.chars().count() as f32;
+    spec.text.pop();
+    let centred = spec.align == TextAlign::Center;
+    // Half the plain line: its letters are 0.6 of the size wide.
+    let half = if centred { 0.3 * spec.font_size * letters / 1600.0 } else { 0.0 };
+    Some(HudLetters { text: spec.text.clone(), x: spec.x + half, centred, size: spec.font_size, color: rgba_to_color(spec.color) })
+}
+
+/// Draws the words [`drive_codemod_hud`] drew or changed this frame in the HUD's manner.
+#[allow(clippy::type_complexity)]
+pub fn style_hud_letters(
+    mut commands: Commands,
+    data: Option<Res<nvf_assets::GameData>>,
+    formats: Option<Res<bevy::image::CompressedImageFormatSupport>>,
+    mut images: ResMut<Assets<Image>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut words: Query<(Entity, &HudLetters, &mut Node, &mut TextFont, &mut TextColor, &mut bevy::ui::UiTransform, Option<&mut Text>), Changed<HudLetters>>,
+    mut face: Local<nvf_play::interface::Kept<nvf_play::interface::Face>>,
+) {
+    if words.is_empty() {
+        return;
+    }
+    let face = face.get_or_make(|| hud_widget::hud_face(data.as_deref(), &mut images, nvf_play::interface::bc_supported(formats.as_deref())));
+    let grow = windows.single().map_or(1.0, |w| w.height() / 900.0);
+    let hud = nvf_play::interface::amber(255.0);
+    for (entity, letters, mut node, mut font, mut color, mut transform, plain) in &mut words {
+        node.left = Val::Percent(letters.x * 100.0);
+        if let Some(vector) = face.vector.as_ref() {
+            font.font = bevy::text::FontSource::Handle(vector.font.clone());
+        }
+        font.font_size = FontSize::Px(letters.size * grow);
+        let own = letters.color.to_srgba();
+        let greyed = (own.red - own.blue).abs() < 0.05 && own.red < 0.7;
+        color.0 = hud.with_alpha(if greyed { 0.45 } else { own.alpha });
+        // The game's own letters are pictures: they take the plain words' place.
+        if let (None, Some(_), Some(mut plain)) = (&face.vector, &face.image, plain) {
+            plain.0.clear();
+            transform.translation = bevy::ui::Val2::ZERO;
+            commands.entity(entity).despawn_related::<Children>().with_children(|p| {
+                hud_widget::draw_words(p, face, &letters.text, letters.size, color.0, letters.centred);
+            });
+            continue;
+        }
+        if letters.centred {
+            transform.translation = bevy::ui::Val2::percent(-50.0, 0.0);
+        }
+    }
 }
 
 fn spawn_text(commands: &mut Commands, root: Entity, spec: &HudTextSpec) -> Entity {
@@ -517,6 +603,8 @@ pub fn publish_camera_projection(
 
 #[allow(clippy::too_many_arguments)]
 pub fn drive_codemod_hud(
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    bindings: Option<Res<nvf_play::bindings::Bindings>>,
     mut commands: Commands,
     bridge: Option<Res<Phase2b1Bridge>>,
     p2a: Option<Res<Phase2aBridge>>,
@@ -555,6 +643,13 @@ pub fn drive_codemod_hud(
             }
         }
     }
+    // Free-form overlays have no prompt flag. Recognize the bound activation hint,
+    // including the bracketed form used by scripts, without blanking other readouts.
+    let active = mounts.as_deref().is_some_and(|b| b.door_prompt_active());
+    let key = bindings.as_deref().map(|b|b.prompt(nvf_play::bindings::Control::Activate));
+    let is_prompt = |text: &str| key.as_deref().is_some_and(|k| {
+        text.split_whitespace().any(|word|word==k || word.strip_prefix('[').and_then(|s|s.strip_suffix(']'))==k.strip_suffix(')'))
+    });
     let actions = bridge.drain_hud();
     for action in actions {
         match action {
@@ -676,20 +771,68 @@ pub fn drive_codemod_hud(
                         }
                     }
                 }
-                Phase2b1Command::DrawText { owner, token, spec } => {
+                Phase2b1Command::DrawText { owner, token, mut spec } => {
                     let root = ensure_root(&mut commands, &mut state, shown);
+                    if let Some(widget) = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images) {
+                        let entity = commands.spawn((hud_widget::bundle(widget.clone()), ZIndex(spec.z_order), ChildOf(root))).id();
+                        state.elements.insert((owner, token), LiveHudElement { entity, kind: HudElementKind::Widget(widget), remaining_ttl: spec.ttl_secs });
+                        state.elements_spawned += 1;
+                        continue;
+                    }
+                    let letters = hud_letters(&mut spec);
                     let entity = spawn_text(&mut commands, root, &spec);
+                    if let Some(letters) = letters {
+                        commands.entity(entity).insert(letters);
+                    }
                     state.elements.insert(
                         (owner, token),
                         LiveHudElement {
                             entity,
-                            kind: HudElementKind::Text,
+                            kind: HudElementKind::Text {prompt:is_prompt(&spec.text),hidden:false},
                             remaining_ttl: spec.ttl_secs,
                         },
                     );
                     state.elements_spawned += 1;
                 }
-                Phase2b1Command::UpdateText { owner, token, spec } => {
+                Phase2b1Command::UpdateText { owner, token, mut spec } => {
+                    let key = (owner.clone(), token);
+                    let Some(entry) = state.elements.get(&key) else { continue };
+                    let was_widget = matches!(&entry.kind, HudElementKind::Widget(_));
+                    let widget = hud_row(&mut state, p2a.as_deref(), &owner.mod_id, &spec, &mut images);
+                    if was_widget != widget.is_some() {
+                        let root = ensure_root(&mut commands, &mut state, shown);
+                        let entry = state.elements.get_mut(&key).unwrap();
+                        commands.entity(entry.entity).try_despawn();
+                        entry.remaining_ttl = spec.ttl_secs;
+                        if let Some(row) = widget {
+                            entry.entity = commands.spawn((hud_widget::bundle(row.clone()), ZIndex(spec.z_order), ChildOf(root))).id();
+                            entry.kind = HudElementKind::Widget(row);
+                        } else {
+                            let letters = hud_letters(&mut spec);
+                            entry.entity = spawn_text(&mut commands, root, &spec);
+                            if let Some(letters) = letters {
+                                commands.entity(entry.entity).insert(letters);
+                            }
+                            entry.kind = HudElementKind::Text { prompt: is_prompt(&spec.text), hidden: false };
+                        }
+                        continue;
+                    }
+                    if let Some(row) = widget {
+                        let entry = state.elements.get_mut(&key).unwrap();
+                        entry.remaining_ttl = spec.ttl_secs;
+                        commands.entity(entry.entity).insert(ZIndex(spec.z_order));
+                        if let HudElementKind::Widget(old) = &mut entry.kind {
+                            if *old != row {
+                                *old = row.clone();
+                                commands.entity(entry.entity).insert(hud_widget::bundle(row));
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(LiveHudElement { kind: HudElementKind::Text { prompt, .. }, .. }) = state.elements.get_mut(&key) {
+                        *prompt = is_prompt(&spec.text);
+                    }
+                    let letters = hud_letters(&mut spec);
                     crate::codemod_probe::add(crate::codemod_probe::K::TextUpdates, 1);
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {
                         entry.remaining_ttl = spec.ttl_secs;
@@ -708,6 +851,12 @@ pub fn drive_codemod_hud(
                             font.font_size = FontSize::Px(spec.font_size);
                             color.0 = rgba_to_color(spec.color);
                             layout.justify = justify_for(spec.align);
+                        }
+                        // Put in again after the plain values above, so it is drawn over them.
+                        if let Some(letters) = letters {
+                            commands.entity(entry.entity).insert(letters);
+                        } else {
+                            commands.entity(entry.entity).remove::<HudLetters>().despawn_related::<Children>();
                         }
                         if spec.shadow {
                             commands.entity(entry.entity).insert(TextShadow::default());
@@ -889,6 +1038,13 @@ pub fn drive_codemod_hud(
     let dt = time.delta_secs().clamp(0.0, 0.25);
     let mut expired = Vec::new();
     for (key, elem) in &mut state.elements {
+        if let HudElementKind::Text {prompt,hidden}=&mut elem.kind {
+            let hide=active && *prompt;
+            if *hidden!=hide {
+                *hidden=hide;
+                commands.entity(elem.entity).insert(if hide {Visibility::Hidden} else {Visibility::Inherited});
+            }
+        }
         if let Some(ref mut ttl) = elem.remaining_ttl {
             *ttl -= dt;
             if *ttl <= 0.0 {
@@ -929,7 +1085,7 @@ mod tests {
             .init_resource::<HudView>()
             .init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
-            .add_systems(Update, (publish_camera_projection, drive_codemod_hud));
+            .add_systems(Update, (publish_camera_projection, drive_codemod_hud, style_hud_letters).chain());
         app.world_mut().resource_mut::<HudView>().shown = true;
         app
     }
@@ -984,6 +1140,41 @@ mod tests {
         assert!(!state.icon_cache.contains_key(&("mod-a".into(), "assets/a.png".into())));
         assert!(state.icon_cache.contains_key(&("mod-b".into(), "assets/b.png".into())));
         assert_eq!(state.icon_cache_bytes, 8192);
+    }
+
+    #[test]
+    fn marked_words_lose_the_mark_and_are_drawn_in_the_hud_manner() {
+        let spec = |text: &str, align| HudTextSpec {
+            x: 0.5,
+            y: 0.5,
+            text: text.to_owned(),
+            font_size: 20.0,
+            color: fnv_codemod::phase2b1::Rgba { r: 0.6, g: 0.6, b: 0.6, a: 1.0 },
+            align,
+            shadow: true,
+            z_order: 0,
+            ttl_secs: None,
+        };
+        let mut plain = spec("Refuel", TextAlign::Center);
+        assert_eq!(hud_letters(&mut plain), None);
+        let mut row = spec("\u{2063}hud\u{2063}ammo\u{2063}0\u{2063}x\u{2063}\u{2063}", TextAlign::Left);
+        assert_eq!(hud_letters(&mut row), None);
+        let mut marked = spec("Refuel\u{2063}", TextAlign::Center);
+        let letters = hud_letters(&mut marked).unwrap();
+        assert_eq!(marked.text, "Refuel");
+        assert!(letters.centred);
+        assert!((letters.x - (0.5 + 0.3 * 20.0 * 6.0 / 1600.0)).abs() < 1e-6);
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>().add_systems(Update, style_hud_letters);
+        let words = app
+            .world_mut()
+            .spawn((letters, Node::default(), TextFont::default(), TextColor::default(), bevy::ui::UiTransform::default()))
+            .id();
+        app.update();
+        let words = app.world().entity(words);
+        assert_eq!(words.get::<TextColor>().unwrap().0, nvf_play::interface::amber(255.0).with_alpha(0.45));
+        assert_eq!(words.get::<bevy::ui::UiTransform>().unwrap().translation, bevy::ui::Val2::percent(-50.0, 0.0));
     }
 
     #[test]

@@ -367,6 +367,41 @@ pub fn picture_held_in_coop(mode: MenuPause, paused: bool, state: PlayState, run
     }
 }
 
+/// Whether the game stands still for the scripts and the code mods, asked in one place: under
+/// the pause menu, and while photo mode holds the world or is about to (its entry of the pause
+/// menu asks for it before the menu is gone, and those few frames are not play). While another
+/// co-op player keeps the world going it never does. The scripts' frame
+/// (`crate::script::run_scripts`), the mod host's hold (`crate::codemods`), a mod's input, its
+/// camera and its sounds all ask this.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct GameHold<'w> {
+    paused: Option<Res<'w, Paused>>,
+    coop: Option<Res<'w, crate::coop_hold::CoopHold>>,
+    photo: Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    request: Option<Res<'w, crate::photo_mode::PhotoRequest>>,
+    state: Option<Res<'w, State<PlayState>>>,
+}
+
+impl GameHold<'_> {
+    /// Another co-op player is in play: nothing of this player's stops the world.
+    pub fn world_runs(&self) -> bool {
+        self.coop.as_deref().is_some_and(|h| h.world_runs())
+    }
+
+    /// Photo mode has the world, or gets it as soon as the pause menu is gone.
+    pub fn by_photo(&self) -> bool {
+        // Asked for from a conversation, it waits for that to end, and the conversation goes on.
+        let asked = self.request.as_deref().is_some_and(|r| r.0)
+            && self.state.as_deref().is_none_or(|s| *s.get() != PlayState::Dialogue)
+            && !self.world_runs();
+        asked || self.photo.as_deref().is_some_and(|p| p.holds_world())
+    }
+
+    pub fn holds(&self) -> bool {
+        self.by_photo() || (self.paused.as_deref().is_some_and(|p| p.0) && !self.world_runs())
+    }
+}
+
 /// Real time spent while the virtual clock stood still, and this frame's share of it.
 #[derive(Resource, Default, Debug)]
 pub struct PlayClock {
@@ -4244,6 +4279,9 @@ type PauseOpenBlocks<'w> = (
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
     Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+    // A code mod's menu may keep this press (`consume-control("pause")`), counted in real time.
+    Option<ResMut<'w, crate::codemod_p2b::ControlConsumeState>>,
+    Option<Res<'w, Time<Real>>>,
 );
 
 /// The play state and the Pip-Boy a pause menu opens over ([`OverPipBoy`]).
@@ -4262,7 +4300,7 @@ fn open(
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
     form: Option<Res<FormOver>>,
-    (photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
+    (photo, live_tool, phase3f, phase3g, mut consumed, real): PauseOpenBlocks<'_>,
     (state, under, over): PauseOpenUnder<'_>,
 ) {
     let keys = keys.snapshot();
@@ -4302,6 +4340,15 @@ fn open(
         || phase3g.is_some_and(|b| b.is_devtools_open()))
         && !by_aid
         && by_script.is_none()
+    {
+        return;
+    }
+    // Last, so that a press something above already takes is not counted against a mod. Only
+    // in the world itself: over the game's own screens (a conversation) Esc stays the game's.
+    if !by_aid
+        && by_script.is_none()
+        && state.as_ref().is_none_or(|s| *s.get() == PlayState::Playing)
+        && consumed.as_mut().is_some_and(|c| c.takes_pause_press(real.map_or(0.0, |t| t.elapsed_secs_f64())))
     {
         return;
     }
@@ -5093,8 +5140,9 @@ fn search_keys(events: &[KeyboardInput], modifiers: bool) -> Vec<SearchKey> {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CaptureText;
 
-/// Text boxes that take the keyboard: a form, the live tool, the character creator, the co-op chat line.
-type TypingOver<'w> = (Option<Res<'w, FormOver>>, Option<Res<'w, crate::live_tool::LiveTool>>, Option<Res<'w, crate::creator::CreatorMenu>>, Option<Res<'w, crate::coop_chat::ChatLine>>);
+/// Text boxes that take the keyboard: a form, the live tool, the character creator, the co-op chat line,
+/// a code mod's box.
+type TypingOver<'w> = (Option<Res<'w, FormOver>>, Option<Res<'w, crate::live_tool::LiveTool>>, Option<Res<'w, crate::creator::CreatorMenu>>, Option<Res<'w, crate::coop_chat::ChatLine>>, Option<Res<'w, crate::bindings::ModTextFocus>>);
 
 /// Every frame, open or not, so nothing typed before the search opened comes in later:
 /// the keyboard's messages read, the search's keys kept for the pause menu while the
@@ -5107,7 +5155,7 @@ fn collect_search_keys(
     paused: Option<Res<Paused>>,
     page: Option<Res<Page>>,
     view: Option<Res<PauseView>>,
-    (form, live_tool, creator, chat): TypingOver,
+    (form, live_tool, creator, chat, mod_box): TypingOver,
     mut out: ResMut<SearchKeys>,
     mut capture: ResMut<crate::bindings::KeyboardCapture>,
 ) {
@@ -5123,7 +5171,7 @@ fn collect_search_keys(
     out.0 = if open { search_keys(&events, modifiers) } else { Vec::new() };
     // A live tool's text field (nvforever's visual preset editor) or the character creator's
     // preset name box holds the keys too. So does the co-op chat line (`crate::coop_chat`).
-    let typing = live_tool.is_some_and(|t| t.typing()) || creator.is_some_and(|c| c.is_typing()) || chat.is_some_and(|c| c.open);
+    let typing = live_tool.is_some_and(|t| t.typing()) || creator.is_some_and(|c| c.is_typing()) || chat.is_some_and(|c| c.open) || mod_box.is_some_and(|m| m.0);
     capture.set_if_neq(crate::bindings::KeyboardCapture(open || form.is_some_and(|f| f.0) || typing));
 }
 
@@ -8058,6 +8106,7 @@ mod tests {
         }
     }
 
+    /// The pause menu's opening alone, as a frame of the world runs it.
     fn pause_open_app() -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>().init_resource::<Time>().init_resource::<PlayClock>()
@@ -8103,6 +8152,28 @@ mod tests {
         esc(&mut app);
         app.world_mut().run_schedule(Update);
         assert!(!app.world().resource::<Paused>().0, "the closing frame: the tool's Esc");
+        esc(&mut app);
+        app.update();
+        assert!(app.world().resource::<Paused>().0, "the next Esc pauses");
+    }
+
+    /// `consume-control("pause")`: a code mod's menu keeps Esc. The mods ask after the pause
+    /// menu's frame is read, so what was asked the frame before counts.
+    #[test]
+    fn esc_a_code_mod_menu_holds_opens_no_pause_menu() {
+        let mut app = pause_open_app();
+        app.init_resource::<crate::codemod_p2b::ControlConsumeState>();
+        let ask = |app: &mut App| {
+            let mut c = app.world_mut().resource_mut::<crate::codemod_p2b::ControlConsumeState>();
+            c.consume_control("wheel", "pause");
+            c.clear_frame();
+        };
+        ask(&mut app);
+        esc(&mut app);
+        app.update();
+        assert!(!app.world().resource::<Paused>().0, "the menu's Esc");
+        // The menu closed on it and asks no more: the next frame's Esc pauses.
+        app.world_mut().resource_mut::<crate::codemod_p2b::ControlConsumeState>().clear_frame();
         esc(&mut app);
         app.update();
         assert!(app.world().resource::<Paused>().0, "the next Esc pauses");
@@ -11201,5 +11272,44 @@ mod tests {
         );
 
         // What counts as an overlay: `tiles::mods` tests (#6798).
+    }
+}
+
+#[cfg(test)]
+mod game_hold_tests {
+    use super::*;
+    use crate::coop_hold::CoopHold;
+    use crate::photo_mode::{open_for_test, PhotoRequest};
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn ask(hold: GameHold) -> bool {
+        hold.holds()
+    }
+
+    fn holds(world: &mut World) -> bool {
+        world.run_system_once(ask).unwrap()
+    }
+
+    #[test]
+    fn the_pause_menu_and_photo_mode_hold_the_mods_unless_another_player_is_in_play() {
+        let mut world = World::new();
+        assert!(!holds(&mut world));
+        world.insert_resource(Paused(true));
+        assert!(holds(&mut world));
+        // The menu's photo mode entry: the menu is gone, photo mode not yet open.
+        world.insert_resource(Paused(false));
+        world.insert_resource(PhotoRequest(true));
+        world.insert_resource(State::new(PlayState::Playing));
+        assert!(holds(&mut world), "no frame of play between the two");
+        world.insert_resource(State::new(PlayState::Dialogue));
+        assert!(!holds(&mut world), "a conversation goes on until it ends");
+        world.insert_resource(PhotoRequest(false));
+        world.insert_resource(open_for_test(false));
+        assert!(holds(&mut world));
+        world.insert_resource(open_for_test(true));
+        assert!(!holds(&mut world), "in co-op only the view is held");
+        world.insert_resource(Paused(true));
+        world.insert_resource(CoopHold { active: true, others_in_play: true, me_in_menu: true });
+        assert!(!holds(&mut world));
     }
 }

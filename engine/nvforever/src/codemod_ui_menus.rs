@@ -25,8 +25,8 @@ use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::{Rgba, TextAlign};
 use fnv_codemod::phase3a::EventV03;
 use fnv_codemod::phase3f::{
-    UiGridSlot, UiLayoutMode, UiMenuEvent, UiMenuEventKind, UiPanelSpec, UiPreview3dSpec,
-    UiWidgetKind, UiWidgetSpec, UiWidgetValue, MAX_GLOBAL_PREVIEW_3D,
+    split_preview_asset_path, PreviewFraming, UiGridSlot, UiLayoutMode, UiMenuEvent, UiMenuEventKind,
+    UiPanelSpec, UiPreview3dSpec, UiWidgetKind, UiWidgetSpec, UiWidgetValue, MAX_GLOBAL_PREVIEW_3D,
 };
 use nvf_play::codemod_p2a::{fnv_codemod, Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p3f::{Phase3fBridge, Phase3fEngineOp};
@@ -120,16 +120,29 @@ struct LivePreview3d {
     model_root: Entity,
     light_entities: Vec<Entity>,
     image: Handle<Image>,
+    /// Real glTF path (framing query stripped); the stage is reused while this is unchanged.
     asset_path: String,
     yaw_deg: f32,
     pitch_deg: f32,
     zoom: f32,
     auto_spin_deg_per_sec: f32,
+    framing: PreviewFraming,
+    /// Named glTF node world positions in model space (pre-normalization).
+    node_positions: BTreeMap<String, Vec3>,
+    /// Bounds centre and uniform scale applied to the model root (see `compute_preview_normalization`).
+    norm_center: Vec3,
+    norm_scale: f32,
+    /// Resolved framing points in stage space (None when absent or node missing).
+    focus_stage: Option<Vec3>,
+    eye_stage: Option<Vec3>,
+    /// Gentle yaw sway phase used for focused (non-first-person) previews.
+    sway_phase: f32,
 }
 
 struct LivePanel {
     spec: UiPanelSpec,
     visible: bool,
+    just_opened: bool,
     active_tab: u32,
     widgets: BTreeMap<String, UiWidgetSpec>,
     list_scroll: BTreeMap<String, usize>,
@@ -144,6 +157,7 @@ impl LivePanel {
         Self {
             spec,
             visible,
+            just_opened: visible,
             active_tab: 0,
             widgets: BTreeMap::new(),
             list_scroll: BTreeMap::new(),
@@ -179,6 +193,15 @@ impl LivePanel {
                 })
             })
             .collect()
+    }
+
+    fn first_hud_text_input(&self) -> Option<String> {
+        if !self.spec.panel_key.starts_with(HUD_PANEL_PREFIX) {
+            return None;
+        }
+        self.focusable_widget_ids()
+            .into_iter()
+            .find(|id| self.widgets.get(id).is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_))))
     }
 }
 
@@ -308,6 +331,17 @@ impl CodemodUiMenusState {
         self.panels.values().any(|p| p.spec.modal && p.visible)
     }
 
+    /// End every drag without its drop.
+    fn end_drags(&mut self) {
+        self.slider_drag = None;
+        self.orbit_drag = None;
+        if let Some(drag) = self.grid_drag.take() {
+            if let Some(panel) = self.panels.get_mut(&(drag.owner, drag.token)) {
+                panel.dirty = true;
+            }
+        }
+    }
+
     fn clear_panel_interaction(&mut self, owner: &OwnerScope, token: HandleToken) {
         if self.focused.as_ref().is_some_and(|f| f.owner == *owner && f.token == token) {
             self.focused = None;
@@ -359,6 +393,74 @@ impl CodemodUiMenusState {
         self.used_preview_slots.iter().filter(|&&u| u).count()
     }
 
+    /// Return `(mod_id, model_root)` for a live `Preview3d` widget so systems like
+    /// `vehicle_paint` can update materials on the preview turntable in real time.
+    pub fn preview_model_root(&self, panel_key: &str, widget_id: &str) -> Option<(String, Entity)> {
+        for ((owner, _), panel) in &self.panels {
+            if panel.spec.panel_key == panel_key {
+                if let Some(live) = panel.previews.get(widget_id) {
+                    return Some((owner.mod_id.to_string(), live.model_root));
+                }
+            }
+        }
+        None
+    }
+
+    /// The visible `preview-3d` widget whose framing names a live vehicle (`vehicle=`), topmost
+    /// visible panel first: the game camera frames that vehicle instead of a separate model
+    /// (`crate::codemod_ui_live_camera`).
+    pub fn live_vehicle_preview(&self) -> Option<LiveVehiclePreview> {
+        for ((owner, token), panel) in self.panels.iter().rev() {
+            if !panel.visible {
+                continue;
+            }
+            for (wid, w) in &panel.widgets {
+                if !panel.is_widget_visible_in_tab(w) {
+                    continue;
+                }
+                let UiWidgetKind::Preview3d(p) = &w.kind else { continue };
+                let Some(framing) = live_vehicle_framing(&p.asset_path) else { continue };
+                let screen_x_ndc = match PanelLayoutKind::from_spec(&panel.spec) {
+                    // The split work page draws the menu on the left 45 %; the vehicle sits in
+                    // the middle of the free right side (`rebuild_split_work_ui`).
+                    PanelLayoutKind::SplitWork => {
+                        live_preview_screen_x_ndc(panel.spec.x, panel.spec.w, 0.45)
+                    }
+                    _ => 0.0,
+                };
+                return Some(LiveVehiclePreview {
+                    key: format!(
+                        "{}:{}:{}:{}:{:.3}:{:.3}:{:.3}",
+                        owner.mod_id, token, wid, p.asset_path, p.yaw_deg, p.pitch_deg, p.zoom
+                    ),
+                    framing,
+                    yaw_deg: p.yaw_deg,
+                    pitch_deg: p.pitch_deg,
+                    zoom: p.zoom,
+                    auto_spin_deg_per_sec: p.auto_spin_deg_per_sec,
+                    screen_x_ndc,
+                });
+            }
+        }
+        None
+    }
+
+    /// Handle token of the live vehicle a visible `preview-3d` widget frames (`vehicle=`), so
+    /// `vehicle_paint` can show the widget's preview paint on that vehicle itself.
+    pub fn preview_live_vehicle(&self, panel_key: &str, widget_id: &str) -> Option<u64> {
+        self.panels.values().find_map(|panel| {
+            if !panel.visible || panel.spec.panel_key != panel_key {
+                return None;
+            }
+            let w = panel.widgets.get(widget_id)?;
+            if !panel.is_widget_visible_in_tab(w) {
+                return None;
+            }
+            let UiWidgetKind::Preview3d(p) = &w.kind else { return None };
+            live_vehicle_framing(&p.asset_path)?.vehicle
+        })
+    }
+
     fn alloc_preview_slot(&mut self) -> Option<usize> {
         for (i, used) in self.used_preview_slots.iter_mut().enumerate() {
             if !*used {
@@ -392,6 +494,40 @@ impl CodemodUiMenusState {
                 .find(|(_, p)| p.visible)
                 .map(|(k, _)| k.clone())
         })
+    }
+}
+
+/// A visible `preview-3d` widget that frames a live vehicle with the game camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveVehiclePreview {
+    /// Identity of the shot (widget, framing, angles): a change starts a new eased move.
+    pub key: String,
+    pub framing: PreviewFraming,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub zoom: f32,
+    pub auto_spin_deg_per_sec: f32,
+    /// Horizontal screen position (NDC, -1 left .. 1 right) the subject is framed at.
+    pub screen_x_ndc: f32,
+}
+
+/// Framing of a `preview-3d` asset path when it names a live vehicle (`vehicle=`), else `None`.
+pub fn live_vehicle_framing(asset_path: &str) -> Option<PreviewFraming> {
+    split_preview_asset_path(asset_path)
+        .ok()
+        .map(|(_, f)| f)
+        .filter(|f| f.vehicle.is_some())
+}
+
+/// NDC x of the middle of the part of a panel right of its menu column (`menu_frac` of its
+/// width), clamped so the subject never leaves the screen.
+pub fn live_preview_screen_x_ndc(panel_x: f32, panel_w: f32, menu_frac: f32) -> f32 {
+    let mid = panel_x + panel_w * (menu_frac + (1.0 - menu_frac) * 0.5);
+    let ndc = mid * 2.0 - 1.0;
+    if ndc.is_finite() {
+        ndc.clamp(-0.6, 0.6)
+    } else {
+        0.0
     }
 }
 
@@ -432,6 +568,129 @@ pub fn preview_camera_transform(stage_origin: Vec3, yaw_deg: f32, pitch_deg: f32
         dist * pitch.cos() * yaw.cos(),
     );
     Transform::from_translation(stage_origin + offset).looking_at(stage_origin, Vec3::Y)
+}
+
+/// Half-amplitude of the gentle yaw sway used instead of a full turntable on focused previews.
+pub const PREVIEW_FOCUS_SWAY_DEG: f32 = 20.0;
+
+/// Collect the model-space world position of every named node in a parsed glTF asset
+/// (first node of a given name wins).
+pub fn collect_gltf_node_positions(asset: &crate::codemod_gltf::ParsedGltfAsset) -> BTreeMap<String, Vec3> {
+    fn visit(node: &crate::codemod_gltf::ParsedGltfNode, parent: Mat4, out: &mut BTreeMap<String, Vec3>) {
+        let mat = parent * node.transform.to_matrix();
+        if let Some(name) = &node.name {
+            out.entry(name.clone()).or_insert_with(|| mat.transform_point3(Vec3::ZERO));
+        }
+        for child in &node.children {
+            visit(child, mat, out);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for root in &asset.roots {
+        visit(root, Mat4::IDENTITY, &mut out);
+    }
+    out
+}
+
+/// Map a model-space point onto the preview stage (model root = `stage_origin - center * scale`, uniform `scale`).
+pub fn preview_model_to_stage(stage_origin: Vec3, center: Vec3, scale: f32, p: Vec3) -> Vec3 {
+    stage_origin + (p - center) * scale
+}
+
+/// Resolve `focus_node`/`eye_node` (+ offsets) of a framing into stage-space points.
+/// A missing node yields `None` for that point (caller falls back to the bounds centre).
+pub fn resolve_preview_framing(
+    framing: &PreviewFraming,
+    nodes: &BTreeMap<String, Vec3>,
+    stage_origin: Vec3,
+    center: Vec3,
+    scale: f32,
+) -> (Option<Vec3>, Option<Vec3>) {
+    let focus = framing.focus_node.as_ref().and_then(|n| nodes.get(n)).map(|p| {
+        preview_model_to_stage(stage_origin, center, scale, *p + Vec3::from_array(framing.focus_offset))
+    });
+    let eye = if framing.first_person {
+        framing.eye_node.as_ref().and_then(|n| nodes.get(n)).map(|p| {
+            preview_model_to_stage(stage_origin, center, scale, *p + Vec3::from_array(framing.eye_offset))
+        })
+    } else {
+        None
+    };
+    (focus, eye)
+}
+
+/// Where a framed preview looks, in stage space: the focus point and first-person eye (each
+/// `None` when the framing names no such node) and the normalization scale that turns the
+/// framing's metre distances into stage units.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewStageFocus {
+    /// The point the camera looks at; `None` looks at the stage origin.
+    pub focus_stage: Option<Vec3>,
+    /// The first-person eye position; `None` for an orbiting camera.
+    pub eye_stage: Option<Vec3>,
+    /// Normalization scale applied to the framing's distance.
+    pub scale: f32,
+}
+
+/// Camera for a framed preview. With no focus point, no first-person eye and no explicit
+/// distance this is bit-for-bit `preview_camera_transform`.
+///
+/// * First person (`eye_stage` set): camera sits at the eye looking at `focus_stage`
+///   (or the stage origin when there is no focus); no turntable.
+/// * Focused/close-up: orbit `focus_stage` (or the stage origin when only `distance` is set) at
+///   `framing.distance * scale` normalized units, else the zoom-derived distance.
+pub fn preview_camera_transform_framed(
+    stage_origin: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    framing: &PreviewFraming,
+    stage: PreviewStageFocus,
+) -> Transform {
+    let PreviewStageFocus { focus_stage, eye_stage, scale } = stage;
+    if let Some(eye) = eye_stage {
+        let target = focus_stage.unwrap_or(stage_origin);
+        if (target - eye).length_squared() < 1e-8 {
+            // Degenerate: eye on the target; look down the model's -Z.
+            return Transform::from_translation(eye).looking_to(Vec3::NEG_Z, Vec3::Y);
+        }
+        return Transform::from_translation(eye).looking_at(target, Vec3::Y);
+    }
+    if focus_stage.is_none() && framing.distance.is_none() {
+        return preview_camera_transform(stage_origin, yaw_deg, pitch_deg, zoom);
+    }
+    let center = focus_stage.unwrap_or(stage_origin);
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.clamp(-85.0, 85.0).to_radians();
+    let dist = match framing.distance {
+        Some(d) => (d * scale).max(0.02),
+        None => (2.6 / zoom.clamp(0.2, 10.0)).max(0.3),
+    };
+    let offset = Vec3::new(
+        dist * pitch.cos() * yaw.sin(),
+        dist * pitch.sin(),
+        dist * pitch.cos() * yaw.cos(),
+    );
+    Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
+}
+
+/// Yaw used each frame: first person is fixed, focused previews sway gently when auto-spin is
+/// enabled, everything else is the plain turntable yaw.
+pub fn preview_effective_yaw(base_yaw: f32, framing: &PreviewFraming, auto_spin: f32, sway_phase: f32) -> f32 {
+    if framing.first_person {
+        base_yaw
+    } else if framing.focus_node.is_some() && auto_spin.abs() > 1e-4 {
+        base_yaw + PREVIEW_FOCUS_SWAY_DEG * sway_phase.sin()
+    } else {
+        base_yaw
+    }
+}
+
+/// Field of view (radians) and near plane for a preview camera.
+pub fn preview_projection_params(framing: &PreviewFraming) -> (f32, f32) {
+    let fov = framing.fov_deg.unwrap_or(38.0).to_radians();
+    let near = if framing.first_person { 0.02 } else { 0.05 };
+    (fov, near)
 }
 
 /// Compute world-space AABB `(min, max)` of a parsed glTF asset across all its nodes/primitives.
@@ -491,16 +750,26 @@ pub fn apply_grid_drop(slots: &mut [UiGridSlot], capacity: u32, from_slot: u32, 
     Some(item_id)
 }
 
-fn create_preview_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
+fn create_preview_image(
+    images: &mut Assets<Image>,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> Handle<Image> {
     let size = Extent3d {
         width: width.max(64),
         height: height.max(64),
         depth_or_array_layers: 1,
     };
+    let fill = if transparent {
+        [0, 0, 0, 0]
+    } else {
+        [12, 16, 22, 255]
+    };
     let mut image = Image::new_fill(
         size,
         TextureDimension::D2,
-        &[12, 16, 22, 255],
+        &fill,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     );
@@ -526,14 +795,30 @@ fn spawn_preview_stage(
     let slot = state.alloc_preview_slot()?;
     let layer = RenderLayers::layer(PREVIEW_3D_LAYERS[slot]);
     let stage_origin = Vec3::new(0.0, 0.0, -50_000.0 - (slot as f32) * 500.0);
-    let image = create_preview_image(images, spec.width_px, spec.height_px);
+    let image = create_preview_image(images, spec.width_px, spec.height_px, spec.bg_color.a < 0.05);
+    let (base_path, framing) = match split_preview_asset_path(&spec.asset_path) {
+        Ok((p, f)) => (p.to_owned(), f),
+        Err(err) => {
+            warn!("ui-menus[{mod_id}]: preview-3d framing ignored: {err}");
+            (
+                spec.asset_path.split('?').next().unwrap_or_default().to_owned(),
+                PreviewFraming::default(),
+            )
+        }
+    };
+    let mut node_positions = BTreeMap::new();
+    let mut norm_center = Vec3::ZERO;
+    let mut norm_scale = 1.0_f32;
 
     // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
     let model_root = if let Some(p2a) = p2a {
-        match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &spec.asset_path, None) {
+        match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &base_path, None) {
             Ok(asset) => {
                 let (min, max) = compute_gltf_bounds(&asset);
                 let (center, scale) = compute_preview_normalization(min, max);
+                node_positions = collect_gltf_node_positions(&asset);
+                norm_center = center;
+                norm_scale = scale;
                 let root_tf = Transform::from_translation(stage_origin - center * scale)
                     .with_scale(Vec3::splat(scale));
                 let uploaded: BTreeMap<crate::codemod_gltf_pbr::ImageRoleKey, Handle<Image>> = asset
@@ -566,31 +851,41 @@ fn spawn_preview_stage(
                     for mut prim in node.primitives {
                         crate::codemod_gltf::attach_prim_textures(&mut prim, uploaded);
                         let mesh_h = meshes.add(prim.mesh);
-                        if let (Some(ext), Some(pbr_mats)) =
+                        let mat_name = prim.material_name.take();
+                        let prim_e = if let (Some(ext), Some(pbr_mats)) =
                             (prim.pbr_ext, pbr_materials.as_deref_mut())
                         {
                             let mat_h = pbr_mats.add(crate::codemod_gltf_pbr::CodemodPbrMaterial {
                                 base: prim.material,
                                 extension: ext,
                             });
-                            commands.spawn((
-                                Mesh3d(mesh_h),
-                                MeshMaterial3d(mat_h),
-                                Transform::IDENTITY,
-                                Visibility::Inherited,
-                                layer.clone(),
-                                ChildOf(entity),
-                            ));
+                            commands
+                                .spawn((
+                                    Mesh3d(mesh_h),
+                                    MeshMaterial3d(mat_h),
+                                    Transform::IDENTITY,
+                                    Visibility::Inherited,
+                                    layer.clone(),
+                                    ChildOf(entity),
+                                ))
+                                .id()
                         } else {
                             let mat_h = materials.add(prim.material);
-                            commands.spawn((
-                                Mesh3d(mesh_h),
-                                MeshMaterial3d(mat_h),
-                                Transform::IDENTITY,
-                                Visibility::Inherited,
-                                layer.clone(),
-                                ChildOf(entity),
-                            ));
+                            commands
+                                .spawn((
+                                    Mesh3d(mesh_h),
+                                    MeshMaterial3d(mat_h),
+                                    Transform::IDENTITY,
+                                    Visibility::Inherited,
+                                    layer.clone(),
+                                    ChildOf(entity),
+                                ))
+                                .id()
+                        };
+                        if let Some(name) = mat_name {
+                            commands
+                                .entity(prim_e)
+                                .insert(crate::codemod_gltf::GltfMaterialName(name));
                         }
                     }
                     for child in node.children {
@@ -621,7 +916,7 @@ fn spawn_preview_stage(
                 root
             }
             Err(err) => {
-                warn!("ui-menus[{mod_id}]: failed to load preview-3d {:?}: {err}", spec.asset_path);
+                warn!("ui-menus[{mod_id}]: failed to load preview-3d {:?}: {err}", base_path);
                 let fallback_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
                 let fallback_mat = materials.add(StandardMaterial {
                     base_color: Color::srgb(0.9, 0.55, 0.15),
@@ -651,8 +946,10 @@ fn spawn_preview_stage(
     let key_light = commands
         .spawn((
             DirectionalLight {
-                illuminance: 18_000.0,
-                color: Color::srgb(1.0, 0.96, 0.90),
+                // Neutral studio key: the preview must show the vehicle's own colours
+                // (the paint menu previews paint on it), not a tinted grade.
+                illuminance: 9_000.0,
+                color: Color::srgb(1.0, 0.97, 0.93),
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -664,9 +961,9 @@ fn spawn_preview_stage(
     let fill_light = commands
         .spawn((
             PointLight {
-                intensity: 160_000.0,
+                intensity: 45_000.0,
                 range: 30.0,
-                color: Color::srgb(0.45, 0.85, 1.0),
+                color: Color::srgb(0.92, 0.95, 1.0),
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -677,9 +974,9 @@ fn spawn_preview_stage(
     let rim_light = commands
         .spawn((
             PointLight {
-                intensity: 120_000.0,
+                intensity: 30_000.0,
                 range: 30.0,
-                color: Color::srgb(1.0, 0.72, 0.30),
+                color: Color::srgb(1.0, 0.96, 0.90),
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -689,7 +986,17 @@ fn spawn_preview_stage(
         .id();
 
     let aspect = spec.width_px as f32 / spec.height_px.max(1) as f32;
-    let cam_tf = preview_camera_transform(stage_origin, spec.yaw_deg, spec.pitch_deg, spec.zoom);
+    let (focus_stage, eye_stage) =
+        resolve_preview_framing(&framing, &node_positions, stage_origin, norm_center, norm_scale);
+    let cam_tf = preview_camera_transform_framed(
+        stage_origin,
+        spec.yaw_deg,
+        spec.pitch_deg,
+        spec.zoom,
+        &framing,
+        PreviewStageFocus { focus_stage, eye_stage, scale: norm_scale },
+    );
+    let (cam_fov, cam_near) = preview_projection_params(&framing);
     let camera_entity = commands
         .spawn((
             Name::new(format!("CodemodUiPreviewCam {mod_id}:{widget_id}")),
@@ -705,8 +1012,8 @@ fn spawn_preview_stage(
             Tonemapping::ReinhardLuminance,
             Msaa::Off,
             Projection::Perspective(PerspectiveProjection {
-                fov: 38_f32.to_radians(),
-                near: 0.05,
+                fov: cam_fov,
+                near: cam_near,
                 far: 100.0,
                 aspect_ratio: aspect,
                 ..default()
@@ -723,11 +1030,18 @@ fn spawn_preview_stage(
         model_root,
         light_entities: vec![key_light, fill_light, rim_light],
         image,
-        asset_path: spec.asset_path.clone(),
+        asset_path: base_path,
         yaw_deg: spec.yaw_deg,
         pitch_deg: spec.pitch_deg,
         zoom: spec.zoom,
         auto_spin_deg_per_sec: spec.auto_spin_deg_per_sec,
+        framing,
+        node_positions,
+        norm_center,
+        norm_scale,
+        focus_stage,
+        eye_stage,
+        sway_phase: 0.0,
     })
 }
 
@@ -807,6 +1121,992 @@ fn load_icon_handle(
     Some(handle)
 }
 
+fn ui_text_font(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
+    TextFont {
+        font: bevy::text::FontSource::Handle(font.clone()),
+        font_size: FontSize::Px(px),
+        ..default()
+    }
+}
+
+fn ui_text_font_bold(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
+    TextFont {
+        font: bevy::text::FontSource::Handle(font.clone()),
+        font_size: FontSize::Px(px),
+        weight: bevy::text::FontWeight(700),
+        font_features: nvf_play::vector_font::features(),
+        ..default()
+    }
+}
+
+/// Built-in specialized panel layouts selected via `UiPanelSpec::title`
+/// (prefix `"layout:carousel"`, `"layout:carousel_side_l"`, `"layout:carousel_side_r"`,
+/// or `"layout:split_work"`, with an optional `|<display title>` suffix).
+/// Keeping the layout directive in `title` preserves the frozen API 0.3 WIT enum ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelLayoutKind {
+    Standard,
+    Carousel,
+    CarouselSideLeft,
+    CarouselSideRight,
+    SplitWork,
+}
+
+impl PanelLayoutKind {
+    fn from_spec(spec: &UiPanelSpec) -> Self {
+        let Some(rest) = spec.title.strip_prefix("layout:") else {
+            return Self::Standard;
+        };
+        let tag = rest.split('|').next().unwrap_or("").trim();
+        match tag {
+            "carousel" => Self::Carousel,
+            "carousel_side_l" => Self::CarouselSideLeft,
+            "carousel_side_r" => Self::CarouselSideRight,
+            "split_work" => Self::SplitWork,
+            _ => Self::Standard,
+        }
+    }
+
+    fn is_specialized(self) -> bool {
+        self != Self::Standard
+    }
+}
+
+const LAYOUT_ACCENT: Color = Color::srgba(1.0, 0.42, 0.24, 1.0);
+const LAYOUT_ACCENT_HI: Color = Color::srgba(1.0, 0.72, 0.42, 1.0);
+const LAYOUT_POSITIVE: Color = Color::srgba(0.68, 0.88, 0.56, 0.95);
+const LAYOUT_DISABLED: Color = Color::srgba(0.55, 0.55, 0.55, 0.65);
+
+/// A panel whose key starts so is drawn as one of the game's own menus: the player's HUD
+/// colour on black, and the HUD's letters [design]. Its layout and controls are the same.
+pub const HUD_PANEL_PREFIX: &str = "hud.";
+
+/// The colours this system last wrote on a node of such a panel, so that it restyles only
+/// what the panel drew anew.
+#[derive(Component, Default, Clone, Copy)]
+struct HudStyled {
+    text: Option<Color>,
+    back: Option<Color>,
+    border: Option<Color>,
+}
+
+/// What a panel's own colour becomes. Dimmed words stay dimmed; a dark ground stays black
+/// but the chosen row's, which takes the HUD colour faintly, as the game's menus mark it.
+fn hud_text_colour(own: Color, hud: Color) -> Color {
+    let c = own.to_srgba();
+    let grey = (c.red - c.blue).abs() < 0.05 && c.red < 0.7;
+    hud.with_alpha(if grey { 0.45 } else { c.alpha })
+}
+
+fn hud_ground_colour(own: Color, hud: Color) -> Color {
+    let c = own.to_srgba();
+    let chosen = c.red > 0.15 && c.red > 1.8 * c.blue;
+    if chosen {
+        hud.with_alpha(0.25)
+    } else {
+        Color::srgba(0.0, 0.0, 0.0, c.alpha)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn hud_style_panels(
+    mut commands: Commands,
+    state: Res<CodemodUiMenusState>,
+    data: Option<Res<nvf_assets::GameData>>,
+    mut images: ResMut<Assets<Image>>,
+    children: Query<&Children>,
+    mut nodes: Query<(Option<&mut TextColor>, Option<&mut TextFont>, Option<&mut BackgroundColor>, Option<&mut BorderColor>, Option<&HudStyled>)>,
+    mut font: Local<nvf_play::interface::Kept<Option<Handle<bevy::text::Font>>>>,
+) {
+    let roots = || state.panels.values().filter(|p| p.spec.panel_key.starts_with(HUD_PANEL_PREFIX)).filter_map(|p| p.root_entity);
+    if roots().next().is_none() {
+        return;
+    }
+    let font = font.get_or_make(|| nvf_play::hud_widget::hud_font(data.as_deref(), &mut images, false));
+    let hud = nvf_play::interface::amber(255.0);
+    for root in roots() {
+        for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            let Ok((text, letters, back, border, seen)) = nodes.get_mut(entity) else { continue };
+            let mut now = seen.copied().unwrap_or_default();
+            let mut changed = false;
+            if let Some(mut c) = text {
+                if now.text != Some(c.0) {
+                    c.0 = hud_text_colour(c.0, hud);
+                    now.text = Some(c.0);
+                    changed = true;
+                }
+            }
+            if let (Some(mut f), Some(handle)) = (letters, font.as_ref()) {
+                let source = bevy::text::FontSource::Handle(handle.clone());
+                if f.font != source {
+                    f.font = source;
+                    commands.entity(entity).insert(bevy::ui::widget::TextShadow::default());
+                }
+            }
+            if let Some(mut c) = back {
+                if c.0.alpha() > 0.0 && now.back != Some(c.0) {
+                    c.0 = hud_ground_colour(c.0, hud);
+                    now.back = Some(c.0);
+                    changed = true;
+                }
+            }
+            if let Some(mut c) = border {
+                if c.top.alpha() > 0.0 && now.border != Some(c.top) {
+                    let new = hud.with_alpha(c.top.alpha());
+                    *c = BorderColor::all(new);
+                    now.border = Some(new);
+                    changed = true;
+                }
+            }
+            if changed {
+                commands.entity(entity).insert(now);
+            }
+        }
+    }
+}
+
+fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
+    panel
+        .widgets
+        .get(wid)
+        .and_then(|w| match &w.kind {
+            UiWidgetKind::Label(l) => Some(l.text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
+/// Full-screen 3D carousel showcase layout (`layout:carousel`).
+fn rebuild_carousel_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(36.0), Val::Px(28.0)),
+                ..default()
+            },
+            BackgroundColor(rgba_to_color(panel.spec.bg_color)),
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+
+    // Top bar: currency/status top-right, giant centered title below it.
+    let top_area = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let caps_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::FlexEnd,
+                ..default()
+            },
+            ChildOf(top_area),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(label_text(panel, "caps_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 24.0),
+        TextColor(LAYOUT_ACCENT_HI),
+        ChildOf(caps_row),
+    ));
+
+    commands.spawn((
+        Text::new(label_text(panel, "title_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 58.0),
+        TextColor(LAYOUT_ACCENT),
+        TextLayout::justify(Justify::Center),
+        ChildOf(top_area),
+    ));
+
+    // Middle showcase row: `<` arrow, large center turntable preview, `>` arrow.
+    let mid_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(28.0),
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let prev_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_prev".to_owned(),
+            },
+            Node {
+                padding: UiRect::axes(Val::Px(18.0), Val::Px(12.0)),
+                margin: UiRect::left(Val::Percent(14.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.22)),
+            ChildOf(mid_row),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("<"),
+        ui_text_font_bold(font_handle, 88.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(prev_btn),
+    ));
+
+    let center_frame = commands
+        .spawn((
+            UiButton,
+            PreviewViewportMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "center_preview".to_owned(),
+            },
+            Node {
+                width: Val::Percent(48.0),
+                height: Val::Percent(88.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ChildOf(mid_row),
+        ))
+        .id();
+    if let Some(live) = panel.previews.get("center_preview") {
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            ChildOf(center_frame),
+        ));
+    }
+
+    let next_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_next".to_owned(),
+            },
+            Node {
+                padding: UiRect::axes(Val::Px(18.0), Val::Px(12.0)),
+                margin: UiRect::right(Val::Percent(14.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.22)),
+            ChildOf(mid_row),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(">"),
+        ui_text_font_bold(font_handle, 88.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(next_btn),
+    ));
+
+    // Bottom bar: `Tab back` / `Esc quit` left, price & Buy button centered.
+    let bottom_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::FlexEnd,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let legend_col = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                min_width: Val::Px(200.0),
+                ..default()
+            },
+            ChildOf(bottom_row),
+        ))
+        .id();
+    let back_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_back".to_owned(),
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(legend_col),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Tab back"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(back_btn),
+    ));
+    let quit_btn = commands
+        .spawn((
+            UiButton,
+            CloseButtonMarker {
+                owner: owner.clone(),
+                token,
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(legend_col),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Esc quit"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(quit_btn),
+    ));
+
+    let buy_col = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+            ChildOf(bottom_row),
+        ))
+        .id();
+
+    let price_txt = label_text(panel, "price_lbl").to_owned();
+    let price_col = if price_txt.contains("OWNED") {
+        LAYOUT_POSITIVE
+    } else if price_txt.contains("INSUFFICIENT") {
+        LAYOUT_DISABLED
+    } else {
+        LAYOUT_ACCENT
+    };
+    commands.spawn((
+        Text::new(price_txt),
+        ui_text_font_bold(font_handle, 34.0),
+        TextColor(price_col),
+        ChildOf(buy_col),
+    ));
+
+    if let Some(UiWidgetKind::Button(b)) = panel.widgets.get("buy_btn").map(|w| &w.kind) {
+        let buy_btn = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: "buy_btn".to_owned(),
+                },
+                Node {
+                    padding: UiRect::axes(Val::Px(28.0), Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(if b.enabled {
+                    Color::srgba(0.24, 0.10, 0.05, 0.88)
+                } else {
+                    Color::srgba(0.12, 0.12, 0.14, 0.65)
+                }),
+                BorderColor::all(if b.enabled { LAYOUT_ACCENT } else { LAYOUT_DISABLED }),
+                ChildOf(buy_col),
+            ))
+            .id();
+        commands.spawn((
+            Text::new(b.label.clone()),
+            ui_text_font_bold(font_handle, 24.0),
+            TextColor(if b.enabled { LAYOUT_ACCENT_HI } else { LAYOUT_DISABLED }),
+            ChildOf(buy_btn),
+        ));
+    }
+
+    let status_txt = label_text(panel, "status_lbl");
+    if !status_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(status_txt.to_owned()),
+            ui_text_font_bold(font_handle, 18.0),
+            TextColor(LAYOUT_ACCENT_HI),
+            ChildOf(buy_col),
+        ));
+    }
+
+    // Right spacer to keep center column centered.
+    commands.spawn((
+        Node {
+            min_width: Val::Px(200.0),
+            ..default()
+        },
+        ChildOf(bottom_row),
+    ));
+
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
+/// Frameless side-preview panel for the carousel layout (`layout:carousel_side_l` / `layout:carousel_side_r`).
+fn rebuild_carousel_side_preview_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    is_left: bool,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+    if let Some((wid, live)) = panel.previews.iter().next() {
+        let btn_id = if is_left { "nav_prev" } else { "nav_next" };
+        let frame = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: btn_id.to_owned(),
+                },
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                ChildOf(panel_root),
+            ))
+            .id();
+        let _ = wid;
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(92.0),
+                height: Val::Percent(92.0),
+                ..default()
+            },
+            ChildOf(frame),
+        ));
+    }
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
+/// Two-column split list + live 3D preview layout (`layout:split_work`).
+fn rebuild_split_work_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    focused: Option<&FocusTarget>,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                flex_direction: FlexDirection::Row,
+                padding: UiRect::axes(Val::Px(42.0), Val::Px(32.0)),
+                column_gap: Val::Px(24.0),
+                ..default()
+            },
+            BackgroundColor(rgba_to_color(panel.spec.bg_color)),
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+
+    // Left column: Title, Category Title, Items List, optional Hex Input + Apply, Status, and bottom legend.
+    let left_col = commands
+        .spawn((
+            Node {
+                width: Val::Percent(45.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::FlexStart,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let top_stack = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexStart,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+            ChildOf(left_col),
+        ))
+        .id();
+
+    commands.spawn((
+        Text::new(label_text(panel, "title_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 54.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(top_stack),
+    ));
+
+    let cat_txt = label_text(panel, "cat_lbl");
+    if !cat_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(cat_txt.to_owned()),
+            ui_text_font_bold(font_handle, 34.0),
+            TextColor(LAYOUT_ACCENT_HI),
+            ChildOf(top_stack),
+        ));
+    }
+
+    // Optional stage/variant tabs row.
+    if let Some(w) = panel.widgets.get("stage_tabs") {
+        if let UiWidgetKind::Tabs(t) = &w.kind {
+            let tab_bar = commands
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(8.0),
+                        margin: UiRect::vertical(Val::Px(4.0)),
+                        ..default()
+                    },
+                    ChildOf(top_stack),
+                ))
+                .id();
+            for (idx, lbl) in t.labels.iter().enumerate() {
+                let active = idx as u32 == panel.active_tab;
+                let tb = commands
+                    .spawn((
+                        UiButton,
+                        TabButtonMarker {
+                            owner: owner.clone(),
+                            token,
+                            widget_id: "stage_tabs".to_owned(),
+                            tab_index: idx as u32,
+                        },
+                        Node {
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            ..default()
+                        },
+                        BackgroundColor(if active {
+                            Color::srgba(0.32, 0.12, 0.05, 0.92)
+                        } else {
+                            Color::srgba(0.06, 0.06, 0.08, 0.72)
+                        }),
+                        BorderColor::all(if active { LAYOUT_ACCENT } else { Color::srgba(0.45, 0.30, 0.22, 0.8) }),
+                        ChildOf(tab_bar),
+                    ))
+                    .id();
+                commands.spawn((
+                    Text::new(lbl.clone()),
+                    ui_text_font_bold(font_handle, 17.0),
+                    TextColor(if active { LAYOUT_ACCENT_HI } else { LAYOUT_ACCENT }),
+                    ChildOf(tb),
+                ));
+            }
+        }
+    }
+
+    // Main category / tier / palette list.
+    if let Some(w) = panel.widgets.get("menu_list") {
+        if let UiWidgetKind::ScrollList(sl) = &w.kind {
+            let offset = panel.list_scroll.get("menu_list").copied().unwrap_or(0);
+            let visible_rows = ((sl.max_height_px / 44.0).floor() as usize).max(4);
+            let list_box = commands
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        max_height: Val::Px(sl.max_height_px),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
+                        margin: UiRect::top(Val::Px(4.0)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    ChildOf(top_stack),
+                ))
+                .id();
+            for (idx, item) in sl.items.iter().enumerate().skip(offset).take(visible_rows) {
+                let selected = sl.selected_id.as_deref() == Some(item.id.as_str());
+                let badge_s = item.badge.as_deref().unwrap_or("");
+                let is_owned = badge_s.eq_ignore_ascii_case("OWNED")
+                    || badge_s.eq_ignore_ascii_case("CURRENT");
+                let is_unaffordable = badge_s.starts_with("NO CAPS")
+                    || badge_s.starts_with("LOCKED");
+                let label_color = if is_unaffordable {
+                    LAYOUT_DISABLED
+                } else if is_owned {
+                    LAYOUT_POSITIVE
+                } else if selected {
+                    LAYOUT_ACCENT_HI
+                } else {
+                    LAYOUT_ACCENT
+                };
+                let row = commands
+                    .spawn((
+                        UiButton,
+                        ListItemMarker {
+                            owner: owner.clone(),
+                            token,
+                            widget_id: "menu_list".to_owned(),
+                            item_index: idx,
+                            item_id: item.id.clone(),
+                        },
+                        Node {
+                            width: Val::Percent(100.0),
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            border: UiRect::left(Val::Px(if selected { 4.0 } else { 0.0 })),
+                            ..default()
+                        },
+                        BackgroundColor(if selected {
+                            Color::srgba(0.18, 0.08, 0.04, 0.72)
+                        } else {
+                            Color::srgba(0.0, 0.0, 0.0, 0.20)
+                        }),
+                        BorderColor::all(if selected { LAYOUT_ACCENT_HI } else { Color::NONE }),
+                        ChildOf(list_box),
+                    ))
+                    .id();
+                let txt_col = commands
+                    .spawn((
+                        Node {
+                            flex_direction: FlexDirection::Column,
+                            ..default()
+                        },
+                        ChildOf(row),
+                    ))
+                    .id();
+                commands.spawn((
+                    Text::new(item.label.clone()),
+                    ui_text_font_bold(font_handle, 28.0),
+                    TextColor(label_color),
+                    ChildOf(txt_col),
+                ));
+                if let Some(sub) = &item.sublabel {
+                    if !sub.is_empty() {
+                        commands.spawn((
+                            Text::new(sub.clone()),
+                            ui_text_font_bold(font_handle, 14.0),
+                            TextColor(if is_unaffordable {
+                                LAYOUT_DISABLED
+                            } else {
+                                Color::srgba(0.92, 0.76, 0.62, 0.90)
+                            }),
+                            ChildOf(txt_col),
+                        ));
+                    }
+                }
+                if !badge_s.is_empty() {
+                    let display_badge = badge_s
+                        .strip_prefix("NO CAPS:")
+                        .or_else(|| badge_s.strip_prefix("LOCKED:"))
+                        .unwrap_or(badge_s);
+                    commands.spawn((
+                        Text::new(display_badge.to_owned()),
+                        ui_text_font_bold(font_handle, 22.0),
+                        TextColor(if is_unaffordable {
+                            LAYOUT_DISABLED
+                        } else if is_owned {
+                            LAYOUT_POSITIVE
+                        } else {
+                            LAYOUT_ACCENT_HI
+                        }),
+                        ChildOf(row),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Optional custom hex input + apply button.
+    if let Some(w) = panel.widgets.get("hex_input") {
+        if let UiWidgetKind::TextInput(ti) = &w.kind {
+            let is_focused = focused.is_some_and(|f| {
+                f.owner == *owner && f.token == token && f.widget_id == "hex_input"
+            });
+            let wrap = commands
+                .spawn((
+                    UiButton,
+                    TextInputMarker {
+                        owner: owner.clone(),
+                        token,
+                        widget_id: "hex_input".to_owned(),
+                    },
+                    Node {
+                        width: Val::Percent(88.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(if is_focused { 2.0 } else { 1.5 })),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.05, 0.05, 0.07, 0.88)),
+                    BorderColor::all(if is_focused { LAYOUT_ACCENT_HI } else { LAYOUT_ACCENT }),
+                    ChildOf(top_stack),
+                ))
+                .id();
+            if !ti.label.is_empty() {
+                commands.spawn((
+                    Text::new(ti.label.clone()),
+                    ui_text_font_bold(font_handle, 13.0),
+                    TextColor(LAYOUT_ACCENT),
+                    ChildOf(wrap),
+                ));
+            }
+            let shown = if ti.text.is_empty() {
+                if is_focused {
+                    "_".to_owned()
+                } else {
+                    ti.placeholder.clone()
+                }
+            } else if is_focused {
+                format!("{}_", ti.text)
+            } else {
+                ti.text.clone()
+            };
+            commands.spawn((
+                Text::new(shown),
+                ui_text_font_bold(font_handle, 18.0),
+                TextColor(if ti.text.is_empty() {
+                    LAYOUT_DISABLED
+                } else {
+                    Color::WHITE
+                }),
+                ChildOf(wrap),
+            ));
+        }
+    }
+
+    if let Some(UiWidgetKind::Button(b)) = panel.widgets.get("apply_paint_btn").map(|w| &w.kind) {
+        let abtn = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: "apply_paint_btn".to_owned(),
+                },
+                Node {
+                    padding: UiRect::axes(Val::Px(20.0), Val::Px(7.0)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(if b.enabled {
+                    Color::srgba(0.26, 0.11, 0.05, 0.90)
+                } else {
+                    Color::srgba(0.12, 0.12, 0.14, 0.65)
+                }),
+                BorderColor::all(if b.enabled { LAYOUT_ACCENT } else { LAYOUT_DISABLED }),
+                ChildOf(top_stack),
+            ))
+            .id();
+        commands.spawn((
+            Text::new(b.label.clone()),
+            ui_text_font_bold(font_handle, 20.0),
+            TextColor(if b.enabled { LAYOUT_ACCENT_HI } else { LAYOUT_DISABLED }),
+            ChildOf(abtn),
+        ));
+    }
+
+    let status_txt = label_text(panel, "status_lbl");
+    if !status_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(status_txt.to_owned()),
+            ui_text_font_bold(font_handle, 17.0),
+            TextColor(LAYOUT_ACCENT_HI),
+            ChildOf(top_stack),
+        ));
+    }
+
+    // Bottom-left legend (`Tab back` / `Esc quit` + balance).
+    let bottom_stack = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                ..default()
+            },
+            ChildOf(left_col),
+        ))
+        .id();
+    let caps_txt = label_text(panel, "caps_lbl");
+    if !caps_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(caps_txt.to_owned()),
+            ui_text_font_bold(font_handle, 20.0),
+            TextColor(LAYOUT_ACCENT_HI),
+            ChildOf(bottom_stack),
+        ));
+    }
+    let back_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_back".to_owned(),
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(bottom_stack),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Tab back"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(back_btn),
+    ));
+    let quit_btn = commands
+        .spawn((
+            UiButton,
+            CloseButtonMarker {
+                owner: owner.clone(),
+                token,
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(bottom_stack),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Esc quit"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(LAYOUT_ACCENT),
+        ChildOf(quit_btn),
+    ));
+
+    // Right column: live rotating 3D preview.
+    let right_col = commands
+        .spawn((
+            UiButton,
+            PreviewViewportMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "work_preview".to_owned(),
+            },
+            Node {
+                width: Val::Percent(55.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+    if let Some(live) = panel.previews.get("work_preview") {
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(96.0),
+                height: Val::Percent(82.0),
+                ..default()
+            },
+            ChildOf(right_col),
+        ));
+    }
+
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_panel_ui(
     commands: &mut Commands,
@@ -819,9 +2119,29 @@ fn rebuild_panel_ui(
     icon_cache: &mut BTreeMap<(String, String), Handle<Image>>,
     p2a: Option<&Phase2aBridge>,
     images: &mut Assets<Image>,
+    font_handle: &Handle<bevy::text::Font>,
 ) {
     if let Some(old_root) = panel.root_entity.take() {
         commands.entity(old_root).try_despawn();
+    }
+    match PanelLayoutKind::from_spec(&panel.spec) {
+        PanelLayoutKind::Carousel => {
+            rebuild_carousel_ui(commands, ui_root, owner, token, panel, font_handle);
+            return;
+        }
+        PanelLayoutKind::SplitWork => {
+            rebuild_split_work_ui(commands, ui_root, owner, token, panel, focused, font_handle);
+            return;
+        }
+        PanelLayoutKind::CarouselSideLeft => {
+            rebuild_carousel_side_preview_ui(commands, ui_root, owner, token, panel, true);
+            return;
+        }
+        PanelLayoutKind::CarouselSideRight => {
+            rebuild_carousel_side_preview_ui(commands, ui_root, owner, token, panel, false);
+            return;
+        }
+        PanelLayoutKind::Standard => {}
     }
     let border_col = rgba_to_color(panel.spec.border_color);
     let accent_col = rgba_to_color(panel.spec.accent_color);
@@ -875,10 +2195,7 @@ fn rebuild_panel_ui(
 
     commands.spawn((
         Text::new(panel.spec.title.clone()),
-        TextFont {
-            font_size: FontSize::Px(16.0),
-            ..default()
-        },
+        ui_text_font(font_handle, 16.0),
         TextColor(border_col),
         ChildOf(header),
     ));
@@ -904,10 +2221,7 @@ fn rebuild_panel_ui(
             .id();
         commands.spawn((
             Text::new("ESC [X]"),
-            TextFont {
-                font_size: FontSize::Px(12.0),
-                ..default()
-            },
+            ui_text_font(font_handle, 12.0),
             TextColor(Color::srgba(1.0, 0.85, 0.75, 1.0)),
             ChildOf(close_btn),
         ));
@@ -998,10 +2312,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(l.text.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(l.font_size),
-                        ..default()
-                    },
+                    ui_text_font(font_handle, l.font_size),
                     TextColor(rgba_to_color(l.color)),
                     TextLayout::justify(justify_for(l.align)),
                     ChildOf(wrap),
@@ -1056,10 +2367,7 @@ fn rebuild_panel_ui(
                         .id();
                     commands.spawn((
                         Text::new(lbl.clone()),
-                        TextFont {
-                            font_size: FontSize::Px(13.5),
-                            ..default()
-                        },
+                        ui_text_font(font_handle, 13.5),
                         TextColor(if active {
                             accent_col
                         } else {
@@ -1113,10 +2421,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(b.label.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(13.5),
-                        ..default()
-                    },
+                    ui_text_font(font_handle, 13.5),
                     TextColor(if !b.enabled {
                         Color::srgba(0.55, 0.58, 0.62, 0.7)
                     } else if b.accent {
@@ -1158,13 +2463,13 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(s.label.clone()),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(Color::srgba(0.90, 0.92, 0.95, 1.0)),
                     ChildOf(top_row),
                 ));
                 commands.spawn((
                     Text::new(format!("{:.0}", s.value)),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(accent_col),
                     ChildOf(top_row),
                 ));
@@ -1225,7 +2530,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(t.label.clone()),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(Color::srgba(0.92, 0.93, 0.95, 1.0)),
                     ChildOf(row),
                 ));
@@ -1253,7 +2558,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(if t.checked { "ON" } else { "OFF" }),
-                    TextFont { font_size: FontSize::Px(12.0), ..default() },
+                    ui_text_font(font_handle, 12.0),
                     TextColor(if t.checked { accent_col } else { Color::srgba(0.65, 0.68, 0.72, 1.0) }),
                     ChildOf(pill),
                 ));
@@ -1285,7 +2590,7 @@ fn rebuild_panel_ui(
                 if !ti.label.is_empty() {
                     commands.spawn((
                         Text::new(ti.label.clone()),
-                        TextFont { font_size: FontSize::Px(11.5), ..default() },
+                        ui_text_font(font_handle, 11.5),
                         TextColor(Color::srgba(0.70, 0.76, 0.84, 0.95)),
                         ChildOf(wrap),
                     ));
@@ -1303,7 +2608,7 @@ fn rebuild_panel_ui(
                 };
                 commands.spawn((
                     Text::new(shown),
-                    TextFont { font_size: FontSize::Px(13.5), ..default() },
+                    ui_text_font(font_handle, 13.5),
                     TextColor(col),
                     ChildOf(wrap),
                 ));
@@ -1380,14 +2685,14 @@ fn rebuild_panel_ui(
                         .id();
                     commands.spawn((
                         Text::new(item.label.clone()),
-                        TextFont { font_size: FontSize::Px(13.0), ..default() },
+                        ui_text_font(font_handle, 13.0),
                         TextColor(if selected { accent_col } else { Color::srgba(0.95, 0.95, 0.93, 1.0) }),
                         ChildOf(left_col),
                     ));
                     if let Some(sub) = &item.sublabel {
                         commands.spawn((
                             Text::new(sub.clone()),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(Color::srgba(0.66, 0.72, 0.78, 0.9)),
                             ChildOf(left_col),
                         ));
@@ -1406,7 +2711,7 @@ fn rebuild_panel_ui(
                             .id();
                         commands.spawn((
                             Text::new(badge.clone()),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(border_col),
                             ChildOf(b_node),
                         ));
@@ -1505,7 +2810,7 @@ fn rebuild_panel_ui(
                         };
                         commands.spawn((
                             Text::new(txt),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(Color::srgba(0.95, 0.95, 0.92, 1.0)),
                             TextLayout::justify(Justify::Center),
                             ChildOf(tile),
@@ -1513,7 +2818,7 @@ fn rebuild_panel_ui(
                     } else {
                         commands.spawn((
                             Text::new(format!("#{}", idx + 1)),
-                            TextFont { font_size: FontSize::Px(10.5), ..default() },
+                            ui_text_font(font_handle, 10.5),
                             TextColor(Color::srgba(0.40, 0.44, 0.50, 0.7)),
                             ChildOf(tile),
                         ));
@@ -1604,6 +2909,7 @@ fn apply_phase3f_ops_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
     mut images: ResMut<Assets<Image>>,
+    mut fonts: Option<ResMut<Assets<bevy::text::Font>>>,
 ) {
     let Some(bridge) = bridge else { return };
     let ops = bridge.drain_engine_ops();
@@ -1630,6 +2936,7 @@ fn apply_phase3f_ops_system(
                 if let Some(panel) = state.panels.get_mut(&(owner.clone(), token)) {
                     if panel.visible != visible {
                         panel.visible = visible;
+                        panel.just_opened = visible;
                         panel.dirty = true;
                     }
                 }
@@ -1651,14 +2958,38 @@ fn apply_phase3f_ops_system(
                 let wid = widget.widget_id.clone();
 
                 // Remove old preview if widget kind changed or asset path changed.
+                // A preview naming a live vehicle (`vehicle=`) draws no separate model: the game
+                // camera frames the real vehicle (`crate::codemod_ui_live_camera`), so any old
+                // stage for this widget goes and none is spawned.
+                let live_vehicle = new_preview_spec
+                    .as_ref()
+                    .is_some_and(|p| live_vehicle_framing(&p.asset_path).is_some());
                 let needs_new_preview = if let Some(panel) = state.panels.get_mut(&key) {
-                    if let Some(ref pspec) = new_preview_spec {
+                    if let Some(pspec) = new_preview_spec.as_ref().filter(|_| !live_vehicle) {
                         match panel.previews.get_mut(&wid) {
-                            Some(existing) if existing.asset_path == pspec.asset_path => {
+                            Some(existing)
+                                if existing.asset_path
+                                    == pspec.asset_path.split('?').next().unwrap_or_default() =>
+                            {
                                 existing.yaw_deg = pspec.yaw_deg;
                                 existing.pitch_deg = pspec.pitch_deg;
                                 existing.zoom = pspec.zoom;
                                 existing.auto_spin_deg_per_sec = pspec.auto_spin_deg_per_sec;
+                                let framing = split_preview_asset_path(&pspec.asset_path)
+                                    .map(|(_, f)| f)
+                                    .unwrap_or_default();
+                                if framing != existing.framing {
+                                    let (focus, eye) = resolve_preview_framing(
+                                        &framing,
+                                        &existing.node_positions,
+                                        existing.stage_origin,
+                                        existing.norm_center,
+                                        existing.norm_scale,
+                                    );
+                                    existing.framing = framing;
+                                    existing.focus_stage = focus;
+                                    existing.eye_stage = eye;
+                                }
                                 false
                             }
                             Some(_) => {
@@ -1854,6 +3185,10 @@ fn apply_phase3f_ops_system(
     // Rebuild any dirty panels in one pass.
     let any_dirty = state.panels.values().any(|p| p.dirty);
     if any_dirty {
+        let font_handle = fonts
+            .as_deref_mut()
+            .map(nvf_play::vector_font::ensure_font)
+            .unwrap_or_default();
         let ui_root = ensure_ui_root(&mut commands, &mut state);
         let focused = state.focused.clone();
         let grid_drag = state.grid_drag.clone();
@@ -1871,6 +3206,7 @@ fn apply_phase3f_ops_system(
                     &mut state_ref.icon_cache,
                     p2a.as_deref(),
                     &mut images,
+                    &font_handle,
                 );
             }
         }
@@ -1884,7 +3220,7 @@ fn apply_phase3f_ops_system(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ui_menus_mouse_input_system(
     mut state: ResMut<CodemodUiMenusState>,
-    bridge: Option<Res<Phase3fBridge>>,
+    (bridge, photo): (Option<Res<Phase3fBridge>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: MessageReader<MouseMotion>,
     mut wheel_events: MessageReader<MouseWheel>,
@@ -1900,6 +3236,14 @@ fn ui_menus_mouse_input_system(
     preview_q: Query<(&PointerState, &PreviewViewportMarker)>,
 ) {
     let Some(bridge) = bridge else { return };
+    // Photo mode hides the panels and has the mouse. A drag ends where it is: its release would
+    // go unseen, and a later click would drop the item.
+    if photo.is_some_and(|p| p.on) {
+        mouse_motion.clear();
+        wheel_events.clear();
+        state.end_drags();
+        return;
+    }
     if state.panels.is_empty() {
         mouse_motion.clear();
         wheel_events.clear();
@@ -2111,10 +3455,11 @@ fn ui_menus_mouse_input_system(
         }
     }
 
-    // ScrollList item selection
+    // ScrollList item selection (on specialized full-screen layouts, clicking a list row selects & activates).
     for (interaction, marker) in &list_q {
         if *interaction == PointerState::Pressed {
             if let Some(panel) = state.panels.get_mut(&(marker.owner.clone(), marker.token)) {
+                let activate_on_click = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if let Some(w) = panel.widgets.get_mut(&marker.widget_id) {
                     if let UiWidgetKind::ScrollList(sl) = &mut w.kind {
                         sl.selected_id = Some(marker.item_id.clone());
@@ -2127,7 +3472,7 @@ fn ui_menus_mouse_input_system(
                             &marker.widget_id,
                             UiMenuEventKind::ListSelected,
                             marker.item_index as i32,
-                            0.0,
+                            if activate_on_click { 1.0 } else { 0.0 },
                             marker.item_id.clone(),
                             0,
                             0,
@@ -2280,12 +3625,30 @@ fn ui_menus_keyboard_gamepad_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut key_events: MessageReader<KeyboardInput>,
     gamepads: Query<&Gamepad>,
+    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
 ) {
     let Some(bridge) = bridge else { return };
+    // Photo mode hides the panels and has the keys.
+    if photo.is_some_and(|p| p.on) {
+        key_events.clear();
+        return;
+    }
     let Some(panel_key) = state.top_visible_panel_key() else {
         key_events.clear();
         return;
     };
+    if let Some(panel) = state.panels.get_mut(&panel_key) {
+        if panel.just_opened {
+            panel.just_opened = false;
+            key_events.clear();
+            // A HUD-styled entry box opens ready for typing.
+            if let Some(widget_id) = panel.first_hud_text_input() {
+                panel.dirty = true;
+                state.focused = Some(FocusTarget { owner: panel_key.0.clone(), token: panel_key.1, widget_id, grid_slot: 0 });
+            }
+            return;
+        }
+    }
 
     let pad_south = gamepads.iter().any(|g| g.just_pressed(GamepadButton::South));
     let pad_east = gamepads.iter().any(|g| g.just_pressed(GamepadButton::East));
@@ -2452,13 +3815,125 @@ fn ui_menus_keyboard_gamepad_system(
         if !keys.just_pressed(KeyCode::Tab) {
             return;
         }
+        if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized())
+        {
+            state.focused = None;
+            if let Some(panel) = state.panels.get_mut(&panel_key) {
+                panel.dirty = true;
+            }
+            return;
+        }
     } else {
         key_events.clear();
     }
 
-    // Focus cycling: Tab / Up / Down / D-Pad Up / D-Pad Down
-    let nav_next = keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::ArrowDown) || pad_down;
-    let nav_prev = keys.just_pressed(KeyCode::ArrowUp) || pad_up;
+    // Specialized carousel & split-work direct navigation (`Tab` back, `A`/`D`/Left/Right carousel,
+    // `W`/`S`/Up/Down list, `E`/Enter/PadA confirm).
+    let is_specialized_panel = state
+        .panels
+        .get(&panel_key)
+        .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized());
+    if is_specialized_panel {
+        if keys.just_pressed(KeyCode::Tab) {
+            if let Some(panel) = state.panels.get(&panel_key) {
+                push_ui_event(
+                    &bridge,
+                    &panel_key.0,
+                    panel_key.1,
+                    &panel.spec.panel_key,
+                    "nav_back",
+                    UiMenuEventKind::Clicked,
+                    1,
+                    0.0,
+                    "Tab back".to_owned(),
+                    0,
+                    0,
+                );
+            }
+            return;
+        }
+        let has_tabs = state.panels.get(&panel_key).is_some_and(|p| {
+            p.widgets
+                .values()
+                .any(|w| matches!(w.kind, UiWidgetKind::Tabs(_)))
+        });
+        let nav_left = keys.just_pressed(KeyCode::KeyA)
+            || keys.just_pressed(KeyCode::ArrowLeft)
+            || pad_left
+            || (!has_tabs && pad_lb);
+        let nav_right = keys.just_pressed(KeyCode::KeyD)
+            || keys.just_pressed(KeyCode::ArrowRight)
+            || pad_right
+            || (!has_tabs && pad_rb);
+        if nav_left || nav_right {
+            let wid = if nav_left { "nav_prev" } else { "nav_next" };
+            if let Some(panel) = state.panels.get(&panel_key) {
+                if panel.widgets.contains_key(wid) {
+                    push_ui_event(
+                        &bridge,
+                        &panel_key.0,
+                        panel_key.1,
+                        &panel.spec.panel_key,
+                        wid,
+                        UiMenuEventKind::Clicked,
+                        1,
+                        0.0,
+                        wid.to_owned(),
+                        0,
+                        0,
+                    );
+                    return;
+                }
+            }
+        }
+        // Auto-focus `menu_list` when present on specialized split-work screens so W/S/Up/Down/E/Enter work immediately.
+        if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| p.widgets.contains_key("menu_list"))
+        {
+            state.focused = Some(FocusTarget {
+                owner: panel_key.0.clone(),
+                token: panel_key.1,
+                widget_id: "menu_list".to_owned(),
+                grid_slot: 0,
+            });
+        } else if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| p.widgets.contains_key("buy_btn"))
+        {
+            state.focused = Some(FocusTarget {
+                owner: panel_key.0.clone(),
+                token: panel_key.1,
+                widget_id: "buy_btn".to_owned(),
+                grid_slot: 0,
+            });
+        }
+    }
+
+    // Focus cycling: Tab / Up / Down / W / S / D-Pad Up / D-Pad Down.
+    // When a ScrollList is already focused (and not cycling via Tab), Up/Down/W/S step list items directly.
+    let tab_pressed = keys.just_pressed(KeyCode::Tab);
+    let vert_down = keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down;
+    let vert_up = keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up;
+    let focused_is_scroll_list = state.focused.as_ref().is_some_and(|f| {
+        state
+            .panels
+            .get(&(f.owner.clone(), f.token))
+            .is_some_and(|p| {
+                p.visible
+                    && p.widgets.get(&f.widget_id).is_some_and(|w| {
+                        p.is_widget_visible_in_tab(w)
+                            && matches!(w.kind, UiWidgetKind::ScrollList(_))
+                    })
+            })
+    });
+    let nav_next = tab_pressed || (vert_down && !focused_is_scroll_list);
+    let nav_prev = vert_up && !focused_is_scroll_list;
     if nav_next || nav_prev {
         let focusables = state
             .panels
@@ -2490,9 +3965,9 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    // Left / Right adjusts focused slider, ScrollList selection, or InventoryGrid cursor.
-    let step_left = keys.just_pressed(KeyCode::ArrowLeft) || pad_left;
-    let step_right = keys.just_pressed(KeyCode::ArrowRight) || pad_right;
+    // Left / Right (and Up/Down/W/S on focused ScrollList) adjusts focused slider, ScrollList selection, or InventoryGrid cursor.
+    let step_left = keys.just_pressed(KeyCode::ArrowLeft) || pad_left || (focused_is_scroll_list && vert_up);
+    let step_right = keys.just_pressed(KeyCode::ArrowRight) || pad_right || (focused_is_scroll_list && vert_down);
     if step_left || step_right {
         if let Some(focus) = state.focused.clone() {
             let dir = if step_right { 1.0 } else { -1.0 };
@@ -2501,6 +3976,7 @@ fn ui_menus_keyboard_gamepad_system(
                 let active_tab = panel.active_tab;
                 let panel_visible = panel.visible;
                 let panel_key_str = panel.spec.panel_key.clone();
+                let is_specialized_layout = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if panel_visible {
                     let mut list_scroll_update: Option<(String, usize)> = None;
                     if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
@@ -2544,7 +4020,12 @@ fn ui_menus_keyboard_gamepad_system(
                                     };
                                     let next_id = sl.items[next_idx].id.clone();
                                     sl.selected_id = Some(next_id.clone());
-                                    let visible_rows = ((sl.max_height_px / 34.0).floor() as usize).max(2);
+                                    let row_h = if is_specialized_layout {
+                                        44.0
+                                    } else {
+                                        34.0
+                                    };
+                                    let visible_rows = ((sl.max_height_px / row_h).floor() as usize).max(2);
                                     let cur_off = panel.list_scroll.get(&focus.widget_id).copied().unwrap_or(0);
                                     let new_off = if next_idx < cur_off {
                                         next_idx
@@ -2596,8 +4077,26 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    // Enter / Space / Gamepad South activates focused widget.
-    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) || pad_south {
+    // E / Enter / Space / Gamepad South activates focused widget.
+    if keys.just_pressed(KeyCode::KeyE)
+        || keys.just_pressed(KeyCode::Enter)
+        || keys.just_pressed(KeyCode::Space)
+        || pad_south
+    {
+        if state.focused.is_none() {
+            if let Some(first_wid) = state
+                .panels
+                .get(&panel_key)
+                .and_then(|p| p.focusable_widget_ids().into_iter().next())
+            {
+                state.focused = Some(FocusTarget {
+                    owner: panel_key.0.clone(),
+                    token: panel_key.1,
+                    widget_id: first_wid,
+                    grid_slot: 0,
+                });
+            }
+        }
         if let Some(focus) = state.focused.clone() {
             let existing_drag = state.grid_drag.clone();
             let mut new_drag = None;
@@ -2660,7 +4159,7 @@ fn ui_menus_keyboard_gamepad_system(
                                         &focus.widget_id,
                                         UiMenuEventKind::ListSelected,
                                         idx as i32,
-                                        0.0,
+                                        1.0,
                                         id,
                                         0,
                                         0,
@@ -2725,6 +4224,7 @@ fn tick_preview_3d_system(
     mut state: ResMut<CodemodUiMenusState>,
     mut transforms: Query<&mut Transform>,
     mut cameras: Query<&mut Camera>,
+    mut projections: Query<&mut Projection>,
 ) {
     let dt = time.delta_secs().min(0.1);
     for panel in state.panels.values_mut() {
@@ -2742,16 +4242,42 @@ fn tick_preview_3d_system(
             if !widget_visible {
                 continue;
             }
+            let framed = preview.framing.first_person || preview.framing.focus_node.is_some();
             if preview.auto_spin_deg_per_sec.abs() > 1e-4 {
-                preview.yaw_deg = (preview.yaw_deg + preview.auto_spin_deg_per_sec * dt) % 360.0;
+                if !framed {
+                    preview.yaw_deg = (preview.yaw_deg + preview.auto_spin_deg_per_sec * dt) % 360.0;
+                } else if !preview.framing.first_person {
+                    preview.sway_phase = (preview.sway_phase + 0.8 * dt) % std::f32::consts::TAU;
+                }
             }
+            let yaw = preview_effective_yaw(
+                preview.yaw_deg,
+                &preview.framing,
+                preview.auto_spin_deg_per_sec,
+                preview.sway_phase,
+            );
             if let Ok(mut tf) = transforms.get_mut(preview.camera_entity) {
-                *tf = preview_camera_transform(
+                *tf = preview_camera_transform_framed(
                     preview.stage_origin,
-                    preview.yaw_deg,
+                    yaw,
                     preview.pitch_deg,
                     preview.zoom,
+                    &preview.framing,
+                    PreviewStageFocus {
+                        focus_stage: preview.focus_stage,
+                        eye_stage: preview.eye_stage,
+                        scale: preview.norm_scale,
+                    },
                 );
+            }
+            let (fov, near) = preview_projection_params(&preview.framing);
+            if let Ok(mut proj) = projections.get_mut(preview.camera_entity) {
+                if let Projection::Perspective(p) = &mut *proj {
+                    if (p.fov - fov).abs() > 1e-6 || (p.near - near).abs() > 1e-6 {
+                        p.fov = fov;
+                        p.near = near;
+                    }
+                }
             }
         }
     }
@@ -2783,6 +4309,7 @@ pub struct CodemodUiMenusPlugin;
 
 impl Plugin for CodemodUiMenusPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<nvf_play::bindings::ModTextFocus>();
         app.init_resource::<CodemodUiMenusState>()
             .init_resource::<DialogueV04OverlayState>()
             .add_systems(
@@ -2793,6 +4320,8 @@ impl Plugin for CodemodUiMenusPlugin {
                     ui_menus_keyboard_gamepad_system,
                     tick_preview_3d_system,
                     dispatch_ui_menu_events_system,
+                    hud_style_panels,
+                    sync_mod_text_focus,
                     sync_dialogue_v04_overlay,
                 )
                     .chain(),
@@ -2982,6 +4511,11 @@ fn sync_dialogue_v04_overlay(
     }
 }
 
+/// While a mod's text box has the focus, typed letters move, fire and open nothing.
+fn sync_mod_text_focus(state: Res<CodemodUiMenusState>, mut focus: ResMut<nvf_play::bindings::ModTextFocus>) {
+    focus.set_if_neq(nvf_play::bindings::ModTextFocus(state.text_input_focused()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3026,6 +4560,101 @@ mod tests {
         assert_eq!(snap_slider_value(0.0, 100.0, 5.0, 150.0), 100.0);
         assert_eq!(snap_slider_value(10.0, 50.0, 0.0, -5.0), 10.0);
         assert_eq!(snap_slider_value(10.0, 50.0, 1.0, f32::NAN), 10.0);
+    }
+
+    fn framing_nodes() -> BTreeMap<String, Vec3> {
+        let mut m = BTreeMap::new();
+        m.insert("trunk".to_owned(), Vec3::new(0.0, 0.5, 2.0));
+        m.insert("seat_driver".to_owned(), Vec3::new(0.4, 0.3, 0.2));
+        m.insert("dash_bobble".to_owned(), Vec3::new(0.4, 0.8, -0.5));
+        m
+    }
+
+    #[test]
+    fn framing_absent_is_old_transform() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let f = PreviewFraming::default();
+        let old = preview_camera_transform(origin, 35.0, 15.0, 1.2);
+        let new = preview_camera_transform_framed(origin, 35.0, 15.0, 1.2, &f, PreviewStageFocus { focus_stage: None, eye_stage: None, scale: 0.4 });
+        assert_eq!(old, new);
+        assert_eq!(preview_effective_yaw(35.0, &f, 18.0, 1.0), 35.0);
+        let (fov, near) = preview_projection_params(&f);
+        assert_eq!(fov, 38_f32.to_radians());
+        assert_eq!(near, 0.05);
+    }
+
+    #[test]
+    fn framing_focus_node_orbits_node_at_distance() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let center = Vec3::new(0.0, 0.4, 0.5);
+        let scale = 0.5;
+        let f = PreviewFraming {
+            focus_node: Some("trunk".into()),
+            focus_offset: [0.0, 0.1, 0.0],
+            distance: Some(2.0),
+            ..Default::default()
+        };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, center, scale);
+        assert!(eye.is_none());
+        let focus = focus.expect("trunk resolved");
+        let expect = origin + (Vec3::new(0.0, 0.6, 2.0) - center) * scale;
+        assert!((focus - expect).length() < 1e-5);
+        let tf = preview_camera_transform_framed(origin, 180.0, 0.0, 1.0, &f, PreviewStageFocus { focus_stage: Some(focus), eye_stage: None, scale });
+        // Orbits the focus (not the bounds centre) at distance * scale, behind (yaw 180 => -Z side).
+        assert!(((tf.translation - focus).length() - 1.0).abs() < 1e-4);
+        assert!(tf.translation.z < focus.z);
+        let fwd = tf.forward().as_vec3();
+        assert!((fwd - (focus - tf.translation).normalize()).length() < 1e-4);
+    }
+
+    #[test]
+    fn framing_missing_node_falls_back_to_whole_model() {
+        let origin = Vec3::ZERO;
+        let f = PreviewFraming { focus_node: Some("nope".into()), ..Default::default() };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, Vec3::ZERO, 1.0);
+        assert!(focus.is_none() && eye.is_none());
+        let old = preview_camera_transform(origin, 10.0, 5.0, 1.0);
+        assert_eq!(preview_camera_transform_framed(origin, 10.0, 5.0, 1.0, &f, PreviewStageFocus { focus_stage: focus, eye_stage: eye, scale: 1.0 }), old);
+    }
+
+    #[test]
+    fn framing_first_person_sits_at_eye_looking_at_focus() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let center = Vec3::new(0.0, 0.5, 0.0);
+        let scale = 0.4;
+        let f = PreviewFraming {
+            focus_node: Some("dash_bobble".into()),
+            first_person: true,
+            eye_node: Some("seat_driver".into()),
+            eye_offset: [0.0, 0.65, 0.0],
+            ..Default::default()
+        };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, center, scale);
+        let (focus, eye) = (focus.unwrap(), eye.unwrap());
+        let expect_eye = origin + (Vec3::new(0.4, 0.95, 0.2) - center) * scale;
+        assert!((eye - expect_eye).length() < 1e-5);
+        let tf = preview_camera_transform_framed(origin, 77.0, 30.0, 3.0, &f, PreviewStageFocus { focus_stage: Some(focus), eye_stage: Some(eye), scale });
+        assert_eq!(tf.translation, eye);
+        let fwd = tf.forward().as_vec3();
+        assert!((fwd - (focus - eye).normalize()).length() < 1e-4);
+        // No turntable in first person, near plane sits inside the cab.
+        assert_eq!(preview_effective_yaw(77.0, &f, 18.0, 1.3), 77.0);
+        assert_eq!(preview_projection_params(&f).1, 0.02);
+    }
+
+    #[test]
+    fn framing_focus_sways_instead_of_spinning() {
+        let f = PreviewFraming { focus_node: Some("trunk".into()), ..Default::default() };
+        let y = preview_effective_yaw(100.0, &f, 18.0, std::f32::consts::FRAC_PI_2);
+        assert!((y - (100.0 + PREVIEW_FOCUS_SWAY_DEG)).abs() < 1e-4);
+        // auto-spin 0 disables the sway.
+        assert_eq!(preview_effective_yaw(100.0, &f, 0.0, 1.0), 100.0);
+    }
+
+    #[test]
+    fn framing_fov_override() {
+        let f = PreviewFraming { fov_deg: Some(55.0), ..Default::default() };
+        assert_eq!(preview_projection_params(&f).0, 55_f32.to_radians());
     }
 
     #[test]
@@ -3288,6 +4917,54 @@ mod tests {
     }
 
     #[test]
+    fn photo_mode_has_the_mouse_and_ends_a_drag_without_its_drop() {
+        let own = owner("alpha");
+        let tok = HandleToken::new(1).unwrap();
+        let key = (own.clone(), tok);
+        let mut state = CodemodUiMenusState::default();
+        let mut panel = LivePanel::new(sample_panel_spec(true));
+        panel.dirty = false;
+        state.panels.insert(key.clone(), panel);
+        state.slider_drag = Some(SliderDragState { owner: own.clone(), token: tok, widget_id: "voltage".into() });
+        state.orbit_drag = Some(PreviewOrbitDrag { owner: own.clone(), token: tok, widget_id: "preview".into() });
+        state.grid_drag = Some(GridDragState {
+            owner: own.clone(),
+            token: tok,
+            widget_id: "inv".into(),
+            from_slot: 0,
+            item_id: "stim".into(),
+        });
+        let bridge = Phase3fBridge::default();
+        let mut app = App::new();
+        app.insert_resource(state)
+            .insert_resource(bridge.clone())
+            .init_resource::<nvf_play::photo_mode::PhotoMode>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, ui_menus_mouse_input_system);
+        let button = app.world_mut().spawn((PointerState::Pressed, CloseButtonMarker { owner: own, token: tok })).id();
+
+        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = true;
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        let state = app.world().resource::<CodemodUiMenusState>();
+        assert!(state.panels[&key].visible, "a click in photo mode is not the panel's");
+        assert!(state.panels[&key].dirty, "drawn again without the dragged item");
+        assert!(state.slider_drag.is_none() && state.orbit_drag.is_none() && state.grid_drag.is_none());
+
+        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = false;
+        app.update();
+        assert!(app.world().resource::<CodemodUiMenusState>().panels[&key].visible, "nor is it after photo mode");
+        assert!(bridge.drain_pending_events().is_empty());
+
+        *app.world_mut().get_mut::<PointerState>(button).unwrap() = PointerState::Pressed;
+        app.update();
+        assert!(!app.world().resource::<CodemodUiMenusState>().panels[&key].visible, "a click after it is");
+        assert_eq!(bridge.drain_pending_events().len(), 1);
+    }
+
+    #[test]
     fn preview_3d_slot_pool_is_bounded_and_reclaimed() {
         let mut state = CodemodUiMenusState::default();
         let mut allocated = Vec::new();
@@ -3497,5 +5174,117 @@ mod tests {
             p2c.drain_pending_voice().is_empty(),
             "closed dialogue scene must never deliver queued voice cues to Phase2cBridge"
         );
+    }
+
+    #[test]
+    fn specialized_layout_kind_parsed_from_title_directive() {
+        let mut spec = UiPanelSpec {
+            panel_key: "any_mod_panel".into(),
+            title: "Standard Panel".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            modal: true,
+            layout: UiLayoutMode::FlexColumn,
+            grid_columns: 2,
+            bg_color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            border_color: Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            accent_color: Rgba { r: 1.0, g: 0.5, b: 0.0, a: 1.0 },
+            visible: true,
+        };
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
+        spec.title = "layout:carousel|BUY".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Carousel);
+        spec.title = "layout:carousel_side_l".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::CarouselSideLeft);
+        spec.title = "layout:carousel_side_r".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::CarouselSideRight);
+        spec.title = "layout:split_work|WORK".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::SplitWork);
+        spec.title = "layout:unknown".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
+    }
+
+    fn preview_widget(id: &str, path: &str, parent_tab: Option<u32>) -> UiWidgetSpec {
+        UiWidgetSpec {
+            widget_id: id.into(),
+            kind: UiWidgetKind::Preview3d(UiPreview3dSpec {
+                asset_path: path.into(),
+                width_px: 512,
+                height_px: 512,
+                yaw_deg: 55.0,
+                pitch_deg: 14.0,
+                zoom: 0.92,
+                auto_spin_deg_per_sec: 18.0,
+                bg_color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+            }),
+            parent_tab,
+            order: 10,
+            grid_span: 1,
+        }
+    }
+
+    #[test]
+    fn live_vehicle_preview_found_only_when_visible_and_named() {
+        let mut state = CodemodUiMenusState::default();
+        let own = owner("moto-test");
+        let tok = HandleToken::new(3).unwrap();
+        let mut spec = sample_panel_spec(true);
+        spec.panel_key = "moto_mech_work".into();
+        spec.title = "layout:split_work|Work".into();
+        spec.x = 0.0;
+        spec.w = 1.0;
+        let mut panel = LivePanel::new(spec);
+        panel.widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?focus_node=trunk&vehicle=12", None),
+        );
+        state.panels.insert((own.clone(), tok), panel);
+
+        let live = state.live_vehicle_preview().expect("live preview");
+        assert_eq!(live.framing.vehicle, Some(12));
+        assert_eq!(live.framing.focus_node.as_deref(), Some("trunk"));
+        assert_eq!((live.yaw_deg, live.pitch_deg, live.auto_spin_deg_per_sec), (55.0, 14.0, 18.0));
+        // Right of the 45 % menu column: middle at 72.5 % of the screen.
+        assert!((live.screen_x_ndc - 0.45).abs() < 1e-5);
+        assert_eq!(state.preview_live_vehicle("moto_mech_work", "work_preview"), Some(12));
+        assert_eq!(state.preview_live_vehicle("other", "work_preview"), None);
+
+        // A different shot has a different key (starts a new eased move).
+        let key = live.key.clone();
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", None),
+        );
+        let whole = state.live_vehicle_preview().unwrap();
+        assert_ne!(whole.key, key);
+        assert!(whole.framing.focus_node.is_none());
+
+        // Hidden tab or hidden panel: no live shot (the camera eases back).
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", Some(2)),
+        );
+        assert!(state.live_vehicle_preview().is_none());
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", None),
+        );
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().visible = false;
+        assert!(state.live_vehicle_preview().is_none());
+        assert_eq!(state.preview_live_vehicle("moto_mech_work", "work_preview"), None);
+
+        // Without `vehicle=` the old boxed preview path applies.
+        assert!(live_vehicle_framing("assets/meshes/truck.glb?focus_node=trunk").is_none());
+        assert!(live_vehicle_framing("assets/meshes/truck.glb").is_none());
+    }
+
+    #[test]
+    fn live_preview_screen_x_is_clamped_and_centred_for_full_panels() {
+        assert!((live_preview_screen_x_ndc(0.0, 1.0, 0.0) - 0.0).abs() < 1e-6);
+        assert!((live_preview_screen_x_ndc(0.0, 1.0, 0.45) - 0.45).abs() < 1e-6);
+        assert_eq!(live_preview_screen_x_ndc(0.5, 1.0, 0.9), 0.6);
+        assert_eq!(live_preview_screen_x_ndc(f32::NAN, 1.0, 0.45), 0.0);
     }
 }

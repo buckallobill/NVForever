@@ -110,6 +110,10 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
 }
 
 fn sim() -> SimState {
+    sim_with_refs(|_| {})
+}
+
+fn sim_with_refs(configure: impl FnOnce(&mut RefTable)) -> SimState {
     let mut forms = FormStore::default();
     let magazine = base(MAGAZINE, Some("Magazine"), item(ItemKind::Misc));
     forms.sigs.insert(magazine.id, magazine.sig);
@@ -161,6 +165,7 @@ fn sim() -> SimState {
     for r in [stim, safe, door, sealed, prompted, hidden, hidden_travel, hidden_prompted, box_trigger, placed(LEVER_REF, LEVER, CELL_EXT), placed(CHEST_REF, CHEST, CELL_EXT), placed(DOOR_DEST, DOOR, CELL_INT), placed(TRIGGER_REF, TRIGGER, CELL_EXT), placed(CHAIR_REF, CHAIR, CELL_EXT), placed(BED_REF, BED, CELL_EXT), placed(HOLOGRAM_REF, HOLOGRAM, CELL_EXT)] {
         refs.refs.insert(r.id, r);
     }
+    configure(&mut refs);
     let forms: &'static FormStore = Box::leak(Box::new(forms));
     let refs: &'static RefTable = Box::leak(Box::new(refs));
     SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
@@ -437,6 +442,57 @@ fn a_door_sends_travel_and_a_locked_chest_to_the_lockpicking_menu() {
     // Without its key: the lockpicking menu is asked for (it opens or says why not).
     let asked: Vec<u32> = drain::<crate::lockpick::OpenLockpick>(&mut app).into_iter().map(|o| o.reference).collect();
     assert_eq!(asked, vec![SAFE_REF]);
+}
+
+#[test]
+fn vehicle_trunk_label_does_not_activate_reference_zero() {
+    let mut app = scene(&[]);
+    let label = |mut target: ResMut<Target>| {
+        target.0 = Some(Targeted {
+            form_id: 0,
+            name: "Fusion Flea Trunk".into(),
+            action: Action::Custom("Open Trunk".into()),
+            distance: 10.,
+            source: Source::Bounds,
+            crime: false,
+            empty: false,
+            through: None,
+        });
+    };
+    app.add_systems(Update, label.after(find_target).before(activate));
+    press_e(&mut app);
+    assert_eq!(target(&app), Some((0, Source::Bounds)));
+    assert!(app.world().resource::<HudMessage>().text().is_empty());
+    assert!(drain::<OpenContainer>(&mut app).is_empty());
+}
+
+#[test]
+fn mounted_partner_lock_shows_native_prompt_and_never_starts_a_trip_without_the_key() {
+    let mut app = scene(&[]);
+    let bridge = crate::codemod_p2d::doors::tests::mounted_target(DOOR_REF);
+    let mut sim = sim_with_refs(|refs| {
+        refs.cell_world.insert(FormId(CELL_EXT), FormId(WORLD));
+        refs.refs.insert(FormId(DOOR_DEST), placed(DOOR_DEST, DOOR, CELL_EXT));
+    });
+    sim.world.lock(FormId(DOOR_DEST), Some(255)).unwrap();
+    sim.world.get(FormId(DOOR_DEST)).unwrap().lock.as_mut().unwrap().key = Some(FormId(KEY));
+    app.insert_resource(sim)
+        .insert_resource(bridge.clone())
+        .insert_resource(crate::Location { world: WORLD, interior: None });
+    app.update();
+    let target = app.world().resource::<Target>().0.as_ref().unwrap();
+    assert_eq!(target.action, Action::Locked { level: 255 });
+    assert_eq!(target.action.label(), "Locked (Requires Key)");
+    assert_eq!(drain::<crate::lockpick::OpenLockpick>(&mut app)[0].reference, DOOR_REF);
+    assert!(drain::<TravelRequest>(&mut app).is_empty());
+    assert!(!bridge.ride_in_transit());
+
+    // The same mounted tap can now reach the request callback.
+    app.world_mut().resource_mut::<SimState>().world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    app.update();
+    assert_eq!(app.world().resource::<Target>().0.as_ref().unwrap().action, Action::Unlock);
+    assert!(bridge.ride_in_transit());
+    assert_eq!(drain::<TravelRequest>(&mut app).len(), 1);
 }
 
 #[test]

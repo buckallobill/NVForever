@@ -1197,6 +1197,7 @@ fn confirm_of(enter: bool, activate_on_enter: bool, activate: bool, keys_activat
 #[allow(clippy::too_many_arguments)]
 fn sync_state(
     script: Option<Res<ScriptState>>,
+    p2c: Option<Res<crate::codemod_p2c::Phase2cBridge>>,
     active: Res<ActiveMenu>,
     services: (Option<Res<crate::repair::RepairServices>>, Option<Res<crate::crafting::RecipeMenu>>),
     paused: Res<Paused>,
@@ -1208,7 +1209,8 @@ fn sync_state(
     zoom: Res<crate::dialogue_zoom::DialogueZoom>,
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let talking = game.is_some_and(|g| g.dialogue.is_some());
+    let codemod_dlg = p2c.as_deref().and_then(|b| b.active_dialogue_world_npc());
+    let talking = game.is_some_and(|g| g.dialogue.is_some()) || codemod_dlg.is_some();
     let boxed = game.and_then(|g| g.menu).is_some_and(is_script_menu);
     let service = services.0.is_some_and(|r| r.is_open()) || services.1.is_some_and(|r| r.is_open());
     let own_menu = active.0.is_some() || paused.0 || service;
@@ -1221,7 +1223,8 @@ fn sync_state(
     world_held.set_if_neq(WorldHeld(talking));
     // Free look while the actor speaks; the cursor while the player chooses or answers a
     // message box.
-    let speaking = game.is_some_and(|g| !held(g) && g.dialogue.as_ref().is_some_and(|c| c.line.is_some()));
+    let speaking = game.is_some_and(|g| !held(g) && g.dialogue.as_ref().is_some_and(|c| c.line.is_some()))
+        || codemod_dlg.as_ref().is_some_and(|(_, _, sp)| *sp);
     // Whether the picture stands still meanwhile is `crate::pause::freeze_picture`'s.
     // The pointer stays free throughout a zoomed conversation: the zoom locks the view
     // [owner decision 2026-11-13, #2254].
