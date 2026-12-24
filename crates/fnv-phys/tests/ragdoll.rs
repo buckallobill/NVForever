@@ -2050,6 +2050,33 @@ fn a_shove_scatters_nobody() {
     assert!(spins([600.0, 0.0, 220.0]) > 1.0);
 }
 
+/// A throw that comes a moment after the fall began (a co-op guest hears of it late) is the same throw: the whole body
+/// gets that speed on top of what it has, and the limbs scatter.
+#[test]
+fn a_late_throw_is_the_same_throw() {
+    let rag = person();
+    let mean = |w: &PhysWorld| {
+        let n = w.ragdoll_nodes(0x10).unwrap();
+        let v: Vec<[f32; 3]> = n.iter().flatten().map(|b| b.linvel).collect();
+        v.iter().map(|v| v[0]).sum::<f32>() / v.len() as f32
+    };
+    let mut w = ground();
+    w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
+    assert!(!w.throw_ragdoll(0x10, [600.0, 0.0, 150.0]), "no body");
+    w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, 0, 4.0)));
+    for _ in 0..6 {
+        w.step();
+    }
+    let before = mean(&w);
+    assert!(!w.throw_ragdoll(0x10, [f32::NAN, 0.0, 0.0]));
+    assert!(w.throw_ragdoll(0x10, [600.0, 0.0, 150.0]));
+    let gained = mean(&w) - before;
+    assert!((400.0..=800.0).contains(&gained), "{gained}");
+    assert!(w.ragdoll_spins(0x10).unwrap().into_iter().flatten().any(|s| dot3(s, s).sqrt() > 1.0));
+    assert!(w.set_ragdoll_at_rest(0x10));
+    assert!(!w.throw_ragdoll(0x10, [600.0, 0.0, 150.0]), "one at rest stays");
+}
+
 /// A blast scatters a body that lies or stands there, and a cut limb and a corpse put to rest and roused keep the feel.
 #[test]
 fn a_feel_stays_through_cuts_rest_and_a_blast() {
