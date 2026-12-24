@@ -1610,7 +1610,10 @@ fn store_all_gives_a_teammate_what_fits() {
     assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
-fn ruled(only: Option<&[(u32, Option<u32>, Option<&str>)]>) -> ContainerRules {
+/// An item, the most of it and its own line.
+type ItemRule<'a> = (u32, Option<u32>, Option<&'a str>);
+
+fn ruled(only: Option<&[ItemRule]>) -> ContainerRules {
     use fnv_codemod::phase2c::ContainerItemRule;
     ContainerRules {
         only: only.map(|rows| rows.iter().map(|&(item, most, text)| ContainerItemRule { item, most, text: text.map(str::to_owned) }).collect()),

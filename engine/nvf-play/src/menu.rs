@@ -1450,6 +1450,10 @@ fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
     coop && (drop(cmd) || (cmd == Command::AmountOk && asked.is_some_and(drop)))
 }
 
+/// What applying a command reads besides the model: the combat records, the co-op lobby and
+/// what code mods say of their containers.
+type InputSources<'w> = (Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::lobby::LobbyState>>, Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>);
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1464,7 +1468,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (combat, coop, codemods): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>),
+    (combat, coop, codemods): InputSources,
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
