@@ -4093,7 +4093,7 @@ mod tests {
         world.insert_resource(script);
         let refreshed = world
             .run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
-                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None, None), 1.0);
                 assert!(coop.repl.stages_in.is_empty() && coop.repl.piles_in.is_empty());
                 std::mem::take(&mut coop.repl.refreshed)
             })
@@ -4744,7 +4744,7 @@ mod tests {
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let bevy_world = bevy::ecs::world::World::new();
         let mut commands = Commands::new(&mut queue, &bevy_world);
-        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None), now)
+        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None, None), now)
     }
 
     /// The same through the guest's whole receive step ([`guest_side`]), joined to a real
