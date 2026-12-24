@@ -42,7 +42,8 @@
 //!   player's eye, falling as minimum ÷ distance beyond it and fading to nothing at
 //!   [`DIALOG_MAX_DISTANCE`] ([`voice_gain`]),
 //!   and panned to the side it is on (`crate::sfx::pan_gains`), following the speaker and
-//!   the player while it plays (its gains eased, `crate::sfx::PAN_EASE`). A speaker in another cell (an interior other than the
+//!   the player while it plays (its gains eased, `crate::sfx::PAN_EASE`). Somebody lying
+//!   limp is heard from their body, wherever it was thrown or dragged [design]. A speaker in another cell (an interior other than the
 //!   player's, or inside while the player is outside) is not heard. While a line is not
 //!   heard it is silent and shows no subtitle (`crate::script_hud`; [`audible`]); its
 //!   subtitle goes sooner, once the voice is fainter than [`SUBTITLE_MIN_GAIN`] (about
@@ -240,7 +241,8 @@ pub fn subtitle_in_reach(distance: f32, through: bool, reach: Option<f32>) -> bo
 }
 
 /// Where the listener hears a speaker: the speaker's mouth (game space) and its distance
-/// from the player's eye; `None` when the speaker is not in the player's cell space (an
+/// from the player's eye. Somebody lying limp is heard from their body, which may have been
+/// thrown or dragged far from the reference (`fnv_sim::World::limp_bodies`). `None` when the speaker is not in the player's cell space (an
 /// interior other than the player's, or inside while the player is outside) or nowhere.
 pub fn hearing(sim: &SimState, player: &Player, speaker: FormId) -> Option<([f32; 3], f32)> {
     let me = sim.world.peek(FormId::PLAYER_REF)?;
@@ -249,7 +251,7 @@ pub fn hearing(sim: &SimState, player: &Player, speaker: FormId) -> Option<([f32
     if space(me.cell)? != space(cell)? {
         return None;
     }
-    let at = [pos[0], pos[1], pos[2] + MOUTH_HEIGHT];
+    let at = sim.world.limp_bodies.get(&speaker).copied().unwrap_or([pos[0], pos[1], pos[2] + MOUTH_HEIGHT]);
     let eye = player.eye();
     let d = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
     Some((at, d))
@@ -630,6 +632,22 @@ fn hook(state: Res<VoiceState>, settings: Res<VoiceSettings>, mut script: ResMut
     }
 }
 
+/// Where those lie who say something while physics has their body, for this frame's voices
+/// and subtitles ([`hearing`]). On every machine from its own bodies: a co-op guest hears
+/// the host's lines from the body it sees. The physics is asked only while somebody speaks.
+fn place_limp(script: Res<ScriptState>, phys: Option<Res<crate::phys::PhysState>>, mut sim: ResMut<SimState>) {
+    let speech = script.rt.as_ref().map_or(&[][..], |rt| rt.game.speech.as_slice());
+    // Not a change to the world: only what is heard reads it.
+    let limp = &mut sim.bypass_change_detection().world.limp_bodies;
+    limp.clear();
+    let Some(phys) = phys.filter(|_| !speech.is_empty()) else { return };
+    for place in speech.iter().filter(|s| !s.two_d).map(Speech::place) {
+        if let Some(at) = phys.world.limp_center(place.0) {
+            limp.insert(place, at);
+        }
+    }
+}
+
 /// The left and right gains of a line heard from where its speaker is now (0 out of
 /// hearing), for the nearer listener (split screen's player 2 too:
 /// `crate::sfx::SecondListener`).
@@ -987,7 +1005,7 @@ impl Plugin for VoicePlugin {
             .init_resource::<VoiceState>()
             .add_audio_source::<Panned<AudioSource>>()
             .add_audio_source::<Panned<PcmSound>>()
-            .add_systems(Update, (load, hook, play).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (load, hook, place_limp, play).chain().in_set(PlaySet::Ui))
             .add_systems(Last, report);
         crate::settings::add_setting(
             app,
@@ -1512,6 +1530,114 @@ end
         assert!((mid_gain - expected_mid).abs() < 1e-6);
         assert!((mid_db - expected_mid * -10.0).abs() < 1e-4);
         assert!((mid_pan[0] - expected_mid).abs() < 1e-5 && (mid_pan[1] - expected_mid).abs() < 1e-5);
+    }
+
+    /// A body dragged off is heard, and its subtitle judged, from where it lies, not from
+    /// where the actor fell; a rig that follows the animation leaves the actor in place.
+    #[test]
+    fn a_dragged_body_is_heard_from_where_it_lies() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_game::game::{LineLook, Speech};
+
+        const CELL: FormId = FormId(0x100);
+        const ROPED: FormId = FormId(0x200);
+        const FELL_AT: [f32; 3] = [0.0, 3000.0, 0.0];
+        const LIES_AT: [f32; 3] = [0.0, 400.0, 10.0];
+        let mut player_ref = crate::sim::test_world::placed(FormId::PLAYER_REF.0, FormId::PLAYER_BASE.0);
+        player_ref.cell = Some(CELL);
+        let mut roped = crate::sim::test_world::placed(ROPED.0, 0x300);
+        roped.cell = Some(CELL);
+        roped.pos = FELL_AT;
+        let mut sim = crate::sim::test_world::sim(vec![crate::sim::test_world::item_base(0x300)], vec![player_ref, roped]);
+        sim.world.get(FormId::PLAYER_REF).unwrap();
+        sim.world.get(ROPED).unwrap();
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: MOUTH_HEIGHT, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+
+        let object = CollisionObject {
+            node: Some("Bip01 Pelvis".into()),
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Keyframed,
+            layer: fnv_phys::layers::BIPED,
+            mass: 20.0,
+            friction: 0.3,
+            restitution: 0.0,
+            shape: Shape::Sphere { radius: 8.0 }.into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        let trunk = RagdollBody { object, linear_damping: 0.1, angular_damping: 0.05, stored: Iso::IDENTITY, unit: 7.0, inertia: None };
+        let ragdoll = std::sync::Arc::new(Ragdoll { bodies: vec![trunk], joints: vec![], problems: vec![] });
+        let nodes = [Iso { translation: LIES_AT, rotation: Iso::IDENTITY.rotation }];
+        let mut phys = crate::phys::PhysState::default();
+        phys.world.add_living_ragdoll(&fnv_phys::RagdollStart { form_id: ROPED.0, ragdoll: &ragdoll, scale: 1.0, nodes: &nodes, velocity: [0.0; 3], parts: &[0], asleep: false });
+
+        let mut script = ScriptState::over_no_plugins();
+        script.rt.as_mut().unwrap().game.speech.push(Speech {
+            speaker: ROPED,
+            target: None,
+            topic: FormId(0x400),
+            info: FormId(0x401),
+            remaining: 1.0,
+            say_to: false,
+            greeting: false,
+            farewell: false,
+            conversation: None,
+            earlier_topics: Vec::new(),
+            hello: false,
+            look: LineLook::Both,
+            response: 0,
+            force_subtitles: false,
+            two_d: false,
+            end_ran: false,
+            // As a co-op guest hears the host's lines.
+            remote: true,
+            leads_on: false,
+            through: None,
+        });
+        let mut app = App::new();
+        app.insert_resource(sim).insert_resource(player).insert_resource(phys).insert_resource(script).add_systems(Update, place_limp);
+        let heard = |app: &App| {
+            let (sim, player) = (app.world().resource::<SimState>(), app.world().resource::<Player>());
+            (hearing(sim, player, ROPED).expect("in the player's cell"), audible(sim, Some(player), ROPED), placed_gains(sim, Some(player), None, ROPED, false))
+        };
+
+        // Following the animation: the actor is where it stands, out of hearing.
+        app.update();
+        let ((at, _), subtitle, gains) = heard(&app);
+        assert_eq!(at, [FELL_AT[0], FELL_AT[1], FELL_AT[2] + MOUTH_HEIGHT]);
+        assert!(!subtitle);
+        assert_eq!(gains, [0.0, 0.0]);
+
+        // Limp: from the body.
+        assert!(app.world_mut().resource_mut::<crate::phys::PhysState>().world.set_ragdoll_body_mode(ROPED.0, 0, fnv_phys::BodyMode::Limp));
+        app.update();
+        let ((at, distance), subtitle, gains) = heard(&app);
+        assert!(at.iter().zip(LIES_AT).all(|(a, b)| (a - b).abs() < 1.0), "{at:?}");
+        assert!(distance < 500.0 && subtitle, "{distance}");
+        assert!(gains[0] > 0.9 && gains[1] > 0.9, "{gains:?}");
+
+        // Up again where the body lay, the rig following the animation: heard from the
+        // person, also once they walk on from there.
+        app.world_mut().resource_mut::<SimState>().world.get(ROPED).unwrap().pos = [0.0, 400.0, 0.0];
+        assert!(app.world_mut().resource_mut::<crate::phys::PhysState>().world.set_ragdoll_body_mode(ROPED.0, 0, fnv_phys::BodyMode::Kinematic));
+        app.update();
+        let ((at, _), subtitle, _) = heard(&app);
+        assert_eq!(at, [0.0, 400.0, MOUTH_HEIGHT]);
+        assert!(subtitle);
+        app.world_mut().resource_mut::<SimState>().world.get(ROPED).unwrap().pos = FELL_AT;
+        app.update();
+        let ((at, _), subtitle, _) = heard(&app);
+        assert_eq!(at, [FELL_AT[0], FELL_AT[1], FELL_AT[2] + MOUTH_HEIGHT]);
+        assert!(!subtitle);
+
+        // Nobody speaks: nothing is kept.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.speech.clear();
+        app.update();
+        assert!(app.world().resource::<SimState>().world.limp_bodies.is_empty());
     }
 
     #[test]

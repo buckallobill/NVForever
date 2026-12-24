@@ -677,6 +677,11 @@ pub struct World<'a> {
     /// The player's level as item rolls read it ([`World::set_player_level`]); `None`:
     /// [`SimConfig::player_level`]. Not saved: the game sets it on a load and on each tick.
     roll_level: Option<u16>,
+    /// Where the bodies of those lying limp are (the middle of the trunk, game units): a
+    /// body thrown or dragged off lies far from its reference, which stays where the actor
+    /// fell. Given by the engine's physics while they speak, for what is heard from them
+    /// (`nvf_play::voice::hearing`). Not saved.
+    pub limp_bodies: BTreeMap<FormId, [f32; 3]>,
     /// O(1) runtime reference table keyed by `FastFormIdHasher`; deterministic FormID-ordered
     /// iteration (`changed`, `created`, `snapshot`, `restock_merchants`) walks `sorted_refs`
     /// [design].
@@ -844,6 +849,7 @@ impl<'a> World<'a> {
             placed,
             cfg,
             roll_level: None,
+            limp_bodies: BTreeMap::new(),
             refs: FormMap::default(),
             sorted_refs: std::collections::BTreeSet::new(),
             cell_index: std::sync::Mutex::new(ChangedCellIndex::default()),
