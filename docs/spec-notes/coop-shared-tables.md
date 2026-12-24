@@ -172,6 +172,11 @@ the world (its casino when the script gives none).
   maximum, and spins only for a seat that has bets down.
 - **Left alone.** Alone in a session (or turned away), the menu plays as the single table.
   The ball's resting pocket, a spin's length and the pay-outs are the single table's.
+- **Casino Speed** (docs/design/tweaks.md) is each player's own screen and sound. The host's
+  round keeps the original's length whatever anyone's setting, its own included. A faster
+  screen has its bets open before the host's wheel does: its bets are told when the wheel takes
+  bets again, and a Finish Bet pressed early is kept and told 3 s after that, so the others have
+  time to bet too [design].
 
 ## 10. Slots (shared machines)
 
@@ -190,6 +195,9 @@ is the placed machine.
 - **Host checks.** Numbers in bounds (bet 1 to 1 000 000 within the machine's limits and the
   chips the player says it carries, which only misleads its own spin), a machine the guest sat
   at, at most one spin every 5 s per machine, 64 machines, a burst of 8 and 3 a second.
+- **Casino Speed** is each player's own screen and sound; the 5 s hold at every speed, so a
+  Spin pressed sooner (a faster screen is done with its reels by then) is kept and asked when
+  they are over [design]. Another player's machine in the world turns at the original's pace.
 
 ## 11. Poker (shared table)
 

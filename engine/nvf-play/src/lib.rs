@@ -191,6 +191,7 @@ pub mod challenges;
 pub mod poker;
 pub mod flourish;
 pub mod casino_hud;
+pub mod casino_speed;
 pub mod poker_tables;
 pub mod menu;
 pub mod menu_shapes;
