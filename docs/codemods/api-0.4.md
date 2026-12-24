@@ -505,8 +505,8 @@ forgotten when the player gets off.
 
 | Call | What it says |
 | --- | --- |
-| `script.call("SetRideAirborne", 1)` | The mount is off the ground (a jump); `0` when it lands. |
-| `script.call("SetRideWaitText", text)` | What the Wait key answers on this mount, up to 160 characters; `""` for the engine's own "You cannot wait while in a vehicle." |
+| `script.call("SetRideAirborne", nil, { 1 })` | The mount is off the ground (a jump); `{ 0 }` when it lands. |
+| `script.call("SetRideWaitText", nil, { text })` | What the Wait key answers on this mount, up to 160 characters; `""` for the engine's own "You cannot wait while in a vehicle." |
 
 Waiting is always refused in a seat or on a mount (the Wait Anywhere tweak excepted). Fast travel
 from one is allowed on the ground and at no more than a little over a running player's speed.
