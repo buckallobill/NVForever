@@ -7077,7 +7077,7 @@ mod tests {
     #[test]
     fn a_stand_in_neither_stops_nor_hurries_on_an_uneven_link() {
         let bunched = |i: usize| ((i * 37 + 11) % 10) as f32 * 0.01;
-        let one_late = |i: usize| if i % 9 == 0 { 0.12 } else { 0.01 };
+        let one_late = |i: usize| if i.is_multiple_of(9) { 0.12 } else { 0.01 };
         let mut lossy = numbered(came(300.0, 8.0, |_| 0.01));
         lossy.retain(|(_, seq, _)| seq % 7 != 0);
         for (name, states) in [("bunched", numbered(came(300.0, 8.0, bunched))), ("one late", numbered(came(300.0, 8.0, one_late))), ("lossy", lossy)] {
