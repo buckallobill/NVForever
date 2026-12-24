@@ -6333,9 +6333,20 @@ fn remote_hits(
             Some(c) => (remote_hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, by, &hit), crit_effect(c, hit.weapon).filter(|_| more.blast.is_none())),
             None => (Vec::new(), None),
         };
-        // The shove on the body part struck, as a shot's or a blow's of this game's own:
-        // a dead actor's ragdoll falls the way the hit went.
-        if let (Some(point), Some(dir), false) = (info.hit_pos, info.hit_dir, hit.target == FormId::PLAYER_REF) {
+        if hit.target == FormId::PLAYER_REF {
+            // As with local hits, record the point for Get3DDistanceFromHitToNiNode.
+            // A hit that tells none does not leave the one before's to be read as its own.
+            match info.hit_pos {
+                Some(point) => note_hit_point(script.as_deref_mut(), hit.target, point),
+                None => forget_hit_point(script.as_deref_mut(), hit.target),
+            }
+            match (info.hit_pos, info.hit_dir) {
+                (Some(p), d) => debug!("combat: {by}'s hit (another game's) on the player struck at ({:.0}, {:.0}, {:.0}), heading {}", p[0], p[1], p[2], d.map_or("unknown".to_string(), |d| format!("({:.2}, {:.2}, {:.2})", d[0], d[1], d[2]))),
+                (None, _) => debug!("combat: {by}'s hit (another game's) on the player carried no point"),
+            }
+        } else if let (Some(point), Some(dir)) = (info.hit_pos, info.hit_dir) {
+            // The shove on the body part struck, as a shot's or a blow's of this game's own:
+            // a dead actor's ragdoll falls the way the hit went.
             let swung = combat.as_deref().is_some_and(|c| is_blow(&c.forms, hit.weapon));
             pushes.write(ActorPush { form_id: hit.target.0, point, dv: vec::scale(dir, if swung { MELEE_PUSH } else { SHOT_PUSH }) });
             note_hit_point(script.as_deref_mut(), hit.target, point);
@@ -6516,6 +6527,13 @@ fn remote_push(phys: &mut PhysState, c: &Combat, sim: &SimState, by: FormId, r: 
 fn note_hit_point(script: Option<&mut ScriptState>, target: FormId, at: [f32; 3]) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
         rt.game.note_hit_point(target, at);
+    }
+}
+
+/// The last hit on `target` told no place it struck ([`note_hit_point`]).
+fn forget_hit_point(script: Option<&mut ScriptState>, target: FormId) {
+    if let Some(e) = script.and_then(|s| s.rt.as_mut()).and_then(|rt| rt.game.extra.get_mut(&target)) {
+        e.hit_point = None;
     }
 }
 
