@@ -45,11 +45,14 @@ const PULL_STEP: f32 = 0.5;
 /// of its shoulder's stops, where it stayed.
 const QUIET_SPEED: f32 = 40.0;
 const QUIET_FADE: f32 = 0.25;
-/// A body whose middle goes up or down faster than this (game units a second) is falling, until it was slower for this
-/// long, seconds: longer than the top of a throw takes. Falling, it is neither braked nor pulled: both made people sink
-/// to the ground in 0.9 s where the original's drop in 0.65.
+/// A limp body's first fall lasts until its middle went up or down slower than this (game units a second) for this
+/// long, seconds: longer than the top of a throw takes. In it the body is neither braked nor pulled: both made people
+/// sink to the ground in 0.9 s where the original's drop in 0.65. Only that one fall: a body shoved or dragged later
+/// also goes up and down, and without the brake its swinging limbs ran into their stops and stayed past them.
 const FALL_SPEED: f32 = 25.0;
 const LANDED_AFTER: f32 = 0.15;
+/// A limp body that has not begun to fall within this time, seconds, lay there already.
+const FALLS_WITHIN: f32 = 0.5;
 /// Nothing is pulled at a joint this far past its stops, radians, or at one next to it: the pull would push it on.
 const PULL_WITHIN: f32 = 0.03;
 /// The stiffness of a damped joint's motor while it brakes: stiff, and told from a friction motor's
@@ -150,11 +153,20 @@ impl Limp {
     }
 }
 
+/// Where a limp body is with its first fall.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Fall {
+    #[default]
+    Before,
+    Falling,
+    Over,
+}
+
 /// What one body needs from step to step.
 #[derive(Debug, Clone, Default)]
 struct State {
-    /// Whether the body is falling or thrown, and for how long its middle has been level since, seconds.
-    falling: bool,
+    /// Its first fall, and for how long its middle has been level before or in it, seconds.
+    fall: Fall,
     level: f32,
     /// How long the body has been quiet, seconds.
     quiet: f32,
@@ -458,7 +470,7 @@ impl PhysWorld {
             let Some(feel) = own.or(all.as_ref()).filter(|_| !r.object) else { continue };
             let limp = states.entry(id).or_default();
             if r.at_rest {
-                (limp.quiet, limp.falling, limp.level) = (0.0, false, 0.0);
+                (limp.quiet, limp.fall) = (0.0, Fall::Over);
                 continue;
             }
             let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
@@ -469,18 +481,22 @@ impl PhysWorld {
             let (mass, push) = loose().fold((0.0, Vector::ZERO), |(m, p), b| (m + b.mass(), p + b.linvel() * b.mass()));
             // What hangs from a body its mod holds is not falling.
             let hangs = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).any(|b| !b.is_dynamic());
-            if hangs {
-                limp.falling = false;
-            } else if push.z.abs() > FALL_SPEED * k * mass {
-                (limp.falling, limp.level) = (true, 0.0);
-            } else if limp.falling {
-                limp.level += dt;
-                limp.falling = limp.level < LANDED_AFTER;
+            if !hangs && limp.fall != Fall::Over {
+                if push.z.abs() > FALL_SPEED * k * mass {
+                    (limp.fall, limp.level) = (Fall::Falling, 0.0);
+                } else {
+                    limp.level += dt;
+                    let most = if limp.fall == Fall::Falling { LANDED_AFTER } else { FALLS_WITHIN };
+                    if limp.level >= most {
+                        limp.fall = Fall::Over;
+                    }
+                }
             }
-            let quiet = !limp.falling && push.length() < QUIET_SPEED * k * mass;
+            let falling = !hangs && limp.fall == Fall::Falling;
+            let quiet = !falling && push.length() < QUIET_SPEED * k * mass;
             limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
             // It falls as the original's does.
-            if limp.falling {
+            if falling {
                 for (ji, j) in r.data.joints.iter().enumerate() {
                     if let Some(&joint) = r.joints.get(ji).and_then(|h| h.first()).filter(|_| !r.cut.contains(&ji) && !r.powered.contains(&j.a)) {
                         brakes.push(Braked { joint, friction: joint_friction(j.max_friction, 7.0 * r.scale.max(1e-3) * k), axes: Brake::NONE });
@@ -560,6 +576,13 @@ impl PhysWorld {
                     b.apply_torque_impulse(turn, false);
                 }
             }
+        }
+    }
+
+    /// Actor `form_id`'s body starts to fall, whatever an earlier one of theirs did.
+    pub(super) fn limp_falls(&mut self, form_id: u32) {
+        if let Some(limp) = self.limp.states.get_mut(&form_id) {
+            (limp.fall, limp.level, limp.quiet) = (Fall::Before, 0.0, 0.0);
         }
     }
 
@@ -648,6 +671,8 @@ impl PhysWorld {
             }
         }
         let state = self.limp.states.entry(form_id).or_default();
+        // It flies as far whatever its joints do, and the swings must be braked before they reach the stops.
+        state.fall = Fall::Over;
         state.throws = state.throws.wrapping_add(1);
         state.thrown_at = Some(now);
         state.quiet = 0.0;

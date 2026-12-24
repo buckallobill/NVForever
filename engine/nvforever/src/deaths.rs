@@ -148,6 +148,15 @@ fn rig_velocity(phys: &PhysState, id: u32) -> Option<[f32; 3]> {
     })
 }
 
+/// What [`show_hits_and_deaths`] hears besides hits: the kill's cameras, limbs cut off, whom a blast throws and the co-op tables.
+type DeathNews<'w, 's> = (
+    Option<Res<'w, nvf_play::vats_mode::VatsMode>>,
+    Option<Res<'w, nvf_play::kill_cam::KillCam>>,
+    MessageReader<'w, 's, nvf_play::dismember::Dismembered>,
+    Option<ResMut<'w, HitFeedback>>,
+    Option<ResMut<'w, Tables>>,
+);
+
 /// What [`show_hits_and_deaths`] reads of an actor that is not yet shown dead.
 type Living = (
     Entity,
@@ -175,7 +184,7 @@ fn show_hits_and_deaths(
     world: Option<Res<WorldData>>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
-    (vats, kill_cam, mut dismembered, feedback, mut tables): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>, Option<ResMut<HitFeedback>>, Option<ResMut<Tables>>),
+    (vats, kill_cam, mut dismembered, feedback, mut tables): DeathNews,
 ) {
     // Whom a blast killed this frame, and how it throws them (Experimental ragdolls).
     let blown = feedback.filter(|f| !f.blown.is_empty()).map(|mut f| std::mem::take(&mut f.blown)).unwrap_or_default();
