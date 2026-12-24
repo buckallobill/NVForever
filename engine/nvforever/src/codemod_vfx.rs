@@ -142,6 +142,11 @@ impl CodemodVfxState {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.entity)
     }
 
+    /// The mesh drawn for a handle, and who owns it.
+    pub(crate) fn mesh_by_token(&self, token: HandleToken) -> Option<(&OwnerScope, Entity)> {
+        self.meshes.iter().find(|((_, tok), _)| *tok == token).map(|((owner, _), entry)| (owner, entry.entity))
+    }
+
     pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
         self.meshes
             .iter()

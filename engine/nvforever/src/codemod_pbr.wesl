@@ -34,6 +34,7 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
     prepass::utils::prepass_depth,
     render::view_transformations::depth_ndc_to_view_z,
 };
+@if(NVF_SURFACE) import nvforever::codemod_surface;
 
 struct CodemodPbrUniform {
     // Each slot packs affine columns + translation + channel:
@@ -214,6 +215,27 @@ fn fragment(
     }
 }
 
+@if(NVF_SURFACE)
+    var surface_look: codemod_surface::Look;
+@if(NVF_SURFACE) {
+    var surface_pixel: codemod_surface::Pixel;
+    @if(VERTEX_UVS_A)
+    surface_pixel.uv = in.uv;
+    @if(VERTEX_UVS_B)
+    surface_pixel.uv_b = in.uv_b;
+    @if(NVF_REST_POSE)
+    surface_pixel.mesh_position = in.nvf_mesh_position;
+    @if(NVF_REST_POSE)
+    surface_pixel.mesh_normal = in.nvf_mesh_normal;
+    surface_look.color = pbr_input.material.base_color.rgb;
+    surface_look.roughness = pbr_input.material.perceptual_roughness;
+    surface_look.metallic = pbr_input.material.metallic;
+    surface_look = codemod_surface::apply(surface_look, surface_pixel);
+    pbr_input.material.base_color = vec4<f32>(surface_look.color, pbr_input.material.base_color.a);
+    pbr_input.material.perceptual_roughness = surface_look.roughness;
+    pbr_input.material.metallic = surface_look.metallic;
+}
+
 @if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP && (!PREPASS_PIPELINE || NORMAL_PREPASS_OR_DEFERRED_PREPASS)) {
     if (extra_flags & 1u) != 0u {
         @if(BINDLESS)
@@ -236,6 +258,11 @@ fn fragment(
             nt * 0.5 + 0.5,
         );
     }
+}
+
+@if(NVF_SURFACE_TILES) {
+    let surface_slope = codemod_surface::slope_to_world(surface_look.slope, in.nvf_mesh_position, in.world_position.xyz);
+    pbr_input.N = normalize(pbr_input.N - surface_slope);
 }
 
 @if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) {

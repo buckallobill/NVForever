@@ -144,6 +144,41 @@ It skips disabled and dynamic references, filters by 1–64 nonzero bases and
 3D distance in game units (0–100,000), then sorts by distance and reference ID.
 The result limit defaults to 64 and accepts 1–256.
 
+### Weapons
+
+With `content.define`, `content.define_weapon` makes a weapon of the mod's own.
+`clone_from` names the game's weapon it works like, and also the one it looks
+like: it is held, aimed, holstered, drawn and put away as that weapon, by the
+player, by NPCs and by other players' characters, and lies on the ground as it.
+A weapon cloned from a rifle is held as a rifle, one cloned from a baton as a
+baton.
+
+> **Changed:** weapons defined by a mod used to have no look at all: whoever
+> held one stood with bare fists. Mods that drew something in the hand
+> themselves to hide that will now show both; use `set_held_shown` (below) or
+> give the weapon a `model`. A weapon without `clone_from`, or cloned from
+> something that is not a weapon, is still held with bare fists.
+
+`model` takes the place of the cloned weapon's model in the hand, on the hip and
+on the ground. The stance and the clips stay those of `clone_from`.
+
+- `assets/....nif`: used as it is. The textures it names must be the game's.
+- `assets/....glb` or `.gltf`: exported with "+Y up"; one unit is one game unit
+  and the origin is where the hand holds it. Colour, normal map, vertex colours,
+  cut-out and blended alpha, glow colour and double-sided parts are kept. Metal
+  and roughness only set the shine. Parts skinned to bones are refused,
+  animations are left out, and one part has at most 65,535 points.
+- `meshes\...`: a model of the game.
+- `procedural:...` cannot be held; the weapon looks as `clone_from`.
+
+With `api = "0.4"`, `icon` is the picture in the menus: an `assets/....png` or
+`.dds`. Files are read with the same path and size limits as a mod's other
+models. One that is missing or broken leaves the look of `clone_from`, with one
+line in the log.
+
+A save holding such a weapon loads without the mod; the weapon is then gone from
+it. In co-op every player needs the mod to see its model.
+
 ### NPC appearance
 
 With `content.define`, pass `face_from` to `content.define_npc` with an existing

@@ -530,7 +530,7 @@ struct GltfAnimSampler {
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
 pub struct GltfMaterialName(pub String);
 
-fn is_dynamic_lens_material(name: Option<&str>) -> bool {
+pub(crate) fn is_dynamic_lens_material(name: Option<&str>) -> bool {
     let Some(name) = name else { return false };
     name.eq_ignore_ascii_case("headlight_glass")
         || name.eq_ignore_ascii_case("taillight_glass")
@@ -1210,6 +1210,7 @@ fn upload_parsed_to_cache_entry(
 ) -> CachedGltfEntry {
     // Read before the images and meshes move out of the asset.
     let bounds = rest_bounds(&asset);
+    let rest = crate::surface_draw::rest::matrices(&asset, &key.asset_path);
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
@@ -1222,9 +1223,10 @@ fn upload_parsed_to_cache_entry(
         materials: &mut Assets<StandardMaterial>,
         pbr_materials: &mut Assets<CodemodPbrMaterial>,
         uploaded: &BTreeMap<ImageRoleKey, Handle<Image>>,
+        rest: &BTreeMap<usize, Vec<Mat4>>,
     ) -> CachedGltfNode {
         let mut prims = Vec::with_capacity(node.primitives.len());
-        for mut prim in node.primitives {
+        for (i, mut prim) in node.primitives.into_iter().enumerate() {
             attach_prim_textures(&mut prim, uploaded);
             let mesh_h = meshes.add(prim.mesh);
             let base_material = prim.material.clone();
@@ -1241,6 +1243,7 @@ fn upload_parsed_to_cache_entry(
             prims.push(CachedGltfPrimitive {
                 morphs: prim.morphs,
                 mesh: mesh_h,
+                rest: rest.get(&node.node_index).and_then(|parts| parts.get(i)).copied().unwrap_or(Mat4::IDENTITY),
                 material_name: prim.material_name,
                 base_material,
                 standard_handle,
@@ -1251,7 +1254,7 @@ fn upload_parsed_to_cache_entry(
         let children = node
             .children
             .into_iter()
-            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded))
+            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded, rest))
             .collect();
         CachedGltfNode {
             node_index: node.node_index,
@@ -1266,7 +1269,7 @@ fn upload_parsed_to_cache_entry(
     let roots = asset
         .roots
         .into_iter()
-        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded))
+        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded, &rest))
         .collect();
     let inverse_bindposes_vec = asset
         .skins
@@ -1362,7 +1365,7 @@ pub fn spawn_cached_gltf_named(
     root_transform: Transform,
     visibility: Visibility,
 ) -> (Entity, BTreeMap<String, (Entity, Transform)>) {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::surface_draw::rest::ModelRoot)).id();
     let mut named = BTreeMap::new();
     #[allow(clippy::too_many_arguments)]
     fn spawn_rec(
@@ -1438,6 +1441,7 @@ pub fn spawn_cached_gltf_named(
                     ))
                     .id()
             };
+            commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
             if let Some(name) = &prim.material_name {
                 commands
                     .entity(prim_entity)
@@ -1489,7 +1493,7 @@ pub fn spawn_cached_gltf_skinned(
     root_transform: Transform,
     visibility: Visibility,
 ) -> SpawnedGltfRig {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::surface_draw::rest::ModelRoot)).id();
     let mut node_entities: BTreeMap<usize, Entity> = BTreeMap::new();
     let mut node_base_transforms: BTreeMap<usize, Transform> = BTreeMap::new();
     let mut node_parents: BTreeMap<usize, Option<usize>> = BTreeMap::new();
@@ -1580,6 +1584,7 @@ pub fn spawn_cached_gltf_skinned(
                     ))
                     .id()
             };
+            commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
             if let Some(name) = &prim.material_name {
                 commands
                     .entity(prim_entity)
@@ -4107,7 +4112,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
+    pub(crate) fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
         let indices: [u16; 3] = [0, 1, 2];
         let mut bin = Vec::new();

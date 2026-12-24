@@ -69,6 +69,9 @@ pub mod game {
     /// host's vehicles, dents, trunk contents and answers (table [`EVERYONE`] or the guest's
     /// id), a guest's trunk and repair requests (table 0, never relayed to other guests).
     pub const VEHICLES: u8 = 63;
+    /// How the host's code-mod objects look (`crate::coop_surfaces`): each guest's own copy
+    /// from the host, a guest's wipe or question to it (table 0, never relayed).
+    pub const SURFACES: u8 = 65;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 

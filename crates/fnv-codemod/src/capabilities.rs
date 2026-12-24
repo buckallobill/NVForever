@@ -151,7 +151,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "content.define",
         "Add items, actors and world objects",
-        &["content", "quests-world", "rpg-economy", "status-effects"],
+        &["content", "quests-world", "rpg-economy", "status-effects", "item-looks"],
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
@@ -176,7 +176,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "render.material",
         "Override material properties",
-        &["render-fx"],
+        &["render-fx", "surface"],
     ),
     v03(
         "interop.export",
@@ -385,6 +385,7 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
     "rig-chains",
+    "surface",
     "cloth",
     "pose-control",
     "movement-control",
@@ -403,6 +404,7 @@ const V04_GATED: &[&str] = &[
     "events-v04",
     "balance-game",
     "coop-players",
+    "item-looks",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -515,7 +517,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "events-v02" => Some("events"),
         "hud-overlay" => Some("ui.overlay"),
         "combat-pipeline" => Some("combat.write"),
-        "content" | "quests-world" | "rpg-economy" | "status-effects" => Some("content.define"),
+        "content" | "quests-world" | "rpg-economy" | "status-effects" | "item-looks" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
         "dialogue-audio" => Some("dialogue.write"),
         "rig-collision" => Some("world.collide"),
@@ -538,6 +540,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             }
             _ => Some("interop.call"),
         },
+        "surface" => Some("render.material"),
         "anim-ik" | "anim-ik-ext" | "rig-chains" | "cloth" => Some("anim.rig"),
         "ui-menus" | "balance-game" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
@@ -584,6 +587,15 @@ mod tests {
             );
             assert_eq!(import_permission(interface, None), Some("anim.rig"));
         }
+    }
+
+    #[test]
+    fn surfaces_require_v04_and_the_material_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            assert!(import_rule(api, (0, 4, 0), "surface").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("surface", None), Some("render.material"));
     }
 
     #[test]

@@ -32,6 +32,8 @@ impl UserData for Handle {}
 mod seat_api;
 #[path = "rig_collision.rs"]
 mod rig_collision;
+#[path = "surface.rs"]
+pub(crate) mod surface;
 #[path = "movement.rs"]
 mod movement_api;
 
@@ -2351,6 +2353,7 @@ fn parse_dialogue_choices(tbl: &Table) -> Result<Vec<DialogueChoice>> {
 }
 
 fn install_content(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::item_looks;
     let lib = lua.create_table()?;
     lib.set(
         "define_weapon",
@@ -2368,8 +2371,26 @@ fn install_content(lua: &Lua) -> Result<()> {
                 value: opt_u32(&t, "value")?,
                 weight: opt_f32(&t, "weight")?,
             };
+            let icon = opt_str(&t, "icon")?;
             match content::define_weapon(&spec) {
-                Ok(res) => wrap_runtime_form(lua, res),
+                Ok(res) => {
+                    if let Some(icon) = icon {
+                        if let Err(e) = item_looks::set_item_icon(res.form_id, Some(&icon)) {
+                            let _ = mod_scope::release_handle(res.handle);
+                            return multi_err(lua, e);
+                        }
+                    }
+                    wrap_runtime_form(lua, res)
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_held_shown",
+        lua.create_function(|lua, (actor, weapon, shown): (u32, u32, bool)| {
+            match item_looks::set_held_shown(actor, weapon, shown) {
+                Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
         })?,

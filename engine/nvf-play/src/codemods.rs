@@ -173,6 +173,7 @@ pub(crate) struct Saved {
     pub runtime_forms_v1: Option<fnv_save::RuntimeFormsSection>,
     pub codemod_world_v1: Option<fnv_save::CodemodWorldSection>,
     pub codemod_vehicles_v1: Option<fnv_save::CodemodVehiclesSection>,
+    pub surfaces_v1: Option<fnv_save::SurfacesSection>,
 }
 
 /// Startup plan made using the same mounted Data and plugins as the game.

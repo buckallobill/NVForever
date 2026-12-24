@@ -27,7 +27,9 @@ checks.
 | --- | --- | --- |
 | `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, DJ queues, and adaptive multi-stem music |
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
+| `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
 | `world.destruct` | `world-destruct` | Destructible props, glTF fracture stages, Rapier debris, collision/navmesh breach |
@@ -123,6 +125,89 @@ call `balance_stop()` when done. See `examples/codemods/balance-ring`.
 this world, for calls that take a reference (bone positions, ropes, effects).
 `coop_net.friendly_fire()` is whether the host lets players hurt each other
 (true outside co-op). See `examples/codemods/coop-players`.
+
+## Item looks (`item-looks`, `content.define`)
+
+These two calls extend `content.define_weapon`, whose `clone_from` and `model` say how the weapon
+is held and drawn. They are an interface of their own because the `weapon-def` record of
+API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-visibility` hides the
+player's whole body, and `put-weapon-away` holsters.
+
+- `set-item-icon(item, icon)` gives an item this mod defined a picture for the
+  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
+  it is the `icon` of `content.define_weapon`.
+- `set-held-shown(actor, weapon, shown)` hides or shows the model of a weapon
+  this mod defined while `actor` holds it, in the hand and on the hip. In Luau
+  `content.set_held_shown(actor, weapon, shown)`. Use it while the mod draws the
+  weapon itself, such as a thrown one in the air. The actor keeps its stance.
+  - The player (`0x14`) needs only `content.define`; any other actor also needs
+    `game.write`.
+  - Another weapon the actor takes is never hidden. Hiding ends when the actor
+    puts the weapon away for another, and when the mod ends. A weapon may be
+    hidden up to 2 seconds before it reaches the hand.
+  - It changes only what this machine draws. In co-op each player's own copy of
+    the mod hides it there.
+
+What a weapon looks like in the first place is under
+[Weapons](README.md#weapons).
+
+## Surfaces (`surface`, `render.material`)
+
+A rig, mesh instance or vehicle of the mod can look other than its model file says:
+its named materials get layers (dirt, frost, a second paint), the layers can be wiped
+off, and small marks can be put on it. The target of a call is a handle, or the
+`persist_id` of a persistent object, drawn or not. Rust guests use
+`nvforever_codemod::v04::surface`; Luau has the `surface` table.
+
+```lua
+surface.set(handle, { materials = { Body = { layers = {
+    { name = "dust", mask = "up", color = {0.5, 0.4, 0.3}, strength = 0.6, wipe = 1 },
+    { name = "damp", mask = { height = {0.0, 0.4} }, color = {0.3, 0.3, 0.3}, blend = "multiply" },
+} } } })
+surface.set(handle, { layers = { damp = 0.2 } })                              -- strengths by name
+surface.set(handle, { layers = { dust = { cutoff = 0.3, roughness = 0.9 } } })  -- and cutoff, color, roughness
+surface.wipe(handle, { at = hit, radius = 12, layers = {"dust"}, amount = 0.3 }) -- one stroke
+surface.wipe(handle, { layers = {"damp"}, amount = 0.3 })                     -- the whole object
+local id = surface.add(handle, { sheet = "assets/marks.png", grid = {4, 4}, cell = {2, 1},
+    at = hit, normal = normal, size = 8 })
+surface.set_mark(handle, id, { strength = 0.5 })
+surface.remove(handle, "all")                                                 -- or an id, {near, radius} or {part = "lid"}
+surface.set(handle, nil)                                                      -- the file's own look
+```
+
+- **Layers** lie on each other in order. `mask` is a picture's channel, a height range,
+  `"up"`, or nothing for everywhere. `strength` is only where a layer starts: an object that
+  already has a layer of that name keeps its own, so a mod can give the same look at every start.
+  `layers` beside `materials` changes a layer's strength, cutoff, color and roughness in place. It is cheap
+  enough for a fade over many frames, and co-op sends only those values. Cutoff, color and roughness
+  come from the look again when the look is given again; put `layers` in the same call to avoid a step.
+- **Base.** `base_map` takes the place of the file's own base colour picture, alpha too, on its texture layout.
+  With a `color_map` or `base_color` the colour is 2 x base x `color_map` x `base_color`, so a mid-grey base
+  shows them as they are.
+- **Wiping** takes `amount` off (negative puts it back). With `at` it works in a spot and
+  needs a layer with a wipe group (`wipe = 1..4`); layers of one group are wiped together. Without
+  `at` it is the whole object. A new full layer over a wiped one: `amount = -1`.
+- **Marks** can have relief (`normal_map`, green up as in glTF) and shade, roughness and metal (`orm`), pictures with the same cells
+  as `sheet`. A mark put on at a world point keeps the names of the model's nodes it lies on, so
+  `surface.remove(handle, { part = "lid" })` takes off all on that node and on the nodes under it. With `at` in rest
+  space give the name yourself (`part = "lid"`).
+- **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's
+  own space in its rest pose (`"rest"`); radius and size go with it. A world point that is not on
+  the drawn model is dropped with a line in the log. What is kept, and what `list` tells, is
+  in rest space.
+- **Saves.** The look of a persistent object is saved with it, wiping and marks included, and
+  goes when the object goes. While its mod is missing, object and look are kept and not drawn.
+  A handle without a `persist_id` has its look for as long as the handle lives.
+- **Co-op.** The host's looks are everyone's. A guest may only `wipe`: the host does it, if the
+  guest stands by the object, and it comes back to all. Any other write to a host's object is
+  `denied` on a guest. For a guest's own copy of a host's object, `surface.mirror(handle, persist_id)`
+  makes the handle show it.
+- **Limits.** 8 materials, 16 layers each and 64 in all, 4 with tiles and 4 mask pictures per
+  material, 40 marks (the oldest goes) per object; 128 objects and 128 writes a frame per mod;
+  128 objects in a save. Pictures are `assets/` paths. A spot is as fine as the model's box
+  cut into 32 parts each way.
+
+`{ reference = id }` and `{ item = id }` are reserved for placed objects and items and fail.
 
 ## Cloth registration
 

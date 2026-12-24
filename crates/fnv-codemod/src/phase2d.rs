@@ -585,6 +585,8 @@ pub struct AttachmentExit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    /// A write to an object's surface state, checked by [`Phase2dHost::check_surface`].
+    Surface { target: crate::surface::SurfaceTarget, op: crate::surface::SurfaceOp },
     RigColliders { token: HandleToken, spec: Option<RigColliders> },
     AttachActor { token: HandleToken, spec: AttachmentSpec },
     UpdateAttachment { token: HandleToken, patch: AttachmentPatch },
@@ -927,6 +929,18 @@ pub trait Phase2dHost: Send + Sync {
         Err("pivot unavailable".into())
     }
     fn is_guest(&self) -> bool { false }
+    /// Whether `op` can follow `staged`, the calls on `target` in the open transaction, which
+    /// also makes the object if `spawning`. For a new mark, its id.
+    fn check_surface(
+        &self, _owner: &OwnerScope, _target: &crate::surface::SurfaceTarget, _spawning: bool,
+        _staged: &[crate::surface::SurfaceOp], _op: &crate::surface::SurfaceOp,
+    ) -> Result<Option<u32>, crate::surface::SurfaceError> {
+        Err(crate::surface::SurfaceError::new(crate::surface::SurfaceErrorKind::Unavailable, "surfaces unavailable"))
+    }
+    fn surface_state(&self, _owner: &OwnerScope, _target: &crate::surface::SurfaceTarget)
+        -> Result<Option<std::sync::Arc<crate::surface::SurfaceState>>, crate::surface::SurfaceError> {
+        Err(crate::surface::SurfaceError::new(crate::surface::SurfaceErrorKind::Unavailable, "surfaces unavailable"))
+    }
     fn can_limit_ride(&self, _key: &str) -> bool { true }
     fn power_limit(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
         Err("vehicle unavailable".into())

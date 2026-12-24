@@ -75,6 +75,8 @@ mod codemod_gltf;
 mod codemod_gltf_pbr;
 mod codemod_gltf_prep;
 mod codemod_content;
+mod codemod_weapon_model;
+mod codemod_weapons;
 mod codemod_hud;
 mod codemod_probe;
 mod codemod_projectiles;
@@ -84,6 +86,7 @@ mod joint_trace;
 mod vehicle_lights;
 mod vehicle_paint;
 mod vehicle_dents;
+mod surface_draw;
 mod vehicle_passengers;
 mod vehicle_replica;
 mod vehicle_tracks;
@@ -3298,6 +3301,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
         app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
+        app.add_plugins(surface_draw::SurfaceDrawPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3417,6 +3421,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins((cell_resets::CellResetsPlugin, resurrect::ResurrectPlugin, appearance::AppearancePlugin, zones::ZonesPlugin));
             // Weapon models scripts set, drawn (weapon_models.rs).
             app.add_plugins(weapon_models::WeaponModelsPlugin);
+            // Weapons code mods defined, drawn (codemod_weapons.rs).
+            app.add_plugins(codemod_weapons::CodemodWeaponsPlugin);
             // What drawn NPCs wear and hold follows their inventories (outfits.rs).
             app.add_plugins(outfits::OutfitsPlugin);
             if shadow_probe::enabled() {
@@ -4055,6 +4061,7 @@ fn install_code_mods(
             .cloned()
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
+        app.insert_resource(nvf_play::surface::SurfaceBridge::from(bridge2d.clone()));
         app.insert_resource(bridge2d);
         // Only mod vehicles need to capture a switch change on the save frame.
         app.configure_sets(Update, VehicleLightSyncSet

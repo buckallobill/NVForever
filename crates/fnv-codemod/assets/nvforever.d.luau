@@ -686,7 +686,12 @@ export type DialogueResponse = {
 }
 
 declare content: {
-    define_weapon: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Held, holstered, drawn and dropped as `clone_from`; `model` puts the mod's own .nif or .glb
+    -- in its place. `icon` (api 0.4) is the menu picture, an assets/*.png or *.dds.
+    define_weapon: (spec: { key: string, name: string, clone_from: FormId?, model: string?, icon: string?, [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Draws or hides the model of the mod's own weapon on one actor (api 0.4, this machine only).
+    -- Shown again when the actor takes another weapon or the mod ends.
+    set_held_shown: (actor: FormId, weapon: FormId, shown: boolean) -> (boolean?, HostError?),
     define_ammo: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_armor: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_consumable: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
@@ -1458,6 +1463,66 @@ declare cloth: {
     register_outfit: (path: string, base_only: boolean, rules: ClothRegion, links: ClothDrape) -> (boolean?, HostError?),
     register_placed: (path: string, base_only: boolean, kind: "tent" | "banner" | "flag", panel: ClothSheet) -> (boolean?, HostError?),
     disable: (path: string) -> (boolean?, HostError?),
+}
+
+-- API 0.4 or newer, with render.material (surface@0.4.0).
+-- A handle of a rig, mesh instance or vehicle, or the persist_id of a persistent object.
+export type SurfaceTarget = OwnedHandle | AnimIkOwnedHandle | string
+export type SurfaceColor = {number} | { r: number, g: number, b: number }
+export type SurfaceMask = "up" | { height: {number} } | { map: string, channel: number?, uv: number? }
+export type SurfaceLayer = {
+    name: string,
+    mask: SurfaceMask?, -- none: everywhere; channels count from 1
+    color: SurfaceColor?,
+    blend: ("blend" | "multiply")?,
+    cover: number?,
+    roughness: number?,
+    metallic: number?,
+    cutoff: number?,
+    softness: number?,
+    edge_detail: number?,
+    strength: number?, -- at first; an object that has the layer keeps its own
+    wipe: number?, -- wipe group 1 to 4
+    tile: { color: string, normal: string?, roughness: string?, size: number? }?,
+}
+-- New values of a layer the object has; a plain number is its strength.
+export type SurfaceLayerNow = number | { strength: number?, cutoff: number?, color: SurfaceColor?, roughness: number? }
+export type SurfaceMaterial = {
+    base_map: string?, -- in place of the file's own base colour picture, alpha too
+    base_color: SurfaceColor?,
+    color_map: string?,
+    uv: number?,
+    roughness: number?,
+    metallic: number?,
+    layers: {SurfaceLayer}?,
+}
+export type SurfaceMark = {
+    sheet: string,
+    normal_map: string?, -- relief, in the same cells
+    orm: string?, -- shade, roughness and metal in red, green and blue, in the same cells
+    part: string?, -- a name to remove it by; none: the named nodes a world point lands on
+    grid: {number}?, -- columns and rows
+    cell: {number}?, -- column and row, from 1
+    at: Vec3,
+    normal: Vec3,
+    space: ("world" | "rest")?,
+    angle: number?,
+    size: number,
+    strength: number?,
+}
+export type SurfaceInfo = {
+    layers: {{ material: string, name: string, strength: number }},
+    marks: {{ id: number, sheet: string, cell: {number}, at: Vec3, normal: Vec3, angle: number, size: number, strength: number, parts: {string} }},
+}
+declare surface: {
+    -- A material set to false has the file's own look; no table at all drops everything.
+    set: (of: SurfaceTarget, look: { materials: {[string]: SurfaceMaterial | false}?, layers: {[string]: SurfaceLayerNow}? }?) -> (boolean?, HostError?),
+    wipe: (of: SurfaceTarget, spec: { at: Vec3?, space: ("world" | "rest")?, radius: number?, layers: {string}, amount: number }) -> (boolean?, HostError?),
+    add: (of: SurfaceTarget, mark: SurfaceMark) -> (number?, HostError?),
+    set_mark: (of: SurfaceTarget, id: number, mark: { strength: number?, size: number?, angle: number? }) -> (boolean?, HostError?),
+    remove: (of: SurfaceTarget, which: number | "all" | { near: Vec3, radius: number } | { part: string }) -> (boolean?, HostError?),
+    list: (of: SurfaceTarget) -> (SurfaceInfo?, HostError?),
+    mirror: (handle: OwnedHandle | AnimIkOwnedHandle, persist_id: string?) -> (boolean?, HostError?),
 }
 
 declare anim_ik: {

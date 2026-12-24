@@ -130,6 +130,10 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
                     audio_asset,
                     ..
                 } => format!("say:{:08x}:{text}:{:?}", actor, audio_asset),
+                Phase2cCommand::SetItemIcon { item, icon, .. } => format!("icon:{item:08x}:{icon:?}"),
+                Phase2cCommand::SetHeldShown { actor, weapon, shown, .. } => {
+                    format!("held:{actor:08x}:{weapon:08x}:{shown}")
+                }
             }),
             Phase2cAction::Scope(_) => None,
         })
@@ -373,6 +377,74 @@ fn runtime_forms_v1_save_roundtrip_rebind_and_uninstall_tombstone() {
         .unwrap();
     assert_eq!(player_inv.len(), 1);
     assert_eq!(player_inv[0]["item"], "0x0000000F");
+}
+
+/// `item-looks` through Luau: a weapon's picture and the hiding of its held model.
+#[test]
+fn item_looks_reach_the_engine_for_the_mods_own_items_only() {
+    let load = |api: &str, permissions: &str, script: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.luau"), script).unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "p2c-looks"
+name = "Looks test"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Item looks test"
+permissions = [{permissions}]
+function-prefix = "P2cLk_"
+"#
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let p2c = RecordingPhase2cHost::new();
+        let mut h = host();
+        h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        normalize_commands(&p2c.actions())
+    };
+    let id = CODEMOD_RUNTIME_FORM_BASE;
+    let script = r#"
+local spec = { key = "coil", name = "Coil", clone_from = 0x4344, model = "assets/coil.glb", icon = "assets/coil.png" }
+local coil = assert(content.define_weapon(spec))
+assert(content.set_held_shown(0x14, coil.form_id, false))
+local ok, err = content.set_held_shown(0x14, 0x4344, false)
+assert(not ok and err.code == "denied", "a weapon of the game")
+OTHER
+"#;
+    let own = [format!("define:{id:08x}:weapon:coil"), format!("icon:{id:08x}:Some(\"assets/coil.png\")"), format!("held:00000014:{id:08x}:false")];
+    let refused = r#"
+local ok, err = content.set_held_shown(0x104C0C, coil.form_id, false)
+assert(not ok and err.code == "denied", "another actor needs game.write")
+for _, path in { "assets/coil.tga", "../coil.png", "C:/coil.png" } do
+    local bad, why = content.define_weapon({ key = "bad", name = "Bad", icon = path })
+    assert(bad == nil and why.code == "invalid-arg", path)
+end
+"#;
+    let trace = load("0.4", "\"content.define\"", &script.replace("OTHER", refused));
+    assert_eq!(trace[..3], own);
+    assert!(!trace.iter().any(|c| c.starts_with("icon:") && c.contains("tga")));
+
+    let trace = load("0.4", "\"content.define\", \"game.write\"", &script.replace("OTHER", "assert(content.set_held_shown(0x104C0C, coil.form_id, false))"));
+    assert_eq!(trace[..3], own);
+    assert_eq!(trace[3], format!("held:00104c0c:{id:08x}:false"));
+
+    // Older mods define weapons as before; the new parts want api 0.4.
+    let trace = load("0.2", "\"content.define\"", r#"
+local coil = assert(content.define_weapon({ key = "coil", name = "Coil", clone_from = 0x4344 }))
+local ok = content.set_held_shown(0x14, coil.form_id, false)
+assert(not ok, "api 0.4 only")
+"#);
+    assert_eq!(trace, [format!("define:{id:08x}:weapon:coil")]);
 }
 
 #[test]

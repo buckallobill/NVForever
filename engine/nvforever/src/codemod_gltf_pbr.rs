@@ -512,6 +512,8 @@ pub struct AssetCacheKey {
 #[derive(Clone)]
 pub struct CachedGltfPrimitive {
     pub mesh: Handle<Mesh>,
+    /// Its vertices to the model's rest space ([`crate::surface_draw::rest`]).
+    pub rest: Mat4,
     pub morphs: Option<std::sync::Arc<crate::codemod_gltf::MorphSpec>>,
     pub material_name: Option<String>,
     pub base_material: StandardMaterial,
