@@ -187,7 +187,8 @@ const TICK_SECS: f32 = codec::FRAME as f32 / codec::RATE as f32;
 const SHORT_RUN_WAIT: f32 = jitter::TARGET as f32 * TICK_SECS;
 
 /// Keep enough decoded audio for another slow update. Only borrow packets already
-/// in hand above the normal preroll, never predict a loss to build the cushion.
+/// in hand above the normal preroll, never predict a loss to build the cushion. The 100 ms
+/// target, the 35 ms frame that raises it and the 5 s steps back down are ours [design].
 struct Cushion {
     target: usize,
     steady: f32,
