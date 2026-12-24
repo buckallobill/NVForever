@@ -121,7 +121,10 @@ fn add_on() -> Fixture {
         ),
     ]
     .concat();
-    build(&[Plugin::parse(&base, "Base.esm".into()).unwrap(), Plugin::parse(&bytes, "AddOn.esm".into()).unwrap()])
+    let mut f = build(&[Plugin::parse(&base, "Base.esm".into()).unwrap(), Plugin::parse(&bytes, "AddOn.esm".into()).unwrap()]);
+    // The strip's container, by the Editor ID the game finds it with (`Game::coop_dead_money_strip`).
+    f.data.edids.insert("nvdlc01playerequipmentcontainerref".into(), STRIP);
+    f
 }
 
 /// A guest that shares no quest progress, its own suit handed over at the add-on's strip.
