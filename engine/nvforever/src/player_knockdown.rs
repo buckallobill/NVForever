@@ -541,6 +541,11 @@ impl PlayerKnockdown {
         self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying) && d.body.is_some())
     }
 
+    /// The car the player was thrown out of, until the body has got well away from it.
+    pub fn leaving_car(&self) -> Option<Entity> {
+        self.down.as_ref().filter(|d| !d.off_car).and_then(|d| d.own_car)
+    }
+
     /// The player is knocked down and this has the camera.
     pub fn active(&self) -> bool {
         self.down.is_some()
@@ -621,6 +626,8 @@ struct Down {
     crash_cam: Option<CrashCamera>,
     /// Thrown out of a car, the body has got well away from it: see [`leave_own_car`].
     off_car: bool,
+    /// The car they were thrown out of; not a bike.
+    own_car: Option<Entity>,
     /// The side the body was seen lying on.
     face_up: Option<bool>,
     /// A co-op revive's knockdown.
@@ -922,6 +929,7 @@ pub(crate) fn watch(
             chase,
             crash_cam,
             off_car: false,
+            own_car: crash.filter(|cr| cr.pose.car).map(|cr| cr.root),
             face_up: None,
             revive: reviving,
         });
@@ -1523,6 +1531,7 @@ mod tests {
                 chase,
                 crash_cam: None,
                 off_car: false,
+                own_car: None,
                 face_up: None,
                 revive,
                 slide_hold: false,
@@ -1581,6 +1590,18 @@ mod tests {
         assert!(!asked(thrown));
         assert!(asked(PlayerKnockdown::default()), "on their feet the ask stands");
         assert!(asked(down(None, true, Phase::Lying)), "and in a knockdown without that camera");
+    }
+
+    /// The car dived from is no roof to go over (`codemod_vehicles::ragdoll_over_cars`) until the body is away from it.
+    #[test]
+    fn the_car_a_player_dives_from_is_left_until_they_are_away_from_it() {
+        assert_eq!(PlayerKnockdown::default().leaving_car(), None);
+        let mut kd = down(None, true, Phase::Lying);
+        assert_eq!(kd.leaving_car(), None, "knocked down on foot or off a bike");
+        kd.down.as_mut().unwrap().own_car = Some(Entity::PLACEHOLDER);
+        assert_eq!(kd.leaving_car(), Some(Entity::PLACEHOLDER));
+        kd.down.as_mut().unwrap().off_car = true;
+        assert_eq!(kd.leaving_car(), None, "a car like any other again");
     }
 
     /// A dive out of a car at 28 mph: the lens starts well back and never climbs and sinks again.

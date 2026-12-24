@@ -452,7 +452,8 @@ fn cabin(car: &nvf_play::codemod_ride::CameraBlock) -> Option<fnv_phys::RoofBox>
 }
 
 /// While the player lies knocked down outside a car, tells the physics where the cars' cabins are, so that a rider
-/// thrown at one goes over its roof.
+/// thrown at one goes over its roof. The car they are thrown out of is not one until they are well away from it: with
+/// their legs still in its cabin, it lifted a diving driver to its roof.
 pub fn ragdoll_over_cars(
     knock: Option<Res<crate::player_knockdown::PlayerKnockdown>>,
     bridge: Option<Res<Phase2dBridge>>,
@@ -461,12 +462,14 @@ pub fn ragdoll_over_cars(
     phys: Option<ResMut<nvf_play::phys::PhysState>>,
     mut told: Local<bool>,
 ) {
+    let leaving = knock.as_ref().and_then(|k| k.leaving_car());
     let thrown = knock.is_some_and(|k| k.ragdolled()) && bridge.is_none_or(|b| b.player_seat_info().is_none());
     let Some(mut phys) = phys.filter(|_| thrown || *told) else { return };
     let roofs = if thrown {
         state
             .vehicles
             .values()
+            .filter(|rv| Some(rv.root) != leaving)
             .filter(|rv| phys.world.vehicle_mass(rv.phys_id).is_none_or(|kg| kg < CABIN_MASS_MOST))
             .filter_map(|rv| camera_block(rv.root, &children, &meshes, &globals))
             .filter_map(|block| cabin(&block))
