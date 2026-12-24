@@ -342,6 +342,41 @@ pub fn picture_held_in_coop(mode: MenuPause, paused: bool, state: PlayState, run
     }
 }
 
+/// Whether the game stands still for the scripts and the code mods, asked in one place: under
+/// the pause menu, and while photo mode holds the world or is about to (its entry of the pause
+/// menu asks for it before the menu is gone, and those few frames are not play). While another
+/// co-op player keeps the world going it never does. The scripts' frame
+/// (`crate::script::run_scripts`), the mod host's hold (`crate::codemods`), a mod's input, its
+/// camera and its sounds all ask this.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct GameHold<'w> {
+    paused: Option<Res<'w, Paused>>,
+    coop: Option<Res<'w, crate::coop_hold::CoopHold>>,
+    photo: Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    request: Option<Res<'w, crate::photo_mode::PhotoRequest>>,
+    state: Option<Res<'w, State<PlayState>>>,
+}
+
+impl GameHold<'_> {
+    /// Another co-op player is in play: nothing of this player's stops the world.
+    pub fn world_runs(&self) -> bool {
+        self.coop.as_deref().is_some_and(|h| h.world_runs())
+    }
+
+    /// Photo mode has the world, or gets it as soon as the pause menu is gone.
+    pub fn by_photo(&self) -> bool {
+        // Asked for from a conversation, it waits for that to end, and the conversation goes on.
+        let asked = self.request.as_deref().is_some_and(|r| r.0)
+            && self.state.as_deref().is_none_or(|s| *s.get() != PlayState::Dialogue)
+            && !self.world_runs();
+        asked || self.photo.as_deref().is_some_and(|p| p.holds_world())
+    }
+
+    pub fn holds(&self) -> bool {
+        self.by_photo() || (self.paused.as_deref().is_some_and(|p| p.0) && !self.world_runs())
+    }
+}
+
 /// Real time spent while the virtual clock stood still, and this frame's share of it.
 #[derive(Resource, Default, Debug)]
 pub struct PlayClock {
@@ -10276,5 +10311,44 @@ mod tests {
         );
 
         // What counts as an overlay: `tiles::mods` tests (#6798).
+    }
+}
+
+#[cfg(test)]
+mod game_hold_tests {
+    use super::*;
+    use crate::coop_hold::CoopHold;
+    use crate::photo_mode::{open_for_test, PhotoRequest};
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn ask(hold: GameHold) -> bool {
+        hold.holds()
+    }
+
+    fn holds(world: &mut World) -> bool {
+        world.run_system_once(ask).unwrap()
+    }
+
+    #[test]
+    fn the_pause_menu_and_photo_mode_hold_the_mods_unless_another_player_is_in_play() {
+        let mut world = World::new();
+        assert!(!holds(&mut world));
+        world.insert_resource(Paused(true));
+        assert!(holds(&mut world));
+        // The menu's photo mode entry: the menu is gone, photo mode not yet open.
+        world.insert_resource(Paused(false));
+        world.insert_resource(PhotoRequest(true));
+        world.insert_resource(State::new(PlayState::Playing));
+        assert!(holds(&mut world), "no frame of play between the two");
+        world.insert_resource(State::new(PlayState::Dialogue));
+        assert!(!holds(&mut world), "a conversation goes on until it ends");
+        world.insert_resource(PhotoRequest(false));
+        world.insert_resource(open_for_test(false));
+        assert!(holds(&mut world));
+        world.insert_resource(open_for_test(true));
+        assert!(!holds(&mut world), "in co-op only the view is held");
+        world.insert_resource(Paused(true));
+        world.insert_resource(CoopHold { active: true, others_in_play: true, me_in_menu: true });
+        assert!(!holds(&mut world));
     }
 }

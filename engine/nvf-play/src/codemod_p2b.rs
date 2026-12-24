@@ -131,7 +131,12 @@ struct RegisteredAction {
     pressed: bool,
     just_pressed: bool,
     just_released: bool,
+    /// Went down while the game stood still: no press until it is let go of.
+    waits_up: bool,
 }
+
+/// How many frames a button is kept as it was after a hold, for a menu that is still closing.
+const HOLD_CLOSING_FRAMES: u8 = 30;
 
 /// Per-frame snapshot of movement & look axes (normalized/filtered once in `PlaySet::Input`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -174,6 +179,9 @@ pub struct DynamicInputRegistry {
     focus_initialized: bool,
     /// Last per-frame controller snapshot for `pad-input` (#8003).
     pad: PadSnapshot,
+    /// The game stood still last frame ([`DynamicInputRegistry::hold`]): how many more frames
+    /// may pass before play has the input again.
+    held: u8,
 }
 
 fn valid_action_segment(s: &str) -> bool {
@@ -252,6 +260,7 @@ impl DynamicInputRegistry {
             pressed: false,
             just_pressed: false,
             just_released: false,
+            waits_up: false,
         });
         entry.default_bind = default_bind;
         entry.active_bind = active_bind;
@@ -420,6 +429,23 @@ impl DynamicInputRegistry {
         self.synthetic_events.push(ev);
     }
 
+    /// The game stands still (`crate::pause::GameHold`): no edge, no axis, and every button
+    /// stays as it was when that began.
+    pub fn hold(&mut self) {
+        self.keep_as_held(HOLD_CLOSING_FRAMES);
+        self.pad = PadSnapshot::default();
+    }
+
+    fn keep_as_held(&mut self, frames: u8) {
+        self.events.clear();
+        self.axes = AxisSnapshot::default();
+        for action in self.actions.values_mut() {
+            action.just_pressed = false;
+            action.just_released = false;
+        }
+        self.held = frames;
+    }
+
     /// Pure deterministic per-frame snapshot helper (used by the Bevy system and unit tests).
     pub fn snapshot_with(
         &mut self,
@@ -430,13 +456,23 @@ impl DynamicInputRegistry {
         self.events.clear();
         let focused = self.window_focused();
         let active = allowed && focused;
+        if self.held > 1 && !active {
+            // The menu is still closing.
+            return self.keep_as_held(self.held - 1);
+        }
+        let back = std::mem::take(&mut self.held) > 0;
         self.axes = if active { axes } else { AxisSnapshot::default() };
 
         let mut pending_events = Vec::new();
         for (key, action) in &mut self.actions {
-            let now_pressed = active && sample_bind(action.active_bind);
+            let down = active && sample_bind(action.active_bind);
+            // Back from a hold: a button still down goes on, one let go of meanwhile is up with
+            // no release told, and one that went down meanwhile (the press that closed the
+            // menu) is no press.
+            action.waits_up = down && (action.waits_up || back && !action.pressed);
+            let now_pressed = down && !action.waits_up;
             action.just_pressed = now_pressed && !action.pressed;
-            action.just_released = !now_pressed && action.pressed;
+            action.just_released = !now_pressed && action.pressed && !back;
             action.pressed = now_pressed;
             if action.just_pressed {
                 pending_events.push(DynamicInputEvent {
@@ -494,9 +530,10 @@ fn snapshot_dynamic_input(
     // Optional: an app without the gamepad plugin (tests, tools) has no such messages.
     raw_pad: Option<MessageReader<RawGamepadEvent>>,
     mut raw_sticks: Local<RawStickState>,
-    (unattended, hands_on): (
+    (unattended, hands_on, hold): (
         Option<Res<crate::test_aid::Unattended>>,
         Option<Res<crate::test_aid::HandsOn>>,
+        crate::pause::GameHold,
     ),
 ) {
     // In unattended test runs (without NVF_PLAY_HANDS_ON), desktop keys/mouse/pads are
@@ -515,6 +552,13 @@ fn snapshot_dynamic_input(
         for ev in focus_events.read() {
             registry.set_window_focused(ev.focused);
         }
+    }
+    if hold.holds() {
+        // The sticks' readings go on being followed, for where they are after it.
+        if let Some(mut r) = raw_pad {
+            raw_sticks.read(r.read());
+        }
+        return registry.hold();
     }
     let allowed = *state.get() == PlayState::Playing && !control_input.suppressed();
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
@@ -835,11 +879,14 @@ const MAX_EYE_FROM_FEET: f32 = 300.0;
 /// then has that look for as long as the layers rest, so the view stays where it was, and their own back after.
 fn rest_camera_layers(
     pip: Option<Res<crate::pipboy::PipBoy>>,
+    photo: Option<Res<crate::photo_mode::PhotoMode>>,
     layers: Option<ResMut<CameraLayerState>>,
     player: Option<ResMut<Player>>,
     mut kept: Local<Option<KeptLook>>,
 ) {
     let Some(mut layers) = layers else { return };
+    let photo = photo.as_deref();
+    layers.set_away(photo.is_some_and(|p| p.on), photo.is_some_and(|p| p.holds_world()));
     let was = layers.is_resting();
     let look = layers.eye_look();
     layers.set_resting(pip.is_some_and(|p| p.has_the_view()));
@@ -890,6 +937,10 @@ pub struct CameraLayerState {
     /// The full Pip-Boy has the view and a layer gave the player's eye: the pose and
     /// body-visibility layers rest, kept.
     resting: bool,
+    /// Photo mode has the view: no layer has a say in it, all are kept.
+    away: bool,
+    /// And it holds the world, so an attached camera waits where it was.
+    waits: bool,
     /// The eye layer's position as `note_eye` last read it.
     eye_seen: Option<[f32; 3]>,
     /// Where the layers put the player's own eye, from the feet (`note_eye`).
@@ -928,7 +979,22 @@ impl CameraLayerState {
 
     /// Whether mod pose layers have a say in the view now: none while they rest.
     pub fn has_pose_overrides(&self) -> bool {
+        !self.silent() && !self.pose_layers.is_empty()
+    }
+
+    /// Whether a mod holds the camera, photo mode over it or not.
+    pub fn holds_camera(&self) -> bool {
         !self.resting && !self.pose_layers.is_empty()
+    }
+
+    /// Photo mode has the view (`away`), and holds the world (`waits`).
+    pub(crate) fn set_away(&mut self, away: bool, waits: bool) {
+        (self.away, self.waits) = (away, waits);
+    }
+
+    /// The layers have no say in the view now.
+    fn silent(&self) -> bool {
+        self.resting || self.away
     }
 
     /// While the full Pip-Boy has the view, pose and body-visibility layers rest without
@@ -1004,7 +1070,7 @@ impl CameraLayerState {
     /// passenger's gun) takes its aim from the camera. A view that follows the player's own
     /// look already has it.
     pub fn aims_its_view(&self) -> bool {
-        if self.resting {
+        if self.silent() {
             return false;
         }
         match self.top_attach() {
@@ -1036,7 +1102,7 @@ impl CameraLayerState {
     /// Where the attached camera was placed, for the arms that stay under it while it rests
     /// below the Pip-Boy.
     fn note_attached_eye(&mut self, eye: Option<[f32; 3]>, feet: [f32; 3]) {
-        if self.resting || self.top_attach().is_none() {
+        if self.silent() || self.top_attach().is_none() {
             return;
         }
         self.eye_offset = eye
@@ -1303,7 +1369,7 @@ impl CameraLayerState {
 
     /// Resolve pose-solver overrides deterministically in ascending `(priority, load_ordinal, owner, name)`.
     pub fn resolve_pose(&self, base_distance: f32) -> ResolvedCameraPose {
-        if self.resting {
+        if self.silent() {
             return ResolvedCameraPose::default();
         }
         Self::resolve_layers(&self.pose_layers, &self.attaches, base_distance)
@@ -1326,7 +1392,7 @@ impl CameraLayerState {
     /// extrapolated), so the camera moves evenly with the player and the mod's rig instead of
     /// stepping with the mod's ticks. Layers without stamped writes are as written.
     pub fn resolve_pose_drawn(&self, base_distance: f32, clock: Option<TickClock>) -> ResolvedCameraPose {
-        if self.resting {
+        if self.silent() {
             return ResolvedCameraPose::default();
         }
         let Some(clock) = clock else { return self.resolve_pose(base_distance) };
@@ -1441,7 +1507,7 @@ impl CameraLayerState {
 
     /// Resolve effective opt-in player body visibility override across active camera layers.
     pub fn resolved_body_visibility(&self) -> BodyVisibility {
-        if self.resting {
+        if self.silent() {
             return BodyVisibility::Inherit;
         }
         self.visibility
@@ -1556,6 +1622,10 @@ impl CameraLayerState {
         }
         let base_roll = self.effective_roll_rad();
         let (syaw, spitch, sroll) = self.step_trauma(dt, elapsed_secs);
+        // In co-op the world goes on under photo mode, so a shake runs out unseen.
+        if self.away {
+            return;
+        }
         let total_roll = (base_roll + sroll).clamp(-MAX_CAMERA_ROLL_RAD, MAX_CAMERA_ROLL_RAD);
         if syaw.abs() > 1e-6 || spitch.abs() > 1e-6 || total_roll.abs() > 1e-6 {
             let delta = Quat::from_euler(EulerRot::YXZ, syaw, spitch, total_roll);
@@ -2509,14 +2579,16 @@ impl ControlConsumeState {
     }
 }
 
-fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+/// Leaving play drops what mods took of the controls. Photo mode only holds play: the first
+/// frame after it comes before the mods can ask again, and a button still down is still theirs.
+fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate::pause::GameHold) {
+    if !consumed.is_empty() && !hold.by_photo() {
         consumed.drop_all();
     }
 }
 
-fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate::pause::GameHold) {
+    if !consumed.is_empty() && !hold.by_photo() {
         consumed.clear_frame();
     }
 }
@@ -2666,7 +2738,8 @@ impl Plugin for CodemodPhase2bPlugin {
                 )
                     .run_if(crate::codemods::host_active_or_standalone),
             )
-            .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
+            .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit)
+            .add_systems(OnEnter(PlayState::Loading), clear_body_visibility_on_loading);
         if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
             app.add_systems(Last, trace_drawn_camera);
         }
@@ -2733,7 +2806,15 @@ fn clear_body_visibility_on_travel(
     }
 }
 
-fn clear_body_visibility_on_exit(mut camera: ResMut<CameraLayerState>) {
+/// Not for photo mode or the pause menu: the mods are held as they are and go on after, so
+/// what their layers hide stays hidden and their cameras go on without a jump.
+fn clear_body_visibility_on_exit(mut camera: ResMut<CameraLayerState>, hold: crate::pause::GameHold) {
+    if !hold.holds() {
+        camera.clear_body_visibility_overrides();
+    }
+}
+
+fn clear_body_visibility_on_loading(mut camera: ResMut<CameraLayerState>) {
     camera.clear_body_visibility_overrides();
 }
 
@@ -3960,6 +4041,7 @@ fn tell_attached_camera(
     let (Some(layers), Some(mut attached)) = (layers, attached) else { return };
     attached.set(layers.attach_want(phys.map(|p| p.draw_clock())));
     attached.full_pipboy = layers.is_resting();
+    attached.waits = layers.waits;
 }
 
 /// Keep where the camera was placed, and give the scripts its free look.
@@ -4755,6 +4837,118 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn a_button_over_a_hold_goes_on_or_is_let_go_of_without_a_release() {
+        let vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        for (name, key) in [("swing", KeyCode::KeyG), ("jump", KeyCode::KeyH), ("menu", KeyCode::KeyJ)] {
+            reg.register_action("m", name, DynamicBind::key(key), &vanilla).unwrap();
+        }
+        let axes = AxisSnapshot { move_y: 1.0, ..Default::default() };
+        let frame = |reg: &mut DynamicInputRegistry, playing: bool, down: &[KeyCode]| {
+            reg.snapshot_with(playing, axes, |b| b.key.is_some_and(|k| down.contains(&k)));
+        };
+        let state = |reg: &DynamicInputRegistry, name: &str| (reg.is_pressed("m", name), reg.just_pressed("m", name), reg.just_released("m", name));
+        frame(&mut reg, true, &[KeyCode::KeyG, KeyCode::KeyH]);
+        reg.drain_events();
+
+        for _ in 0..200 {
+            reg.hold();
+            assert_eq!(state(&reg, "swing"), (true, false, false));
+            assert_eq!(reg.axis(InputAxis::MoveY), 0.0);
+            assert!(reg.peek_events().is_empty());
+        }
+        // The menu is gone, its state not yet: still as it was.
+        frame(&mut reg, false, &[]);
+        assert_eq!(state(&reg, "swing"), (true, false, false));
+
+        // Back: G was let go of meanwhile, H is still down, J (it closed the menu) went down.
+        frame(&mut reg, true, &[KeyCode::KeyH, KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "swing"), (false, false, false), "up, and no release to act on");
+        assert_eq!(state(&reg, "jump"), (true, false, false), "goes on");
+        assert_eq!(state(&reg, "menu"), (false, false, false), "no press");
+        assert_eq!(reg.axis(InputAxis::MoveY), 1.0);
+        assert!(reg.peek_events().is_empty());
+
+        frame(&mut reg, true, &[KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "jump"), (false, false, true), "a release in play is one");
+        assert_eq!(state(&reg, "menu"), (false, false, false), "still the press that closed it");
+        frame(&mut reg, true, &[]);
+        frame(&mut reg, true, &[KeyCode::KeyG, KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "menu"), (true, true, false), "pressed anew");
+        assert_eq!(state(&reg, "swing"), (true, true, false));
+    }
+
+    /// The input system under photo mode and the pause menu: held alone, not in co-op.
+    #[test]
+    fn photo_mode_and_the_pause_menu_hold_a_mods_input_alone_and_not_in_co_op() {
+        let app = |photo: Option<bool>, paused: bool, others: bool| {
+            let mut app = App::new();
+            app.add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Playing)
+                .init_resource::<DynamicInputRegistry>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .insert_resource(MoveIntent::default())
+                .init_resource::<Bindings>()
+                .init_resource::<ControlConsumeState>()
+                .add_message::<WindowFocused>()
+                .add_systems(Update, snapshot_dynamic_input);
+            let bindings = Bindings::game_defaults();
+            app.world_mut().resource_mut::<DynamicInputRegistry>()
+                .register_action("m", "throw", DynamicBind::key(KeyCode::KeyG), &bindings).unwrap();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyG);
+            app.update();
+            if let Some(coop) = photo {
+                app.insert_resource(crate::photo_mode::open_for_test(coop));
+            }
+            app.insert_resource(crate::pause::Paused(paused))
+                .insert_resource(crate::coop_hold::CoopHold { active: others, others_in_play: others, me_in_menu: true });
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::KeyG);
+            app.update();
+            let reg = app.world().resource::<DynamicInputRegistry>();
+            (reg.is_pressed("m", "throw"), reg.just_released("m", "throw"))
+        };
+        assert_eq!(app(None, false, false), (false, true), "in play a release is one");
+        assert_eq!(app(Some(false), false, false), (true, false), "photo mode alone");
+        assert_eq!(app(None, true, false), (true, false), "the pause menu alone");
+        assert_eq!(app(Some(true), false, true), (false, true), "photo mode in co-op: the world goes on");
+        assert_eq!(app(None, true, true), (false, true), "the pause menu in co-op");
+    }
+
+    #[test]
+    fn photo_mode_silences_a_mods_camera_and_gives_it_back_as_it_was() {
+        let mut cam = CameraLayerState::default();
+        assert!(cam.set_layer("m", "eye", CameraLayerSpec {
+            override_pos: Some([1.0, 2.0, 3.0]),
+            body_visibility: BodyVisibility::HideHead,
+            roll_rad: Some(0.2),
+            ..default()
+        }));
+        cam.commit_ticks(5);
+        let clock = Some(TickClock { tick: 5, alpha: 0.5 });
+        let before = cam.resolve_pose_drawn(150.0, clock);
+        assert_eq!(before.override_pos, Some([1.0, 2.0, 3.0]));
+        let mut projection = Projection::Perspective(PerspectiveProjection::default());
+
+        cam.set_away(true, true);
+        assert!(!cam.has_pose_overrides() && cam.holds_camera());
+        assert_eq!(cam.resolve_pose_drawn(150.0, clock), ResolvedCameraPose::default());
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::Inherit);
+        let mut camera = Transform::IDENTITY;
+        cam.apply_cosmetics(0.016, 1.0, true, &mut camera, &mut projection);
+        assert_eq!(camera, Transform::IDENTITY, "no roll on the photo camera");
+
+        cam.set_away(false, false);
+        assert_eq!(cam.resolve_pose_drawn(150.0, clock), before);
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideHead);
+        cam.apply_cosmetics(0.016, 1.0, true, &mut camera, &mut projection);
+        assert_ne!(camera, Transform::IDENTITY);
     }
 
     #[test]

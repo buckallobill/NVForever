@@ -66,6 +66,30 @@ list order before `on_init()`. Put registrations and subscriptions in
   `nil` to keep the current value.
 - `on_config_changed(key)` receives the key changed by NVForever.
 
+### When the game stands still
+
+Under the pause menu, and in photo mode outside co-op, a mod is held where it is:
+
+- No callback runs: no tick, frame, timer, event, visual, audio or motion callback. The next
+  tick after it has an ordinary frame's `dt`; there is no catching up. Events the game raises
+  meanwhile wait and come first, in order.
+- What the mod drew stays: poses, rigs, IK, particles, lights, props. Its sounds stand still
+  and go on. A vehicle in the air hangs there and flies on.
+- A button still down goes on being pressed. One let go of meanwhile is up afterwards, with
+  neither `input.just_released` nor an `"input-action"` event, so nothing stays stuck and nothing
+  fires by itself. For something a release sets off (a throw, a shot), act on `just_released`;
+  if the button is up without it, put the action away. A press that began meanwhile, such as the
+  one that closed photo mode, counts only once the button was up again.
+- In photo mode the photo camera has the view. Camera layers, FOV, roll and hidden bodies have no
+  say until it closes, and are then back as they were. Do not clear them for it.
+
+What still runs answers a question of the game's own: a hook, a registered function, how a
+menu's sound starts, a changed setting. The mod's own menu pages work in the pause menu as in any
+other menu; photo mode hides them.
+
+In co-op the world goes on under one player's menu or photo mode, and so do the mods, on every
+machine. There, opening photo mode lets go of that player's buttons with an ordinary release.
+
 Luau runs in sandbox mode (`table`, `string`, `math`, `bit32`, `utf8`, `buffer`, `pairs`,
 `ipairs`, `next`, `pcall`, `xpcall`, `select`, `unpack`, `assert`, `error`, `type`, `typeof`,
 `tostring`, `tonumber`) with `math.random` routed through the mod's deterministic host RNG

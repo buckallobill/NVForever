@@ -285,6 +285,9 @@ pub struct AttachedCamera {
     pub anchor: Option<AnchorFrame>,
     /// The full Pip-Boy is up (for specs that rest under it).
     pub full_pipboy: bool,
+    /// Photo mode has the view and holds the world: how far the camera trails its anchor is
+    /// kept, and it goes on from there.
+    pub waits: bool,
     turn: [f32; 2],
     following: Option<Following>,
     attached: bool,
@@ -481,6 +484,10 @@ fn place(
 ) {
     let attached = &mut *attached;
     attached.shift = None;
+    if attached.waits {
+        (attached.attached, attached.base, attached.taken, attached.shaken) = (false, None, None, None);
+        return;
+    }
     let was = std::mem::take(&mut attached.attached);
     let (base, taken) = (attached.base.take(), attached.taken.take());
     let shaken = attached.shaken.take();

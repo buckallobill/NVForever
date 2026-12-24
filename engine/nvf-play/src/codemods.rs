@@ -1213,6 +1213,13 @@ impl Session {
         }
     }
 
+    /// The game stands still for the mods ([`crate::pause::GameHold`], `Host::set_held`).
+    pub(crate) fn set_held(&self, held: bool) {
+        if let Some(host) = &self.host {
+            host.lock().unwrap().set_held(held);
+        }
+    }
+
     pub(crate) fn tick(&self, game: &mut Game<'_>) {
         if let Some(host) = &self.host {
             host.lock().unwrap().gameplay_frame(game);
@@ -1557,9 +1564,11 @@ fn begin_frame(
     mut script: ResMut<crate::script::ScriptState>,
     sim: Res<crate::sim::SimState>,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
+    hold: crate::pause::GameHold,
 ) {
     if let Some(rt) = script.rt.as_mut() {
         if let Some(mods) = rt.codemods.as_deref_mut() {
+            mods.set_held(hold.holds());
             mods.begin_frame(&rt.game, &sim.world, frame.as_deref().map(|frame| frame.0));
         }
     }

@@ -1427,6 +1427,30 @@ fn drive_codemod_audio(
     });
 }
 
+/// The mods' sounds stand still with the game (`crate::pause::GameHold`), and go on after from
+/// where they were. Those a mod's menu page starts meanwhile play.
+fn hold_codemod_sounds(
+    hold: crate::pause::GameHold,
+    sounds: Query<(Entity, Option<&AudioSink>), (With<CodemodSoundTag>, Without<audio_out::Retiring>)>,
+    mut held: Local<Option<BTreeSet<Entity>>>,
+) {
+    if hold.holds() {
+        let held = held.get_or_insert_with(|| sounds.iter().map(|(e, _)| e).collect());
+        // Every frame: one asked for just before it may get its sink only now.
+        for (_, sink) in sounds.iter().filter(|(e, _)| held.contains(e)) {
+            if let Some(sink) = sink.filter(|s| !s.is_paused()) {
+                sink.pause();
+            }
+        }
+    } else if let Some(held) = held.take() {
+        for (_, sink) in sounds.iter().filter(|(e, _)| held.contains(e)) {
+            if let Some(sink) = sink {
+                sink.play();
+            }
+        }
+    }
+}
+
 pub struct CodemodPhase2aPlugin;
 
 impl Plugin for CodemodPhase2aPlugin {
@@ -1435,7 +1459,8 @@ impl Plugin for CodemodPhase2aPlugin {
             .init_resource::<CodemodAudioState>()
             .add_systems(
                 Update,
-                drive_codemod_audio
+                (drive_codemod_audio, hold_codemod_sounds)
+                    .chain()
                     .after(crate::PlaySet::Scripts)
                     .before(SfxSet)
                     .run_if(crate::codemods::host_active_or_standalone),

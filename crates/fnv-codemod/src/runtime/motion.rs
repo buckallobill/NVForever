@@ -41,6 +41,8 @@ pub enum MotionCallError {
     NoBudget,
     /// The call trapped or overran and the instance was stopped.
     Stopped(String),
+    /// The game stands still (`Host::set_held`); the call was not made.
+    Held,
 }
 
 impl std::fmt::Display for MotionCallError {
@@ -49,6 +51,7 @@ impl std::fmt::Display for MotionCallError {
             Self::NoMotionTier => f.write_str("no motion instance"),
             Self::NoBudget => f.write_str("motion budget spent"),
             Self::Stopped(e) => write!(f, "motion instance stopped: {e}"),
+            Self::Held => f.write_str("the game stands still"),
         }
     }
 }
@@ -360,6 +363,9 @@ impl Host {
         actors: Vec<u32>,
         call: impl FnOnce(&mut Tier) -> wasmtime::Result<T>,
     ) -> Result<(T, CallBuffer), MotionCallError> {
+        if self.held {
+            return Err(MotionCallError::Held);
+        }
         self.restart_motion(mod_id);
         let time = self.time;
         let Some(ticker) = &self.ticker else {
@@ -493,6 +499,9 @@ impl Host {
         actor_of: impl Fn(&I) -> u32 + Sync,
         call: impl Fn(&mut Tier, Vec<I>) -> wasmtime::Result<Vec<O>> + Sync,
     ) -> Result<(Vec<O>, CallBuffer), MotionCallError> {
+        if self.held {
+            return Err(MotionCallError::Held);
+        }
         let time = self.time;
         let (Some(ticker), Some(_)) = (&self.ticker, self.tape.as_ref()) else {
             return Err(MotionCallError::NoMotionTier);

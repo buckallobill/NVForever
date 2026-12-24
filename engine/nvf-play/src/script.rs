@@ -2773,7 +2773,7 @@ type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<
 
 type ScriptTravel<'w> = (
     Res<'w, crate::pause::Paused>,
-    Option<Res<'w, crate::coop_hold::CoopHold>>,
+    crate::pause::GameHold<'w>,
     SeamlessScripts<'w>,
     Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
 );
@@ -3016,7 +3016,7 @@ pub(crate) fn run_scripts(
         // The script profiler's frame mark (`NVF_SCRIPT_PROFILE`; nothing when off).
         rt.game.script_profile_frame();
         rt.pause_message_input = false;
-        rt.game.world_runs_in_menu = hold.as_deref().is_some_and(|h| h.world_runs());
+        rt.game.world_runs_in_menu = hold.world_runs();
     }
     st.used.extend(used.read().map(|u| (FormId(u.item), u.limb)));
     if st.rt.is_none() {
@@ -3279,7 +3279,7 @@ pub(crate) fn run_scripts(
         }
     }
     let door_holds = seamless.as_deref().is_some_and(|s| s.holds_world());
-    if (paused.0 && !hold.as_deref().is_some_and(|h| h.world_runs())) || covered || door_holds {
+    if hold.holds() || covered || door_holds {
         // Under a loading screen the game is held for everyone, not only for the
         // scripts: the AI (`nvforever` residents: packages, Dialogue packages' force
         // greets, hellos, combat) reads `Game::loading` and does nothing until the

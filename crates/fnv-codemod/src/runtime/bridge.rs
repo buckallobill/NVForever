@@ -247,6 +247,26 @@ pub(super) enum GuestCall<'a> {
 }
 
 impl GuestCall<'_> {
+    /// Whether this call tells a mod that play goes on, so it waits while the game stands still
+    /// (`Host::set_held`). A new kind of call is asked about here, by the compiler. A mod's menu
+    /// is told of its own events in any menu.
+    pub(super) fn waits_for_play(&self) -> bool {
+        match self {
+            // A mod switched on in the pause menu is told of the game it joins there.
+            Self::Event(e) => !matches!(e, events::Event::GameLoaded),
+            Self::Tick | Self::EventV02(_) | Self::EventV031(_) | Self::EventV04(_) => true,
+            Self::EventV03(e) => !matches!(e, super::v03::events_v03::EventV03::UiMenu(_)),
+            Self::GameLoaded
+            | Self::Config(_)
+            | Self::PreDamage(..)
+            | Self::DialogueChoice(_)
+            | Self::Hook(..)
+            | Self::Shutdown
+            | Self::Function { .. }
+            | Self::InteropCall { .. } => false,
+        }
+    }
+
     /// The guest export this call enters, for log lines.
     pub(super) fn export_name(&self) -> &'static str {
         match self {
