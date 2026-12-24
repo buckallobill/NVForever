@@ -9373,7 +9373,8 @@ mod tests {
                     [joint + 2.0, 0.0, surface + top - 60.0],
                     [2.0, 100.0, 60.0]
                 ));
-                let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+                // Long enough for the tilted box, whose front sits further back, to reach the face.
+                let (mut pos, mut yaw, mut speed) = (Vec3::X * 60.0, 0.0, MAX_SPEED);
                 let sweep = constrain_with_pillion(
                     &mut phys,
                     (Vec3::ZERO, 0.0),
