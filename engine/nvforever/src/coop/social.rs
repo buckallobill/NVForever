@@ -622,6 +622,8 @@ fn restarts_to_tell(restarts: &std::collections::BTreeMap<u8, u8>, new: &[u8], r
         .filter(|g| *g != 0)
         .flat_map(|g| restarts.iter().filter(move |(id, _)| **id != g && (new.contains(id) || reset.contains(&g))).map(move |(&id, &run)| (g, id, run)))
         .collect()
+}
+
 /// The optional co-op feature an action of game `g` belongs to: it goes only to, and is taken
 /// only from, a game that agreed to it.
 fn feature_of(g: u8) -> Option<u32> {
