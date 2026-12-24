@@ -3845,6 +3845,30 @@ impl Suspension {
         );
     }
 
+    /// Set a bike that was on the road back onto it, where the road has gone from under both
+    /// wheels by no more than the snap takes up.
+    fn snap_to_road(&mut self, z: &mut f32, road: Road, speed: f32, up: f32, span: f32) {
+        let [Some(f), Some(r)] = road else {
+            return;
+        };
+        let rise = self.half_wheelbase_u() * self.pitch.sin();
+        let need = |h: f32, axle: f32, sag: f32| -(sag + (h - axle) / up) * up;
+        let gap = need(f, *z + rise, self.sag(0)).min(need(r, *z - rise, self.sag(1)));
+        let reach = 1.0 + self.feel.rough_absorption;
+        let grade = (f - r).atan2(span);
+        let road_vz_now = speed * grade.tan();
+        let follows = self.feel.rough_absorption > 0.0 && self.vz <= STICK_RISE;
+        if gap > 0.0
+            && gap <= SNAP_MAX_GAP * reach
+            && grade.abs() <= MAX_GRADE_ANGLE
+            && (follows || self.vz - road_vz_now <= SNAP_MAX_DV * reach)
+        {
+            *z -= gap + 0.01;
+            self.vz = self.vz.min(road_vz_now);
+            self.comp = self.compression(road, *z, up);
+        }
+    }
+
     fn step_with_pitch(
         &mut self,
         z: &mut f32,
@@ -3860,6 +3884,12 @@ impl Suspension {
         let was_grounded = !self.airborne();
         self.comp = self.compression(road, *z, up);
         let span = (2.0 * half_wb_u * self.pitch.cos()).max(1.0);
+        // A road falling away at speed is out of both springs' reach by the next step. A bike
+        // that soaks up rough ground is set back on it before the grade and the nose are worked
+        // out, else it counts as in the air for both and rides down with its front wheel up.
+        if was_grounded && self.airborne() && self.feel.rough_absorption > 0.0 {
+            self.snap_to_road(z, road, input.speed, up, span);
+        }
         if !self.airborne() {
             if let [Some(f), Some(r)] = road {
                 let grade = (f - r).atan2(span);
@@ -4232,24 +4262,7 @@ impl Suspension {
         *z = z.max(min_z).max(floor);
         self.comp = self.compression(road, *z, up);
         if was_grounded && self.airborne() {
-            if let [Some(f), Some(r)] = road {
-                let rise = half_wb_u * self.pitch.sin();
-                let need = |h: f32, axle: f32, sag: f32| -(sag + (h - axle) / up) * up;
-                let gap = need(f, *z + rise, self.sag(0)).min(need(r, *z - rise, self.sag(1)));
-                let reach = 1.0 + self.feel.rough_absorption;
-                let grade = (f - r).atan2(span);
-                let road_vz_now = input.speed * grade.tan();
-                let follows = self.feel.rough_absorption > 0.0 && self.vz <= STICK_RISE;
-                if gap > 0.0
-                    && gap <= SNAP_MAX_GAP * reach
-                    && grade.abs() <= MAX_GRADE_ANGLE
-                    && (follows || self.vz - road_vz_now <= SNAP_MAX_DV * reach)
-                {
-                    *z -= gap + 0.01;
-                    self.vz = self.vz.min(road_vz_now);
-                    self.comp = self.compression(road, *z, up);
-                }
-            }
+            self.snap_to_road(z, road, input.speed, up, span);
         }
         outcome
     }
@@ -12268,6 +12281,25 @@ mod tests {
         for fps in [30.0_f32, 60.0, 144.0] {
             assert_eq!(left_the_road(0.7, 1244.0, fps), 0, "at {fps} fps");
             assert!(left_the_road(0.0, 1244.0, fps) > 0, "unasked, as before, at {fps} fps");
+        }
+    }
+
+    #[test]
+    fn the_nose_follows_a_falling_road_under_a_bike_that_soaks_up_rough_ground() {
+        for (fps, gas) in [(60.0_f32, 0.0_f32), (60.0, 1.0), (144.0, 0.0), (144.0, 1.0)] {
+            let mut s = Suspension { wheelbase_m: 1.512, comp: SAG, ..default() };
+            s.feel.rough_absorption = 0.7;
+            let (mut x, mut z, dt) = (-200.0_f32, 0.0_f32, 1.0 / fps);
+            let road_h = |px: f32| -px.max(0.0) * 25_f32.to_radians().tan();
+            while x < 1500.0 {
+                x += 1500.0 * dt;
+                let dx = s.half_wheelbase_u() * s.pitch.cos();
+                let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
+                let input = PitchInput { gas, speed: 1500.0, top_speed: 1960.0, ..default() };
+                s.step_with_pitch(&mut z, road, input, 686.0, dt);
+            }
+            let nose = s.pitch.to_degrees();
+            assert!((nose + 25.0).abs() < 4.0, "nose {nose} at {fps} fps, gas {gas}");
         }
     }
 
