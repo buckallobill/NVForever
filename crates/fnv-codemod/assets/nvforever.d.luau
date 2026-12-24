@@ -548,8 +548,9 @@ declare input: {
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
     -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
-    -- "gunfire" holds the player's shot (see hold_fire) and "crosshair" keeps the crosshair off
-    -- (see hud_overlay.hide_crosshair).
+    -- "gunfire" holds the player's shot (see hold_fire), "crosshair" keeps the crosshair off
+    -- (see hud_overlay.hide_crosshair) and "sights" keeps a gun from being aimed: no sights,
+    -- scope or aim zoom while aim is held.
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
     -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
     -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open

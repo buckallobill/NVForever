@@ -2429,6 +2429,12 @@ impl ControlInput<'_, '_> {
         self.ask.1.as_ref().is_some_and(|m| m.holds_stance())
     }
 
+    /// A code mod keeps the player's gun from being aimed this frame
+    /// (`consume-control("sights")`).
+    pub fn sights_held_by_mod(&self) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.holds_sights())
+    }
+
     /// A code mod holds the ridden bike for this frame (`consume-control("ride")`).
     pub fn ride_held_by_mod(&self) -> bool {
         self.ask.1.as_ref().is_some_and(|m| m.holds_ride())
