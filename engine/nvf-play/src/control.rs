@@ -520,13 +520,45 @@ impl FrozenState {
 ///   them;
 /// - `frozen`: the weapon, view and stance captured when the drink began, held unchanged by
 ///   [`enforce_locks`] without holstering, switching to first person or standing up.
+/// - `by`: what holds them, the drink or the Cannibal act (#9523), for the refusals.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IdleHold {
     pub added: Option<ControlLocks>,
     pub frozen: Option<FrozenState>,
+    pub by: HeldBy,
 }
 
-/// Whether the player's drink currently freezes weapon, view and stance (`IdleHold::frozen`).
+/// What an [`IdleHold`] is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeldBy {
+    /// An activation idle: drinking from placeable water.
+    #[default]
+    Drink,
+    /// Cannibal's Devour (`fnv_game::activate_choices`).
+    Devour,
+}
+
+impl HeldBy {
+    pub fn holder(self) -> crate::seamless::fade::LockHolder {
+        match self {
+            HeldBy::Drink => crate::seamless::fade::LockHolder::Drink,
+            HeldBy::Devour => crate::seamless::fade::LockHolder::Devour,
+        }
+    }
+}
+
+/// Why an [`IdleHold`] turns something down, for the log.
+pub fn idle_hold_why(hold: Option<&IdleHold>) -> &'static str {
+    hold.map_or(HeldBy::Drink, |h| h.by).holder().why()
+}
+
+/// The player's own view while the Cannibal act shows them in third person (#9523,
+/// `nvforever` `idles.rs`): it comes back when the act ends, and a save made meanwhile
+/// keeps it. A load drops it: the save's view stands.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewBeforeAct(pub Option<Pov>);
+
+/// Whether the player's drink or Cannibal act currently freezes weapon, view and stance (`IdleHold::frozen`).
 pub fn drink_frozen(hold: Option<&IdleHold>) -> bool {
     hold.is_some_and(|h| h.frozen.is_some())
 }
@@ -671,7 +703,7 @@ pub fn enforce_locks(
         let drink_struck = frozen.apply(&mut i, &mut c, &locks);
         for (k, s) in drink_struck.into_iter().enumerate() {
             if s && !turned_down[k] {
-                info!("controls: {} turned down, {}", frozen_kind::NAMES[k], crate::seamless::fade::LockHolder::Drink.why());
+                info!("controls: {} turned down, {}", frozen_kind::NAMES[k], idle_hold_why(idle_hold.as_deref()));
             }
             turned_down[k] = s;
         }
@@ -3212,8 +3244,8 @@ mod tests {
 
         // `drink_frozen` keys on `frozen`, not `added`.
         assert!(!drink_frozen(None));
-        assert!(!drink_frozen(Some(&IdleHold { added: Some(ControlLocks::ALL), frozen: None })));
-        assert!(drink_frozen(Some(&IdleHold { added: None, frozen: Some(frozen) })));
+        assert!(!drink_frozen(Some(&IdleHold { added: Some(ControlLocks::ALL), frozen: None, ..Default::default() })));
+        assert!(drink_frozen(Some(&IdleHold { added: None, frozen: Some(frozen), ..Default::default() })));
     }
 
     /// #8933: real key input through `read_controls` + `enforce_locks` during a drink cannot
@@ -3228,7 +3260,7 @@ mod tests {
             (c.weapon_out, c.pov, c.sneak) = (true, Pov::Third, true);
         }
         let snap = FrozenState::from_control(&control(&app), None);
-        app.insert_resource(IdleHold { added: Some(drink_locks), frozen: Some(snap) });
+        app.insert_resource(IdleHold { added: Some(drink_locks), frozen: Some(snap), ..Default::default() });
         app.world_mut().resource_mut::<MoveIntent>().sneak = true;
         app.world_mut().resource_mut::<MoveIntent>().forward = 1.0;
         app.world_mut().resource_mut::<crate::furniture::PlayerSeat>().leave = true;

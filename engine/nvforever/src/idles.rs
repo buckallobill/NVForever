@@ -143,7 +143,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Clip, Layer, ScriptLayer};
 use nvf_assets::model::ModelCtx;
-use nvf_play::control::PlayerControl;
+use nvf_play::control::{HeldBy, PlayerControl, Pov};
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
@@ -1112,15 +1112,24 @@ const ACTIVATE_IDLE_HELD: nvf_play::control::ControlLocks = nvf_play::control::C
     sneaking: false,
 };
 
-/// Whether a drink holds the player and the state captured when it began, for the log and
-/// for `nvf_play::control::IdleHold::frozen`. The groups [`hold_activate_idle`] turned on
-/// this frame, which scripts had left off, are in `nvf_play::control::IdleHold::added`, for
-/// [`release_activate_idle`] to turn off again and for refusals and `LockStats` to know the
-/// drink owns them (#8933).
+/// The control groups the player's Cannibal act holds (#9523): moving [observed: capture
+/// `p52m_cannibal_view_key_9523`, 2026-12-24, one trial] and, with it, activating, and the
+/// Pip-Boy, whose own view would show over the act [design]. Looking about is left to the
+/// player [design: not captured].
+const DEVOUR_HELD: nvf_play::control::ControlLocks = nvf_play::control::ControlLocks { looking: false, ..ACTIVATE_IDLE_HELD };
+
+/// Whether a drink or the Cannibal act holds the player and the state captured when it
+/// began, for the log and for `nvf_play::control::IdleHold::frozen`. The groups
+/// [`hold_activate_idle`] turned on this frame, which scripts had left off, are in
+/// `nvf_play::control::IdleHold::added`, for [`release_activate_idle`] to turn off again and
+/// for refusals and `LockStats` to know who owns them (#8933).
 #[derive(Resource, Default)]
 pub(crate) struct ActivateIdleHold {
-    holding: bool,
+    holding: Option<HeldBy>,
     frozen: Option<nvf_play::control::FrozenState>,
+    /// The player lay knocked down last frame: the knockdown gives its own view back as it
+    /// ends (`player_knockdown.rs`), so the act's waits a frame more.
+    lay: bool,
 }
 
 /// Install the activation idle's hold (#8582, #8933): the groups held beside the scripts'
@@ -1134,6 +1143,7 @@ pub(crate) fn install_activate_idle_hold(app: &mut App) {
     use nvf_play::seamless::fade::CrossingLocks;
     app.init_resource::<ActivateIdleHold>()
         .init_resource::<nvf_play::control::IdleHold>()
+        .init_resource::<nvf_play::control::ViewBeforeAct>()
         .add_systems(
             Update,
             release_activate_idle
@@ -1155,31 +1165,77 @@ fn activate_idle_plays(pi: &PlayerIdles) -> bool {
     [pi.first.playing(), pi.third.playing()].into_iter().flatten().any(|p| p.source == IdleSource::Activate && !p.play.ended())
 }
 
+/// Hold the player for the drink or the Cannibal act that plays now ([`ActivateIdleHold`]).
+///
+/// The act (`StartCannibal`) has a clip for the third-person body alone, so from first person
+/// the view goes to third person for as long as it lasts and comes back with its end; the
+/// weapon is put away and stays away; the view key does nothing meanwhile [observed: captures
+/// `p52l_cannibal_ai_on_9523` and `p52m_cannibal_view_key_9523`, 2026-12-24;
+/// docs/spec-notes/perk-activation.md §3]. The stance is kept, and V.A.T.S. and weapon swaps
+/// are turned down, as for a drink [design]. However the act ends (its time, death, a load),
+/// the view is the player's own again; knocked down in it, once they are up [design].
 fn hold_activate_idle(
     pi: Option<Res<PlayerIdles>>,
-    (control, intent): (Option<Res<PlayerControl>>, Option<Res<nvf_play::player::MoveIntent>>),
+    (mut control, intent): (Option<ResMut<PlayerControl>>, Option<Res<nvf_play::player::MoveIntent>>),
+    script: Option<Res<ScriptState>>,
     mut hold: ResMut<ActivateIdleHold>,
     mut idle_hold: ResMut<nvf_play::control::IdleHold>,
+    mut view: ResMut<nvf_play::control::ViewBeforeAct>,
     locks: Option<ResMut<nvf_play::control::ControlLocks>>,
 ) {
-    let plays = pi.as_deref().is_some_and(activate_idle_plays);
-    if plays != hold.holding {
-        hold.holding = plays;
-        if plays {
+    let me = FormId::PLAYER_REF;
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let lies = game.is_some_and(|g| g.knockout(me).is_some());
+    let lay = std::mem::replace(&mut hold.lay, lies);
+    let devours = !lies && game.is_some_and(|g| !g.is_dead(me) && g.in_perk_act(me, fnv_game::activate_choices::Act::Cannibal));
+    let by = if devours {
+        Some(HeldBy::Devour)
+    } else {
+        pi.as_deref().is_some_and(activate_idle_plays).then_some(HeldBy::Drink)
+    };
+    if by != hold.holding {
+        match hold.holding {
+            Some(HeldBy::Drink) => info!("idle: the player's drink lets go of controls"),
+            Some(HeldBy::Devour) => info!("idle: the player's Cannibal act lets go of controls"),
+            None => {}
+        }
+        hold.holding = by;
+        hold.frozen = None;
+        (idle_hold.frozen, idle_hold.by) = (None, HeldBy::default());
+        if by == Some(HeldBy::Devour) {
+            if let Some(c) = control.as_deref_mut() {
+                let was = c.pov;
+                view.0.get_or_insert(was);
+                c.pov = Pov::Third;
+                c.weapon_out = false;
+                info!("idle: the player's Cannibal act holds controls until it ends, in third person (was {was:?})");
+            }
+        }
+        if by.is_some() {
             hold.frozen = control.as_deref().map(|c| nvf_play::control::FrozenState::from_control(c, intent.as_deref()));
+        }
+        if by == Some(HeldBy::Drink) {
             info!("idle: the player's drink holds controls until it ends (Activate)");
-        } else {
-            hold.frozen = None;
-            idle_hold.frozen = None;
-            info!("idle: the player's drink lets go of controls");
         }
     }
-    if !plays {
-        return;
+    if !devours && !lies && !lay {
+        if let (Some(before), Some(c)) = (view.0, control.as_deref_mut()) {
+            view.0 = None;
+            if before != c.pov {
+                c.pov = before;
+                info!("idle: the player's view is {before:?} person again after the Cannibal act");
+            }
+        }
     }
+    let Some(by) = by else { return };
     idle_hold.frozen = hold.frozen;
+    idle_hold.by = by;
     let (Some(mut locks), None) = (locks, idle_hold.added) else { return };
-    let (own, held) = (locks.flags(), ACTIVATE_IDLE_HELD.flags());
+    let held = match by {
+        HeldBy::Drink => ACTIVATE_IDLE_HELD,
+        HeldBy::Devour => DEVOUR_HELD,
+    };
+    let (own, held) = (locks.flags(), held.flags());
     idle_hold.added = Some(nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| held[i] && !own[i])));
     let both = nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| own[i] || held[i]));
     if both != *locks {
@@ -3260,7 +3316,7 @@ mod tests {
     /// when it begins, and lets go once it ends.
     #[test]
     fn a_drink_holds_movement_and_look_until_it_ends() {
-        use nvf_play::control::{ControlLocks, FrozenState, IdleHold, Pov};
+        use nvf_play::control::{ControlLocks, FrozenState, IdleHold};
         use nvf_play::PlaySet;
         let clip = Arc::new(Clip {
             name: "Drink".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
@@ -3292,6 +3348,7 @@ mod tests {
             IdleHold {
                 added: Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }),
                 frozen: Some(expected_frozen),
+                ..Default::default()
             }
         );
         // Even if PlayerControl changes before enforce_locks, the captured snapshot stays as it began.
@@ -3323,12 +3380,82 @@ mod tests {
             IdleHold {
                 added: Some(ControlLocks { pipboy: true, looking: true, ..ControlLocks::default() }),
                 frozen: Some(FrozenState { weapon_out: false, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+                ..Default::default()
             }
         );
         app2.world_mut().resource_mut::<PlayerIdles>().first.cur.as_mut().unwrap().play.stop();
         app2.update();
         assert_eq!(*app2.world().resource::<ControlLocks>(), moving_locked, "the script's movement lock stays");
         assert_eq!(*app2.world().resource::<IdleHold>(), IdleHold::default());
+    }
+
+    fn game_of(app: &mut App) -> &mut fnv_game::Game<'static> {
+        &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
+    }
+
+    /// #9523: Cannibal's act from first person shows the player in third person, unarmed and
+    /// held, turns the view key down, and gives first person back however it ends.
+    #[test]
+    fn the_cannibal_act_holds_the_player_in_third_person_and_gives_the_view_back() {
+        use nvf_play::control::{idle_hold_why, ControlLocks, IdleHold, ViewBeforeAct};
+        use nvf_play::PlaySet;
+        const VICTIM: FormId = FormId(0x0100_0900);
+        let make = |pov: Pov| {
+            let mut app = App::new();
+            app.init_resource::<PlayerIdles>()
+                .init_resource::<ControlLocks>()
+                .insert_resource(PlayerControl { pov, weapon_out: true, sneak: true, ..Default::default() })
+                .insert_resource(ScriptState::over_plugins(&[]))
+                .configure_sets(Update, (PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui).chain());
+            install_activate_idle_hold(&mut app);
+            app.update();
+            assert_eq!(app.world().resource::<PlayerControl>().pov, pov);
+            game_of(&mut app).start_cannibal(VICTIM, FormId::PLAYER_REF);
+            app.update();
+            app
+        };
+        let control = |app: &App| *app.world().resource::<PlayerControl>();
+        for before in [Pov::First, Pov::Third] {
+            let mut app = make(before);
+            let c = control(&app);
+            assert_eq!((c.pov, c.weapon_out, c.sneak), (Pov::Third, false, true));
+            assert_eq!(app.world().resource::<ViewBeforeAct>().0, Some(before), "a save keeps the player's own view");
+            let locks = *app.world().resource::<ControlLocks>();
+            assert!(locks.movement && locks.pipboy && !locks.looking && !locks.pov, "{locks:?}");
+            let hold = *app.world().resource::<IdleHold>();
+            assert_eq!(idle_hold_why(Some(&hold)), "the player is devouring a corpse");
+            // The view key, a drawn weapon: turned down (`enforce_locks`).
+            let mut pressed = PlayerControl { pov: Pov::First, weapon_out: true, ..c };
+            hold.frozen.unwrap().apply(&mut nvf_play::player::MoveIntent { sneak: true, ..Default::default() }, &mut pressed, &locks);
+            assert_eq!((pressed.pov, pressed.weapon_out), (Pov::Third, false));
+            // Its time is up: the view is the player's own, the weapon stays away.
+            game_of(&mut app).time += 8.6;
+            app.update();
+            let c = control(&app);
+            assert_eq!((c.pov, c.weapon_out), (before, false));
+            assert_eq!(*app.world().resource::<ControlLocks>(), ControlLocks::default());
+            assert_eq!(*app.world().resource::<IdleHold>(), IdleHold::default());
+            assert_eq!(app.world().resource::<ViewBeforeAct>().0, None);
+        }
+        // Another actor's act is not the player's.
+        let mut app = make(Pov::First);
+        game_of(&mut app).time += 8.6;
+        app.update();
+        game_of(&mut app).start_cannibal(VICTIM, FormId(0x0100_0901));
+        app.update();
+        assert_eq!(control(&app).pov, Pov::First);
+        // Killed in it.
+        let mut app = make(Pov::First);
+        game_of(&mut app).kill(FormId::PLAYER_REF, None);
+        app.update();
+        assert_eq!(control(&app).pov, Pov::First);
+        assert_eq!(*app.world().resource::<ControlLocks>(), ControlLocks::default());
+        // A load in it: the save's view stands (`save.rs` drops the act's), here third person.
+        let mut app = make(Pov::First);
+        app.insert_resource(ScriptState::over_plugins(&[])).insert_resource(ViewBeforeAct::default());
+        app.update();
+        assert_eq!(control(&app).pov, Pov::Third);
+        assert_eq!(app.world().resource::<IdleHold>().frozen, None);
     }
 
     /// #8933: the drink's hold nests inside a seamless crossing's (`CrossingLocks`), in both

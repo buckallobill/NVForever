@@ -854,6 +854,8 @@ pub struct Awarenesses {
     /// Who fired at whom last (`crate::under_fire`, #9602). Not saved: the next shot tells it
     /// again.
     pub(crate) under_fire: crate::under_fire::UnderFire,
+    /// Who waits to join a comrade's fight with whom (`crate::joining`, #9443). Not saved.
+    pub(crate) waiting: BTreeMap<(FormId, FormId), crate::joining::Waiting>,
     rng: u64,
 }
 
@@ -875,6 +877,9 @@ impl Awarenesses {
             *at -= seconds;
         }
         self.under_fire.age(seconds);
+        for w in self.waiting.values_mut() {
+            w.since -= seconds;
+        }
     }
 
     /// The share of the running speed `actor` keeps ([`Self::pace`]).
@@ -1559,6 +1564,12 @@ impl Game<'_> {
         if self.neutral_out_of_reach(detector, target, at) {
             return;
         }
+        if det.cloaked && !self.knows_of(detector, target) {
+            return;
+        }
+        if self.waits_to_join(detector, target, det) {
+            return;
+        }
         let t = self.awareness_timers();
         let now = self.time;
         match det.band {
@@ -1583,6 +1594,25 @@ impl Game<'_> {
         let a = self.awareness.actors.entry(detector).or_default();
         a.at = me.or(a.at);
         a.observe(target, det, at, now, &t);
+    }
+
+    /// Whether `actor` has a reason to look out for `other` already: it is in a combat state
+    /// (about anyone), or `other` is on its alert or target list (it heard a shot of
+    /// `other`'s, was hurt by it, was called by an ally, or a script set it on `other`).
+    ///
+    /// Without one, a hostile takes up neither a search nor a fight over a cloaked `other`
+    /// that it perceives by its steps or by its own skill alone ([`Detection::cloaked`])
+    /// [design, #9149, the simplest rule that fits every trial of the original (observed:
+    /// one hostile, no walk tried): a player standing still with a Stealth Boy was never
+    /// noticed, down to about 170 units, while by the formula the hostile's skill term
+    /// alone, with no sneak skill against it as the player does not sneak, is above
+    /// fSneakNoticedMin there; one running was detected out to about 1,200 units, and no
+    /// fight began]. The detection value stays the formula's, so GetDetected and the sneak
+    /// word's `[DETECTED]` read a running one as detected, as observed. How long the
+    /// original lets it run, a walk and nearer distances: observer check
+    /// 9149-stealth-boy-walk-and-distance.
+    pub fn knows_of(&self, actor: FormId, other: FormId) -> bool {
+        self.awareness.get(actor).is_some_and(|a| a.state.in_combat() || a.targets.contains_key(&other) || a.alarms.iter().any(|x| x.owner == other && x.expires > self.time))
     }
 
     /// `actor` finished a search for `about` without finding a navmesh path to any search

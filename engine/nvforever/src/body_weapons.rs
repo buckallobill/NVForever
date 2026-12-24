@@ -24,7 +24,9 @@
 //! - **Switching** ([`switch`], the rule: `fnv_combat::body_weapon`): while it fights,
 //!   every [`body_weapon::SWITCH_SECONDS`] at most it takes up the arm the rule chooses
 //!   for its target's distance; the new arm's equip clip plays and it attacks once that
-//!   is drawn. With ITR's SetPreventWeaponSwitch (`Game::prevent_weapon_switch`) the
+//!   is drawn. A creature with a flame and an attack of its own (a fire gecko) closes in
+//!   as it breathes fire and strikes once its target is in that attack's reach
+//!   (`npc_combat::flame_close_in`, #9836). With ITR's SetPreventWeaponSwitch (`Game::prevent_weapon_switch`) the
 //!   drawn arm stays and a spent gun reloads; the first arm is still chosen. A gun whose projectile explodes suits no target within its blast (the
 //!   rule's `Arm::blast`, `npc_combat` holding fire there), unless the creature's combat
 //!   style has Ignore Damaging Self: a sentry bot keeps its minigun inside its missile
@@ -200,6 +202,13 @@ fn find_named(root: Entity, name: &str, children: &Query<&Children>, names: &Que
 #[derive(Component, Clone, Copy, Debug)]
 pub struct BodyMelee;
 
+/// On a creature's root while it has put its body weapons away: it uses its own attack, or
+/// every arm's limb is crippled. `npc_combat` then gives it no embedded gun to fire
+/// (#9836: a fire gecko that had taken up its own attack was handed its flame back and
+/// went on breathing fire).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct BodyWeaponsAway;
+
 /// One of a creature's arms.
 struct BodyArm {
     /// The body weapon; `None`: its own attack.
@@ -373,7 +382,7 @@ fn attach(
             let dps = body_weapon::damage_per_second(ws.base_damage, ws.projectile_count, ws.attack_shots_per_sec, ws.fire_rate);
             let name = ws.edid.clone().unwrap_or_else(|| item.to_string());
             let blast = if gun { gun_reach_of(&combat, item, ws, 1.0).blast } else { 0.0 };
-            arms.push(BodyArm { weapon: Some(item), name, stance: Some(stance), limb: ws.embedded_limb, blast, rule: Arm { melee: !gun, min_range: ws.min_range, max_range: ws.max_range, blast, dps, usable: true } });
+            arms.push(BodyArm { weapon: Some(item), name, stance: Some(stance), limb: ws.embedded_limb, blast, rule: Arm { melee: !gun, min_range: ws.min_range, max_range: ws.max_range, strike: 0.0, blast, dps, usable: true } });
         }
         commands.entity(e).insert(BodyChecked);
         if arms.is_empty() {
@@ -382,7 +391,7 @@ fn attach(
         // Its own attack, where its folder has clips for it.
         let has_own = own_folders.contains(&folder);
         if has_own {
-            arms.push(BodyArm { weapon: None, name: "its own attack".into(), stance: None, limb: None, blast: 0.0, rule: Arm { melee: true, min_range: 0.0, max_range: 0.0, blast: 0.0, dps: 0.0, usable: true } });
+            arms.push(BodyArm { weapon: None, name: "its own attack".into(), stance: None, limb: None, blast: 0.0, rule: Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, usable: true } });
         }
         let rules: Vec<Arm> = arms.iter().map(|a| a.rule).collect();
         let first = body_weapon::choose(&rules, FIRST_DISTANCE, None).unwrap_or(0);
@@ -413,10 +422,10 @@ fn take_up(commands: &mut Commands, e: Entity, rig: &ActorRig, player: &mut Blen
             hold.body = true;
             hold.drawn = drawn;
             hold.layers(player);
-            commands.entity(e).remove::<CreatureStance>().insert((hold, BodyWeapon { reference: rig.reference, weapon }));
+            commands.entity(e).remove::<(CreatureStance, BodyWeaponsAway)>().insert((hold, BodyWeapon { reference: rig.reference, weapon }));
         }
         None => {
-            commands.entity(e).remove::<(WeaponHold, BodyWeapon)>();
+            commands.entity(e).remove::<(WeaponHold, BodyWeapon)>().insert(BodyWeaponsAway);
             if let Some(clips) = body.own.clone().filter(|_| arm.is_some()) {
                 commands.entity(e).insert(CreatureStance::new(clips, drawn));
             }
@@ -465,8 +474,10 @@ fn switch(
         // no arm chosen yet still takes up its first.
         if held_fast && body.current.is_some() {
             fighters.set_takes_turns(id, false);
+            fighters.set_own_attack(id, false);
             continue;
         }
+        let own_strike = fighters.own_strike(id).unwrap_or(0.0);
         for (a, u) in body.arms.iter_mut().zip(usable) {
             if a.rule.usable && !u {
                 stats.crippled += 1;
@@ -474,12 +485,17 @@ fn switch(
             }
             a.rule.usable = u;
             a.rule.blast = if ignores_self { 0.0 } else { a.blast };
+            if a.weapon.is_none() {
+                a.rule.strike = own_strike;
+            }
         }
         let mut rules: Vec<Arm> = body.arms.iter().map(|a| a.rule).collect();
         if ranged_only {
             body_weapon::restrict_ranged(&mut rules);
         }
         fighters.set_takes_turns(id, body_weapon::takes_turns(&rules));
+        // A flame's bearer that can also strike closes in (`npc_combat::flame_close_in`).
+        fighters.set_own_attack(id, body.arms.iter().zip(&rules).any(|(a, r)| a.weapon.is_none() && r.usable));
         let turn = if spent { body_weapon::next_turn(&rules, d, body.current) } else { None };
         let to = turn.or_else(|| body_weapon::choose(&rules, d, body.current));
         if to == body.current {
@@ -535,6 +551,10 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<BodyStats>) {
         stats.unlisted,
     );
 }
+
+#[cfg(test)]
+#[path = "body_weapons/own_attack_tests.rs"]
+mod own_attack_tests;
 
 #[cfg(test)]
 mod tests {

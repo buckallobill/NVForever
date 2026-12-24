@@ -264,10 +264,11 @@ pub fn destruction_stage(g: &Game, r: FormId) -> i32 {
     def.stages.iter().filter(|s| crate::combat::destruction_threshold_reached(d, def.health as f64, s.health_percent)).map(|s| s.index as i32).max().unwrap_or(0)
 }
 
-/// `ref.DamageObject amount`: object damage on a destructible, not destroyed
-/// reference [documented: GECK wiki DamageObject]. Reaching a stage with the Destroy
-/// flag marks it destroyed and one with the Disable flag disables it; a stage change
-/// runs OnDestructionStageChange [hypothesis: as the stage flags' names say].
+/// `ref.DamageObject amount`: object damage on a destructible reference [documented: GECK
+/// wiki DamageObject], a destroyed one too ([`Game::script_damage_object`]). Reaching a
+/// stage with the Destroy flag marks it destroyed and one with the Disable flag disables
+/// it; a stage change runs OnDestructionStageChange [hypothesis: as the stage flags' names
+/// say].
 pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let amount = a.num(0)?;
@@ -276,7 +277,7 @@ pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String>
     }
     // The stages' explosions and models are the engine's: the change waits in
     // `Game::destruction_changes`, as a hit's goes to the engine directly.
-    if let Some(c) = g.damage_object(r, amount) {
+    if let Some(c) = g.script_damage_object(r, amount) {
         if c.after != c.before {
             g.destruction_changes.push((r, c));
         }

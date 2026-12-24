@@ -2180,7 +2180,7 @@ fn update(
     } else if locks.fighting {
         Some("a script disabled fighting")
     } else if drinking {
-        Some(crate::seamless::fade::LockHolder::Drink.why())
+        Some(crate::control::idle_hold_why(idle_hold.as_deref()))
     } else if v.active()
         && !v.run.as_ref().is_some_and(Run::all_fired)
         && v.weapon.as_ref().map(|w| w.id) != combat.player_weapon().filter(|_| control.weapon_out)
@@ -2219,7 +2219,7 @@ fn update(
             } else if keys.toggle && !waiting_for_host {
                 let allowed = playing && !dead && !held && !locks.fighting;
                 if allowed && drinking {
-                    info!("vats mode: turned down, {}", crate::seamless::fade::LockHolder::Drink.why());
+                    info!("vats mode: turned down, {}", crate::control::idle_hold_why(idle_hold.as_deref()));
                 } else {
                     (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
                     if !control.weapon_out && *style == VatsStyle::Classic {

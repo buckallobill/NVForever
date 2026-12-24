@@ -303,7 +303,8 @@ impl Settings {
         };
 
         let value = self.base_value + sound + visual + self.skill_mult * (detector_skill - target_skill);
-        Detection { value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
+        let cloaked = p.target_invisible && self.stealthboy_mult <= 0.0 && s.action_sound <= 0.0;
+        Detection { cloaked, target_sneaking: s.sneaking, value, band: self.band(value), attenuation: a, sound, visual, detector_skill, target_skill, seen: s.camera_sight.unwrap_or(seen), clear: s.line_of_sight, ambush_sighting: None }
     }
 }
 
@@ -497,6 +498,13 @@ pub struct Detection {
     /// whichever way the detector faces: `Situation::line_of_sight`. A force greet needs
     /// it ([`Game::greet_sight`]).
     pub clear: bool,
+    /// The target's cloak takes its whole visual term away and it made no action sound (a
+    /// shot): all there is to it is its steps and the detector's own skill. A hostile that
+    /// knows nothing of it yet starts neither a search nor a fight over that
+    /// ([`Game::knows_of`], #9149).
+    pub cloaked: bool,
+    /// The target was sneaking ([`crate::joining`]).
+    pub target_sneaking: bool,
     /// Where the target and trigger were when a waiting ambusher detected the target.
     pub ambush_sighting: Option<AmbushSighting>,
 }
@@ -850,6 +858,8 @@ impl Game<'_> {
         self.other.jip11.light.insert(target, s.light);
         if self.other.jip11.forced_detection.contains_key(&target) {
             d.value = self.forced_detection(target, d.value);
+            // The script's word, whatever the cloak.
+            d.cloaked = false;
             d.band = settings.band(d.value);
         }
         let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
@@ -1119,6 +1129,22 @@ mod tests {
         assert!(near(other.detector_skill, 0.81 * 50.0 * 0.8));
         assert!(foe.value > s.evaluate(&Pair::default(), &sit).value);
         assert!(other.value < s.evaluate(&Pair::default(), &sit).value);
+    }
+
+    /// #9149: a cloak that takes the whole visual term away leaves the steps and the
+    /// detector's own skill; a shot is no such thing, nor is a cloak a load order's
+    /// fSneakStealthboyMult makes a partial one.
+    #[test]
+    fn a_silent_cloaked_target_is_marked_and_keeps_the_formulas_value() {
+        let s = Settings::default();
+        let boy = Pair { target_invisible: true, ..Pair::default() };
+        let near_by = Situation { distance: 170.0, ..outdoors(100.0) };
+        let still = s.evaluate(&boy, &near_by);
+        assert!(still.cloaked && still.band == Band::Noticed, "{still:?}");
+        assert!(s.evaluate(&boy, &Situation { running: true, moving: true, ..near_by }).cloaked);
+        assert!(!s.evaluate(&boy, &Situation { action_sound: 10.0, ..near_by }).cloaked);
+        assert!(!s.evaluate(&Pair::default(), &near_by).cloaked);
+        assert!(!Settings { stealthboy_mult: 0.5, ..s }.evaluate(&boy, &near_by).cloaked);
     }
 
     #[test]

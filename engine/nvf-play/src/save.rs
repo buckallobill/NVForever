@@ -1477,7 +1477,9 @@ pub fn decode_thumbnail(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn engine_snapshot(world: &World) -> EngineSnapshot {
     let mut e = EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() };
     if let Some(c) = world.get_resource::<crate::control::PlayerControl>() {
-        e.third_person = c.pov == crate::control::Pov::Third;
+        // The player's own view, not the one the Cannibal act shows them in (#9523).
+        let pov = world.get_resource::<crate::control::ViewBeforeAct>().and_then(|v| v.0).unwrap_or(c.pov);
+        e.third_person = pov == crate::control::Pov::Third;
         e.distance = c.distance;
         e.sneak = c.sneak;
         e.always_run = c.always_run;
@@ -1633,6 +1635,12 @@ fn apply_engine(world: &mut World) {
         rt.game.senses.first_person = !e.third_person;
     }
     world.insert_resource(CoopEngineState(e.coop.clone()));
+    // An act under way does not go on in the loaded game, and the save's view stands (#9523).
+    // What it froze goes too: `enforce_locks` would put the act's view back first.
+    world.insert_resource(crate::control::ViewBeforeAct::default());
+    if let Some(mut h) = world.get_resource_mut::<crate::control::IdleHold>() {
+        h.frozen = None;
+    }
     if let Some(mut c) = world.get_resource_mut::<crate::control::PlayerControl>() {
         c.pov = if e.third_person { crate::control::Pov::Third } else { crate::control::Pov::First };
         if e.distance > 0.0 {

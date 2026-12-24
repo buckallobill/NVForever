@@ -767,6 +767,7 @@ impl Game<'_> {
     /// an ally is not passed on again. Returns how many were alarmed.
     pub fn raise_alarms(&mut self, near: &BTreeMap<FormId, [f32; 3]>) -> usize {
         let changes: Vec<_> = self.awareness.changes.iter().filter(|c| matches!(c.to, State::Combat | State::Alert) && c.from != State::Combat && c.cause != Some(Cause::Ally)).copied().collect();
+        self.end_waits();
         let mut alarmed = 0;
         if changes.is_empty() {
             return alarmed;
@@ -858,7 +859,8 @@ impl Game<'_> {
                 // starter is gone. Never against its own allies and friends; a coward stays
                 // out (`crate::provocation`, item 14 of playtest list 4).
                 let grudges: Vec<FormId> = [foe, about].into_iter().filter(|&x| !self.would_attack(receiver, x)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-                if !grudges.is_empty() {
+                let hostile = grudges.is_empty();
+                if !hostile {
                     if grudges.iter().any(|&x| self.comrades(receiver, x)) || self.stays_out(receiver, c.actor) {
                         continue;
                     }
@@ -866,6 +868,11 @@ impl Game<'_> {
                     for x in grudges {
                         self.provocations.grudges.insert((receiver, x), Grudge { why: Why::Assist { victim: c.actor }, since: now });
                     }
+                }
+                // One hostile already, with a view of a sneaking player, joins a moment later, if the sender
+                // still fights then (`crate::joining`, #9443).
+                if hostile && self.call_waits(receiver, c.actor, foe, about, at) {
+                    continue;
                 }
                 let t = self.awareness.timers.unwrap_or_default();
                 let now = self.time;

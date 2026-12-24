@@ -441,6 +441,25 @@ formula (capped 5–85 %), not built at all.
 Checks: `fnv_game::detection` test `perception_night_eye_stealth_boys_and_the_detectors_state`
 (a fighter's foe at 0.8, anyone else at 1.2); smoke `detection-pipboy-light`.
 
+**A Stealth Boy without sneaking** [observed: capture job `p52e_stealthboy_9149`,
+2026-12-24, save nvfairport, daylight, one hostile Powder Ganger (0x0016BA69) facing the
+player, player's Sneak 60, one run each of about 7 s, #9149]. Read: `GetDetected player`,
+`IsInCombat`, JIP's `GetPCDetectionState`.
+
+| Player | At 300, 600 and 1,200 units |
+|---|---|
+| standing, no Stealth Boy | detected at the first sample, in combat within 0.4 s |
+| sneaking, no Stealth Boy (600 only) | the same |
+| standing still, Stealth Boy | never detected, state hidden; the hostile wandered past to about 170 units |
+| sneaking still, Stealth Boy | never detected, state hidden; to about 100 units |
+| running sideways, Stealth Boy (600 only) | detected within 0.4 s and out to about 1,200 units, then lost; not in combat in those 4 s |
+
+So in the original the Stealth Boy hides a player who stands still without sneaking, and
+the noise of running gives them away. Ours holds the same standing player at *noticed* near a
+hostile (visual 0, but the detector's skill term alone passes −20) [documented: §2's
+formula]: the original's state stayed hidden. Not checked: a walk (the moving trial was
+a run), and the captives' [DANGER] of #9149.
+
 ## 10. Light and noise gauges (owner request 2026-10-24)
 
 An optional HUD addition, after the stealth games that show how lit and how loud the

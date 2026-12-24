@@ -19,6 +19,12 @@
 //!   [`KEEP_SLACK`]; the arm in use is kept down to the blast itself, never within it.
 //! - The arm in use is kept while the target stays within its band widened by
 //!   [`KEEP_SLACK`], so a target on the edge does not make it switch back and forth.
+//! - A creature's own attack goes before the gun in use once the target is within the
+//!   distance it strikes from ([`Arm::strike`]), and is for a target within that distance
+//!   where it is more than [`CLOSE`] [observed: a fire gecko beside a standing player
+//!   used its own attack only, never its flame, campaign `creature_blows`, 2026-12-24,
+//!   docs/spec-notes/combat-rules.md §10.2, #9836; before, its flame in use was kept
+//!   wherever it suited].
 //! - Otherwise: a melee arm when one suits; else the gun that suits with the most damage
 //!   per second; else, the target beyond every gun's reach, the gun that reaches furthest
 //!   (it closes in with it); else, the target nearer than every gun's Min Range, the
@@ -36,6 +42,9 @@ pub struct Arm {
     /// WEAP DNAM Min Range and Max Range, units (0: no limit); unused for melee.
     pub min_range: f32,
     pub max_range: f32,
+    /// A creature's own attack: the distance it strikes from, units; 0 when not known, and
+    /// for every weapon.
+    pub strike: f32,
     /// Its projectile's explosion radius, units: it suits no target nearer (module
     /// notes); 0 without one, or when its combat style has Ignore Damaging Self (as
     /// `npc_combat`'s blast hold has it).
@@ -89,7 +98,7 @@ pub fn damage_per_second(base_damage: i32, projectiles: u32, shots_per_sec: f32,
 /// Whether arm `a` suits a target `d` units away, its band widened by `slack`.
 pub fn suits(a: &Arm, d: f32, slack: f32) -> bool {
     if a.melee {
-        d <= CLOSE * (1.0 + slack)
+        d <= CLOSE.max(a.strike) * (1.0 + slack)
     } else {
         d >= a.min_range * (1.0 - slack) && d >= blast_floor(a, slack) && (a.max_range <= 0.0 || d <= a.max_range * (1.0 + slack))
     }
@@ -148,6 +157,9 @@ pub fn choose(arms: &[Arm], d: f32, current: Option<usize>) -> Option<usize> {
     if usable.is_empty() {
         return None;
     }
+    if let Some(own) = usable.iter().copied().find(|&i| arms[i].melee && d <= arms[i].strike) {
+        return Some(own);
+    }
     if let Some(c) = current.filter(|c| usable.contains(c) && suits(&arms[*c], d, KEEP_SLACK)) {
         return Some(c);
     }
@@ -173,10 +185,10 @@ mod tests {
     use super::*;
 
     fn gun(min: f32, max: f32, dps: f32) -> Arm {
-        Arm { melee: false, min_range: min, max_range: max, blast: 0.0, dps, usable: true }
+        Arm { melee: false, min_range: min, max_range: max, strike: 0.0, blast: 0.0, dps, usable: true }
     }
     fn blade() -> Arm {
-        Arm { melee: true, min_range: 0.0, max_range: 0.0, blast: 0.0, dps: 0.0, usable: true }
+        Arm { melee: true, min_range: 0.0, max_range: 0.0, strike: 0.0, blast: 0.0, dps: 0.0, usable: true }
     }
 
     /// #2739: a sentry bot's launcher (blast 1000) and gatling take turns where both suit
@@ -302,6 +314,30 @@ mod tests {
         let a = vec![blade(), gun(0.0, 512.0, 30.0)];
         assert_eq!(choose(&a, 100.0, None), Some(0));
         assert_eq!(choose(&a, 400.0, None), Some(1));
+    }
+
+    /// #9836: a fire gecko near the player only breathed fire; the original's only used
+    /// its own attack. The flame in use is kept on the way in and given up once the target
+    /// is in the reach of its own attack, which is then kept while the target is close.
+    #[test]
+    fn a_creatures_own_attack_goes_before_the_flame_in_use_within_its_reach() {
+        let own = |strike: f32| Arm { strike, ..blade() };
+        let a = vec![own(130.0), gun(0.0, 600.0, 30.0)];
+        assert_eq!(choose(&a, 400.0, Some(1)), Some(1));
+        assert_eq!(choose(&a, 160.0, Some(1)), Some(1), "still on its way in");
+        assert_eq!(choose(&a, 130.0, Some(1)), Some(0));
+        assert_eq!(choose(&a, 160.0, Some(0)), Some(0), "no switch back at the edge of its reach");
+        assert_eq!(choose(&a, 400.0, Some(0)), Some(1));
+        // A reach beyond `CLOSE`: its own attack for all of it.
+        let big = vec![own(260.0), gun(0.0, 600.0, 30.0)];
+        assert_eq!(choose(&big, 250.0, None), Some(0));
+        assert_eq!(choose(&big, 250.0, Some(1)), Some(0));
+        assert_eq!(choose(&big, 290.0, Some(0)), Some(0));
+        // Not known yet, or its style is Ranged Only: the flame in use stays.
+        assert_eq!(choose(&[own(0.0), a[1]], 100.0, Some(1)), Some(1));
+        let mut ranged = a.clone();
+        restrict_ranged(&mut ranged);
+        assert_eq!(choose(&ranged, 100.0, Some(1)), Some(1));
     }
 
     /// #2351: a combat style's Ranged Only keeps a creature to its guns while one can be

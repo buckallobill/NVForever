@@ -302,6 +302,23 @@ watcher 91 in all five pairs (FAIL).
     events on the alert list.
   - Lost → Combat: any target detected again. Lost → Normal: every target below −20 and
     the alert timer run out.
+- **A cloaked hostile** (Invisibility or Chameleon at least 1, so no visual term) that
+  makes no shot is no reason to search or fight to an actor that knows nothing of it yet
+  (`Game::knows_of`, `Detection::cloaked`) [design, #9149: the simplest rule that fits
+  every trial of the original]. The trials [observed: capture of 2026-12-24, one Powder
+  Ganger in daylight, about 7 s each]: a player standing still with a Stealth Boy was never
+  detected and GetPCDetectionState stayed hidden, down to about 170 units, sneaking down to
+  about 100; one running sideways was detected at once at 600 units and out to about 1,200,
+  and no fight began in 4 s; without a Stealth Boy combat began within 0.4 s at 300 to 1,200.
+  By the formula alone the standing player is *noticed* near the hostile (above −20): the
+  visual term is 0, but the detector's skill term stands with no target skill against it,
+  as the player does not sneak. That put the hostile on Alert, and the running player
+  straight into a fight. The detection value itself is left as the formula gives it, so
+  GetDetected and the sneak word's `[DETECTED]` still read a running one as detected.
+  An actor in a combat state, or one that heard the hostile's shot, was hurt by it or was
+  called by an ally, measures it as before. Applies to every target, not the player alone
+  [hypothesis: only the player was tried]. Not known: a walk, nearer distances, a longer
+  run (observer check 9149-stealth-boy-walk-and-distance).
 - **Target list**: a target that drops below −20 starts a timer; when it runs out and the
   target is still undetected and not being searched for, it leaves the list [documented].
 - Alert and Lost actors search (Combat Search page, not in the export) if their package

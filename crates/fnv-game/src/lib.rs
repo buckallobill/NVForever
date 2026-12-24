@@ -143,6 +143,7 @@ pub mod game;
 pub mod idles;
 pub mod intro;
 pub mod jip_ccc;
+pub mod joining;
 pub mod jip_events;
 pub mod knvse_ini;
 mod crosshair_events;

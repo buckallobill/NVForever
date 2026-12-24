@@ -487,6 +487,10 @@ same rule, observer-checks.md P3 16]. Other actors, hostile or not, still count
 [hypothesis: a neutral seeing the player is what theft and pickpocketing care about;
 not checked in the original, observer-checks.md P3 16]. An actor with the player that
 is in Combat with the player still gives `[DANGER]` [design].
+In the original, after one of three hostiles is killed the word stays `[DANGER]` when the
+others had joined its fight, and goes to `[DETECTED]` or `[HIDDEN]`, not `[CAUTION]`, when
+they had not [observed: p52d_sneak_group_9443, p52j_sneak_group_late_9443, #9443; the table
+is in docs/design/combat-ai.md §12.3].
 Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
 `Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
 same rule and one more: hostiles near in a companion's fight or called to the fight,

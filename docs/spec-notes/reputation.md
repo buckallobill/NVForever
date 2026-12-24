@@ -30,20 +30,42 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   does not copy them (LEGAL.md, #2982).
 - **Amounts.** Killing Kilborn beside the gate raised NCR infamy by 30 [observed:
   disguises.md]; a murder at Cottonwood Cove took Legion infamy from 0 to 60 [observed:
-  observer check 203, victim NVCCLegionary4REF]. The original may add the amount once for
-  each of the victim's factions that names the reputation [hypothesis: that victim's
-  factions are still to be read]; a person at the Cove can have two such factions
-  (NVCCAureliusREF: VCaesarsLegionFaction and VCaesarsLegionCCoveFaction) [observed:
-  FalloutNV.esm]. Ours adds it once per reputation. The GECK wiki's Reputation page says nothing on infamy for thefts
+  observer check 203, victim NVCCLegionary4REF]. **The original adds the 30 once for each of
+  the victim's factions that names the reputation** [observed: capture jobs
+  `p52i3_alexus_three_9672`, `p52i5_legionary4_two_w_9672`,
+  `p52i6_fortveteran_one_w_9672`, 2026-12-24, save nvfairport, Legion infamy 0 before, a
+  fresh load each, one kill by `Kill player` of a victim that was not fighting, another
+  Legion member seeing the player at that moment; the factions from
+  FalloutNV.esm's NPC_ and FACT records, by a one-off script and `fnvtool esm decode`]:
+
+  | Victim | Its factions that name RepNVCaesarsLegion | Infamy |
+  |---|---|---|
+  | FortLegionaryVeteranRangedCM (0x0012953B) | VCaesarsLegionFaction | 30 |
+  | NVCCLegionary4REF (0x001364C0) | that and VCaesarsLegionCCoveFaction | 60 (two runs) |
+  | NVLegionaryAlexus (0x001300EE) | that, CaesarsLegionTechMineFaction and CaesarsLegionNelsonFaction | 90 |
+
+  It comes 2.0 s after the kill, not with it, in the first reading in which the witness
+  fights. Ours adds it once per reputation. (In the 30 run the witness was a Fort veteran
+  whose OnStartCombat script moves a Legion quest on, and a later stage of another sets the
+  infamy to 9999: no witness for such a check. The 30 was read before that.)
+- **Who has to see a kill** [observed: the same jobs, `p52i4_raider_two_9672`,
+  `p52i7_legionary4_long_9672` and `p52i8_one_seen_by_two_9672`]: the victim alone does not
+  count. With `GetDetected player` 1 for the victim and nobody else near, the infamy was
+  still 0 after 44 s; the same three times with a second Legion member near who did not
+  detect the player at the kill, though they fought 2.4 s and saw the player 3.8 to 4.7 s later. It
+  was a murder all the same (IsPCAMurderer 1). Ours counts the victim. The witness was of
+  the Legion each time: whether a stranger's eyes count is not checked.
+- The GECK wiki's Reputation page says nothing on infamy for thefts
   or kills.
   A kill while undetected added none [observed: `w6d8p2_34` below, whose seen half was not
   detected either, so it shows no difference]. That a seen theft gives 2, that being seen
-  decides, and that kills in self-defence count is [hypothesis: observer check
+  decides for a theft too, and that kills in self-defence count is [hypothesis: observer check
   9672-infamy-for-thefts-and-kills].
 
 ## 3. What NVForever does
 
-- **Crimes** [hypothesis but for the 30, §2]: a theft someone saw adds 2 infamy, and any kill
+- **Crimes** [hypothesis but for the 30, §2; there the original differs in two points, the
+  factions and the victim as a witness]: a theft someone saw adds 2 infamy, and any kill
   of an actor while someone (the victim too) sees the player adds 30, to every
   reputation the victim counts towards (its factions' WMI1), each up to its scale
   (`fnv_game::functions::crime_infamy`, `Note::Infamy`). Self-defence counts: the
