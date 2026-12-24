@@ -146,6 +146,9 @@ const AIR_POSE_SHIFT_SCALE: f32 = 0.35;
 const CHASE_AIR_PITCH_MAX: f32 = 28.0_f32.to_radians();
 const CHASE_AIR_PITCH_TAU: f32 = 0.16;
 const CHASE_AIR_LEVEL_TAU: f32 = 0.22;
+/// [design] The first-person view takes the ground's slope through this ease as well, so a climb
+/// tilts it and rolling ground at speed hardly does.
+const FP_HILL_TAU: f32 = 0.3;
 
 /// Fallback pillion seat offset behind `rider` marker in bike-local metres (`-X`) when
 /// `moto.glb` lacks a `seat_rear` node.
@@ -694,6 +697,8 @@ struct Mount {
     air_elapsed: f32,
     air_yaw_rate: f32,
     fp_air_pitch: f32,
+    /// The slope the first-person view lies along.
+    fp_hill: f32,
     /// How far that view may trail the bike just now; zero on the ground.
     fp_air_limit: f32,
     /// The bike's drawn pitch at the last first-person picture of a flight, and the view since it ended.
@@ -1508,21 +1513,23 @@ impl RideToggle {
         static ON: std::sync::Once = std::sync::Once::new();
         ON.call_once(|| info!("mod ride: camera on"));
         if !third {
-            // [design] On the ground the view lies along the hill with the bike, so the road
-            // ahead stays in it, up or down.
-            let hill = m.suspension.grade;
             // Coming back from third person is a cut: start on the bike's pitch in the air, on
             // the hill otherwise.
             if m.chase.take().is_some() {
+                m.fp_hill = m.suspension.grade;
                 if m.suspension.airborne() {
                     m.fp_air_pitch = m.drawn_pitch();
                     m.fp_air_limit = 0.0;
                 } else {
-                    m.fp_air_pitch = hill;
+                    m.fp_air_pitch = m.fp_hill;
                 }
             }
             m.motion = default();
             let dt = dt.clamp(0.0, MAX_DT);
+            // [design] On the ground the view lies along the hill with the bike, so the road
+            // ahead stays in it, up or down.
+            m.fp_hill += (m.suspension.grade - m.fp_hill) * (1.0 - (-dt / FP_HILL_TAU).exp());
+            let hill = m.fp_hill;
             if m.suspension.airborne() {
                 let pitch = m.drawn_pitch();
                 m.fp_air_pitch = follow_air_pitch(m.fp_air_pitch, &mut m.fp_air_limit, pitch, dt);
@@ -7853,6 +7860,7 @@ fn mount(
         air_elapsed: 0.0,
         air_yaw_rate: 0.0,
         fp_air_pitch: 0.0,
+        fp_hill: 0.0,
         fp_air_limit: 0.0,
         fp_flown: None,
         fp_landing: None,
@@ -13393,7 +13401,7 @@ mod tests {
             w.resource_mut::<RideToggle>().mounted.as_mut().unwrap().suspension.grade = grade;
             let (mut view, _) = first_person_frame(w, 0.016);
             assert!((view - grade).abs() > 0.05, "{grade}: it snapped to {view}");
-            for _ in 0..150 {
+            for _ in 0..300 {
                 (view, _) = first_person_frame(w, 0.016);
             }
             assert!((view - grade).abs() < 0.001, "{grade}: {view}");
