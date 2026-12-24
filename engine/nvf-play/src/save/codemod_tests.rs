@@ -468,3 +468,155 @@ fn engine_save_writer_omits_non_finite_vehicle_pose_and_reader_recovers_corrupt_
     assert!(read_for_load(&bad_base_path, &plugins).is_err());
     assert!(read_for_load(&bad_base_path, &reordered).is_err());
 }
+
+/// Two objects of `mod_id`, each with a trunk item; the second has no id.
+fn guests_objects(mod_id: &str) -> fnv_save::CodemodVehiclesSection {
+    let object = fnv_save::SavedObject {
+        kind: fnv_save::SavedObjectKind::Vehicle,
+        actor_values: Default::default(),
+        persist_id: "own".into(),
+        data: Some("its name".into()),
+        headlight_mode: 0,
+        held: false,
+        space: None,
+    };
+    let record = |object, x, count| fnv_save::SavedCodemodVehicle {
+        object,
+        mod_id: mod_id.into(),
+        vehicle_key: "cart".into(),
+        pos: [x, 2.0, 3.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        trunk_items: vec![fnv_save::SavedVehicleTrunkItem { item: 0x1234, count }],
+        ..Default::default()
+    };
+    fnv_save::CodemodVehiclesSection {
+        version: fnv_save::CodemodVehiclesSection::CURRENT_VERSION,
+        vehicles: vec![record(Some(object), 10.0, 7), record(None, 20.0, 2)],
+        ..Default::default()
+    }
+}
+
+/// A look with one layer at `strength`.
+fn a_look(strength: f32) -> fnv_codemod::surface::SurfaceState {
+    use fnv_codemod::surface::{Layer, Material, SurfaceState};
+    let layers = vec![Layer { name: "coat".into(), strength, ..Layer::default() }];
+    let mut look = SurfaceState::default();
+    look.materials.insert("skin".into(), Material { layers, ..Material::default() });
+    look
+}
+
+/// A co-op guest's saves hold its own code mod objects with their trunks and looks, as its
+/// own game had them when it joined, and nothing of the host's: every save of the visit, one
+/// made after it left, and whether the link to the host or its own save was there first.
+#[test]
+fn a_guests_saves_keep_its_own_code_mod_objects_and_looks() {
+    use crate::codemod_p2d::{CoopBind, CoopVehicle, Phase2dBridge};
+    use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use fnv_codemod::owned_handles::HandleToken;
+    use fnv_codemod::phase2d::{DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleSpec};
+    use fnv_codemod::surface::{Dirty, SurfaceKey};
+    use fnv_save::{SavedSurface, SavedSurfaceTarget, SurfacesSection};
+    const MOD: &str = "carts";
+    let owner = OwnerScope::new(SessionEpoch(1), MOD, InstanceGeneration(1), TierKind::Gameplay);
+    let define = Phase2dCommand::DefineVehicle { spec: VehicleSpec {
+        vehicle_key: "cart".into(),
+        name: "Cart".into(),
+        asset: "assets/cart.glb".into(),
+        drive_kind: DriveKind::Wheeled,
+        mass: 900.0,
+        half_extents: [42.0, 84.0, 14.0],
+        com_offset: [0.0, 0.0, -8.0],
+        wheels: vec![],
+        seats: vec![],
+        trunk_capacity: Some(250.0),
+        tuning: None,
+    } };
+    let claim = Phase2dCommand::SpawnPersistentVehicle {
+        token: HandleToken::new(1).unwrap(),
+        vehicle_key: "cart".into(),
+        pos: [0.0; 3],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        persist_id: "own".into(),
+        data: None,
+    };
+    let objects = guests_objects(MOD);
+    let looks = SurfacesSection {
+        version: SurfacesSection::CURRENT_VERSION,
+        surfaces: vec![SavedSurface {
+            target: SavedSurfaceTarget::Object { mod_id: MOD.into(), persist_id: "own".into() },
+            state: a_look(0.5).pack(),
+        }],
+    };
+    for link_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut world = play_world(dir.path());
+        world.init_resource::<crate::loading::Loading>();
+        let bridge = Phase2dBridge::new();
+        world.insert_resource(bridge.clone());
+        if link_first {
+            bridge.set_coop_guest_mode(true);
+        }
+        bridge.restore_from_save(Some(objects.clone()));
+        bridge.restore_surfaces(Some(looks.clone()));
+        // Its mod starts and claims the object; as a guest it is refused.
+        for command in [&define, &claim] {
+            bridge.apply_actions(&[Phase2dAction::Command { owner: owner.clone(), command: command.clone() }]);
+        }
+        bridge.set_coop_guest_mode(true);
+        // A save before the host has let it in.
+        let mut bodies = Vec::new();
+        let mut save = |world: &mut World| {
+            save_now(world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+            let queued = world.resource_mut::<SaveWrites>().waiting.pop().unwrap();
+            bodies.push(serde_json::from_slice::<SaveBody>(&queued.body.into_bytes().unwrap()).unwrap());
+        };
+        save(&mut world);
+        world.insert_resource(KeepSolo);
+        keep_solo(&mut world);
+        assert!(world.resource::<SoloBase>().0.is_some());
+        // The host's objects, one of them with the same id, and their looks.
+        for (net, id) in [(1, "own"), (2, "theirs")] {
+            let bound = bridge.coop_apply_host_vehicle(&CoopVehicle {
+                pivots: Vec::new(),
+                power_limit: 0.5,
+                object: Some((id.into(), Some("the host's".into()))),
+                net,
+                mod_id: MOD.into(),
+                vehicle_key: "cart".into(),
+                pos: [900.0; 3],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                owner: crate::vehicle_custom::VehicleOwner::Npc(5),
+                engine_stage: 1,
+                armor_tier: 1,
+                storage_tier: 0,
+                bobble_asset: None,
+                bobble_marker: None,
+                paint: None,
+            });
+            match bound {
+                CoopBind::Bound(_) => assert!(id == "own" && !link_first),
+                CoopBind::Proxy(_) => assert!(id == "theirs" || link_first),
+                _ => panic!("the guest shows the host's {id}"),
+            }
+            let key = SurfaceKey::Object(MOD.into(), id.into());
+            bridge.receive_surface(key, Some(Arc::new(a_look(1.0))), Dirty::ALL);
+        }
+        save(&mut world);
+        save(&mut world);
+        // Left, and still in this run.
+        bridge.set_coop_guest_mode(false);
+        save(&mut world);
+        assert_eq!(bodies.len(), 4);
+        for body in bodies {
+            assert_eq!(body.codemod_vehicles_v1.as_ref(), Some(&objects));
+            assert_eq!(body.surfaces_v1.as_ref(), Some(&looks));
+            // Loaded alone.
+            let home = Phase2dBridge::new();
+            home.restore_from_save(body.codemod_vehicles_v1);
+            home.restore_surfaces(body.surfaces_v1);
+            let sim = world.resource::<SimState>();
+            assert_eq!(home.build_save_section(sim).as_ref(), Some(&objects));
+            assert_eq!(home.build_surfaces_section().as_ref(), Some(&looks));
+        }
+    }
+}
