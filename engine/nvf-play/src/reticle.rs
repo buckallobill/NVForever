@@ -313,9 +313,11 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = p.key_text().strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face()).filter(|_| !p.action.is_empty());
     let key = line(if glyph.is_some() { ")" } else { p.key_text() });
     let name = line(&p.name);
-    // The action's line and the mods' under it; the name follows the last [design].
+    // The action's line and the mods' under it; the name follows the last. Past two added
+    // lines the block grows upward, so the name stays in the view [design].
     let first_added = usize::from(!p.action.is_empty());
-    let name_base = ACTION_BASE + LINE_PITCH * (first_added + p.lines.len()).max(1) as f32;
+    let top = ACTION_BASE - LINE_PITCH * p.lines.len().saturating_sub(2) as f32;
+    let name_base = top + LINE_PITCH * (first_added + p.lines.len()).max(1) as f32;
     // The second action's key and word, when there is one (a cold campfire).
     // Its key gets a glyph the same way as the first [design, #1452].
     let face = |k: &str| k.strip_suffix(')').and_then(crate::pad::Glyph::named).filter(|g| g.is_face());
@@ -346,17 +348,17 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     // own line [hypothesis: the line stays where it is with an action].
     let mut texts = Vec::new();
     if !p.action.is_empty() {
-        texts.push(set(key.clone(), key_x, ACTION_BASE));
-        texts.push(set(action.clone(), action_x, ACTION_BASE));
+        texts.push(set(key.clone(), key_x, top));
+        texts.push(set(action.clone(), action_x, top));
         if let Some((key2, action2)) = second {
             let key2_x = action_x + action.width + gap2;
             let action2_x = key2_x + key2.width + KEY_GAP;
-            texts.push(set(key2, key2_x, ACTION_BASE));
-            texts.push(set(action2, action2_x, ACTION_BASE));
+            texts.push(set(key2, key2_x, top));
+            texts.push(set(action2, action2_x, top));
         }
     }
     for (i, (k, a)) in added.into_iter().enumerate() {
-        let base = ACTION_BASE + LINE_PITCH * (first_added + i) as f32;
+        let base = top + LINE_PITCH * (first_added + i) as f32;
         let word_x = left + k.width + KEY_GAP;
         texts.push(set(k, left, base));
         texts.push(set(a, word_x, base));
@@ -385,13 +387,13 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
     let glyph = glyph.map(|g| {
         let side = font.size * GLYPH_SHARE;
         let x = key_x - GLYPH_GAP - side;
-        (g, Vec2::new(x, ACTION_BASE - side * GLYPH_RISE), side)
+        (g, Vec2::new(x, top - side * GLYPH_RISE), side)
     });
     let glyph2 = glyph2.and_then(|g| {
         let key2_x = texts.get(2).filter(|_| !p.action.is_empty())?.x;
         let side = font.size * GLYPH_SHARE;
         let x = key2_x - GLYPH_GAP - side;
-        Some((g, Vec2::new(x, ACTION_BASE - side * GLYPH_RISE), side))
+        Some((g, Vec2::new(x, top - side * GLYPH_RISE), side))
     });
     Layout { texts, divider, glyph, glyph2 }
 }
@@ -1295,6 +1297,21 @@ mod tests {
         let [key, word, name] = &l.texts[..] else { panic!("{:?}", l.texts) };
         assert_eq!((key.base, name.base), (ACTION_BASE, ACTION_BASE + LINE_PITCH));
         assert!(((key.x + word.x + word.line.width) / 2.0 - ACTION_X).abs() < 0.01);
+        // Two added lines under it, the name under those, whatever its length.
+        let more = Prompt {
+            lines: vec![("G)".into(), "Actions".into()), ("H)".into(), "Brush".into())],
+            ..prompt("Ride", "Old Dusty of the Long Fifteen", None)
+        };
+        let l = layout(&more, &font());
+        let bases: Vec<f32> = l.texts.iter().map(|t| t.base).collect();
+        let [a, b, c] = [0.0, 1.0, 2.0].map(|i| ACTION_BASE + LINE_PITCH * i);
+        assert_eq!(bases, vec![a, a, b, b, c, c, c + LINE_PITCH]);
+        assert!(((l.texts[6].x + l.texts[6].line.width / 2.0) - NAME_X).abs() < 0.01);
+        // A third grows the block upward: the name stays where it was with two.
+        let mut three = more.clone();
+        three.lines.push(("J)".into(), "Pack".into()));
+        let up = layout(&three, &font());
+        assert_eq!((up.texts[0].base, up.texts[8].base), (a - LINE_PITCH, c + LINE_PITCH));
         // A PlayStation glyph before the action's key is the block's left edge.
         let ps = Prompt { key: "Cross)".into(), ..two };
         let l = layout(&ps, &font());

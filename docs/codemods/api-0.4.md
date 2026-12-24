@@ -177,7 +177,7 @@ button. The engine shows the key of the device in use and adds the ")".
 - An interactable or activator prompt (`world_builder.register_interactable`, `action` of up to
   96 bytes): `verb M word M key M pad_key`.
 
-The lines appear and go with the prompt and stay under "E)" at its left edge. With an empty
+The lines appear and go with the prompt and stay under "E)" at its left edge. Past two lines the block grows upward from the name, so it stays in the view. With an empty
 verb they show alone, the first one where "E)" would be. The mod still reads its own key and
 does the action. Engines without this draw the first added action on the "E)" line.
 
