@@ -1427,11 +1427,14 @@ fn drive_codemod_audio(
     });
 }
 
+/// The mods' sounds that are not fading out, with their sink once they have one.
+type PlayingCodemodSounds<'w, 's> = Query<'w, 's, (Entity, Option<&'static AudioSink>), (With<CodemodSoundTag>, Without<audio_out::Retiring>)>;
+
 /// The mods' sounds stand still with the game (`crate::pause::GameHold`), and go on after from
 /// where they were. Those a mod's menu page starts meanwhile play.
 fn hold_codemod_sounds(
     hold: crate::pause::GameHold,
-    sounds: Query<(Entity, Option<&AudioSink>), (With<CodemodSoundTag>, Without<audio_out::Retiring>)>,
+    sounds: PlayingCodemodSounds,
     mut held: Local<Option<BTreeSet<Entity>>>,
 ) {
     if hold.holds() {

@@ -1120,6 +1120,9 @@ fn cancel_inspect(
     }
 }
 
+/// Who lies fallen, whose rig is down, and [`drive`]'s own maps.
+type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>);
+
 /// Take the idles asked for, run the collections, start and advance what plays.
 #[allow(clippy::too_many_arguments)]
 pub fn drive(
@@ -1139,7 +1142,7 @@ pub fn drive(
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     // One parameter for two: a system takes at most 16.
-    (fallen, rig_down, mut scratch): (Query<(), crate::furniture::Fallen>, Query<(), With<crate::codemod_rig::RigDown>>, Local<DriveScratch>),
+    (fallen, rig_down, mut scratch): DownAndScratch,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
