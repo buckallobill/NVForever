@@ -3401,8 +3401,9 @@ impl Ai {
     /// stood, the actor never greeted a player who could not step into view: ED-E,
     /// repaired by a body dragged onto Johnson Nash's bed, was put back 465 units off
     /// behind a wall while the repair script held the controls, and its greet's line is
-    /// what gives them back (INFO 0x001579D7 EnablePlayerControls), so both co-op players
-    /// stayed locked [observed: user report ede-repair-lock-1217; rel-0.10.0 run edr1].
+    /// what gives them back (INFO 0x001579D7: in our runs with the walk-up the controls came
+    /// back once it had played), so both co-op players stayed locked [observed: user report
+    /// ede-repair-lock-1217; rel-0.10.0 run edr1, and the runs of #8715].
     /// Seated or restrained it stays (`stays`); with no way it waits and tries again as
     /// any approach does ([`Ai::approach`]).
     fn close_in_unseen(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place) {
