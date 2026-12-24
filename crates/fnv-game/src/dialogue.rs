@@ -1341,6 +1341,10 @@ impl<'a> Game<'a> {
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
         if let Some(f) = self.next_follow_up(actor, def) {
+            // A guest's talk on the host: a companion's own line is that guest's to run.
+            if self.party_hold_companion_line(f) {
+                return;
+            }
             self.drop_held_greet();
             let skip = dv.info(&f).map_or(0, |fd| repeated_responses(def, fd));
             self.speak_from(actor, dv.info(&f).and_then(|d| d.topic).unwrap_or(FormId(0)), f, skip);
@@ -1407,11 +1411,12 @@ impl<'a> Game<'a> {
 
     /// The follow-up of `def` the actor says next in the player's conversation: the first
     /// it can say now, passing over Goodbye lines when `def` has choices
-    /// ([`Game::finish_line`], #964).
+    /// ([`Game::finish_line`], #964). In a guest's talk on the host, a companion's own line
+    /// is one it can say when that guest may be given it ([`Game::party_line_sayable`]).
     pub(crate) fn next_follow_up(&mut self, actor: FormId, def: &InfoDef) -> Option<FormId> {
         let dv = self.dialogue_view();
         let listener = Some(FormId::PLAYER_REF);
-        def.follow_ups.iter().copied().find(|&f| dv.info(&f).is_some_and(|fd| !fd.goodbye || def.choices.is_empty()) && self.can_say(actor, listener, f))
+        def.follow_ups.iter().copied().find(|&f| dv.info(&f).is_some_and(|fd| !fd.goodbye || def.choices.is_empty()) && self.party_line_sayable(actor, f).unwrap_or_else(|| self.can_say(actor, listener, f)))
     }
 
     /// Whether `def`, said by `actor` as a line of `topic`, ends the player's conversation

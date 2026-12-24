@@ -596,6 +596,19 @@ pub struct Lines {
     pub actors: BTreeMap<FormId, FormId>,
 }
 
+/// What still has to run before a leader's companion line ([`Game::coop_companion_run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lead {
+    /// No talk led there: a hire's way is looked for and run ([`Game::coop_hire_way`]).
+    Unknown,
+    /// The leader's talk came to this choice: the companion line itself, or one that goes on
+    /// to it and has not run.
+    Choice(FormId),
+    /// The leader's talk went on to the line itself, which was judged there with the guest's
+    /// items ([`Game::party_line_sayable`]): nothing more is asked.
+    Judged,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Line {
     pub speaker: FormId,
@@ -843,11 +856,15 @@ impl Game<'_> {
             .filter(|(_, l)| speaks_for(self, l, actor) && (l.hires == led.is_none()))
             .map(|(i, _)| *i)
             .collect();
-        let walked: Vec<FormId> = cands.iter().copied().filter(|&i| self.party_led_to(leader, actor, i)).collect();
+        let cands: Vec<(FormId, Option<FormId>)> = cands.into_iter().map(|i| (i, self.party_led_to(leader, actor, i))).collect();
         self.coop_with_leader(leader, |g| {
             cands
                 .into_iter()
-                .filter(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i) && (led.is_some() || walked.contains(&i) || g.coop_hire_way(actor, i).is_some()))
+                .filter(|&(i, lead)| {
+                    g.can_say(actor, Some(FormId::PLAYER_REF), i)
+                        && (led.is_some() || lead.is_some_and(|l| g.can_say(actor, Some(FormId::PLAYER_REF), l)) || g.coop_hire_way(actor, i).is_some())
+                })
+                .map(|(i, _)| i)
                 .collect()
         })
     }
@@ -948,22 +965,67 @@ impl Game<'_> {
         Ok(())
     }
 
-    /// The hire or fire line that `actor`'s line `info` comes to with no choice between:
-    /// `info` itself, else the first among its follow-ups ([`Game::next_follow_up`]), with
-    /// the lines said before it. Veronica's last introduction choice is answered with INFO
+    /// The hire line that `actor`'s line `info` comes to as things stand, with no choice
+    /// between: `info` itself, else the first among its follow-ups
+    /// ([`Game::next_follow_up`]). Veronica's last introduction choice is answered with INFO
     /// 0x00147788, which goes on to her hire line 0x00147789 [observed: FalloutNV.esm, TCFU,
     /// `fnvtool esm decode`].
-    pub(crate) fn coop_companion_line_after(&mut self, actor: FormId, info: FormId) -> Option<(Vec<FormId>, FormId)> {
+    pub(crate) fn coop_hire_after(&mut self, actor: FormId, info: FormId) -> Option<FormId> {
         let dv = self.dialogue_view();
-        let (mut before, mut at) = (Vec::new(), info);
-        while !before.contains(&at) {
-            if self.coop_companion_lines().lines.contains_key(&at) {
-                return Some((before, at));
+        let (mut seen, mut at) = (BTreeSet::new(), info);
+        while seen.insert(at) {
+            if let Some(l) = self.coop_companion_lines().lines.get(&at) {
+                return l.hires.then_some(at);
             }
-            before.push(at);
             at = self.next_follow_up(actor, dv.info(&at)?)?;
         }
         None
+    }
+
+    /// `actor`'s lines from `first` up to its hire line `info`, which is not run here: each
+    /// runs, then what it goes on to is asked again, for its result may have changed that.
+    fn coop_run_up_to(&mut self, actor: FormId, first: FormId, info: FormId) -> Result<(), String> {
+        let (mut seen, mut at) = (BTreeSet::new(), first);
+        while at != info {
+            let next = if seen.insert(at) {
+                self.coop_run_lines(actor, &[at])?;
+                let dv = self.dialogue_view();
+                dv.info(&at).and_then(|d| self.next_follow_up(actor, d))
+            } else {
+                None
+            };
+            // Another companion line on the way is nobody's to run here.
+            let next = next.filter(|n| *n == info || !self.coop_companion_lines().lines.contains_key(n));
+            at = next.ok_or_else(|| format!("{at} no longer goes on to {info}"))?;
+        }
+        Ok(())
+    }
+
+    /// The companion line `info` of `actor`, if `leader` may be given it: the companion is
+    /// nobody else's, the line is of the kind (hire or fire) that fits, and `leader` is in
+    /// reach. The line's own conditions are not looked at.
+    fn coop_line_open(&self, leader: CharacterId, actor: FormId, info: FormId) -> Result<Line, Refusal> {
+        let line = *self
+            .coop_companion_lines()
+            .lines
+            .get(&info)
+            .filter(|l| speaks_for(self, l, actor))
+            .ok_or(Refusal::NotACompanionLine)?;
+        match self.coop_party.leader_of(actor) {
+            Some(l) if l != leader => return Err(Refusal::LedByAnother),
+            None if self.is_teammate(actor) => return Err(Refusal::HostsCompanion),
+            None if !line.hires => return Err(Refusal::NotYours),
+            Some(_) if line.hires => return Err(Refusal::NotYours),
+            _ => {}
+        }
+        self.coop_reach_check(leader, actor)?;
+        Ok(line)
+    }
+
+    /// Whether a talk the host runs for `leader` may go on to `actor`'s companion line
+    /// `info` now.
+    pub(crate) fn coop_line_sayable(&mut self, leader: CharacterId, actor: FormId, info: FormId) -> bool {
+        self.coop_line_open(leader, actor, info).is_ok() && !self.is_dead(actor) && self.coop_with_leader(leader, |g| g.can_say(actor, Some(FormId::PLAYER_REF), info))
     }
 
     /// `leader` picked `info`, a line of the companion `actor` (module notes): the host
@@ -975,56 +1037,45 @@ impl Game<'_> {
         actor: FormId,
         info: FormId,
     ) -> Result<bool, Refusal> {
-        self.coop_companion_line_from(leader, actor, &[], info)
-    }
-
-    /// [`Game::coop_companion_line`] for a Party-mode pick that says the lines `before`
-    /// first ([`Game::coop_companion_line_after`]): their results run before the line's.
-    pub(crate) fn coop_companion_line_from(
-        &mut self,
-        leader: CharacterId,
-        actor: FormId,
-        before: &[FormId],
-        info: FormId,
-    ) -> Result<bool, Refusal> {
-        let line = *self
-            .coop_companion_lines()
-            .lines
-            .get(&info)
-            .filter(|l| speaks_for(self, l, actor))
-            .ok_or(Refusal::NotACompanionLine)?;
-        let led = self.coop_party.leader_of(actor);
-        match led {
-            Some(l) if l != leader => return Err(Refusal::LedByAnother),
-            None if self.is_teammate(actor) => return Err(Refusal::HostsCompanion),
-            None if !line.hires => return Err(Refusal::NotYours),
-            Some(_) if line.hires => return Err(Refusal::NotYours),
-            _ => {}
-        }
-        self.coop_reach_check(leader, actor)?;
-        // A Party-mode talk the host ran up to this choice said its lines already, and what
-        // they changed may have closed the way for a new talk.
-        let walked = self.party_led_to(leader, actor, info);
-        let ran = self.coop_with_leader(leader, |g| {
-            let first = before.first().copied().unwrap_or(info);
-            if walked && (g.is_dead(actor) || [first, info].into_iter().any(|l| !g.can_say(actor, Some(FormId::PLAYER_REF), l))) {
-                return Err(format!("the offered hire {info} is no longer available"));
-            }
-            if line.hires && !walked {
-                g.coop_hire_walk(actor, info)?;
-            } else {
-                g.coop_run_lines(actor, before)?;
-            }
-            g.run_info(info, Some(actor), false)
-        });
-        if let Err(why) = ran {
-            return Err(Refusal::Conditions(why));
-        }
+        // A Party-mode talk the host ran up to its last choices said the lines before them
+        // already, and what they changed may have closed the way for a new talk.
+        let lead = self.party_led_to(leader, actor, info).map_or(Lead::Unknown, Lead::Choice);
+        let joined = self.coop_companion_run(leader, actor, lead, info)?;
         // The companion's reply is heard and read by the guest: said at its stand-in, the
         // lines the host sends the guests (`nvforever::coop`) carry it.
         if let Some(topic) = self.dialogue_view().info(&info).and_then(|d| d.topic) {
             let to = self.coop_party.stand_ins.get(&leader).copied();
             self.say_line_heard(actor, to, topic, info);
+        }
+        Ok(joined)
+    }
+
+    /// [`Game::coop_companion_line`] without saying the line, `lead` being what runs before it.
+    pub(crate) fn coop_companion_run(
+        &mut self,
+        leader: CharacterId,
+        actor: FormId,
+        lead: Lead,
+        info: FormId,
+    ) -> Result<bool, Refusal> {
+        let line = self.coop_line_open(leader, actor, info)?;
+        let ran = self.coop_with_leader(leader, |g| {
+            match lead {
+                Lead::Choice(l) if g.is_dead(actor) || !g.can_say(actor, Some(FormId::PLAYER_REF), l) => {
+                    return Err(format!("the offered hire {info} is no longer available"));
+                }
+                Lead::Choice(l) => g.coop_run_up_to(actor, l, info)?,
+                Lead::Unknown if line.hires => g.coop_hire_walk(actor, info)?,
+                Lead::Unknown | Lead::Judged => {}
+            }
+            g.run_info(info, Some(actor), lead == Lead::Judged)
+        });
+        if let Err(why) = ran {
+            // The lines before it may have run: asked again, they do not run a second time.
+            if matches!(lead, Lead::Choice(l) if l != info) {
+                self.party.hires.remove(&leader);
+            }
+            return Err(Refusal::Conditions(why));
         }
         let joined = self.is_teammate(actor);
         if line.hires {
