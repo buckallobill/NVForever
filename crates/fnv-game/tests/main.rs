@@ -64,6 +64,7 @@ mod coop_encounters;
 mod unaggressive_creatures_coop;
 mod coop_kills;
 mod coop_lent_perks_data;
+mod coop_scripted_death;
 mod coop_perk_triggers;
 mod coop_shared_triggers;
 mod coop_talk_fight;

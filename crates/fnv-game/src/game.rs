@@ -2868,6 +2868,11 @@ pub struct Game<'a> {
     /// in it yet. A speaker's own next line (`Game::continue_own_line`) acts only then;
     /// single player behaves as before it [design: co-op only].
     pub coop_game: bool,
+    /// What the script that killed the player owned before it did, for the co-op revive or
+    /// respawn to give back (`crate::resurrect`, "A script's own death"). Not saved.
+    pub scripted_death: Option<crate::resurrect::ScriptedDeath>,
+    /// Per-instance deadlines for the holds after a co-op revive or respawn. Not saved.
+    pub scripted_holds: BTreeMap<InstKey, f64>,
     /// A co-op game in which another player is still in play: a menu or conversation of this
     /// player does not stop game time or the GameMode blocks (`Game::time_held`). Set by the
     /// co-op layer each frame; single player never sets it.
@@ -4728,6 +4733,8 @@ impl<'a> Game<'a> {
             coop_cells: BTreeSet::new(),
             own_cells: BTreeSet::new(),
             coop_game: false,
+            scripted_death: None,
+            scripted_holds: BTreeMap::new(),
             world_runs_in_menu: false,
             shot_for_player: None,
             coop_effects: None,
@@ -5091,6 +5098,8 @@ impl<'a> Game<'a> {
     /// "New Game" menu starts is a separate input, scripts.md §8]; the placed actors that
     /// start as corpses are dead ([`Game::lay_out_corpses`]).
     pub fn new_game(&mut self) {
+        self.scripted_death = None;
+        self.scripted_holds.clear();
         self.clear_console_locals();
         // IsNewGame (`crate::nvse_unlisted2`): until a save is loaded.
         self.other.unlisted2.new_game = true;
@@ -7517,6 +7526,10 @@ impl<'a> Game<'a> {
         let outer_quest_pass = self.guest_quest_pass;
         let quest = matches!(key, InstKey::Quest { .. });
         self.guest_quest_pass |= self.coop_guest && quest && matches!(event, event::GAME_MODE | event::MENU_MODE);
+        // The script that killed the player, just after the player came back (`crate::resurrect`).
+        if self.scripted_death_holds(key, event) {
+            return false;
+        }
         let mut ran = false;
         let message_mode = event == event::MENU_MODE
             && matches!(subject, Some(Value::Num(code)) if code == f64::from(menus::MESSAGE));

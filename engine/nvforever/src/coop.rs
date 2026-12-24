@@ -849,6 +849,7 @@ impl Plugin for CoopPlugin {
                     .before(nvf_play::menu::ContainerOpenSet::Build),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
+            .add_systems(Update, sync_coop_game.before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             // Always: this player's own menus pause the world in single player too
             // (`nvf_play::coop_hold`).
@@ -3253,7 +3254,7 @@ fn take_events(
                     link.send_revive_answer(by, answer);
                 }
                 if let Some(rt) = rt.as_deref_mut().filter(|rt| rt.game.is_dead(FormId::PLAYER_REF)) {
-                    rt.game.resurrect(FormId::PLAYER_REF, false);
+                    rt.game.resurrect_coop_player();
                     // The reviver's co-op perks are the progress side's (piece 3): none
                     // here yet.
                     let _ = perks;
@@ -5604,6 +5605,15 @@ fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut wa
     }
 }
 
+/// Whether this is a co-op game (a lobby hosted or joined), told to the scripts' game each
+/// frame: what fnv-game does only in co-op acts only then (`fnv_game::Game::coop_game`). Its
+/// own system, so a lobby that ends is told also while [`downed`] has no world to read.
+fn sync_coop_game(coop: Res<Coop>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.set_coop_game(coop.link.is_some());
+    }
+}
+
 /// Down, revived and respawned (module notes): this player down, the others' puppets
 /// lying down while they are, and reviving one in reach.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -5644,9 +5654,6 @@ fn downed(
         }
         return;
     };
-    // A co-op game (a lobby hosted or joined): what fnv-game does only in co-op acts
-    // only then (`fnv_game::Game::coop_game`).
-    rt.game.coop_game = in_coop;
     if !in_coop || at_main_menu(main_menu.as_deref()) {
         coop.downed_at = None;
         if screen.0.is_some() {
@@ -5843,7 +5850,7 @@ fn downed_body(
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
         if respawn_taken(just_downed, pressed) {
-            g.resurrect(FormId::PLAYER_REF, false);
+            g.resurrect_coop_player();
             if let Some((name, q)) = target {
                 let (world, interior) = match q.place {
                     Place::Interior(c) => (None, Some(c)),
