@@ -2103,6 +2103,11 @@ pub(crate) fn add_detached_camera(app: &mut App) {
 /// Nearer than this to the player, the get-up camera rises over them, fully this much nearer.
 const KNOCKDOWN_NEAR: f32 = 75.0;
 const KNOCKDOWN_EASE: f32 = 35.0;
+/// While a knockdown is seen from outside the head counts as at least this high above the feet for the camera
+/// [engineering choice]. A lying head is a dozen units up, and the spot beside the shoulder ten lower than that: road a
+/// hand higher there was a wall, and the get-up began looking down from over the body until the head came up a little.
+/// High enough to clear uneven ground, low enough to keep the lying body in the picture.
+pub const KNOCKDOWN_HEAD: f32 = 55.0;
 
 /// The camera: at the eye in first person; behind the shoulder in third person (turned by
 /// the orbit while circling), in front of whatever collision lies between the pivot and
@@ -3432,6 +3437,41 @@ mod tests {
         // Everything at once.
         let (mut i, mut c) = (i0, c0);
         assert_eq!(ControlLocks::ALL.apply(&mut i, &mut c), [true, false, true, true, false, false, true]);
+    }
+
+    /// Where the get-up camera is and how far it looks down (radians), with the head `head` over the feet, on ground
+    /// that rises gently to the player's right.
+    fn get_up_view(head: f32) -> ([f32; 3], f32) {
+        let mut phys = PhysState::default();
+        let (far, rise) = (2000.0, 0.13);
+        let corner = |x: f32, y: f32| [x, y, x * rise];
+        let ground = [corner(-far, -far), corner(far, -far), corner(far, far), corner(-far, far)];
+        assert!(phys.world.add_query_trimesh(0x7007, &ground, &[[0, 1, 2], [0, 2, 3]]));
+        phys.world.update_queries();
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(phys)
+            .insert_resource(BodyView { pivot: Some([0.0, 0.0, head + 5.0]) })
+            .insert_resource(PlayerControl { knockdown_cam: true, ..Default::default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .add_systems(Update, place_camera);
+        let camera = app.world_mut().spawn((PlayerCamera, Transform::default())).id();
+        app.update();
+        let t = *app.world().get::<Transform>(camera).expect("the camera");
+        let ahead = space::to_game(t.rotation * Vec3::NEG_Z);
+        (space::to_game(t.translation), -ahead[2].asin())
+    }
+
+    #[test]
+    fn uneven_ground_beside_a_lying_player_is_no_wall_for_the_get_up_camera() {
+        // The fault: with the pivot at the lying head the ground at the shoulder's spot is hit, and the view is from above.
+        let (at, down) = get_up_view(12.0);
+        assert!(down > 0.8 && at[1] > -60.0, "from above: {at:?}, {down} down");
+        // With the least height the camera is behind from the first picture, and stays as the head comes up past it.
+        for head in [KNOCKDOWN_HEAD, 80.0, 112.0] {
+            let (at, down) = get_up_view(head);
+            assert!(down.abs() < 0.01 && at[1] < -DEFAULT_DISTANCE + 1.0, "head {head}: {at:?}, {down} down");
+        }
     }
 
     #[test]
