@@ -648,10 +648,12 @@ with `LimpFeel::natural`), and by a code mod for one actor (`PhysWorld::set_limp
 whose own values go before the row's. Whoever neither names takes the same steps as without
 it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
 
-- **Only once down.** A body whose middle rises or falls faster than 25 units a second falls as
-  the original's does, bit for bit; the soft stops and the pull work from 0.15 s after it last
-  did. With both at work in the fall, eight people a grenade killed took 0.9 s to go down, not
-  0.65 (films of 2026-12-24).
+- **Only once down.** A body's first fall is the original's, bit for bit, until its middle went
+  up or down slower than 25 units a second for 0.15 s; from then on the soft stops and the pull
+  work, also when it is shoved or dragged up and down again. Somebody thrown hard enough to be
+  scattered has them from the start: the flight is as long whatever the joints do, and the swings
+  must not meet the stops at full speed. With both at work in the first fall, eight people a
+  grenade killed took 0.9 s to go down, not 0.65 (films of 2026-12-24).
 - **Soft stops.** The motor that holds a joint's friction (§4) is turned up while the joint
   moves towards a limit: per second 60 at the limit itself, falling with the square of the
   distance to nothing at the edge of the soft part (a share of the range, at most 0.5
