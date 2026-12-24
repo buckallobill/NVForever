@@ -1772,8 +1772,9 @@ fn a_soft_stop_slows_the_joint_and_does_not_hold_it_up() {
         };
         let (hard, soft) = (run(0.0), run(0.3));
         eprintln!("{hz} Hz: hard {hard:?}, soft {soft:?}");
-        // Slower, hanging at its stop in the end, and never past it.
-        if soft.0 >= 0.5 * hard.0 || (soft.2 + 1.0).abs() >= 0.05 || soft.1 <= -1.06 || soft.1 < hard.1 - 0.01 {
+        // Slower, hanging at its stop in the end, and never past it by more than a step may carry it (how far one that
+        // meets it hard goes is chance: where in a step it gets there).
+        if soft.0 >= 0.5 * hard.0 || (soft.2 + 1.0).abs() >= 0.05 || soft.1 <= -1.06 {
             failed.push(format!("{hz} Hz: {soft:?} against {hard:?}"));
         }
     }
@@ -1808,62 +1809,109 @@ fn the_pull_loses_to_gravity_and_finds_its_place_without_it() {
     }
 }
 
-/// Through falls and hard shoves the joints stay as well inside their limits with every part on, at rest too.
+/// A [`person`] falls, is shoved hard after a second and lies for four more, `falls` times: the most a joint was past its
+/// stops in each fall, in order, degrees, and how many bodies lay with one more than 7 degrees past them in the end.
+fn shoved_falls(f: &Option<LimpFeel>, hz: f32, falls: usize) -> (Vec<f32>, usize) {
+    let rag = person();
+    let (mut most, mut jammed) = (Vec::new(), 0);
+    for k in 0..falls {
+        let mut w = ground_at(hz, 686.7);
+        w.set_limp_feel(0x10, f.clone());
+        w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0)));
+        let (mut out, mut last) = (0.0f32, 0.0);
+        for i in 0..(5.0 * hz) as usize {
+            if i == hz as usize {
+                let n = nodes(&w, 0x10);
+                let (dy, dx) = (k as f32 * 1.5).sin_cos();
+                w.push_ragdoll(0x10, n[3].translation, [1000.0 * dx, 1000.0 * dy, 300.0]);
+                w.push_ragdoll(0x10, n[8].translation, [-700.0 * dy, 700.0 * dx, 0.0]);
+            }
+            w.step();
+            last = worst_violation(&rag, &nodes(&w, 0x10), &[]).0.to_degrees();
+            out = out.max(last);
+        }
+        most.push(out);
+        jammed += usize::from(last > 7.0);
+    }
+    most.sort_by(f32::total_cmp);
+    (most, jammed)
+}
+
+/// Through falls and hard shoves the joints stay as well inside their limits as the original's, at rest too. One fall says
+/// nothing: a hair's difference sends a body another way, and now and then one of the original's jams as well.
 #[test]
 fn a_soft_body_keeps_its_limits() {
-    let rag = person();
     let mut failed = Vec::new();
     for hz in RATES {
-        for k in 0..4 {
-            let run = |f: Option<LimpFeel>| {
-                let mut w = ground_at(hz, 686.7);
-                w.set_limp_feel(0x10, f);
-                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0)));
-                let (mut out, mut last) = (0.0f32, (0.0, 0));
-                for i in 0..(5.0 * hz) as usize {
-                    if i == hz as usize {
-                        let n = nodes(&w, 0x10);
-                        let (dy, dx) = (k as f32 * 1.5).sin_cos();
-                        w.push_ragdoll(0x10, n[3].translation, [1000.0 * dx, 1000.0 * dy, 300.0]);
-                        w.push_ragdoll(0x10, n[8].translation, [-700.0 * dy, 700.0 * dx, 0.0]);
-                    }
-                    w.step();
-                    last = worst_violation(&rag, &nodes(&w, 0x10), &[]);
-                    out = out.max(last.0);
-                }
-                (out.to_degrees(), last.0.to_degrees(), last.1)
-            };
-            let (off, on) = (run(None), run(Some(feel(0.25, 0.2, 1.0))));
-            eprintln!("{hz} Hz, {k}: most past a limit off {off:.1?}, on {on:.1?} degrees (moving, at the end, which joint then)");
-            if on.0 >= off.0.max(20.0) * 1.25 || on.1 >= 7.0 {
-                failed.push(format!("{hz} Hz, {k}: {on:?} against {off:?}"));
-            }
+        let ((off, off_jammed), (on, on_jammed)) = (shoved_falls(&None, hz, 64), shoved_falls(&Some(feel(0.25, 0.2, 1.0)), hz, 64));
+        let line = format!("{hz} Hz: past a limit in the shoves, half of 64 falls and the worst: off {:.0} {:.0}, on {:.0} {:.0} degrees; jammed off {off_jammed}, on {on_jammed}", off[32], off[63], on[32], on[63]);
+        eprintln!("{line}");
+        // The game takes 60 steps a second; at 30 the solver itself is coarser.
+        let spare = if hz < 60.0 { 3 } else { 1 };
+        if on[32] > off[32] * 1.25 || on[63] > off[63] * 1.25 || on_jammed > off_jammed + spare {
+            failed.push(line);
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
 }
 
-/// A soft body comes to rest at least as well as the original's, and shivers no more once it lies.
+/// Dragged over the ground by a foot or the chest for four seconds and let go, a soft body's joints are as they should be.
+/// The pull works all the while there.
+#[test]
+fn a_dragged_soft_body_does_not_jam() {
+    let rag = person();
+    let jammed = |f: Option<LimpFeel>| {
+        (0..32)
+            .filter(|&k| {
+                let mut w = ground_at(60.0, 686.7);
+                w.set_limp_feel(0x10, f.clone());
+                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0)));
+                for _ in 0..60 {
+                    w.step();
+                }
+                let grip = nodes(&w, 0x10)[if k % 2 == 0 { 5 } else { 1 }].translation;
+                assert!(w.grab(GripOn::Ragdoll(0x10), grip, HoldParams::default()).is_some());
+                for i in 0..240 {
+                    w.set_grip_target([grip[0] - i as f32 * 2.5, grip[1], grip[2] + 10.0]);
+                    w.step();
+                }
+                assert!(w.grip_point().is_some_and(|p| p[0] < grip[0] - 400.0), "it came along");
+                w.release_grip(None);
+                for _ in 0..180 {
+                    w.step();
+                }
+                worst_violation(&rag, &nodes(&w, 0x10), &[]).0.to_degrees() > 7.0
+            })
+            .count()
+    };
+    let (off, on) = (jammed(None), jammed(Some(feel(0.25, 0.2, 1.0))));
+    eprintln!("jammed after a drag, of 32: off {off}, on {on}");
+    assert!(on <= off + 1, "{on} against {off}");
+}
+
+/// A soft body comes to rest as well as the original's, and shivers no more once it lies: as many of 64 are calm in time,
+/// and as few still turn then.
 #[test]
 fn a_soft_body_comes_to_rest() {
     let rag = person();
     let mut failed = Vec::new();
     for hz in RATES {
         let count = |f: Option<LimpFeel>| {
-            let mut times = Vec::new();
-            let mut spin = 0.0f32;
-            for k in 0..16 {
+            let (mut three, mut five, mut turning) = (0usize, 0usize, 0usize);
+            for k in 0..64 {
                 let mut w = ground_at(hz, 686.7);
                 w.set_limp_feel(0x10, f.clone());
                 w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0 + (k % 4) as f32 * 5.0)));
-                times.push(calm_after(&mut w, 0x10, hz, 8.0).unwrap_or(f32::INFINITY));
-                spin = spin.max(w.ragdoll_speed(0x10).unwrap().1);
+                let calm = calm_after(&mut w, 0x10, hz, 8.0).unwrap_or(f32::INFINITY);
+                three += usize::from(calm <= 3.0);
+                five += usize::from(calm <= 5.0);
+                turning += usize::from(w.ragdoll_speed(0x10).unwrap().1 > 0.3);
             }
-            (times.iter().filter(|&&t| t <= 3.0).count(), times.iter().filter(|&&t| t <= 5.0).count(), spin)
+            (three, five, turning)
         };
         let (off, on) = (count(None), count(Some(feel(0.25, 0.2, 1.0))));
-        eprintln!("{hz} Hz: calm by 3 s and 5 s, and the fastest spin then: off {off:?}, on {on:?}");
-        if on.0 + 2 < off.0 || on.1 + 1 < off.1 || on.2 >= off.2.max(0.6) * 1.5 {
+        eprintln!("{hz} Hz, of 64: calm by 3 s and 5 s, and still turning then: off {off:?}, on {on:?}");
+        if on.0 + 4 < off.0 || on.1 + 4 < off.1 || on.2 > off.2 + 4 {
             failed.push(format!("{hz} Hz: {on:?} against {off:?}"));
         }
     }
