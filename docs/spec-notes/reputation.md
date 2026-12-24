@@ -45,7 +45,7 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   | NVLegionaryAlexus (0x001300EE) | that, CaesarsLegionTechMineFaction and CaesarsLegionNelsonFaction | 90 |
 
   It comes 2.0 s after the kill, not with it, in the first reading in which the witness
-  fights. Ours adds it once per reputation. (In the 30 run the witness was a Fort veteran
+  fights; ours comes with the kill. (In the 30 run the witness was a Fort veteran
   whose OnStartCombat script moves a Legion quest on, and a later stage of another sets the
   infamy to 9999: no witness for such a check. The 30 was read before that.)
 - **Who has to see a kill** [observed: the same jobs, `p52i4_raider_two_9672`,
@@ -53,7 +53,7 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   count. With `GetDetected player` 1 for the victim and nobody else near, the infamy was
   still 0 after 44 s; the same three times with a second Legion member near who did not
   detect the player at the kill, though they fought 2.4 s and saw the player 3.8 to 4.7 s later. It
-  was a murder all the same (IsPCAMurderer 1). Ours counts the victim. The witness was of
+  was a murder all the same (IsPCAMurderer 1). The witness was of
   the Legion each time: whether a stranger's eyes count is not checked.
 - The GECK wiki's Reputation page says nothing on infamy for thefts
   or kills.
@@ -64,11 +64,15 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 
 ## 3. What NVForever does
 
-- **Crimes** [hypothesis but for the 30, §2; there the original differs in two points, the
-  factions and the victim as a witness]: a theft someone saw adds 2 infamy, and any kill
-  of an actor while someone (the victim too) sees the player adds 30, to every
-  reputation the victim counts towards (its factions' WMI1), each up to its scale
-  (`fnv_game::functions::crime_infamy`, `Note::Infamy`). Self-defence counts: the
+- **Crimes**: any kill of an actor while someone other than the victim sees the player adds
+  30 infamy for each of its factions that names a reputation (WMI1), so 60 with one that
+  two of them name [observed: §2; #9873]. Whoever sees it counts, of the victim's factions
+  or not, save the player's teammates and those that ignore crime (`Game::crime_witnesses`)
+  [hypothesis: §2, not checked]. A theft someone saw adds 2 to every reputation the owner
+  counts towards, once however many of its factions name it [hypothesis: thefts were not
+  measured]. Each goes up to the reputation's scale (`fnv_game::functions::crime_infamy`,
+  `Note::Infamy`, one with the whole change for each reputation). Self-defence counts
+  [hypothesis: observer check 9672-infamy-for-thefts-and-kills]: the
   owner's box for infamy level 3 came from killing Powder Gangers. Opening an owned lock,
   trespass and assault change no reputation.
 - **Who counts towards what** [design: `functions/reputation.rs` `reputations_of`]: a
@@ -77,7 +81,7 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   creature name its base form (XOWN), which has no run-time changes: the factions of its
   record, or of its template's with Use Factions, at rank 0 or above. So a script taking a
   placed Chet out of his faction does not change what stealing Chet's goods counts
-  towards. Each reputation counts once, however many of the factions name it.
+  towards. Each reputation comes with how many of the factions name it, for a kill.
 - **The box** [observed: the screenshots]: when a reputation's title changes the game's
   message box opens (it stops the game as message boxes do, queued with the others),
   titled with the reputation's name; the text is the new title, then its description

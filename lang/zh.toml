@@ -5,6 +5,12 @@
 name = "简体中文"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Enter：保存   Esc：取消"
+"Esc: Cancel" = "Esc：取消"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "左/右：调整   Enter：确认   Esc：取消"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "左/右：调整   Enter：确认   R：默认   Esc：取消"
+"Mod Configuration ({count})" = "模组配置（{count}）"
+"Press a control..." = "请按下一个按键……"
 "Restart required" = "需要重启"
 "Virtualize long menu lists" = "虚拟化长菜单列表"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "开启：长列表仅创建可见行及附近的行。读取列表行的模组可能无法正常工作。关闭：所有行均可用。"

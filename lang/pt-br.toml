@@ -6,6 +6,12 @@
 name = "Português (Brasil)"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Enter: Salvar   Esc: Cancelar"
+"Esc: Cancel" = "Esc: Cancelar"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Esquerda/Direita: Ajustar   Enter: Aceitar   Esc: Cancelar"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Esquerda/Direita: Ajustar   Enter: Aceitar   R: Padrão   Esc: Cancelar"
+"Mod Configuration ({count})" = "Configuração de mods ({count})"
+"Press a control..." = "Pressione um controle..."
 "Restart required" = "Reinicialização necessária"
 "Virtualize long menu lists" = "Virtualizar listas longas de menu"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Ligado: cria só as linhas visíveis e as próximas em listas longas. Mods que leem linhas de lista podem quebrar. Desligado: mantém todas as linhas disponíveis."

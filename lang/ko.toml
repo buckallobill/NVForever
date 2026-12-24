@@ -5,10 +5,16 @@
 name = "한국어"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Enter: 저장   Esc: 취소"
+"Esc: Cancel" = "Esc: 취소"
 "Import original game save" = "원작 세이브 가져오기"
 "Browse for save file..." = "세이브 파일 찾아보기..."
 "Fallout: New Vegas Save" = "Fallout New Vegas 세이브"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "좌/우: 조정   Enter: 적용   Esc: 취소"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "좌/우: 조정   Enter: 적용   R: 기본값   Esc: 취소"
 "Looking for original saves…" = "원작 세이브 찾는 중…"
+"Mod Configuration ({count})" = "모드 설정 ({count})"
+"Press a control..." = "조작 키를 누르세요..."
 "Restart required" = "재시작 필요"
 "Waiting for file selection…" = "파일 선택 대기 중…"
 "Importing save…" = "세이브 가져오는 중…"

@@ -828,6 +828,11 @@ impl MenuTiles<'_, '_> {
     }
 }
 
+/// System set containing [`write`] so downstream UI systems (such as `mods_native::sync_native_mcm`)
+/// can order strictly after tile availability checks without exposing private `SystemParam` types [design].
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+pub(crate) struct TilesWriteSet;
+
 #[allow(clippy::too_many_arguments)]
 fn write(
     mut script: ResMut<ScriptState>,
@@ -841,6 +846,8 @@ fn write(
     mut menu_tiles: MenuTiles,
     mut mods_entry: ResMut<crate::pause::ModsEntry>,
     mut start_names: Local<mods::KeptNames>,
+    native_cfg: Option<Res<crate::pause::mods_native::NativeMcmConfig>>,
+    mut legacy_mods_avail: Option<ResMut<crate::pause::mods_native::LegacyModsAvailable>>,
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
     let before = counts_on().then(|| rt.game.ui_tree.trait_write_counts());
@@ -859,11 +866,20 @@ fn write(
     }
     let menus_span = info_span!("tiles::write::menus").entered();
     // T11: the pause column's Mods entry, while a mod's tiles are in the start menu.
+    // When opt-in Native MCM is enabled, record legacy availability in LegacyModsAvailable
+    // and let mods_native::sync_native_mcm own ModsEntry authoritatively [design].
     let ui_files = rt.game.ui_files.as_deref().map(|f| f as &dyn fnv_ui::Source);
-    let mods_now = crate::pause::ModsEntry(mods::available(*menus, &rt.game.ui_tree, ui_files, &mut start_names));
-    if *mods_entry != mods_now {
-        info!("tiles: {}", if mods_now.0 { "a mod's tiles in StartMenu: the pause menu has a Mods entry" } else { "no Mods entry in the pause menu" });
-        *mods_entry = mods_now;
+    let legacy_now = !rt.game.cfg.native_mcm
+        && mods::available(*menus, &rt.game.ui_tree, ui_files, &mut start_names);
+    if let Some(avail) = legacy_mods_avail.as_deref_mut() {
+        avail.0 = legacy_now;
+    }
+    if !native_cfg.as_deref().is_some_and(|c| c.enabled) {
+        let mods_now = crate::pause::ModsEntry(legacy_now);
+        if *mods_entry != mods_now {
+            info!("tiles: {}", if mods_now.0 { "a mod's tiles in StartMenu: the pause menu has a Mods entry" } else { "no Mods entry in the pause menu" });
+            *mods_entry = mods_now;
+        }
     }
     menu_tiles.write(&mut rt.game, *menus, &mut fonts, hud.sim.world.calendar().ok());
     drop(menus_span);
@@ -1225,7 +1241,7 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
             .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
-            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
+            .add_systems(Update, write.in_set(TilesWriteSet).after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))

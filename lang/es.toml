@@ -6,6 +6,12 @@
 name = "Español"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Intro: Guardar   Esc: Cancelar"
+"Esc: Cancel" = "Esc: Cancelar"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Izquierda/Derecha: Ajustar   Intro: Aceptar   Esc: Cancelar"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Izquierda/Derecha: Ajustar   Intro: Aceptar   R: Predeterminado   Esc: Cancelar"
+"Mod Configuration ({count})" = "Configuración de mods ({count})"
+"Press a control..." = "Pulsa un control..."
 "Restart required" = "Reinicio requerido"
 "Virtualize long menu lists" = "Virtualizar listas largas de menús"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Sí: las listas largas solo crean las filas visibles y cercanas. Los mods que leen filas pueden fallar. No: todas las filas siguen disponibles."

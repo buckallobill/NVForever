@@ -424,9 +424,8 @@ impl ScriptState {
     }
 
     /// Construct a fresh [`Runtime`] inheriting the host flags recorded on `ScriptState`
-    /// (including `separate_player_models` so `restore_save`, `Moment::Restart`,
-    /// `files_wait` (#7900), and `Moment::Load` see separate 1st/3rd-person player trees
-    /// from the first frame) [design].
+    /// with opt-in Native MCM disabled (default) [design].
+    #[cfg(test)]
     pub(crate) fn init_runtime(
         &self,
         data: &'static GameData,
@@ -435,7 +434,21 @@ impl ScriptState {
         tweaks: Option<&fnv_game::tweaks::Tweaks>,
         fast_silent: bool,
     ) -> Runtime {
-        let mut rt = Runtime::new(data, sim, self.new_game, packages, tweaks);
+        self.init_runtime_with_native_mcm(data, sim, packages, tweaks, fast_silent, false)
+    }
+
+    /// Construct a fresh [`Runtime`] propagating the single authoritative opt-in
+    /// `native_mcm` gate into [`GameConfig::native_mcm`] before `Game::new` [design].
+    pub(crate) fn init_runtime_with_native_mcm(
+        &self,
+        data: &'static GameData,
+        sim: &mut SimState,
+        packages: bool,
+        tweaks: Option<&fnv_game::tweaks::Tweaks>,
+        fast_silent: bool,
+        native_mcm: bool,
+    ) -> Runtime {
+        let mut rt = Runtime::new_with_native_mcm(data, sim, self.new_game, packages, tweaks, native_mcm);
         if self.separate_player_models {
             rt.game.scene.use_separate_player_models();
         }
@@ -447,9 +460,19 @@ impl ScriptState {
     }
 }
 
+/// Monotonic runtime instance counter so UI services can detect runtime replacement
+/// across new-game and load transitions [design].
+static NEXT_RUNTIME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_runtime_id() -> u64 {
+    NEXT_RUNTIME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The running game and what the engine side remembers between frames.
 pub struct Runtime {
     pub game: Game<'static>,
+    /// Monotonic identifier unique to this `Runtime` instance [design].
+    pub(crate) runtime_id: u64,
     pub(crate) codemods: Option<Box<crate::codemods::Session>>,
     /// The cell last handed to `Game::player_entered`.
     player_cell: Option<FormId>,
@@ -1074,6 +1097,7 @@ fn inventory_sources(_data: &GameData, sim: &SimState, game: &Game<'_>) -> std::
 }
 
 impl Runtime {
+    #[allow(dead_code)]
     fn new(
         data: &'static GameData,
         sim: &mut SimState,
@@ -1081,11 +1105,22 @@ impl Runtime {
         packages: bool,
         tweaks: Option<&fnv_game::tweaks::Tweaks>,
     ) -> Runtime {
+        Self::new_with_native_mcm(data, sim, new_game, packages, tweaks, false)
+    }
+
+    fn new_with_native_mcm(
+        data: &'static GameData,
+        sim: &mut SimState,
+        new_game: bool,
+        packages: bool,
+        tweaks: Option<&fnv_game::tweaks::Tweaks>,
+        native_mcm: bool,
+    ) -> Runtime {
         // Message boxes are menus until the player closes them (the default,
         // `GameConfig::modal_message_boxes`). With actors living by their packages, the
         // packages' scripts and idles run from the first frame (the residents ask for the
         // same interval when they start).
-        let cfg = GameConfig { frame_seconds: 1.0 / 60.0, package_interval: packages.then_some(PACKAGE_INTERVAL), resolve_scripted_dismemberment: true, ..GameConfig::default() };
+        let cfg = GameConfig { frame_seconds: 1.0 / 60.0, package_interval: packages.then_some(PACKAGE_INTERVAL), resolve_scripted_dismemberment: true, native_mcm, ..GameConfig::default() };
         let mut game = fnv_extender::new_game(data, World::new(sim.forms, sim.refs, sim.world.config()), cfg);
         if let Some(tweaks) = tweaks {
             game.bind_stewie_stat_settings(tweaks);
@@ -1097,6 +1132,7 @@ impl Runtime {
         let children = enable_children_index(sim.refs);
         let mut rt = Runtime {
             game,
+            runtime_id: next_runtime_id(),
             codemods: None,
             player_cell: None,
             inventory: InvView::default(),
@@ -2971,6 +3007,7 @@ type ScreenAndMenus<'w, 's> = (
     Option<Res<'w, crate::main_menu::MainMenuStart>>,
     Option<Res<'w, crate::voice::VoiceSettings>>,
     Option<ResMut<'w, ActiveMenu>>,
+    Option<Res<'w, crate::pause::mods_native::NativeMcmConfig>>,
 );
 
 /// Whether the runtime waits, its data ready or not: held, or with the main menu still to
@@ -3442,7 +3479,7 @@ pub(crate) fn run_scripts(
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat)): HoldAndPlayer,
-    (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
+    (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, native_mcm_cfg): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
@@ -3473,7 +3510,14 @@ pub(crate) fn run_scripts(
             Some(Ok((data, secs))) => {
                 st.loader = None;
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
-                let mut rt = st.init_runtime(data, &mut sim, play.0.packages, tweaks, voice.is_some_and(|settings| settings.fast_silent));
+                let mut rt = st.init_runtime_with_native_mcm(
+                    data,
+                    &mut sim,
+                    play.0.packages,
+                    tweaks,
+                    voice.is_some_and(|settings| settings.fast_silent),
+                    native_mcm_cfg.as_deref().is_some_and(|c| c.enabled),
+                );
                 // Before any script runs, so the restart's and the load's questions count.
                 if crate::mod_log::on() {
                     crate::mod_log::keep_questions(&mut rt.game);
@@ -4573,6 +4617,7 @@ impl ScriptState {
         let game = fnv_extender::new_game(data, World::new(forms, refs, fnv_sim::SimConfig::default()), GameConfig::default());
         let rt = Runtime {
             game,
+            runtime_id: next_runtime_id(),
             codemods: None,
             player_cell: None,
             inventory: InvView::default(),

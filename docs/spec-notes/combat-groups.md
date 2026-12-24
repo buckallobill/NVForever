@@ -18,6 +18,66 @@ town's side.
 - **The original** [observed: §3.5]: in the Goodsprings gunfight an actor's combat allies
   stood a median 1,044 units from it, 4,864 at the 95th percentile and up to 9,026
   (19,752 pairs).
+- **How far one fighter's alarm reaches, outdoors** (#8021) [observed: capture jobs
+  `p53A_alarm_reach_8021` and `p53B_alarm_pinned_8021`, 2026-12-24, save nvfairport, daylight,
+  flat open ground, the player sneaking; one Powder Ganger (0x0016BA69) begins to fight the
+  player from 450 units, one comrade of the same base stands alone, turned away, at the distance
+  given; 25 s each; in the second job the comrade moves at 5 % of its speed]:
+
+  | Distance from the fighter | Joined |
+  |---|---|
+  | 2,000 to 3,000 | all 10 trials, 1.7 to 3.3 s after the fight began |
+  | 3,200 to 3,600 | 4 of 9: at 2.5, 2.5, 8.2 and 16.3 s |
+  | 4,000 | none of 2; two more, free to walk, joined at 9.7 and 19.0 s, by then 3,284 and 3,335 units away |
+  | 5,000 to 9,000 | none of 8 (one of 5,000 watched for 60 s; two of 5,000, free to walk, were 3,280 and 3,368 units away when the 25 s ended) |
+
+  - They joined in Combat, the player their target, before they detected the player (in the
+    trials nearer than 2,000 units and one at 2,000, left out of the table, they detected the
+    player first). With no fighter there, a comrade at 2,000 and at 3,000 units stayed out for
+    26 s.
+  - The distance counts from the fighter, not from the player: one 4,000 units from the fighter
+    and 3,550 from the player stayed out, one 3,600 from the fighter and 4,050 from the player
+    joined.
+  - So a comrade within 3,000 units always joins, and from about 3,700 none was seen to. Why
+    it is not sure in between was not found; no game setting is known for it. The Goodsprings
+    allies farther apart than that can have been called by others between them [hypothesis].
+- **Indoors it reaches about half as far** (#8021) [observed: capture jobs
+  `p53C_indoors_8021_9443` and `p53D_indoor_reach_8021`, 2026-12-24, the Searchlight gold mine
+  (0x001555FE), the fighter 130 to 295 units from the sneaking player, one comrade alone, slowed
+  to 5 %, 20 to 25 s each; trials in which the fighter never found the player left out]:
+
+  | Distance from the fighter | Joined, not having detected the player |
+  |---|---|
+  | 988 | not in 20 s (one trial); in the runs of §5 both comrades at about this distance joined, at 2.4 to 7.0 s |
+  | 1,370 to 1,390 | all 3: at 1.5, 6.6 and 17.8 s |
+  | 1,640 | the one trial, at 8.0 s |
+  | 1,750 to 2,020 | none of 5 |
+  | 2,100 to 4,110 | none of 4 |
+
+  - So none was seen to join from farther than about 1,640 units, against about 3,560 outdoors.
+    Two trials at the same distance differ by 11 s: the time is as uneven as between 3,200 and
+    3,600 outdoors. That the reach is halved indoors as the detection distance is
+    (`fSneakExteriorDistanceMult`) is a [hypothesis].
+- **A bare-handed player's attacker calls its comrades all the same** (#8021) [observed: capture
+  job `p53G_unarmed_open_8021`, 2026-12-24, save nvfairport, open ground, the player sneaking, the
+  fighter at 450 units, one comrade 2,500 units from it, slowed to 5 %, 15 s each]:
+
+  | Player | Joined, not having detected the player |
+  |---|---|
+  | no weapon at all, the save's outfit and other items kept | 3 of 3, at 1.5, 1.5 and 2.8 s |
+  | the .22 pistol, otherwise the same | 3 of 3, at 2.0, 1.5 and 2.0 s |
+  | then the whole inventory emptied: bare hands / the pistol given back | 0 of 3 / 0 of 3 |
+  | then the outfit put on again, with the pistol | 0 of 2 |
+
+  - So the weapon makes no difference here: a player without one is not too weak to be worth
+    a call.
+  - Why nobody was called after `RemoveAllItems` is not known, and dressing again did not undo
+    it. An earlier run (`p53F_unarmed_alarm_8021`, comrades behind the goods wagon) emptied the
+    inventory before every trial and saw the same: none joined in 6, with the pistol, bare hands
+    or an anti-materiel rifle. The trials after the emptying were also the last of their run, so the order
+    is not ruled out; `p53A` and `p53B` had 16 and more in a row with no such change.
+  - Behind the wagon, with outfit and pistol, both joined in one trial (1.4 and 1.6 s) and
+    neither in the other (21 s): as uneven as in §5.
 - **NVForever** [design]: an actor that starts fighting or notices a hostile alarms
   comrades within `ALARM_RADIUS`, **9,216 units** (the farthest observed pair rounded up
   to a quarter cell; 2,048 until playtest list 5 item 31, 4,096 until #972).
@@ -176,7 +236,21 @@ killed Gibson's dogs.
     after a kill: with the first one dead it was *hidden* until one detected the player.
   - The delay is not one number: 2.2 s in one run, more than 5.9 s in another of the same
     set-up. What it depends on was not found.
-  - A standing player in the open gets no delay. Not tried: the same indoors.
+  - A standing player in the open gets no delay.
+- **The original, indoors** [observed: capture job `p53C_indoors_8021_9443`, 2026-12-24, the
+  Searchlight gold mine (0x001555FE), the first about 295 units from the player, the other two
+  1,122 (B) and 881 (C) units from the player; B had no line to them, C had one at the start but,
+  with the player sneaking, had not detected them; one run each]:
+
+  | Run | The first one | The other two |
+  |---|---|---|
+  | player sneaking | left alive | in combat with the player, B at 2.7 s and C at 7.0 s, without detecting the player |
+  | player sneaking | dead at 1.4 s | did not join, and did not attack in 47 s |
+  | player sneaking | dead at 6.3 s | both joined at 2.4 s, undetected, and fought on after the death |
+  | player standing | dead at 0.8 s | C had come to detect the player and fought at once (0.0 s); B, detecting the player at 0.8 s, joined at 3.1 s |
+
+  The same rule as outdoors, then: they join the fight without having detected the
+  player, B without a line to them too, after about 2 s or more, and stay out when the first is dead by then.
 - **NVForever** (`fnv_game::joining`) [design, the simplest rule that fits those runs]: a
   hostile in Normal that perceives a sneaking player while a comrade's fight with that
   player is younger than `JOIN_DELAY`, 1.5 s, waits: no search, no fight. So does one that

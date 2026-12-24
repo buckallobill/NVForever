@@ -4,9 +4,10 @@ Priority: P2
 Needs: a save in Goodsprings with the reputation at 0, unattended; a fresh load for each run
 Spec: #9672, [reputation.md](../../spec-notes/reputation.md) §2 and §3
 
-NVForever adds 2 infamy for a theft and 30 for a kill, with every reputation the victim's
-factions name, when anyone (the victim too) detects the player at that moment, self-defence
-included; nothing else gives infamy. The 30 for a kill is [observed] once
+NVForever adds 2 infamy for a theft, with every reputation the owner's factions name, and 30
+for a kill, once for each of the victim's factions that names one (#9873), when anyone (for a
+kill, anyone but the victim) detects the player at that moment, self-defence included; nothing
+else gives infamy. The 30 for a kill is [observed] once
 ([disguises.md](../../spec-notes/disguises.md), NCR); a murder at Cottonwood Cove gave 60
 ([observer-checks.md](../observer-checks.md), 203). The rest is [hypothesis].
 
@@ -25,8 +26,7 @@ included; nothing else gives infamy. The 30 for a kill is [observed] once
    faction that names RepNVCaesarsLegion, and one with two. NVCCAureliusREF has two
    (VCaesarsLegionFaction and VCaesarsLegionCCoveFaction) [observed: FalloutNV.esm]; the victim
    that gave 60 was NVCCLegionary4REF, whose factions are still to be read. `GetReputation RepNVCaesarsLegion 0` before and after each. Is the
-   second twice the first? [hypothesis: the amount is added once for every such faction; ours adds it once per
-   reputation]. Name the victims and their factions.
+   second twice the first? [hypothesis: the amount is added once for every such faction]. Name the victims and their factions.
 
 Report the change for each. Observer check
 6091-companions-scripted-fights-and-console-reputation, step 4, asks the same of hostile Powder

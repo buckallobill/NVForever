@@ -1095,10 +1095,10 @@ impl Game<'_> {
         if let Some(why) = verdict {
             self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
-        // Any kill of a reputation's people while someone (the victim too) sees the
-        // player, fighting or not [hypothesis: reputation.md §2, observer check
-        // 9672-infamy-for-thefts-and-kills].
-        let seen = !self.crime_witnesses().is_empty();
+        // Any kill of a reputation's people while someone other than the victim sees the
+        // player [observed: reputation.md §2, #9873], whoever that is and fighting or not
+        // [hypothesis: observer check 9672-infamy-for-thefts-and-kills].
+        let seen = self.crime_witnesses().iter().any(|&w| w != victim);
         self.crime_infamy(Kind::Murder, victim, seen);
         if !murder {
             return change;

@@ -219,6 +219,12 @@ crashed ran alone]. Code: `crates/fnv-extender/src/nvse_unlisted2.rs`.
 - **SetAnimInterpPriority, CopyAnimPriorities, RemoveAnimTextKey, QueueNextAnim,
   SetAnimAdditiveInterpsWeightMult**: 0, and no getter showed a change (`knv2.setprio` then
   `prio.after` -1; `queue` then `queued.after` 0). NVForever answers 0.
+  SetAnimAdditiveInterpsWeightMult takes four numbers and an optional fifth [observed: the
+  compile-shape run, §1]. That run used only zeros, so it does not tell an int from a float,
+  and no page documents the command. The Additive Hit Reactions mod passes `0.1` to it
+  [observed: a player's log, #9504], so at least one parameter takes a fraction; which one
+  is not known. NVForever types all five as floats, which refuses none of them
+  [hypothesis: the original compiles the mod's call].
 - **SetAnimCycleType, SetAnimDestFrame** `path n [n]`: 1 for an existing `.kf` file of the
   game and 0 for a missing `.kf` file [observed: knv2.cycletype, destframe; Fallout: New
   Vegas 1.4.0.525 + xNVSE 6.4.9 + kNVSE 37, 2026-11-23, `GSDocMitchellHouse`

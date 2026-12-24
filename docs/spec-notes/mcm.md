@@ -7,8 +7,8 @@ the window and run it. A mod that wants a page talks to MCM only through traits 
 his guide for mod authors. By default, NVForever still runs MCM's files and scripts
 (menu-xml.md §10) and gives them, and the mods' scripts, what the original engine and
 extender give. Following the maintainer decision on #8811 (2026-12-20), an opt-in **Native
-MCM** (`GameConfig::native_mcm`, off by default, #8809) is planned; when the real MCM is
-installed:
+MCM** (`[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM`, `GameConfig::native_mcm`, off by default,
+#8809) is available; when the real MCM is installed:
 
 - With Native MCM **off** (default): completely unchanged — MCM's own XML
   (`menus\prefabs\MCM\*.xml`), `The Mod Configuration Menu.esp` quests, and MCM Extender
@@ -21,7 +21,7 @@ installed:
   scripts (preserving the real plugin's FormIDs for existing saves). Two windows never draw
   at once: the external MCM window is unloaded and the hidden virtual tile tree is not
   drawn; it acts strictly as a headless trait-handshake surface for legacy mod scripts
-  while a later PR in the #8809 series wires the native Bevy Mods UI.
+  driven by the native Bevy Mods UI (`nvf_play::pause::mods_native`, #8827).
 
 This note lists what the guide asks of a menu, item by item, and
 says where NVForever stands on each.
@@ -222,15 +222,14 @@ clicks headless.
 
 ## 7. Opt-in Native MCM mode [design]
 
-Following the maintainer decision on #8811 (2026-12-20), NVForever plans an opt-in **Native
+Following the maintainer decision on #8811 (2026-12-20), NVForever provides an opt-in **Native
 MCM** (#8809). NVForever's default behavior remains running MCM's own files and scripts
 through `StartMenu` (`tiles::mods`) unchanged.
 
-PR 1/4 (#8811) introduces `GameConfig::native_mcm` (`false` by default) in
-`crates/fnv-game`, exercised by unit and integration tests. It does **not** add any
-`engine/` switch or Bevy UI: the user-facing `[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM`
-opt-in switch and native Bevy Mods UI are added in a later PR of the #8809 series (PR 4/4)
-[design].
+PR 1/4 (#8811) introduced `GameConfig::native_mcm` (`false` by default) in
+`crates/fnv-game`, exercised by unit and integration tests. PR 4/4 (#8827) adds the
+user-facing `[UI] NativeMCM` / `NVF_PLAY_NATIVE_MCM` opt-in switch and native Bevy Mods UI
+(`engine/nvf-play/src/pause/mods_native.rs`) [design].
 
 When Native MCM is **off** (the default), unmodded vanilla sessions and modded sessions
 with external MCM files are unchanged: `GetModIndex`, `IsModLoaded`, `BuildRef`, global
@@ -307,4 +306,10 @@ without running external `.gek` scripts. No extender DLL or source code was cons
   `iniPath` fails closed rather than falling back to `saveFile`); conservative `dll`/`nvse`
   requirement resolution against NVForever's actual supported extender list and xNVSE
   `6.4.9` version (unknown DLLs or newer NVSE versions return `false`); in-memory `IniCache`
-  to avoid per-frame INI disk re-reads.
+  to avoid per-frame INI disk re-reads; all mod INI writes routed to NVForever's own home
+  (`<home>/mods/Config`, matching `EngineHome::mods` and guarded by
+  `fnv_install::guard_write`, never `<game>/Data/Config`, per
+  `docs/design/install-layout.md`) with read-only fallback to `Data/Config` when no home
+  override exists yet (`mcm_json::read_option_value_cached_with_fallback`); home writes are
+  suppressed during benchmarks (#5421) and unattended runs without `NVFOREVER_HOME`,
+  matching `script.rs`.

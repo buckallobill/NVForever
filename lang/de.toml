@@ -6,6 +6,12 @@
 name = "Deutsch"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Eingabe: Speichern   Esc: Abbrechen"
+"Esc: Cancel" = "Esc: Abbrechen"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Links/Rechts: Anpassen   Eingabe: Übernehmen   Esc: Abbrechen"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Links/Rechts: Anpassen   Eingabe: Übernehmen   R: Standard   Esc: Abbrechen"
+"Mod Configuration ({count})" = "Mod-Konfiguration ({count})"
+"Press a control..." = "Steuerungstaste drücken..."
 "Restart required" = "Neustart erforderlich"
 "Virtualize long menu lists" = "Lange Menülisten virtualisieren"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "An: Lange Listen bauen nur sichtbare und benachbarte Zeilen auf. Mods, die Listenzeilen lesen, können fehlschlagen. Aus: Alle Zeilen bleiben verfügbar."

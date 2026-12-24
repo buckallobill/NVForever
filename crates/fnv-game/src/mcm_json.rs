@@ -102,6 +102,8 @@ pub struct McmJsonVar {
     pub num_var: Option<String>,
     /// Default numeric value.
     pub default: f64,
+    /// True when the JSON entry explicitly provided a finite `"default"` value.
+    pub has_default: bool,
 }
 
 /// Optional change callback (`call`) invoked after a setting is modified [hypothesis].
@@ -125,6 +127,16 @@ pub struct McmJsonOption {
     pub strings: Vec<String>,
     pub vars: Vec<McmJsonVar>,
     pub call: Option<McmJsonCall>,
+}
+
+impl McmJsonOption {
+    /// Explicit finite numeric default declared on the option's primary variable binding, if any.
+    pub fn explicit_default(&self) -> Option<f64> {
+        self.vars
+            .first()
+            .filter(|v| v.has_default && v.default.is_finite())
+            .map(|v| v.default)
+    }
 }
 
 /// One submenu (`submenus.<id>`) in a `Data/MCM/*.json` file [hypothesis].
@@ -360,6 +372,9 @@ pub fn parse_mcm_json(json_text: &str, translations: &BTreeMap<String, String>) 
                                 ui_trait: json_str(vo.get("uiTrait")),
                                 num_var: json_str(vo.get("numVar")),
                                 default: json_f64(vo.get("default"), 0.0),
+                                has_default: vo
+                                    .get("default")
+                                    .is_some_and(|v| json_f64_raw(Some(v), f64::NAN).is_finite()),
                             });
                         }
                     }
@@ -790,9 +805,28 @@ pub fn read_ini_f64(path: &Path, section_key: &str) -> Option<f64> {
 /// [`std::io::ErrorKind::NotFound`] is treated as a new empty file; all other read errors
 /// are returned without modifying `path` [design].
 pub fn write_ini_f64(path: &Path, section_key: &str, value: f64, decimals: u8) -> std::io::Result<()> {
+    let game_root = crate::mod_files::data_dir().and_then(|d| d.parent().map(Path::to_path_buf));
+    write_ini_f64_checked(path, section_key, value, decimals, game_root.as_deref())
+}
+
+/// Write or update a numeric INI setting, refusing writes inside `game_root` (in addition to
+/// any remembered game install or original user folder) via [`fnv_install::guard_write`] so
+/// `..` segments and Windows case differences are checked consistently [design].
+pub(crate) fn write_ini_f64_checked(
+    path: &Path,
+    section_key: &str,
+    value: f64,
+    decimals: u8,
+    game_root: Option<&Path>,
+) -> std::io::Result<()> {
     let Some((section, key)) = section_key.split_once(':') else {
         return Ok(());
     };
+    let synthetic_game = game_root.map(|r| fnv_install::GameInstall {
+        root: r.to_path_buf(),
+        data: r.join("Data"),
+    });
+    fnv_install::guard_write(path, synthetic_game.as_ref()).map_err(std::io::Error::other)?;
     let section = section.trim();
     let key = key.trim();
     let formatted = if decimals == 0 && (value - value.round()).abs() < 1e-6 {
@@ -911,7 +945,9 @@ pub fn write_ini_f64(path: &Path, section_key: &str, value: f64, decimals: u8) -
     for line in lines {
         out.extend_from_slice(&line);
     }
-    std::fs::write(path, out)
+    std::fs::write(path, out)?;
+    crate::mod_files::files_changed();
+    Ok(())
 }
 
 /// Read the current value of an MCM Extender JSON option from its primary variable binding.
@@ -934,6 +970,20 @@ pub fn read_option_value_cached(
     config_dir: Option<&Path>,
     cache: &mut IniCache,
 ) -> f64 {
+    read_option_value_cached_with_fallback(g, save_file, opt, config_dir, None, cache)
+}
+
+/// Read the current value of an MCM Extender JSON option, checking NVForever's writable
+/// `config_dir` first and falling back read-only to `fallback_config_dir` (e.g. the game's
+/// `Data/Config`) when no override exists yet [design: `docs/design/install-layout.md`].
+pub fn read_option_value_cached_with_fallback(
+    g: &Game<'_>,
+    save_file: Option<&str>,
+    opt: &McmJsonOption,
+    config_dir: Option<&Path>,
+    fallback_config_dir: Option<&Path>,
+    cache: &mut IniCache,
+) -> f64 {
     let Some(var) = opt.vars.first() else {
         return 0.0;
     };
@@ -954,10 +1004,12 @@ pub fn read_option_value_cached(
             }
         }
     }
-    if let (Some(dir), Some(ini_key)) = (config_dir, &var.config_ini) {
-        if let Some(path) = ini_target_path(dir, save_file, var) {
-            if let Some(v) = cache.read_f64(&path, ini_key) {
-                return v;
+    if let Some(ini_key) = &var.config_ini {
+        for dir in [config_dir, fallback_config_dir].into_iter().flatten() {
+            if let Some(path) = ini_target_path(dir, save_file, var) {
+                if let Some(v) = cache.read_f64(&path, ini_key) {
+                    return v;
+                }
             }
         }
     }
@@ -1270,6 +1322,7 @@ mod tests {
             ui_trait: None,
             num_var: None,
             default: 0.0,
+            has_default: false,
         };
 
         // Safe relative names (including subfolders with `/` or `\`) are accepted.
@@ -1390,6 +1443,34 @@ mod tests {
         assert_eq!(cache.read_f64(&ini_path, "Main:fTarget"), Some(12.75));
         assert_eq!(cache.load_count(), 1);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_ini_f64_refuses_game_folder() {
+        let tmp = std::env::temp_dir().join(format!("nvf-mcm-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data = tmp.join("Data");
+        let cfg = data.join("Config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let target = cfg.join("DemoMenu.ini");
+        std::fs::write(&target, "[General]\nValue=1\n").unwrap();
+
+        let res = write_ini_f64_checked(&target, "General:Value", 9.0, 0, Some(&tmp));
+        assert!(res.is_err(), "write_ini_f64_checked must refuse paths inside the game folder");
+
+        let traversal = cfg.join("..").join("Config").join("DemoMenu.ini");
+        let res_dotdot = write_ini_f64_checked(&traversal, "General:Value", 9.0, 0, Some(&tmp));
+        assert!(res_dotdot.is_err(), "write_ini_f64_checked must refuse unnormalized .. paths inside the game folder");
+
+        #[cfg(windows)]
+        {
+            let diff_case = tmp.join("data").join("config").join("demomenu.ini");
+            let res_case = write_ini_f64_checked(&diff_case, "General:Value", 9.0, 0, Some(&tmp));
+            assert!(res_case.is_err(), "write_ini_f64_checked must refuse case-variant paths inside the game folder");
+        }
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "[General]\nValue=1\n");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

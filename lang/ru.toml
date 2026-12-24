@@ -6,6 +6,12 @@
 name = "Русский"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Enter: Сохранить   Esc: Отмена"
+"Esc: Cancel" = "Esc: Отмена"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Влево/Вправо: Изменить   Enter: Принять   Esc: Отмена"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Влево/Вправо: Изменить   Enter: Принять   R: По умолчанию   Esc: Отмена"
+"Mod Configuration ({count})" = "Настройка модов ({count})"
+"Press a control..." = "Нажмите клавишу..."
 "Restart required" = "Требуется перезапуск"
 "Virtualize long menu lists" = "Виртуализация длинных списков меню"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Вкл.: создаются только видимые и соседние строки длинных списков. Моды, читающие строки, могут перестать работать. Выкл.: доступны все строки."

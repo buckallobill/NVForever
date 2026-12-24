@@ -20,6 +20,8 @@ const TOWN: u32 = 0x900;
 const GANG: u32 = 0x901;
 /// A second faction counting towards the town's reputation.
 const MARKET: u32 = 0x902;
+/// A third.
+const FARMS: u32 = 0x908;
 const REP_TOWN: u32 = 0x920;
 const REP_GANG: u32 = 0x921;
 const SHOPKEEPER: u32 = 0x830;
@@ -183,8 +185,8 @@ fn plugin_bytes() -> Vec<u8> {
     let quest = record(b"QUST", 0, QUEST, &[sub(b"EDID", z("CrimeTalk")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
     let dial: Vec<u8> = NO_CRIME_TOPICS.iter().flat_map(|&(id, edid)| topic(id, edid)).collect();
     let reputations = [
-        record(b"REPU", 0, REP_TOWN, &[sub(b"EDID", z("RepTown")), sub(b"DATA", 20f32.to_le_bytes().to_vec())]),
-        record(b"REPU", 0, REP_GANG, &[sub(b"EDID", z("RepGang")), sub(b"DATA", 20f32.to_le_bytes().to_vec())]),
+        record(b"REPU", 0, REP_TOWN, &[sub(b"EDID", z("RepTown")), sub(b"DATA", 100f32.to_le_bytes().to_vec())]),
+        record(b"REPU", 0, REP_GANG, &[sub(b"EDID", z("RepGang")), sub(b"DATA", 100f32.to_le_bytes().to_vec())]),
     ]
     .concat();
     let wmi1 = |r: u32| sub(b"WMI1", r.to_le_bytes().to_vec());
@@ -194,6 +196,7 @@ fn plugin_bytes() -> Vec<u8> {
         // Evil (first byte, bit 1) and Track Crime.
         record(b"FACT", 0, GANG, &[sub(b"EDID", z("Gang")), sub(b"DATA", vec![2, 1, 0, 0]), wmi1(REP_GANG)]),
         record(b"FACT", 0, MARKET, &[sub(b"EDID", z("Market")), sub(b"DATA", vec![0, 1, 0, 0]), wmi1(REP_TOWN)]),
+        record(b"FACT", 0, FARMS, &[sub(b"EDID", z("Farms")), sub(b"DATA", vec![0, 1, 0, 0]), wmi1(REP_TOWN)]),
         record(b"FACT", 0, PLAYER_FACTION, &[sub(b"EDID", z("PlayerFaction")), sub(b"DATA", vec![1, 0, 0, 0])]),
         record(b"FACT", 0, LEGION, &[sub(b"EDID", z("Legion")), sub(b"DATA", vec![0, 1, 0, 0])]),
         // XNAM: faction, modifier, reaction (1 Enemy, 3 Friend).
@@ -505,16 +508,16 @@ fn a_seen_theft_from_a_faction_adds_its_infamy() {
 }
 
 #[test]
-fn an_actor_base_counts_towards_its_records_reputations_once() {
+fn an_actor_base_counts_towards_its_records_reputations() {
     use fnv_game::functions::reputations_of;
     let f = fixture();
     let g = game(&f);
-    // Town and market share one reputation.
-    assert_eq!(reputations_of(&g, FormId(ELDER)), vec![FormId(REP_TOWN), FormId(REP_GANG)]);
-    assert_eq!(reputations_of(&g, FormId(HEIR)), vec![FormId(REP_TOWN)]);
+    // Town and market share one reputation: listed once, named twice.
+    assert_eq!(reputations_of(&g, FormId(ELDER)), vec![(FormId(REP_TOWN), 2), (FormId(REP_GANG), 1)]);
+    assert_eq!(reputations_of(&g, FormId(HEIR)), vec![(FormId(REP_TOWN), 1)]);
     assert!(reputations_of(&g, FormId(EXILE)).is_empty(), "rank -1 is not a member");
     assert!(reputations_of(&g, FormId(STRANGER)).is_empty());
-    assert_eq!(reputations_of(&g, FormId(GANG)), vec![FormId(REP_GANG)]);
+    assert_eq!(reputations_of(&g, FormId(GANG)), vec![(FormId(REP_GANG), 1)]);
 }
 
 /// A reference follows its faction changes at run time; its base keeps what the record says.
@@ -523,14 +526,65 @@ fn a_reference_counts_towards_the_factions_it_is_in_now() {
     use fnv_game::functions::reputations_of;
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER_REF)), vec![FormId(REP_TOWN)]);
+    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER_REF)), vec![(FormId(REP_TOWN), 1)]);
     g.extra.entry(FormId(SHOPKEEPER_REF)).or_default().factions.insert(FormId(TOWN), -1);
     assert!(reputations_of(&g, FormId(SHOPKEEPER_REF)).is_empty(), "removed from the town");
-    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER)), vec![FormId(REP_TOWN)]);
+    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER)), vec![(FormId(REP_TOWN), 1)]);
     assert!(reputations_of(&g, FormId(STRANGER_REF)).is_empty());
     g.extra.entry(FormId(STRANGER_REF)).or_default().factions.insert(FormId(GANG), 0);
-    assert_eq!(reputations_of(&g, FormId(STRANGER_REF)), vec![FormId(REP_GANG)]);
+    assert_eq!(reputations_of(&g, FormId(STRANGER_REF)), vec![(FormId(REP_GANG), 1)]);
     assert!(reputations_of(&g, FormId(STRANGER)).is_empty());
+}
+
+/// #9873: a kill adds its infamy once for each of the victim's factions that names the
+/// reputation [observed: 30, 60 and 90, reputation.md §2], and a faction of another
+/// reputation adds to that one. A theft adds it once however many name it [hypothesis].
+#[test]
+fn a_seen_kill_adds_infamy_once_for_each_faction_that_names_the_reputation() {
+    let (town, gang) = (FormId(REP_TOWN), FormId(REP_GANG));
+    for (joined, want) in [
+        (&[][..], vec![(town, 0.0, 30.0)]),
+        (&[MARKET][..], vec![(town, 0.0, 60.0)]),
+        (&[MARKET, FARMS][..], vec![(town, 0.0, 90.0)]),
+        (&[GANG][..], vec![(town, 0.0, 30.0), (gang, 0.0, 30.0)]),
+        // One it has left, and one that names no reputation, add nothing.
+        (&[MARKET, LEGION][..], vec![(town, 0.0, 60.0)]),
+    ] {
+        let f = fixture();
+        let mut g = game(&f);
+        let factions = &mut g.extra.entry(FormId(TOWNSMAN_REF)).or_default().factions;
+        factions.insert(FormId(FARMS), -1);
+        factions.extend(joined.iter().map(|&j| (FormId(j), 0)));
+        sees(&mut g, STRANGER_REF);
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+        assert_eq!(infamy(&mut g), want, "{joined:x?}");
+    }
+    // The Elder, in the town, the market and the gang, owns the goods.
+    let f = fixture();
+    let mut g = game(&f);
+    let stolen = fnv_game::functions::crime_infamy(&mut g, Kind::Theft, FormId(ELDER), true);
+    assert_eq!(stolen, vec![(town, 0.0, 2.0), (gang, 0.0, 2.0)]);
+}
+
+/// #9873: the victim is no witness of its own death: no infamy, though the kill is a murder
+/// with its karma and the town's flag all the same [observed: reputation.md §2].
+#[test]
+fn the_victim_alone_is_no_witness_for_infamy() {
+    let deed = |witness: Option<u32>| {
+        let f = fixture();
+        let mut g = game(&f);
+        sees(&mut g, TOWNSMAN_REF);
+        if let Some(w) = witness {
+            sees(&mut g, w);
+        }
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+        assert_eq!(karma(&mut g), -50.0, "{witness:x?}");
+        assert_eq!(call(&mut g, IS_PC_A_MURDERER, None, &[]), 1.0);
+        assert!(g.player.enemy_of.contains(&FormId(TOWN)));
+        infamy(&mut g)
+    };
+    assert!(deed(None).is_empty());
+    assert_eq!(deed(Some(SHOPKEEPER_REF)), vec![(FormId(REP_TOWN), 0.0, 30.0)]);
 }
 
 /// #2456, #2498: a Legionary murdered before a fellow Legionary makes the player an enemy

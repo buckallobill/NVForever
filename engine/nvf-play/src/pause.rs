@@ -281,6 +281,7 @@
 //! `release` (the left mouse button) [design: #1953].
 
 mod codemod_settings;
+pub mod mods_native;
 mod save_rename;
 mod touch;
 pub use touch::SettingsTouch;
@@ -2462,6 +2463,10 @@ impl Plugin for PausePlugin {
         app.add_systems(PostUpdate, crate::interface::glow_follows_ink.before(bevy::ui::UiSystems::Layout));
         app.add_systems(PostUpdate, crate::vector_font::follow_sharp_texts.before(bevy::ui::UiSystems::Prepare));
         app.add_observer(draw_boxed);
+        let native_mcm_cfg = mods_native::NativeMcmConfig::for_run(crate::test_aid::Unattended::from_env().0);
+        if !app.world().contains_resource::<mods_native::NativeMcmConfig>() {
+            app.insert_resource(native_mcm_cfg);
+        }
         app.init_resource::<Paused>()
             .init_resource::<PageRequest>()
             .init_resource::<Page>()
@@ -2480,7 +2485,25 @@ impl Plugin for PausePlugin {
             .init_resource::<FormTextInput>()
             .init_resource::<ReportEntry>()
             .init_resource::<ModsEntry>()
+            .init_resource::<mods_native::LegacyModsAvailable>()
+            .init_resource::<mods_native::NativeMcmState>()
             .init_resource::<crate::tiles::mods::ModsPage>()
+            .add_systems(
+                Update,
+                (
+                    mods_native::sync_native_mcm
+                        .after(crate::tiles::TilesWriteSet)
+                        .after(PlaySet::Scripts)
+                        .before(PlaySet::Ui),
+                    mods_native::native_mods_input_system
+                        .after(mods_native::sync_native_mcm)
+                        .before(PlaySet::Ui)
+                        .before(choose),
+                    mods_native::draw_native_mods_overlay
+                        .after(mods_native::native_mods_input_system)
+                        .in_set(PlaySet::Ui),
+                ),
+            )
             .add_message::<MainMenuRequest>()
             .init_resource::<MenuPause>()
             .init_resource::<OverPipBoy>()

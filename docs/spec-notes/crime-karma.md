@@ -521,9 +521,10 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
   Vilified) [documented: GECK wiki Reputation]; it "has no actual impact on the combat
   reactions of actors". The reputation functions are built (`functions/reputation.rs`).
   Scripts change reputation, and a seen theft or kill adds infamy with the victim's
-  reputations: 2 [hypothesis] and 30 points [observed for a killing: NCR infamy,
-  disguises.md]; that the crime must be seen is [hypothesis: reputation.md §2, observer
-  check 9672-infamy-for-thefts-and-kills]. A faction owner, an NPC owner's base and a killed reference each find their
+  reputations: 2 for a theft [hypothesis], 30 for a kill for each of the victim's factions
+  that names the reputation, if somebody other than the victim sees it [observed:
+  reputation.md §2]; that a theft must be seen is [hypothesis: observer check
+  9672-infamy-for-thefts-and-kills]. A faction owner, an NPC owner's base and a killed reference each find their
   reputations differently (reputation.md §3).
 
 ## 6. In play (`nvf-play` `crime.rs`)

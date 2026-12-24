@@ -6,6 +6,12 @@
 name = "Français"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Entrée : Enregistrer   Échap : Annuler"
+"Esc: Cancel" = "Échap : Annuler"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Gauche/Droite : Ajuster   Entrée : Accepter   Échap : Annuler"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Gauche/Droite : Ajuster   Entrée : Accepter   R : Par défaut   Échap : Annuler"
+"Mod Configuration ({count})" = "Configuration des mods ({count})"
+"Press a control..." = "Appuyez sur une touche..."
 "Restart required" = "Redémarrage requis"
 "Virtualize long menu lists" = "Virtualiser les longues listes des menus"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Oui : les longues listes créent uniquement les lignes visibles et proches. Les mods qui lisent les lignes peuvent cesser de fonctionner. Non : toutes les lignes restent disponibles."

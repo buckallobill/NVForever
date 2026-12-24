@@ -6,6 +6,12 @@
 name = "Italiano"
 
 [words]
+"Enter: Save   Esc: Cancel" = "Invio: Salva   Esc: Annulla"
+"Esc: Cancel" = "Esc: Annulla"
+"Left/Right: Adjust   Enter: Accept   Esc: Cancel" = "Sinistra/Destra: Regola   Invio: Accetta   Esc: Annulla"
+"Left/Right: Adjust   Enter: Accept   R: Default   Esc: Cancel" = "Sinistra/Destra: Regola   Invio: Accetta   R: Predefinito   Esc: Annulla"
+"Mod Configuration ({count})" = "Configurazione mod ({count})"
+"Press a control..." = "Premi un controllo..."
 "Restart required" = "Riavvio richiesto"
 "Virtualize long menu lists" = "Virtualizza gli elenchi lunghi dei menu"
 "On: build only visible rows and nearby rows in long lists. Mods that read list rows may break. Off: keep every row available." = "Sì: gli elenchi lunghi creano solo le righe visibili e vicine. Le mod che leggono le righe potrebbero non funzionare. No: tutte le righe restano disponibili."

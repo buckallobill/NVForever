@@ -3533,3 +3533,14 @@ resolution: IPv4 `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
 when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
 `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, and Teredo
 `2001::/32`.
+
+## [UI]
+
+INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
+part of the `KNOWN` registry.
+
+- **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
+  ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
+  `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
+  (`0`): MCM's own XML files and scripts run as before. The environment variable
+  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

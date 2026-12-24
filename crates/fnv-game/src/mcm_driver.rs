@@ -130,6 +130,7 @@ pub struct McmSnapshot {
     pub info_text: String,
     pub options: Vec<McmOptionRow>,
     pub scale_modal: Option<McmScaleModal>,
+    pub default_scale_pending: bool,
     pub list_modal: Option<McmListModal>,
     pub awaiting_keybind: Option<u8>,
 }
@@ -222,6 +223,7 @@ impl McmDriver {
         set_num(g, "StartMenu/MCM/_ActiveOption", 0.0);
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowList", 0.0);
         set_num(g, "StartMenu/MCM/visible", 0.0);
         g.ui_tree.update_values();
@@ -268,6 +270,7 @@ impl McmDriver {
         set_num(g, "StartMenu/MCM/_ActiveOption", 0.0);
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowList", 0.0);
         set_num(g, "StartMenu/MCM/_NewValue", 0.0);
         set_num(g, "StartMenu/MCM/_Reset", 1.0);
@@ -339,6 +342,7 @@ impl McmDriver {
             set_num(g, "StartMenu/MCM/_Value", values[0]);
             set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         }
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         set_num(g, "StartMenu/MCM/_NewValue", 1.0);
         g.ui_tree.update_values();
     }
@@ -347,6 +351,7 @@ impl McmDriver {
     pub fn cancel_scale(g: &mut Game<'_>) {
         set_num(g, "StartMenu/MCM/_ShowScale", 0.0);
         set_num(g, "StartMenu/MCM/_ShowMultiScale", 0.0);
+        set_num(g, "StartMenu/MCM/_DefaultScale", 0.0);
         g.ui_tree.update_values();
     }
 
@@ -454,6 +459,7 @@ impl McmDriver {
         let active_option = get_num(g, "StartMenu/MCM/_ActiveOption").clamp(0.0, 255.0) as u8;
         let show_scale = get_num(g, "StartMenu/MCM/_ShowScale") as i32;
         let show_multi = get_num(g, "StartMenu/MCM/_ShowMultiScale") as i32;
+        let default_scale_pending = get_num(g, "StartMenu/MCM/_DefaultScale") != 0.0;
         let scale_modal = if show_scale == 2 || show_multi == 2 {
             let multi = show_multi == 2;
             let scales = if multi {
@@ -563,6 +569,7 @@ impl McmDriver {
             info_text,
             options,
             scale_modal,
+            default_scale_pending,
             list_modal,
             awaiting_keybind,
         }
