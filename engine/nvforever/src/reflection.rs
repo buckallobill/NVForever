@@ -219,7 +219,7 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
         // arms, weapon and Pip-Boy (`sky::ARMS_LAYER`): they float before the eye, and
         // mirrored they hung over the reflected scenery. Keep the flat sky until the
         // mirror's own volume has rendered and the mirror can draw its dome.
-        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER]),
+        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::sky::MIRRORED_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER]),
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));

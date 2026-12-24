@@ -605,6 +605,52 @@ impl WeaponHands {
     }
 }
 
+/// The slowest and fastest a next holster may be asked to play, times its usual speed.
+pub const HOLSTER_SPEED_RANGE: (f32, f32) = (0.25, 4.0);
+/// How long an asked speed waits for a holster to start, seconds.
+pub const HOLSTER_SPEED_WAIT: f32 = 1.0;
+
+/// A one-shot speed for the next holster: asked for, taken by the holster that starts
+/// within [`HOLSTER_SPEED_WAIT`], and gone with it. Every other draw and holster plays at
+/// its usual speed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HolsterSpeed {
+    /// Asked and not yet taken: the speed and the seconds it still waits.
+    pending: Option<(f32, f32)>,
+    /// The speed of the holster playing now.
+    playing: Option<f32>,
+}
+
+impl HolsterSpeed {
+    /// Ask for the next holster at `speed` times its usual speed, held to
+    /// [`HOLSTER_SPEED_RANGE`]; a speed that is not a number asks for nothing.
+    pub fn ask(&mut self, speed: f32) {
+        if speed.is_finite() {
+            self.pending = Some((speed.clamp(HOLSTER_SPEED_RANGE.0, HOLSTER_SPEED_RANGE.1), HOLSTER_SPEED_WAIT));
+        }
+    }
+
+    /// Let `dt` seconds of an asked speed's wait pass.
+    pub fn tick(&mut self, dt: f32) {
+        self.pending = self.pending.and_then(|(speed, left)| (left > dt).then_some((speed, left - dt)));
+    }
+
+    /// The speed of the holster playing, else of one starting now.
+    pub fn speed(&self) -> f32 {
+        self.playing.or(self.pending.map(|p| p.0)).unwrap_or(1.0)
+    }
+
+    /// Told each frame whether a holster plays: one that starts takes the asked speed and
+    /// keeps it to its end. A speed asked during a holster waits for the next.
+    pub fn follow(&mut self, holstering: bool) {
+        if !holstering {
+            self.playing = None;
+        } else if self.playing.is_none() {
+            self.playing = Some(self.pending.take().map_or(1.0, |p| p.0));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,6 +838,41 @@ mod tests {
         let spin = [(0.033, "BlendIn:3".to_string()), (0.967, "Fire".to_string()), (1.633, "Loop".to_string()), (2.5, "end".to_string())];
         let k = ClipKeys::parse(&spin);
         assert_eq!((k.hit, k.loop_end), (Some(0.967), Some(1.633)));
+    }
+
+    #[test]
+    fn an_asked_holster_speed_serves_one_holster_and_expires() {
+        let mut s = HolsterSpeed::default();
+        assert_eq!(s.speed(), 1.0);
+        // Asked, then the holster starts within the wait: taken, kept to the end.
+        s.ask(2.0);
+        s.tick(0.5);
+        s.follow(false);
+        assert_eq!(s.speed(), 2.0);
+        s.follow(true);
+        s.tick(2.0);
+        s.follow(true);
+        assert_eq!(s.speed(), 2.0);
+        s.follow(false);
+        assert_eq!(s.speed(), 1.0, "only that one holster");
+        // No holster in time: gone.
+        s.ask(2.0);
+        s.tick(HOLSTER_SPEED_WAIT);
+        assert_eq!(s.speed(), 1.0);
+        // Asked during a holster: that one keeps its speed, the next takes the new one.
+        s.follow(true);
+        s.ask(3.0);
+        s.follow(true);
+        assert_eq!(s.speed(), 1.0);
+        s.follow(false);
+        assert_eq!(s.speed(), 3.0);
+        // Held to the range; not a number asks for nothing.
+        s.ask(100.0);
+        assert_eq!(s.speed(), HOLSTER_SPEED_RANGE.1);
+        s.ask(0.01);
+        assert_eq!(s.speed(), HOLSTER_SPEED_RANGE.0);
+        s.ask(f32::NAN);
+        assert_eq!(s.speed(), HOLSTER_SPEED_RANGE.0);
     }
 
     #[test]

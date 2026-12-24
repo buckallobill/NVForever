@@ -1,0 +1,10 @@
+id = "hold-fire"
+name = "Hold Fire"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Hold H: no shot leaves, and a see-through X in the HUD's colour takes the crosshair's place."
+permissions = ["events", "input.bind", "ui.overlay"]

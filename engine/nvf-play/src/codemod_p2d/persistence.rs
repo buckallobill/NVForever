@@ -1,0 +1,195 @@
+use super::*;
+
+impl Phase2dState {
+    pub(super) fn spawn_vehicle(
+        &mut self,
+        owner: OwnerScope,
+        token: HandleToken,
+        key: String,
+        pose: ([f32; 3], [f32; 4]),
+        object: Option<SavedObject>,
+    ) {
+        let mod_id = owner.mod_id.to_string();
+        let Some(spec) = self.defs.get(&(mod_id.clone(), key.clone())).cloned() else {
+            self.finished_handles.push((owner, token));
+            return;
+        };
+        if self.coop_guest_mode {
+            if let Some(o) = object.as_ref() {
+                // Adopt the live proxy atomically, preserving physics, pose, seats and damage.
+                let old = self.vehicles.values().find(|v| v.coop_proxy && v.owner == owner
+                    && v.vehicle_key == key && v.host_object.as_ref().is_some_and(|(id,_)| id == &o.persist_id))
+                    .map(|v| v.token);
+                if let Some(mut v) = old.and_then(|t| self.vehicles.remove(&t)) {
+                    v.token = token;
+                    v.coop_proxy = false;
+                    v.object = object;
+                    self.phys_to_token.insert(v.phys_id, token);
+                    self.guest_copies.insert(token);
+                    self.vehicles.insert(token, v);
+                } else {
+                    self.finished_handles.push((owner, token));
+                }
+                return;
+            }
+        }
+        let phys_id = self.alloc_phys_id();
+        let trunk_base = spec.trunk_capacity.map(|_| self.alloc_trunk_id());
+        let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, key, spec, pose);
+        v.object = object;
+        let saved_index = if let Some(object) = &v.object {
+            self.saved_vehicles.iter().position(|saved| {
+                saved.mod_id == mod_id
+                    && saved.object.as_ref().is_some_and(|old| old.persist_id == object.persist_id)
+            })
+        } else {
+            // Legacy records have no instance ID. A spawn at exactly a record's saved
+            // pose takes that one; any other takes the first of its definition.
+            let same = |saved: &SavedCodemodVehicle| {
+                saved.mod_id == mod_id && saved.object.is_none() && saved.vehicle_key == v.vehicle_key
+            };
+            self.saved_vehicles
+                .iter()
+                .position(|saved| same(saved) && saved.pos.iter().zip(v.last_state.pos).all(|(a, b)| (a - b).abs() < 1.0))
+                .or_else(|| self.saved_vehicles.iter().position(same))
+        };
+        if let Some(idx) = saved_index {
+            let saved = self.saved_vehicles.remove(idx);
+            v.power_limit = saved
+                .power_limit
+                .filter(|n| (0.0..=1.0).contains(n))
+                .unwrap_or(1.0);
+            v.object = saved.object;
+            v.parked = v.object.as_ref().is_some_and(|o| o.held);
+            v.last_state.pos = saved.pos;
+            v.last_state.rot = saved.rot;
+            v.restored_trunk_items = saved.trunk_items;
+            if let Some(kind) = saved.owner_kind {
+                v.vehicle_owner =
+                    crate::vehicle_custom::VehicleOwner::parse(&kind, saved.owner_id.unwrap_or(0));
+            }
+            v.engine_stage = saved
+                .engine_stage
+                .min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+            v.armor_tier = saved.armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
+            v.storage_tier = saved
+                .storage_tier
+                .min(crate::vehicle_custom::STORAGE_TIER_MAX);
+            v.tuning_dirty = v.engine_stage > 0 || v.armor_tier > 0;
+            if saved.bobblehead {
+                v.bobble_asset = Some("assets/meshes/bobble_ranger.glb".to_owned());
+                v.bobble_marker = Some("dash_bobble".to_owned());
+            }
+            v.damage = damage_from_saved(&saved.dents);
+            if let Some(rgb) = saved.paint_rgb {
+                if (crate::vehicle_custom::PAINT_STAGE_MIN..=crate::vehicle_custom::PAINT_STAGE_MAX)
+                    .contains(&saved.paint_stage)
+                {
+                    v.paint = Some(crate::vehicle_custom::VehiclePaintSpec::new(
+                        rgb,
+                        saved.paint_stage,
+                        saved.paint_material.as_deref(),
+                        saved.paint_dir.as_deref(),
+                    ));
+                }
+            }
+        }
+        self.phys_to_token.insert(phys_id, token);
+        self.vehicles.insert(token, v);
+    }
+
+    pub(super) fn check_spawn(&self, owner: &OwnerScope, id: &str) -> Result<(), String> {
+        if self.coop_guest_mode
+            && !self.guest_data.contains_key(&(owner.mod_id.to_string(), id.to_owned()))
+            && !self.vehicles.values().any(|v| v.coop_proxy && &v.owner == owner
+                && v.host_object.as_ref().is_some_and(|(key,_)| key == id))
+        {
+            return Err("no host object to mirror".into());
+        }
+        if self
+            .bindings
+            .values()
+            .any(|b| b.owner.mod_id == owner.mod_id && b.object.persist_id == id)
+            || self.vehicles.values().any(|v| {
+                v.owner.mod_id == owner.mod_id
+                    && v.object.as_ref().is_some_and(|o| o.persist_id == id)
+            })
+        {
+            return Err("duplicate persist_id".into());
+        }
+        let claimed = self
+            .vehicles
+            .values()
+            .filter(|v| v.object.is_some())
+            .count();
+        let others = self
+            .saved_vehicles
+            .iter()
+            .filter(|s| {
+                s.object
+                    .as_ref()
+                    .is_some_and(|o| s.mod_id != owner.mod_id.as_ref() || o.persist_id != id)
+            })
+            .count();
+        if self.bindings.len() + claimed + others >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+            return Err("persistent object save limit reached".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_objects(
+        &mut self,
+        space: SavedObjectSpace,
+        ready: impl Fn([f32; 3]) -> bool,
+    ) -> Vec<(OwnerScope, ObjectStreamed)> {
+        let mut transitions = Vec::new();
+        self.stream_bindings(space, &ready);
+        if self.coop_guest_mode {
+            return transitions;
+        }
+        for v in self.vehicles.values_mut() {
+            let Some(o) = &mut v.object else { continue };
+            let home = *o.space.get_or_insert(space);
+            let held = o.held;
+            let parked =
+                (held || !v.resident(home, space, &ready)) && v.seats.iter().all(Option::is_none);
+            if parked {
+                v.pending_forces.clear();
+                v.pending_torques.clear();
+                v.controls = VehicleControls::default();
+                v.remote_controls = None;
+            }
+            if parked == v.parked {
+                continue;
+            }
+            v.parked = parked;
+            if parked && v.spawned_in_phys {
+                for j in self.joints.values_mut() {
+                    if j.spawned_in_phys
+                        && (j.spec.vehicle_a == v.token
+                            || matches!(j.spec.target, VehicleJointTarget::Vehicle(b) if b == v.token))
+                    {
+                        self.pending_despawn_joints.push(j.token.get());
+                        j.spawned_in_phys = false;
+                    }
+                }
+                self.pending_despawn_phys.push(v.phys_id);
+                v.spawned_in_phys = false;
+                v.last_state.linear_vel = [0.0; 3];
+                v.last_state.angular_vel = [0.0; 3];
+                v.last_state.speed_kmh = 0.0;
+            }
+            let Some(object) = &v.object else { continue };
+            transitions.push((
+                v.owner.clone(),
+                ObjectStreamed {
+                    persist_id: object.persist_id.clone(),
+                    kind: fnv_codemod::owned_handles::HandleKind::Vehicle,
+                    token: v.token,
+                    loaded: !parked,
+                },
+            ));
+        }
+        transitions
+    }
+}

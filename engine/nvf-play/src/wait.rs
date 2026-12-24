@@ -27,8 +27,8 @@
 //!
 //! **Refusals** (wait-menu.md §9): instead of opening, a line on the screen says why the
 //! player cannot wait or sleep now ([`refusal`]): a script forbade waiting, the player is
-//! swimming or in the air, takes radiation damage (an empty check yet), is in combat, has
-//! hostile actors near, trespasses, or the bed is someone else's. A script that opens the
+//! swimming or in the air, sits in a vehicle or is mounted, takes radiation damage (an empty
+//! check yet), is in combat, has hostile actors near, trespasses, or the bed is someone else's. A script that opens the
 //! menu without asking for the check gets it regardless.
 //!
 //! **Scripts** see a sleep or a wait while its hours pass (`fnv_game::rest`:
@@ -355,10 +355,11 @@ fn refusal(
     actors: &[(u32, [f32; 3])],
     distance: f32,
     seated: bool,
+    riding: bool,
 ) -> Option<(Refusal, String)> {
     // The player's tweak: waiting only while sitting (god mode excepted) [design:
     // docs/design/tweaks.md].
-    if !sleep && !seated && !crate::combat::god_mode() && rt.as_ref().is_some_and(|rt| rt.game.tweaks.wait_only_seated) {
+    if !sleep && !seated && !riding && !crate::combat::god_mode() && rt.as_ref().is_some_and(|rt| rt.game.tweaks.wait_only_seated) {
         return Some((Refusal::NotSeated, "the player does not sit (Wait Only Seated)".into()));
     }
     // A script forbade waiting (`EnableFastTravel`'s canWait): the same flag refuses
@@ -370,6 +371,11 @@ fn refusal(
     // The player's tweak: nothing else refuses [design: docs/design/tweaks.md].
     if rt.as_ref().is_some_and(|rt| rt.game.tweaks.wait_anywhere) {
         return None;
+    }
+    // In a vehicle or mounted: said so, whatever the ride is doing [owner report: a parked
+    // car answered "while falling"].
+    if riding {
+        return Some((Refusal::InVehicle, "the player is in a vehicle or mounted".into()));
     }
     // [hypothesis: "under water" is the swimming state; the text's name speaks of
     // waiting only, and nobody lies on a bed swimming.]
@@ -568,7 +574,7 @@ fn open(
         let rt = script.as_mut().and_then(|s| s.rt.as_mut());
         // Furniture holds the player off the ground's rules (a bed, a chair).
         let airborne = seat.on.is_none() && player.is_some_and(|c| !c.grounded && !c.swimming);
-        let no = refusal(sleep, bed, rt, &mut sim, player.is_some_and(|c| c.swimming), airborne, player.map(|c| c.feet), indoors, &actors.living, distance, seat.on.is_some());
+        let no = refusal(sleep, bed, rt, &mut sim, player.is_some_and(|c| c.swimming), airborne, player.map(|c| c.feet), indoors, &actors.living, distance, seat.on.is_some(), seat.riding());
         if let Some((why, detail)) = no {
             let line = refusals.line(why, sleep);
             info!("wait menu: refused ({}): {detail}; on screen: {line:?}", if sleep { "sleep" } else { "wait" });
@@ -1354,7 +1360,7 @@ mod tests {
             .add_message::<OpenWait>()
             .add_systems(Update, open);
 
-        // Rule 5: a hostile actor inside the exterior radius blocks Wait.
+        // Rule 6: a hostile actor inside the exterior radius blocks Wait.
         app.world_mut().write_message(OpenWait::default());
         app.update();
         assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::HostilesNear as usize], 1);
@@ -1379,6 +1385,17 @@ mod tests {
         app.update();
         assert!(app.world().resource::<WaitMenu>().is_open(), "Sleep must open when Combat hostile is beyond hostile radius");
         assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::HostilesNear as usize], 1);
+
+        // In a parked car: refused as in a vehicle, not as falling.
+        app.world_mut().resource_mut::<WaitMenu>().0 = None;
+        app.world_mut().resource_mut::<ActiveMenu>().0 = None;
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.menu = None;
+        *app.world_mut().resource_mut::<PlayerSeat>() = PlayerSeat { hold: Some([0.0; 3]), seated: true, ..Default::default() };
+        app.world_mut().write_message(OpenWait::default());
+        app.update();
+        assert!(!app.world().resource::<WaitMenu>().is_open());
+        assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::InVehicle as usize], 1);
+        assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::Falling as usize], 0);
     }
 
     /// Lie down in beds off (#7423): a bed's activation asks for the menu with the bed, and

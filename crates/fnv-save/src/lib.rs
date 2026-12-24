@@ -299,6 +299,8 @@ impl EngineSnapshot {
 }
 
 mod codemod_limits;
+mod surfaces;
+pub use surfaces::{SavedSurface, SavedSurfaceTarget, SurfacesSection, MAX_SAVED_SURFACES, MAX_SAVED_SURFACE_BYTES};
 pub use codemod_limits::{
     validate_code_mods, MAX_CODE_MODS, MAX_CODE_MOD_KEY_BYTES, MAX_CODE_MOD_STORAGE_BYTES,
     MAX_CODE_MOD_STORAGE_KEYS, MAX_CODE_MOD_VERSION_BYTES,
@@ -335,6 +337,8 @@ pub struct SaveBody<G> {
     pub codemod_world_v1: Option<CodemodWorldSection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_codemod_vehicles_v1")]
     pub codemod_vehicles_v1: Option<CodemodVehiclesSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "surfaces::deserialize")]
+    pub surfaces_v1: Option<SurfacesSection>,
 }
 
 impl<G> SaveBody<G> {
@@ -347,6 +351,7 @@ impl<G> SaveBody<G> {
             runtime_forms_v1: None,
             codemod_world_v1: None,
             codemod_vehicles_v1: None,
+            surfaces_v1: None,
         }
     }
 }
@@ -368,6 +373,8 @@ pub struct RemappableSaveBody<G = serde_json::Value> {
     codemod_world_v1: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     codemod_vehicles_v1: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    surfaces_v1: Option<Box<serde_json::value::RawValue>>,
 }
 
 impl<G> RemappableSaveBody<G> {
@@ -379,6 +386,7 @@ impl<G> RemappableSaveBody<G> {
         Option<RuntimeFormsSection>,
         Option<CodemodWorldSection>,
         Option<CodemodVehiclesSection>,
+        Option<SurfacesSection>,
     ) {
         (
             decode_optional_raw(
@@ -396,6 +404,7 @@ impl<G> RemappableSaveBody<G> {
                 "codemod_vehicles_v1",
                 validate_codemod_vehicles_section,
             ),
+            decode_optional_raw(self.surfaces_v1.take(), "surfaces_v1", surfaces::validate),
         )
     }
 }
@@ -882,7 +891,26 @@ fn de_saved_vehicles<'de, D>(d: D) -> Result<Vec<SavedCodemodVehicle>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    de_bounded_vec(d, MAX_CODEMOD_SAVED_VEHICLES, "vehicles")
+    let vehicles: Vec<SavedCodemodVehicle> =
+        de_bounded_vec(d, MAX_CODEMOD_SAVED_VEHICLES, "vehicles")?;
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &vehicles {
+        if let Some(o) = &v.object {
+            if o.persist_id.is_empty()
+                || o.persist_id.len() > 64
+                || o.actor_values.len() > 128
+                || o.actor_values.iter().any(|(k,v)| k.len() > 64 || !v.is_finite())
+                || !o.kind.valid()
+                || o.data.as_ref().is_some_and(|s| s.len() > 65536)
+                || !seen.insert((&v.mod_id, &o.persist_id))
+            {
+                return Err(serde::de::Error::custom(
+                    "invalid or duplicate persistent object",
+                ));
+            }
+        }
+    }
+    Ok(vehicles)
 }
 
 fn de_trunk_items<'de, D>(d: D) -> Result<Vec<SavedVehicleTrunkItem>, D::Error>
@@ -890,6 +918,15 @@ where
     D: serde::Deserializer<'de>,
 {
     de_bounded_vec(d, MAX_CODEMOD_TRUNK_ITEMS, "trunk_items")
+}
+
+pub const MAX_CODEMOD_VEHICLE_DENTS: usize = 24;
+
+fn de_vehicle_dents<'de, D>(d: D) -> Result<Vec<SavedVehicleDent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_VEHICLE_DENTS, "dents")
 }
 
 fn de_trunk_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
@@ -932,8 +969,61 @@ pub struct SavedVehicleTrunkItem {
     pub count: u32,
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedObject {
+    #[serde(default)]
+    pub kind: SavedObjectKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actor_values: std::collections::BTreeMap<String, f32>,
+    pub persist_id: String,
+    pub data: Option<String>,
+    /// Persistent headlight switch: 0 off, 1 low, 2 high.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub headlight_mode: u8,
+    pub held: bool,
+    pub space: Option<SavedObjectSpace>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum SavedObjectSpace {
+    Exterior(u32),
+    Interior(u32),
+}
+
+/// Extra fields for non-vehicle records in the shared v1 object envelope.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedObjectKind {
+    #[default]
+    Vehicle,
+    SkinnedRig { asset_path: String, scale: f32 },
+    Mesh { asset: String, scale: f32 },
+    WorldRef { base: u32, cell: Option<u32>, rotation: [f32; 3], scale: f32 },
+}
+
+impl SavedObjectKind {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Vehicle => true,
+            Self::SkinnedRig { asset_path: asset, scale } | Self::Mesh { asset, scale } =>
+                !asset.is_empty() && asset.len() <= 256 && scale.is_finite() && *scale > 0.0,
+            Self::WorldRef { base, rotation, scale, .. } =>
+                *base != 0 && rotation.iter().all(|n| n.is_finite()) && scale.is_finite() && *scale > 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<SavedObject>,
     #[serde(deserialize_with = "de_mod_id")]
     pub mod_id: String,
     #[serde(deserialize_with = "de_key")]
@@ -944,6 +1034,40 @@ pub struct SavedCodemodVehicle {
     pub rot: [f32; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
     pub trunk_items: Vec<SavedVehicleTrunkItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_limit: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub engine_stage: u8,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub bobblehead: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub armor_tier: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub storage_tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub paint_stage: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_dir: Option<String>,
+    /// Body dents kept until a mechanic repairs them (vehicle-local game units).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_vehicle_dents")]
+    pub dents: Vec<SavedVehicleDent>,
+}
+
+/// One body dent: centre and outward surface normal in vehicle-local game units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedVehicleDent {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius: f32,
+    pub depth: f32,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -951,6 +1075,8 @@ pub struct SavedCodemodVehicle {
 /// remain as inert tombstones without affecting gameplay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CodemodVehiclesSection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ride_power: Vec<(String, f32)>,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_saved_vehicles")]
     pub vehicles: Vec<SavedCodemodVehicle>,
@@ -960,7 +1086,7 @@ impl CodemodVehiclesSection {
     pub const CURRENT_VERSION: u32 = 1;
 
     pub fn is_empty(&self) -> bool {
-        self.vehicles.is_empty()
+        self.vehicles.is_empty() && self.ride_power.is_empty()
     }
 }
 
@@ -970,6 +1096,11 @@ fn validate_codemod_vehicles_section(section: &CodemodVehiclesSection) -> Result
             "unsupported codemod_vehicles_v1 version {}",
             section.version
         ));
+    }
+    if section.ride_power.len() > 64 || section.ride_power.iter().any(|(asset, limit)| {
+        asset.is_empty() || asset.len() > 256 || !(0.0..=1.0).contains(limit)
+    }) {
+        return Err("invalid ride power limits".into());
     }
     for v in &section.vehicles {
         let rot_len_sq = v.rot[0] * v.rot[0] + v.rot[1] * v.rot[1] + v.rot[2] * v.rot[2] + v.rot[3] * v.rot[3];
@@ -2520,6 +2651,23 @@ mod tests {
     }
 
     #[test]
+    fn persistent_object_ids_are_mod_scoped_and_bounded() {
+        let record = serde_json::json!({
+            "mod_id": "a", "vehicle_key": "shared", "pos": [0,0,0], "rot": [0,0,0,1],
+            "object": { "persist_id": "first", "data": "opaque", "held": true }
+        });
+        let mut section = serde_json::json!({"version": 1, "vehicles": [record, record]});
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_err());
+        section["vehicles"][1]["mod_id"] = "b".into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_ok());
+        section["vehicles"][1]["object"]["data"] = "a".repeat(65537).into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section.clone()).is_err());
+        section["vehicles"][1]["object"]["data"] = serde_json::Value::Null;
+        section["vehicles"][1]["object"]["persist_id"] = "".into();
+        assert!(serde_json::from_value::<CodemodVehiclesSection>(section).is_err());
+    }
+
+    #[test]
     fn codemod_vehicles_v1_streaming_deserializer_enforces_all_bounds() {
         let mut too_many = Vec::new();
         for i in 0..=MAX_CODEMOD_SAVED_VEHICLES {
@@ -2633,13 +2781,31 @@ mod tests {
             active_effects: vec![],
         };
         let valid_cv = CodemodVehiclesSection {
+            ride_power: Vec::new(),
             version: CodemodVehiclesSection::CURRENT_VERSION,
             vehicles: vec![SavedCodemodVehicle {
+                object: None,
                 mod_id: "good-mod".into(),
                 vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                owner_kind: None,
+                owner_id: None, power_limit: None,
+                engine_stage: 0,
+                bobblehead: false,
+                armor_tier: 0,
+                storage_tier: 0,
+                paint_rgb: None,
+                paint_stage: 0,
+                paint_material: None,
+                paint_dir: None,
+                dents: vec![SavedVehicleDent {
+                    pos: [80.0, 10.0, 20.0],
+                    normal: [1.0, 0.0, 0.0],
+                    radius: 30.0,
+                    depth: 3.5,
+                }],
             }],
         };
         let mut valid_codemods = BTreeMap::new();
@@ -2775,7 +2941,7 @@ mod tests {
             assert_eq!(raw_warnings.len(), 1);
             assert!(raw_warnings[0].contains("codemod_vehicles_v1"), "{raw_warnings:?}");
 
-            let ((split_raw, (rf_split, _, cv_split)), split_warnings) =
+            let ((split_raw, (rf_split, _, cv_split, _)), split_warnings) =
                 capture_optional_section_warnings(|| {
                     let mut s: RemappableSaveBody = serde_json::from_slice(raw.as_bytes()).unwrap();
                     let opts = s.decode_optional_sections();
@@ -2794,7 +2960,12 @@ mod tests {
         let (loaded_ext, ext_warnings) = capture_optional_section_warnings(|| {
             serde_json::from_slice::<SaveBody<serde_json::Value>>(ext_raw.as_bytes()).unwrap()
         });
-        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(valid_cv.clone()));
+        // The raw extension JSON carries no dents (an older save's shape).
+        let mut undented_cv = valid_cv.clone();
+        for v in &mut undented_cv.vehicles {
+            v.dents.clear();
+        }
+        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(undented_cv));
         assert!(ext_warnings.is_empty(), "{ext_warnings:?}");
 
         // 5. Existing mandatory/base corruption remains an error.

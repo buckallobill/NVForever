@@ -383,7 +383,7 @@ pub fn asked_turn(delta: Vec2, sensitivity: f32, invert_y: bool) -> [f32; 2] {
 
 /// Tell the scripts the frame's look turn ([`LookTurn`]), after [`mouse_look`] set it.
 /// It is taken, so a frame the look does not run on (a menu) tells no turn.
-fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
+pub(crate) fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
     let turn = turned.0;
     if turn != [0.0; 2] {
         turned.0 = [0.0; 2];
@@ -606,7 +606,7 @@ impl Plugin for PlayerPlugin {
                     .after(PlaySet::Input)
                     .before(PlaySet::Physics),
             )
-            .add_systems(Update, crate::control::tell_scripts.after(MoveStep::Scripts).before(PlaySet::Scripts))
+            .add_systems(Update, (crate::control::tell_scripts, crate::control::take_mod_draw).chain().after(MoveStep::Scripts).before(PlaySet::Scripts))
             .add_systems(Last, crate::control::report_locks)
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             // `interior_net` reads a seamless crossing (#5771), also in apps without its plugin.
@@ -998,6 +998,7 @@ type MovementContext<'w> = (
     Option<Res<'w, crate::pad::TouchDeviceSwitch>>,
     Option<Res<'w, crate::touch_movement::TouchMovementInput>>,
     Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<ResMut<'w, crate::codemod_p4a::ModWalk>>,
 );
 
 type MoveGateContext<'w> = (
@@ -1017,7 +1018,7 @@ pub fn read_input(
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     (driven, cam_layers, phase3f, phase3g): MoveGateContext<'_>,
-    (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
+    (held_sneak, touch_switch, touch_move, tweaks, mod_walk): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
     JUMP_HELD.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1087,6 +1088,10 @@ pub fn read_input(
         intent.jump = true;
     }
     JUMP_HELD.store(input.pressed(Control::Jump), std::sync::atomic::Ordering::Relaxed);
+    // A code mod walking the player (`walk-to`): last, so the player's own keys and Jump win.
+    if let Some(mut walk) = mod_walk {
+        walk.apply(&mut intent);
+    }
 }
 
 /// Actors walked by another system whose moves are planned on the compute pool when at
@@ -2136,9 +2141,9 @@ fn step(
             if let Some(f) = falls.as_deref_mut() {
                 f.forget(c.id);
             }
-            // Held up by the furniture: not in the air (the body's fall and landing).
-            c.grounded = true;
-            c.ground_gap = Some(0.0);
+            // Held up by the furniture: not in the air (the body's fall and landing). A car,
+            // bike or mount off the ground is in the air with its rider.
+            seat.ground(c);
             p.prev_feet = at;
         }
         p.prev_feet = at;

@@ -713,7 +713,7 @@ fn a_selection_outside_the_offer_never_opens_gameplay() {
     let now = Instant::now();
     let proof = secret().answer(2, Some(1));
     guest.handle(&encode(&Msg::Welcome { id: 1, proof, agreed: Offer::default() }), addr(1), now);
-    guest.handle(&encode(&Msg::State { id: 0, seq: 1, state: state(1.0) }), addr(1), now);
+    guest.handle(&encode(&Msg::State { id: 0, seq: 1, state: Box::new(state(1.0)) }), addr(1), now);
     assert_eq!(guest.host_addr(), None);
     assert_eq!(guest.id(), None);
     assert!(guest.take_events().is_empty());

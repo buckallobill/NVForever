@@ -89,6 +89,9 @@ mod wit_v03 {
             "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
+            "nvforever:api/objects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::objects,
+            "nvforever:api/attachments@0.2.0": crate::runtime::v02::nvforever::api0_2_0::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
         },
     });
@@ -334,7 +337,39 @@ impl Data {
         })
     }
 
-    fn v03_stage(
+    pub(super) fn mint_rig(&self) -> Result<HandleToken, types::Error> {
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        let owner_count = state
+            .handles()
+            .owner_kind_len(&owner, owned_handles::HandleKind::SkinnedRig);
+        if owner_count >= phase3e::MAX_SKINNED_RIGS_PER_MOD {
+            return Err(failed(format!(
+                "skinned rig quota exceeded (max {} per mod)",
+                phase3e::MAX_SKINNED_RIGS_PER_MOD
+            )));
+        }
+        let global_count = state
+            .handles()
+            .kind_len(owned_handles::HandleKind::SkinnedRig);
+        if global_count >= phase3e::MAX_GLOBAL_SKINNED_RIGS {
+            return Err(failed(format!(
+                "global skinned rig quota exceeded (max {})",
+                phase3e::MAX_GLOBAL_SKINNED_RIGS
+            )));
+        }
+        let token = state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(owned_handles::HandleKind::SkinnedRig, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)?;
+        Ok(token)
+    }
+
+    pub(super) fn v03_stage(
         &self,
         interface: &str,
         permission: &str,
@@ -1711,7 +1746,8 @@ pub(super) async fn call_mod_with_fuel(
     {
         return Err(failed("interop call-mod rate limit exceeded"));
     }
-    let caller_remaining = store.get_fuel().unwrap_or(0);
+    // The caller's own budget, not the reserve held back past it.
+    let caller_remaining = store.get_fuel().unwrap_or(0).saturating_sub(store.data().fuel_reserve);
     if caller_remaining < phase3d::MIN_INTEROP_CALL_FUEL {
         return Err(failed("insufficient caller fuel for interop call"));
     }
@@ -1730,7 +1766,8 @@ pub(super) async fn call_mod_with_fuel(
         })
         .await;
     let remaining_after = caller_remaining.saturating_sub(callee_used);
-    let _ = store.set_fuel(remaining_after);
+    let reserve = store.data().fuel_reserve;
+    let _ = store.set_fuel(remaining_after.saturating_add(reserve));
     result
 }
 
@@ -1783,7 +1820,7 @@ fn from_wit_ragdoll_group(g: anim_ik::RagdollBoneGroup) -> RagdollBoneGroup {
     }
 }
 
-fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
+pub(super) fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
     if handle.kind != anim_ik::AnimIkHandleKind::SkinnedRig {
         return Err(invalid_arg("handle is not an anim-ik skinned-rig handle"));
     }
@@ -1806,34 +1843,9 @@ impl anim_ik::Host for Data {
             speed: spec.speed,
         };
         let validated = phase3e::validate_skinned_rig_spec(&domain).map_err(invalid_arg)?;
+        let token = self.mint_rig()?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        state.drain_finished_phase2a_handles();
-        let owner_count = state
-            .handles()
-            .owner_kind_len(&owner, owned_handles::HandleKind::SkinnedRig);
-        if owner_count >= phase3e::MAX_SKINNED_RIGS_PER_MOD {
-            return Err(failed(format!(
-                "skinned rig quota exceeded (max {} per mod)",
-                phase3e::MAX_SKINNED_RIGS_PER_MOD
-            )));
-        }
-        let global_count = state
-            .handles()
-            .kind_len(owned_handles::HandleKind::SkinnedRig);
-        if global_count >= phase3e::MAX_GLOBAL_SKINNED_RIGS {
-            return Err(failed(format!(
-                "global skinned rig quota exceeded (max {})",
-                phase3e::MAX_GLOBAL_SKINNED_RIGS
-            )));
-        }
-        let token = state
-            .insert_handle(
-                &owner,
-                OwnedResource::new(owned_handles::HandleKind::SkinnedRig, 0),
-                std::collections::BTreeSet::new(),
-            )
-            .map_err(scope_error)?;
         state.record_phase3e_command(
             &owner,
             Phase3eCommand::SpawnSkinnedRig {
@@ -1867,6 +1879,9 @@ impl anim_ik::Host for Data {
             .handles()
             .get(&owner, token, owned_handles::HandleKind::SkinnedRig)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        if state.phase2d().is_some_and(|host| host.frozen(token)) {
+            return Ok(());
+        }
         // Motion tickets are synchronous; the engine applies this pose later.
         if let Some(scene) = state.phase3b() {
             scene.direct_transform(&owner, token);
@@ -2019,6 +2034,21 @@ impl anim_ik::Host for Data {
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
         state.record_phase3e_command(&owner, Phase3eCommand::DestroySkinnedRig { token });
         Ok(())
+    }
+
+    fn actor_bone(&mut self, actor: u32, name: String) -> Result<Option<anim_ik::BonePose>, types::Error> {
+        self.v03_stage("anim-ik", "anim.rig", false)?;
+        if self.motion {
+            return Err(gameplay::error(ErrorCode::WrongStage, "actor-bone requires the gameplay tier"));
+        }
+        let name = phase3e::validate_name("bone", &name).map_err(invalid_arg)?;
+        let state = self.scope.state();
+        Ok(state.phase3e()
+            .and_then(|host| host.actor_bone(&self.scope.owner, actor, name))
+            .map(|pose| anim_ik::BonePose {
+                pos: to_wit_vec3(pose.pos),
+                rot: to_wit_quat(pose.rot),
+            }))
     }
 
     fn set_ik_target(

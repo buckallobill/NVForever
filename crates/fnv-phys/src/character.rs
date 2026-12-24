@@ -18,6 +18,28 @@ use rapier3d::parry::query::{DefaultQueryDispatcher, PersistentQueryDispatcher, 
 use rapier3d::prelude::*;
 use std::cell::RefCell;
 
+// Select once per query. The ordinary predicate never inspects rig tags.
+// Both borrowed closures must outlive the pipeline using the filter.
+macro_rules! character_filter {
+    ($filter:ident, $world:ident, $c:ident, $stock:ident) => {
+        // A mod rig's box is a target for shots: it stops no body.
+        let boxes = !$world.rig_boxes.is_empty();
+        let rigs = &$world.rig_bodies;
+        let actor = $c.id;
+        let extended = |h, co: &Collider| {
+            co.user_data & crate::rig_collision::RIG_BOX == 0
+                && crate::rig_collision::blocks(rigs, co.user_data, actor)
+                    .unwrap_or_else(|| $stock(h, co))
+        };
+        let base = QueryFilter::default().exclude_sensors().exclude_rigid_body($c.body);
+        let $filter = if rigs.is_empty() && !boxes {
+            base.predicate(&$stock)
+        } else {
+            base.predicate(&extended)
+        };
+    };
+}
+
 #[derive(Default)]
 struct ContactScratch {
     collisions: Vec<CharacterCollision>,
@@ -250,6 +272,10 @@ pub struct Character {
     /// Reference colliders on these layers do not block the character; default
     /// [`crate::layers::character_ignores`] [hypothesis].
     pub ignore_layers: crate::layers::LayerSet,
+    /// Resident characters treat solid mod bodies as walls, even below step height.
+    pub avoid_mod_bodies: bool,
+    /// Optional carrier excluded from this controller's casts and contacts while seated.
+    pub carrier: Option<Key>,
     /// Gap kept from the support (the controller's offset), from the last support found
     /// ([`CharacterParams::rest_gap`]).
     pub gap: f32,
@@ -678,6 +704,8 @@ impl PhysWorld {
             vertical_speed: 0.0,
             grounded: false,
             ignore_layers: crate::layers::character_ignores(),
+            avoid_mod_bodies: false,
+            carrier: None,
             gap: params.skin,
             swimming: false,
             velocity: [0.0, 0.0],
@@ -734,7 +762,10 @@ impl PhysWorld {
         let mut manifolds: Vec<ContactManifold> = Vec::new();
         for (handle, collider) in query.intersect_aabb_conservative(bounds) {
             let Some(owner) = Owner::decode(collider.user_data) else { continue };
-            if !interested(owner) {
+            if collider.user_data & crate::rig_collision::RIG_BOX != 0 {
+                continue;
+            }
+            if c.carrier == Some(owner.key()) || !interested(owner) {
                 continue;
             }
             let corpse = matches!(owner, Owner::Actor { layer: crate::layers::DEAD_BIP, .. });
@@ -871,7 +902,9 @@ impl PhysWorld {
         }
         let p = &c.params;
         let filter = crate::world::Filter { exclude_layers: c.ignore_layers, no_dynamic: true, no_actors: true, ..Default::default() };
+        let solid_rigs = self.has_rig_colliders();
         let q = self.queries();
+        let q = if solid_rigs { q.for_character(c.ignore_layers, false) } else { q };
         let (mut top, bottom) = (at[2] + SPOT_UP, at[2] - SPOT_DOWN);
         // Walkable surfaces met: (rest height, distance from `at`, the hit).
         let mut supports: Vec<(f32, f32, crate::world::RayHit)> = Vec::new();
@@ -1136,8 +1169,8 @@ impl PhysWorld {
     /// the upper half (a ceiling over the head).
     fn caught_under(&self, c: &Character, feet: [f32; 3]) -> Option<f32> {
         let k = self.k;
-        let solid = solid_for(c.ignore_layers, c.passes_characters);
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
+        character_filter!(filter, self, c, solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let offset = c.gap.min(WALL_GAP).max(c.params.skin);
         let opts = ShapeCastOptions {
@@ -1159,8 +1192,8 @@ impl PhysWorld {
     /// [`FREE_DIRECTIONS`] directions makes no headway ([`Self::free_if_pinned`]).
     fn boxed_in(&self, c: &Character) -> bool {
         let k = self.k;
-        let solid = solid_for(c.ignore_layers, c.passes_characters);
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
+        character_filter!(filter, self, c, solid);
         let q = self.w.query_pipeline_with_filter(filter);
         let kcc = c.controller(k);
         let pos = Pose::from_translation(c.center(k));
@@ -1229,8 +1262,8 @@ impl PhysWorld {
             // Untucked as soon as the whole character fits where the step left it, with the
             // controller's skin to spare above the head.
             let k = self.k;
-            let solid = solid_for(c.ignore_layers, c.passes_characters);
-            let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+            let solid = solid_for(c.ignore_layers, c.passes_characters, c.carrier);
+            character_filter!(filter, self, c, solid);
             let q = self.w.query_pipeline_with_filter(filter);
             c.tucked = !fits(&q, c.shape.as_ref(), &Pose::from_translation(c.center(k) + Vector::Z * (c.params.skin * k)), k);
         }
@@ -1315,8 +1348,13 @@ impl PhysWorld {
         let k = self.k;
         let ignore = c.ignore_layers;
         let passes = c.passes_characters;
-        let solid = solid_for(ignore, passes);
-        let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+        let accepts = solid_for(ignore, passes, c.carrier);
+        let npc = c.avoid_mod_bodies;
+        let solid = |h, co: &Collider| {
+            accepts(h, co) && !(npc && co.collision_groups() == crate::actors::NO_CONTACTS
+                && self.vehicle_target(Owner::decode(co.user_data)))
+        };
+        character_filter!(filter, self, c, solid);
         // No cast or contact callback writes the physics world. All sweeps
         // below can borrow the same immutable view and character filter.
         let q = self.w.query_pipeline_with_filter(filter);
@@ -1582,7 +1620,27 @@ impl PhysWorld {
             }
         }
         let pos = Pose::from_translation(c.center(k));
-        let kcc = c.controller(k);
+        let mut kcc = c.controller(k);
+        // Check the actual fixed-step displacement, including pushes and turns between
+        // AI updates. Neither Rapier's autostep nor our second stair attempt may lift
+        // the capsule onto one of these bodies.
+        let mut no_step = false;
+        if npc {
+            let end = [c.feet[0] + desired.x, c.feet[1] + desired.y, c.feet[2]];
+            let radius = c.params.radius + c.params.skin + 2.0;
+            for o in self.npc_obstacles() {
+                if o.blocks(c.feet, end, radius, c.params.height) {
+                    desired.x = 0.0;
+                    desired.y = 0.0;
+                    no_step = true;
+                    break;
+                }
+                no_step |= o.blocks(c.feet, c.feet, radius + c.params.step_width, c.params.height);
+            }
+            if no_step {
+                kcc.autostep = None;
+            }
+        }
         let ContactScratch { collisions, step_hits, touched: touched_handles, walls, manifolds } = scratch;
         collisions.clear();
         step_hits.clear();
@@ -1734,7 +1792,7 @@ impl PhysWorld {
             let got = Vector::new(moved.translation.x, moved.translation.y, 0.0);
             want.length() > 1e-6 && got.dot(want) < STEP_BLOCKED * want.length_squared()
         };
-        let may_step = !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
+        let may_step = !no_step && !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
         if may_step && blocked && (wedged_from.is_some() || collisions.iter().any(|h| h.hit.normal1.z < walkable && h.hit.normal1.z > -walkable)) {
             #[cfg(test)]
             let q = view!();
@@ -2225,8 +2283,17 @@ impl PhysWorld {
     /// impulses, and the character goes to its new place at the next step.
     pub fn apply_move(&mut self, c: &Character, push: Push) {
         if !push.collisions.is_empty() {
-            let solid = solid_for(push.ignore, push.passes);
-            let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+            let solid = solid_for(push.ignore, push.passes, c.carrier);
+            // The library's push reaches every dynamic body close to the character, not only those the move met:
+            // leave out here too what characters do not push, or a hit on anything beside a car shoves the car.
+            // A heavy body's colliders leave `CHARACTER_SOLVER` out; so do every vehicle's, light ones included,
+            // which are still pushed.
+            let light: Vec<ColliderHandle> = self.vehicle_bodies.keys().filter_map(|&b| self.w.bodies.get(b))
+                .filter(|b| b.mass() <= PUSH_MAX_MASS).flat_map(|b| b.colliders().iter().copied()).collect();
+            let pushed = |h: ColliderHandle, co: &Collider| {
+                solid(h, co) && (co.collision_groups().filter.contains(CHARACTER_SOLVER) || light.contains(&h))
+            };
+            character_filter!(filter, self, c, pushed);
             let w = &mut self.w;
             let mut q = w.broad_phase.as_query_pipeline_mut(
                 w.narrow_phase.query_dispatcher(),
@@ -2299,11 +2366,14 @@ fn select_wall_normal(
 /// What a character collides with: placed objects not on the layers it ignores, other
 /// characters unless it passes through them; never actor hit volumes (shots only,
 /// combat.md §5.2).
-fn solid_for(ignore: crate::layers::LayerSet, passes: bool) -> impl Fn(ColliderHandle, &Collider) -> bool {
-    move |_: ColliderHandle, co: &Collider| solid_owner(Owner::decode(co.user_data), ignore, passes)
+fn solid_for(ignore: crate::layers::LayerSet, passes: bool, carrier: Option<Key>) -> impl Fn(ColliderHandle, &Collider) -> bool {
+    move |_: ColliderHandle, co: &Collider| {
+        let owner = Owner::decode(co.user_data);
+        !carrier.is_some_and(|key| owner.is_some_and(|o| o.key() == key)) && solid_owner(owner, ignore, passes)
+    }
 }
 
-fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {
+pub(crate) fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {
     match owner {
         Some(Owner::Ref { layer, .. }) => !ignore.contains(layer),
         Some(Owner::Actor { .. }) => false,

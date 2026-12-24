@@ -207,15 +207,13 @@ pub fn drop(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn set_ownership(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let owner = a.opt_form(0).unwrap_or(FormId::PLAYER_BASE);
-    g.world.get(r).map_err(|e| e.to_string())?.extra.owner = Some(owner);
-    g.showoff.temp_owners.remove(&r);
+    g.set_reference_owner(r, Some(owner), None)?;
     none()
 }
 
 pub fn clear_ownership(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    g.world.get(r).map_err(|e| e.to_string())?.extra.owner = None;
-    g.showoff.temp_owners.remove(&r);
+    g.set_reference_owner(r, None, None)?;
     none()
 }
 

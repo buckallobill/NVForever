@@ -63,6 +63,7 @@ pub enum HandleKind {
     Terminal,
     StatusEffect,
     VehicleJoint,
+    Attachment,
     ReplicatedEntity,
     InteriorCell,
     DoorPortal,
@@ -96,7 +97,7 @@ pub enum HandleKind {
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -126,6 +127,7 @@ impl HandleKind {
         Self::Terminal,
         Self::StatusEffect,
         Self::VehicleJoint,
+        Self::Attachment,
         Self::ReplicatedEntity,
         Self::InteriorCell,
         Self::DoorPortal,
@@ -190,6 +192,7 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
+            Self::Attachment => "attachment",
             Self::ReplicatedEntity => "replicated-entity",
             Self::InteriorCell => "interior-cell",
             Self::DoorPortal => "door-portal",
@@ -257,7 +260,7 @@ impl HandleKind {
             Self::DialogueTree | Self::ActivatorPrompt | Self::DialogueScene => {
                 CleanupDomain::Dialogue
             }
-            Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
+            Self::Vehicle | Self::VehicleJoint | Self::Attachment => CleanupDomain::Vehicle,
             Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
             Self::Projectile | Self::VatsPart => CleanupDomain::Combat,
             Self::ReplicatedEntity => CleanupDomain::CoopNet,
@@ -504,6 +507,26 @@ impl OwnedHandleRegistry {
         Ok(token)
     }
 
+    /// Replace a streamed rig's token atomically, retaining quota and dependency edges.
+    pub(crate) fn renew_rig(&mut self, owner: &OwnerScope, old: HandleToken) -> Option<HandleToken> {
+        let entry = self.get(owner, old, HandleKind::SkinnedRig).ok()?.clone();
+        let next = HandleToken::new(self.last.checked_add(1)?)?;
+        self.last = next.get();
+        self.remove_uncommitted(owner, old);
+        self.restore(next, entry);
+        for dependent in self.by_token.values_mut() {
+            if dependent.depends_on.remove(&old) {
+                dependent.depends_on.insert(next);
+                if dependent.resource.kind == HandleKind::MeshInstance
+                    && dependent.resource.backend == old.get()
+                {
+                    dependent.resource.backend = next.get();
+                }
+            }
+        }
+        Some(next)
+    }
+
     /// Add an edge `token -> dependency` between two handles of `owner`.
     pub fn add_dependency(
         &mut self,
@@ -711,6 +734,31 @@ mod tests {
     }
 
     #[test]
+    fn restored_rig_retargets_prop_and_releases_it_first() {
+        let mut registry = OwnedHandleRegistry::default();
+        let m = owner("sample", 1);
+        let old = registry.insert(&m, OwnedResource::new(HandleKind::SkinnedRig, 0), BTreeSet::new()).unwrap();
+        let prop = registry.insert(&m, OwnedResource::new(HandleKind::MeshInstance, old.get()), BTreeSet::from([old])).unwrap();
+        let next = registry.renew_rig(&m, old).unwrap();
+        assert_eq!(registry.get(&m, prop, HandleKind::MeshInstance).unwrap().resource.backend, next.get());
+        assert_eq!(registry.release(&m, next, HandleKind::SkinnedRig).unwrap()[0].0, prop);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn streaming_renews_only_owned_rigs() {
+        let mut registry = OwnedHandleRegistry::default();
+        let m = owner("sample", 1);
+        let old = registry.insert(&m, OwnedResource::new(HandleKind::SkinnedRig, 0), BTreeSet::new()).unwrap();
+        assert!(registry.renew_rig(&owner("other", 1), old).is_none());
+        let new = registry.renew_rig(&m, old).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get(&m, old, HandleKind::SkinnedRig).is_err());
+        assert!(registry.get(&m, new, HandleKind::SkinnedRig).is_ok());
+    }
+
+    #[test]
     fn tokens_are_monotonic_nonzero_and_never_reused() {
         let mut registry = OwnedHandleRegistry::default();
         let m = owner("m", 1);
@@ -871,7 +919,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 59);
+        assert_eq!(HandleKind::ALL.len(), 60);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

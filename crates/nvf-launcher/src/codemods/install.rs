@@ -31,7 +31,7 @@ const MAX_COMPONENT: u64 = 32 * 1024 * 1024;
 // The game's script package rules (`fnv_codemod::MAX_SCRIPT_*`).
 const MAX_SCRIPT_FILES: usize = 32;
 const MAX_SCRIPT_BYTES: u64 = 128 * 1024;
-const MAX_TOTAL_SCRIPT_BYTES: u64 = 512 * 1024;
+const MAX_TOTAL_SCRIPT_BYTES: u64 = 1024 * 1024;
 const MAX_EXPANDED: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 1024;
 

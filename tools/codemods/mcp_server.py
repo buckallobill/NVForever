@@ -51,6 +51,8 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "content.define",
         "ai.control",
         "dialogue.write",
+        "world.collide",
+        "actors.attach",
         "vehicles.control",
     },
     "0.3": {

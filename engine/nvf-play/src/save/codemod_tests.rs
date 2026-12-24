@@ -205,6 +205,7 @@ fn hello_console_reload_and_save_load_keep_storage_and_reset_instance_state() {
             runtime_forms_v1: None,
             codemod_world_v1: None,
             codemod_vehicles_v1: None,
+            surfaces_v1: None,
         };
         rt.codemods = Session::start(Some(&launch), saved, &mut rt.game);
         assert_eq!(

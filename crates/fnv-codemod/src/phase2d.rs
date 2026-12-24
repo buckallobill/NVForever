@@ -12,6 +12,32 @@ use crate::ScopeEvent;
 pub const CODEMOD_VEHICLE_TRUNK_FORM_BASE: u32 = 0xFE7F_7000;
 pub const CODEMOD_VEHICLE_TRUNK_FORM_END: u32 = 0xFE7F_8000;
 
+pub const MAX_SOLID_RIGS: usize = 8;
+pub const MAX_RIG_SHAPES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigColliders {
+    pub shapes: Vec<RigShape>,
+    pub ignore: Vec<u32>,
+    pub actors: bool,
+    pub world: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RigShape {
+    pub bone: Option<String>,
+    pub offset: [f32; 3],
+    pub rot: [f32; 4],
+    pub geometry: RigGeometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RigGeometry {
+    Sphere(f32),
+    Capsule(f32, f32),
+    Box([f32; 3]),
+}
+
 pub const MAX_VEHICLES_PER_MOD: usize = 16;
 pub const MAX_VEHICLE_DEFS_PER_MOD: usize = 32;
 pub const MAX_VEHICLE_WHEELS: usize = 8;
@@ -33,6 +59,7 @@ pub const MAX_WINCH_SPEED: f32 = 5_000.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Wheeled,
+    Tracked,
     Bike,
     HoverBoat,
     VtolAircraft,
@@ -126,6 +153,7 @@ pub struct VehicleControls {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelState {
+    pub surface: &'static str,
     pub grounded: bool,
     pub slip: f32,
     pub travel: f32,
@@ -135,6 +163,7 @@ pub struct WheelState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleState {
+    pub surface: &'static str,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub linear_vel: [f32; 3],
@@ -149,6 +178,7 @@ pub struct VehicleState {
 impl Default for VehicleState {
     fn default() -> Self {
         Self {
+            surface: "road",
             pos: [0.0; 3],
             rot: [0.0, 0.0, 0.0, 1.0],
             linear_vel: [0.0; 3],
@@ -197,10 +227,424 @@ pub struct VehicleJointSpec {
     pub winch_speed: f32,
 }
 
+/// Model-space offset relative to the drawn body root or selected glTF node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PropTransform {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleProp {
+    pub asset: String,
+    /// Vehicle part or rig bone. Mesh instances always use the root.
+    pub part: Option<String>,
+    pub local: PropTransform,
+    pub visible: bool,
+    pub tint: Option<crate::phase2a::Rgb>,
+}
+
+/// The model axis (glTF, +Y up) that points to a vehicle's front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelForward {
+    PosX,
+    NegX,
+    PosZ,
+    NegZ,
+}
+
+/// How a defined vehicle's model maps to game space (`vehicles.set-model-transform`);
+/// a field left out keeps the engine's guess from the model's wheel nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModelTransform {
+    /// Game units per model unit (70 for a metre model).
+    pub scale: Option<f32>,
+    pub forward: Option<ModelForward>,
+}
+
+pub fn validate_model_transform(transform: &ModelTransform) -> Result<(), String> {
+    if let Some(scale) = transform.scale {
+        if !(scale.is_finite() && (0.001..=1000.0).contains(&scale)) {
+            return Err(format!("model_scale must be in 0.001..=1000, got {scale}"));
+        }
+    }
+    Ok(())
+}
+
+pub enum ObjectTarget<'a> {
+    Handle(HandleToken),
+    Id(&'a str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ObjectSpec {
+    Rig(crate::phase3e::SkinnedRigSpec),
+    Mesh(crate::phase2a::MeshInstanceSpec),
+    WorldRef { alias: u32, spec: crate::phase2c::SpawnRefSpec },
+}
+
+impl ObjectSpec {
+    pub fn handle_kind(&self) -> crate::owned_handles::HandleKind {
+        use crate::owned_handles::HandleKind;
+        match self {
+            Self::Rig(_) => HandleKind::SkinnedRig,
+            Self::Mesh(_) => HandleKind::MeshInstance,
+            Self::WorldRef { .. } => HandleKind::WorldReference,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAction {
+    Spawn,
+    Park,
+    Restore,
+}
+
+/// Called between guest transactions. Parking keeps the ownership reservation.
+pub trait ObjectBackend: Send + Sync {
+    fn move_rig(&self, _owner: &OwnerScope, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale:f32) -> bool { false }
+    fn stream(&self, owner: &OwnerScope, token: HandleToken, spec: &ObjectSpec, action: StreamAction) -> Option<HandleToken>;
+}
+
+pub struct ParkedObject {
+    pub kind: &'static str,
+    pub scale: f32,
+    pub persist_id: String,
+    pub definition: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectStreamed {
+    pub kind: crate::owned_handles::HandleKind,
+    pub persist_id: String,
+    pub token: HandleToken,
+    pub loaded: bool,
+}
+
+pub fn validate_object(id: &str, data: Option<&str>) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("persist_id must contain 1..=64 UTF-8 bytes".into());
+    }
+    if data.is_some_and(|s| s.len() > 65536) {
+        return Err("object data exceeds 64 KiB".into());
+    }
+    Ok(())
+}
+
+/// Per-handle limits in game units, seconds and degrees.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrashTolerance {
+    pub min_impact_speed: f32,
+    pub head_on_angle: f32,
+    pub max_land_fall_speed: f32,
+    pub max_land_pitch: f32,
+    pub max_land_lean: f32,
+    pub max_land_yaw: f32,
+    pub flip_angle: f32,
+    pub min_melee_damage: f32,
+    pub min_power_damage: f32,
+    pub min_blast_damage: f32,
+    pub max_blast_distance: f32,
+}
+
+/// Where the local player's Activate on a mod's ride mesh stands (API 0.4 vehicle-motion).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UseState {
+    #[default]
+    Idle,
+    Pressed,
+    Asked,
+    Seated,
+    Refused,
+}
+
+/// Where a held ride stands: ground point, heading (radians clockwise from north), seats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RidePlace {
+    pub pos: [f32; 3],
+    /// How it lies: x, y, z, w.
+    pub rot: [f32; 4],
+    pub heading: f32,
+    pub seats: Vec<[f32; 3]>,
+}
+
+/// How a ride that lies on the ground is stood up when someone gets on: after `wait` seconds,
+/// over `time` seconds. Without one it is upright at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideRise {
+    pub wait: f32,
+    pub time: f32,
+}
+
+impl RideRise {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(0.0..=5.0).contains(&self.wait) { return Err("ride rise wait must be 0 to 5 seconds"); }
+        if !(0.1..=5.0).contains(&self.time) { return Err("ride rise time must be 0.1 to 5 seconds"); }
+        Ok(())
+    }
+}
+
+/// How a driver's hands hold a vehicle's `grip_l` and `grip_r` nodes. Without one they hold
+/// where the nodes are, palms and fingers as the engine has them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripHold {
+    /// The palms turn as far as the nodes have turned from where the model has them.
+    pub turn: bool,
+    /// Left and right: 0, fingers closed round the grip, to 1, straight.
+    pub open: [f32; 2],
+}
+
+impl GripHold {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.open.iter().all(|o| (0.0..=1.0).contains(o)) { return Err("a hand's opening must be 0 to 1"); }
+        Ok(())
+    }
+}
+
+/// What a [`SeatKey`] moves (API 0.4 `vehicle-motion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatPart { Hips, Head, LeftHand, RightHand, LeftFoot, RightFoot, Turn, Door }
+
+/// What a [`SeatKey`]'s `pos` is measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatAnchor { Standing, Seated, Vehicle, Door, Body }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatKey {
+    pub part: SeatPart,
+    pub time: f32,
+    pub anchor: SeatAnchor,
+    pub pos: [f32; 3],
+    pub lift: f32,
+}
+
+/// How a body gets into or out of a seat: timed targets, in key order for each part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatMotion {
+    pub duration: f32,
+    pub keys: Vec<SeatKey>,
+}
+
+pub const MAX_SEAT_KEYS: usize = 128;
+
+impl SeatMotion {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(0.1..=10.0).contains(&self.duration) { return Err("seat motion duration must be 0.1 to 10 seconds"); }
+        if self.keys.len() > MAX_SEAT_KEYS { return Err("too many seat motion keys"); }
+        for (i, k) in self.keys.iter().enumerate() {
+            if !(0.0..=self.duration).contains(&k.time) { return Err("seat key time outside the motion"); }
+            if self.keys[..i].iter().any(|p| p.part == k.part && p.time >= k.time) {
+                return Err("a part's seat keys must go forward in time");
+            }
+            if !k.pos.iter().all(|x| x.is_finite() && x.abs() <= 1024.0) || !k.lift.is_finite() || k.lift.abs() > 256.0 {
+                return Err("seat key out of range");
+            }
+            if matches!(k.part, SeatPart::Turn | SeatPart::Door) && !(0.0..=1.0).contains(&k.pos[0]) {
+                return Err("a turn or door key is a fraction, 0 to 1");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How the hips lie at one moment of a way out: which way they face and which way the back goes
+/// up from them, along the vehicle's right, forward and up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyKey {
+    pub time: f32,
+    pub front: [f32; 3],
+    pub up: [f32; 3],
+}
+
+/// A place to stand after leaving a seat, and the way there (API 0.4 `vehicle-motion`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeatExit {
+    pub pos: [f32; 3],
+    /// Nothing solid may stand between this point and `pos`.
+    pub through: Option<[f32; 3]>,
+    pub motion: Option<SeatMotion>,
+    /// In time order, for a body that does not go from the seat to its feet upright.
+    pub body: Vec<BodyKey>,
+    /// The seat whose door it goes through, where not its own.
+    pub door: Option<u8>,
+}
+
+pub const MAX_SEAT_EXITS: usize = 8;
+pub const MAX_BODY_KEYS: usize = 32;
+/// The most a throw turns, radians a second [design]: about two turns.
+pub const MAX_THROW_SPIN: f32 = 12.0;
+
+impl SeatExit {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.door.is_some_and(|s| s >= 8) { return Err("no such seat"); }
+        let near = |p: &[f32; 3]| p.iter().all(|x| x.is_finite() && x.abs() <= 1024.0);
+        if !near(&self.pos) || self.through.is_some_and(|p| !near(&p)) { return Err("seat exit out of range"); }
+        let Some(motion) = &self.motion else {
+            return if self.body.is_empty() { Ok(()) } else { Err("body keys need a motion") };
+        };
+        motion.validate()?;
+        if self.body.len() > MAX_BODY_KEYS { return Err("too many body keys"); }
+        for (i, k) in self.body.iter().enumerate() {
+            if !(k.time > 0.0 && k.time < motion.duration) { return Err("body key time outside the motion"); }
+            if i > 0 && self.body[i - 1].time >= k.time { return Err("body keys must go forward in time"); }
+            if !near(&k.front) || !near(&k.up) { return Err("body key out of range"); }
+            let len = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let [a, b] = [k.front, k.up];
+            let across = len([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]);
+            if across < 0.1 * len(a) * len(b) || across < 1e-3 { return Err("a body key's front and up must be two directions"); }
+        }
+        Ok(())
+    }
+}
+
+/// Resolved per-ride settings. See API 0.4 ride-crash for units and ranges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideFeel {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub travel: f32,
+    pub rough_absorption: f32,
+    pub steering: f32,
+    pub lean_response: f32,
+    pub terrain_slip_deg: f32,
+    pub air_pitch: f32,
+    pub air_gravity: f32,
+    pub landing_absorption: f32,
+    pub chase_lag: f32,
+    pub chase_pullback: f32,
+}
+
+impl Default for RideFeel {
+    fn default() -> Self {
+        Self {
+            stiffness: 1.0,
+            damping: 1.0,
+            travel: 1.0,
+            rough_absorption: 0.0,
+            steering: 1.0,
+            lean_response: 1.0,
+            terrain_slip_deg: 0.0,
+            air_pitch: 1.0,
+            air_gravity: 1.0,
+            landing_absorption: 0.0,
+            chase_lag: 1.0,
+            chase_pullback: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActorAnchor {
+    Rig(HandleToken, Option<String>),
+    Reference(u32),
+    Vehicle(HandleToken, u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttachmentPatch {
+    pub local_offset: Option<[f32; 3]>,
+    pub actor_offset: Option<[f32; 3]>,
+    pub local_rot: Option<[f32; 4]>,
+    pub exit_offset: Option<[f32; 3]>,
+    pub camera_smoothing: Option<f32>,
+    pub first_person: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentSpec {
+    pub actor: u32,
+    pub anchor: ActorAnchor,
+    pub options: AttachmentPatch,
+    pub carry_velocity: bool,
+    pub gunner: bool,
+    pub yaw_limit: f32,
+    pub pitch_limit: f32,
+    pub pose: Option<String>,
+    pub fall_speed: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentEvent {
+    pub actor: u32,
+    pub attached: bool,
+    pub position: [f32; 3],
+    pub reason: &'static str,
+    pub pose: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttachmentExit {
+    pub exit_offset: Option<[f32; 3]>,
+    pub safe_drop: bool,
+    pub impulse: Option<[f32; 3]>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    /// A write to an object's surface state, checked by [`Phase2dHost::check_surface`].
+    Surface { target: crate::surface::SurfaceTarget, op: crate::surface::SurfaceOp },
+    RigColliders { token: HandleToken, spec: Option<RigColliders> },
+    AttachActor { token: HandleToken, spec: AttachmentSpec },
+    UpdateAttachment { token: HandleToken, patch: AttachmentPatch },
+    DetachActor { token: HandleToken, exit: AttachmentExit },
+    SetRideFeel { token: HandleToken, feel: RideFeel },
+    /// The mod answers the local player's Activate on this ride mesh.
+    HoldUse { token: HandleToken, hold: bool },
+    /// Seat the local player on this ride mesh; `None` is the seat Activate would give.
+    SeatPlayer { token: HandleToken, seat: Option<u8> },
+    AddRideView(RideViewDelta),
+    SetCrashTolerance { token: HandleToken, tolerance: CrashTolerance },
+    SetOwner { token: HandleToken, kind: String, id: u32, reference: Option<u32> },
+    SetRidePowerLimit { asset: String, limit: f32 },
+    ForceMeshExit { token: HandleToken, actor: u32, generation: u32 },
+    SetPowerLimit { token: HandleToken, limit: f32 },
+    DoorPolicy { token: HandleToken, enabled: bool, reach: f32 },
+    Rider { token: HandleToken, actor: u32, offset: Option<[f32;3]> },
+    SetPassThrough { token: HandleToken, refs: Vec<u32> },
+    BindObject { token: HandleToken, persist_id: String, data: Option<String>, spec: ObjectSpec },
+    SetObjectDefinition { persist_id: String, asset_path: String },
+    SpawnPersistentVehicle {
+        token: HandleToken,
+        vehicle_key: String,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        persist_id: String,
+        data: Option<String>,
+    },
+    HoldObject { token: HandleToken, held: bool },
+    SetObjectData { persist_id: String, data: String },
+    AttachBodyProp {
+        parent: HandleToken,
+        token: HandleToken,
+        prop: VehicleProp,
+    },
+    AttachProp {
+        vehicle: HandleToken,
+        token: HandleToken,
+        prop: VehicleProp,
+    },
+    UpdateProp {
+        vehicle: HandleToken,
+        token: HandleToken,
+        local: PropTransform,
+        visible: bool,
+    },
     DefineVehicle {
         spec: VehicleSpec,
+    },
+    /// How the mod's vehicle `vehicle_key` model maps to game space.
+    SetModelTransform {
+        vehicle_key: String,
+        transform: ModelTransform,
+    },
+    /// What the mod's vehicles of `vehicle_key` are struck as ([`hit_material`]).
+    SetHitMaterial {
+        vehicle_key: String,
+        material: Option<&'static str>,
     },
     SpawnVehicle {
         token: HandleToken,
@@ -221,6 +665,58 @@ pub enum Phase2dCommand {
         token: HandleToken,
         torque: [f32; 3],
     },
+    /// How a ride that lies on the ground is stood up when someone gets on; `None`: upright at once.
+    SetRideRise {
+        token: HandleToken,
+        rise: Option<RideRise>,
+    },
+    /// How a driver's hands hold the vehicle's grips; `None`: as the engine has them.
+    SetGrips {
+        token: HandleToken,
+        hold: Option<GripHold>,
+    },
+    /// How bodies get into (`entering`) or out of a seat; `None` is the built-in motion.
+    SetSeatMotion {
+        token: HandleToken,
+        seat: u8,
+        entering: bool,
+        motion: Option<SeatMotion>,
+    },
+    /// Where bodies get out of a seat, in the order tried; none is the seat's own `exit_offset`.
+    SetSeatExits {
+        token: HandleToken,
+        seat: u8,
+        exits: Vec<SeatExit>,
+    },
+    /// Throw whoever sits in the vehicle out of it as a ragdoll, world space.
+    ThrowActor {
+        token: HandleToken,
+        actor: u32,
+        velocity: [f32; 3],
+        spin: [f32; 3],
+    },
+    SetPassengerPose {
+        token: HandleToken,
+        seat: u8,
+        local_pos: [f32; 3],
+    },
+    /// Move a vehicle at rest; `rot` None keeps its heading, upright. `world` is the
+    /// exterior worldspace of `pos` when it is not the vehicle's own.
+    SetPose {
+        token: HandleToken,
+        pos: [f32; 3],
+        rot: Option<[f32; 4]>,
+        world: Option<u32>,
+    },
+    SetPivot {
+        token: HandleToken,
+        node: String,
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    },
     SetPartTransform {
         token: HandleToken,
         part_name: String,
@@ -237,8 +733,22 @@ pub enum Phase2dCommand {
         token: HandleToken,
         actor: u32,
     },
+    /// What the `[E]` prompt offers on this vehicle (validated by [`validate_use_prompt`]).
+    SetUsePrompt {
+        token: HandleToken,
+        prompt: VehicleUsePrompt,
+    },
     OpenVehicleTrunk {
         token: HandleToken,
+    },
+    /// Mechanic repair: clear every dent and restore the factory body.
+    RepairVehicle {
+        token: HandleToken,
+    },
+    /// How deep and wide this vehicle's body dents (validated by [`validate_dent_limits`]).
+    SetDentLimits {
+        token: HandleToken,
+        limits: VehicleDentLimits,
     },
     AiDriveTo {
         token: HandleToken,
@@ -269,7 +779,238 @@ pub enum Phase2dAction {
     Scope(ScopeEvent),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshMount {
+    pub actor: u32,
+    pub token: HandleToken,
+    pub persist_key: Option<String>,
+    pub generation: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountEvent {
+    pub mount: MeshMount,
+    pub mounted: bool,
+    pub forced: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RideWheel {
+    pub grounded: bool,
+    pub point: [f32; 3],
+    pub slip: f32,
+    pub surface: &'static str,
+}
+
+/// Native local ride, sampled at the end of the last update.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RideMotion {
+    pub generation: u32,
+    pub signed_speed: f32,
+    pub vertical_speed: f32,
+    pub bank: f32,
+    pub pitch: f32,
+    pub compression: [f32; 2],
+    pub seat: [f32; 3],
+    pub seat_rotation: [f32; 4],
+    pub eye: [f32; 3],
+    pub view: Option<(bool, [f32; 3], [f32; 4])>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideViewDelta {
+    pub generation: u32,
+    pub offset: [f32; 3],
+    pub angles: [f32; 3],
+}
+
+/// Present only while the local player is riding a mod bike.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RideStateSnapshot {
+    pub wheels: [RideWheel; 2],
+    pub motion: RideMotion,
+    pub power_key: String,
+    pub speed_kmh: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub airborne: bool,
+    pub asset: String,
+}
+
+/// What the `[E]` prompt offers on a mod's vehicle (`vehicles.set-use-prompt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum VehicleUsePrompt {
+    /// The nearest free seat or the trunk, named by the engine ("Drive", "Open Trunk").
+    #[default]
+    Default,
+    /// No prompt at all.
+    None,
+    /// This text in place of the seat or trunk verb.
+    Label(String),
+}
+
+/// Longest `label` a mod may give its vehicle's prompt.
+pub const MAX_USE_PROMPT_LABEL_BYTES: usize = 160;
+
+pub fn validate_use_prompt(prompt: &VehicleUsePrompt) -> Result<(), String> {
+    if let VehicleUsePrompt::Label(text) = prompt {
+        if text.trim().is_empty() || text.len() > MAX_USE_PROMPT_LABEL_BYTES {
+            return Err(format!("prompt label must be 1..={MAX_USE_PROMPT_LABEL_BYTES} bytes"));
+        }
+        if text.chars().any(char::is_control) {
+            return Err("prompt label contains control characters".into());
+        }
+    }
+    Ok(())
+}
+
+/// Body damage a vehicle carries until repaired.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDamageSummary {
+    pub dents: u32,
+    /// 0 (factory) ..= 1 (wrecked).
+    pub severity: f32,
+}
+
+/// Dent limits a mod sets on one of its vehicles, in game units; `None` keeps the engine
+/// default for that field.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDentLimits {
+    /// Deepest dent.
+    pub max_depth: Option<f32>,
+    /// Widest dent radius.
+    pub max_radius: Option<f32>,
+    /// Dent depth per km/h of speed change past the denting threshold.
+    pub depth_per_kmh: Option<f32>,
+}
+
+/// Deepest dent a mod may allow: 1 m.
+pub const MAX_DENT_DEPTH_LIMIT: f32 = 70.0;
+/// Narrowest widest-dent radius a mod may set: the engine's smallest dent, 25 cm.
+pub const MIN_DENT_RADIUS_LIMIT: f32 = 17.5;
+/// Widest dent radius a mod may allow: 3 m.
+pub const MAX_DENT_RADIUS_LIMIT: f32 = 210.0;
+/// Fastest dent growth a mod may allow, game units per km/h.
+pub const MAX_DENT_DEPTH_PER_KMH: f32 = 5.0;
+
+pub fn validate_dent_limits(limits: &VehicleDentLimits) -> Result<(), String> {
+    fn check(v: Option<f32>, lo: f32, hi: f32, label: &str) -> Result<(), String> {
+        match v {
+            Some(x) if !(x.is_finite() && x > 0.0 && x >= lo && x <= hi) => {
+                Err(format!("{label} must be in {lo}..={hi} game units, got {x}"))
+            }
+            _ => Ok(()),
+        }
+    }
+    check(limits.max_depth, 0.0, MAX_DENT_DEPTH_LIMIT, "max_depth")?;
+    check(limits.max_radius, MIN_DENT_RADIUS_LIMIT, MAX_DENT_RADIUS_LIMIT, "max_radius")?;
+    check(limits.depth_per_kmh, 0.0, MAX_DENT_DEPTH_PER_KMH, "depth_per_kmh")
+}
+
 pub trait Phase2dHost: Send + Sync {
+    fn object_owner(&self, _owner: &OwnerScope, _token: HandleToken) -> (&'static str, u32) {
+        ("none", 0)
+    }
+    fn local_seat(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<u8> { None }
+    fn passenger_pose(&self, _owner: &OwnerScope, _token: HandleToken, _seat: u8,
+        _offset: [f32; 3], _yaw_node: &str) -> Result<[f32; 3], String> {
+        Err("passenger pose unavailable".into())
+    }
+    fn remote_seat(&self, _owner: &OwnerScope, _token: HandleToken, _peer: u8) -> Option<u8> { None }
+    /// The velocity `actor` can be thrown out of their seat with now, or why they cannot.
+    fn throw_way(&self, _owner: &OwnerScope, _token: HandleToken, _actor: u32, _velocity: [f32; 3]) -> Result<[f32; 3], String> {
+        Err("vehicle host unavailable".into())
+    }
+    /// Reading a waiting press tells the engine the mod still has it.
+    fn use_state(&self, _owner: &OwnerScope, _token: HandleToken) -> UseState { UseState::Idle }
+    fn ride_place(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<RidePlace> { None }
+    fn track_speeds(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<[f32; 2], String> {
+        Err("tracked vehicle unavailable".into())
+    }
+    /// A vehicle's steering as its driver gives it, whichever player that is.
+    fn steering(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
+        Err("steering unavailable".into())
+    }
+    fn pivot_angle(&self, _owner: &OwnerScope, _token: HandleToken, _node: &str) -> Result<f32, String> {
+        Err("pivot unavailable".into())
+    }
+    fn is_guest(&self) -> bool { false }
+    /// Whether `op` can follow `staged`, the calls on `target` in the open transaction, which
+    /// also makes the object if `spawning`. For a new mark, its id.
+    fn check_surface(
+        &self, _owner: &OwnerScope, _target: &crate::surface::SurfaceTarget, _spawning: bool,
+        _staged: &[crate::surface::SurfaceOp], _op: &crate::surface::SurfaceOp,
+    ) -> Result<Option<u32>, crate::surface::SurfaceError> {
+        Err(crate::surface::SurfaceError::new(crate::surface::SurfaceErrorKind::Unavailable, "surfaces unavailable"))
+    }
+    fn surface_state(&self, _owner: &OwnerScope, _target: &crate::surface::SurfaceTarget)
+        -> Result<Option<std::sync::Arc<crate::surface::SurfaceState>>, crate::surface::SurfaceError> {
+        Err(crate::surface::SurfaceError::new(crate::surface::SurfaceErrorKind::Unavailable, "surfaces unavailable"))
+    }
+    fn can_limit_ride(&self, _key: &str) -> bool { true }
+    fn power_limit(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<f32, String> {
+        Err("vehicle unavailable".into())
+    }
+    fn door_policy(&self, _token: HandleToken) -> (bool, f32) { (false, 4.0) }
+    fn frozen(&self, _token: HandleToken) -> bool { false }
+    fn rider_frozen(&self, _actor: u32) -> bool { false }
+    fn forget_rig(&self, _token: HandleToken) {}
+    /// Keep the reservation if a persistent asset failed to materialize.
+    fn object_load_failed(&self, _owner: &OwnerScope, _token: HandleToken) -> bool { false }
+    fn before_object_reload(&self, _mod_id: &str, _world: &fnv_sim::world::World<'_>) {}
+    fn set_object_backend(&self, _backend: std::sync::Arc<dyn ObjectBackend>) {}
+    fn capture_mesh(&self, _token: HandleToken, _transform: crate::phase2a::MeshTransform, _visible: bool) {}
+    fn capture_rig(&self, _token: HandleToken, _pos: [f32;3], _rot: [f32;4], _scale: f32) {}
+    fn object_kind(&self, _owner: &OwnerScope, _id: &str) -> Option<&'static str> { None }
+
+    fn solid_rigs(&self, _owner: &OwnerScope) -> Vec<HandleToken> { Vec::new() }
+    fn attachment_authority(&self) -> bool { false }
+    fn take_attachment_events(&self, _owner: &OwnerScope) -> Vec<AttachmentEvent> { Vec::new() }
+    fn attachment_exit(&self, _owner: &OwnerScope, _token: HandleToken, _exit: AttachmentExit) -> Option<[f32; 3]> { None }
+    fn validate_object_spawn(&self, _owner: &OwnerScope, _id: &str) -> Result<(), String> {
+        Err("persistent objects unavailable".into())
+    }
+
+    fn validate_object_write(&self, _owner: &OwnerScope, _target: ObjectTarget<'_>) -> Result<(), String> {
+        Err("persistent objects unavailable".into())
+    }
+
+    fn parked_objects(&self, _owner: &OwnerScope) -> Vec<ParkedObject> {
+        Vec::new()
+    }
+
+    fn object_data(&self, _owner: &OwnerScope, _id: &str) -> Option<String> {
+        None
+    }
+
+    fn take_object_events(&self, _owner: &OwnerScope) -> Vec<ObjectStreamed> {
+        Vec::new()
+    }
+
+    fn get_vehicle_damage(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+    ) -> Result<VehicleDamageSummary, String> {
+        Ok(VehicleDamageSummary::default())
+    }
+
+    fn actor_ride(&self, _owner: &OwnerScope, _actor: u32) -> Option<MeshMount> {
+        None
+    }
+
+    fn take_mount_events(&self, _owner: &OwnerScope) -> Vec<MountEvent> {
+        Vec::new()
+    }
+
+    fn can_force_dismount(&self, _owner: &OwnerScope, _token: HandleToken, _actor: u32, _generation: u32) -> bool {
+        false
+    }
+
+    fn get_ride_state(&self) -> Option<RideStateSnapshot> {
+        None
+    }
+
     fn apply_actions(&self, actions: &[Phase2dAction]);
 
     fn get_vehicle_state(
@@ -307,6 +1048,20 @@ pub trait Phase2dHost: Send + Sync {
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
     }
+}
+
+/// The game's impact materials a mod's body may be struck as, in the order of an impact
+/// data set (`fnv_combat::fx::IMPACT_MATERIALS`).
+pub const HIT_MATERIALS: [&str; 12] =
+    ["stone", "dirt", "grass", "glass", "metal", "wood", "organic", "cloth", "water", "hollow_metal", "organic_bug", "organic_glow"];
+
+/// The one of [`HIT_MATERIALS`] a mod named, if it named any.
+pub fn hit_material(name: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(name) = name else { return Ok(None) };
+    HIT_MATERIALS.iter().find(|m| **m == name).map(|m| Some(*m)).ok_or_else(|| {
+        let shown: String = name.chars().take(32).collect();
+        format!("unknown hit material {shown:?}: it is one of {}", HIT_MATERIALS.join(", "))
+    })
 }
 
 pub fn validate_key(key: &str, label: &str) -> Result<(), String> {
@@ -372,8 +1127,10 @@ pub fn validate_vehicle_spec(spec: &VehicleSpec) -> Result<(), String> {
             return Err(format!("wheel {idx} max_steer_rad must be in 0..=1.2"));
         }
     }
-    if spec.seats.is_empty() || spec.seats.len() > MAX_VEHICLE_SEATS {
-        return Err(format!("vehicle seat count must be 1..={MAX_VEHICLE_SEATS}"));
+    // No seats is a body nobody rides (a mod's loose part or prop); it never
+    // offers a seat in the [E] prompt.
+    if spec.seats.len() > MAX_VEHICLE_SEATS {
+        return Err(format!("vehicle seat count must be 0..={MAX_VEHICLE_SEATS}"));
     }
     for s in &spec.seats {
         validate_vec3(s.local_pos, "seat.local_pos")?;
@@ -561,6 +1318,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn object_bounds_count_utf8_bytes() {
+        assert!(validate_object("", None).is_err());
+        assert!(validate_object(&"é".repeat(32), Some(&"x".repeat(65536))).is_ok());
+        assert!(validate_object(&"é".repeat(33), None).is_err());
+        assert!(validate_object("id", Some(&"x".repeat(65537))).is_err());
+    }
+
+    #[test]
     fn huge_finite_quat_force_and_torque_normalize_without_overflow() {
         let q = validate_quat([1e20, 0.0, 0.0, 0.0], "rot").expect("huge finite quat");
         assert!((q[0] - 1.0).abs() < 1e-5 && q[1] == 0.0 && q[2] == 0.0 && q[3] == 0.0, "got {q:?}");
@@ -571,4 +1336,19 @@ mod tests {
         let t = validate_torque([1e20, 0.0, 0.0]).expect("huge finite torque");
         assert!((t[0] - MAX_VEHICLE_TORQUE_NM).abs() < 1.0 && t[1] == 0.0 && t[2] == 0.0, "got {t:?}");
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DoorEvent {
+    pub token: HandleToken,
+    pub kind: crate::owned_handles::HandleKind,
+    pub persist_id: Option<String>,
+    pub door: u32,
+    pub from_cell: u32,
+    pub to_cell: u32,
+    pub to_worldspace: u32,
+    pub phase: &'static str,
+    pub pos: [f32;3],
+    pub rot: [f32;4],
+    pub seat_pos: [f32;3],
 }

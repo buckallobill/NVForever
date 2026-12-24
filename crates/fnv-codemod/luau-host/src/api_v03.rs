@@ -257,7 +257,7 @@ fn checked_bool(v: &Value, field: &str) -> Result<bool> {
     }
 }
 
-fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
+pub(crate) fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(default),
         v => checked_bool(&v, key),
@@ -310,6 +310,13 @@ fn parse_ui_grid_slots(v: &Value, field: &str) -> Result<Vec<UiGridSlot>> {
 fn wrap_anim_ik_handle(lua: &Lua, h: AnimIkOwnedHandle) -> Result<MultiValue> {
     let ud: AnyUserData = lua.create_userdata(AnimIkHandle(h))?;
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+pub(crate) fn rig_userdata(lua: &Lua, token: u64) -> Result<AnyUserData> {
+    lua.create_userdata(AnimIkHandle(AnimIkOwnedHandle {
+        token,
+        kind: anim_ik::AnimIkHandleKind::SkinnedRig,
+    }))
 }
 
 pub(crate) fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
@@ -439,6 +446,60 @@ fn error_table(lua: &Lua, error: HostError) -> Result<Table> {
     table.set("code", code(error.code))?;
     table.set("message", error.message)?;
     Ok(table)
+}
+
+/// The balance ring and the other players' actors, on the `ui_menus` and `coop_net` tables.
+fn register_player_aids(lua: &Lua, coop: &Table, menus: &Table) -> Result<()> {
+    use nvforever_codemod::v04::{balance_game, coop_players};
+    menus.set("balance_start", lua.create_function(|lua, t: Table| {
+        let spec = balance_game::BalanceSpec {
+            title: t.get::<Option<String>>("title")?.unwrap_or_default(),
+            ring: t.get("ring")?,
+            ball: t.get::<Option<f32>>("ball")?.unwrap_or(0.14),
+            push: t.get("push")?,
+            push_gap: t.get("push_gap")?,
+            steer: t.get::<Option<f32>>("steer")?.unwrap_or(0.9),
+            damping: t.get::<Option<f32>>("damping")?.unwrap_or(1.8),
+            hold_secs: t.get("hold_secs")?,
+            out_secs: t.get("out_secs")?,
+        };
+        match balance_game::balance_start(&spec) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    menus.set("balance_stop", lua.create_function(|lua, ()| match balance_game::balance_stop() {
+        Ok(()) => multi_ok_unit(),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    menus.set("balance_state", lua.create_function(|lua, ()| match balance_game::balance_now() {
+        Ok(Some(view)) => {
+            let t = lua.create_table()?;
+            t.set("state", match view.state {
+                balance_game::BalanceOutcome::Countdown => "countdown",
+                balance_game::BalanceOutcome::Running => "running",
+                balance_game::BalanceOutcome::Won => "won",
+                balance_game::BalanceOutcome::Lost => "lost",
+            })?;
+            t.set("held", view.held)?;
+            t.set("out", view.out)?;
+            t.set("x", view.x)?;
+            t.set("y", view.y)?;
+            Ok(MultiValue::from_iter([Value::Table(t)]))
+        }
+        Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    coop.set("peer_actor", lua.create_function(|lua, peer: u8| match coop_players::player_actor(peer) {
+        Ok(Some(actor)) => Ok(MultiValue::from_iter([Value::Number(f64::from(actor))])),
+        Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    coop.set("friendly_fire", lua.create_function(|lua, ()| match coop_players::friendly_fire_on() {
+        Ok(on) => Ok(MultiValue::from_iter([Value::Boolean(on)])),
+        Err(e) => multi_err(lua, e),
+    })?)?;
+    Ok(())
 }
 
 pub(crate) fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
@@ -803,6 +864,74 @@ fn loaded_mod_table(lua: &Lua, info: &LoadedModInfo) -> Result<Table> {
     t.set("version", info.version.as_str())?;
     t.set("api", info.api.as_str())?;
     Ok(t)
+}
+
+fn install_rig_joints(lua: &Lua, aik: &Table) -> Result<()> {
+    use nvforever_codemod::v04::rig_joints;
+
+    aik.set("set_rig_drawing", lua.create_function(|lua, (handle, drawing): (Value, String)| {
+        let drawing = match drawing.as_str() {
+            "ahead" => rig_joints::RigDrawing::Ahead,
+            "between" => rig_joints::RigDrawing::Between,
+            "written" => rig_joints::RigDrawing::Written,
+            _ => return Err(Error::runtime("drawing must be \"ahead\", \"between\" or \"written\"")),
+        };
+        match rig_joints::set_rig_drawing(extract_anim_ik_handle(&handle)?, drawing) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("tie_rig_joint", lua.create_function(|lua, (handle, joint, t): (Value, String, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let tie = rig_joints::JointTie {
+            actor: checked_u32(&t.get::<Value>("actor")?, "actor")?,
+            bone: t.get("bone")?,
+            first_person: match t.get::<Value>("first_person")? {
+                Value::Nil => None,
+                Value::Boolean(own) => Some(own),
+                _ => return Err(Error::runtime("first_person must be true, false or nil")),
+            },
+            pos: match t.get::<Value>("pos")? {
+                Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                v => parse_vec3(&v, "pos")?,
+            },
+            rot: match t.get::<Value>("rot")? {
+                Value::Nil => None,
+                v => {
+                    let q = parse_quat(&v, "rot")?;
+                    Some(nvforever_codemod::types::Quat { x: q.x, y: q.y, z: q.z, w: q.w })
+                }
+            },
+            follow: match t.get::<Value>("follow")? {
+                Value::Nil => Vec::new(),
+                // One more than allowed, so the host still refuses a longer list.
+                Value::Table(list) => list.sequence_values::<String>().take(65).collect::<Result<Vec<_>>>()?,
+                _ => return Err(Error::runtime("follow must be a list of joint names")),
+            },
+            weight: match t.get::<Value>("weight")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "weight")?,
+            },
+        };
+        match rig_joints::tie_rig_joint(h, &joint, &tie) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("untie_rig_joint", lua.create_function(|lua, (handle, joint): (Value, String)| {
+        match rig_joints::untie_rig_joint(extract_anim_ik_handle(&handle)?, &joint) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("set_rig_hit_material", lua.create_function(|lua, (handle, material): (Value, Option<String>)| {
+        match rig_joints::set_rig_hit_material(extract_anim_ik_handle(&handle)?, material.as_deref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+
+    Ok(())
 }
 
 pub fn install(lua: &Lua) -> Result<()> {
@@ -1547,40 +1676,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     aik.set(
         "spawn_skinned_rig",
         lua.create_function(|lua, spec: Table| {
-            let asset_path: String = spec.get("asset_path")?;
-            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
-            let rot = match spec.get::<Value>("rot")? {
-                Value::Nil => Quat {
-                    x: 0.0,
-                    y: 0.0,
-                    z: 0.0,
-                    w: 1.0,
-                },
-                v => parse_quat(&v, "rot")?,
-            };
-            let scale = match spec.get::<Value>("scale")? {
-                Value::Nil => 1.0,
-                v => checked_f32(&v, "scale")?,
-            };
-            let initial_clip = opt_string(&spec, "initial_clip")?;
-            let looping = match spec.get::<Value>("looping")? {
-                Value::Nil => true,
-                Value::Boolean(b) => b,
-                _ => return Err(Error::runtime("expected boolean for looping")),
-            };
-            let speed = match spec.get::<Value>("speed")? {
-                Value::Nil => 1.0,
-                v => checked_f32(&v, "speed")?,
-            };
-            match anim_ik::spawn_skinned_rig(&SkinnedRigSpec {
-                asset_path,
-                pos,
-                rot,
-                scale,
-                initial_clip,
-                looping,
-                speed,
-            }) {
+            match anim_ik::spawn_skinned_rig(&parse_rig(&spec)?) {
                 Ok(h) => wrap_anim_ik_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }
@@ -1660,12 +1756,32 @@ pub fn install(lua: &Lua) -> Result<()> {
         })?,
     )?;
 
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        install_rig_joints(lua, &aik)?;
+    }
+
     aik.set(
         "destroy_skinned_rig",
         lua.create_function(|lua, handle: Value| {
             let h = extract_anim_ik_handle(&handle)?;
             match anim_ik::destroy_skinned_rig(h) {
                 Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
+        "actor_bone",
+        lua.create_function(|lua, (actor, name): (Value, String)| {
+            match anim_ik::actor_bone(checked_u32(&actor, "actor")?, &name) {
+                Ok(Some(pose)) => {
+                    let out = lua.create_table()?;
+                    out.set("pos", vec3_table(lua, pose.pos)?)?;
+                    out.set("rot", quat_table(lua, pose.rot)?)?;
+                    Ok(MultiValue::from_iter([Value::Table(out)]))
+                }
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
                 Err(e) => multi_err(lua, e),
             }
         })?,
@@ -2282,6 +2398,49 @@ pub fn install(lua: &Lua) -> Result<()> {
         })?,
     )?;
 
+    // camera.set_pov("first" | "third") and camera.get_pov(): the player's view, through the
+    // engine's scripted-view request (the one ToggleFirstPerson files). They need what
+    // script.call needs (`script.functions` for the interface, `game.write` for the call);
+    // when the call is refused or the game is not attached, set_pov returns false and
+    // get_pov returns nil, never an error. Only a view other than "first"/"third" raises.
+    let camera: Table = lua.globals().get("camera")?;
+    camera.set(
+        "set_pov",
+        lua.create_function(|_, view: LuaString| {
+            let first = match &*view.to_str()? {
+                "first" => 1,
+                "third" => 0,
+                other => {
+                    return Err(Error::runtime(format!(
+                        "camera.set_pov expects \"first\" or \"third\", got {other:?}"
+                    )))
+                }
+            };
+            Ok(nvforever_codemod::script::call(
+                "ToggleFirstPerson",
+                None,
+                &[nvforever_codemod::Value::Int(first)],
+            )
+            .is_ok())
+        })?,
+    )?;
+    camera.set(
+        "get_pov",
+        lua.create_function(|_, ()| {
+            use nvforever_codemod::Value as Host;
+            let first = match nvforever_codemod::script::call("IsPC1stPerson", None, &[]) {
+                Ok(Host::Int(n)) => n != 0,
+                Ok(Host::Number(n)) => n != 0.0,
+                _ => return Ok(None),
+            };
+            Ok(Some(if first { "first" } else { "third" }))
+        })?,
+    )?;
+
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        register_player_aids(lua, &coop, &uim)?;
+    }
+
     let globals = lua.globals();
     globals.set("coop_net", coop)?;
     globals.set("world_builder", wb)?;
@@ -2292,4 +2451,41 @@ pub fn install(lua: &Lua) -> Result<()> {
     globals.set("world_sim", wsim)?;
     globals.set("events_v03", ev)?;
     Ok(())
+}
+
+pub(crate) fn parse_rig(spec: &Table) -> Result<SkinnedRigSpec> {
+    let asset_path: String = spec.get("asset_path")?;
+    let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+    let rot = match spec.get::<Value>("rot")? {
+        Value::Nil => Quat {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        v => parse_quat(&v, "rot")?,
+    };
+    let scale = match spec.get::<Value>("scale")? {
+        Value::Nil => 1.0,
+        v => checked_f32(&v, "scale")?,
+    };
+    let initial_clip = opt_string(spec, "initial_clip")?;
+    let looping = match spec.get::<Value>("looping")? {
+        Value::Nil => true,
+        Value::Boolean(b) => b,
+        _ => return Err(Error::runtime("expected boolean for looping")),
+    };
+    let speed = match spec.get::<Value>("speed")? {
+        Value::Nil => 1.0,
+        v => checked_f32(&v, "speed")?,
+    };
+    Ok(SkinnedRigSpec {
+        asset_path,
+        pos,
+        rot,
+        scale,
+        initial_clip,
+        looping,
+        speed,
+    })
 }

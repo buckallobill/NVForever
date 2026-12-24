@@ -3311,6 +3311,11 @@ pub const ARMS_LAYER: usize = 3;
 /// player casts no flashlight shadow, as the arms did aiming in third person).
 pub const BODY_LAYER: usize = 4;
 
+/// Render layer of what a water mirror shows of the player's body though the view does not: its
+/// arms and gun while a code mod's own eye has the first-person ones in their place
+/// (`player_body.rs`). Only the mirror draws it; the sun casts from its meshes' shadow layer.
+pub const MIRRORED_LAYER: usize = 30;
+
 /// Alpha_Texture in a BSShaderProperty's shader flags (bit 8) [documented: nif.xml BSShaderFlags].
 const ALPHA_TEXTURE: i64 = 1 << 8;
 

@@ -12,7 +12,7 @@ pub const API_VERSION: &str = "0.1";
 pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
-pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
+pub const MAX_TOTAL_SCRIPT_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -268,6 +268,11 @@ pub struct Limits {
     /// Motion instances the mod may run at once (its instances keep no
     /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
     motion_workers: u8,
+    /// Fuel the mod asks for to load (compile and `init`), per call, and per
+    /// frame; the host gives at most its caps (`FuelBudget::for_mod`).
+    pub init_fuel: Option<u64>,
+    pub call_fuel: Option<u64>,
+    pub frame_fuel: Option<u64>,
 }
 
 impl Default for Limits {
@@ -275,6 +280,9 @@ impl Default for Limits {
         Self {
             memory_mb: DEFAULT_MEMORY_MB,
             motion_workers: 1,
+            init_fuel: None,
+            call_fuel: None,
+            frame_fuel: None,
         }
     }
 }
@@ -419,14 +427,16 @@ impl Manifest {
                 // The 0.4 motion tier requires a compiled Wasm component
                 // (code-mods-0.4-animation.md §5); all non-motion 0.4 pillars
                 // (radio, VATS/cinematics, destructibles, procedural, world)
-                // are available to Luau script mods.
+                // are available to Luau script mods. So is `anim.movement`: its
+                // claims and walk-to are plain commands, not per-frame motion work.
                 for permission in manifest
                     .permissions
                     .iter()
                     .chain(&manifest.script_permissions)
                 {
                     ensure!(
-                        !crate::capabilities::is_motion_tier_token(permission),
+                        permission == "anim.movement"
+                            || !crate::capabilities::is_motion_tier_token(permission),
                         "motion-tier permission {permission:?} requires runtime = \"wasm\" (compiled component)"
                     );
                 }

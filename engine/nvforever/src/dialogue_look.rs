@@ -667,7 +667,13 @@ pub(crate) fn turn_speaker(
     script: Option<Res<ScriptState>>,
     sim: Res<SimState>,
     player: Option<Res<Player>>,
-    (combat, nav, residents, staged): (Option<Res<Combat>>, Option<Res<NavState>>, Option<Res<crate::residents::Residents>>, crate::world::StagedHold),
+    (combat, nav, residents, staged, p2c): (
+        Option<Res<Combat>>,
+        Option<Res<NavState>>,
+        Option<Res<crate::residents::Residents>>,
+        crate::world::StagedHold,
+        Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
+    ),
     mut looks: ResMut<Looks>,
     mut face: ResMut<SpeakerFace>,
     actors: Query<Actor>,
@@ -678,7 +684,16 @@ pub(crate) fn turn_speaker(
 ) {
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     // An actor talking through an activator is not there to turn (`fnv_game::talking_activators`).
-    let talking = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0).filter(|_| settings.enabled);
+    let talking = game
+        .and_then(|g| g.dialogue.as_ref())
+        .filter(|c| c.through.is_none())
+        .map(|c| c.actor.0)
+        .or_else(|| {
+            p2c.as_deref()
+                .and_then(|b| b.active_dialogue_world_npc())
+                .map(|(id, _, _)| id)
+        })
+        .filter(|_| settings.enabled);
     let Some(player) = player else { return };
     let dt = time.delta_secs();
     // With `--menu-pause original` the picture stands still during a conversation, so a
@@ -702,7 +717,8 @@ pub(crate) fn turn_speaker(
                 }
             }
             Some((entity, rig, child_of, dying, corpse, walk_test, held)) => {
-                let npc = sim.refs.get(FormId(r)).is_some_and(|p| &p.sig == b"ACHR");
+                let npc = sim.refs.get(FormId(r)).is_some_and(|p| &p.sig == b"ACHR")
+                    || sim.base_of(r).and_then(|b| sim.forms.sig(b)) == Some(*b"NPC_");
                 let dead = dying || corpse || is_dead(script.as_deref(), r);
                 let head = if dead {
                     Err("it is dead".to_string())

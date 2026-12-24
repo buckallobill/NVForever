@@ -121,6 +121,8 @@
               "content.define",
               "ai.control",
               "dialogue.write",
+              "world.collide",
+              "actors.attach",
               "vehicles.control",
               "net.sync",
               "world.build",
@@ -197,6 +199,8 @@
               "content.define",
               "ai.control",
               "dialogue.write",
+              "world.collide",
+              "actors.attach",
               "vehicles.control",
               "net.sync",
               "world.build",
@@ -239,6 +243,21 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 255
+            },
+            "init-fuel": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "call-fuel": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "frame-fuel": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615
             }
           },
           "required": [
@@ -325,8 +344,8 @@
             "properties": {
               "runtime": { "enum": ["luau", "script-host"] },
               "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4"] },
-              "permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } },
-              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } }
+              "permissions": { "items": { "not": { "enum": ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] } } },
+              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] } } }
             }
           }
         },

@@ -394,6 +394,11 @@ pub struct Config {
 
 pub struct CoopPlugin(pub Config);
 
+/// System set containing co-op puppet drawing (`stand_ins`, `draw`, `peer_lights`, etc.)
+/// so vehicle passenger locking runs strictly after puppets are placed and before locomotion.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CoopDrawSet;
+
 #[derive(Resource)]
 pub(crate) struct Coop {
     /// None while no lobby is open or joined.
@@ -404,6 +409,7 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
+    share_poses: bool,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
@@ -625,6 +631,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
+            share_poses: false,
             uses_heard: Vec::new(),
             local: None,
             name,
@@ -746,6 +753,8 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
+    pub(crate) fn pose_linked(&self) -> bool { self.share_poses && self.link.is_some() }
+
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
         runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
@@ -765,8 +774,21 @@ fn coop_runs(coop: Res<Coop>) -> bool {
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         net_settings::register(app);
+        // Code mod discovery precedes co-op registration. Specialize once, keeping
+        // stock sessions on their original packet handling path.
+        let modded = app.world().contains_resource::<nvf_play::codemod_p2d::Phase2dBridge>();
+        let peer_sync = if modded { peer_lights::<true> } else { peer_lights::<false> };
+        let offline = if modded { vehicle_lights_offline::<true> } else { vehicle_lights_offline::<false> };
         let c = &self.0;
         let mut coop = Coop::new(c.name.clone());
+        coop.share_poses = app.world().get_resource::<nvf_play::codemods::Launch>()
+            .is_some_and(nvf_play::codemods::Launch::has_pose_provider);
+        if coop.share_poses {
+            if !app.is_plugin_added::<nvf_assets::bone_overrides::BoneOverridePlugin>() {
+                app.add_plugins(nvf_assets::bone_overrides::BoneOverridePlugin);
+            }
+            app.add_plugins(crate::rider_pose::RiderPosePlugin);
+        }
         coop.favourites = browse::load_favourites();
         // A lobby a load restarted, or a scripted run's, takes its choices from the
         // environment (the lobby screen sets them otherwise).
@@ -886,15 +908,16 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
-            .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
+            .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended, offline))
             // Skipped before a lobby, their readers may see the last frame's main menu or quit
             // request on the frame one opens: the game is leaving then anyway.
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_sync, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
+                    .in_set(CoopDrawSet)
                     .after(nvf_play::PlaySet::Sync)
                     .before(crate::locomotion::walk_test)
                     .run_if(coop_runs),
@@ -1149,6 +1172,17 @@ impl Coop {
         self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
     }
 
+    /// The players whose copies ride now, with the body to pose and the pose it takes at the
+    /// time the puppets are drawn at (a little behind the newest, [`DELAY`]).
+    pub(crate) fn riding_poses(&self, now: f32) -> impl Iterator<Item = (&u8, Entity, net::RiderPose)> {
+        self.peers.iter().filter_map(move |(id, p)| {
+            if p.lost || !p.newest().is_some_and(|s| s.more & net::more_flag::RIDING != 0) {
+                return None;
+            }
+            Some((id, p.root?, p.rider.as_deref()?.sample(now - DELAY, now)?))
+        })
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -1260,7 +1294,7 @@ impl Coop {
     }
 
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
-        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
+        match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref(), self.share_poses) {
             Ok((link, control)) => {
                 self.link = Some(link);
                 self.session_seen = true;
@@ -1329,7 +1363,7 @@ impl Coop {
         let port = transport.local_addr().map_err(|e| e.to_string())?.port();
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
-        let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
+        let link = Link::new(session.with_pose_sharing(self.share_poses)).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
         self.link = Some(link);
@@ -1440,7 +1474,7 @@ impl Coop {
                 self.fail("No loopback port to join from.");
                 return;
             };
-            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token)) {
+            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token).with_pose_sharing(self.share_poses)) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
@@ -1457,7 +1491,7 @@ impl Coop {
             }
             return;
         }
-        match connect::guest_link(at, &self.name, &self.join_password) {
+        match connect::guest_link(at, &self.name, &self.join_password, self.share_poses) {
             Ok((link, control, lan_port)) => {
                 self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
@@ -1479,7 +1513,7 @@ impl Coop {
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
         self.carried = Some((code.to_string(), *r));
-        match connect::guest_link_again(r, &self.name) {
+        match connect::guest_link_again(r, &self.name, self.share_poses) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
                 self.link = Some(link);
@@ -2129,6 +2163,8 @@ struct Peer {
     body: Option<[f32; 3]>,
     /// Revived: its puppet getting up from where the body lay ([`revive`]).
     rising: Option<revive::Rising>,
+    /// The poses a mod holds on this player, as its states brought them ([`crate::rider_pose`]).
+    rider: Option<Box<net::RiderPoseBuffer>>,
 }
 
 impl Peer {
@@ -2442,10 +2478,19 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
     }
 }
 
+/// What code mods add to this player's own state: vehicle lights, passengers and paint, and
+/// a rider's bones.
+type VehicleSends<'w> = (
+    Option<Res<'w, crate::vehicle_lights::VehicleLightsState>>,
+    Option<Res<'w, crate::vehicle_passengers::VehiclePassengersState>>,
+    Option<Res<'w, crate::vehicle_paint::VehiclePaintState>>,
+    Option<Res<'w, crate::rider_pose::OutgoingRiderPose>>,
+);
+
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut was_loading, mut last, mut limp): (Local<bool>, Local<bool>, Local<Option<PlayerState>>, Local<acts::OwnLimp>)) {
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (vehicle_lights, vehicle_passengers, vehicle_paint, rider_pose): VehicleSends, (mut was_lying, mut was_loading, mut last, mut limp): (Local<bool>, Local<bool>, Local<Option<PlayerState>>, Local<acts::OwnLimp>)) {
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
@@ -2511,6 +2556,25 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if light {
         flags |= flag::LIGHT;
         s.light = doing.flashlight_look.as_deref().copied().unwrap_or_default().wire(nvf_play::interface::pipboy_rgb());
+    }
+    if let Some(vl) = vehicle_lights.as_deref() {
+        let entries = vl.wire_entries(coop.is_host());
+        s.set_vehicle_lights(&entries);
+    }
+    if coop.is_host() {
+        if let Some(vp) = vehicle_passengers.as_deref() {
+            let seats = vp.wire_seat_entries();
+            s.set_vehicle_seats(&seats);
+        }
+        if let Some(vpaint) = vehicle_paint.as_deref() {
+            let paints = vpaint.wire_paint_entries();
+            s.set_vehicle_paints(&paints);
+        }
+    }
+    // A mod holds a pose on this player: the others' copy takes it (sent every other state).
+    if let Some(pose) = rider_pose.as_deref().and_then(|r| r.0) {
+        s.more |= net::more_flag::RIDING;
+        s.rider_pose = Some(pose);
     }
     s.flags = flags;
     s.pipboy = if doing.pipboy.as_deref().is_some_and(|p| p.open()) { PIPBOY_UP } else { 0 };
@@ -2725,7 +2789,9 @@ fn hit_view(h: &RelayedHit) -> HitView {
         blast: h.more.blast.map_or(0, |b| b.0),
         poison: h.more.poison.map_or(0, |p| p.0),
         // Both or neither: a point alone gives no push, a way alone no place on the body.
-        at: h.more.hit_pos.zip(h.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir)).map(|(point, dir)| HitAt { point, dir }),
+        at: h.more.hit_pos.zip(h.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir)).map(|(point, dir)| HitAt {
+            point, dir, vehicle: h.more.vehicle.map(|(net, projectile, normal)| net::VehicleContact { net, projectile, normal }),
+        }),
     }
 }
 
@@ -2740,6 +2806,7 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
         power: h.power,
         limb: h.limb.map(|l| fnv_game::combat::LimbHit { condition: l.condition, health_percent: l.health_percent, damage: l.damage, points: l.points }),
         more: HitMore {
+            vehicle: h.at.and_then(|at| at.vehicle).map(|v| (v.net, v.projectile, v.normal)),
             ammo: Some(h.ammo).filter(|&a| a != 0).map(FormId),
             blast: Some(h.blast).filter(|&b| b != 0).map(FormId),
             poison: Some(h.poison).filter(|&p| p != 0).map(FormId),
@@ -2927,6 +2994,7 @@ fn take_events(
                 }
             }
             Event::State { id, state } => {
+                let state = *state;
                 if coop.state_logged.get(&id).is_none_or(|&t| now - t >= STATE_LOG_EVERY) {
                     coop.state_logged.insert(id, now);
                     info!("co-op: {}", state_line(id, &state));
@@ -2949,10 +3017,19 @@ fn take_events(
                 while p.samples.len() > 16 {
                     p.samples.pop_front();
                 }
+                // A pose a mod holds on it: kept to blend between; none once it rides no more.
+                if p.rider.is_some() && (state.loading() || state.more & net::more_flag::RIDING == 0
+                    || p.samples.iter().rev().nth(1).is_some_and(|(_, s)| s.place != state.place)) {
+                    p.rider = None;
+                }
+                if let Some(pose) = state.rider_pose.filter(|_| !state.loading()) {
+                    p.rider.get_or_insert_with(Default::default).push(now, pose);
+                }
             }
             Event::Lost(id) => {
                 let p = coop.peers.entry(id).or_default();
                 p.lost = true;
+                p.rider = None;
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
                     notes.push(trf("{name} lost connection, waiting for them", &[("name", &p.shown_name(id))]));
@@ -3078,7 +3155,14 @@ fn take_events(
             // actor's (module notes).
             Event::Hit { id, hit, .. } if is_host => {
                 let mut h = relayed_hit(&hit);
-                let by = coop.peers.get(&id).and_then(|p| p.actor).unwrap_or(FormId::PLAYER_REF);
+                if let Some((net, _, _)) = h.more.vehicle {
+                    // A guest's proxy, body and VATS reference are all local IDs.
+                    let Some(reference) = combat.as_deref().and_then(|c| c.phase4b.as_ref())
+                        .and_then(|b| b.vehicle_ref_for_host_token(net)) else { continue };
+                    h.target = FormId(reference);
+                }
+                let fallback = if h.more.vehicle.is_some() { FormId(0) } else { FormId::PLAYER_REF };
+                let by = coop.peers.get(&id).and_then(|p| p.actor).unwrap_or(fallback);
                 // A guest draws the other players as puppets (`PUPPET_REF` + their id)
                 // and its hits on them name the puppet: here it is the player itself,
                 // the host's player or that guest's actor.
@@ -3509,7 +3593,10 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false };
+        // A player a mod poses (riding, driving) is carried, not walking or falling: its copy
+        // takes the pose, not locomotion legs ([`crate::rider_pose`]).
+        let riding = newest.more & net::more_flag::RIDING != 0 && p.rider.as_deref().and_then(|b| b.sample(now - DELAY, now)).is_some_and(|pose| pose.controls_legs());
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false, lying: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
@@ -3525,7 +3612,7 @@ fn draw(
         // Its legs take the speed and way it was seen moving over the last moments
         // ([`Peer::motion`]), not the one frame's drawn step `show_actor` gave them (#5532).
         if let Some((t, Some(mut lo))) = p.root.filter(|_| visible).and_then(|e| actors.get_mut(e).ok()) {
-            lo.velocity = motion.map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
+            lo.velocity = motion.filter(|_| !riding).map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
         }
         if visible && p.spawned {
             p.drawn_in = Some(here);
@@ -3615,6 +3702,7 @@ fn ear_at(feet: [f32; 3], yaw: f32) -> Ear {
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn stand_ins(
     time: Res<Time>,
+    (phys, mounts): (Option<Res<nvf_play::phys::PhysState>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
     mut coop: ResMut<Coop>,
     loc: Option<Res<Location>>,
     actor_world: Option<Res<ActorWorld>>,
@@ -3729,6 +3817,8 @@ fn stand_ins(
     }
     let here = place_of(&loc);
     let now = time.elapsed_secs();
+    let rig_world = phys.as_deref().filter(|_| mounts.as_deref().is_some_and(|m| m.colliders_active()))
+        .map(|p| &p.world).filter(|w| w.has_rig_colliders());
     let cell = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
     for (&id, p) in coop.peers.iter_mut() {
         let (Some((place, feet, yaw, _)), Some(&(_, newest))) = (p.pose(now - DELAY), p.samples.back()) else { continue };
@@ -3765,8 +3855,13 @@ fn stand_ins(
         };
         // The place it is met and hit at is the guest's own, carried on from its newest
         // state, not the smoothed place its puppet is drawn at (`Peer::hit_feet`).
-        let hit_feet = p.hit_feet(now, place).unwrap_or(feet);
+        let mut hit_feet = p.hit_feet(now, place).unwrap_or(feet);
         if let Ok(s) = sim.world.get(r) {
+            // Stand-ins bypass the character controller. Do not sweep between spaces.
+            if let Some(world) = rig_world.filter(|_| place == here && s.cell == own_cell.or(cell)
+                && !p.lost && !newest.loading()) {
+                hit_feet = world.sweep_rig_actor(r.0, s.pos, hit_feet, newest.has(flag::SNEAKING));
+            }
             s.pos = hit_feet;
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
@@ -4538,7 +4633,7 @@ fn follow_npcs(
             // Nor is a shot into a static (a wall, a rock): the host takes object hits only
             // on what can be moved, opened or used (`checks::hit`); 889 were refused in 55
             // co-op pilot chains, 2026-12-01 [observed].
-            let static_thing = h.location == HitView::OBJECT
+            let static_thing = h.more.vehicle.is_none() && h.location == HitView::OBJECT
                 && sim.as_deref().is_some_and(|s| {
                     use checks::HostWorld as _;
                     checks::SimWorld { sim: s, combat: None, phys: None }.thing(h.target.0).is_some_and(|t| matches!(t.kind, checks::ThingKind::Actor | checks::ThingKind::Other))
@@ -5437,19 +5532,132 @@ fn peer_emotes(coop: Res<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<c
     }
 }
 
+/// Keep [`crate::vehicle_lights::VehicleLightsState`] and
+/// [`crate::vehicle_passengers::VehiclePassengersState`] in solo mode whenever no co-op link is active.
+fn vehicle_lights_offline<const MODDED: bool>(
+    coop: Res<Coop>,
+    mut vl: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
+    mut vp: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+    mut vpaint: Option<ResMut<crate::vehicle_paint::VehiclePaintState>>,
+) {
+    if coop.link.is_none() {
+        if let Some(vl) = vl.as_deref_mut() {
+            vl.set_coop_role::<MODDED>(false, false);
+        }
+        if let Some(vp) = vp.as_deref_mut() {
+            vp.set_coop_role::<MODDED>(false, false, 0);
+        }
+        if let Some(vpaint) = vpaint.as_deref_mut() {
+            vpaint.set_coop_role(false, false);
+        }
+    }
+}
+
+/// The mod-vehicle state `peer_lights` keeps in step with the co-op link: lights, seat
+/// assignments and paint. Each is missing when its plugin is not installed.
+#[derive(bevy::ecs::system::SystemParam)]
+struct PeerVehicleSync<'w> {
+    lights: Option<ResMut<'w, crate::vehicle_lights::VehicleLightsState>>,
+    passengers: Option<ResMut<'w, crate::vehicle_passengers::VehiclePassengersState>>,
+    paint: Option<ResMut<'w, crate::vehicle_paint::VehiclePaintState>>,
+}
+
+/// The flashlight scene state `peer_lights` edits: the made peer lights, which flashlights
+/// are already up per player, and the puppets the lights belong to.
+#[derive(bevy::ecs::system::SystemParam)]
+struct PeerLightScene<'w, 's> {
+    lights: Query<'w, 's, (&'static mut Transform, &'static crate::flashlight::PeerFlashlight)>,
+    lit: Local<'s, HashMap<u8, Entity>>,
+    puppets: ResMut<'w, LitPuppets>,
+}
+
 /// Each other player's flashlight, on their puppet where its eyes are (`flashlight.rs`),
 /// while it is on and the player is in this place, with their own look
-/// (`PlayerState::light`; made again when it changes).
-fn peer_lights(
+/// (`PlayerState::light`; made again when it changes). Also syncs mod vehicle lights,
+/// seat assignments, and paint carried on the same `PlayerState` message (host-authoritative).
+fn peer_lights<const MODDED: bool>(
     mut commands: Commands,
     time: Res<Time>,
     coop: Res<Coop>,
     loc: Option<Res<Location>>,
-    mut lights: Query<(&mut Transform, &crate::flashlight::PeerFlashlight)>,
-    mut lit: Local<HashMap<u8, Entity>>,
-    mut puppets: ResMut<LitPuppets>,
+    scene: PeerLightScene,
+    vehicles: PeerVehicleSync,
 ) {
+    let PeerLightScene { mut lights, mut lit, mut puppets } = scene;
+    let PeerVehicleSync { lights: mut vehicle_lights, passengers: mut vehicle_passengers, paint: mut vehicle_paint } =
+        vehicles;
     let here = loc.as_deref().map(place_of);
+    let visible_vehicle_state = |state: &PlayerState| {
+        Some(state.place) == here && !state.loading() && !state.has(flag::DOWN)
+    };
+    let host_vehicle_state = || coop.peers.get(&0)
+        .filter(|p| !p.lost)
+        .and_then(|p| p.samples.back())
+        .map(|(_, state)| state)
+        .filter(|state| !MODDED || (Some(state.place) == here && !state.loading()));
+    if let Some(vl) = vehicle_lights.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        vl.set_coop_role::<MODDED>(connected, is_host);
+        if connected {
+            if is_host && !MODDED {
+                let peer_slices: Vec<_> = coop.peers.values()
+                    .filter(|p| !p.lost)
+                    .filter_map(|p| p.samples.back().map(|(_, s)| s.vehicle_lights()))
+                    .filter(|slice| !slice.is_empty())
+                    .collect();
+                vl.merge_unseated_lights(&peer_slices);
+            } else if is_host {
+                let mut driver_lights = Vec::new();
+                if let Some(seats) = vehicle_passengers.as_deref() {
+                    for (&peer, player) in coop.peers.iter().filter(|(_, p)| !p.lost) {
+                        if let Some((_, state)) = player.samples.back().filter(|(_, s)| visible_vehicle_state(s)) {
+                            driver_lights.extend(state.vehicle_lights().iter().copied()
+                                .filter(|light| seats.remote_driver(light.vehicle_id, peer)));
+                        }
+                    }
+                }
+                vl.host_merge_peer_lights(&driver_lights);
+            } else if let Some(host) = host_vehicle_state() {
+                vl.guest_apply_host_snapshot(host.vehicle_lights());
+            } else if MODDED {
+                vl.guest_apply_host_snapshot(&[]);
+            }
+        }
+    }
+    if let Some(vp) = vehicle_passengers.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        let local_id = coop.link.as_ref().and_then(Link::id).unwrap_or(0);
+        vp.set_coop_role::<MODDED>(connected, is_host, local_id);
+        if connected {
+            let peer_refs: HashMap<u8, u32> = coop
+                .peers
+                .iter()
+                .map(|(&id, p)| (id, p.reference(id)))
+                .collect();
+            vp.set_peer_refs(peer_refs);
+            if !is_host {
+                if let Some(host) = host_vehicle_state() {
+                    vp.guest_apply_host_seats(host.vehicle_seats());
+                } else if MODDED {
+                    vp.guest_apply_host_seats(&[]);
+                }
+            }
+        }
+    }
+    if let Some(vpaint) = vehicle_paint.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        vpaint.set_coop_role(connected, is_host);
+        if connected && !is_host {
+            if let Some(host_peer) = coop.peers.get(&0).filter(|p| !p.lost) {
+                if let Some((_, host_state)) = host_peer.samples.back() {
+                    vpaint.guest_apply_host_paints(host_state.vehicle_paints());
+                }
+            }
+        }
+    }
     let now = time.elapsed_secs();
     let mut want = HashMap::new();
     let mut refs = std::collections::HashSet::new();
@@ -6615,7 +6823,7 @@ mod tests {
         app.init_resource::<Time>().init_resource::<LitPuppets>();
         app.insert_resource(Location { world: 0xA001, interior: None });
         app.insert_resource(Coop::new("A".into()));
-        app.add_systems(Update, peer_lights);
+        app.add_systems(Update, peer_lights::<false>);
         app
     }
 
@@ -7911,7 +8119,7 @@ mod tests {
                 critical: true,
                 power: true,
                 limb: Some(limb),
-                more: HitMore { ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
+                more: HitMore { vehicle: None, ammo: Some(FormId(0x210)), blast: Some(FormId(0x230)), poison: Some(FormId(0x220)), sneak_attack: true, hit_pos: Some([10.0, -20.5, 64.0]), hit_dir: Some([0.0, 1.0, 0.0]) },
             },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore { blast: Some(FormId(0x230)), ..HitMore::default() } },
             RelayedHit { target: FormId(7), dealt: 0.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() },

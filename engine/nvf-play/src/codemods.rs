@@ -176,6 +176,7 @@ pub(crate) struct Saved {
     pub runtime_forms_v1: Option<fnv_save::RuntimeFormsSection>,
     pub codemod_world_v1: Option<fnv_save::CodemodWorldSection>,
     pub codemod_vehicles_v1: Option<fnv_save::CodemodVehiclesSection>,
+    pub surfaces_v1: Option<fnv_save::SurfacesSection>,
 }
 
 /// Startup plan made using the same mounted Data and plugins as the game.
@@ -603,16 +604,26 @@ impl Launch {
         self.phase2c1.as_ref()
     }
 
+    /// Negotiate claimed animation only for a launch with an enabled pose provider.
+    pub fn has_pose_provider(&self) -> bool {
+        self.plan.order.iter().any(|id| self.discovery.packages.get(id)
+            .is_some_and(|p| p.manifest.permissions.contains("anim.pose")))
+    }
+
     pub fn set_phase2d_bridge(&mut self, bridge: crate::codemod_p2d::Phase2dBridge) {
         self.phase2d = Some(bridge);
     }
 
     pub fn set_phase3a_bridge(&mut self, bridge: crate::codemod_p3a::Phase3aBridge) {
         let mut manifests = Vec::new();
+        let mut inventory_permissions = std::collections::BTreeMap::new();
         for id in &self.plan.order {
             if let Some(package) = self.discovery.packages.get(id) {
                 if package.manifest.permissions.contains("net.sync") {
                     if let Ok(sha256) = package.package_digest(Some(&self.vfs)) {
+                        let permissions = &package.manifest.permissions;
+                        inventory_permissions.insert(package.manifest.id.clone(),
+                            (permissions.contains("game.read"), permissions.contains("game.write")));
                         manifests.push(fnv_codemod::phase3a::LocalModManifest {
                             mod_id: package.manifest.id.clone(),
                             version: package.manifest.version.to_string(),
@@ -623,6 +634,7 @@ impl Launch {
                 }
             }
         }
+        bridge.set_inventory_permissions(inventory_permissions);
         bridge.set_local_manifests(manifests);
         self.phase3a = Some(bridge);
     }
@@ -866,6 +878,7 @@ impl Launch {
             mods,
             enabled: self.legacy.enabled,
             visual_budget_ms: self.legacy.visual_budget_ms,
+            fuel_caps: self.legacy.fuel_caps,
         };
         self.plan = fnv_codemod::resolve(
             &self.discovery,
@@ -1264,6 +1277,7 @@ impl Session {
                         if let Some(bridge) = &launch.phase3g {
                             host.set_dev_mode(bridge.is_dev_mode());
                         }
+                        host.set_fuel_caps(launch.legacy.fuel_caps);
                         if let Some(bridge) = &launch.phase3h {
                             host.set_phase3h_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
@@ -1422,6 +1436,13 @@ impl Session {
                 host.begin_frame(time);
             }
             self.engine_frame = frame;
+        }
+    }
+
+    /// The game stands still for the mods ([`crate::pause::GameHold`], `Host::set_held`).
+    pub(crate) fn set_held(&self, held: bool) {
+        if let Some(host) = &self.host {
+            host.lock().unwrap().set_held(held);
         }
     }
 
@@ -1771,9 +1792,11 @@ fn begin_frame(
     mut script: ResMut<crate::script::ScriptState>,
     sim: Res<crate::sim::SimState>,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
+    hold: crate::pause::GameHold,
 ) {
     if let Some(rt) = script.rt.as_mut() {
         if let Some(mods) = rt.codemods.as_deref_mut() {
+            mods.set_held(hold.holds());
             mods.begin_frame(&rt.game, &sim.world, frame.as_deref().map(|frame| frame.0));
         }
     }

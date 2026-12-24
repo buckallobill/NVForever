@@ -1077,6 +1077,9 @@ pub struct Ai {
     /// Actors made unconscious by their own OnLoad block that were looked at once for the
     /// bed their Sleep package gives them ([`Ai::lay_unconscious`], #9541).
     laid: std::collections::BTreeSet<FormId>,
+    /// Actors a code mod's rig took off their furniture ([`Game::rig_down`]): they do
+    /// nothing until they are up, as if knocked out.
+    pulled_off: std::collections::BTreeSet<FormId>,
     /// The columns of followers: for each one followed, its followers in their order
     /// in the line ([`Ai::ahead_in_column`]).
     columns: BTreeMap<FormId, Vec<FormId>>,
@@ -1249,7 +1252,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), laid: Default::default(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), laid: Default::default(), detoured: BTreeMap::new(), pulled_off: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -2423,12 +2426,13 @@ impl Ai {
         // seat from every other actor for good (#7043).
         self.sync_combat_reach_retry(game, actor);
         self.let_go_if_fallen(game, actor);
-        let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold());
+        let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold()) || (self.pulled_off.contains(&actor) && game.rig_down.contains(&actor));
         if !game.present(actor) || held {
             self.lay_unconscious(game, nav, actor);
             return;
         }
         self.laid.remove(&actor);
+        self.pulled_off.remove(&actor);
         // Up or enabled again after it lost the furniture its package gave it: its
         // package begins again and takes it back there, as for an actor the player woke
         // (below) [design, #7043]; else it would stand by its seat until its package
@@ -3599,9 +3603,14 @@ impl Ai {
 
     /// A dead, knocked-out or absent `actor` ([`Game::lets_go_of_furniture`]) lets go of
     /// the furniture and idle markers it used or had kept ([`Ai::step_actor`], #7043).
+    /// So does one a code mod has down in its rig ([`Game::rig_down`]), if it used any:
+    /// one down that stood or walked keeps what it was at, only its body is held.
     fn let_go_if_fallen(&mut self, game: &Game, actor: FormId) {
         if !game.lets_go_of_furniture(actor) {
-            return;
+            if !game.rig_down.contains(&actor) || self.agents[&actor].using.is_none() {
+                return;
+            }
+            self.pulled_off.insert(actor);
         }
         let a = &self.agents[&actor];
         // Not a Dialogue package that has talked from its seat: begun again it would

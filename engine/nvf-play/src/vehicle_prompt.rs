@@ -1,7 +1,9 @@
-//! Label the nearest available seat or trunk. The mod handles the key press.
+//! Label the nearest available seat or trunk. The mod handles the key press, and sets per
+//! vehicle what the prompt offers (`vehicles.set-use-prompt`): the engine's verb, no prompt,
+//! or its own label.
 
 use bevy::prelude::*;
-use fnv_codemod::phase2d::SeatRole;
+use fnv_codemod::phase2d::{SeatRole, VehicleUsePrompt};
 use fnv_util::words::{tr, trf};
 
 use crate::activate::{Target, Targeted, outcome::Action, pick::Source};
@@ -10,7 +12,7 @@ use crate::furniture::PlayerSeat;
 use crate::player::Player;
 
 /// How close to a vehicle's chassis box (game units) the player must stand to use it.
-const USE_RANGE: f32 = 150.0;
+pub const USE_RANGE: f32 = 150.0;
 /// How far behind the chassis box the trunk point sits (game units, 0.25 m).
 const TRUNK_BEHIND: f32 = 17.5;
 
@@ -56,9 +58,17 @@ fn chassis_distance(v: &VehicleSeatSnapshot, p: Vec3) -> f32 {
     (p - p.clamp(-he, he)).length()
 }
 
+/// Distance from `player` (world) to the vehicle's chassis box (0 inside it).
+pub fn distance_to(v: &VehicleSeatSnapshot, player: Vec3) -> f32 {
+    chassis_distance(v, local_point(v, player))
+}
+
 /// The use E takes on `v` for a player standing at `player`, and the chassis distance;
-/// `None` when it is out of range or has no free seat and no trunk.
+/// `None` when its mod turned the prompt off, it is out of range or has no free seat and no trunk.
 fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)> {
+    if v.use_prompt == VehicleUsePrompt::None {
+        return None;
+    }
     let p = local_point(v, player);
     let d = chassis_distance(v, p);
     if !d.is_finite() || d > USE_RANGE {
@@ -100,16 +110,50 @@ fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)
     best.map(|(u, _)| (u, d))
 }
 
+/// A mod's label with its optional parts after [`crate::hud_widget::MARK`]:
+/// `verb MARK name MARK word MARK key MARK pad key`, the last three once for each added
+/// action. The name stands for the vehicle's own; each word is an action on a line of its
+/// own, kept after the verb for [`added_lines`] [design: "Drive" and, under it, by the
+/// wheel's key, "Actions"].
+fn labelled(own: &str, label: &str) -> (String, String) {
+    let mut parts = label.split(crate::hud_widget::MARK);
+    let verb = parts.next().unwrap_or_default();
+    let name = parts.next().filter(|n| !n.is_empty()).unwrap_or(own);
+    let rest: Vec<&str> = parts.collect();
+    let mut action = verb.to_string();
+    if rest.len().is_multiple_of(3) {
+        for p in rest {
+            action.push(crate::hud_widget::MARK);
+            action.push_str(p);
+        }
+    }
+    (name.to_string(), action)
+}
+
+/// The verb and added lines of a prompt's action word, `verb MARK word MARK key MARK pad
+/// key` with the last three once for each line: each line's key, named for the device in
+/// use, and word. `None` for an ordinary word. The verb may be empty: the lines alone.
+pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, String)>)> {
+    let parts: Vec<&str> = action.split(crate::hud_widget::MARK).collect();
+    let (verb, rest) = parts.split_first()?;
+    if rest.is_empty() || !rest.len().is_multiple_of(3) {
+        return None;
+    }
+    let lines = rest.as_chunks::<3>().0.iter().map(|c| (format!("{})", if pad { c[2] } else { c[1] }), c[0].to_string()));
+    Some((verb.to_string(), lines.collect()))
+}
+
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
-    let name = match u {
-        VehicleUse::Trunk => trf("{name} Trunk", &[("name", &v.name)]),
-        _ => v.name.clone(),
+    let (name, verb) = match (&v.use_prompt, u) {
+        (VehicleUsePrompt::Label(label), _) => labelled(&v.name, label),
+        (_, VehicleUse::Trunk) => (trf("{name} Trunk", &[("name", &v.name)]), u.verb().into()),
+        _ => (v.name.clone(), u.verb().into()),
     };
     // Not a reference: `Source::Mod` keeps activation off it, the mod takes the key.
     Targeted {
         form_id: u32::default(),
         name,
-        action: Action::Custom(u.verb().into()),
+        action: Action::Custom(verb),
         distance,
         source: Source::Mod,
         crime: false,
@@ -171,14 +215,27 @@ impl Plugin for VehiclePromptPlugin {
 mod tests {
     use super::*;
     use crate::codemod_p2d::SeatSnapshot;
+    use fnv_codemod::owned_handles::HandleToken;
 
     fn car() -> VehicleSeatSnapshot {
         let seat = |role, x, y| SeatSnapshot {
+            index: 0,
             role,
             local_pos: [x, y, 60.0],
+            exit_offset: [0.0; 3],
             occupant: None,
         };
         VehicleSeatSnapshot {
+            token: HandleToken::new(1).unwrap(),
+            mod_id: "m".into(),
+            vehicle_key: "k".into(),
+            asset: "a".into(),
+            linear_vel: [0.0; 3],
+            speed_kmh: 0.0,
+            use_prompt: VehicleUsePrompt::Default,
+            seat_motions: Default::default(),
+            seat_exits: Default::default(),
+            seat_moves: Default::default(),
             name: "Test Car".into(),
             pos: [1000.0, 2000.0, 0.0],
             rot: Quat::IDENTITY.to_array(),
@@ -252,7 +309,7 @@ mod tests {
         let mut v = car();
         v.seats.insert(
             1,
-            SeatSnapshot { role: SeatRole::Gunner, local_pos: [0.0, -60.0, 90.0], occupant: None },
+            SeatSnapshot { index: 0, role: SeatRole::Gunner, local_pos: [0.0, -60.0, 90.0], exit_offset: [0.0; 3], occupant: None },
         );
         assert_eq!(choose_use(&v, Vec3::new(1120., 2024., 0.)).unwrap().0, VehicleUse::Passenger);
         assert_eq!(choose_use(&v, Vec3::new(880., 1964., 0.)).unwrap().0, VehicleUse::BackSeat);
@@ -287,5 +344,54 @@ mod tests {
             }
         }
         assert!(files > 1, "no language files in {}", dir.display());
+    }
+
+    #[test]
+    fn prompt_none_hides_every_use() {
+        let mut v = car();
+        v.use_prompt = VehicleUsePrompt::None;
+        let driver_door = Vec3::new(1000.0 - 120.0, 2024.0, 0.0);
+        let trunk = Vec3::new(1000.0, 2000.0 - 240.0, 0.0);
+        assert!(choose_use(&v, driver_door).is_none());
+        assert!(choose_use(&v, trunk).is_none());
+        v.use_prompt = VehicleUsePrompt::Default;
+        assert!(choose_use(&v, driver_door).is_some());
+    }
+
+    #[test]
+    fn seatless_trunkless_body_shows_no_prompt() {
+        let mut v = car();
+        v.seats.clear();
+        v.has_trunk = false;
+        assert!(choose_use(&v, Vec3::new(1000.0 - 120.0, 2024.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn prompt_label_replaces_the_verb_but_keeps_the_choice() {
+        let mut v = car();
+        v.use_prompt = VehicleUsePrompt::Label("Pick Up".into());
+        let (u, d) = choose_use(&v, Vec3::new(1000.0, 2000.0 - 240.0, 0.0)).unwrap();
+        assert_eq!(u, VehicleUse::Trunk);
+        let t = prompt_for(&v, u, d);
+        assert_eq!(t.action, Action::Custom("Pick Up".into()));
+        assert_eq!(t.name, "Test Car");
+    }
+
+    #[test]
+    fn a_label_may_name_the_vehicle_and_added_lines() {
+        let m = crate::hud_widget::MARK;
+        let mut v = car();
+        v.use_prompt = VehicleUsePrompt::Label(format!("Drive{m}Dusty{m}Actions{m}G{m}D-Pad Up"));
+        let t = prompt_for(&v, VehicleUse::Driver, 1.0);
+        assert_eq!(t.name, "Dusty");
+        let Action::Custom(word) = &t.action else { panic!("a custom action") };
+        assert_eq!(added_lines(word, false), Some(("Drive".into(), vec![("G)".into(), "Actions".into())])));
+        assert_eq!(added_lines(word, true).unwrap().1[0].0, "D-Pad Up)");
+        assert_eq!(added_lines("Drive", false), None);
+        // Two lines, no verb of its own, and a word cut short.
+        let two = format!("{m}Actions{m}G{m}D-Pad Up{m}Brush{m}H{m}D-Pad Down");
+        let (verb, lines) = added_lines(&two, false).unwrap();
+        assert_eq!((verb.as_str(), lines.len(), lines[1].1.as_str()), ("", 2, "Brush"));
+        assert_eq!(added_lines(&format!("Ride{m}Actions{m}G"), false), None);
     }
 }

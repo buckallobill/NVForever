@@ -10,15 +10,17 @@
 //!   running in [`PlaySet::Sync`] after `aim_zoom` and `dialogue_zoom` with an empty-layer
 //!   fast path and pre-frame base restoration so vanilla camera/aim/FOV never drift.
 //! - **Expanded gameplay hook capture queue** ([`Phase2bEventQueue`]) gated by a zero-overhead
-//!   subscription bitmask across all 11 audited commit boundaries.
+//!   subscription bitmask at gameplay commit points.
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
 use crate::bindings::{Bindings, Control, ControlInput, InputDevice};
+use crate::camera_attach::{Anchor, AttachSpec, AttachedCamera, CameraAttachSet, CameraWantSet, Look, LookLimits, Want};
 use crate::pad::{ActionPads, PadInput};
 use crate::phys::PhysState;
 use crate::player::{MoveIntent, Player};
 use crate::sim::SimState;
+use crate::tick_interp::{blend_opt, blend_opt3, dist3, Blend, TickClock, TickTrack, TELEPORT_UNITS};
 use crate::{PlaySet, PlayState, PlayerCamera};
 use bevy::input::gamepad::RawGamepadEvent;
 use bevy::input::mouse::AccumulatedMouseMotion;
@@ -28,6 +30,7 @@ use fnv_codemod::modifiers::{BlendMode, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 pub use fnv_codemod::phase2b::BodyVisibility;
 use fnv_codemod::phase2b::{
+    CameraAnchor, CameraAttach, CameraLook,
     AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
     LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost, RayFilter,
     RayHit as HostRayHit, RaySegment, SweepHit as HostSweepHit, SwingMode, MAX_RAYCAST_BATCH,
@@ -37,6 +40,7 @@ use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
 use fnv_sim::FormId;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -130,7 +134,12 @@ struct RegisteredAction {
     pressed: bool,
     just_pressed: bool,
     just_released: bool,
+    /// Went down while the game stood still: no press until it is let go of.
+    waits_up: bool,
 }
+
+/// How many frames a button is kept as it was after a hold, for a menu that is still closing.
+const HOLD_CLOSING_FRAMES: u8 = 30;
 
 /// Per-frame snapshot of movement & look axes (normalized/filtered once in `PlaySet::Input`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -210,6 +219,8 @@ pub fn apply_held_facing(mut held: ResMut<HeldFacing>, mut player: ResMut<crate:
 /// Owner-scoped dynamic action registry sitting beside vanilla [`crate::bindings::Bindings`].
 #[derive(Resource, Debug, Default)]
 pub struct DynamicInputRegistry {
+    // A masked binding becoming visible while still down would synthesize a press.
+    door_activate_down: bool,
     /// Active registrations keyed by `"{owner}:{name}"`.
     actions: BTreeMap<String, RegisteredAction>,
     /// Persisted user rebind overrides keyed by `"{owner}:{name}"` (survive mod reload).
@@ -226,6 +237,9 @@ pub struct DynamicInputRegistry {
     focus_initialized: bool,
     /// Last per-frame controller snapshot for `pad-input` (#8003).
     pad: PadSnapshot,
+    /// The game stood still last frame ([`DynamicInputRegistry::hold`]): how many more frames
+    /// may pass before play has the input again.
+    held: u8,
 }
 
 fn valid_action_segment(s: &str) -> bool {
@@ -305,6 +319,7 @@ impl DynamicInputRegistry {
             pressed: false,
             just_pressed: false,
             just_released: false,
+            waits_up: false,
         });
         entry.default_bind = default_bind;
         entry.active_bind = active_bind;
@@ -473,6 +488,23 @@ impl DynamicInputRegistry {
         self.synthetic_events.push(ev);
     }
 
+    /// The game stands still (`crate::pause::GameHold`): no edge, no axis, and every button
+    /// stays as it was when that began.
+    pub fn hold(&mut self) {
+        self.keep_as_held(HOLD_CLOSING_FRAMES);
+        self.pad = PadSnapshot::default();
+    }
+
+    fn keep_as_held(&mut self, frames: u8) {
+        self.events.clear();
+        self.axes = AxisSnapshot::default();
+        for action in self.actions.values_mut() {
+            action.just_pressed = false;
+            action.just_released = false;
+        }
+        self.held = frames;
+    }
+
     /// Pure deterministic per-frame snapshot helper (used by the Bevy system and unit tests).
     pub fn snapshot_with(
         &mut self,
@@ -483,13 +515,26 @@ impl DynamicInputRegistry {
         self.events.clear();
         let focused = self.window_focused();
         let active = allowed && focused;
+        if self.held > 1 && !active {
+            // The menu is still closing.
+            return self.keep_as_held(self.held - 1);
+        }
+        let back = std::mem::take(&mut self.held) > 0;
         self.axes = if active { axes } else { AxisSnapshot::default() };
 
         let mut pending_events = Vec::new();
         for (key, action) in &mut self.actions {
-            let now_pressed = active && sample_bind(action.active_bind);
+            let down = active && sample_bind(action.active_bind);
+            // Back from a hold: a button still down goes on. One let go of meanwhile is up: the
+            // event says so, for a mod that keeps the button by its events, and `just_released`
+            // does not, as nobody let go in play. One that went down meanwhile (the press that
+            // closed the menu) is no press. Losing the controls (a menu, photo mode in co-op, the
+            // window's focus) is no letting go either: up, with the event alone.
+            action.waits_up = down && (action.waits_up || back && !action.pressed);
+            let now_pressed = down && !action.waits_up;
             action.just_pressed = now_pressed && (!action.pressed || action.active_bind.wheel != 0);
-            action.just_released = !now_pressed && action.pressed;
+            let up = !now_pressed && action.pressed;
+            action.just_released = up && active && !back;
             action.pressed = now_pressed;
             if action.just_pressed {
                 pending_events.push(DynamicInputEvent {
@@ -498,7 +543,7 @@ impl DynamicInputRegistry {
                     namespaced_id: key.clone(),
                     edge: InputEdge::Pressed,
                 });
-            } else if action.just_released {
+            } else if up {
                 pending_events.push(DynamicInputEvent {
                     owner: action.owner.clone(),
                     name: action.name.clone(),
@@ -513,9 +558,26 @@ impl DynamicInputRegistry {
     }
 }
 
+pub(crate) fn movement_axes(control_input: &ControlInput) -> (f32, f32) {
+    // Read raw player movement axes directly from `ControlInput` so vehicle &
+    // override-camera code mods still receive WASD / left-stick axes even while
+    // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
+    // [design, #6715].
+    if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
+        (stick.x, stick.y)
+    } else {
+        let pressed = |c| control_input.digital_movement_for_mods(c) as i32 as f32;
+        (
+            pressed(Control::SlideRight) - pressed(Control::SlideLeft),
+            pressed(Control::Forward) - pressed(Control::Back),
+        )
+    }
+}
+
 /// System running in `PlaySet::Input` after `mouse_look`: snapshots dynamic mod actions and axes once per frame.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_dynamic_input(
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     mut registry: ResMut<DynamicInputRegistry>,
     state: Res<State<PlayState>>,
     control_input: ControlInput,
@@ -531,13 +593,35 @@ fn snapshot_dynamic_input(
     scroll: Option<Res<bevy::input::mouse::AccumulatedMouseScroll>>,
     raw_pad: Option<MessageReader<RawGamepadEvent>>,
     mut raw_sticks: Local<RawStickState>,
+    (unattended, hands_on, hold): (
+        Option<Res<crate::test_aid::Unattended>>,
+        Option<Res<crate::test_aid::HandsOn>>,
+        crate::pause::GameHold,
+    ),
 ) {
-    if !registry.focus_initialized {
-        let focused = windows.single().map_or(true, |w| w.focused);
-        registry.set_window_focused(focused);
+    // In unattended test runs (without NVF_PLAY_HANDS_ON), desktop keys/mouse/pads are
+    // already stripped by `test_aid::leave_out_desktop_input`; keep scripted test-aid
+    // inputs (`NVF_PLAY_TEST_KEYS`, `NVF_PLAY_TEST_MOVE`) active even if the window
+    // does not hold OS focus, matching vanilla `ControlInput`.
+    let test_driven = unattended.is_some_and(|u| u.0) && !hands_on.is_some_and(|h| h.0);
+    if test_driven {
+        for _ in focus_events.read() {}
+        registry.set_window_focused(true);
+    } else {
+        if !registry.focus_initialized {
+            let focused = windows.single().map_or(true, |w| w.focused);
+            registry.set_window_focused(focused);
+        }
+        for ev in focus_events.read() {
+            registry.set_window_focused(ev.focused);
+        }
     }
-    for ev in focus_events.read() {
-        registry.set_window_focused(ev.focused);
+    if hold.holds() {
+        // The sticks' readings go on being followed, for where they are after it.
+        if let Some(mut r) = raw_pad {
+            raw_sticks.read(r.read());
+        }
+        return registry.hold();
     }
     let allowed = *state.get() == PlayState::Playing && !control_input.suppressed();
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
@@ -550,24 +634,7 @@ fn snapshot_dynamic_input(
             if bindings.invert_y { -motion.delta.y } else { motion.delta.y } * sens,
         )
     };
-    // Read raw player movement axes directly from `ControlInput` so vehicle &
-    // override-camera code mods still receive WASD / left-stick axes even while
-    // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
-    // [design, #6715].
-    let (raw_x, raw_y) = {
-        let digital_x = control_input.digital_movement_for_mods(crate::bindings::Control::SlideRight)
-            as i32 as f32
-            - control_input.digital_movement_for_mods(crate::bindings::Control::SlideLeft) as i32
-                as f32;
-        let digital_y = control_input.digital_movement_for_mods(crate::bindings::Control::Forward)
-            as i32 as f32
-            - control_input.digital_movement_for_mods(crate::bindings::Control::Back) as i32 as f32;
-        if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
-            (stick.x, stick.y)
-        } else {
-            (digital_x, digital_y)
-        }
-    };
+    let (raw_x, raw_y) = movement_axes(&control_input);
     let move_x = if raw_x != 0.0 { raw_x } else { intent.right };
     let move_y = if raw_y != 0.0 { raw_y } else { intent.forward };
     let axes = AxisSnapshot {
@@ -578,20 +645,40 @@ fn snapshot_dynamic_input(
     };
     let is_pad = bindings.device == InputDevice::Controller;
     let allow_keys = !is_pad || crate::bindings::keys_with_pad();
-    registry.snapshot_with(allowed, axes, |bind| {
+    // A tap that went down and up again since the last frame still counts as held for one.
+    let sample = |bind: DynamicBind| {
         let km = allow_keys
-            && (bind.key.is_some_and(|k| keys.pressed(k))
-                || bind.mouse.is_some_and(|m| mouse.pressed(m))
+            && (bind.key.is_some_and(|k| keys.pressed(k) || keys.just_pressed(k))
+                || bind.mouse.is_some_and(|m| mouse.pressed(m) || mouse.just_pressed(m))
                 || scroll.as_ref().is_some_and(|s| s.delta.y * f32::from(bind.wheel) > 0.0));
         let pad_hit = is_pad
             && bind.pad.is_some_and(|p| match p {
-                PadInput::Button(b) => pads.iter().any(|g| g.pressed(b)),
+                PadInput::Button(b) => pads.iter().any(|g| g.pressed(b) || g.just_pressed(b)),
                 PadInput::Stick(d) => pads
                     .iter()
                     .any(|g| d.amount(g.left_stick()) >= crate::pad::STICK_PRESS),
             });
         km || pad_hit
-    });
+    };
+    // Sample the physical binding even after a hold dismounts or aim leaves the
+    // gate. The ride system can still handle its own long-hold gesture.
+    if registry.door_activate_down || mounts.as_deref().is_some_and(|m| m.reserve_activate()) {
+        let activate = bindings.get(Control::Activate);
+        let activate_pad = bindings.pad(Control::Activate);
+        registry.door_activate_down = sample(DynamicBind {
+            key: activate.key,
+            mouse: activate.mouse,
+            pad: activate_pad,
+        });
+        registry.snapshot_with(allowed, axes, |mut bind| {
+            if bind.key == activate.key { bind.key = None; }
+            if bind.mouse == activate.mouse { bind.mouse = None; }
+            if bind.pad == activate_pad { bind.pad = None; }
+            sample(bind)
+        });
+    } else {
+        registry.snapshot_with(allowed, axes, sample);
+    }
     let samples = match raw_pad {
         Some(mut r) => raw_sticks.read(r.read()),
         None => Default::default(),
@@ -703,6 +790,46 @@ pub struct CameraPoseLayer {
     pub body_visibility: BodyVisibility,
 }
 
+impl Blend for CameraPoseLayer {
+    fn blend(&self, newer: &Self, f: f32) -> Self {
+        CameraPoseLayer {
+            weight: (self.weight + (newer.weight - self.weight) * f).clamp(0.0, 1.0),
+            orbit_distance: blend_opt(self.orbit_distance, newer.orbit_distance, f),
+            orbit_distance_min: blend_opt(self.orbit_distance_min, newer.orbit_distance_min, f),
+            orbit_distance_max: blend_opt(self.orbit_distance_max, newer.orbit_distance_max, f),
+            pitch_min_rad: blend_opt(self.pitch_min_rad, newer.pitch_min_rad, f),
+            pitch_max_rad: blend_opt(self.pitch_max_rad, newer.pitch_max_rad, f),
+            local_offset: blend_opt3(self.local_offset, newer.local_offset, f),
+            world_target: blend_opt3(self.world_target, newer.world_target, f),
+            override_pos: blend_opt3(self.override_pos, newer.override_pos, f),
+            look_at: blend_opt3(self.look_at, newer.look_at, f),
+            ..newer.clone()
+        }
+    }
+
+    /// A layer that changes what it is (another mode, priority or set of fields), or moves
+    /// a point farther than a teleport, is drawn as written.
+    fn jumped(&self, newer: &Self) -> bool {
+        let far = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| matches!((a, b), (Some(a), Some(b)) if dist3(a, b) > TELEPORT_UNITS);
+        self.priority != newer.priority
+            || self.load_ordinal != newer.load_ordinal
+            || self.mode != newer.mode
+            || self.orbit_distance.is_some() != newer.orbit_distance.is_some()
+            || self.local_offset.is_some() != newer.local_offset.is_some()
+            || self.world_target.is_some() != newer.world_target.is_some()
+            || self.override_pos.is_some() != newer.override_pos.is_some()
+            || self.look_at.is_some() != newer.look_at.is_some()
+            || far(self.local_offset, newer.local_offset)
+            || far(self.world_target, newer.world_target)
+            || far(self.override_pos, newer.override_pos)
+            || far(self.look_at, newer.look_at)
+    }
+}
+
+/// Steps past a layer's newest write the drawn camera may go on along the last pair: the
+/// camera is placed before the frame's scripts run.
+const CAMERA_EXTRAPOLATE_TICKS: f32 = crate::tick_interp::MAX_EXTRAPOLATE_TICKS;
+
 impl Default for CameraPoseLayer {
     fn default() -> Self {
         Self {
@@ -766,7 +893,8 @@ pub struct CameraLayerSpec {
     pub world_target: Option<[f32; 3]>,
     /// Full world-space camera position takeover (game units).
     pub override_pos: Option<[f32; 3]>,
-    /// Full world-space camera look-at point (game units).
+    /// World point to face from override_pos. For a movement-locked orbit
+    /// without override_pos or world_target, this supplies the moving pivot.
     pub look_at: Option<[f32; 3]>,
     /// Lock player movement input while this layer is active.
     pub lock_player_movement: bool,
@@ -805,10 +933,93 @@ impl Default for CameraLayerSpec {
     }
 }
 
+/// The furthest a layer's eye may be from the feet and still be the body's eye, game units.
+const MAX_EYE_FROM_FEET: f32 = 300.0;
+
+/// Rest the mod layers while the full Pip-Boy has the view and one gives the eye. Before the frame's systems, so
+/// the body, the camera and the visibility mask all see the same answer.
+///
+/// A first-person layer may look somewhere else than the player does (a rider looking along the horse). The player
+/// then has that look for as long as the layers rest, so the view stays where it was, and their own back after.
+fn rest_camera_layers(
+    pip: Option<Res<crate::pipboy::PipBoy>>,
+    photo: Option<Res<crate::photo_mode::PhotoMode>>,
+    layers: Option<ResMut<CameraLayerState>>,
+    player: Option<ResMut<Player>>,
+    mut kept: Local<Option<KeptLook>>,
+) {
+    let Some(mut layers) = layers else { return };
+    let photo = photo.as_deref();
+    layers.set_away(photo.is_some_and(|p| p.on), photo.is_some_and(|p| p.holds_world()));
+    let was = layers.is_resting();
+    let look = layers.eye_look();
+    layers.set_resting(pip.is_some_and(|p| p.has_the_view()));
+    if layers.is_resting() == was {
+        return;
+    }
+    if let Some(mut player) = player {
+        let player = &mut *player;
+        turn_for_rest(layers.is_resting(), look, &mut kept, (&mut player.heading, &mut player.pitch));
+    }
+}
+
+/// The player's own heading and pitch from before the layers rested, and the layer's look they took instead
+/// (compass radians; pitch negative looking down).
+#[derive(Debug, Clone, Copy)]
+struct KeptLook {
+    own: (f32, f32),
+    taken: (f32, f32),
+}
+
+/// The player's heading and pitch as the layers start (`resting`) or stop resting.
+fn turn_for_rest(resting: bool, look: Option<(f32, f32)>, kept: &mut Option<KeptLook>, player: (&mut f32, &mut f32)) {
+    let (heading, pitch) = player;
+    if resting {
+        *kept = look.map(|taken| KeptLook { own: (*heading, *pitch), taken });
+        if let Some(taken) = look {
+            (*heading, *pitch) = taken;
+        }
+    } else if let Some(k) = kept.take() {
+        // Turned since (moved by the Pip-Boy's map, say): that stays.
+        if (*heading, *pitch) == k.taken {
+            (*heading, *pitch) = k.own;
+        }
+    }
+}
+
+/// Compass heading and pitch of the view from `from` to `at`, game space; none straight up or down.
+fn look_angles(from: [f32; 3], at: [f32; 3]) -> Option<(f32, f32)> {
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|i| at[i] - from[i]);
+    let flat = x.hypot(y);
+    (flat > 1e-3).then(|| (x.atan2(y).rem_euclid(std::f32::consts::TAU), z.atan2(flat)))
+}
+
 /// Scoped layered camera modifiers (`place_camera` pose overrides + cosmetic roll/FOV/trauma).
 #[derive(Resource, Debug, Default)]
 pub struct CameraLayerState {
     pose_layers: BTreeMap<ModLayerKey, CameraPoseLayer>,
+    /// The full Pip-Boy has the view and a layer gave the player's eye: the pose and
+    /// body-visibility layers rest, kept.
+    resting: bool,
+    /// Photo mode has the view: no layer has a say in it, all are kept.
+    away: bool,
+    /// And it holds the world, so an attached camera waits where it was.
+    waits: bool,
+    /// The eye layer's position as `note_eye` last read it.
+    eye_seen: Option<[f32; 3]>,
+    /// Where the layers put the player's own eye, from the feet (`note_eye`).
+    eye_offset: Option<[f32; 3]>,
+    visibility: BodyVisibility,
+    /// The pose layers that put the camera on an anchor ([`CameraLayerState::set_attached_layer`]).
+    /// Each also stands in `pose_layers`, for its place in the order and its body visibility.
+    attaches: BTreeMap<ModLayerKey, AttachSpec>,
+    /// Each pose layer's writes by the step they answer, so the drawn camera can sit between
+    /// the steps ([`CameraLayerState::resolve_pose_drawn`]). `pose_layers` stays the newest.
+    pose_tracks: BTreeMap<ModLayerKey, TickTrack<CameraPoseLayer>>,
+    /// The last writes of each attached layer, for drawing it between movement ticks.
+    attach_tracks: BTreeMap<ModLayerKey, TickTrack<AttachSpec>>,
+    /// Pose-layer writes so far.
+    pose_writes: u64,
     roll_rad: ScalarLayers,
     fov_offset_deg: ScalarLayers,
     fov_multiplier: ScalarLayers,
@@ -830,8 +1041,211 @@ impl CameraLayerState {
             && self.trauma.is_empty()
     }
 
+    /// Whether mod pose layers have a say in the view now: none while they rest.
     pub fn has_pose_overrides(&self) -> bool {
-        !self.pose_layers.is_empty()
+        !self.silent() && !self.pose_layers.is_empty()
+    }
+
+    /// Whether a mod holds the camera, photo mode over it or not.
+    pub fn holds_camera(&self) -> bool {
+        !self.resting && !self.pose_layers.is_empty()
+    }
+
+    /// Photo mode has the view (`away`), and holds the world (`waits`).
+    pub(crate) fn set_away(&mut self, away: bool, waits: bool) {
+        (self.away, self.waits) = (away, waits);
+    }
+
+    /// The layers have no say in the view now.
+    fn silent(&self) -> bool {
+        self.resting || self.away
+    }
+
+    /// While the full Pip-Boy has the view, pose and body-visibility layers rest without
+    /// being removed, but only if one of them says where the player's own eye is: without
+    /// one the view would have nowhere right to go. Movement locks and cosmetic layers stay.
+    pub(crate) fn set_resting(&mut self, full_pipboy: bool) {
+        // An attached camera says for itself whether it rests.
+        self.resting = full_pipboy
+            && match self.top_attach() {
+                Some(attach) => attach.rests_under_pipboy,
+                None => self.eye_offset.is_some() && self.eye_layer().is_some(),
+            };
+    }
+
+    /// A layer that puts the camera on an anchor, beside [`CameraLayerState::set_layer`]'s in the
+    /// same order and cleared the same way. `spec` gives its place, its movement lock and its
+    /// body visibility; the rest of it is not read.
+    pub fn set_attached_layer(&mut self, owner: &str, name: &str, spec: CameraLayerSpec, attach: AttachSpec) -> bool {
+        let layer = CameraLayerSpec {
+            priority: spec.priority,
+            load_ordinal: spec.load_ordinal,
+            weight: spec.weight,
+            lock_player_movement: spec.lock_player_movement,
+            body_visibility: spec.body_visibility,
+            ..Default::default()
+        };
+        // `set_layer` drops what the name had; an attached layer written again keeps its writes.
+        let track = self.attach_tracks.remove(&ModLayerKey::new(owner, name));
+        if !self.set_layer(owner, name, layer) {
+            return false;
+        }
+        let key = ModLayerKey::new(owner, name);
+        self.pose_layers.entry(key.clone()).or_insert_with(|| CameraPoseLayer {
+            priority: spec.priority,
+            load_ordinal: spec.load_ordinal,
+            weight: spec.weight,
+            ..Default::default()
+        });
+        self.pose_tracks.remove(&key);
+        let mut track = track.unwrap_or_default();
+        track.write(attach.clone());
+        self.attach_tracks.insert(key.clone(), track);
+        self.attaches.insert(key, attach);
+        true
+    }
+
+    /// The attachment that has the camera: the highest attached layer, unless a layer above it
+    /// places the camera itself.
+    fn top_attach(&self) -> Option<&AttachSpec> {
+        self.top_attach_entry().map(|(_, attach)| attach)
+    }
+
+    fn top_attach_entry(&self) -> Option<(&ModLayerKey, &AttachSpec)> {
+        fn order<'a>(key: &'a ModLayerKey, layer: &CameraPoseLayer) -> (i32, u32, &'a ModLayerKey) {
+            (layer.priority, layer.load_ordinal, key)
+        }
+        let (top, key, attach) = self
+            .attaches
+            .iter()
+            .filter_map(|(key, attach)| {
+                let layer = self.pose_layers.get(key).filter(|l| l.weight > 0.0)?;
+                Some((order(key, layer), key, attach))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))?;
+        let over = self
+            .pose_layers
+            .iter()
+            .any(|(k, l)| l.override_pos.is_some() && l.weight > 0.0 && order(k, l) > top);
+        (!over).then_some((key, attach))
+    }
+
+    /// Whether the script turns the view itself, so what is fired along the view (a car
+    /// passenger's gun) takes its aim from the camera. A view that follows the player's own
+    /// look already has it.
+    pub fn aims_its_view(&self) -> bool {
+        if self.silent() {
+            return false;
+        }
+        match self.top_attach() {
+            Some(attach) => attach.look != Look::Player,
+            None => {
+                let view = self.resolve_pose(0.0);
+                view.look_at.or(view.world_target).is_some()
+            }
+        }
+    }
+
+    /// What the attached camera is to do this frame ([`crate::camera_attach`]).
+    fn attach_want(&self, clock: Option<TickClock>) -> Want {
+        if self.attaches.is_empty() {
+            return Want::None;
+        }
+        if let Some((key, attach)) = self.top_attach_entry() {
+            // Between the steps' writes, as the other layers are drawn.
+            let drawn = clock.and_then(|c| self.attach_tracks.get(key)?.sample(c.render_time(), CAMERA_EXTRAPOLATE_TICKS));
+            return Want::Attached(drawn.unwrap_or_else(|| attach.clone()));
+        }
+        let pose = self.resolve_pose_drawn(150.0, clock);
+        match pose.override_pos {
+            Some(pos) => Want::Free { pos, target: pose.look_at.or(pose.world_target) },
+            None => Want::None,
+        }
+    }
+
+    /// Where the attached camera was placed, for the arms that stay under it while it rests
+    /// below the Pip-Boy.
+    fn note_attached_eye(&mut self, eye: Option<[f32; 3]>, feet: [f32; 3]) {
+        if self.silent() || self.top_attach().is_none() {
+            return;
+        }
+        self.eye_offset = eye
+            .filter(|_| self.visibility == BodyVisibility::HideHead)
+            .map(|at| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
+            .filter(|o| o.iter().map(|v| v * v).sum::<f32>() < MAX_EYE_FROM_FEET * MAX_EYE_FROM_FEET);
+    }
+
+    pub(crate) fn is_resting(&self) -> bool {
+        self.resting
+    }
+
+    /// Where a first-person view the layers give now looks: none for a chase camera, an attached one, a view that
+    /// follows the player's own look, or layers at rest.
+    fn eye_look(&self) -> Option<(f32, f32)> {
+        if self.top_attach().is_some() {
+            return None;
+        }
+        let view = self.resolve_pose(0.0);
+        if view.body_visibility != BodyVisibility::HideHead {
+            return None;
+        }
+        look_angles(view.override_pos?, view.look_at?)
+    }
+
+    /// The pose layer that says where the player's own eye is: `override_pos` with hide-head
+    /// visibility (at weight 0 it says only that).
+    fn eye_layer(&self) -> Option<[f32; 3]> {
+        self.pose_layers.iter()
+            .filter(|(_, l)| l.body_visibility == BodyVisibility::HideHead)
+            .filter_map(|(k, l)| l.override_pos.map(|at| ((l.priority, l.weight > 0.0, l.load_ordinal, k), at)))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, at)| at)
+    }
+
+    /// A mod's camera stands for the player's own eye now: a drawn hide-head layer with a
+    /// position. The first-person sights are lined up on the camera then, not on the body's eye.
+    pub fn places_own_eye(&self) -> bool {
+        self.pose_layers.values().any(|l| l.body_visibility == BodyVisibility::HideHead && l.override_pos.is_some() && l.weight > 0.0)
+    }
+
+    /// Whether a drawn layer says where the camera is, so that [`crate::control::place_camera`] puts it there.
+    pub fn places_camera(&self) -> bool {
+        !self.silent() && self.pose_layers.values().any(|l| l.override_pos.is_some() && l.weight > 0.0)
+    }
+
+    /// Where that camera stands from the player's feet (game space).
+    pub fn own_eye(&self) -> Option<[f32; 3]> {
+        self.eye_offset.filter(|_| self.places_own_eye())
+    }
+
+    /// Keep the eye from the feet, so it rides along.
+    pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
+        // An attached camera's eye is noted where it is placed (`note_attached_eye`).
+        if self.top_attach().is_some() {
+            self.eye_seen = None;
+            return;
+        }
+        let at = self.eye_layer();
+        // Scripts may not run under the Pip-Boy: a layer left as it was keeps the eye it gave
+        // while the feet move on.
+        if self.resting && at == self.eye_seen {
+            return;
+        }
+        self.eye_seen = at;
+        self.eye_offset = at
+            .map(|at| std::array::from_fn::<f32, 3, _>(|i| at[i] - feet[i]))
+            // A camera far from the body is not the body's eye.
+            .filter(|o| o.iter().map(|v| v * v).sum::<f32>() < MAX_EYE_FROM_FEET * MAX_EYE_FROM_FEET);
+    }
+
+    /// The eye the resting layers gave, from the feet.
+    pub fn resting_eye(&self) -> Option<[f32; 3]> {
+        self.eye_offset.filter(|_| self.resting)
+    }
+
+    /// Changes whenever a mod writes a pose layer, even with the same values.
+    pub(crate) fn pose_writes(&self) -> u64 {
+        self.pose_writes
     }
 
     /// True when any active camera layer (weight > 0) locks player locomotion input.
@@ -839,6 +1253,12 @@ impl CameraLayerState {
         self.pose_layers
             .values()
             .any(|l| l.lock_player_movement && l.weight > 0.0)
+    }
+
+    /// Generic movement locks (e.g. a dialogue) leave stance untouched.
+    pub(crate) fn locks_mounted_stance(&self) -> bool {
+        self.pose_layers.iter().any(|(k, l)| l.weight > 0.0 && l.lock_player_movement
+            && (l.override_pos.is_some() || (l.orbit_distance.is_some() && l.look_at.is_some()) || self.attaches.contains_key(k)))
     }
 
     pub fn has_cosmetic_overrides(&self) -> bool {
@@ -875,6 +1295,8 @@ impl CameraLayerState {
             return false;
         }
         let key = ModLayerKey::new(owner, name);
+        self.attaches.remove(&key);
+        self.attach_tracks.remove(&key);
         let has_pose = spec.orbit_distance.is_some()
             || spec.orbit_distance_min.is_some()
             || spec.orbit_distance_max.is_some()
@@ -887,9 +1309,7 @@ impl CameraLayerState {
             || spec.lock_player_movement
             || spec.body_visibility != BodyVisibility::Inherit;
         if has_pose {
-            self.pose_layers.insert(
-                key.clone(),
-                CameraPoseLayer {
+            let layer = CameraPoseLayer {
                     priority: spec.priority,
                     load_ordinal: spec.load_ordinal,
                     weight: spec.weight,
@@ -905,12 +1325,16 @@ impl CameraLayerState {
                     look_at: spec.look_at,
                     lock_player_movement: spec.lock_player_movement,
                     body_visibility: spec.body_visibility,
-                },
-            );
+            };
+            self.pose_tracks.entry(key.clone()).or_default().write(layer.clone());
+            self.pose_layers.insert(key.clone(), layer);
+            self.pose_writes = self.pose_writes.wrapping_add(1);
         } else {
             self.pose_layers.remove(&key);
+            self.pose_tracks.remove(&key);
         }
 
+        self.refresh_visibility();
         if let Some(roll) = spec.roll_rad {
             self.roll_rad.set(
                 key.clone(),
@@ -996,6 +1420,10 @@ impl CameraLayerState {
     pub fn clear_layer(&mut self, owner: &str, name: &str) -> bool {
         let mut removed = false;
         removed |= self.pose_layers.remove(&ModLayerKey::new(owner, name)).is_some();
+        self.pose_tracks.remove(&ModLayerKey::new(owner, name));
+        self.attaches.remove(&ModLayerKey::new(owner, name));
+        self.attach_tracks.remove(&ModLayerKey::new(owner, name));
+        if removed { self.refresh_visibility(); }
         removed |= self.roll_rad.clear_layer(owner, name);
         removed |= self.fov_offset_deg.clear_layer(owner, name);
         removed |= self.fov_multiplier.clear_layer(owner, name);
@@ -1005,7 +1433,11 @@ impl CameraLayerState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before_pose = self.pose_layers.len();
         self.pose_layers.retain(|k, _| k.owner != owner);
+        self.pose_tracks.retain(|k, _| k.owner != owner);
+        self.attaches.retain(|k, _| k.owner != owner);
+        self.attach_tracks.retain(|k, _| k.owner != owner);
         let mut removed = before_pose - self.pose_layers.len();
+        if removed != 0 { self.refresh_visibility(); }
         removed += self.roll_rad.retire_owner(owner);
         removed += self.fov_offset_deg.retire_owner(owner);
         removed += self.fov_multiplier.retire_owner(owner);
@@ -1017,10 +1449,47 @@ impl CameraLayerState {
 
     /// Resolve pose-solver overrides deterministically in ascending `(priority, load_ordinal, owner, name)`.
     pub fn resolve_pose(&self, base_distance: f32) -> ResolvedCameraPose {
-        if self.pose_layers.is_empty() {
+        if self.silent() {
             return ResolvedCameraPose::default();
         }
-        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = self.pose_layers.iter().collect();
+        Self::resolve_layers(&self.pose_layers, &self.attaches, base_distance)
+    }
+
+    /// Stamp this frame's pose-layer writes with the step they answer (call once per frame,
+    /// after the scripts ran, with `PhysState::draw_clock().tick`).
+    pub fn commit_ticks(&mut self, tick: u64) {
+        for track in self.pose_tracks.values_mut() {
+            track.commit_persistent(tick);
+        }
+        for track in self.attach_tracks.values_mut() {
+            track.commit_persistent(tick);
+        }
+    }
+
+    /// [`CameraLayerState::resolve_pose`] as the frame draws it: each layer as it stood at
+    /// `clock`'s time between the steps, blended from the steps' writes (the camera is placed
+    /// before this frame's scripts ran, so up to a step past the newest write is
+    /// extrapolated), so the camera moves evenly with the player and the mod's rig instead of
+    /// stepping with the mod's ticks. Layers without stamped writes are as written.
+    pub fn resolve_pose_drawn(&self, base_distance: f32, clock: Option<TickClock>) -> ResolvedCameraPose {
+        if self.silent() {
+            return ResolvedCameraPose::default();
+        }
+        let Some(clock) = clock else { return self.resolve_pose(base_distance) };
+        let time = clock.render_time();
+        let drawn: BTreeMap<ModLayerKey, CameraPoseLayer> = self
+            .pose_layers
+            .iter()
+            .map(|(k, latest)| (k.clone(), self.pose_tracks.get(k).and_then(|t| t.sample(time, CAMERA_EXTRAPOLATE_TICKS)).unwrap_or_else(|| latest.clone())))
+            .collect();
+        Self::resolve_layers(&drawn, &self.attaches, base_distance)
+    }
+
+    fn resolve_layers(layers: &BTreeMap<ModLayerKey, CameraPoseLayer>, attaches: &BTreeMap<ModLayerKey, AttachSpec>, base_distance: f32) -> ResolvedCameraPose {
+        if layers.is_empty() {
+            return ResolvedCameraPose::default();
+        }
+        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = layers.iter().collect();
         ordered.sort_by(|(ka, la), (kb, lb)| {
             la.priority
                 .cmp(&lb.priority)
@@ -1033,7 +1502,11 @@ impl CameraLayerState {
         let mut dist_acc = f64::from(base_distance);
         let mut dist_touched = false;
         let mut offset = [0.0f64; 3];
-        for (_, l) in ordered {
+        for (key, l) in ordered {
+            // An attached camera takes the camera from the layers under it.
+            if l.weight > 0.0 && attaches.contains_key(key) {
+                (out.world_target, out.override_pos, out.look_at) = (None, None, None);
+            }
             let w = f64::from(l.weight);
             if let Some(d) = l.orbit_distance {
                 let next = l.mode.apply(dist_acc, w, f64::from(d));
@@ -1114,31 +1587,36 @@ impl CameraLayerState {
 
     /// Resolve effective opt-in player body visibility override across active camera layers.
     pub fn resolved_body_visibility(&self) -> BodyVisibility {
-        if self.pose_layers.is_empty() {
+        if self.silent() {
             return BodyVisibility::Inherit;
         }
-        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = self.pose_layers.iter().collect();
-        ordered.sort_by(|(ka, la), (kb, lb)| {
-            la.priority
-                .cmp(&lb.priority)
-                .then(la.load_ordinal.cmp(&lb.load_ordinal))
-                .then_with(|| ka.owner.cmp(&kb.owner))
-                .then_with(|| ka.name.cmp(&kb.name))
-        });
-        let mut out = BodyVisibility::Inherit;
-        for (_, l) in ordered {
-            if l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit {
-                out = l.body_visibility;
-            }
-        }
-        out
+        self.visibility
+    }
+
+    fn refresh_visibility(&mut self) {
+        // Only the highest active explicit mask wins. Avoid sorting a temporary
+        // vector for every body, camera and visibility query each frame.
+        self.visibility = self.pose_layers.iter()
+            .filter(|(_, l)| l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit)
+            .max_by(|(ka, la), (kb, lb)| {
+                la.priority.cmp(&lb.priority)
+                    .then_with(|| la.load_ordinal.cmp(&lb.load_ordinal))
+                    .then_with(|| ka.owner.cmp(&kb.owner))
+                    .then_with(|| ka.name.cmp(&kb.name))
+            })
+            .map_or(BodyVisibility::Inherit, |(_, l)| l.body_visibility);
     }
 
     /// Clear all explicit body-visibility masks across active camera layers (on travel/exit).
     pub fn clear_body_visibility_overrides(&mut self) {
-        self.pose_layers.retain(|_, layer| {
+        self.pose_tracks.clear();
+        self.attach_tracks.clear();
+        self.visibility = BodyVisibility::Inherit;
+        let attaches = &self.attaches;
+        self.pose_layers.retain(|key, layer| {
             layer.body_visibility = BodyVisibility::Inherit;
-            layer.orbit_distance.is_some()
+            attaches.contains_key(key)
+                || layer.orbit_distance.is_some()
                 || layer.orbit_distance_min.is_some()
                 || layer.orbit_distance_max.is_some()
                 || layer.pitch_min_rad.is_some()
@@ -1224,6 +1702,10 @@ impl CameraLayerState {
         }
         let base_roll = self.effective_roll_rad();
         let (syaw, spitch, sroll) = self.step_trauma(dt, elapsed_secs);
+        // In co-op the world goes on under photo mode, so a shake runs out unseen.
+        if self.away {
+            return;
+        }
         let total_roll = (base_roll + sroll).clamp(-MAX_CAMERA_ROLL_RAD, MAX_CAMERA_ROLL_RAD);
         if syaw.abs() > 1e-6 || spitch.abs() > 1e-6 || total_roll.abs() > 1e-6 {
             let delta = Quat::from_euler(EulerRot::YXZ, syaw, spitch, total_roll);
@@ -1278,7 +1760,7 @@ fn apply_camera_cosmetics(
 /// Maximum buffered Phase 2B hook events before dropping oldest.
 pub const MAX_HOOK_EVENTS: usize = 4096;
 
-/// One of the 11 Phase 2B gameplay hooks.
+/// A Phase 2B gameplay hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Phase2bHook {
@@ -1293,9 +1775,35 @@ pub enum Phase2bHook {
     CrosshairTarget = 1 << 8,
     WeatherTick = 1 << 9,
     MovementTick = 1 << 10,
+    VehicleHit = 1 << 11,
+    Explosion = 1 << 12,
 }
 
-/// Typed payload captured at each of the 11 audited commit boundaries.
+/// A world-space contact before resolving the collider to its live vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleContact {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub damage: f32,
+    pub weapon: u32,
+    pub projectile: u32,
+    pub shooter: u32,
+    pub hitscan: bool,
+}
+
+/// One explosion as a mod is told of it, in world game units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastContact {
+    pub point: [f32; 3],
+    pub radius: f32,
+    pub damage: f32,
+    pub force: f32,
+    pub weapon: u32,
+    pub explosion: u32,
+    pub shooter: u32,
+}
+
+/// Typed payload captured at the combat and gameplay hooks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase2bEvent {
     WeaponFire {
@@ -1306,6 +1814,8 @@ pub enum Phase2bEvent {
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
     },
+    VehicleHit(u64, VehicleContact),
+    Explosion(BlastContact),
     ProjectileHit {
         shooter: FormId,
         weapon: FormId,
@@ -1379,6 +1889,8 @@ impl Phase2bEvent {
     pub fn hook(&self) -> Phase2bHook {
         match self {
             Self::WeaponFire { .. } => Phase2bHook::WeaponFire,
+            Self::VehicleHit(..) => Phase2bHook::VehicleHit,
+            Self::Explosion(..) => Phase2bHook::Explosion,
             Self::ProjectileHit { .. } => Phase2bHook::ProjectileHit,
             Self::Jump { .. } => Phase2bHook::Jump,
             Self::Reload { .. } => Phase2bHook::Reload,
@@ -1396,6 +1908,11 @@ impl Phase2bEvent {
 /// Deterministic bounded hook event queue with zero overhead when no mod subscribes.
 #[derive(Resource, Debug, Default)]
 pub struct Phase2bEventQueue {
+    /// Last physics step represented by the events drained during Input.
+    movement_stamp: Option<u64>,
+    /// A seated player's movement-tick was handed to the scripts this frame, after the
+    /// frame's steps, rather than queued for the next.
+    answered_directly: bool,
     /// Owner -> subscribed hook bitmask.
     subscribers: BTreeMap<String, u16>,
     /// Union of all subscriber masks for O(1) gate checks at commit points.
@@ -1411,6 +1928,30 @@ pub struct Phase2bEventQueue {
 }
 
 impl Phase2bEventQueue {
+    pub fn answered_tick(&self, now: u64) -> u64 {
+        self.movement_stamp.unwrap_or(now).min(now)
+    }
+
+    /// The step this frame's drawn writes (vehicle parts, camera layers, bones) answer.
+    /// Scripts told of a movement-tick directly have read the steps just taken, so their
+    /// writes answer `now`; stamped a step earlier, a write is drawn past itself and then held.
+    pub fn write_tick(&self, now: u64) -> u64 {
+        if self.answered_directly { now } else { self.answered_tick(now) }
+    }
+
+    pub(crate) fn answer_directly(&mut self) {
+        self.answered_directly = true;
+    }
+
+    pub fn vehicle_hit(&mut self, bridge: &crate::codemod_p4b::Phase4bBridge, object: u32, hit: VehicleContact) {
+        if !self.wants(Phase2bHook::VehicleHit) {
+            return;
+        }
+        if let Some(token) = bridge.vehicle_token_for_hit(object) {
+            self.push(Phase2bEvent::VehicleHit(token.get(), hit));
+        }
+    }
+
     /// Subscribe `owner` to one hook.
     pub fn subscribe(&mut self, owner: &str, hook: Phase2bHook) {
         if owner.is_empty() {
@@ -1579,6 +2120,7 @@ pub struct SpatialRefHit {
 /// Candidate input for the pure deterministic spatial sorter/filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialCandidate {
+    pub placed: bool,
     pub form_id: FormId,
     pub base_id: Option<FormId>,
     pub form_type: Option<[u8; 4]>,
@@ -1661,6 +2203,13 @@ fn ref_live_pos(sim: &SimState, phys: &PhysState, player: Option<&Player>, id: F
     sim.refs.get(id).map(|p| p.pos)
 }
 
+fn placed_refs(candidates: &[SpatialCandidate], bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+    let matches = candidates.iter().take(65_536).copied().filter(|c|
+        c.placed && c.base_id.is_some_and(|id| bases.binary_search(&id.0).is_ok()));
+    filter_and_sort_spatial(matches, pos, radius, false, None, max as usize)
+        .into_iter().filter_map(|h| Some((h.form_id.0, h.base_id?.0, h.pos))).collect()
+}
+
 fn collect_loaded_candidates(
     sim: &SimState,
     phys: &PhysState,
@@ -1694,6 +2243,7 @@ fn collect_loaded_candidates(
         };
         let is_actor = id == FormId::PLAYER_REF || sim.is_actor(raw);
         out.push(SpatialCandidate {
+            placed: sim.refs.get(id).is_some() && id != FormId::PLAYER_REF,
             form_id: id,
             base_id,
             form_type,
@@ -1975,19 +2525,115 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 pub struct ControlConsumeState {
     wheel: [bool; 2],
     entries: Vec<(String, Control)>,
+    /// The mods holding the player's stance this frame ([`Self::holds_stance`]).
+    stance: Vec<String>,
+    /// The mods holding the player's body this frame while the camera turns ([`Self::holds_turn`]).
+    turn: Vec<String>,
+    /// The mods holding the bike the player rides this frame ([`Self::holds_ride`]).
+    ride: Vec<String>,
+    /// The mods holding the player's shot this frame ([`Self::holds_gunfire`]).
+    gunfire: Vec<String>,
+    /// The mods keeping the crosshair off this frame ([`Self::holds_crosshair_off`]).
+    crosshair: Vec<String>,
+    /// The mods keeping the player's gun from being aimed this frame ([`Self::holds_sights`]).
+    sights: Vec<String>,
+    /// The mods asking for the first-person arms at their camera this frame ([`Self::holds_first_person_arms`]).
+    arms: Vec<String>,
+    pause: PauseHold,
 }
+
+/// `consume-control("pause")`: a code mod's own menu keeps Esc (and a controller's Start,
+/// which is Esc) from the pause menu. The mods run after the keys are read and the pause
+/// menu after the mods, so a press is held by what was asked the frame before: a menu that
+/// closes on the press still keeps it.
+#[derive(Debug, Default, Clone)]
+struct PauseHold {
+    /// The mods asking this frame.
+    asked: Vec<String>,
+    /// The mods that asked the frame before: the hold in effect.
+    held: Vec<String>,
+    /// Presses held back in a row, and when the last one was.
+    presses: u8,
+    last: f64,
+}
+
+/// No mod can lock the player out of the pause menu: this many Esc presses in a row are held
+/// back, and the next one opens it whatever a mod asks [design].
+pub const PAUSE_PRESSES_HELD: u8 = 2;
+/// Presses further apart than this are not in a row, in real seconds [design].
+pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
     }
 
+    /// Whether this Esc press, at `now` real seconds, is a mod's and opens no pause menu.
+    /// Call it once for a press: it counts them ([`PAUSE_PRESSES_HELD`]).
+    pub fn takes_pause_press(&mut self, now: f64) -> bool {
+        let pause = &mut self.pause;
+        if pause.held.is_empty() {
+            return false;
+        }
+        if now - pause.last > PAUSE_PRESS_WINDOW_SECS {
+            pause.presses = 0;
+        }
+        pause.last = now;
+        if pause.presses >= PAUSE_PRESSES_HELD {
+            pause.presses = 0;
+            return false;
+        }
+        pause.presses += 1;
+        true
+    }
+
+    /// The names that are no key: what a mod holds with each.
+    fn hold_named(&mut self, name: &str) -> Option<&mut Vec<String>> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("stance") {
+            Some(&mut self.stance)
+        } else if name.eq_ignore_ascii_case("turn") {
+            Some(&mut self.turn)
+        } else if name.eq_ignore_ascii_case("ride") {
+            Some(&mut self.ride)
+        } else if name.eq_ignore_ascii_case("gunfire") {
+            Some(&mut self.gunfire)
+        } else if name.eq_ignore_ascii_case("crosshair") {
+            Some(&mut self.crosshair)
+        } else if name.eq_ignore_ascii_case("sights") {
+            Some(&mut self.sights)
+        } else if name.eq_ignore_ascii_case("first-person-arms") {
+            Some(&mut self.arms)
+        } else {
+            None
+        }
+    }
+
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        // Not a control the player binds: the pause menu's key.
+        if control_name.trim().eq_ignore_ascii_case("pause") {
+            if owner.is_empty() {
+                return false;
+            }
+            if !self.pause.asked.iter().any(|o| o == owner) {
+                self.pause.asked.push(owner.to_string());
+            }
+            return true;
+        }
+        if let Some(holders) = self.hold_named(control_name) {
+            if owner.is_empty() {
+                return false;
+            }
+            if !holders.iter().any(|o| o == owner) {
+                holders.push(owner.to_string());
+            }
+            return true;
+        }
         let Some(control) = parse_control_name(control_name) else {
             return false;
         };
@@ -2010,16 +2656,75 @@ impl ControlConsumeState {
         self.entries.iter().any(|(_, c)| *c == control)
     }
 
+    /// A mod has the player mounted by means of its own (`stance`): no sneaking.
+    pub fn holds_stance(&self) -> bool {
+        !self.stance.is_empty()
+    }
+
+    /// A mod keeps the player's body turned as it is (`turn`): in third person looking around
+    /// turns the camera alone ([`crate::control::detach_camera`]).
+    pub fn holds_turn(&self) -> bool {
+        !self.turn.is_empty()
+    }
+
+    /// A mod holds the bike the player rides (`ride`): no gas, steering or lean, and the
+    /// handbrake is on (`crate::codemod_ride`).
+    pub fn holds_ride(&self) -> bool {
+        !self.ride.is_empty()
+    }
+
+    /// A mod holds the player's shot (`gunfire`): no shot or throw starts, and a trigger
+    /// still pulled fires once the mod lets go (`crate::combat::fire`). Melee and VATS
+    /// mode's shots are not held.
+    pub fn holds_gunfire(&self) -> bool {
+        !self.gunfire.is_empty()
+    }
+
+    /// A mod keeps the crosshair off (`crosshair`), for a mark of its own; the prompt stays.
+    pub fn holds_crosshair_off(&self) -> bool {
+        !self.crosshair.is_empty()
+    }
+
+    /// A mod keeps the player's gun from being aimed this frame: no sights, scope or aim zoom.
+    pub fn holds_sights(&self) -> bool {
+        !self.sights.is_empty()
+    }
+
+    /// A mod whose camera stands for the player's eye asks for the first-person arms and gun
+    /// there while a gun is drawn (`first-person-arms`), in place of the body's.
+    pub fn holds_first_person_arms(&self) -> bool {
+        !self.arms.is_empty()
+    }
+
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
         self.entries.clear();
+        self.stance.clear();
+        self.turn.clear();
+        self.ride.clear();
+        self.gunfire.clear();
+        self.crosshair.clear();
+        self.sights.clear();
+        self.arms.clear();
+        self.pause.held = std::mem::take(&mut self.pause.asked);
+    }
+
+    /// Drop every hold at once, the pause menu's too: the world is being left.
+    pub fn drop_all(&mut self) {
+        self.clear_frame();
+        self.pause.held.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
+        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.sights, &mut self.arms] {
+            holders.retain(|o| o != owner);
+        }
+        self.pause.asked.retain(|o| o != owner);
+        self.pause.held.retain(|o| o != owner);
         before - self.entries.len()
     }
 }
@@ -2033,15 +2738,22 @@ fn publish_consumed(input: &DynamicInputRegistry, consumed: &mut ControlConsumeS
             consumed.consume(&action.owner, c);
         }
     }
-
 }
 
 fn restore_consumed(input: Res<DynamicInputRegistry>, mut consumed: ResMut<ControlConsumeState>) {
     publish_consumed(&input, &mut consumed);
 }
 
-fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+/// Leaving play drops what mods took of the controls. Photo mode only holds play: the first
+/// frame after it comes before the mods can ask again, and a button still down is still theirs.
+fn drop_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate::pause::GameHold) {
+    if !consumed.is_empty() && !hold.by_photo() {
+        consumed.drop_all();
+    }
+}
+
+fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>, hold: crate::pause::GameHold) {
+    if !consumed.is_empty() && !hold.by_photo() {
         consumed.clear_frame();
     }
 }
@@ -2051,14 +2763,12 @@ fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
 pub enum RagdollError {
     InvalidOrUnloaded,
     NotAnActor,
-    PlayerUnsupported,
     ActorDead,
     CannotKnockDown,
 }
 
 /// Safely toggle live actor ragdoll state via `fnv_game::unconscious` with strict guardrails
-/// requiring a loaded live NPC body in [`PhysState::npcs`] and rejecting invalid, unloaded,
-/// non-actor, player, or dead references.
+/// requiring a loaded player or NPC controller and a living actor.
 pub fn set_ragdoll(
     sim: &SimState,
     phys: &PhysState,
@@ -2066,13 +2776,16 @@ pub fn set_ragdoll(
     target_ref: FormId,
     enabled: bool,
 ) -> Result<bool, RagdollError> {
-    if target_ref == FormId::PLAYER_REF {
-        return Err(RagdollError::PlayerUnsupported);
-    }
-    if target_ref.0 == 0 || !sim.present(target_ref.0) || !phys.npcs.contains_key(&target_ref.0) {
+    let player = target_ref == FormId::PLAYER_REF;
+    let loaded = if player {
+        phys.player.is_some()
+    } else {
+        target_ref.0 != 0 && sim.present(target_ref.0) && phys.npcs.contains_key(&target_ref.0)
+    };
+    if !loaded {
         return Err(RagdollError::InvalidOrUnloaded);
     }
-    if !sim.is_actor(target_ref.0) {
+    if !player && !sim.is_actor(target_ref.0) {
         return Err(RagdollError::NotAnActor);
     }
     if game.is_dead(target_ref) {
@@ -2082,7 +2795,8 @@ pub fn set_ragdoll(
         if !game.can_knock_down(target_ref) {
             return Err(RagdollError::CannotKnockDown);
         }
-        Ok(game.knock_down(target_ref, None, [0.0; 3]))
+        let shove = phys.codemod_get_velocity(target_ref.0).unwrap_or_default();
+        Ok(game.knock_down(target_ref, None, shove))
     } else if game.knockout(target_ref).is_some() {
         game.end_knockout(target_ref);
         Ok(true)
@@ -2131,6 +2845,7 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .init_resource::<ControlConsumeState>()
             .init_resource::<CameraLayerState>()
+            .init_resource::<crate::control::LayerPlacement>()
             .init_resource::<TimeScaleLayerState>()
             .init_resource::<Phase2bEventQueue>()
             .init_resource::<Phase2bBridge>()
@@ -2140,10 +2855,12 @@ impl Plugin for CodemodPhase2bPlugin {
                 restore_camera_cosmetics.run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(OnEnter(PlayState::Playing), restore_consumed)
-            .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
+            .add_systems(OnExit(PlayState::Playing), drop_consumed_controls)
             .add_systems(
                 Update,
                 (
+                    crate::codemod_p2d::doors::remote_doors,
+                    crate::codemod_p2d::doors::pick,
                     snapshot_dynamic_input,
                     sync_phase2b_inputs_and_events,
                 )
@@ -2179,8 +2896,79 @@ impl Plugin for CodemodPhase2bPlugin {
                     .after(crate::dialogue_zoom::apply)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
-            .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
+            .add_systems(
+                Update,
+                commit_camera_layer_ticks
+                    .in_set(PlaySet::Sync)
+                    .before(apply_camera_cosmetics)
+                    .run_if(crate::codemods::host_active_or_standalone),
+            )
+            .add_systems(PreUpdate, rest_camera_layers)
+            .add_systems(
+                PostUpdate,
+                (
+                    tell_attached_camera.in_set(CameraWantSet).before(CameraAttachSet),
+                    note_attached_camera.after(CameraAttachSet),
+                )
+                    .run_if(crate::codemods::host_active_or_standalone),
+            )
+            .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit)
+            .add_systems(OnEnter(PlayState::Loading), clear_body_visibility_on_loading);
+        if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
+            app.add_systems(Last, trace_drawn_camera);
+        }
     }
+}
+
+/// Stamp the camera layers the scripts wrote this frame with the step they answer, so the
+/// camera is drawn between steps (`CameraLayerState::resolve_pose_drawn`).
+fn commit_camera_layer_ticks(
+    layers: Option<ResMut<CameraLayerState>>,
+    phys: Option<ResMut<crate::phys::PhysState>>,
+    hooks: Res<Phase2bEventQueue>,
+    mut placed: ResMut<crate::control::LayerPlacement>,
+    (player, control): (Option<Res<crate::player::Player>>, Option<ResMut<crate::control::PlayerControl>>),
+    mut cameras: Query<&mut Transform, With<PlayerCamera>>,
+) {
+    let (Some(mut layers), Some(mut phys)) = (layers, phys) else { return };
+    if let Some(player) = player.as_deref() {
+        layers.note_eye(player.feet);
+    }
+    // The scripts take a step's movement-tick the frame after the step: what they wrote now
+    // answers the steps up to the end of the last frame, or `now` when told directly.
+    if !layers.has_pose_overrides() {
+        if placed.target.is_some() { *placed = default(); }
+        return;
+    }
+    let now = phys.world.steps();
+    layers.commit_ticks(hooks.write_tick(now));
+    // Physics saw writes through frame N-2. The rig draws through N-1, so use
+    // that same history here without extending prediction across a stall.
+    if placed.direct.is_none() && placed.orbit.is_none() { return; }
+    if let (Some(player), Some(mut control), Ok(mut camera)) = (player, control, cameras.single_mut()) {
+        let clock = phys.draw_clock();
+        if placed.orbit.is_some() {
+            placed.refresh_orbit(&mut camera, &mut control, &layers, &mut phys, clock);
+        } else {
+            placed.refresh(&mut camera, &mut control, &player, &layers, clock);
+        }
+    }
+}
+
+fn trace_drawn_camera(
+    phys: Option<Res<crate::phys::PhysState>>,
+    placed: Res<crate::control::LayerPlacement>,
+    cameras: Query<&Transform, With<PlayerCamera>>,
+    mut last: Local<u64>,
+) {
+    let Some(target) = placed.target else { return };
+    let (Some(phys), Ok(camera)) = (phys, cameras.single()) else { return };
+    let clock = phys.draw_clock();
+    let steps = clock.tick.saturating_sub(*last);
+    *last = clock.tick;
+    let pos = crate::space::to_game(camera.translation);
+    info!("camera-trace tick={} steps={steps} alpha={:.3} final={:.3?} target={:.3?}",
+        clock.tick, clock.alpha, pos, target);
 }
 
 fn clear_body_visibility_on_travel(
@@ -2192,7 +2980,15 @@ fn clear_body_visibility_on_travel(
     }
 }
 
-fn clear_body_visibility_on_exit(mut camera: ResMut<CameraLayerState>) {
+/// Not for photo mode or the pause menu: the mods are held as they are and go on after, so
+/// what their layers hide stays hidden and their cameras go on without a jump.
+fn clear_body_visibility_on_exit(mut camera: ResMut<CameraLayerState>, hold: crate::pause::GameHold) {
+    if !hold.holds() {
+        camera.clear_body_visibility_overrides();
+    }
+}
+
+fn clear_body_visibility_on_loading(mut camera: ResMut<CameraLayerState>) {
     camera.clear_body_visibility_overrides();
 }
 
@@ -2219,6 +3015,8 @@ fn to_blend_op(mode: BlendMode) -> BlendOp {
 fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::VehicleHit => Phase2bHook::VehicleHit,
+        EventKindV02::Explosion => Phase2bHook::Explosion,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -2235,6 +3033,7 @@ fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
         | EventKindV02::TerminalChoice
         | EventKindV02::EffectTick
         | EventKindV02::EffectEnd
+        | EventKindV02::VehicleActorHit
         | EventKindV02::VehicleImpact
         | EventKindV02::VehicleAiArrived
         | EventKindV02::VehicleJointBroken => {
@@ -2259,6 +3058,25 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::Explosion(blast) => EventV02::Explosion {
+            point: blast.point,
+            radius: blast.radius,
+            damage: blast.damage,
+            force: blast.force,
+            weapon: blast.weapon,
+            explosion: blast.explosion,
+            shooter: blast.shooter,
+        },
+        Phase2bEvent::VehicleHit(vehicle, hit) => EventV02::VehicleHit {
+            vehicle,
+            point: hit.point,
+            normal: hit.normal,
+            damage: hit.damage,
+            weapon: hit.weapon,
+            projectile: hit.projectile,
+            shooter: hit.shooter,
+            hitscan: hit.hitscan,
         },
         Phase2bEvent::ProjectileHit {
             shooter,
@@ -2397,6 +3215,8 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         "arrowright" => Some(KeyCode::ArrowRight),
         "pageup" => Some(KeyCode::PageUp),
         "pagedown" => Some(KeyCode::PageDown),
+        // To hear the press a menu keeps from the pause menu (`consume-control("pause")`).
+        "escape" | "esc" => Some(KeyCode::Escape),
         "a" | "keya" => Some(KeyCode::KeyA),
         "b" | "keyb" => Some(KeyCode::KeyB),
         "c" | "keyc" => Some(KeyCode::KeyC),
@@ -2496,6 +3316,7 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
 /// Thread-local live physics & spatial query handler lent during `run_scripts`
 /// (same pattern as `fnv_game::ray::with_caster`).
 pub trait LivePhase2bQueries {
+    fn dry_character_spot(&self, _actor: u32, _at: [f32; 3]) -> Option<[f32; 3]> { None }
     fn get_velocity(&self, r: u32) -> Option<[f32; 3]>;
     fn sweep_capsule(
         &self,
@@ -2512,6 +3333,9 @@ pub trait LivePhase2bQueries {
         max_reach: f32,
     ) -> Option<HostLedgeHit>;
     fn ground_info(&self, r: u32) -> Option<HostGroundInfo>;
+    fn find_refs(&self, _bases: &[u32], _pos: [f32; 3], _radius: f32, _max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        Vec::new()
+    }
     fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32>;
     fn refs_in_radius(
         &self,
@@ -2521,6 +3345,9 @@ pub trait LivePhase2bQueries {
         max_count: u32,
     ) -> Vec<u32>;
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32>;
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
+        None
+    }
     fn get_biome(&self, pos: [f32; 3]) -> Option<String>;
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit>;
     fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
@@ -2531,6 +3358,10 @@ pub trait LivePhase2bQueries {
             .collect()
     }
     fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32;
+    /// Whether a body gets out of a vehicle that way.
+    fn throw_lane_open(&self, _lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        true
+    }
 }
 
 thread_local! {
@@ -2571,6 +3402,11 @@ fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<
             f(unsafe { &*ptr })
         })
     })
+}
+
+/// [`LivePhase2bQueries::throw_lane_open`]; without lent physics the throw itself looks.
+pub(crate) fn lent_throw_lane_open(lane: &crate::codemod_p2d::ThrowLane) -> bool {
+    with_lent_queries(|q| q.throw_lane_open(lane)).unwrap_or(true)
 }
 
 /// Live query implementation backed by a `RefCell<&mut PhysState>` and pre-collected
@@ -2713,8 +3549,16 @@ impl LivePhase2bQueries for AudioDecidePhase2bQueries<'_> {
         sample_terrain_height(&self.phys.borrow(), x, y)
     }
 
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        self.phys.borrow().world.water_surface_for(point)
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
+    }
+
+    fn throw_lane_open(&self, lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        lane.open(&mut self.phys.borrow_mut())
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
@@ -2744,7 +3588,16 @@ fn phys_owner_ref(owner: fnv_phys::world::Owner) -> Option<u32> {
     }
 }
 
+pub(crate) fn attachment_spot(actor: u32, at: [f32; 3]) -> Option<[f32; 3]> {
+    with_lent_queries(|q| q.dry_character_spot(actor, at)).flatten()
+}
+
 impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
+    fn dry_character_spot(&self, actor: u32, at: [f32; 3]) -> Option<[f32; 3]> {
+        let mut phys = self.phys.try_borrow_mut().ok()?;
+        crate::codemod_p2d::dry_spot(&mut phys, actor, at)
+    }
+
     fn get_velocity(&self, r: u32) -> Option<[f32; 3]> {
         self.phys.borrow().codemod_get_velocity(r)
     }
@@ -2814,6 +3667,10 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         .collect()
     }
 
+    fn find_refs(&self, bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        placed_refs(self.candidates, bases, pos, radius, max)
+    }
+
     fn refs_in_radius(
         &self,
         pos: [f32; 3],
@@ -2839,11 +3696,19 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         sample_terrain_height(&self.phys.borrow(), x, y)
     }
 
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        self.phys.borrow().world.water_surface_for(point)
+    }
+
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
         let info = get_biome(self.worldspace, pos, &[], self.regions, None)?;
         info.map_name
             .or(info.edid)
             .or_else(|| Some(format!("{:#010X}", info.region_id.0)))
+    }
+
+    fn throw_lane_open(&self, lane: &crate::codemod_p2d::ThrowLane) -> bool {
+        lane.open(&mut self.phys.borrow_mut())
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
@@ -2915,6 +3780,8 @@ pub struct Phase2bBridge {
     nav_provider: Arc<RwLock<Option<NavPathProvider>>>,
     terrain_sculpt_provider: Arc<RwLock<Option<TerrainSculptProvider>>>,
     phase3g: Arc<RwLock<Option<crate::codemod_p3g::Phase3gBridge>>>,
+    attached_look: Arc<RwLock<Option<[f32; 2]>>>,
+    crosshair: Arc<AtomicBool>,
 }
 
 impl Phase2bBridge {
@@ -2976,6 +3843,15 @@ impl Phase2bBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .pending_events
             .extend(events);
+    }
+
+    pub fn set_attached_camera_look(&self, look: Option<[f32; 2]>) {
+        *self.attached_look.write().unwrap_or_else(PoisonError::into_inner) = look;
+    }
+
+    /// Whether the engine's crosshair shows, from the pass that draws it (`crate::reticle`).
+    pub fn set_crosshair_visible(&self, visible: bool) {
+        self.crosshair.store(visible, Ordering::Relaxed);
     }
 
     pub fn publish_input_snapshot(
@@ -3077,6 +3953,14 @@ impl Phase2bHost for Phase2bBridge {
         }
     }
 
+    fn attached_camera_look(&self) -> Option<[f32; 2]> {
+        *self.attached_look.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn crosshair_visible(&self) -> bool {
+        self.crosshair.load(Ordering::Relaxed)
+    }
+
     fn pad_snapshot(&self) -> PadSnapshot {
         self.input
             .read()
@@ -3092,6 +3976,10 @@ impl Phase2bHost for Phase2bBridge {
         max_count: u32,
     ) -> Result<Vec<u32>, String> {
         Ok(with_lent_queries(|q| q.actors_in_radius(pos, radius, max_count)).unwrap_or_default())
+    }
+
+    fn find_refs(&self, bases: &[u32], pos: [f32; 3], radius: f32, max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        with_lent_queries(|q| q.find_refs(bases, pos, radius, max)).unwrap_or_default()
     }
 
     fn refs_in_radius(
@@ -3118,6 +4006,10 @@ impl Phase2bHost for Phase2bBridge {
             Some(f) => f(x, y, base_z),
             None => base_z,
         })
+    }
+
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        with_lent_queries(|q| q.water_surface_at(point)).flatten()
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -3254,6 +4146,11 @@ fn sync_phase2b_inputs_and_events(
     mut footstep_tracking_enabled: Local<bool>,
 ) {
     bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes(), input.pad().clone());
+    // Capture before physics advances, even on the first frame of a new claim.
+    hooks.answered_directly = false;
+    hooks.movement_stamp = phys.as_deref()
+        .filter(|_| hooks.wants(Phase2bHook::MovementTick))
+        .map(|p| p.world.steps());
     let mut out_events = Vec::new();
     for ev in input.drain_events() {
         out_events.push(EventV02::InputAction {
@@ -3308,10 +4205,109 @@ fn to_camera_spec(
     }
 }
 
+fn to_attach_spec(mod_id: &str, attach: &CameraAttach) -> AttachSpec {
+    let anchor = match &attach.anchor {
+        CameraAnchor::Rig(token, bone) => Anchor::Rig { mod_id: mod_id.to_owned(), token: *token, bone: bone.clone() },
+        CameraAnchor::Vehicle(token, part) => Anchor::Vehicle { token: *token, part: part.clone() },
+        CameraAnchor::Reference(id) => Anchor::Actor { id: *id },
+        CameraAnchor::Seated => Anchor::Seated,
+    };
+    let look = match attach.look {
+        CameraLook::Fixed => Look::Fixed,
+        CameraLook::Player => Look::Player,
+        CameraLook::Free => Look::Free(LookLimits {
+            yaw: attach.yaw_limit_deg.to_radians(),
+            up: attach.pitch_up_deg.to_radians(),
+            down: attach.pitch_down_deg.to_radians(),
+            recenter_after: attach.recenter_after,
+            recenter_rate: attach.recenter_rate,
+        }),
+    };
+    AttachSpec {
+        offset: attach.offset,
+        yaw: attach.yaw_deg.to_radians(),
+        pitch: attach.pitch_deg.to_radians(),
+        look_at: attach.look_at,
+        look,
+        smoothing: attach.smoothing,
+        height_smoothing: attach.height_smoothing,
+        height_lag_max: attach.height_lag_max,
+        tilt: attach.tilt,
+        collide: attach.collide,
+        rests_under_pipboy: attach.rests_under_pipboy,
+        ..AttachSpec::new(anchor)
+    }
+}
+
+/// Hand the attached camera this frame's layers, after the scripts wrote them.
+fn tell_attached_camera(
+    layers: Option<Res<CameraLayerState>>,
+    phys: Option<Res<crate::phys::PhysState>>,
+    attached: Option<ResMut<AttachedCamera>>,
+) {
+    let (Some(layers), Some(mut attached)) = (layers, attached) else { return };
+    attached.set(layers.attach_want(phys.map(|p| p.draw_clock())));
+    attached.full_pipboy = layers.is_resting();
+    attached.waits = layers.waits;
+}
+
+/// Keep where the camera was placed, and give the scripts its free look.
+fn note_attached_camera(
+    layers: Option<ResMut<CameraLayerState>>,
+    attached: Option<Res<AttachedCamera>>,
+    player: Option<Res<crate::player::Player>>,
+    bridge: Option<Res<Phase2bBridge>>,
+) {
+    let Some(attached) = attached else { return };
+    if let Some(bridge) = bridge {
+        bridge.set_attached_camera_look(attached.is_attached().then(|| attached.look().map(f32::to_degrees)));
+    }
+    if let (Some(mut layers), Some(player)) = (layers, player) {
+        layers.note_attached_eye(attached.eye(), player.feet);
+    }
+}
+
+// A remote player's character controller exists only in its owner's game.
+fn route_remote_physics(
+    cmd: &Phase2bCommand,
+    mounts: Option<&crate::codemod_p2d::Phase2dBridge>,
+    tables: Option<&crate::coop_tables::Tables>,
+    remote: &mut BTreeMap<u8, crate::coop_vehicle_seats::Launch>,
+) -> bool {
+    let actor = match cmd {
+        Phase2bCommand::SetVelocity { target, .. }
+        | Phase2bCommand::AddImpulse { target, .. }
+        | Phase2bCommand::SetRagdoll { target, .. } => *target,
+        _ => return false,
+    };
+    if mounts.is_some_and(|m| m.blocks_actor_motion(actor)) {
+        return true;
+    }
+    let Some(t) = tables.filter(|t| t.on && t.host) else { return false };
+    let peer = t.actors.iter().find_map(|(&id, &r)| (r == actor).then_some(id))
+        .or_else(|| t.names.keys().copied().find(|&id| {
+            id != 0 && actor == crate::coop_downed::PUPPET_BASE + u32::from(id)
+        }));
+    let Some(peer) = peer else { return false };
+    let motion = remote.entry(peer).or_default();
+    match cmd {
+        Phase2bCommand::SetVelocity { velocity, .. } => {
+            motion.velocity = Some(*velocity);
+            motion.impulse = None;
+        }
+        Phase2bCommand::AddImpulse { impulse, .. } => motion.add(*impulse),
+        Phase2bCommand::SetRagdoll { enabled, .. } => motion.ragdoll = Some(*enabled),
+        _ => return false,
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_phase2b_play(
     shake: Option<Res<crate::shake::ShakeScale>>,
     clock: Option<Res<Time<Real>>>,
+    mut tables: Option<ResMut<crate::coop_tables::Tables>>,
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     bridge: Res<Phase2bBridge>,
     mut runtime: ResMut<Phase2bPlayRuntime>,
     mut input: ResMut<DynamicInputRegistry>,
@@ -3326,8 +4322,15 @@ fn drive_phase2b_play(
     mut facing: Option<ResMut<HeldFacing>>,
     mut control: Option<ResMut<crate::control::PlayerControl>>,
 ) {
+    let mut remote = BTreeMap::<u8, crate::coop_vehicle_seats::Launch>::new();
+    let mut ragdolls = BTreeMap::new();
     let actions = bridge.drain_play();
     for action in actions {
+        if let Phase2bAction::Command(cmd) = &action {
+            if route_remote_physics(cmd, mounts.as_deref(), tables.as_deref(), &mut remote) {
+                continue;
+            }
+        }
         match action {
             Phase2bAction::Command(cmd) => match cmd {
                 Phase2bCommand::HoldFacing { owner, yaw } => {
@@ -3574,13 +4577,7 @@ fn drive_phase2b_play(
                 Phase2bCommand::SetRagdoll {
                     target, enabled, ..
                 } => {
-                    if let (Some(p), Some(s), Some(rt)) = (
-                        phys.as_deref(),
-                        sim.as_deref(),
-                        script.as_deref_mut().and_then(|st| st.rt.as_mut()),
-                    ) {
-                        let _ = p.codemod_set_ragdoll(s, &mut rt.game, FormId(target), enabled);
-                    }
+                    ragdolls.insert(target, enabled);
                 }
                 Phase2bCommand::GrabRef {
                     owner,
@@ -3683,6 +4680,25 @@ fn drive_phase2b_play(
                         }
                     }
                 }
+                Phase2bCommand::SetAttachedCameraLayer {
+                    owner,
+                    load_ordinal,
+                    spec,
+                    attach,
+                    visibility,
+                } => {
+                    let okey = owner_scope_key(&owner);
+                    let layer = CameraLayerSpec {
+                        priority: spec.priority,
+                        load_ordinal,
+                        weight: spec.weight,
+                        lock_player_movement: attach.lock_player_movement,
+                        body_visibility: visibility,
+                        ..Default::default()
+                    };
+                    let attach = to_attach_spec(owner.mod_id.as_ref(), &attach);
+                    camera.set_attached_layer(&okey, spec.name.as_str(), layer, attach);
+                }
                 Phase2bCommand::ClearCameraLayer { owner, name } => {
                     let okey = owner_scope_key(&owner);
                     camera.clear_layer(&okey, name.as_str());
@@ -3784,6 +4800,34 @@ fn drive_phase2b_play(
     time_scale.advance_blends(clock.map_or(0.0, |t| t.delta_secs()));
     publish_consumed(&input, &mut consumed);
 
+    // Read controller velocity only after both velocity and impulse writes, in either
+    // order relative to set_ragdoll. The ragdoll consumes the resulting shove once.
+    if let (Some(p), Some(s), Some(rt)) = (
+        phys.as_deref(), sim.as_deref(), script.as_deref_mut().and_then(|st| st.rt.as_mut()),
+    ) {
+        for (actor, enabled) in ragdolls {
+            let changed = p.codemod_set_ragdoll(s, &mut rt.game, FormId(actor), enabled);
+            if enabled && changed == Ok(true) {
+                if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host) {
+                    let velocity = p.codemod_get_velocity(actor).unwrap_or_default();
+                    let msg = crate::coop_vehicle_seats::Msg::Shove { actor, velocity };
+                    t.send(crate::coop_tables::game::EVERYONE, crate::coop_tables::game::VEHICLE_SEATS, msg.encode());
+                }
+            }
+        }
+    }
+    if let Some(tables) = tables.as_deref_mut() {
+        for (peer, motion) in remote {
+            let msg = crate::coop_vehicle_seats::Msg::Launch { peer, motion };
+            if let Some(v) = motion.shove() {
+                let actor = tables.actors.get(&peer).copied()
+                    .unwrap_or(crate::coop_downed::PUPPET_BASE + u32::from(peer));
+                tables.replica_shoves.insert(actor, (v, 2.0));
+            }
+            tables.send(crate::coop_tables::game::EVERYONE, crate::coop_tables::game::VEHICLE_SEATS, msg.encode());
+        }
+    }
+
     // Per-frame liveness sweep: reclaim spring-damped grab handles dropped by cell unload
     // or physics cleanup so `OwnedHandleRegistry` quota slots never leak.
     if !runtime.grabs.is_empty() {
@@ -3804,7 +4848,202 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explosion_is_queued_only_for_a_listener() {
+        let blast = BlastContact { point: [1.0, 2.0, 3.0], radius: 900.0, damage: 125.0, force: 40.0, weapon: 10, explosion: 20, shooter: 30 };
+        let mut queue = Phase2bEventQueue::default();
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty(), "nobody listens");
+        queue.subscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        let events = queue.drain();
+        assert_eq!(events, vec![Phase2bEvent::Explosion(blast)]);
+        assert!(matches!(
+            to_event_v02(events[0].clone()),
+            EventV02::Explosion { radius, shooter: 30, explosion: 20, .. } if radius == 900.0
+        ));
+        queue.unsubscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty());
+    }
+
+    #[test]
+    fn a_first_person_look_is_the_players_while_its_layers_rest() {
+        let mut layers = CameraLayerState::default();
+        // Looking west and level, while the player faces south and a little down.
+        let ride = CameraLayerSpec {
+            weight: 1.0,
+            override_pos: Some([10.0, 0.0, 60.0]),
+            look_at: Some([-90.0, 0.0, 60.0]),
+            body_visibility: BodyVisibility::HideHead,
+            ..Default::default()
+        };
+        assert!(layers.set_layer("horse", "eye", ride));
+        layers.note_eye([0.0, 0.0, 10.0]);
+        let own = (std::f32::consts::PI, -0.25);
+        let (mut heading, mut pitch) = own;
+        let mut kept = None;
+        let look = layers.eye_look();
+        layers.set_resting(true);
+        turn_for_rest(true, look, &mut kept, (&mut heading, &mut pitch));
+        assert!((heading - 1.5 * std::f32::consts::PI).abs() < 1e-5 && pitch.abs() < 1e-5, "{heading} {pitch}");
+        assert_eq!(layers.eye_look(), None, "nothing to take while they rest");
+        turn_for_rest(false, None, &mut kept, (&mut heading, &mut pitch));
+        assert_eq!((heading, pitch), own);
+
+        // Moved while the Pip-Boy was up: the new facing stays.
+        turn_for_rest(true, look, &mut kept, (&mut heading, &mut pitch));
+        heading = 0.5;
+        turn_for_rest(false, None, &mut kept, (&mut heading, &mut pitch));
+        assert_eq!(heading, 0.5);
+    }
+
+    #[test]
+    fn a_chase_camera_gives_the_player_no_look() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { weight: 1.0, override_pos: Some([-170.0, 0.0, 140.0]), look_at: Some([0.0, 0.0, 60.0]), ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert_eq!(layers.eye_look(), None);
+    }
+
+    #[test]
+    fn an_attached_layers_place_is_drawn_between_steps_and_cuts_stay_cuts() {
+        let mut cam = CameraLayerState::default();
+        let mut write = |x: f32, tick: u64, alpha: f32| {
+            let mut attach = AttachSpec::new(Anchor::Seated);
+            attach.offset = [x, 0.0, 0.0];
+            assert!(cam.set_attached_layer("m", "cine", CameraLayerSpec { weight: 1.0, ..Default::default() }, attach));
+            cam.commit_ticks(tick);
+            match cam.attach_want(Some(TickClock { tick, alpha })) {
+                Want::Attached(spec) => spec.offset[0],
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(write(0.0, 1, 0.5), 0.0);
+        assert!((write(10.0, 2, 0.5) - 5.0).abs() < 1e-4);
+        assert_eq!(write(300.0, 3, 0.5), 300.0);
+    }
+
+    #[test]
+    fn an_attached_layer_has_the_camera_until_a_higher_one_takes_it() {
+        let mut cam = CameraLayerState::default();
+        let low = CameraLayerSpec { override_pos: Some([1.0, 2.0, 3.0]), ..Default::default() };
+        assert!(cam.set_layer("m", "low", low));
+        // No attached layer: nothing asks for the attached camera.
+        assert_eq!(cam.attach_want(None), Want::None);
+        assert_eq!(cam.resolve_pose(150.0).override_pos, Some([1.0, 2.0, 3.0]));
+
+        let attach = AttachSpec::new(Anchor::Seated);
+        let second = CameraLayerSpec { priority: 1, ..Default::default() };
+        assert!(cam.set_attached_layer("m", "seat", second.clone(), attach.clone()));
+        assert_eq!(cam.attach_want(None), Want::Attached(attach.clone()));
+        assert_eq!(cam.resolve_pose(150.0).override_pos, None);
+        assert!(cam.aims_its_view());
+        cam.set_resting(true);
+        assert!(!cam.is_resting(), "an attached camera rests only when it says so");
+
+        let free = CameraLayerSpec { priority: 2, override_pos: Some([9.0, 0.0, 0.0]), ..Default::default() };
+        assert!(cam.set_layer("m", "free", free));
+        assert_eq!(cam.attach_want(None), Want::Free { pos: [9.0, 0.0, 0.0], target: None });
+        assert!(cam.clear_layer("m", "free"));
+
+        assert!(cam.set_attached_layer("m", "seat", second, AttachSpec { rests_under_pipboy: true, ..attach }));
+        cam.set_resting(true);
+        assert!(cam.is_resting());
+        cam.set_resting(false);
+        assert!(cam.clear_layer("m", "seat"));
+        assert_eq!(cam.attach_want(None), Want::None);
+        assert_eq!(cam.resolve_pose(150.0).override_pos, Some([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn layers_rest_under_the_pipboy_and_come_back() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { override_pos: Some([-170.0, 0.0, 140.0]), lock_player_movement: true, ..Default::default() };
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert!(layers.set_layer("horse", "eye", eye));
+        layers.note_eye([0.0, 0.0, 10.0]);
+        let before = layers.resolve_pose(150.0);
+        assert_eq!(layers.resting_eye(), None);
+        layers.set_resting(true);
+        assert!(layers.is_resting() && !layers.has_pose_overrides());
+        assert_eq!(layers.resolve_pose(150.0), ResolvedCameraPose::default());
+        assert_eq!(layers.resolved_body_visibility(), BodyVisibility::Inherit);
+        assert!(layers.locks_player_movement(), "the movement lock stays");
+        assert_eq!(layers.resting_eye(), Some([10.0, 0.0, 50.0]));
+        // Scripts stop and the rider moves on: the eye goes with the feet.
+        layers.note_eye([100.0, 0.0, 10.0]);
+        assert_eq!(layers.resting_eye(), Some([10.0, 0.0, 50.0]));
+        layers.set_resting(false);
+        assert_eq!(layers.resolve_pose(150.0), before);
+        assert!(layers.has_pose_overrides());
+    }
+
+    #[test]
+    fn only_a_drawn_layer_with_a_place_places_the_camera() {
+        let mut layers = CameraLayerState::default();
+        assert!(!layers.places_camera());
+        assert!(layers.set_layer("mod", "look", CameraLayerSpec { lock_player_movement: true, ..Default::default() }));
+        assert!(!layers.places_camera(), "it gives no place");
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("mod", "eye", eye.clone()));
+        assert!(!layers.places_camera(), "nor does one without weight");
+        assert!(layers.set_layer("mod", "eye", CameraLayerSpec { weight: 1.0, ..eye }));
+        assert!(layers.places_camera());
+        // The layers rest only once the player's eye is known: `commit_camera_layer_ticks` notes it each frame.
+        layers.note_eye([0.0; 3]);
+        layers.set_resting(true);
+        assert!(!layers.places_camera(), "at rest under the Pip-Boy");
+    }
+
+    #[test]
+    fn a_camera_with_no_eye_is_untouched_by_the_pipboy() {
+        let mut layers = CameraLayerState::default();
+        let car = CameraLayerSpec { override_pos: Some([-200.0, 0.0, 150.0]), lock_player_movement: true, ..Default::default() };
+        assert!(layers.set_layer("car", "chase", car));
+        layers.note_eye([0.0; 3]);
+        let (pose, visibility) = (layers.resolve_pose(150.0), layers.resolved_body_visibility());
+        layers.set_resting(true);
+        assert!(!layers.is_resting() && layers.has_pose_overrides());
+        assert_eq!((layers.resolve_pose(150.0), layers.resolved_body_visibility()), (pose, visibility));
+        assert_eq!(layers.resting_eye(), None);
+    }
+
+    #[test]
+    fn the_rest_ends_when_the_eye_layer_goes() {
+        let mut layers = CameraLayerState::default();
+        let chase = CameraLayerSpec { override_pos: Some([-170.0, 0.0, 140.0]), ..Default::default() };
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("horse", "chase", chase));
+        assert!(layers.set_layer("horse", "eye", eye));
+        layers.note_eye([0.0; 3]);
+        layers.set_resting(true);
+        assert!(layers.is_resting());
+        // The mod takes its eye away, or is gone, with the Pip-Boy still up.
+        assert!(layers.clear_layer("horse", "eye"));
+        layers.note_eye([0.0; 3]);
+        layers.set_resting(true);
+        assert!(!layers.is_resting() && layers.has_pose_overrides());
+        assert_eq!(layers.resting_eye(), None);
+    }
     use fnv_world::sky::RegionWeather;
+
+    #[test]
+    fn movement_stamp_preserves_step_zero_and_clamps_on_rewind() {
+        let mut hooks = Phase2bEventQueue::default();
+        assert_eq!(hooks.answered_tick(7), 7);
+        hooks.movement_stamp = Some(0);
+        assert_eq!(hooks.answered_tick(2), 0);
+        hooks.movement_stamp = Some(9);
+        assert_eq!(hooks.answered_tick(11), 9);
+        assert_eq!(hooks.answered_tick(1), 1);
+        assert_eq!(hooks.write_tick(11), 9);
+        hooks.answer_directly();
+        assert_eq!(hooks.write_tick(11), 11);
+        assert_eq!(hooks.answered_tick(11), 9);
+    }
 
     #[test]
     fn dynamic_input_registration_edges_focus_loss_and_owner_cleanup() {
@@ -3836,13 +5075,13 @@ mod tests {
         assert!(!reg.just_pressed("web_mod", "shoot_web"));
         assert!(reg.peek_events().is_empty());
 
-        // Focus loss releases held actions and zeros axes cleanly.
+        // Focus loss ends held actions and zeros axes cleanly: the event comes, but nobody let go.
         reg.set_window_focused(false);
         reg.snapshot_with(true, AxisSnapshot { move_x: 1.0, move_y: 1.0, look_x: 3.0, look_y: 3.0 }, |b| {
             b.key == Some(jump_key)
         });
         assert!(!reg.is_pressed("web_mod", "shoot_web"));
-        assert!(reg.just_released("web_mod", "shoot_web"));
+        assert!(!reg.just_released("web_mod", "shoot_web"));
         assert_eq!(reg.axis(InputAxis::MoveX), 0.0);
         assert_eq!(reg.peek_events().len(), 1);
         assert_eq!(reg.peek_events()[0].edge, InputEdge::Released);
@@ -3857,6 +5096,144 @@ mod tests {
             .unwrap();
         assert!(reloaded.used_user_override);
         assert_eq!(reloaded.active_bind, DynamicBind::key(KeyCode::KeyG));
+    }
+
+    #[test]
+    fn a_button_over_a_hold_goes_on_or_is_up_without_being_let_go_of_in_play() {
+        let vanilla = Bindings::game_defaults();
+        let mut reg = DynamicInputRegistry::new();
+        for (name, key) in [("swing", KeyCode::KeyG), ("jump", KeyCode::KeyH), ("menu", KeyCode::KeyJ)] {
+            reg.register_action("m", name, DynamicBind::key(key), &vanilla).unwrap();
+        }
+        let axes = AxisSnapshot { move_y: 1.0, ..Default::default() };
+        let frame = |reg: &mut DynamicInputRegistry, playing: bool, down: &[KeyCode]| {
+            reg.snapshot_with(playing, axes, |b| b.key.is_some_and(|k| down.contains(&k)));
+        };
+        let state = |reg: &DynamicInputRegistry, name: &str| (reg.is_pressed("m", name), reg.just_pressed("m", name), reg.just_released("m", name));
+        frame(&mut reg, true, &[KeyCode::KeyG, KeyCode::KeyH]);
+        reg.drain_events();
+
+        for _ in 0..200 {
+            reg.hold();
+            assert_eq!(state(&reg, "swing"), (true, false, false));
+            assert_eq!(reg.axis(InputAxis::MoveY), 0.0);
+            assert!(reg.peek_events().is_empty());
+        }
+        // The menu is gone, its state not yet: still as it was.
+        frame(&mut reg, false, &[]);
+        assert_eq!(state(&reg, "swing"), (true, false, false));
+
+        // Back: G was let go of meanwhile, H is still down, J (it closed the menu) went down.
+        frame(&mut reg, true, &[KeyCode::KeyH, KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "swing"), (false, false, false), "up, and nobody let go in play");
+        assert_eq!(state(&reg, "jump"), (true, false, false), "goes on");
+        assert_eq!(state(&reg, "menu"), (false, false, false), "no press");
+        assert_eq!(reg.axis(InputAxis::MoveY), 1.0);
+        let told: Vec<_> = reg.peek_events().iter().map(|e| (e.name.as_str(), e.edge)).collect();
+        assert_eq!(told, [("swing", InputEdge::Released)], "a mod that keeps it by its events hears it is up");
+
+        frame(&mut reg, true, &[KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "jump"), (false, false, true), "a release in play is one");
+        assert_eq!(state(&reg, "menu"), (false, false, false), "still the press that closed it");
+        frame(&mut reg, true, &[]);
+        frame(&mut reg, true, &[KeyCode::KeyG, KeyCode::KeyJ]);
+        assert_eq!(state(&reg, "menu"), (true, true, false), "pressed anew");
+        assert_eq!(state(&reg, "swing"), (true, true, false));
+    }
+
+    /// The input system under photo mode and the pause menu: held alone; in co-op, where the
+    /// world goes on, up and told of by the event, but not let go of in play.
+    #[test]
+    fn photo_mode_and_the_pause_menu_hold_a_mods_input_alone_and_not_in_co_op() {
+        let app = |photo: Option<bool>, paused: bool, others: bool| {
+            let mut app = App::new();
+            app.add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Playing)
+                .init_resource::<DynamicInputRegistry>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .insert_resource(MoveIntent::default())
+                .init_resource::<Bindings>()
+                .init_resource::<ControlConsumeState>()
+                .add_message::<WindowFocused>()
+                .add_systems(Update, snapshot_dynamic_input);
+            let bindings = Bindings::game_defaults();
+            app.world_mut().resource_mut::<DynamicInputRegistry>()
+                .register_action("m", "throw", DynamicBind::key(KeyCode::KeyG), &bindings).unwrap();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyG);
+            app.update();
+            if let Some(coop) = photo {
+                app.insert_resource(crate::photo_mode::open_for_test(coop));
+            }
+            if paused {
+                app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Menu);
+            }
+            app.insert_resource(crate::pause::Paused(paused))
+                .insert_resource(crate::coop_hold::CoopHold { active: others, others_in_play: others, me_in_menu: true });
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::KeyG);
+            app.update();
+            let reg = app.world().resource::<DynamicInputRegistry>();
+            let told = reg.peek_events().iter().any(|e| e.edge == InputEdge::Released);
+            (reg.is_pressed("m", "throw"), reg.just_released("m", "throw"), told)
+        };
+        assert_eq!(app(None, false, false), (false, true, true), "in play a release is one");
+        assert_eq!(app(Some(false), false, false), (true, false, false), "photo mode alone");
+        assert_eq!(app(None, true, false), (true, false, false), "the pause menu alone");
+        assert_eq!(app(Some(true), false, true), (false, false, true), "photo mode in co-op: the world goes on");
+        assert_eq!(app(None, true, true), (false, false, true), "the pause menu in co-op");
+    }
+
+    #[test]
+    fn photo_mode_silences_a_mods_camera_and_gives_it_back_as_it_was() {
+        let mut cam = CameraLayerState::default();
+        assert!(cam.set_layer("m", "eye", CameraLayerSpec {
+            override_pos: Some([1.0, 2.0, 3.0]),
+            body_visibility: BodyVisibility::HideHead,
+            roll_rad: Some(0.2),
+            ..default()
+        }));
+        cam.commit_ticks(5);
+        let clock = Some(TickClock { tick: 5, alpha: 0.5 });
+        let before = cam.resolve_pose_drawn(150.0, clock);
+        assert_eq!(before.override_pos, Some([1.0, 2.0, 3.0]));
+        let mut projection = Projection::Perspective(PerspectiveProjection::default());
+
+        cam.set_away(true, true);
+        assert!(!cam.has_pose_overrides() && cam.holds_camera());
+        assert_eq!(cam.resolve_pose_drawn(150.0, clock), ResolvedCameraPose::default());
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::Inherit);
+        let mut camera = Transform::IDENTITY;
+        cam.apply_cosmetics(0.016, 1.0, true, &mut camera, &mut projection);
+        assert_eq!(camera, Transform::IDENTITY, "no roll on the photo camera");
+
+        cam.set_away(false, false);
+        assert_eq!(cam.resolve_pose_drawn(150.0, clock), before);
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideHead);
+        cam.apply_cosmetics(0.016, 1.0, true, &mut camera, &mut projection);
+        assert_ne!(camera, Transform::IDENTITY);
+    }
+
+    #[test]
+    fn mounted_camera_and_seat_use_the_same_render_fraction() {
+        let mut cam = CameraLayerState::default();
+        let mut seat = TickTrack::default();
+        for tick in 6..=8 {
+            let x = tick as f32 * 10.0;
+            seat.write(crate::tick_interp::PoseSample(Transform::from_xyz(x, 0., 0.)));
+            seat.commit(tick);
+            assert!(cam.set_layer("test", "view", CameraLayerSpec {
+                override_pos: Some([x, 0., 40.]), lock_player_movement: true, ..default()
+            }));
+            cam.commit_ticks(tick);
+        }
+        for alpha in [0.0, 0.25, 0.75, 1.0] {
+            let clock = TickClock { tick: 9, alpha };
+            let x = seat.sample(clock.render_time(), CAMERA_EXTRAPOLATE_TICKS).unwrap().0.translation.x;
+            assert_eq!(cam.resolve_pose_drawn(0., Some(clock)).override_pos, Some([x, 0., 40.]));
+        }
     }
 
     #[test]
@@ -3944,14 +5321,30 @@ mod tests {
     }
 
     #[test]
+    fn placed_ref_query_filters_before_limiting_and_skips_dynamic_refs() {
+        let row = SpatialCandidate {
+            placed: true, form_id: FormId(10), base_id: Some(FormId(7)), form_type: None,
+            pos: [3., 4., 0.], is_actor: false, enabled: true,
+        };
+        let rows = [
+            SpatialCandidate { form_id: FormId(1), base_id: Some(FormId(8)), pos: [0.; 3], ..row },
+            SpatialCandidate { form_id: FormId(2), placed: false, pos: [0.; 3], ..row },
+            SpatialCandidate { form_id: FormId(3), enabled: false, pos: [0.; 3], ..row },
+            row,
+        ];
+        assert_eq!(placed_refs(&rows, &[7], [0.; 3], 5., 1), vec![(10, 7, row.pos)]);
+        assert!(placed_refs(&rows, &[7], [0.; 3], 4., 1).is_empty());
+    }
+
+    #[test]
     fn spatial_batch_query_dedupes_filters_and_sorts_deterministically_by_distance_then_form_id() {
         let candidates = vec![
-            SpatialCandidate { form_id: FormId(30), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true }, // dup
-            SpatialCandidate { form_id: FormId(20), base_id: Some(FormId(2)), form_type: Some(*b"STAT"), pos: [50.0, 0.0, 0.0], is_actor: false, enabled: true },
-            SpatialCandidate { form_id: FormId(40), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [10.0, 0.0, 0.0], is_actor: true, enabled: false }, // disabled
-            SpatialCandidate { form_id: FormId(50), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [500.0, 0.0, 0.0], is_actor: true, enabled: true }, // out of radius
+            SpatialCandidate { placed: true, form_id: FormId(30), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true }, // dup
+            SpatialCandidate { placed: true, form_id: FormId(20), base_id: Some(FormId(2)), form_type: Some(*b"STAT"), pos: [50.0, 0.0, 0.0], is_actor: false, enabled: true },
+            SpatialCandidate { placed: true, form_id: FormId(40), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [10.0, 0.0, 0.0], is_actor: true, enabled: false }, // disabled
+            SpatialCandidate { placed: true, form_id: FormId(50), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [500.0, 0.0, 0.0], is_actor: true, enabled: true }, // out of radius
         ];
 
         // Actors only: FormId(10) before FormId(30) on tied distance 100.
@@ -4124,6 +5517,96 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_keeps_esc_from_the_pause_menu_only_while_it_asks() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.takes_pause_press(0.0), "nothing is held until a mod asks");
+        assert!(!c.consume_control("", "pause"));
+        assert!(c.consume_control("wheel", " Pause ") && c.consume_control("garage", "PAUSE"));
+        assert!(!c.takes_pause_press(0.0), "the keys of this frame were read before the mods asked");
+        assert!([Control::Forward, Control::Jump, Control::MenuMode].iter().all(|&k| !c.is_consumed(k)), "no control is taken with it");
+        // The next frame: held, also by a menu that closes on the press and asks no more.
+        c.clear_frame();
+        assert!(c.takes_pause_press(1.0));
+        c.clear_frame();
+        assert!(!c.takes_pause_press(1.1), "let go: no mod asked the frame before");
+        assert!(c.is_empty());
+        // A mod that is retired (unloaded, reloaded, stopped by an error) lets go at once.
+        assert!(c.consume_control("wheel", "pause") && c.consume_control("garage", "pause"));
+        c.clear_frame();
+        c.retire_owner("wheel");
+        assert!(c.takes_pause_press(10.0), "the other menu still asks");
+        c.retire_owner("garage");
+        assert!(!c.takes_pause_press(20.0));
+        // Leaving the world drops the hold in effect.
+        assert!(c.consume_control("wheel", "pause"));
+        c.clear_frame();
+        c.drop_all();
+        assert!(!c.takes_pause_press(30.0) && c.is_empty());
+    }
+
+    #[test]
+    fn no_mod_can_lock_the_player_out_of_the_pause_menu() {
+        let mut c = ControlConsumeState::default();
+        // A mod that asks every frame whatever happens.
+        let mut press = |now: f64| {
+            c.consume_control("stuck", "pause");
+            c.clear_frame();
+            c.takes_pause_press(now)
+        };
+        assert_eq!([press(0.0), press(0.5), press(1.0)], [true, true, false], "the third press in a row opens the menu");
+        assert!(press(10.0) && press(12.0), "later presses are its again");
+        assert!(!press(14.0), "and again the third gets through");
+        assert!(press(20.0) && press(24.0) && press(28.0), "presses far apart are not in a row");
+    }
+
+    #[test]
+    fn a_mod_can_hear_esc() {
+        for name in ["Escape", "esc"] {
+            assert_eq!(parse_dynamic_bind(name).and_then(|b| b.key), Some(KeyCode::Escape), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_person_arms_are_asked_for_each_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.holds_first_person_arms());
+        assert!(c.consume_control("horse", "first-person-arms") && c.holds_first_person_arms() && !c.is_empty());
+        c.clear_frame();
+        assert!(!c.holds_first_person_arms() && c.is_empty());
+        assert!(c.consume_control("horse", "First-Person-Arms"));
+        c.retire_owner("horse");
+        assert!(!c.holds_first_person_arms());
+    }
+
+    #[test]
+    fn a_shot_and_the_crosshair_are_held_for_one_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "gunfire") && !c.holds_gunfire());
+        assert!(c.consume_control("aim", " GunFire ") && c.consume_control("aim", "crosshair"));
+        assert!(c.holds_gunfire() && c.holds_crosshair_off() && !c.is_empty());
+        assert!([Control::Use, Control::Block].iter().all(|&k| !c.is_consumed(k)), "the trigger stands");
+        c.clear_frame();
+        assert!(!c.holds_gunfire() && !c.holds_crosshair_off() && c.is_empty());
+        // A mod that is retired lets go at once; another's hold stands.
+        assert!(c.consume_control("aim", "gunfire") && c.consume_control("other", "crosshair"));
+        c.retire_owner("aim");
+        assert!(!c.holds_gunfire() && c.holds_crosshair_off());
+    }
+
+    #[test]
+    fn the_sights_are_held_for_one_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "sights") && !c.holds_sights());
+        assert!(c.consume_control("aim", " Sights ") && c.holds_sights() && !c.is_empty());
+        assert!(!c.is_consumed(Control::Block), "aiming itself stands");
+        c.clear_frame();
+        assert!(!c.holds_sights() && c.is_empty());
+        assert!(c.consume_control("aim", "sights"));
+        c.retire_owner("aim");
+        assert!(!c.holds_sights());
+    }
+
+    #[test]
     fn consume_control_intercepts_for_one_frame_and_clears_on_frame_or_retire() {
         let mut c = ControlConsumeState::default();
         assert_eq!(parse_control_name("Jump"), Some(Control::Jump));
@@ -4147,6 +5630,21 @@ mod tests {
         c.clear_frame();
         assert!(c.is_empty());
         assert!(!c.is_consumed(Control::Block));
+    }
+
+    #[test]
+    fn the_names_that_are_no_key_hold_for_one_frame_and_go_with_their_mod() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.holds_turn() && !c.holds_ride() && !c.holds_stance());
+        assert!(!c.consume_control("", "turn") && !c.consume_control("", "ride"));
+        assert!(c.is_empty());
+        assert!(c.consume_control("doors", " Turn ") && c.consume_control("doors", "RIDE") && c.consume_control("bikes", "ride"));
+        assert!(c.holds_turn() && c.holds_ride() && !c.holds_stance());
+        assert!([Control::Forward, Control::Jump, Control::Use, Control::Block].iter().all(|&k| !c.is_consumed(k)), "no key is taken with them");
+        c.retire_owner("doors");
+        assert!(!c.holds_turn() && c.holds_ride());
+        c.clear_frame();
+        assert!(!c.holds_ride() && c.is_empty());
     }
 
     #[test]
@@ -4301,7 +5799,46 @@ mod tests {
     }
 
     #[test]
-    fn set_ragdoll_rejects_player_zero_and_unloaded_actor_refs() {
+    fn remote_actor_physics_routes_only_on_host_and_preserves_write_order() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(1), TierKind::Gameplay);
+        let mut tables = crate::coop_tables::Tables { on: true, host: true, ..default() };
+        let target = 0x1234;
+        tables.actors.insert(2, target);
+        let mut remote = BTreeMap::new();
+        let impulse = Phase2bCommand::AddImpulse { owner: owner.clone(), target, impulse: [1.0; 3] };
+        let velocity = Phase2bCommand::SetVelocity { owner: owner.clone(), target, velocity: [10.0; 3] };
+        let ragdoll = Phase2bCommand::SetRagdoll { owner, target, enabled: true };
+        for cmd in [&impulse, &ragdoll, &velocity, &impulse] {
+            assert!(route_remote_physics(cmd, None, Some(&tables), &mut remote));
+        }
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[&2].shove(), Some([11.0; 3]));
+        tables.host = false;
+        assert!(!route_remote_physics(&velocity, None, Some(&tables), &mut remote));
+    }
+
+    #[test]
+    fn living_player_ragdoll_inherits_velocity_and_pending_impulse() {
+        let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
+        let sim = SimState::new_with_mod_roots(
+            &lo, &fnv_esm::Schema::default(), &fnv_world::WorldIndex::default(), &[],
+        );
+        let mut phys = PhysState::default();
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0; 3]));
+        let mut script = crate::script::ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let actor = FormId::PLAYER_REF;
+        assert!(phys.codemod_set_velocity(actor.0, [200.0, 0.0, 350.0]));
+        assert!(phys.codemod_add_impulse(actor.0, [0.0, -50.0, 20.0]));
+        assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, true), Ok(true));
+        assert_eq!(game.take_shove(actor), Some([200.0, -50.0, 370.0]));
+        assert_eq!(game.take_shove(actor), None);
+        assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, false), Ok(true));
+    }
+
+    #[test]
+    fn set_ragdoll_rejects_unloaded_player_zero_and_unloaded_actor_refs() {
         let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
         let sim = SimState::new_with_mod_roots(
             &lo,
@@ -4313,10 +5850,10 @@ mod tests {
         let mut script = crate::script::ScriptState::over_plugins(&[]);
         let game = &mut script.rt.as_mut().unwrap().game;
 
-        // Player ref and zero FormID are rejected immediately.
+        // No player controller is loaded in this world.
         assert_eq!(
             phys.codemod_set_ragdoll(&sim, game, FormId::PLAYER_REF, true),
-            Err(RagdollError::PlayerUnsupported)
+            Err(RagdollError::InvalidOrUnloaded)
         );
         assert_eq!(
             phys.codemod_set_ragdoll(&sim, game, FormId(0), true),
@@ -4793,6 +6330,17 @@ mod tests {
     }
 
     #[test]
+    fn the_water_surface_is_the_one_characters_swim_at() {
+        let mut phys = PhysState::default();
+        phys.world.set_water(fnv_phys::WaterArea::Exterior(0, 0), Some(64.0));
+        let phys = std::cell::RefCell::new(&mut phys);
+        let queries = ScriptTickPhase2bQueries::new(&phys, &[], 0, None);
+        assert_eq!(queries.water_surface_at([512.0, 512.0, -300.0]), Some(64.0));
+        assert_eq!(queries.water_surface_at([512.0, 512.0, 900.0]), Some(64.0));
+        assert_eq!(queries.water_surface_at([-512.0, 512.0, 0.0]), None);
+    }
+
+    #[test]
     fn ray_filter_sight_matches_single_raycast_and_skips_actor_zone() {
         let expected_filter = fnv_phys::world::Filter {
             exclude_layers: fnv_phys::layers::object_ignores()
@@ -5002,5 +6550,163 @@ mod tests {
         assert_eq!((held.yaw, held.owner.as_deref()), (Some(2.0), Some("mod.b")));
         held.command(&b, None);
         assert_eq!(held.yaw, None);
+    }
+
+    fn car_input_app(unattended: bool) -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .insert_resource(DynamicInputRegistry::new())
+            .init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bEventQueue>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .insert_resource(MoveIntent::default())
+            .init_resource::<Bindings>()
+            .init_resource::<ControlConsumeState>()
+            .insert_resource(crate::test_aid::Unattended(unattended))
+            .insert_resource(crate::test_aid::HandsOn(false))
+            .add_message::<WindowFocused>()
+            .add_systems(
+                Update,
+                (snapshot_dynamic_input, sync_phase2b_inputs_and_events).chain(),
+            );
+        let vanilla = app.world().resource::<Bindings>().clone();
+        app.world_mut()
+            .resource_mut::<DynamicInputRegistry>()
+            .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
+            .expect("register car.enter_kb");
+        app
+    }
+
+    #[test]
+    fn a_tap_shorter_than_a_frame_still_reaches_mod_actions() {
+        use fnv_codemod::phase2b::Phase2bHost;
+
+        let mut app = car_input_app(true);
+        let edges = |app: &App| {
+            app.world()
+                .resource::<Phase2bBridge>()
+                .drain_events()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    EventV02::InputAction { name, pressed, .. } if name == "car.enter_kb" => Some(pressed),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.press(KeyCode::KeyE);
+        keys.release(KeyCode::KeyE);
+        app.update();
+        assert_eq!(edges(&app), [true]);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update();
+        assert_eq!(edges(&app), [false]);
+    }
+
+    #[test]
+    fn mounted_activate_stays_hidden_from_car_until_release() {
+        use fnv_codemod::phase2b::Phase2bHost;
+        use crate::codemod_p2d::{doors::tests::mounted_target, Phase2dBridge};
+
+        let mut app = car_input_app(true);
+        app.insert_resource(mounted_target(42));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        for frame in 0..3 {
+            if frame == 1 {
+                app.world_mut().remove_resource::<Phase2dBridge>();
+            } else if frame == 2 {
+                app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+            }
+            app.update();
+            assert!(!app.world().resource::<DynamicInputRegistry>().is_pressed("moto-test", "car.enter_kb"));
+            assert!(app.world().resource::<Phase2bBridge>().drain_events().is_empty());
+            // As the input plugin does before the next frame: "just pressed" lasts one.
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb"));
+
+        // A tap shorter than a frame while mounted is hidden too, and leaves nothing held.
+        for mounted in [false, true, false] {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::KeyE);
+            if mounted {
+                keys.press(KeyCode::KeyE);
+                keys.release(KeyCode::KeyE);
+                app.insert_resource(mounted_target(42));
+            } else {
+                app.world_mut().remove_resource::<Phase2dBridge>();
+            }
+            app.update();
+            assert!(!app.world().resource::<DynamicInputRegistry>().is_pressed("moto-test", "car.enter_kb"));
+        }
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.clear();
+        keys.press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("moto-test", "car.enter_kb"));
+    }
+
+    #[test]
+    fn unattended_test_keys_reach_dynamic_actions_when_window_is_unfocused() {
+        use fnv_codemod::phase2b::Phase2bHost;
+
+        // Unattended run: even after WindowFocused(false), test-injected KeyE and W reach mod actions/axes.
+        let mut unattended_app = car_input_app(true);
+        unattended_app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        {
+            let mut keys = unattended_app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyE);
+            keys.press(KeyCode::KeyW);
+        }
+        unattended_app.update();
+        let events = unattended_app.world().resource::<Phase2bBridge>().drain_events();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                EventV02::InputAction {
+                    owner_mod_id: Some(m),
+                    name,
+                    pressed: true,
+                } if m == "moto-test" && name == "car.enter_kb"
+            )),
+            "expected KeyE InputAction in unattended unfocused window, got {events:?}"
+        );
+        let reg = unattended_app.world().resource::<DynamicInputRegistry>();
+        assert!(
+            (reg.axis(InputAxis::MoveY) - 1.0).abs() < 1e-4,
+            "expected move-y == 1.0 in unattended unfocused window, got {}",
+            reg.axis(InputAxis::MoveY)
+        );
+
+        // Attended run: WindowFocused(false) still suppresses dynamic mod actions and axes.
+        let mut attended_app = car_input_app(false);
+        attended_app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        {
+            let mut keys = attended_app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyE);
+            keys.press(KeyCode::KeyW);
+        }
+        attended_app.update();
+        let events = attended_app.world().resource::<Phase2bBridge>().drain_events();
+        assert!(
+            events.is_empty(),
+            "attended unfocused window must suppress dynamic InputAction events, got {events:?}"
+        );
+        assert_eq!(
+            attended_app.world().resource::<DynamicInputRegistry>().axis(InputAxis::MoveY),
+            0.0
+        );
     }
 }

@@ -48,6 +48,10 @@ interface mod-scope {
 
     clear-layer: func(name: string) -> result<bool, error>;
     release-handle: func(handle: owned-handle) -> result<_, error>;
+    /// Fuel the running call (or the load) may still use before the host stops it.
+    /// A guest that stops its own call when this reaches 0 keeps running; one that
+    /// runs past it traps and is stopped. Any API version may call it; it never fails.
+    budget-left: func() -> u64;
 }
 
 // Gated by `weather.write` (api = "0.2").
@@ -317,6 +321,14 @@ interface input-camera {
     }
 
     register-action: func(name: string, default-bind: string) -> result<owned-handle, error>;
+    // While the game stands still (the pause menu, and photo mode outside co-op) a mod is not
+    // called, so it sees no press, release or axis. After it an action still down goes on being
+    // pressed. One let go of meanwhile is up: an input-action event says so, to end what the
+    // button held, but just-released stays false. For what letting go sets off (a throw, a
+    // shot) act on just-released. A press that began meanwhile counts once the button was up.
+    // Losing the controls while the game goes on (a menu, photo mode in co-op, the window's
+    // focus) is the same at once: is-pressed false, the event, no just-released. A mod that
+    // waits for just-released must also end when is-pressed is false.
     is-pressed: func(name: string) -> bool;
     just-pressed: func(name: string) -> bool;
     just-released: func(name: string) -> bool;
@@ -348,6 +360,8 @@ interface spatial-query {
         material: option<string>,
     }
 
+    record placed-ref { reference: ref-id, base: u32, pos: vec3 }
+    find-refs: func(base-ids: list<u32>, center: vec3, radius: f32, max-count: u32) -> result<list<placed-ref>, error>;
     actors-in-radius: func(pos: vec3, radius: f32, max-count: u32) -> result<list<ref-id>, error>;
     refs-in-radius: func(pos: vec3, radius: f32, form-types: list<string>, max-count: u32) -> result<list<ref-id>, error>;
     find-navmesh-path: func(%from: vec3, to: vec3) -> result<list<vec3>, error>;
@@ -390,6 +404,34 @@ interface events-v02 {
         mods: u32,
         origin: option<vec3>,
         dir: option<vec3>,
+    }
+
+    record vehicle-hit-info {
+        vehicle: u64,
+        point: vec3,
+        normal: vec3,
+        damage: f32,
+        weapon: form-id,
+        projectile: form-id,
+        shooter: ref-id,
+        hitscan: bool,
+    }
+
+    /// One explosion that went off, whoever or whatever it hurt, if anything. Positions and
+    /// distances are game units, as `vehicle-hit-info`'s. Sent once per explosion, on the host,
+    /// a co-op guest's own included.
+    record explosion-info {
+        point: vec3,
+        radius: f32,
+        /// The explosion's own damage, before distance, armour or perks.
+        damage: f32,
+        force: f32,
+        /// The weapon behind it, or 0 (none, or a co-op guest's).
+        weapon: form-id,
+        /// The explosion record.
+        explosion: form-id,
+        /// Who set it off, or 0.
+        shooter: ref-id,
     }
 
     record projectile-hit-info {
@@ -510,6 +552,16 @@ interface events-v02 {
         reason: effect-end-reason,
     }
 
+    record vehicle-actor-hit-info {
+        vehicle: u64,
+        actor: ref-id,
+        point: vec3,
+        speed: f32,
+        energy: f32,
+        damage: f32,
+        outcome: string,
+    }
+
     record vehicle-impact-info {
         handle-token: u64,
         hit-ref: option<ref-id>,
@@ -553,6 +605,10 @@ interface events-v02 {
         vehicle-joint-broken(vehicle-joint-broken-info),
     }
 
+    // Additive hooks keep the existing enum and variant ABI for compiled guests.
+    set-vehicle-hit-subscription: func(enabled: bool) -> result<_, error>;
+    subscribe-vehicle-actor-hit: func(enabled: bool) -> result<_, error>;
+    subscribe-explosion: func(enabled: bool) -> result<_, error>;
     subscribe: func(kind: event-kind-v02) -> result<_, error>;
     unsubscribe: func(kind: event-kind-v02) -> result<_, error>;
 }
@@ -676,6 +732,13 @@ interface combat-pipeline {
         hit-pos: option<vec3>,
     }
 
+    /// Only available inside on-pre-damage. Keep the original callback ABI.
+    record damage-origins {
+        blast-center: option<vec3>,
+        source-pos: option<vec3>,
+        victim-pos: option<vec3>,
+    }
+
     record damage-decision {
         scale: f32,
         flat-delta: f32,
@@ -704,6 +767,7 @@ interface combat-pipeline {
         lifetime-secs: f32,
     }
 
+    get-damage-origins: func() -> option<damage-origins>;
     subscribe-pre-damage: func() -> result<_, error>;
     unsubscribe-pre-damage: func() -> result<_, error>;
     spawn-projectile: func(spec: projectile-spec) -> result<owned-handle, error>;
@@ -805,10 +869,24 @@ interface content {
         rank: s8,
     }
 
+    // Keep the original record and import for already-built components.
     record npc-def {
         key: string,
         clone-from: option<form-id>,
         name: string,
+        race: option<form-id>,
+        female: bool,
+        level: u16,
+        health: option<f32>,
+        factions: list<npc-faction-rank>,
+        inventory: list<npc-item>,
+    }
+
+    record npc-face-def {
+        key: string,
+        clone-from: option<form-id>,
+        name: string,
+        face-from: option<form-id>,
         race: option<form-id>,
         female: bool,
         level: u16,
@@ -868,6 +946,7 @@ interface content {
     define-perk: func(spec: perk-def) -> result<runtime-form-result, error>;
     define-faction: func(spec: faction-def) -> result<runtime-form-result, error>;
     define-npc: func(spec: npc-def) -> result<runtime-form-result, error>;
+    define-npc-with-face: func(spec: npc-face-def) -> result<runtime-form-result, error>;
     define-world-object: func(spec: world-object-def) -> result<runtime-form-result, error>;
     resolve-runtime-form: func(key: string) -> option<form-id>;
     spawn-world-ref: func(spec: spawn-ref-spec) -> result<spawned-ref-result, error>;
@@ -1089,6 +1168,21 @@ interface vehicles {
     use nvforever:api/types@0.1.0.{ref-id, vec3, error};
     use modifier-types.{owned-handle};
 
+    use weather-sky.{rgb};
+
+    record prop-transform { translation: vec3, rotation: quat, scale: vec3 }
+    record prop-spec {
+        asset: string,
+        part: option<string>,
+        local-transform: prop-transform,
+        visible: bool,
+        tint: option<rgb>,
+    }
+    attach-rig-prop: func(rig: u64, spec: prop-spec) -> result<owned-handle, error>;
+    attach-prop: func(vehicle: owned-handle, spec: prop-spec) -> result<owned-handle, error>;
+    update-prop: func(handle: owned-handle, local-transform: prop-transform, visible: bool) -> result<_, error>;
+    detach-prop: func(handle: owned-handle) -> result<_, error>;
+
     enum drive-kind { wheeled, bike, hover-boat, vtol-aircraft }
     enum seat-role { driver, passenger, gunner }
 
@@ -1198,6 +1292,19 @@ interface vehicles {
     }
 
     define-vehicle: func(spec: vehicle-spec) -> result<_, error>;
+    /// The model axis that points to the vehicle's front (glTF axes, +Y up).
+    enum model-forward { pos-x, neg-x, pos-z, neg-z }
+    /// How a defined vehicle's model maps to game space. A field given replaces the
+    /// engine's guess from the model's wheel-fl / wheel-rl nodes (metre models with +X
+    /// forward get scale 70 and pos-x; anything else scale 1 and neg-z), so a model
+    /// without wheel nodes needs no marker nodes. `model-scale` is game units per model
+    /// unit (70 for metres), 0.001..=1000. Set it before spawning: a vehicle's model is
+    /// placed once, when it first draws.
+    record model-transform {
+        model-scale: option<f32>,
+        model-forward: option<model-forward>,
+    }
+    set-model-transform: func(vehicle-key: string, transform: model-transform) -> result<_, error>;
     spawn-vehicle: func(vehicle-key: string, pos: vec3, rot: quat) -> result<owned-handle, error>;
     set-controls: func(handle: owned-handle, controls: vehicle-controls) -> result<_, error>;
     apply-force: func(handle: owned-handle, force: vec3, local-point: vec3) -> result<_, error>;
@@ -1206,7 +1313,65 @@ interface vehicles {
     mount-actor: func(handle: owned-handle, seat-index: u32, actor: ref-id) -> result<_, error>;
     dismount-actor: func(handle: owned-handle, actor: ref-id) -> result<_, error>;
     open-vehicle-trunk: func(handle: owned-handle) -> result<_, error>;
+    /// What the [E] prompt offers on one of the mod's vehicles. `default` names the nearest
+    /// free seat or the trunk ("Drive", "Open Trunk"); `none` shows no prompt at all (a loose
+    /// part, a prop the mod only needs a seat to define); `label` shows that text (1..=64
+    /// bytes) in place of the seat or trunk verb. The mod still handles what E does.
+    variant use-prompt { default, none, label(string) }
+    set-use-prompt: func(handle: owned-handle, prompt: use-prompt) -> result<_, error>;
+    /// Host-side, scoped to the mod that owns the mesh. Generation changes on remount.
+    record mesh-mount {
+        actor: ref-id,
+        handle: owned-handle,
+        persist-key: option<string>,
+        generation: u32,
+    }
+    record mount-event {
+        mount: mesh-mount,
+        mounted: bool,
+        forced: bool,
+    }
+    get-actor-ride: func(actor: ref-id) -> result<option<mesh-mount>, error>;
+    take-mount-events: func() -> result<list<mount-event>, error>;
+    /// Acceptance only. Wait for forced unmount with the same generation before applying physics.
+    force-dismount: func(handle: owned-handle, actor: ref-id, generation: u32) -> result<_, error>;
+    /// Local mod bike only. Absent when dismounted.
+    record ride-state {
+        speed-kmh: f32,
+        throttle: f32,
+        brake: f32,
+        airborne: bool,
+        asset: string,
+    }
+    get-ride-power-key: func() -> result<option<string>, error>;
+    set-ride-power-limit: func(limit: f32, power-key: option<string>) -> result<_, error>;
+    get-ride-state: func() -> result<option<ride-state>, error>;
+    /// Body damage the vehicle carries until repaired. `severity` is 0 (factory) to 1 (wrecked).
+    record vehicle-damage {
+        dents: u32,
+        severity: f32,
+    }
+    get-vehicle-damage: func(handle: owned-handle) -> result<vehicle-damage, error>;
+    /// Mechanic repair: clears every dent and restores the factory body.
+    repair-vehicle: func(handle: owned-handle) -> result<_, error>;
+    /// How deep and wide this vehicle's body dents, in game units. A field left out keeps
+    /// the engine default (9 cm deep, 60 cm wide, 0.2 units deeper per km/h of speed change).
+    /// Mod limits: max-depth up to 70 (1 m), max-radius 17.5..=210 (25 cm to 3 m),
+    /// depth-per-kmh up to 5.
+    record dent-limits {
+        max-depth: option<f32>,
+        max-radius: option<f32>,
+        depth-per-kmh: option<f32>,
+    }
+    set-dent-limits: func(handle: owned-handle, limits: dent-limits) -> result<_, error>;
+    /// Host only. The vehicle drives through these references, at most 64, until the next
+    /// call: its body and wheels miss them, everything else still meets them.
+    set-pass-through: func(handle: owned-handle, refs: list<ref-id>) -> result<_, error>;
+    set-power-limit: func(handle: owned-handle, limit: f32) -> result<_, error>;
+    get-power-limit: func(handle: owned-handle) -> result<f32, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
+    /// Dominant ground and each wheel's ground in vehicle-state order.
+    get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;
     ai-drive-to: func(handle: owned-handle, spec: ai-drive-spec) -> result<_, error>;
     clear-ai-drive: func(handle: owned-handle) -> result<_, error>;
     attach-vehicle-joint: func(spec: vehicle-joint-spec) -> result<owned-handle, error>;
@@ -1236,6 +1401,9 @@ world code-mod-host-v02 {
     import rpg-economy;
     import status-effects;
     import vehicles;
+    import objects;
+    import attachments;
+    import rig-collision;
 }
 
 world code-mod-v02 {
@@ -1259,13 +1427,128 @@ world code-mod-v02 {
     import rpg-economy;
     import status-effects;
     import vehicles;
+    import objects;
+    import attachments;
+    import rig-collision;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
-    use events-v02.{event-v02};
+    use events-v02.{event-v02, vehicle-hit-info, vehicle-actor-hit-info, explosion-info};
     use combat-pipeline.{pre-damage-event, damage-decision};
     use dialogue-audio.{dialogue-choice-event, dialogue-response};
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
+    export on-vehicle-actor-hit: func(hit: vehicle-actor-hit-info);
+    export on-explosion: func(blast: explosion-info);
     export on-event-v02: func(e: event-v02);
+    use objects.{door-event};
+    export on-door-travel: func(e: door-event) -> bool;
+    export on-vehicle-hit: func(hit: vehicle-hit-info);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;
+}
+
+/// Persistent objects are scoped to the calling mod. Vehicle handles survive parking.
+interface objects {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use modifier-types.{owned-handle};
+    use vehicles.{quat};
+
+    use content.{spawn-ref-spec};
+    use vfx-render.{mesh-instance-spec};
+
+    /// Keep modifier-types.owned-handle closed for compiled 0.2 guests.
+    /// The skinned-rig payload is an anim-ik rig token owned by this mod.
+    variant object-handle { owned(owned-handle), skinned-rig(u64) }
+    variant owner-target { reference(u32), handle(object-handle) }
+    enum owner-kind { none, player, peer, npc, faction }
+    record owner { kind: owner-kind, id: u32 }
+    set-owner: func(target: owner-target, who: owner) -> result<_, error>;
+    get-owner: func(target: owner-target) -> result<owner, error>;
+    report-theft: func(victim: u32, item-name: string, value: u32, pos: option<vec3>) -> result<u32, error>;
+
+    record vehicle-spec { key: string, pos: vec3, rot: quat }
+    record rig-spec {
+        asset-path: string, pos: vec3, rot: quat, scale: f32,
+        initial-clip: option<string>, looping: bool, speed: f32,
+    }
+    variant object-spec {
+        vehicle(vehicle-spec),
+        skinned-rig(rig-spec),
+        world-ref(spawn-ref-spec),
+        mesh(mesh-instance-spec),
+    }
+    spawn: func(spec: object-spec, persist-id: string, data: option<string>) -> result<object-handle, error>;
+    set-definition: func(persist-id: string, asset-path: string) -> result<_, error>;
+
+    record parked-object {
+        kind: string,
+        scale: f32,
+        persist-id: string,
+        definition: string,
+        pos: vec3,
+        rot: quat,
+    }
+    record object-streamed {
+        persist-id: string,
+        handle: object-handle,
+        loaded: bool,
+    }
+
+    /// Reissue after load. Saved state wins over initial values.
+    spawn-vehicle: func(key: string, pos: vec3, rot: quat, persist-id: string, data: option<string>) -> result<owned-handle, error>;
+    park: func(handle: object-handle) -> result<_, error>;
+    restore: func(handle: object-handle) -> result<_, error>;
+    list-parked: func() -> result<list<parked-object>, error>;
+    get-data: func(persist-id: string) -> result<option<string>, error>;
+    set-data: func(persist-id: string, data: string) -> result<_, error>;
+    take-events: func() -> result<list<object-streamed>, error>;
+    record door-event {
+        mount: object-handle, persist-id: option<string>, door: u32,
+        from-cell: u32, to-cell: u32, to-worldspace: u32, phase: string,
+        pos: vec3, rot: quat, seat-pos: vec3,
+    }
+    record door-policy { enabled: bool, reach: f32 }
+    set-door-travel: func(mount: object-handle, policy: door-policy) -> result<_, error>;
+    get-door-travel: func(mount: object-handle) -> result<door-policy, error>;
+    set-rider: func(mount: object-handle, actor: u32, seat-offset: option<vec3>) -> result<_, error>;
+}
+
+/// Host-authoritative, gated by actors.attach. Tokens belong to the calling generation.
+interface attachments {
+    use nvforever:api/types@0.1.0.{vec3, ref-id, error};
+    use vehicles.{quat};
+    use modifier-types.{owned-handle};
+    record rig-anchor { token: u64, bone: option<string> }
+    record vehicle-anchor { vehicle: owned-handle, seat: u32 }
+    variant anchor { rig(rig-anchor), vehicle(vehicle-anchor), reference(ref-id) }
+    record patch {
+        local-offset: option<vec3>, local-rot: option<quat>,
+        actor-offset: option<vec3>, exit-offset: option<vec3>,
+        camera-smoothing: option<f32>, first-person: option<bool>,
+    }
+    record spec {
+        actor: ref-id, target: anchor, options: patch, carry-velocity: bool,
+        gunner: bool, yaw-limit: f32, pitch-limit: f32, pose: option<string>,
+        fall-speed: option<f32>,
+    }
+    record exit-options { exit-offset: option<vec3>, safe-drop: bool, impulse: option<vec3> }
+    record transition { actor: ref-id, attached: bool, position: vec3, reason: string, pose: option<string> }
+    attach-actor: func(request: spec) -> result<u64, error>;
+    update-attachment: func(token: u64, options: patch) -> result<_, error>;
+    detach-actor: func(token: u64, options: exit-options) -> result<option<vec3>, error>;
+    take-events: func() -> result<list<transition>, error>;
+}
+
+/// Rig collision contract 0.2.0. The token identifies a caller-owned skinned rig.
+interface rig-collision {
+    use nvforever:api/types@0.1.0.{vec3, ref-id, error, quat};
+    record capsule { radius: f32, half-height: f32 }
+    variant primitive { sphere(f32), capsule(capsule), box(vec3) }
+    record shape {
+        geometry: primitive, bone: option<string>,
+        local-offset: vec3, local-rot: option<quat>,
+    }
+    enum mask { actors, all, world-only }
+    record spec { shapes: list<shape>, ignore: list<ref-id>, collides-with: mask }
+    set-rig-colliders: func(rig: u64, request: spec) -> result<_, error>;
+    clear-rig-colliders: func(rig: u64) -> result<_, error>;
 }

@@ -582,6 +582,7 @@ mod shared_table_tests {
         ("light-shafts", "Graphics"),
         ("heat-haze", "Graphics"),
         ("desert-haze", "Graphics"),
+        ("volumetric-dust", "Graphics"),
         ("volumetric-clouds", "Graphics"),
         ("cloud-height", "Graphics"),
         ("aerial-perspective", "Graphics"),

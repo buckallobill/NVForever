@@ -471,6 +471,44 @@ impl Furnishings {
         gone
     }
 
+    /// Pick the chair sitting idle loop from the load order's furniture IDLE tree (falling
+    /// back to `dynamicidle_chairsit.kf`), returning `(clip, bip01_z)` where `bip01_z` is
+    /// the seated pelvis height above the actor's root in game units.
+    pub fn vehicle_sit_clip(&self, ctx: &mut ActorCtx, base: u32, female: bool) -> Option<(Arc<Clip>, f32)> {
+        let no_world = |_: u16, _: Option<FormId>| None;
+        for marker_id in [14u8, 15, 11, 12, 13] {
+            let user = User {
+                state: state::LOOP,
+                marker_id,
+                furniture_ref: FormId(0),
+                furniture_base: FormId(0),
+                actor_base: FormId(base),
+                first_person: false,
+                female,
+                child: false,
+                alerted: false,
+                attacked: false,
+                random_percent: 50,
+            };
+            if let Some(pick) = self.tree.pick_in(&user, &no_world) {
+                if let Some(clip) = ctx.clip(&pick.clip) {
+                    let bip01_z = clip_body(&clip, clip.start).bip01[2].clamp(0.0, 60.0);
+                    return Some((clip, bip01_z));
+                }
+            }
+        }
+        for fallback in [
+            r"meshes\characters\_male\idleanims\dynamicidle_chairsit.kf",
+            r"meshes\characters\_male\idleanims\specialidle_chairsit.kf",
+        ] {
+            if let Some(clip) = ctx.clip(fallback) {
+                let bip01_z = clip_body(&clip, clip.start).bip01[2].clamp(0.0, 60.0);
+                return Some((clip, bip01_z));
+            }
+        }
+        None
+    }
+
     fn release(&mut self, furniture: u32, user: u32) {
         if let Some(u) = self.users.get_mut(&furniture) {
             u.retain(|(_, who)| *who != user);
@@ -757,7 +795,8 @@ type Seated = (Entity, &'static ActorRig, &'static mut Transform, &'static mut O
 /// begins for it (#7043). The engine's side of `Game::lets_go_of_furniture`: an actor
 /// only SetUnconscious holds gets none of these, so a scheduled sleeper stays in bed
 /// (docs/spec-notes/unconscious.md §5.1-§5.2) [hypothesis, from those scripts].
-pub(crate) type Fallen = Or<(With<crate::locomotion::Dying>, With<crate::ragdoll::Corpse>, With<crate::knockouts::KnockedOut>)>;
+/// One a code mod has down in its rig is fallen too (`codemod_rig.rs`).
+pub(crate) type Fallen = Or<(With<crate::locomotion::Dying>, With<crate::ragdoll::Corpse>, With<crate::knockouts::KnockedOut>, With<crate::codemod_rig::RigDown>)>;
 
 /// Whether the furniture pose needs publishing in the active simulation world.
 fn actor_place_changed(game: &Game<'_>, world: &fnv_sim::World<'_>, actor: FormId, frame: Frame) -> bool {
@@ -936,7 +975,7 @@ pub fn drive_actors(
             }
             f.release(on.plan.furniture, on.who.reference);
             if down {
-                info!("furniture: {:08X} is off {:08X} at once (dead or knocked out)", on.who.reference, on.plan.furniture);
+                info!("furniture: {:08X} is off {:08X} at once (dead, knocked out or down in a mod's rig)", on.who.reference, on.plan.furniture);
             } else {
                 f.stats.stood += 1;
                 info!("furniture: {:08X} is off {:08X} at once (moved by a script, or hours passed)", on.who.reference, on.plan.furniture);
@@ -1525,12 +1564,13 @@ mod tests {
             assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.teleported.is_empty());
         }
 
-        /// Shown dead (`Dying`) or lying as a ragdoll (`Corpse`) on its seat: off it at
+        /// Shown dead (`Dying`), lying as a ragdoll (`Corpse`) or down in a code mod's rig
+        /// (`RigDown`) on its seat: off it at
         /// once, the seat free, scripts told it no longer sits, and its body not put on
         /// the seat again (#7043).
         #[test]
         fn a_sitter_shown_dead_or_knocked_out_is_off_its_seat_at_once() {
-            for corpse in [false, true] {
+            for corpse in ["dying", "corpse", "rig"] {
                 let (mut app, _files) = crate::outfits::tests::asset_fixture();
                 let mut script = ScriptState::over_plugins(&[]);
                 let seat = fnv_game::game::FurnitureUse { reference: FormId(0x405), marker_id: ENTRY.marker_id, state: 3 };
@@ -1558,11 +1598,12 @@ mod tests {
                     pose: None, get_on: Some(bound.clone()), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
                 };
                 let entity = app.world_mut().spawn((rig, Transform::default(), on, crate::dialogue_look::BodyHeld)).id();
-                if corpse {
-                    app.world_mut().entity_mut(entity).insert(crate::ragdoll::Corpse::default());
-                } else {
-                    app.world_mut().entity_mut(entity).insert(crate::locomotion::Dying { clip: None, t: 0.0 });
-                }
+                let mut body = app.world_mut().entity_mut(entity);
+                match corpse {
+                    "corpse" => body.insert(crate::ragdoll::Corpse::default()),
+                    "rig" => body.insert(crate::codemod_rig::RigDown),
+                    _ => body.insert(crate::locomotion::Dying { clip: None, t: 0.0 }),
+                };
                 app.world_mut().run_system_once(drive_actors).unwrap();
                 let world = app.world();
                 assert!(world.get::<OnFurniture>(entity).is_none(), "corpse {corpse}");

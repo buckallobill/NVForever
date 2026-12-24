@@ -20,11 +20,12 @@ use bevy::prelude::*;
 pub use fnv_codemod;
 use fnv_codemod::modifiers::{OwnerScope, TierKind};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
+use fnv_codemod::phase4a::WalkState;
 use fnv_codemod::phase4a::{
     ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, DebugShape, FrameFlags,
     GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
-    RigBodyState, RigCommand, RigInfo, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
-    Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
+    RigBodyState, RigCommand, RigInfo, RigRefusal, RootMotionMode, RootTransform, SkeletonInfo,
+    SpeedClass, Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
 };
 use fnv_codemod::phase4a::{
     GameClip, GameClipTrack, GAME_CLIP_RATE, MAX_GAME_CLIP_SECONDS, MAX_GAME_CLIP_TRACKS,
@@ -32,7 +33,7 @@ use fnv_codemod::phase4a::{
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
 use fnv_vfs::anchored::AnchoredDir;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -70,7 +71,12 @@ pub struct MovementClaimInfo {
 #[derive(Default)]
 struct Inner {
     pose: BTreeMap<(OwnerScope, HandleToken), (u32, ClaimSpec)>,
+    /// Pose claims drawn as written, not blended between movement steps.
+    as_written: BTreeSet<(OwnerScope, HandleToken)>,
     movement: BTreeMap<(OwnerScope, HandleToken), (u32, RootMotionMode)>,
+    /// The player's walks (`walk-to`), by the movement claim each was asked under; at most one
+    /// is walking.
+    walks: BTreeMap<(OwnerScope, HandleToken), Walk>,
     finished: Vec<(OwnerScope, HandleToken)>,
     /// The player's Code Mods › Motion budget › Frame time; `None`: [`MOTION_BUDGET`].
     budget: Option<Duration>,
@@ -84,10 +90,15 @@ struct Inner {
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
     balances: HashMap<u32, RigBalance>,
+    /// Actors whose rig takes no command this frame, and why.
+    rig_owned: HashMap<u32, RigRefusal>,
+    /// The refusals logged already: each once per actor.
+    rig_refused: HashSet<(u32, RigRefusal)>,
     /// Each mod's share of the motion budget the last frame (`motion-load`).
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
     debug_shown: bool,
+    draw_clock: Option<f64>,
 }
 
 /// Thread-safe engine bridge for API 0.4 (`pose-control`, `movement-control`,
@@ -209,6 +220,12 @@ impl Phase4aBridge {
         }
     }
 
+    /// The actors whose bodies the engine has for itself this frame: rig commands for
+    /// them are refused with the reason ([`Phase4aHost::rig_refusal`]).
+    pub fn set_rig_owned(&self, owned: HashMap<u32, RigRefusal>) {
+        self.lock().rig_owned = owned;
+    }
+
     /// Publish an actor's rig bodies after a physics step.
     pub fn set_rig_body_states(&self, actor: u32, states: Vec<RigBodyState>) {
         self.lock().body_states.insert(actor, states);
@@ -222,6 +239,12 @@ impl Phase4aBridge {
     /// Publish the share of the motion budget a mod's calls took this frame.
     pub fn set_motion_load(&self, mod_id: &str, load: f32) {
         self.lock().loads.insert(mod_id.to_owned(), load);
+    }
+
+    /// Publish the time this frame is drawn at, in movement steps
+    /// ([`crate::tick_interp::TickClock::render_time`]), for `motion-types.draw-clock`.
+    pub fn set_draw_clock(&self, steps: f64) {
+        self.lock().draw_clock = Some(steps);
     }
 
     /// Whether mods' `motion-debug` shapes are drawn: the game runs with
@@ -283,6 +306,18 @@ impl Phase4aBridge {
             .collect()
     }
 
+    /// Pose claims whose poses are drawn as written (`draw-as-written`).
+    pub fn drawn_as_written(&self) -> BTreeSet<(OwnerScope, HandleToken)> {
+        let inner = self.lock();
+        inner.as_written.iter().filter(|c| inner.pose.contains_key(*c)).cloned().collect()
+    }
+
+    /// Whether a pose claim on `actor` is drawn as written.
+    pub fn actor_drawn_as_written(&self, actor: u32) -> bool {
+        let inner = self.lock();
+        inner.as_written.iter().any(|c| inner.pose.get(c).is_some_and(|&(a, _)| a == actor))
+    }
+
     /// Movement claims in (mod, generation, token) order.
     pub fn movement_claims(&self) -> Vec<MovementClaimInfo> {
         self.lock()
@@ -295,6 +330,20 @@ impl Phase4aBridge {
                 mode: *mode,
             })
             .collect()
+    }
+
+    /// One frame of the walk under way: the keys that take the player at `feet`, facing
+    /// `heading`, on toward its spot. `let_go` ends it (the player's controls were needed
+    /// elsewhere). `None` when nothing walks.
+    pub fn walk_step(&self, dt: f32, feet: [f32; 3], heading: f32, let_go: bool) -> Option<WalkStep> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let (claim, walk) = inner.walks.iter_mut().find(|(_, w)| w.state == WalkState::Walking)?;
+        if let_go || !inner.movement.contains_key(claim) {
+            walk.state = WalkState::LetGo;
+            return None;
+        }
+        walk.step(dt, feet, heading)
     }
 
     pub fn has_claims(&self) -> bool {
@@ -325,6 +374,14 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     Phase4aCommand::ReleasePose { token } => {
                         inner.pose.remove(&(owner.clone(), *token));
+                        inner.as_written.remove(&(owner.clone(), *token));
+                    }
+                    Phase4aCommand::DrawAsWritten { token, on } => {
+                        if *on {
+                            inner.as_written.insert((owner.clone(), *token));
+                        } else {
+                            inner.as_written.remove(&(owner.clone(), *token));
+                        }
                     }
                     Phase4aCommand::ClaimMovement { token, actor, mode } => {
                         inner
@@ -333,6 +390,22 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     Phase4aCommand::ReleaseMovement { token } => {
                         inner.movement.remove(&(owner.clone(), *token));
+                        inner.walks.remove(&(owner.clone(), *token));
+                    }
+                    Phase4aCommand::WalkTo { token, x, y, heading } => {
+                        let claim = (owner.clone(), *token);
+                        if inner.movement.get(&claim).is_some_and(|&(actor, _)| actor == PLAYER) {
+                            let before = inner.walks.get(&claim).copied();
+                            for walk in inner.walks.values_mut() {
+                                if walk.state == WalkState::Walking {
+                                    walk.state = WalkState::LetGo;
+                                }
+                            }
+                            inner.walks.insert(claim, Walk::new([*x, *y], *heading, before));
+                        }
+                    }
+                    Phase4aCommand::StopWalk { token } => {
+                        inner.walks.remove(&(owner.clone(), *token));
                     }
                     Phase4aCommand::CreateRig { token, actor } => {
                         inner.rigs.insert((owner.clone(), *token), *actor);
@@ -350,6 +423,7 @@ impl Phase4aHost for Phase4aBridge {
                                 }
                                 HandleKind::MovementClaim => {
                                     inner.movement.remove(&(owner.clone(), *token));
+                                    inner.walks.remove(&(owner.clone(), *token));
                                 }
                                 HandleKind::PhysicalRig => {
                                     inner.rigs.remove(&(owner.clone(), *token));
@@ -360,13 +434,19 @@ impl Phase4aHost for Phase4aBridge {
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
                         inner.pose.retain(|(o, _), _| o != owner);
+                        inner.as_written.retain(|(o, _)| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
+                        inner.walks.retain(|(o, _), _| o != owner);
                         inner.rigs.retain(|(o, _), _| o != owner);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
                 },
             }
         }
+    }
+
+    fn walk_state(&self, owner: &OwnerScope, token: HandleToken) -> WalkState {
+        self.lock().walks.get(&(owner.clone(), token)).map_or(WalkState::Idle, |w| w.state)
     }
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
@@ -430,6 +510,16 @@ impl Phase4aHost for Phase4aBridge {
         self.lock().layouts.get(&actor).cloned()
     }
 
+    fn rig_refusal(&self, actor: u32) -> Option<RigRefusal> {
+        let mut inner = self.lock();
+        let owned = inner.rig_owned.get(&actor).copied();
+        let why = owned.or_else(|| (!inner.layouts.contains_key(&actor)).then_some(RigRefusal::NotBuilt))?;
+        if inner.rig_refused.insert((actor, why)) {
+            info!("codemod rig: a command for actor {actor:08X} is refused: {why} (told once)");
+        }
+        Some(why)
+    }
+
     fn rig_body_states(&self, actor: u32) -> Option<Vec<RigBodyState>> {
         self.lock().body_states.get(&actor).cloned()
     }
@@ -440,6 +530,10 @@ impl Phase4aHost for Phase4aBridge {
 
     fn motion_load(&self, mod_id: &str) -> Option<f32> {
         self.lock().loads.get(mod_id).copied()
+    }
+
+    fn draw_clock(&self) -> Option<f64> {
+        self.lock().draw_clock
     }
 
     fn debug_shown(&self) -> Option<bool> {
@@ -576,6 +670,12 @@ pub struct MotionFrame {
     /// still sent, flagged `suspended`, but their root motion and pose are
     /// not used (design §6.2 Suspension).
     pub suspended: HashSet<u32>,
+    /// Those of [`Self::suspended`] whose bodies the engine has too (dead, out cold, in
+    /// conversation), and why: their rigs take no commands. Not one only playing the
+    /// engine's idle or on furniture: the engine has its pose, the rig is still the
+    /// mod's, and a rig going limp ends the idle and takes it off its seat
+    /// (`nvforever::codemod_rig::RigDown`).
+    pub rig_owned: HashMap<u32, RigRefusal>,
     /// Actors whose physical rig has its root body out of the animation's
     /// hands (powered or limp), set by the engine's rig system: flagged
     /// `ragdolled` to mods, their walking held still and their attacks held
@@ -687,17 +787,11 @@ impl MotionFrame {
         self.stats.entry(mod_id.to_owned()).or_default().keys += taken;
     }
 
-    /// Keep a call's rig commands, except for actors the engine owns now.
+    /// Keep a call's rig commands, except for actors whose bodies the engine has
+    /// ([`Self::rig_owned`]): the mod was told so when it asked.
     pub fn take_rig(&mut self, mod_id: &str, commands: Vec<RigCommand>) {
         for c in commands {
-            let actor = match &c {
-                RigCommand::SetModes { actor, .. }
-                | RigCommand::SetTargets { actor, .. }
-                | RigCommand::Impulse { actor, .. }
-                | RigCommand::HitReactions { actor, .. }
-                | RigCommand::DeathHold { actor, .. } => *actor,
-            };
-            if !self.suspended.contains(&actor) {
+            if !self.rig_owned.contains_key(&c.actor()) {
                 self.rig.push((mod_id.to_owned(), c));
             }
         }
@@ -1226,6 +1320,21 @@ fn actor_suspension(script: Option<&ScriptState>, actor: u32) -> u8 {
     suspension_flags(g.is_dead(a), g.is_out_cold(a), talking)
 }
 
+/// Why an actor with these [`suspension_flags`] has its body in the engine's hands, if it
+/// has: its rig takes no commands then.
+fn rig_owner(flags: u8) -> Option<RigRefusal> {
+    let has = |bit| flags & bit != 0;
+    if !has(FrameFlags::SUSPENDED) {
+        None
+    } else if has(FrameFlags::DEAD) {
+        Some(RigRefusal::Dead)
+    } else if has(FrameFlags::RAGDOLLED) {
+        Some(RigRefusal::OutCold)
+    } else {
+        Some(RigRefusal::Talking)
+    }
+}
+
 /// Each mod's claimed actors, by mod id.
 pub fn claims_by_mod(claims: &[PoseClaimInfo]) -> BTreeMap<String, Vec<u32>> {
     let mut out: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -1429,6 +1538,7 @@ pub fn motion_prepare(
     frame.rig.clear();
     frame.debug.clear();
     frame.suspended.clear();
+    frame.rig_owned.clear();
     frame.spent = Duration::ZERO;
     frame.dt = time.delta_secs();
     frame.prepared_root.clear();
@@ -1508,10 +1618,13 @@ pub fn motion_prepare(
             (input, lod_runs(lod, frame.tick, actor))
         };
         let busy = frame.busy(actor);
-        let mut suspension = actor_suspension(script.as_deref(), actor) | if busy { FrameFlags::SUSPENDED } else { 0 };
+        let owned = actor_suspension(script.as_deref(), actor);
+        let mut suspension = owned | if busy { FrameFlags::SUSPENDED } else { 0 };
         // Killed and held: the mod plays its death on the rig (`set-death-hold`).
         if frame.death_held.contains(&actor) {
             suspension &= !FrameFlags::SUSPENDED;
+        } else if let Some(why) = rig_owner(owned) {
+            frame.rig_owned.insert(actor, why);
         }
         let scripted = busy && suspension & (FrameFlags::DEAD | FrameFlags::RAGDOLLED) == 0 && !actor_talking(script.as_deref(), actor);
         input.flags.0 |= suspension;
@@ -1579,6 +1692,7 @@ pub fn motion_prepare(
     if inputs.is_empty() {
         return;
     }
+    bridge.set_rig_owned(frame.rig_owned.clone());
     let dt = frame.dt;
     let mut displacements: HashMap<(String, u32), MotionResult> = HashMap::new();
     {
@@ -1734,6 +1848,208 @@ fn hold_still(stunned: &HashSet<u32>, root: &mut RootMotionOverride) {
     }
 }
 
+/// One `walk-to` of the player.
+#[derive(Clone, Copy, Debug)]
+struct Walk {
+    spot: [f32; 2],
+    heading: Option<f32>,
+    state: WalkState,
+    /// At the spot, turning to `heading`.
+    turning: bool,
+    /// Stopped just short of the spot: blocked once it has turned.
+    held: bool,
+    /// The nearest it has been, how long since it came nearer, and how long it has been going.
+    best: f32,
+    stalled: f32,
+    age: f32,
+}
+
+/// Near enough to the spot (units).
+const WALK_ARRIVED: f32 = 8.0;
+/// Seconds without coming nearer, and seconds altogether, before a walk is blocked.
+const WALK_STALLED: f32 = 0.7;
+const WALK_LONGEST: f32 = 10.0;
+/// This near the spot (units) and no nearer for this long (seconds), the walk stops pushing: a
+/// push that goes nowhere stands on a held stride. A mount's own body often holds the player
+/// this far off its stirrup.
+const WALK_HELD_NEAR: f32 = 32.0;
+const WALK_HELD: f32 = 0.12;
+/// The turn to the heading at the spot (radians a second).
+const WALK_TURN: f32 = 4.5;
+/// This near the spot (units) the walk comes round to the heading while still stepping, unless the
+/// heading is this far round (radians): that turn waits for the spot.
+const WALK_TURN_FROM: f32 = 60.0;
+const WALK_TURN_BEHIND: f32 = 2.2;
+/// The fastest that turn goes (radians a second), and the walking speed (units a second) it is
+/// spread by: reckoned high, so the turn is done before the spot.
+const WALK_TURN_MOST: f32 = 7.0;
+const WALK_PACE: f32 = 100.0;
+/// How fast a walk with no heading, a point on the way, turns the way it goes (radians a second),
+/// and how far round that may still be (radians) for it to run.
+const WALK_ROUND: f32 = 6.0;
+const WALK_RUNS_WITHIN: f32 = 0.6;
+
+impl Walk {
+    fn new(spot: [f32; 2], heading: Option<f32>, before: Option<Walk>) -> Self {
+        let fresh = Walk { spot, heading, state: WalkState::Walking, turning: false, held: false, best: f32::INFINITY, stalled: 0.0, age: 0.0 };
+        match before {
+            // The same errand with its goal moved a little: the patience runs on.
+            Some(old) if old.state == WalkState::Walking && (old.spot[0] - spot[0]).hypot(old.spot[1] - spot[1]) < 32.0 => {
+                Walk { turning: old.turning, held: old.held, best: old.best, stalled: old.stalled, age: old.age, ..fresh }
+            }
+            _ => fresh,
+        }
+    }
+
+    fn step(&mut self, dt: f32, feet: [f32; 3], heading: f32) -> Option<WalkStep> {
+        use std::f32::consts::{PI, TAU};
+        let [dx, dy] = [self.spot[0] - feet[0], self.spot[1] - feet[1]];
+        let far = dx.hypot(dy);
+        self.age += dt;
+        let still = |heading| Some(WalkStep { forward: 0.0, right: 0.0, scale: 0.0, heading, run: false });
+        if !self.turning && far > WALK_ARRIVED {
+            if far < self.best - 1.0 {
+                (self.best, self.stalled) = (far, 0.0);
+            } else {
+                self.stalled += dt;
+            }
+            if far <= WALK_HELD_NEAR && self.stalled > WALK_HELD {
+                (self.turning, self.held) = (true, true);
+            } else if self.stalled > WALK_STALLED || self.age > WALK_LONGEST {
+                self.state = WalkState::Blocked;
+                return None;
+            }
+        }
+        if self.turning || far <= WALK_ARRIVED {
+            let end = if self.held { WalkState::Blocked } else { WalkState::Arrived };
+            let Some(face) = self.heading else {
+                self.state = end;
+                return None;
+            };
+            let off = (face - heading + PI).rem_euclid(TAU) - PI;
+            let turn = WALK_TURN * dt;
+            if off.abs() <= turn.max(0.02) || self.age > WALK_LONGEST {
+                self.state = end;
+                return still(Some(face));
+            }
+            self.turning = true;
+            return still(Some((heading + turn * off.signum()).rem_euclid(TAU)));
+        }
+        if self.heading.is_none() {
+            // A point on the way to somewhere else: facing where it goes, at the player's own pace.
+            let off = (dx.atan2(dy) - heading + PI).rem_euclid(TAU) - PI;
+            let facing = (heading + off.clamp(-WALK_ROUND * dt, WALK_ROUND * dt)).rem_euclid(TAU);
+            let (s, c) = facing.sin_cos();
+            return Some(WalkStep {
+                forward: (dx * s + dy * c) / far,
+                right: (dx * c - dy * s) / far,
+                scale: 1.0,
+                heading: Some(facing),
+                run: off.abs() < WALK_RUNS_WITHIN,
+            });
+        }
+        let scale = (far / 40.0).clamp(0.4, 1.0);
+        // Coming round on the way in, spread over the way left: a short turn left for the spot is
+        // over before the turn-in-place clip shows, and the body swings on still feet.
+        let turned = self.heading.filter(|_| far < WALK_TURN_FROM).and_then(|face| {
+            let off = (face - heading + PI).rem_euclid(TAU) - PI;
+            let left = (far - WALK_ARRIVED) / (WALK_PACE * scale);
+            let turn = (off.abs() * dt / left.max(dt)).min(WALK_TURN_MOST * dt);
+            (off.abs() <= WALK_TURN_BEHIND).then(|| (heading + turn * off.signum()).rem_euclid(TAU))
+        });
+        // As `player::velocity` reads them: forward (sin h, cos h), right (cos h, -sin h).
+        let (s, c) = turned.unwrap_or(heading).sin_cos();
+        Some(WalkStep {
+            forward: (dx * s + dy * c) / far,
+            right: (dx * c - dy * s) / far,
+            scale,
+            heading: turned,
+            run: false,
+        })
+    }
+}
+
+/// What a walk asks of one frame: the movement keys and, turning at the spot, the heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkStep {
+    pub forward: f32,
+    pub right: f32,
+    pub scale: f32,
+    pub heading: Option<f32>,
+    /// At the pace the player's own keys would go, instead of a walk.
+    pub run: bool,
+}
+
+/// This frame's [`WalkStep`], which `player::read_input` applies behind the same gates as the
+/// player's own keys.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ModWalk {
+    pub step: Option<WalkStep>,
+    /// The step was written into this frame's intent.
+    pub used: bool,
+}
+
+impl ModWalk {
+    /// Writes the walk into the intent the player's own controls made; their keys or Jump win.
+    pub fn apply(&mut self, intent: &mut MoveIntent) {
+        let Some(step) = self.step else { return };
+        if intent.forward != 0.0 || intent.right != 0.0 || intent.jump {
+            return;
+        }
+        (intent.forward, intent.right) = (step.forward, step.right);
+        intent.walk |= !step.run;
+        intent.analog_scale = step.scale;
+        intent.walk_by_push = false;
+        self.used = true;
+    }
+}
+
+/// Off the ground this long (seconds) is a fall, not a step down.
+const WALK_AIRBORNE: f32 = 0.3;
+
+/// What has happened to the player's body while walked: hits and time off the ground.
+#[derive(Default)]
+struct WalkWatch {
+    hits: u32,
+    airborne: f32,
+}
+
+impl WalkWatch {
+    /// Whether the walk under way is over: a new hit, or a fall. `hits` is the running count.
+    fn ends(&mut self, walking: bool, hits: u32, grounded: bool, dt: f32) -> bool {
+        let hit = walking && hits != self.hits;
+        self.hits = hits;
+        self.airborne = if grounded || !walking { 0.0 } else { self.airborne + dt };
+        hit || self.airborne > WALK_AIRBORNE
+    }
+}
+
+fn drive_walk(
+    time: Res<Time>,
+    bridge: Option<Res<Phase4aBridge>>,
+    frame: Option<Res<MotionFrame>>,
+    (phys, hits): (Option<Res<PhysState>>, Option<Res<crate::combat::HitFeedback>>),
+    player: Option<ResMut<Player>>,
+    mut watch: Local<WalkWatch>,
+    mut walk: ResMut<ModWalk>,
+) {
+    let (Some(bridge), Some(mut player)) = (bridge, player) else {
+        *walk = ModWalk::default();
+        return;
+    };
+    // A step nothing took (a menu, a seat, a driven view, the player's own keys) ends the walk.
+    let refused = walk.step.is_some() && !walk.used;
+    let stunned = frame.is_some_and(|f| f.stunned.contains(&PLAYER));
+    let grounded = phys.as_ref().and_then(|p| p.player.as_ref()).is_none_or(|c| c.grounded);
+    let hits = hits.map_or(0, |f| f.player_hits_counted);
+    let thrown = watch.ends(walk.step.is_some(), hits, grounded, time.delta_secs());
+    let step = bridge.walk_step(time.delta_secs(), player.feet, player.heading, refused || stunned || thrown);
+    if let Some(heading) = step.and_then(|s| s.heading) {
+        player.heading = heading;
+    }
+    *walk = ModWalk { step, used: false };
+}
+
 /// Whether a code mod holds a pose claim on the player: the mod poses the body,
 /// so the engine's own lean into starts, stops and turns stands aside
 /// (`nvforever::player_body`), and the settings page shows that row as set by a
@@ -1771,6 +2087,8 @@ pub fn install(app: &mut App) {
     .init_resource::<RootMotionOverride>()
     .init_resource::<PlayerPosedByMod>()
     .add_systems(Update, publish_posed.before(crate::PlaySet::Input))
+    .init_resource::<ModWalk>()
+    .add_systems(Update, drive_walk.before(crate::PlaySet::Input))
     .add_systems(
         Update,
         (motion_prepare, hold_stunned)
@@ -1878,6 +2196,250 @@ mod tests {
             released: Vec::new(),
         })]);
         assert!(!bridge.has_claims());
+    }
+
+    fn walker(bridge: &Phase4aBridge, id: &str, token: u64, actor: u32) -> (OwnerScope, HandleToken) {
+        let (who, token) = (owner(id), HandleToken::new(token).unwrap());
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: who.clone(),
+            command: Phase4aCommand::ClaimMovement { token, actor, mode: RootMotionMode::EngineVelocity },
+        }]);
+        (who, token)
+    }
+
+    fn tell(bridge: &Phase4aBridge, claim: &(OwnerScope, HandleToken), command: Phase4aCommand) {
+        bridge.apply_actions(&[Phase4aAction::Command { owner: claim.0.clone(), command }]);
+    }
+
+    fn go(bridge: &Phase4aBridge, claim: &(OwnerScope, HandleToken), x: f32, y: f32, heading: Option<f32>) {
+        tell(bridge, claim, Phase4aCommand::WalkTo { token: claim.1, x, y, heading });
+    }
+
+    #[test]
+    fn walk_to_unused_changes_nothing() {
+        let bridge = Phase4aBridge::new();
+        // No claim, a claim alone, and a walk under another actor's claim: nothing moves.
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        walker(&bridge, "mod-a", 1, PLAYER);
+        let npc = walker(&bridge, "mod-b", 2, 0x801);
+        go(&bridge, &npc, 100.0, 0.0, None);
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        assert_eq!(bridge.walk_state(&npc.0, npc.1), WalkState::Idle);
+        let mine = MoveIntent { forward: 1.0, right: -1.0, jump: true, ..Default::default() };
+        for before in [mine, MoveIntent::default()] {
+            let (mut walk, mut intent) = (ModWalk::default(), before);
+            walk.apply(&mut intent);
+            assert_eq!((intent, walk), (before, ModWalk::default()));
+        }
+    }
+
+    #[test]
+    fn walk_to_arrives_and_turns_to_the_facing() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // East of a player facing north: the keys say right.
+        go(&bridge, &claim, 100.0, 0.0, Some(1.0));
+        let step = bridge.walk_step(0.1, [0.0; 3], 0.0, false).unwrap();
+        assert!(step.forward.abs() < 1e-5 && (step.right - 1.0).abs() < 1e-5 && step.heading.is_none());
+        let (mut walk, mut intent) = (ModWalk { step: Some(step), used: false }, MoveIntent::default());
+        walk.apply(&mut intent);
+        assert!(walk.used && intent.walk && intent.right == step.right);
+        // At the spot it turns on the spot, then says it has arrived.
+        let mut heading = 0.0;
+        for _ in 0..10 {
+            if let Some(s) = bridge.walk_step(0.05, [98.0, 0.0, 0.0], heading, false) {
+                assert_eq!((s.forward, s.right), (0.0, 0.0));
+                heading = s.heading.unwrap();
+            }
+        }
+        assert!((heading - 1.0).abs() < 1e-5);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
+    }
+
+    #[test]
+    fn walk_to_without_a_heading_runs_there_facing_the_way() {
+        use std::f32::consts::FRAC_PI_2;
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // East of a player facing north: it comes round first, at a walk, then runs.
+        go(&bridge, &claim, 600.0, 0.0, None);
+        let first = bridge.walk_step(0.016, [0.0; 3], 0.0, false).unwrap();
+        assert!(!first.run && (first.heading.unwrap() - WALK_ROUND * 0.016).abs() < 1e-5);
+        let step = bridge.walk_step(0.016, [10.0, 0.0, 0.0], FRAC_PI_2, false).unwrap();
+        assert!(step.run && step.scale == 1.0 && (step.forward - 1.0).abs() < 1e-5 && step.right.abs() < 1e-5);
+        // The player's own choice to walk stays.
+        for walks in [false, true] {
+            let (mut walk, mut intent) = (ModWalk { step: Some(step), used: false }, MoveIntent { walk: walks, ..Default::default() });
+            walk.apply(&mut intent);
+            assert!(walk.used && intent.walk == walks && intent.forward == step.forward);
+        }
+        assert_eq!(bridge.walk_step(0.016, [598.0, 0.0, 0.0], FRAC_PI_2, false), None);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Arrived);
+    }
+
+    #[test]
+    fn walk_to_comes_round_to_the_facing_on_the_way_in() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        // 40 units short of a spot to the north, to end facing east.
+        go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::FRAC_PI_2));
+        let step = bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap();
+        let heading = step.heading.unwrap();
+        // A quarter turn spread over the 32 units left, at the reckoned pace.
+        assert!((heading - 0.05 * std::f32::consts::FRAC_PI_2 / (32.0 / WALK_PACE)).abs() < 1e-5);
+        // The keys still point at the spot from the new heading.
+        let (s, c) = heading.sin_cos();
+        let (x, y) = (step.forward * s + step.right * c, step.forward * c - step.right * s);
+        assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5);
+        // A facing that is nearly behind waits for the spot.
+        go(&bridge, &claim, 0.0, 100.0, Some(std::f32::consts::PI));
+        assert!(bridge.walk_step(0.05, [0.0, 60.0, 0.0], 0.0, false).unwrap().heading.is_none());
+    }
+
+    /// Walks from `from` units south of the spot, facing it, with `face` to end on and the
+    /// player stopped `short` of it by something in the way: the end state, the heading, what
+    /// was turned with no key held, and the longest push that got nowhere (seconds).
+    fn walked(from: f32, face: f32, short: f32, dt: f32) -> (WalkState, f32, f32, f32) {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, from, Some(face));
+        let (mut feet, mut heading, mut spot_turn, mut pushed, mut longest) = ([0.0f32; 3], 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..2000 {
+            let Some(step) = bridge.walk_step(dt, feet, heading, false) else { break };
+            let now = step.heading.unwrap_or(heading);
+            if step.forward == 0.0 && step.right == 0.0 {
+                let turned = (now - heading + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                spot_turn += turned.abs();
+            } else {
+                let (s, c) = now.sin_cos();
+                let gone = 86.8 * step.scale * dt;
+                let y = (feet[1] + gone * (step.forward * c - step.right * s)).min(from - short);
+                pushed = if y - feet[1] < gone * 0.1 { pushed + dt } else { 0.0 };
+                longest = longest.max(pushed);
+                feet = [feet[0] + gone * (step.forward * s + step.right * c), y, 0.0];
+            }
+            heading = now;
+        }
+        (bridge.walk_state(&claim.0, claim.1), heading, spot_turn, longest)
+    }
+
+    #[test]
+    fn walk_to_never_turns_on_a_held_stride() {
+        use std::f32::consts::{PI, TAU};
+        for dt in [0.007, 0.016, 0.033] {
+            for from in [20.0, 60.0, 200.0] {
+                for degrees in [0.0f32, 90.0, 135.0, 180.0] {
+                    let face = degrees.to_radians();
+                    let (state, heading, spot_turn, _) = walked(from, face, 0.0, dt);
+                    let case = format!("from {from}, {degrees} degrees, {dt} s: turned {spot_turn} at the spot");
+                    assert_eq!(state, WalkState::Arrived, "{case}");
+                    assert!(((face - heading + PI).rem_euclid(TAU) - PI).abs() < 0.03, "{case}");
+                    // Either done on the way in, or a turn from facing away, long enough for the
+                    // game's turn-in-place clip to step through it.
+                    assert!(spot_turn < 0.15 || (degrees > 126.0 && spot_turn > 2.2), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walk_to_stops_pushing_when_held_just_short() {
+        for dt in [0.007, 0.016, 0.033] {
+            for from in [40.0, 60.0, 200.0] {
+                // A horse's body holds the player 18 units off the stirrup.
+                let (state, heading, _, pushed) = walked(from, 0.5, 18.0, dt);
+                assert_eq!(state, WalkState::Blocked, "from {from}, {dt} s");
+                assert!((heading - 0.5).abs() < 0.03, "from {from}, {dt} s: heading {heading}");
+                assert!(pushed <= WALK_HELD + 2.0 * dt, "from {from}, {dt} s: pushed {pushed} s");
+            }
+        }
+    }
+
+    #[test]
+    fn walk_to_lets_go_when_the_controls_are_taken_back() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        let step = bridge.walk_step(0.016, [0.0; 3], 0.0, false);
+        // The player's own key or Jump: the step is not taken.
+        for mine in [MoveIntent { forward: -1.0, ..Default::default() }, MoveIntent { jump: true, ..Default::default() }] {
+            let (mut walk, mut intent) = (ModWalk { step, used: false }, mine);
+            walk.apply(&mut intent);
+            assert_eq!((intent, walk.used), (mine, false));
+        }
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, true), None);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::LetGo);
+        // It stays let go, and another walk takes over the one under way.
+        assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        let other = walker(&bridge, "mod-b", 2, PLAYER);
+        go(&bridge, &other, 0.0, -200.0, None);
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::LetGo);
+        assert_eq!(bridge.walk_state(&other.0, other.1), WalkState::Walking);
+    }
+
+    #[test]
+    fn walk_to_ends_on_a_hit_or_a_fall() {
+        let mut watch = WalkWatch::default();
+        // Hits from before the walk don't count; a new one during it does.
+        assert!(!watch.ends(false, 3, true, 0.1));
+        assert!(!watch.ends(true, 3, true, 0.1));
+        assert!(watch.ends(true, 4, true, 0.1));
+        // A step down is not a fall; staying off the ground is.
+        assert!(!watch.ends(true, 4, false, 0.2));
+        assert!(!watch.ends(true, 4, true, 0.1));
+        assert!(!watch.ends(true, 4, false, 0.2));
+        assert!(watch.ends(true, 4, false, 0.2));
+        assert!(!watch.ends(false, 4, false, 1.0));
+    }
+
+    #[test]
+    fn walk_to_goes_with_its_claim() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        for end in [0, 1, 2, 3] {
+            walker(&bridge, "mod-a", 1, PLAYER);
+            go(&bridge, &claim, 0.0, 200.0, None);
+            assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Walking);
+            match end {
+                0 => tell(&bridge, &claim, Phase4aCommand::StopWalk { token: claim.1 }),
+                1 => tell(&bridge, &claim, Phase4aCommand::ReleaseMovement { token: claim.1 }),
+                2 => bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::HandlesReleased {
+                    owner: claim.0.clone(),
+                    released: vec![(claim.1, OwnedResource::new(HandleKind::MovementClaim, u64::from(PLAYER)))],
+                })]),
+                _ => bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::OwnerRetired {
+                    owner: claim.0.clone(),
+                    reason: fnv_codemod::RetireReason::Unload,
+                    targets: Vec::new(),
+                    released: Vec::new(),
+                })]),
+            }
+            assert_eq!(bridge.walk_step(0.016, [0.0; 3], 0.0, false), None, "end {end}");
+            assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Idle, "end {end}");
+        }
+    }
+
+    #[test]
+    fn walk_to_gives_up_when_blocked_or_too_long() {
+        let bridge = Phase4aBridge::new();
+        let claim = walker(&bridge, "mod-a", 1, PLAYER);
+        go(&bridge, &claim, 0.0, 200.0, None);
+        // Against a wall: no nearer. Asking again for the same spot does not start over.
+        for _ in 0..12 {
+            go(&bridge, &claim, 0.0, 201.0, None);
+            bridge.walk_step(0.1, [0.0; 3], 0.0, false);
+            if bridge.walk_state(&claim.0, claim.1) == WalkState::Blocked {
+                break;
+            }
+        }
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Blocked);
+        // Creeping on forever is ended too.
+        go(&bridge, &claim, 0.0, 10_000.0, None);
+        for i in 0..210 {
+            bridge.walk_step(0.05, [0.0, 2.0 * i as f32, 0.0], 0.0, false);
+        }
+        assert_eq!(bridge.walk_state(&claim.0, claim.1), WalkState::Blocked);
     }
 
     #[test]
@@ -2010,6 +2572,9 @@ mod tests {
         let bridge = Phase4aBridge::default();
         assert_eq!(bridge.motion_load("m"), None);
         bridge.set_motion_load("m", frame.load("m"));
+        assert_eq!(bridge.draw_clock(), None, "no frame yet");
+        bridge.set_draw_clock(12.25);
+        assert_eq!(bridge.draw_clock(), Some(12.25));
         assert_eq!(bridge.motion_load("m"), Some(0.75));
         assert_eq!(bridge.motion_load("other"), None);
     }
@@ -2375,9 +2940,11 @@ mod tests {
     }
 
     #[test]
-    fn rig_commands_of_suspended_actors_are_dropped() {
+    fn rig_commands_are_kept_through_an_idle_but_not_for_a_body_the_engine_has() {
         let mut frame = MotionFrame::default();
-        frame.suspended.insert(2);
+        // 1 cowers (the engine's idle has its pose); 2 is in a conversation.
+        frame.suspended.extend([1, 2]);
+        frame.rig_owned.insert(2, RigRefusal::Talking);
         let impulse = |actor| RigCommand::Impulse {
             actor,
             body: 0,
@@ -2386,6 +2953,25 @@ mod tests {
         };
         frame.take_rig("m", vec![impulse(1), impulse(2)]);
         assert_eq!(frame.rig, vec![("m".to_owned(), impulse(1))]);
+    }
+
+    #[test]
+    fn a_rig_command_the_engine_cannot_take_is_refused_with_its_reason() {
+        assert_eq!(rig_owner(suspension_flags(false, false, false)), None);
+        assert_eq!(rig_owner(suspension_flags(true, false, false)), Some(RigRefusal::Dead));
+        assert_eq!(rig_owner(suspension_flags(false, true, false)), Some(RigRefusal::OutCold));
+        assert_eq!(rig_owner(suspension_flags(false, false, true)), Some(RigRefusal::Talking));
+        let bridge = Phase4aBridge::default();
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::NotBuilt));
+        bridge.set_rig_layout(7, Some(RigInfo::default()));
+        assert_eq!(bridge.rig_refusal(7), None);
+        bridge.set_rig_owned(HashMap::from([(7, RigRefusal::Talking)]));
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::Talking));
+        bridge.set_rig_owned(HashMap::new());
+        assert_eq!(bridge.rig_refusal(7), None, "the talk is over");
+        bridge.set_rig_owned(HashMap::from([(7, RigRefusal::Talking)]));
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::Talking), "an error every time");
+        assert_eq!(bridge.lock().rig_refused.len(), 2, "each reason logged once");
     }
 
     #[test]

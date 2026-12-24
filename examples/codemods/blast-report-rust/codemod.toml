@@ -1,0 +1,10 @@
+id = "blast-report-rust"
+name = "Blast Report (Rust)"
+version = "0.1.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Logs every explosion, from a compiled Rust mod."
+permissions = ["events"]
+function-prefix = "BlastReport_"

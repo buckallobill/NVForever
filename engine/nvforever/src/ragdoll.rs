@@ -143,10 +143,31 @@ pub const DROP_GAP: f32 = 100.0;
 pub const LIFTED_TIME: f32 = 1.0;
 pub const LIFTED_SPEED: f32 = 1200.0;
 pub const LIFTED_SPIN: f32 = 20.0;
+/// A launched body whose bones are on average farther than this from its launch pivot
+/// (game units, 2 m) holds a pose from somewhere else: it is moved there.
+const STALE_POSE: f32 = 140.0;
+
+/// Minimum surface clearance (metres) when pushing a freshly crashed ragdoll out of
+/// its bike's collision shapes before the first physics step [design].
+pub const CRASH_CLEAR_MARGIN: f32 = 0.02;
+
+/// How a body leaves a vehicle's seat (`vehicle_passengers::throws`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Thrown {
+    /// The vehicle's physics id: the ragdoll starts clear of it, moved along `out`.
+    pub vehicle: u32,
+    pub out: [f32; 3],
+    /// World axis times radians a second.
+    pub spin: [f32; 3],
+    /// Seconds it still waits for its ragdoll.
+    pub left: f32,
+}
 
 /// The ragdoll data of skeletons, where corpses rest, and counts for the exit report.
 #[derive(Resource, Default)]
 pub struct Ragdolls {
+    /// Bodies about to be thrown out of a vehicle, by reference.
+    pub(crate) thrown: HashMap<u32, Thrown>,
     /// By skeleton path; `None` for a skeleton without a usable ragdoll.
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     /// Ragdoll Templates by path under `meshes\`; `None` for a path the data lacks.
@@ -358,7 +379,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -403,6 +424,12 @@ pub struct Corpse {
     /// The velocity its bodies start with (game units a second, game space): a knockdown's
     /// shove (`knockouts.rs`); used once.
     pub velocity: [f32; 3],
+    /// Optional rigid-body launch `(pivot, angvel)` (game units, rad/s) applied on top of
+    /// [`Self::velocity`] via `PhysWorld::set_ragdoll_rigid_velocity`; used once.
+    pub rigid: Option<([f32; 3], [f32; 3])>,
+    /// Optional reference `(form_id, push_dir)` (game space) to push overlapping ragdoll
+    /// bodies clear of before the first physics step (bike crash); used once.
+    pub clear_ref: Option<(u32, [f32; 3])>,
     /// The bones hold the pose the ragdoll went to sleep in.
     settled: bool,
     lifts: u8,
@@ -671,12 +698,20 @@ fn start(
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),
         };
+        let Some(mut nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        // A thrown body starts where it was thrown from, whatever pose its bones held: before
+        // the ground there is asked for, as the place the pose was left may be unloaded.
+        if let Some((pivot, _)) = c.rigid {
+            if let Some(off) = onto_pivot(&mut nodes, pivot) {
+                warn!("ragdoll: actor {:08X}: its pose was {off:.0} units from where it was thrown: moved there", rig.reference);
+            }
+        }
+        let raw_z0 = nodes[0].translation[2];
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
         let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
-        let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
-        let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        let nodes: Vec<Iso> = nodes.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect();
         if !phys.ready_at(nodes[0].translation) {
             // No physics under it yet: a fresh corpse left to its ragdoll is laid down
             // until it loads, not held standing (#9144); it is built from that pose then.
@@ -713,6 +748,7 @@ fn start(
         }
         let (nodes, dropped) = if falling { set_down(&mut phys, rig.reference, nodes) } else { (nodes, false) };
         let (nodes, lifted) = out_of_terrain(&mut phys, rig.reference, &c, nodes, stored.is_some() && !dropped);
+        let z_shift = nodes[0].translation[2] - raw_z0;
         let parts = body_parts(rig, &c, limbs);
         // A saved pose lifted out of the ground starts awake, to come down onto it: held at
         // rest it would hover where it was lifted to. So does a designer's pose on a
@@ -724,6 +760,10 @@ fn start(
             info!("ragdoll: actor {:08X} starts awake from the pose its reference stores, to settle: a skeleton the stored poses' reading was not checked on", rig.reference);
         }
         let velocity = std::mem::take(&mut c.velocity);
+        let thrown = ragdolls.thrown.remove(&rig.reference);
+        let hips = [nodes[0].translation[0], nodes[0].translation[1], nodes[0].translation[2] - z_shift];
+        let rigid = c.rigid.take().or(thrown.map(|t| (hips, t.spin)));
+        let clear_ref = c.clear_ref.take().or(thrown.map(|t| (t.vehicle, t.out)));
         let start = RagdollStart { form_id: rig.reference, ragdoll: &c.data, scale, nodes: &nodes, velocity, parts: &parts, asleep };
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
@@ -755,6 +795,25 @@ fn start(
             }
             continue;
         }
+        let push_delta = if !asleep {
+            clear_ref.and_then(|(ref_id, dir)| {
+                phys.world.push_ragdoll_out_of_ref(rig.reference, ref_id, dir, CRASH_CLEAR_MARGIN)
+            })
+        } else {
+            None
+        };
+        if let Some((mut pivot, angvel)) = rigid.filter(|_| !asleep) {
+            pivot[2] += z_shift;
+            if let Some(delta) = push_delta {
+                for i in 0..3 {
+                    pivot[i] += delta[i];
+                }
+            }
+            phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
+        } else if !asleep && rig.reference == 0x14 {
+            // The player pushed or blown off their feet turns over as they go.
+            phys.world.tumble_ragdoll(rig.reference, velocity);
+        }
         c.live = true;
         c.place = Some((phys.space, phys.worldspace));
         // Its sinking is logged again for this start (`note_sinking`).
@@ -771,7 +830,8 @@ fn start(
         c.settle = None;
         c.hits = 0;
         c.settle_contacts = None;
-        c.capped = if lifted || dropped || c.lifts > 0 { LIFTED_TIME } else { 0.0 };
+        let launched = velocity != [0.0; 3] || rigid.is_some();
+        c.capped = if !launched && (lifted || dropped || c.lifts > 0) { LIFTED_TIME } else { 0.0 };
         ragdolls.falling.remove(&rig.reference);
         if let Some(m) = ragdolls.calm.get_mut(&rig.reference) {
             m.wake_breakers.clear();
@@ -835,6 +895,26 @@ fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying
 /// foundation on it: `PhysState::surface_over`), moved straight down until that bone is
 /// [`LIFT_ABOVE`] over it. Outdoors only (no terrain indoors). Returns the pose and
 /// whether it moved.
+/// Move a pose whose bones are on average more than [`STALE_POSE`] from `pivot` onto it,
+/// whole. Returns how far off it was.
+fn onto_pivot(nodes: &mut [Iso], pivot: [f32; 3]) -> Option<f32> {
+    let count = nodes.len().max(1) as f32;
+    let middle = nodes
+        .iter()
+        .map(|n| Vec3::from(n.translation))
+        .sum::<Vec3>()
+        / count;
+    let by = Vec3::from(pivot) - middle;
+    let off = by.length();
+    if nodes.is_empty() || !off.is_finite() || off <= STALE_POSE {
+        return None;
+    }
+    for n in nodes {
+        n.translation = (Vec3::from(n.translation) + by).to_array();
+    }
+    Some(off)
+}
+
 fn set_down(phys: &mut PhysState, id: u32, nodes: Vec<Iso>) -> (Vec<Iso>, bool) {
     let Some(first) = nodes.first().map(|n| n.translation) else { return (nodes, false) };
     let Some(t) = phys.terrain_z(first[0], first[1]) else { return (nodes, false) };
@@ -885,6 +965,21 @@ fn out_of_terrain(phys: &mut PhysState, id: u32, c: &Corpse, nodes: Vec<Iso>, st
     let name = c.data.bodies.get(i).and_then(|b| b.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
     info!("ragdoll: actor {id:08X} starts with bone {name} {:.0} under {under}: lifted {:.0} units onto {}", lift.under, lift.up, lift.onto);
     (nodes.into_iter().map(|mut n| { n.translation[2] += lift.up; n }).collect(), true)
+}
+
+/// Where the player's ragdoll lies at rest, bone by bone: its height over the terrain at its own x, y, what the
+/// world has under it and what its body touches, so a leg held off the ground can be told from one lying on something.
+fn note_rest_pose(phys: &mut PhysState, id: u32, c: &Corpse, nodes: &[Option<BodyState>]) {
+    use nvf_play::phys::sinking::{GROUND_RAY_DOWN, GROUND_RAY_UP};
+    for (i, b) in nodes.iter().enumerate() {
+        let Some(b) = b else { continue };
+        let name = c.data.bodies.get(i).and_then(|d| d.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
+        let p = b.translation;
+        let over = phys.terrain_z(p[0], p[1]).map_or_else(|| "-".to_string(), |z| format!("{:.0}", p[2] - z));
+        let under = phys.ground_hits([p[0], p[1], p[2] + GROUND_RAY_UP], GROUND_RAY_DOWN, None);
+        let touches = phys.world.ragdoll_contacts(id, Some(i)).summary();
+        info!("ragdoll: actor {id:08X} rests: {name} at ({:.0}, {:.0}, {:.0}), {over} over the terrain; under it: {under}; touches: {touches}", p[0], p[1], p[2]);
+    }
 }
 
 /// Log, once, a moving corpse's bone sunk under the terrain at its own x, y
@@ -1214,6 +1309,9 @@ pub(crate) fn pose(
             ragdolls.rested += 1;
             ragdolls.rest.insert(id, rest());
             ragdolls.falling.remove(&id);
+            if id == FormId::PLAYER_REF.0 {
+                note_rest_pose(&mut phys, id, &c, &nodes);
+            }
             // How high its trunk lies over its lowest bone: a corpse lying down is low, one
             // set at rest standing (#1049) about a body's height.
             let trunk = phys.world.ragdoll_center(id).unwrap_or(first);
@@ -1307,6 +1405,12 @@ fn probe(phys: &PhysState, ragdolls: &mut Ragdolls, c: &Corpse, id: u32, how: &'
 /// transform under its parent.
 pub(crate) fn write_bones(rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState>], globals: &Query<&GlobalTransform>, transforms: &mut Query<&mut Transform>) {
     let Ok(root) = globals.get(rig.nodes[0]).map(|g| g.affine()) else { return };
+    write_bones_under(root, rig, c, bodies, transforms);
+}
+
+/// [`write_bones`] under a skeleton's root that stands at `root` in the world. A living actor's
+/// root turns and moves in the frame its bones are written; the propagated one is a frame old.
+pub(crate) fn write_bones_under(root: Affine3A, rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState>], transforms: &mut Query<&mut Transform>) {
     let scale = root.matrix3.x_axis.length();
     let n = rig.nodes.len().min(rig.skel.parents.len());
     let mut global: Vec<Affine3A> = Vec::with_capacity(n);
@@ -1388,7 +1492,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1471,7 +1575,7 @@ mod tests {
     }
 
     /// A clip of no tracks, one second long.
-    fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
+    pub(crate) fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
         Arc::new(nvf_assets::anim_play::BoundClip {
             clip: Arc::new(nvf_assets::anim_play::Clip {
                 name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
@@ -1485,13 +1589,13 @@ mod tests {
         })
     }
 
-    const KILLED: u32 = 0x2347;
+    pub(crate) const KILLED: u32 = 0x2347;
 
     /// An actor just killed running (`Dying` with no clip: its ragdoll is to take the pose;
     /// its root upright at the origin) on a loaded cell. Its ragdoll is one sphere on its
     /// pelvis: of radius -1 when `empty` (it converts to no body: a build of no bodies),
     /// else 8. `death`: its clips have a death pose; `refused`: the failing-build aid names it.
-    fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
+    pub(crate) fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
         use fnv_collide::ragdoll::RagdollBody;
         use fnv_collide::{CollisionObject, Motion, Shape};
         let mut world = World::new();
@@ -1536,9 +1640,38 @@ mod tests {
         (world, e)
     }
 
-    fn run_start(world: &mut World) {
+    pub(crate) fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
+    }
+
+    /// A bike crash (spin about a seat at the origin) with the body's bones at `bones_at`:
+    /// where its ragdoll starts and how fast.
+    fn thrown(bones_at: [f32; 3]) -> (Vec3, f32) {
+        let (mut world, e) = killed(false, false, false);
+        let pelvis = world.get::<ActorRig>(e).unwrap().nodes[1];
+        *world.get_mut::<GlobalTransform>(pelvis).unwrap() =
+            GlobalTransform::from_translation(space::to_bevy(bones_at));
+        let mut c = world.get_mut::<Corpse>(e).unwrap();
+        c.velocity = [0.0, -1931.0, 126.0];
+        c.rigid = Some(([0.0, 0.0, 70.0], [3.3, 0.0, 0.0]));
+        run_start(&mut world);
+        let phys = world.resource::<PhysState>();
+        let at = phys.world.ragdoll_center(KILLED).expect("built");
+        (Vec3::from(at), phys.world.ragdoll_speed(KILLED).unwrap().0)
+    }
+
+    #[test]
+    fn a_crash_after_a_long_ride_starts_at_the_bike_and_no_faster_than_the_throw() {
+        let throw = Vec3::new(0.0, -1931.0, 126.0).length();
+        // Seated on the bike: started there, with the spin's own speed.
+        let (at, speed) = thrown([0.0, 0.0, 90.0]);
+        assert!(at.distance(Vec3::new(0.0, 0.0, 90.0)) < 5.0, "{at}");
+        assert!(speed > throw - 100.0 && speed < throw + 100.0, "{speed}");
+        // The bones left where the player got on, 5 km back.
+        let (at, speed) = thrown([0.0, 350_000.0, 90.0]);
+        assert!(at.distance(Vec3::new(0.0, 0.0, 70.0)) < 5.0, "{at}");
+        assert!(speed < throw + 100.0, "{speed}");
     }
 
     /// Its root's up axis (game z: the actor's root is in game space) after `start`.

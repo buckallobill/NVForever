@@ -696,6 +696,11 @@ pub(crate) fn gameplay_call(g: &mut Game, name: &str, subject: Option<FormId>, a
     if name == "togglepipboy" {
         return crate::nvse_jg7::call(g, &RunCtx::default(), name, subject, args);
     }
+    // Puts the actor's weapon away; for the player it acts on this machine's own player, so a
+    // co-op guest's mod can call it too.
+    if name == "holsterweapon" {
+        return crate::nvse_hud::call(g, name, subject, args);
+    }
     crate::nvse_actor_queries::call(g, name, subject, args)
         .or_else(|| crate::nvse_faction_modifiers::call(g, name, args))
         .or_else(|| crate::nvse_refs::call(g, name, subject, args))

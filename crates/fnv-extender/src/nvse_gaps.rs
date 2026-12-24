@@ -1323,7 +1323,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getrespawn" => yes(subject.is_some_and(|r| g.respawns(r))),
         // On the reference, not its base [observed: gaps8, Doc 0 then 1 then 0, the base
         // 0].
-        "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_disabled.contains(&r))),
+        "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_off(r))),
         "setinteractiondisabled" => {
             if let Some(r) = subject {
                 if num(args, 0, 0.0) != 0.0 {

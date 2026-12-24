@@ -1954,6 +1954,142 @@ fn store_all_gives_a_teammate_what_fits() {
     assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
+/// An item, the most of it and its own line.
+type ItemRule<'a> = (u32, Option<u32>, Option<&'a str>);
+
+fn ruled(only: Option<&[ItemRule]>) -> ContainerRules {
+    use fnv_codemod::phase2c::ContainerItemRule;
+    ContainerRules {
+        only: only.map(|rows| rows.iter().map(|&(item, most, text)| ContainerItemRule { item, most, text: text.map(str::to_owned) }).collect()),
+        text: Some("Not in here.".into()),
+        ..Default::default()
+    }
+}
+
+/// A mod's container takes only what its rules name: the rest never leaves the player, with
+/// the mod's line in the menu until the next command.
+#[test]
+fn a_mods_container_refuses_what_its_rules_do_not_name() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.equip(PLAYER, FormId(PISTOL)).unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let before = w.inspect_inventory(PLAYER).unwrap().clone();
+    m.container_rules = Some(Arc::new(ruled(Some(&[(AID, Some(1), Some("One is enough.")), (CAPS, None, None), (VEST, Some(0), None)]))));
+    // Worn and refused: it stays in the hand as it is.
+    select(&mut m, Side::Player, "Pistol");
+    for cmd in [Command::One, Command::OneSingle, Command::Stack] {
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed, "{cmd:?}");
+        assert_eq!(m.refusal.as_deref(), Some("Not in here."));
+        assert_eq!(super::super::note(&m).as_deref(), Some("Not in here."));
+        assert_eq!(*w.inspect_inventory(PLAYER).unwrap(), before);
+    }
+    assert!(m.selected_row(Side::Player).unwrap().equipped);
+    // The pointer over a row keeps the line, a command takes it away.
+    m.apply(&mut w, Command::Hover(Side::Player, 0));
+    assert!(m.refusal.is_some());
+    m.apply(&mut w, Command::Down);
+    assert_eq!(m.refusal, None);
+    // Ten rounds would ask how many; refused, there is nothing to ask.
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!(m.quantity, None);
+    // One of two goes in, the next is one too many, with the item's own line.
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed && a.refused);
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)), (1, 1));
+    assert_eq!(m.refusal.as_deref(), Some("One is enough."));
+    select(&mut m, Side::Player, "Aid");
+    assert!(!m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, 0x14, AID), 1);
+    // Named with no room: the line of the rules when it has none of its own.
+    w.add_item(PLAYER, FormId(VEST), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    select(&mut m, Side::Player, "Leather Vest");
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.refusal.as_deref(), Some("Not in here."));
+    // Any number of caps.
+    select(&mut m, Side::Player, "Bottle Cap");
+    assert!(m.apply(&mut w, Command::Stack).changed);
+    assert_eq!((count(&mut w, BOX_REF, CAPS), m.refusal.as_deref()), (205, None));
+    // Taking out is never refused, what the rules do not name included.
+    select(&mut m, Side::Container, "Varmint Rifle");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, 0x14, RIFLE), 1);
+    // The newest rules count with the menu open; without rules everything goes in again.
+    m.container_rules = Some(Arc::new(ruled(Some(&[(RIFLE, Some(1), None)]))));
+    select(&mut m, Side::Player, "Varmint Rifle");
+    assert!(m.apply(&mut w, Command::One).changed);
+    m.container_rules = None;
+    select(&mut m, Side::Player, "Pistol");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, BOX_REF, PISTOL), 1);
+}
+
+/// "How many?" stops at what the rules let in.
+#[test]
+fn a_mods_container_is_asked_for_no_more_than_goes_in() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(Arc::new(ruled(Some(&[(BULLETS, Some(4), None)]))));
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| (q.max, q.amount)), Some((4, 4)));
+    m.apply(&mut w, Command::Amount(3));
+    assert!(m.apply(&mut w, Command::AmountOk).changed);
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 3);
+    // Room for one more: it goes in unasked, and then none does.
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!((m.quantity, count(&mut w, BOX_REF, BULLETS)), (None, 4));
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!((m.quantity, count(&mut w, BOX_REF, BULLETS)), (None, 4));
+    // Rules that changed while it asks are met at Ok.
+    m.container_rules = Some(Arc::new(ruled(Some(&[(BULLETS, None, None)]))));
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| q.max), Some(6));
+    m.container_rules = Some(Arc::new(ruled(Some(&[]))));
+    assert!(m.apply(&mut w, Command::AmountOk).refused);
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+}
+
+/// Store All leaves what the rules keep out and says the line once; quest items and weight
+/// have lines of their own, with or without a list of items.
+#[test]
+fn a_mods_container_refuses_by_quest_and_weight_and_in_store_all() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(Arc::new(ruled(Some(&[(CAPS, None, None), (AID, Some(1), None)]))));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!((count(&mut w, BOX_REF, CAPS), count(&mut w, BOX_REF, AID)), (205, 1));
+    assert_eq!((count(&mut w, 0x14, PISTOL), count(&mut w, 0x14, BULLETS), count(&mut w, 0x14, AID)), (1, 10, 1));
+    assert_eq!(m.refusal.as_deref(), Some("Not in here."));
+
+    // The box holds 260.5: 263 leaves room for the aid (0.5) and not for the pistol (3).
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    m.container_rules = Some(Arc::new(ContainerRules {
+        quest_text: Some("A quest needs that.".into()),
+        max_weight: Some(263.0),
+        weight_text: Some("Too heavy.".into()),
+        ..Default::default()
+    }));
+    for (name, line) in [("Pistol", Some("Too heavy.")), ("Platinum Chip", Some("A quest needs that.")), ("Aid", None)] {
+        select(&mut m, Side::Player, name);
+        let a = m.apply(&mut w, Command::One);
+        assert_eq!((a.changed, m.refusal.as_deref()), (line.is_none(), line), "{name}");
+    }
+    // A quest item goes in as anywhere when the rules say nothing of them.
+    m.container_rules = Some(Arc::new(ruled(None)));
+    select(&mut m, Side::Player, "Platinum Chip");
+    assert!(m.apply(&mut w, Command::One).changed);
+}
 
 #[test]
 fn switching_cancels_quantity_meter_drag_and_preserves_the_mouse_release() {

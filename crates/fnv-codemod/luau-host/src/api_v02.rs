@@ -6,10 +6,11 @@
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
 use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, Vec3};
+use nvforever_codemod::v03::pad_input;
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, physics_movement, quests_world, rpg_economy,
-    spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+    objects, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
     ActivatorTarget, AmmoDef, ArmorDef, AxisKind, BeamAnchor, BeamSpec, BlendMode,
     CameraLayerPatch, ConsumableDef, DamageDecision, DamageKind, DecalSpec, DialogueCheck,
     DialogueChoice, DialogueChoiceEvent, DialogueResponse, DialogueTarget, EncounterSpawnerSpec,
@@ -27,6 +28,15 @@ use nvforever_codemod::v02::{
 struct Handle(OwnedHandle);
 
 impl UserData for Handle {}
+
+#[path = "attachments.rs"]
+mod seat_api;
+#[path = "rig_collision.rs"]
+mod rig_collision;
+#[path = "surface.rs"]
+pub(crate) mod surface;
+#[path = "movement.rs"]
+mod movement_api;
 
 fn code(code: ErrorCode) -> &'static str {
     match code {
@@ -60,6 +70,24 @@ pub(crate) fn handle(value: &Value) -> Result<OwnedHandle> {
             .map(|h| h.0)
             .map_err(|_| Error::runtime("expected a mod_scope handle")),
         _ => Err(Error::runtime("expected a mod_scope handle")),
+    }
+}
+
+fn object_handle(value: &Value) -> Result<objects::ObjectHandle> {
+    if let Ok(h) = handle(value) {
+        return Ok(objects::ObjectHandle::Owned(h));
+    }
+    let rig = crate::api_v03::extract_anim_ik_handle(value)?;
+    if rig.kind != nvforever_codemod::v03::anim_ik::AnimIkHandleKind::SkinnedRig {
+        return Err(Error::runtime("expected an owned object or skinned rig"));
+    }
+    Ok(objects::ObjectHandle::SkinnedRig(rig.token))
+}
+
+fn object_userdata(lua: &Lua, h: objects::ObjectHandle) -> Result<AnyUserData> {
+    match h {
+        objects::ObjectHandle::Owned(h) => lua.create_userdata(Handle(h)),
+        objects::ObjectHandle::SkinnedRig(token) => crate::api_v03::rig_userdata(lua, token),
     }
 }
 
@@ -119,7 +147,9 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 pub(crate) fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => Ok(Some(n)),
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
+            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -501,7 +531,12 @@ pub fn install(lua: &Lua) -> Result<()> {
     install_quests_world(lua)?;
     install_rpg_economy(lua)?;
     install_status_effects(lua)?;
+    seat_api::install(lua)?;
+    rig_collision::install(lua)?;
     install_vehicles(lua)?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        movement_api::install(lua)?;
+    }
     Ok(())
 }
 
@@ -516,9 +551,17 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "release_handle",
-        lua.create_function(|lua, value: Value| match mod_scope::release_handle(handle(&value)?) {
-            Ok(()) => multi_ok_unit(),
-            Err(error) => multi_err(lua, error),
+        lua.create_function(|lua, value: Value| {
+            let result = match seat_api::release(&value) {
+                Ok(result) => result,
+                Err(_) => nvforever_codemod::v03::anim_ik::destroy_skinned_rig(
+                    crate::api_v03::extract_anim_ik_handle(&value)?,
+                ),
+            };
+            match result {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
         })?,
     )?;
     lib.set(
@@ -541,7 +584,10 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     lib.set(
         "token",
         lua.create_function(|_, value: Value| {
-            let token = handle(&value)?.token;
+            let token = match object_handle(&value)? {
+                objects::ObjectHandle::Owned(h) => h.token,
+                objects::ObjectHandle::SkinnedRig(token) => token,
+            };
             if token > 9_007_199_254_740_991 {
                 return Err(Error::runtime(
                     "handle token exceeds the Luau exact integer range",
@@ -552,7 +598,10 @@ fn install_mod_scope(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "kind",
-        lua.create_function(|_, value: Value| Ok(handle(&value)?.kind.name()))?,
+        lua.create_function(|_, value: Value| Ok(match object_handle(&value)? {
+            objects::ObjectHandle::Owned(h) => h.kind.name(),
+            objects::ObjectHandle::SkinnedRig(_) => "skinned-rig",
+        }))?,
     )?;
     lua.globals().set("mod_scope", lib)?;
     Ok(())
@@ -695,6 +744,39 @@ fn install_vfx(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::dust;
+        lib.set("emit_dust", lua.create_function(|lua, t: Table| {
+            let spec = dust::DustSpec {
+                pos: parse_vec3_value(&t.get("pos")?, "pos")?,
+                vel: parse_vec3_value(&t.get("vel")?, "vel")?,
+                strength: t.get("strength")?,
+                color: parse_rgb_value(&t.get("color")?, "color")?,
+                size: t.get("size")?,
+                lifetime: t.get("lifetime")?,
+                facing_light: t.get::<Option<bool>>("facing_light")?.unwrap_or(false),
+            };
+            let (growth, wind, rise) = (opt_f32(&t, "growth")?, opt_f32(&t, "wind")?, opt_f32(&t, "rise")?);
+            let (drag, swirl, camera_fade) = (opt_f32(&t, "drag")?, opt_f32(&t, "swirl")?, opt_f32(&t, "camera_fade")?);
+            let sent = if [growth, wind, rise, drag, swirl, camera_fade].iter().any(Option::is_some) {
+                // What is left out keeps the plain puff's value.
+                dust::emit_puff(spec, dust::PuffMotion {
+                    growth: growth.unwrap_or(2.2),
+                    wind: wind.unwrap_or(0.24),
+                    rise: rise.unwrap_or(0.0),
+                    drag: drag.unwrap_or(2.3),
+                    swirl: swirl.unwrap_or(0.0),
+                    camera_fade: camera_fade.unwrap_or(0.0),
+                })
+            } else {
+                dust::emit_dust(spec)
+            };
+            match sent {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+    }
     lib.set(
         "burst_particles",
         lua.create_function(|lua, spec_tbl: Table| {
@@ -1130,7 +1212,7 @@ fn install_physics(lua: &Lua) -> Result<()> {
                     upward_lift.unwrap_or(0.0),
                     affect_actors.unwrap_or(false),
                 ) {
-                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as i32)])),
+                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as mlua::Integer)])),
                     Err(error) => multi_err(lua, error),
                 }
             },
@@ -1218,10 +1300,21 @@ fn install_input(lua: &Lua) -> Result<()> {
             Ok(input_camera::axis(kind))
         })?,
     )?;
+    lib.set("pad_active", lua.create_function(|_, ()| Ok(pad_input::pad_active()))?)?;
     lib.set(
         "consume_control",
         lua.create_function(|lua, name: LuaString| {
             match input_camera::consume_control(&text(&name)?) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    // `consume_control("gunfire")` under a name of its own: call it each frame.
+    lib.set(
+        "hold_fire",
+        lua.create_function(|lua, ()| {
+            match input_camera::consume_control("gunfire") {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1312,6 +1405,27 @@ fn install_anim(lua: &Lua) -> Result<()> {
 }
 
 fn install_spatial(lua: &Lua) -> Result<()> {
+    let world = lua.create_table()?;
+    world.set("find_refs", lua.create_function(|lua, t: Table| {
+        let bases = t.get::<Table>("base_ids")?.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
+        let center = parse_vec3_value(&t.get("center")?, "center")?;
+        let max = opt_u32(&t, "max")?.unwrap_or(64);
+        match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
+            Ok(rows) => {
+                let out = lua.create_table()?;
+                for row in rows {
+                    let hit = lua.create_table()?;
+                    hit.set("ref", row.reference)?;
+                    hit.set("base", row.base)?;
+                    hit.set("pos", vec3_table(lua, row.pos)?)?;
+                    out.push(hit)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("world", world)?;
     let lib = lua.create_table()?;
     lib.set(
         "actors_in_radius",
@@ -1422,9 +1536,18 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "subscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::subscribe(kind) {
+            let result = if k == "vehicle-hit" {
+                events_v02::set_vehicle_hit_subscription(true)
+            } else if k == "explosion" {
+                events_v02::subscribe_explosion(true)
+            } else if k == "vehicle-actor-hit" {
+                events_v02::subscribe_vehicle_actor_hit(true)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::subscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1434,9 +1557,18 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "unsubscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::unsubscribe(kind) {
+            let result = if k == "vehicle-hit" {
+                events_v02::set_vehicle_hit_subscription(false)
+            } else if k == "explosion" {
+                events_v02::subscribe_explosion(false)
+            } else if k == "vehicle-actor-hit" {
+                events_v02::subscribe_vehicle_actor_hit(false)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::unsubscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1444,6 +1576,54 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("events_v02", lib)?;
     Ok(())
+}
+
+pub fn vehicle_hit_args(lua: &Lua, i: events_v02::VehicleHitInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("vehicle", i.vehicle as f64)?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("normal", vec3_table(lua, i.normal)?)?;
+    data.set("damage", i.damage)?;
+    data.set("weapon", i.weapon)?;
+    data.set("projectile", i.projectile)?;
+    data.set("shooter", i.shooter)?;
+    data.set("kind", if i.hitscan { "hitscan" } else { "projectile" })?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("vehicle-hit")?),
+        Value::Table(data),
+    ]))
+}
+
+pub fn explosion_args(lua: &Lua, i: events_v02::ExplosionInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("radius", i.radius)?;
+    data.set("damage", i.damage)?;
+    data.set("force", i.force)?;
+    data.set("weapon", i.weapon)?;
+    data.set("explosion", i.explosion)?;
+    data.set("shooter", i.shooter)?;
+    // An id above 2^31 is lost as a table key; its string form is not.
+    data.set("shooter_key", i.shooter.to_string())?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("explosion")?),
+        Value::Table(data),
+    ]))
+}
+
+pub fn vehicle_actor_hit_args(lua: &Lua, i: events_v02::VehicleActorHitInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("vehicle", i.vehicle as f64)?;
+    data.set("actor", i.actor)?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("speed", i.speed)?;
+    data.set("energy", i.energy)?;
+    data.set("damage", i.damage)?;
+    data.set("outcome", i.outcome)?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("vehicle-actor-hit")?),
+        Value::Table(data),
+    ]))
 }
 
 pub fn event_v02_args(lua: &Lua, event: EventV02) -> Result<MultiValue> {
@@ -1960,6 +2140,40 @@ fn install_hud_overlay(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    lib.set(
+        "crosshair",
+        lua.create_function(|lua, ()| match nvforever_codemod::v04::crosshair::visible() {
+            Ok(visible) => {
+                let t = lua.create_table()?;
+                t.set("visible", visible)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    lib.set(
+        "color",
+        lua.create_function(|lua, ()| match nvforever_codemod::v04::crosshair::hud_color() {
+            Ok(c) => {
+                let t = lua.create_table()?;
+                t.set("r", c.r)?;
+                t.set("g", c.g)?;
+                t.set("b", c.b)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    // `consume_control("crosshair")` under a name of its own: call it each frame.
+    lib.set(
+        "hide_crosshair",
+        lua.create_function(|lua, ()| {
+            match input_camera::consume_control("crosshair") {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     lua.globals().set("hud_overlay", lib.clone())?;
     ensure_nvf_table(lua)?.set("hud_overlay", lib)?;
     Ok(())
@@ -2052,6 +2266,18 @@ pub fn invoke_pre_damage(lua: &Lua, event: PreDamageEvent) -> std::result::Resul
         .map_err(|e| e.to_string())?;
     ev.set("is_headshot", event.is_headshot)
         .map_err(|e| e.to_string())?;
+    if let Some(origins) = combat_pipeline::get_damage_origins() {
+        for (name, pos) in [
+            ("blast_center", origins.blast_center),
+            ("source_pos", origins.source_pos),
+            ("victim_pos", origins.victim_pos),
+        ] {
+            if let Some(p) = pos {
+                ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     if let Some(p) = event.hit_pos {
         ev.set("hit_pos", vec3_table(lua, p).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -2210,6 +2436,7 @@ fn parse_dialogue_choices(tbl: &Table) -> Result<Vec<DialogueChoice>> {
 }
 
 fn install_content(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::item_looks;
     let lib = lua.create_table()?;
     lib.set(
         "define_weapon",
@@ -2227,8 +2454,26 @@ fn install_content(lua: &Lua) -> Result<()> {
                 value: opt_u32(&t, "value")?,
                 weight: opt_f32(&t, "weight")?,
             };
+            let icon = opt_str(&t, "icon")?;
             match content::define_weapon(&spec) {
-                Ok(res) => wrap_runtime_form(lua, res),
+                Ok(res) => {
+                    if let Some(icon) = icon {
+                        if let Err(e) = item_looks::set_item_icon(res.form_id, Some(&icon)) {
+                            let _ = mod_scope::release_handle(res.handle);
+                            return multi_err(lua, e);
+                        }
+                    }
+                    wrap_runtime_form(lua, res)
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_held_shown",
+        lua.create_function(|lua, (actor, weapon, shown): (u32, u32, bool)| {
+            match item_looks::set_held_shown(actor, weapon, shown) {
+                Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
         })?,
@@ -2383,6 +2628,7 @@ fn install_content(lua: &Lua) -> Result<()> {
                 key: req_str(&t, "key")?,
                 clone_from: opt_u32(&t, "clone_from")?,
                 name: req_str(&t, "name")?,
+                face_from: opt_u32(&t, "face_from")?,
                 race: opt_u32(&t, "race")?,
                 female: opt_bool(&t, "female")?.unwrap_or(false),
                 level: opt_u16(&t, "level")?.unwrap_or(1),
@@ -2428,16 +2674,7 @@ fn install_content(lua: &Lua) -> Result<()> {
     lib.set(
         "spawn_world_ref",
         lua.create_function(|lua, t: Table| {
-            let spec = SpawnRefSpec {
-                base: opt_u32(&t, "base")?.ok_or_else(|| Error::runtime("spawn_world_ref requires base"))?,
-                cell: opt_u32(&t, "cell")?,
-                position: parse_vec3(&t.get::<Value>("position")?, "position")?,
-                rotation: match t.get::<Value>("rotation")? {
-                    Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
-                    v => parse_vec3(&v, "rotation")?,
-                },
-                scale: opt_f32(&t, "scale")?.unwrap_or(1.0),
-            };
+            let spec = parse_world_ref(&t)?;
             match content::spawn_world_ref(spec) {
                 Ok(res) => wrap_spawned_ref(lua, res),
                 Err(e) => multi_err(lua, e),
@@ -3103,6 +3340,11 @@ fn parse_quat_luau(v: &Value, field: &str) -> Result<vehicles::Quat> {
 }
 
 fn quat_to_table(lua: &Lua, q: vehicles::Quat) -> Result<Table> {
+    let vehicles::Quat { x, y, z, w } = q;
+    base_quat_to_table(lua, Quat { x, y, z, w })
+}
+
+fn base_quat_to_table(lua: &Lua, q: Quat) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("x", q.x)?;
     t.set("y", q.y)?;
@@ -3111,12 +3353,40 @@ fn quat_to_table(lua: &Lua, q: vehicles::Quat) -> Result<Table> {
     Ok(t)
 }
 
+fn prop_transform(t: Table) -> Result<vehicles::PropTransform> {
+    let scale = match t.get::<Value>("scale")? {
+        Value::Nil => Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        v @ Value::Table(_) => parse_vec3_value(&v, "scale")?,
+        v => {
+            let s = num(&v, "scale")?;
+            Vec3 { x: s, y: s, z: s }
+        }
+    };
+    Ok(vehicles::PropTransform {
+        translation: opt_vec3(&t, "translation")?.unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+        rotation: parse_quat_luau(&t.get::<Value>("rotation")?, "rotation")?,
+        scale,
+    })
+}
+
+fn mesh_mount_table(lua: &Lua, m: vehicles::MeshMount) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("actor", m.actor)?;
+    t.set("handle", lua.create_userdata(Handle(m.handle))?)?;
+    t.set("persist_key", m.persist_key)?;
+    t.set("generation", m.generation)?;
+    Ok(t)
+}
+
 fn install_vehicles(lua: &Lua) -> Result<()> {
     let lib = lua.create_table()?;
     lib.set(
         "define_vehicle",
         lua.create_function(|lua, t: Table| {
+            let tracked = crate::api_version_tuple() >= (0, 4, 0)
+                && opt_str(&t, "drive_kind")?.as_deref() == Some("tracked");
             let drive_kind = match opt_str(&t, "drive_kind")?.as_deref().unwrap_or("wheeled") {
+                "tracked" if tracked => vehicles::DriveKind::Wheeled,
                 "wheeled" => vehicles::DriveKind::Wheeled,
                 "bike" => vehicles::DriveKind::Bike,
                 "hover-boat" | "hover_boat" => vehicles::DriveKind::HoverBoat,
@@ -3192,7 +3462,34 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 trunk_capacity: opt_f32(&t, "trunk_capacity")?,
                 tuning,
             };
-            match vehicles::define_vehicle(&spec) {
+            let result = if tracked {
+                nvforever_codemod::v04::vehicle_motion::define_tracked(&spec)
+            } else {
+                vehicles::define_vehicle(&spec)
+            };
+            match result {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_model_transform",
+        lua.create_function(|lua, (key, t): (LuaString, Table)| {
+            let model_forward = match opt_str(&t, "forward")?.as_deref() {
+                None => None,
+                Some("+x") => Some(vehicles::ModelForward::PosX),
+                Some("-x") => Some(vehicles::ModelForward::NegX),
+                Some("+z") => Some(vehicles::ModelForward::PosZ),
+                Some("-z") => Some(vehicles::ModelForward::NegZ),
+                Some(other) => {
+                    return Err(Error::runtime(format!(
+                        "forward must be \"+x\", \"-x\", \"+z\" or \"-z\", got \"{other}\""
+                    )))
+                }
+            };
+            let transform = vehicles::ModelTransform { model_scale: opt_f32(&t, "scale")?, model_forward };
+            match vehicles::set_model_transform(&text(&key)?, transform) {
                 Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
@@ -3200,10 +3497,18 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
     )?;
     lib.set(
         "spawn_vehicle",
-        lua.create_function(|lua, (key, pos, rot): (LuaString, Value, Value)| {
+        lua.create_function(|lua, (key, pos, rot, opts): (LuaString, Value, Value, Option<Table>)| {
             let p = parse_vec3_value(&pos, "pos")?;
             let r = parse_quat_luau(&rot, "rot")?;
-            match vehicles::spawn_vehicle(&text(&key)?, p, r) {
+            let key = text(&key)?;
+            let result = match opts {
+                Some(t) => match opt_str(&t, "persist_id")? {
+                    Some(id) => objects::spawn_vehicle(&key, p, r, &id, opt_str(&t, "data")?.as_deref()),
+                    None => vehicles::spawn_vehicle(&key, p, r),
+                },
+                None => vehicles::spawn_vehicle(&key, p, r),
+            };
+            match result {
                 Ok(h) => wrap_handle(lua, h),
                 Err(e) => multi_err(lua, e),
             }
@@ -3256,6 +3561,49 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "attach_prop",
+        lua.create_function(|lua, (body, t): (Value, Table)| {
+            let parent = object_handle(&body)?;
+            let bone = if matches!(parent, objects::ObjectHandle::SkinnedRig(_)) {
+                opt_str(&t, "bone")?
+            } else {
+                None
+            };
+            let spec = vehicles::PropSpec {
+                asset: req_str(&t, "asset")?,
+                // Use the existing node selector to keep the component ABI stable.
+                part: bone.or(opt_str(&t, "part")?),
+                local_transform: prop_transform(t.get("local_transform")?)?,
+                visible: opt_bool(&t, "visible")?.unwrap_or(true),
+                tint: opt_rgb(&t, "tint")?,
+            };
+            let result = match parent {
+                objects::ObjectHandle::Owned(h) => vehicles::attach_prop(h, &spec),
+                objects::ObjectHandle::SkinnedRig(token) => vehicles::attach_rig_prop(token, &spec),
+            };
+            match result {
+                Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "update_prop",
+        lua.create_function(|lua, (h, t, visible): (Value, Table, bool)| {
+            match vehicles::update_prop(handle(&h)?, prop_transform(t)?, visible) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "detach_prop",
+        lua.create_function(|lua, h: Value| match vehicles::detach_prop(handle(&h)?) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    lib.set(
         "set_part_transform",
         lua.create_function(
             |lua, (hval, part, pos, rot, scale): (Value, LuaString, Value, Value, Value)| {
@@ -3299,6 +3647,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_use_prompt",
+        lua.create_function(|lua, (hval, p): (Value, Value)| {
+            let prompt = match &p {
+                Value::String(s) => match text(s)?.as_str() {
+                    "default" => vehicles::UsePrompt::Default,
+                    "none" => vehicles::UsePrompt::None,
+                    other => {
+                        return Err(Error::runtime(format!(
+                            "prompt must be \"default\", \"none\" or {{ label = text }}, got \"{other}\""
+                        )))
+                    }
+                },
+                Value::Table(t) => vehicles::UsePrompt::Label(req_str(t, "label")?),
+                _ => return Err(Error::runtime("prompt must be \"default\", \"none\" or { label = text }")),
+            };
+            match vehicles::set_use_prompt(handle(&hval)?, &prompt) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
         "open_vehicle_trunk",
         lua.create_function(|lua, hval: Value| {
             let h = handle(&hval)?;
@@ -3308,6 +3678,339 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    lib.set(
+        "repair_vehicle",
+        lua.create_function(|lua, hval: Value| {
+            let h = handle(&hval)?;
+            match vehicles::repair_vehicle(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_dent_limits",
+        lua.create_function(|lua, (hval, t): (Value, Table)| {
+            let limits = vehicles::DentLimits {
+                max_depth: opt_f32(&t, "max_depth")?,
+                max_radius: opt_f32(&t, "max_radius")?,
+                depth_per_kmh: opt_f32(&t, "depth_per_kmh")?,
+            };
+            match vehicles::set_dent_limits(handle(&hval)?, limits) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    let extended_ride_state = crate::api_version_tuple() >= (0, 4, 0);
+    lib.set(
+        "get_ride_state",
+        lua.create_function(move |lua, ()| match vehicles::get_ride_state() {
+            Ok(Some(ride)) => {
+                let out = lua.create_table()?;
+                out.set("mounted", true)?;
+                out.set("speed_kmh", ride.speed_kmh)?;
+                out.set("throttle", ride.throttle)?;
+                out.set("brake", ride.brake)?;
+                out.set("airborne", ride.airborne)?;
+                out.set("asset", ride.asset)?;
+                if extended_ride_state {
+                    let wheels = lua.create_table()?;
+                    let contacts = match nvforever_codemod::v04::ride_crash::get_ride_wheels() {
+                        Ok(contacts) => contacts,
+                        Err(e) => return multi_err(lua, e),
+                    };
+                    for (i, w) in contacts.into_iter().enumerate() {
+                        let wheel = lua.create_table()?;
+                        wheel.set("grounded", w.grounded)?;
+                        wheel.set("point", vec3_table(lua, w.point)?)?;
+                        wheel.set("slip", w.slip)?;
+                        wheel.set("surface", w.surface)?;
+                        wheels.set(i + 1, wheel)?;
+                    }
+                    out.set("wheels", wheels)?;
+                }
+                if let Ok(Some(key)) = vehicles::get_ride_power_key() {
+                    out.set("power_key", key)?;
+                }
+                if extended_ride_state {
+                    use nvforever_codemod::v04::ride_crash;
+                    if let Ok(Some(m)) = ride_crash::get_ride_motion() {
+                        out.set("signed_speed", m.signed_speed)?;
+                        out.set("vertical_speed", m.vertical_speed)?;
+                        out.set("bank", m.bank)?;
+                        out.set("pitch", m.pitch)?;
+                        out.set("compression_front", m.compression_front)?;
+                        out.set("compression_rear", m.compression_rear)?;
+                        out.set("seat", vec3_table(lua, m.seat)?)?;
+                        out.set("eye", vec3_table(lua, m.eye)?)?;
+                        out.set("first_person", m.first_person)?;
+                        if let Some(pos) = m.view_position {
+                            out.set("view_position", vec3_table(lua, pos)?)?;
+                        }
+                        out.set("seat_rotation", base_quat_to_table(lua, m.seat_rotation)?)?;
+                        if let Some(rot) = m.view_rotation {
+                            out.set("view_rotation", base_quat_to_table(lua, rot)?)?;
+                        }
+                    }
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::{ride_crash, vehicle_motion};
+        lib.set("set_ride_feel", lua.create_function(|lua, (v, t): (Value, Table)| {
+            let feel = ride_crash::RideFeel {
+                stiffness: t.get("stiffness")?,
+                damping: t.get("damping")?,
+                travel: t.get("travel")?,
+                rough_absorption: t.get("rough_absorption")?,
+                steering: t.get("steering")?,
+                lean_response: t.get("lean_response")?,
+                terrain_slip_deg: t.get("terrain_slip_deg")?,
+                air_pitch: t.get("air_pitch")?,
+                air_gravity: t.get("air_gravity")?,
+                landing_absorption: t.get("landing_absorption")?,
+                chase_lag: t.get("chase_lag")?,
+                chase_pullback: t.get("chase_pullback")?,
+            };
+            match ride_crash::set_ride_feel(handle(&v)?, feel) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("add_ride_view", lua.create_function(|lua, (offset, angles): (Value, Value)| {
+            let offset = parse_vec3_value(&offset, "offset")?;
+            let angles = parse_vec3_value(&angles, "angles")?;
+            match ride_crash::add_ride_view(offset, angles) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("local_seat", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::local_seat(handle(&v)?) {
+                Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_passenger_pose", lua.create_function(|lua, (v, seat, pos, node): (Value, u8, Value, LuaString)| {
+            match vehicle_motion::set_passenger_pose(handle(&v)?, seat, parse_vec3(&pos, "offset")?, &text(&node)?) {
+                Ok(p) => Ok(MultiValue::from_iter([Value::Table(vec3_table(lua, p)?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_seat_motion", lua.create_function(|lua, (v, seat, entering, m): (Value, u8, bool, Option<Table>)| {
+            let motion = m.map(|m| seat_motion_from(&m)).transpose()?;
+            match vehicle_motion::set_seat_motion(handle(&v)?, seat, entering, motion.as_ref()) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_seat_exits", lua.create_function(|lua, (v, seat, list): (Value, u8, Option<Table>)| {
+            use vehicle_motion::{BodyKey, SeatExit};
+            let mut exits = Vec::new();
+            let list = list.map_or(Ok(Vec::new()), |l| l.sequence_values::<Table>().collect::<Result<Vec<_>>>())?;
+            for e in list {
+                let mut body = Vec::new();
+                let keys: Option<Table> = e.get("body")?;
+                for k in keys.map_or(Ok(Vec::new()), |b| b.sequence_values::<Table>().collect::<Result<Vec<_>>>())? {
+                    body.push(BodyKey {
+                        time: k.get("time")?,
+                        front: parse_vec3(&k.get("front")?, "front")?,
+                        up: parse_vec3(&k.get("up")?, "up")?,
+                    });
+                }
+                let through: Option<Value> = e.get("through")?;
+                exits.push(SeatExit {
+                    pos: parse_vec3(&e.get("pos")?, "pos")?,
+                    through: through.map(|p| parse_vec3(&p, "through")).transpose()?,
+                    motion: e.get::<Option<Table>>("motion")?.map(|m| seat_motion_from(&m)).transpose()?,
+                    body,
+                    door: e.get("door")?,
+                });
+            }
+            match vehicle_motion::set_seat_exits(handle(&v)?, seat, &exits) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("throw_actor", lua.create_function(|lua, (v, actor, velocity, spin): (Value, u32, Value, Option<Value>)| {
+            let velocity = parse_vec3(&velocity, "velocity")?;
+            let spin = spin.map_or(Ok(Vec3 { x: 0.0, y: 0.0, z: 0.0 }), |s| parse_vec3(&s, "spin"))?;
+            match vehicle_motion::throw_actor(handle(&v)?, actor, velocity, spin) {
+                Ok(used) => Ok(MultiValue::from_iter([Value::Table(vec3_table(lua, used)?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("hold_use", lua.create_function(|lua, (v, hold): (Value, bool)| {
+            match vehicle_motion::hold_use(handle(&v)?, hold) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_use", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_use(handle(&v)?) {
+                Ok(state) => Ok(MultiValue::from_iter([Value::String(lua.create_string(match state {
+                    vehicle_motion::UseState::Idle => "idle",
+                    vehicle_motion::UseState::Pressed => "pressed",
+                    vehicle_motion::UseState::Asked => "asked",
+                    vehicle_motion::UseState::Seated => "seated",
+                    vehicle_motion::UseState::Refused => "refused",
+                })?)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("seat_player", lua.create_function(|lua, (v, seat): (Value, Option<u8>)| {
+            match vehicle_motion::seat_player(handle(&v)?, seat) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_ride_place", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_ride_place(handle(&v)?) {
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Ok(Some(place)) => {
+                    let t = lua.create_table()?;
+                    t.set("pos", vec3_table(lua, place.pos)?)?;
+                    t.set("heading", place.heading)?;
+                    let seats = lua.create_table()?;
+                    for seat in place.seats {
+                        seats.push(vec3_table(lua, seat)?)?;
+                    }
+                    t.set("seats", seats)?;
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_ride_rotation", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_ride_rotation(handle(&v)?) {
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Ok(Some((x, y, z, w))) => {
+                    let t = lua.create_table()?;
+                    for (key, value) in [("x", x), ("y", y), ("z", z), ("w", w)] {
+                        t.set(key, value)?;
+                    }
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_ride_rise", lua.create_function(|lua, (v, rise): (Value, Option<Table>)| {
+            let rise = match rise {
+                Some(t) => Some(vehicle_motion::RideRise { wait: t.get("wait")?, time: t.get("time")? }),
+                None => None,
+            };
+            match vehicle_motion::set_ride_rise(handle(&v)?, rise) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_grips", lua.create_function(|lua, (v, hold): (Value, Option<Table>)| {
+            let hold = match hold {
+                Some(t) => Some(vehicle_motion::GripHold {
+                    turn: t.get::<Option<bool>>("turn")?.unwrap_or(false),
+                    open_left: t.get::<Option<f32>>("open_l")?.unwrap_or(0.0),
+                    open_right: t.get::<Option<f32>>("open_r")?.unwrap_or(0.0),
+                }),
+                None => None,
+            };
+            match vehicle_motion::set_grips(handle(&v)?, hold) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_hit_material", lua.create_function(|lua, (key, material): (String, Option<String>)| {
+            match vehicle_motion::set_hit_material(&key, material.as_deref()) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
+            match vehicle_motion::remote_seat(handle(&v)?, peer) {
+                Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_track_speeds", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_track_speeds(handle(&v)?) {
+                Ok(s) => {
+                    let t = lua.create_table()?;
+                    t.set("left", s.left)?;
+                    t.set("right", s.right)?;
+                    Ok(MultiValue::from_iter([Value::Table(t)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("get_steering", lua.create_function(|lua, v: Value| {
+            match vehicle_motion::get_steering(handle(&v)?) {
+                Ok(steer) => Ok(MultiValue::from_iter([Value::Number(f64::from(steer))])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_pivot_target", lua.create_function(|lua, (v, name, t): (Value, LuaString, Table)| {
+            let spec = vehicle_motion::PivotTarget {
+                pitch: t.get("pitch")?, lower: t.get("lower")?, upper: t.get("upper")?,
+                rate: t.get("rate")?, target: t.get("target")?,
+            };
+            match vehicle_motion::set_pivot_target(handle(&v)?, &text(&name)?, spec) {
+                Ok(a) => Ok(MultiValue::from_iter([Value::Number(a as f64)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_pose", lua.create_function(|lua, (v, pos, rot, world): (Value, Value, Option<Table>, Option<u32>)| {
+            let rot = match rot {
+                Some(q) => Some((q.get("x")?, q.get("y")?, q.get("z")?, q.get("w")?)),
+                None => None,
+            };
+            match vehicle_motion::set_pose(handle(&v)?, parse_vec3(&pos, "pos")?, rot, world) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+        lib.set("set_crash_tolerance", lua.create_function(|lua, (v, t): (Value, Table)| {
+            let limits = ride_crash::CrashTolerance {
+                min_impact_speed: t.get("min_impact_speed")?,
+                head_on_angle: t.get("head_on_angle")?,
+                max_land_fall_speed: t.get("max_land_fall_speed")?,
+                max_land_pitch: t.get("max_land_pitch")?,
+                max_land_lean: t.get("max_land_lean")?,
+                max_land_yaw: t.get("max_land_yaw")?,
+                flip_angle: t.get("flip_angle")?,
+                min_melee_damage: t.get("min_melee_damage")?,
+                min_power_damage: t.get("min_power_damage")?,
+                min_blast_damage: t.get("min_blast_damage")?,
+                max_blast_distance: t.get("max_blast_distance")?,
+            };
+            match ride_crash::set_crash_tolerance(handle(&v)?, limits) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
+    }
+    lib.set("set_pass_through", lua.create_function(|lua, (v, refs): (Value, Table)| {
+        let refs = refs.sequence_values::<u32>().take(65).collect::<Result<Vec<_>>>()?;
+        match vehicles::set_pass_through(handle(&v)?, &refs) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("set_power_limit", lua.create_function(|lua, (v, limit): (Value, f32)| {
+        match vehicles::set_power_limit(handle(&v)?, limit) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("get_power_limit", lua.create_function(|lua, v: Value| {
+        match vehicles::get_power_limit(handle(&v)?) {
+            Ok(limit) => Ok(MultiValue::from_iter([Value::Number(limit as f64)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     lib.set(
         "get_vehicle_state",
         lua.create_function(|lua, hval: Value| {
@@ -3323,17 +4026,30 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                     out.set("rpm", st.rpm)?;
                     out.set("altitude", st.altitude)?;
                     out.set("submerged", st.submerged)?;
+                    let (surface, wheel_surfaces) = vehicles::get_vehicle_surfaces(h)
+                        .unwrap_or_else(|_| ("road".into(), Vec::new()));
+                    out.set("surface", surface)?;
                     let wt = lua.create_table()?;
                     for (idx, w) in st.wheels.into_iter().enumerate() {
                         let row = lua.create_table()?;
                         row.set("grounded", w.grounded)?;
                         row.set("slip", w.slip)?;
+                        row.set("surface", wheel_surfaces.get(idx).map_or("road", String::as_str))?;
                         row.set("travel", w.travel)?;
                         row.set("contact_pos", vec3_table(lua, w.contact_pos)?)?;
                         row.set("spin_rad", w.spin_rad)?;
                         wt.set(idx + 1, row)?;
                     }
                     out.set("wheels", wt)?;
+                    // Dents until a mechanic repairs them; zero when the host can't say.
+                    let damage = vehicles::get_vehicle_damage(h).unwrap_or(vehicles::VehicleDamage {
+                        dents: 0,
+                        severity: 0.0,
+                    });
+                    let dt = lua.create_table()?;
+                    dt.set("dents", damage.dents)?;
+                    dt.set("severity", damage.severity)?;
+                    out.set("damage", dt)?;
                     Ok(MultiValue::from_iter([Value::Table(out)]))
                 }
                 Err(e) => multi_err(lua, e),
@@ -3462,6 +4178,350 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    let ride = lua.create_table()?;
+    ride.set("get_actor_ride", lua.create_function(|lua, actor: u32| {
+        match vehicles::get_actor_ride(actor) {
+            Ok(Some(m)) => Ok(MultiValue::from_iter([Value::Table(mesh_mount_table(lua, m)?)])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ride.set("take_mount_events", lua.create_function(|lua, ()| {
+        match vehicles::take_mount_events() {
+            Ok(events) => {
+                let list = lua.create_table()?;
+                for (i, event) in events.into_iter().enumerate() {
+                    let t = mesh_mount_table(lua, event.mount)?;
+                    t.set("mounted", event.mounted)?;
+                    t.set("forced", event.forced)?;
+                    list.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(list)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ride.set("force_dismount", lua.create_function(|lua, (v, actor, generation): (Value, u32, u32)| {
+        match vehicles::force_dismount(handle(&v)?, actor, generation) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ride.set("get_ride_state", lib.get::<Value>("get_ride_state")?)?;
+    ride.set("set_power_limit", lua.create_function(|lua, (limit, asset): (f32, Option<String>)| {
+        match vehicles::set_ride_power_limit(limit, asset.as_deref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("ride", ride)?;
     lua.globals().set("vehicles", lib)?;
+    use objects::{Owner, OwnerKind, OwnerTarget};
+    fn target(v: Value) -> Result<OwnerTarget> {
+        match v {
+            Value::Integer(n) if n > 0 => Ok(OwnerTarget::Reference(n as u32)),
+            Value::Number(n) if n.fract() == 0.0 && n > 0.0 && n <= u32::MAX as f64 =>
+                Ok(OwnerTarget::Reference(n as u32)),
+            _ => Ok(OwnerTarget::Handle(object_handle(&v)?)),
+        }
+    }
+    let ownership = lua.create_table()?;
+    ownership.set("set_owner", lua.create_function(|lua, (v, t): (Value, Table)| {
+        let kind = match req_str(&t, "kind")?.as_str() {
+            "none" => OwnerKind::None,
+            "player" => OwnerKind::Player,
+            "peer" => OwnerKind::Peer,
+            "npc" => OwnerKind::Npc,
+            "faction" => OwnerKind::Faction,
+            _ => return Err(Error::runtime("invalid owner kind")),
+        };
+        let id = opt_u32(&t, "id")?.unwrap_or(0);
+        match objects::set_owner(target(v)?, Owner { kind, id }) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    ownership.set("get_owner", lua.create_function(|lua, v: Value| {
+        match objects::get_owner(target(v)?) {
+            Ok(who) => {
+                let t = lua.create_table()?;
+                t.set("kind", match who.kind {
+                    OwnerKind::None => "none", OwnerKind::Player => "player",
+                    OwnerKind::Peer => "peer", OwnerKind::Npc => "npc", OwnerKind::Faction => "faction",
+                })?;
+                t.set("id", who.id)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("ownership", ownership)?;
+    let crime = lua.create_table()?;
+    crime.set("report_theft", lua.create_function(|lua, t: Table| {
+        match objects::report_theft(req_u32(&t, "victim")?, &req_str(&t, "item_name")?, req_u32(&t, "value")?, opt_vec3(&t, "pos")?) {
+            Ok(count) => Ok(MultiValue::from_iter([Value::Number(count as f64)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("crime", crime)?;
+    let api = lua.create_table()?;
+    api.set("spawn", lua.create_function(|lua, t: Table| {
+        use objects::ObjectSpec;
+        let id: String = t.get("persist_id")?;
+        let data = opt_str(&t, "data")?;
+        let spec = match t.get::<String>("kind")?.as_str() {
+            "vehicle" => ObjectSpec::Vehicle(objects::VehicleSpec {
+                key: t.get("key")?,
+                pos: parse_vec3_value(&t.get::<Value>("pos")?, "pos")?,
+                rot: parse_quat_luau(&t.get::<Value>("rot")?, "rot")?,
+            }),
+            "mesh" => ObjectSpec::Mesh(parse_mesh_spec(&t)?),
+            "world_ref" => ObjectSpec::WorldRef(parse_world_ref(&t)?),
+            "skinned_rig" => {
+                let r = crate::api_v03::parse_rig(&t)?;
+                ObjectSpec::SkinnedRig(objects::RigSpec {
+                    asset_path: r.asset_path, pos: r.pos, rot: r.rot, scale: r.scale,
+                    initial_clip: r.initial_clip, looping: r.looping, speed: r.speed,
+                })
+            }
+            _ => return Err(Error::runtime("unknown persistent object kind")),
+        };
+        match objects::spawn(&spec, &id, data.as_deref()) {
+            Ok(h) => Ok(MultiValue::from_iter([Value::UserData(object_userdata(lua, h)?)])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    api.set("set_definition", lua.create_function(|lua, (id, asset): (String, String)| {
+        match objects::set_definition(&id, &asset) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    for (name, held) in [("park", true), ("restore", false)] {
+        api.set(
+            name,
+            lua.create_function(move |lua, value: Value| {
+                let h = object_handle(&value)?;
+                match if held {
+                    objects::park(h)
+                } else {
+                    objects::restore(h)
+                } {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
+    api.set(
+        "get_data",
+        lua.create_function(|lua, id: LuaString| match objects::get_data(&text(&id)?) {
+            Ok(Some(s)) => Ok(MultiValue::from_iter([Value::String(
+                lua.create_string(s)?,
+            )])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    api.set(
+        "set_data",
+        lua.create_function(|lua, (id, data): (LuaString, LuaString)| {
+            match objects::set_data(&text(&id)?, &text(&data)?) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    api.set(
+        "list_parked",
+        lua.create_function(|lua, ()| {
+            let rows = match objects::list_parked() {
+                Ok(rows) => rows,
+                Err(e) => return multi_err(lua, e),
+            };
+            let out = lua.create_table()?;
+            for o in rows {
+                let t = lua.create_table()?;
+                t.set("persist_id", o.persist_id)?;
+                t.set("definition", o.definition)?;
+                t.set("kind", o.kind)?;
+                t.set("scale", o.scale)?;
+                t.set("pos", vec3_table(lua, o.pos)?)?;
+                t.set("rot", quat_to_table(lua, o.rot)?)?;
+                out.push(t)?;
+            }
+            Ok(MultiValue::from_iter([Value::Table(out)]))
+        })?,
+    )?;
+    api.set(
+        "take_events",
+        lua.create_function(|lua, ()| {
+            let events = match objects::take_events() {
+                Ok(events) => events,
+                Err(e) => return multi_err(lua, e),
+            };
+            let out = lua.create_table()?;
+            for event in events {
+                let t = lua.create_table()?;
+                t.set("persist_id", event.persist_id)?;
+                t.set("handle", object_userdata(lua, event.handle)?)?;
+                t.set("loaded", event.loaded)?;
+                out.push(t)?;
+            }
+            Ok(MultiValue::from_iter([Value::Table(out)]))
+        })?,
+    )?;
+    lua.globals().set("objects", api)?;
+    let mounts = lua.create_table()?;
+    mounts.set("set_door_travel",lua.create_function(|lua,(v,t):(Value,Table)| {
+        let policy = objects::DoorPolicy { enabled:t.get("enabled")?, reach:opt_f32(&t,"reach")?.unwrap_or(4.0) };
+        match objects::set_door_travel(object_handle(&v)?,policy) {
+            Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    mounts.set("get_door_travel",lua.create_function(|lua,v:Value| {
+        match objects::get_door_travel(object_handle(&v)?) {
+            Ok(p) => {
+                let t = lua.create_table()?;
+                t.set("enabled",p.enabled)?;
+                t.set("reach",p.reach)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    mounts.set("set_rider",lua.create_function(|lua,(v,actor,t):(Value,u32,Option<Table>)| {
+        let offset = t.map(|t| parse_vec3_value(&t.get("seat_offset")?,"seat_offset")).transpose()?;
+        match objects::set_rider(object_handle(&v)?,actor,offset) {
+            Ok(()) => multi_ok_unit(), Err(e) => multi_err(lua,e),
+        }
+    })?)?;
+    lua.globals().set("mounts",mounts)?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        register_radio(lua)?;
+    }
+
     Ok(())
+}
+
+/// The game's stations on a mod's own source (a car radio).
+fn register_radio(lua: &Lua) -> Result<()> {
+    use nvforever_codemod::v04::radio_audio;
+    fn line_table(lua: &Lua, line: radio_audio::SourceLine) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("file", line.file)?;
+        t.set("flat_file", line.flat_file)?;
+        t.set("into", line.into)?;
+        Ok(t)
+    }
+    let lib = lua.create_table()?;
+    lib.set("stations", lua.create_function(|lua, ()| {
+        match radio_audio::game_stations() {
+            Ok(list) => {
+                let out = lua.create_table()?;
+                for (i, s) in list.into_iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("form", s.form)?;
+                    t.set("name", s.name)?;
+                    t.set("receivable", s.receivable)?;
+                    out.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("set_source", lua.create_function(|lua, (key, spec): (LuaString, Option<Table>)| {
+        let spec = match spec {
+            Some(t) => Some(radio_audio::RadioSource {
+                station: t.get("station")?,
+                pos: parse_vec3(&t.get::<Value>("pos")?, "pos")?,
+                range: t.get("range")?,
+                volume: t.get("volume")?,
+                listener_inside: t.get::<Option<bool>>("listener_inside")?.unwrap_or(false),
+                line: match t.get::<Option<Table>>("line")? {
+                    Some(l) => Some(radio_audio::SourceLine {
+                        file: l.get("file")?,
+                        flat_file: l.get("flat_file")?,
+                        into: l.get("into")?,
+                    }),
+                    None => None,
+                },
+            }),
+            None => None,
+        };
+        match radio_audio::set_source(&key.to_str()?, spec.as_ref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("source_line", lua.create_function(|lua, key: LuaString| {
+        match radio_audio::source_line_now(&key.to_str()?) {
+            Ok(Some(line)) => Ok(MultiValue::from_iter([Value::Table(line_table(lua, line)?)])),
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lua.globals().set("radio_audio", lib)
+}
+
+fn parse_world_ref(t: &Table) -> Result<SpawnRefSpec> {
+    Ok(SpawnRefSpec {
+        base: opt_u32(t, "base")?.ok_or_else(|| Error::runtime("spawn_world_ref requires base"))?,
+        cell: opt_u32(t, "cell")?,
+        position: parse_vec3(&t.get::<Value>("position")?, "position")?,
+        rotation: match t.get::<Value>("rotation")? {
+            Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            v => parse_vec3(&v, "rotation")?,
+        },
+        scale: opt_f32(t, "scale")?.unwrap_or(1.0),
+    })
+}
+
+pub(crate) fn door_args(lua:&Lua,e:objects::DoorEvent) -> Result<MultiValue> {
+    let t = lua.create_table()?;
+    t.set("mount",object_userdata(lua, e.mount)?)?;
+    t.set("persist_id",e.persist_id)?;
+    t.set("phase",e.phase)?;
+    t.set("door",e.door)?;
+    t.set("from_cell",e.from_cell)?;
+    t.set("to_cell",e.to_cell)?;
+    t.set("to_worldspace",e.to_worldspace)?;
+    t.set("pos",vec3_table(lua,e.pos)?)?;
+    t.set("rot",quat_to_table(lua,e.rot)?)?;
+    t.set("seat_pos",vec3_table(lua,e.seat_pos)?)?;
+    Ok(MultiValue::from_iter([Value::Table(t)]))
+}
+
+fn seat_motion_from(m: &Table) -> mlua::Result<nvforever_codemod::v04::vehicle_motion::SeatMotion> {
+    use nvforever_codemod::v04::vehicle_motion::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+    let mut keys = Vec::new();
+    for k in m.get::<Table>("keys")?.sequence_values::<Table>() {
+        let k = k?;
+        let part = match k.get::<String>("part")?.as_str() {
+            "hips" => SeatPart::Hips,
+            "head" => SeatPart::Head,
+            "left-hand" => SeatPart::LeftHand,
+            "right-hand" => SeatPart::RightHand,
+            "left-foot" => SeatPart::LeftFoot,
+            "right-foot" => SeatPart::RightFoot,
+            "turn" => SeatPart::Turn,
+            "door" => SeatPart::Door,
+            other => return Err(mlua::Error::RuntimeError(format!("unknown seat part '{other}'"))),
+        };
+        let anchor = match k.get::<Option<String>>("anchor")?.as_deref() {
+            None | Some("vehicle") => SeatAnchor::Vehicle,
+            Some("standing") => SeatAnchor::Standing,
+            Some("seated") => SeatAnchor::Seated,
+            Some("door") => SeatAnchor::Door,
+            Some("body") => SeatAnchor::Body,
+            Some(other) => return Err(mlua::Error::RuntimeError(format!("unknown seat anchor '{other}'"))),
+        };
+        let zero = |x: Option<f32>| x.unwrap_or(0.0);
+        keys.push(SeatKey {
+            part, anchor, time: k.get("time")?, lift: zero(k.get("lift")?),
+            pos: Vec3 { x: zero(k.get("x")?), y: zero(k.get("y")?), z: zero(k.get("z")?) },
+        });
+    }
+    Ok(SeatMotion { duration: m.get("duration")?, keys })
 }

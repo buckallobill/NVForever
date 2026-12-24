@@ -56,6 +56,8 @@ pub enum Refusal {
     Script,
     Place,
     InAir,
+    /// What the player rides moves faster than a run.
+    Moving,
     Combat,
     HostilesNear,
     Encumbered,
@@ -66,7 +68,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 11] = [Refusal::Undiscovered, Refusal::PlayerAway, Refusal::PlayerBusy, Refusal::Script, Refusal::Place, Refusal::InAir, Refusal::Combat, Refusal::HostilesNear, Refusal::Encumbered, Refusal::CrippledLeg, Refusal::NoBottle];
+    pub const ALL: [Refusal; 12] = [Refusal::Undiscovered, Refusal::PlayerAway, Refusal::PlayerBusy, Refusal::Script, Refusal::Place, Refusal::InAir, Refusal::Moving, Refusal::Combat, Refusal::HostilesNear, Refusal::Encumbered, Refusal::CrippledLeg, Refusal::NoBottle];
 
     /// The game setting holding the refusal's text [documented: GECK wiki, game settings
     /// list].
@@ -74,7 +76,7 @@ impl Refusal {
         match self {
             Refusal::Undiscovered => "sNoFastTravelUndiscovered",
             // No game setting holds this: NVForever's words only.
-            Refusal::PlayerAway | Refusal::PlayerBusy => "",
+            Refusal::PlayerAway | Refusal::PlayerBusy | Refusal::Moving => "",
             Refusal::Script => "sNoFastTravelScriptBlock",
             Refusal::Place => "sNoFastTravelCell",
             Refusal::InAir => "sNoFastTravelInAir",
@@ -99,6 +101,7 @@ impl Refusal {
             Refusal::Script => "Fast travel is blocked here for now.",
             Refusal::Place => "You cannot fast travel from this location.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
+            Refusal::Moving => "Stop before you fast travel.",
             Refusal::Combat => "Fast travel waits until the fight is over.",
             Refusal::HostilesNear => "Fast travel cannot start with enemies close by.",
             Refusal::Encumbered => "Too much weight to fast travel.",
@@ -125,6 +128,8 @@ pub struct Checks {
     /// (`fnv_game::fast_travel::place_forbids`).
     pub place: bool,
     pub in_air: bool,
+    /// What the player rides moves faster than [`TRAVEL_SPEED`].
+    pub moving: bool,
     pub combat: bool,
     pub hostiles_near: bool,
     pub encumbered: bool,
@@ -143,6 +148,10 @@ pub fn tweak_checks(c: &mut Checks, t: &crate::tweaks::TweakSettings) {
     (c.script_block, c.place, c.in_air, c.hostiles_near, c.encumbered) = (k.script_block, k.place, k.in_air, k.hostiles_near, k.encumbered);
 }
 
+/// A ride faster than this, game units a second, is not parked: a little over a run
+/// (`fMoveBaseSpeed` 77 times `fMoveRunMult` 4) [design].
+pub const TRAVEL_SPEED: f32 = 350.0;
+
 /// The first refusal that applies, if any.
 pub fn refusal(c: &Checks) -> Option<Refusal> {
     let applies = |r: Refusal| match r {
@@ -152,6 +161,7 @@ pub fn refusal(c: &Checks) -> Option<Refusal> {
         Refusal::Script => c.script_block,
         Refusal::Place => c.place,
         Refusal::InAir => c.in_air,
+        Refusal::Moving => c.moving,
         Refusal::Combat => c.combat,
         Refusal::HostilesNear => c.hostiles_near,
         Refusal::Encumbered => c.encumbered,
@@ -320,6 +330,7 @@ pub fn answer(
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     limbs: Option<Res<crate::combat::PlayerLimbs>>,
     mates: Option<Res<crate::coop_mates::SocialMates>>,
+    seat: Option<Res<crate::furniture::PlayerSeat>>,
 ) {
     let Some(&FastTravelAsk(marker)) = asks.read().last() else { return };
     let Some(mut st) = state else { return };
@@ -381,6 +392,7 @@ pub fn answer(
         place,
         // In water the player is not falling [hypothesis].
         in_air: player.is_some_and(|c| !c.grounded && !c.swimming),
+        moving: seat.as_deref().is_some_and(|s| s.riding() && s.speed > TRAVEL_SPEED),
         combat: cues.is_some_and(|c| c.combat),
         hostiles_near: hostile.is_some(),
         encumbered,
@@ -614,11 +626,19 @@ pub fn depart(
     landing: Option<ResMut<crate::save::FastTravelLanding>>,
     screen: Option<ResMut<crate::loading::Loading>>,
     (tweaks, hold): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<WeatherHold>>),
+    (vehicles, seat): (Option<Res<crate::codemod_p2d::Phase2dBridge>>, Option<ResMut<crate::furniture::PlayerSeat>>),
 ) {
     if *state.get() != PlayState::Playing {
         return;
     }
     let Some(t) = pending.0.take() else { return };
+    // A player in a mod's car travels without it: the car stays, and does not pull the
+    // player back.
+    if vehicles.is_some_and(|v| v.leave_seat_for_travel()) {
+        if let Some(mut s) = seat {
+            (s.hold, s.seated, s.leave) = (None, false, false);
+        }
+    }
     // The player's own trip (`Loading::arriving`): the destination's actors are put at
     // their package's place behind the screen.
     if let Some(mut s) = screen {
@@ -790,9 +810,10 @@ end)"#,
         let open = Checks { target: true, ..Checks::default() };
         assert_eq!(refusal(&open), None);
         assert_eq!(refusal(&Checks::default()), Some(Refusal::Undiscovered));
-        let all = Checks { target: true, script_block: true, place: true, in_air: true, combat: true, hostiles_near: true, encumbered: true, crippled_leg: true, no_bottle: true, player_away: false, player_busy: false };
+        let all = Checks { target: true, script_block: true, place: true, in_air: true, moving: true, combat: true, hostiles_near: true, encumbered: true, crippled_leg: true, no_bottle: true, player_away: false, player_busy: false };
         assert_eq!(refusal(&all), Some(Refusal::Script));
         assert_eq!(refusal(&Checks { script_block: false, place: false, ..all }), Some(Refusal::InAir));
+        assert_eq!(refusal(&Checks { script_block: false, place: false, in_air: false, ..all }), Some(Refusal::Moving), "a ride at speed");
         assert_eq!(refusal(&Checks { target: true, hostiles_near: true, ..Checks::default() }), Some(Refusal::HostilesNear));
         assert_eq!(refusal(&Checks { target: true, crippled_leg: true, ..Checks::default() }), Some(Refusal::CrippledLeg), "the tweak's refusal, last");
     }

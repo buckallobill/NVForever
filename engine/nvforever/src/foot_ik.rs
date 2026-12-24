@@ -333,7 +333,7 @@ pub(crate) fn place(
     settings: Res<FootIkSettings>,
     script: Option<Res<ScriptState>>,
     body: Option<Res<PlayerBody>>,
-    player_use: Option<Res<PlayerUse>>,
+    (player_use, seat): (Option<Res<PlayerUse>>, Option<Res<nvf_play::furniture::PlayerSeat>>),
     mut phys: Option<ResMut<PhysState>>,
     world: Option<Res<WorldData>>,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
@@ -344,13 +344,15 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
-    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
+    (bridge, riders): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::rider_pose::RiderPuppets>>),
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
     let cam = camera.iter().next().map(|g| g.translation());
     // Feet a code mod poses are the mod's to place (codemod_motion.rs).
-    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
+    let mut modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
+    // Stand-ins of players a mod poses (riding, driving) take their legs from the pose.
+    if let Some(riders) = riders { modded.extend(riders.legs.iter().copied()); }
     if let Some(p) = phys.as_deref_mut() {
         p.world.update_queries();
     }
@@ -358,7 +360,15 @@ pub(crate) fn place(
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
     // Kept across frames; drained below, so it starts empty.
     todo.clear();
-    if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
+    // Vehicle seats keep the capsule grounded, but the ride pose already
+    // places both feet. Even easing out a previous drop would move the pelvis.
+    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) {
+        if let Some(root) = body.as_deref().and_then(PlayerBody::third_person_root) {
+            if let Ok(mut st) = states.get_mut(root) {
+                *st = FootIk { legs: st.legs, tilt: [Quat::IDENTITY; 2], ..default() };
+            }
+        }
+    } else if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
         let ch = phys.as_deref().and_then(|p| p.player.as_ref());
         let alive = !is_dead(script.as_deref(), FormId::PLAYER_REF.0);
         let stands = alive && ch.is_none_or(|c| c.grounded && !c.swimming) && !player_use.as_deref().is_some_and(PlayerUse::in_use);
@@ -562,6 +572,75 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<FootIkStats>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounted_pelvis_stays_on_the_bike_after_ground_ik() {
+        use nvf_play::codemod_ride::{bike_frame_from_rotation, RidePose};
+        use nvf_play::furniture::PlayerSeat;
+
+        let marker = Vec3::new(-0.430, 0.858, 0.0);
+        let solve = |degrees: f32| {
+            let lean = degrees.to_radians();
+            let bike = Transform::from_xyz(270.0, 110.0, -340.0)
+                .with_rotation(Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-lean))
+                .with_scale(Vec3::splat(70.0));
+            let rider = space::to_game(bike.transform_point(marker));
+            let pose = RidePose {
+                rider: Vec3::from_array(rider),
+                bike_origin: Vec3::from_array(space::to_game(bike.translation)),
+                bike_frame: bike_frame_from_rotation(bike.rotation),
+                lean,
+                ..default()
+            };
+            let (a, root) = crate::player_body::ride::posed_test_rider(pose);
+            let mut app = App::new();
+            let nodes: Vec<_> = a.locals.iter().map(|&t| app.world_mut().spawn(t).id()).collect();
+            let actor = ActorRig {
+                reference: FormId::PLAYER_REF.0,
+                base: FormId::PLAYER_BASE.0,
+                body: FormId::PLAYER_BASE.0,
+                skeleton: String::new(),
+                skel: a.skel.clone(),
+                nodes: nodes.clone(),
+                base_scale: 1.0,
+            };
+            // Carry a saturated walking offset into the banked frame. A zero
+            // time step keeps the offset intact if ground IK runs or eases out.
+            let legs = legs_of(&actor).unwrap();
+            app.world_mut().entity_mut(nodes[0]).insert((root, FootIk {
+                legs: Some(legs),
+                drop: if degrees == 0.0 { 0.0 } else { -MAX_DROP },
+                tilt: [Quat::IDENTITY; 2],
+                ..default()
+            }));
+            app.init_resource::<Time>()
+                .init_resource::<FootIkStats>()
+                .insert_resource(FootIkSettings { enabled: true })
+                .insert_resource(PlayerSeat { seated: true, hold: Some(rider), ..default() })
+                .insert_resource(PlayerBody::synthetic_script_models((nodes[0], actor), None))
+                .add_systems(Update, place);
+            app.update();
+
+            // Read the entity chain before any rendered-seat correction.
+            let world = app.world();
+            let mut p = Vec3::ZERO;
+            let mut bone = Some(a.skel.by_name["Bip01 Pelvis"]);
+            while let Some(i) = bone {
+                p = world.get::<Transform>(nodes[i]).unwrap().transform_point(p);
+                bone = a.skel.parents[i];
+            }
+            let pelvis = bike.compute_affine().inverse().transform_point3(space::to_bevy(p.to_array()));
+            (pelvis, world.resource::<FootIkStats>().probes, world.get::<FootIk>(nodes[0]).unwrap().at_rest())
+        };
+        let (upright, _, _) = solve(0.0);
+        assert!(upright.distance(marker + Vec3::Y * 0.12) < 0.005);
+        for bank in [-38.7, 38.7] {
+            let (leaned, probes, at_rest) = solve(bank);
+            assert!(leaned.distance(upright) < 0.005, "{bank}: {leaned:?} vs {upright:?}");
+            assert_eq!(probes, 0);
+            assert!(at_rest);
+        }
+    }
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.distance(b) < 1e-3

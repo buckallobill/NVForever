@@ -318,3 +318,183 @@ fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {
     let data = GameData::build(&lo, &schema, table, &json, &refs);
     (forms, refs, data)
 }
+
+/// A code mod's `camera.set_pov` goes through `script.call`: ToggleFirstPerson files the same
+/// view request the NVSE function does, and a bad argument is an error that files nothing.
+#[test]
+fn code_mod_view_calls_file_the_scripted_view_request() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_request, Some(false));
+    assert_eq!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_request, Some(true));
+    g.gaps.view_request = None;
+    assert!(matches!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Str("first".into())]), Some(Err(_))));
+    assert_eq!(g.gaps.view_request, None, "a bad argument changes nothing");
+}
+
+/// `SetCameraEase` files the view change's move for the engine, with or without the aim.
+#[test]
+fn a_code_mod_camera_ease_files_the_move() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.7)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ease_request, Some((0.7, false)));
+    assert_eq!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.5), XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ease_request, Some((0.5, true)));
+    g.gaps.ease_request = None;
+    assert!(matches!(g.invoke_gameplay_extender("SetCameraEase", &ctx, &[XVal::Num(0.0)]), Some(Err(_))));
+    assert_eq!(g.gaps.ease_request, None, "a bad argument changes nothing");
+    assert_eq!(g.invoke_gameplay_extender("SetViewKeyEase", &ctx, &[XVal::Num(0.35)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_key_ease_request, Some(0.35));
+    assert_eq!(g.invoke_gameplay_extender("SetViewKeyEase", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_key_ease_request, Some(0.0));
+    assert!(!g.gaps.knockdown_view, "the engine's own camera until asked");
+    assert_eq!(g.invoke_gameplay_extender("SetKnockdownView", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert!(g.gaps.knockdown_view);
+    assert!(matches!(g.invoke_gameplay_extender("SetKnockdownView", &ctx, &[]), Some(Err(_))));
+    assert!(g.gaps.knockdown_view, "a bad argument changes nothing");
+    assert_eq!(g.invoke_gameplay_extender("SetKnockdownView", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert!(!g.gaps.knockdown_view);
+    let lean = [XVal::Num(100.0), XVal::Num(122.0), XVal::Num(145.0), XVal::Num(1600.0)];
+    assert_eq!(g.invoke_gameplay_extender("SetRideLean", &ctx, &lean), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_lean_request, Some([100.0, 122.0, 145.0, 1600.0]));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideLean", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideAirborne", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_airborne_request, Some(true));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideAirborne", &ctx, &[]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideWaitText", &ctx, &[XVal::Str("You cannot wait while riding.".into())]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_wait_text_request.as_deref(), Some("You cannot wait while riding."));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideWaitText", &ctx, &[XVal::Num(1.0)]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideRebound", &ctx, &[XVal::Num(0.6)]), Some(Ok(XVal::Num(0.0))));
+    let handling = [0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0].map(XVal::Num);
+    assert_eq!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &handling), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_handling_request, Some([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &[XVal::Num(9.0)]), Some(Err(_))));
+    assert_eq!(g.gaps.ride_rebound_request, Some(0.6));
+    assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(10.0), XVal::Num(4.0), XVal::Num(0.8)]), Some(Ok(XVal::from_value(Value::ZERO))));
+    assert_eq!(g.gaps.ride_rider_request, Some([10.0, 4.0, 0.8]));
+    assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(-4.0)]), Some(Ok(XVal::from_value(Value::ZERO))));
+    assert_eq!(g.gaps.ride_rider_request, Some([-4.0, 0.0, 1.0]));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(4.0), XVal::Num(-1.0)]), Some(Err(_))));
+}
+
+/// A code mod's StopIdle ends the actor's idle and drops one still asked for; without an
+/// actor it is an error that stops nothing.
+#[test]
+fn code_mod_stop_idle_ends_the_actors_idle() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let actor = FormId(0x7A01);
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.idle_requests.push(crate::idles::IdleRequest { actor, idle: FormId(0x7A00), source: crate::idles::IdleSource::Script, pov: None });
+    assert_eq!(g.invoke_gameplay_extender("StopIdle", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.idle_stops, [actor]);
+    assert!(g.idle_requests.is_empty());
+    ctx.on = None;
+    assert!(matches!(g.invoke_gameplay_extender("StopIdle", &ctx, &[]), Some(Err(_))));
+    assert_eq!(g.gaps.idle_stops, [actor]);
+}
+
+/// A code mod's IsAiming answers for this machine's own player, named or not; another actor is
+/// an error, not a "no".
+#[test]
+fn code_mod_is_aiming_answers_for_the_player() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    g.jip2.told.aiming = true;
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    ctx.on = None;
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    ctx.on = Some(FormId(0x7A01));
+    assert!(matches!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Err(_))));
+}
+
+/// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
+/// and on a co-op guest (whose DisablePlayerControls does nothing).
+#[test]
+fn code_mod_holster_puts_the_local_players_weapon_away() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    for guest in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = guest;
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        assert_eq!(g.invoke_gameplay_extender("HolsterWeapon", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+        assert_eq!(g.hud.weapon_asks, [(FormId::PLAYER_REF, false)], "guest: {guest}");
+    }
+}
+
+/// A code mod's SetWeaponOut files one draw for the local player, on the host and on a
+/// co-op guest, without a script's lasting hold; 0 and a later HolsterWeapon take it back.
+#[test]
+fn code_mod_weapon_out_asks_for_one_draw() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    for guest in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = guest;
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        assert!(!g.take_draw_ask(), "nothing without a call");
+        assert_eq!(g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+        assert!(g.hud.forced_out.is_empty() && g.hud.weapon_due.is_empty() && g.hud.weapon_asks.is_empty(), "guest: {guest}");
+        assert!(g.take_draw_ask(), "guest: {guest}");
+        assert!(!g.take_draw_ask(), "one call, one draw");
+        for (name, args) in [("HolsterWeapon", vec![]), ("SetWeaponOut", vec![XVal::Num(0.0)])] {
+            g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+            assert_eq!(g.invoke_gameplay_extender(name, &ctx, &args), Some(Ok(XVal::Num(0.0))));
+            assert!(!g.take_draw_ask(), "{name}");
+            assert_eq!(std::mem::take(&mut g.hud.weapon_asks), [(FormId::PLAYER_REF, false)], "{name}");
+        }
+    }
+}
+
+/// It is an error for anybody but the player, and files nothing.
+#[test]
+fn code_mod_weapon_out_is_for_the_player_only() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    for on in [Some(FormId(0x7A01)), None] {
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        for out in [1.0, 0.0] {
+            assert!(matches!(g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(out)]), Some(Err(_))), "{on:?} {out}");
+        }
+    }
+    assert!(!g.hud.draw_ask && g.hud.weapon_asks.is_empty() && g.hud.forced_out.is_empty());
+}
+
+/// Restrained, unconscious, dead or in a menu the player cannot draw, so a mod's ask is
+/// dropped, not kept until it could be done.
+#[test]
+fn code_mod_weapon_out_is_dropped_where_the_player_cannot_draw() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    type Set = fn(&mut Game, bool);
+    let set: [(&str, Set); 4] = [
+        ("restrained", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().restrained = on),
+        ("unconscious", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().unconscious = on),
+        ("dead", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().dead = on),
+        ("menu", |g, on| g.menu = on.then_some(1002)),
+    ];
+    for (what, set) in set {
+        set(&mut g, true);
+        g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+        assert!(!g.take_draw_ask(), "{what}");
+        set(&mut g, false);
+        assert!(!g.take_draw_ask(), "{what}: not kept");
+        g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+        assert!(g.take_draw_ask(), "{what}: over");
+    }
+}

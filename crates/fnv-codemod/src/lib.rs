@@ -35,6 +35,7 @@ pub mod phase4c_world;
 pub mod surface_weather;
 mod plan;
 mod runtime;
+pub mod surface;
 mod ui_files;
 
 pub use cache::{CacheTrust, KEY_FILE, MAX_CACHE_BYTES};

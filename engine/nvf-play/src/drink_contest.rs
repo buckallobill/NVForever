@@ -543,9 +543,9 @@ fn close(time: AidTime, mut screen: ResMut<DrinkScreen>, mut script: Option<ResM
 /// The circle's place and size, interface units: its centre from the view's top, and
 /// the first target's radius on screen. Low in the view, so the drinkers at the bar stay
 /// in sight above it, and above the HUD's bars (their tops at about 800) [design].
-const CIRCLE_TOP: f32 = 560.0;
-const SCALE: f32 = 130.0;
-const PROMPT_BASE: f32 = 735.0;
+pub(crate) const CIRCLE_TOP: f32 = 560.0;
+pub(crate) const SCALE: f32 = 130.0;
+pub(crate) const PROMPT_BASE: f32 = 735.0;
 
 fn draw(mut commands: Commands, screen: Res<DrinkScreen>, time: AidTime, casino: Option<Res<CasinoFaces>>, old: Query<Entity, With<DrinkRoot>>) {
     for e in &old {
@@ -620,7 +620,7 @@ fn draw(mut commands: Commands, screen: Res<DrinkScreen>, time: AidTime, casino:
 }
 
 /// A ring of radius `r` interface units centred at (x, y) from the parent's corner.
-fn ring(p: &mut ChildSpawnerCommands, x: f32, y: f32, r: f32, width: f32, color: Color) {
+pub(crate) fn ring(p: &mut ChildSpawnerCommands, x: f32, y: f32, r: f32, width: f32, color: Color) {
     use crate::interface::u;
     p.spawn((
         Node { position_type: PositionType::Absolute, left: u(x - r), top: u(y - r), width: u(2.0 * r), height: u(2.0 * r), border: UiRect::all(u(width)), border_radius: BorderRadius::MAX, ..default() },
@@ -628,7 +628,7 @@ fn ring(p: &mut ChildSpawnerCommands, x: f32, y: f32, r: f32, width: f32, color:
     ));
 }
 
-fn disc(p: &mut ChildSpawnerCommands, x: f32, y: f32, r: f32, color: Color) {
+pub(crate) fn disc(p: &mut ChildSpawnerCommands, x: f32, y: f32, r: f32, color: Color) {
     use crate::interface::u;
     p.spawn((Node { position_type: PositionType::Absolute, left: u(x - r), top: u(y - r), width: u(2.0 * r), height: u(2.0 * r), border_radius: BorderRadius::MAX, ..default() }, BackgroundColor(color)));
 }

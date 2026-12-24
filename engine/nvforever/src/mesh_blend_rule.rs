@@ -13,6 +13,11 @@
 //! says so in its message ([`LOSS_NOTE`]), whatever the driver: a loss on a version the rule does
 //! not name yet is how it is learnt. That the blend was on is all it claims, not that it was the
 //! cause.
+//!
+//! **Surface weather** (#8632) [design]: the same adapters get no surface weather code in their
+//! shaders ([`hear`]), under the same key. It is compiled into the ground's and the models'
+//! shaders by default, whether or not a mod sets any weather, and an RX 9070 XT lost its device
+//! with it seconds after loading outdoors (graphics-enhanced.md §3.14).
 
 use crate::rt_settings::{refused_note, refused_status, Answer};
 use crate::rtgi_volume::{known_crash_key, DriverRule, Override, KNOWN_CRASH_KEY};
@@ -69,6 +74,11 @@ pub(crate) fn hear(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>)
     let rule = rule_of(&info, windows, windows && crate::wine::version().is_some(), known_crash_key());
     if let Some(line) = line_of(&rule, &info) {
         info!("{line}");
+    }
+    if rule.refuses() {
+        // Heard in the run's first Update, before the renderer specializes its first pipeline.
+        nvf_assets::nif_material::refuse_surface_weather();
+        info!("surface weather: left out of the shaders on this graphics driver for a known crash; a mod's wet ground, snow and dust are not drawn");
     }
     commands.insert_resource(rule);
 }

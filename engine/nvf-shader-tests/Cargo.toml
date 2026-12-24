@@ -60,3 +60,7 @@ path = "tests/rtgi_sky.rs"
 [[test]]
 name = "surface_buffer"
 path = "tests/surface_buffer.rs"
+
+[[test]]
+name = "codemod_surface"
+path = "tests/codemod_surface.rs"

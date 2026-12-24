@@ -406,6 +406,15 @@ impl Game<'_> {
         self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()).and_then(|k| k.shove.take())
     }
 
+    /// Keep a lying knockdown's get-up timer reset to now while its ragdoll is still
+    /// flying or sliding to a stop.
+    pub fn hold_knockdown(&mut self, r: FormId) {
+        let now = self.time;
+        if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying() && k.cause.knockdown()) {
+            k.at = now;
+        }
+    }
+
     /// Take `amount` from `r`'s Fatigue as DamageAV does (an ammo effect's Fatigue Mod).
     pub fn damage_fatigue(&mut self, r: FormId, amount: f64) {
         crate::functions::actor::damage_fatigue(self, r, amount);

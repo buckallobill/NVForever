@@ -2992,9 +2992,10 @@ type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<
 /// move within the interior turns the view to the marker, #9289, and ends the seat, #9791).
 type HoldAndPlayer<'w> = (
     Res<'w, crate::pause::Paused>,
-    Option<Res<'w, crate::coop_hold::CoopHold>>,
+    crate::pause::GameHold<'w>,
     SeamlessScripts<'w>,
     (Option<ResMut<'w, crate::player::Player>>, Option<ResMut<'w, crate::furniture::PlayerSeat>>),
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
 );
 
 type ScreenAndMenus<'w, 's> = (
@@ -3478,7 +3479,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat)): HoldAndPlayer,
+    (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat), mounts): HoldAndPlayer,
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, native_mcm_cfg): ScreenAndMenus,
 ) {
     let _timed = crate::waits::SCRIPTS.enter();
@@ -3491,7 +3492,7 @@ pub(crate) fn run_scripts(
         // The script profiler's frame mark (`NVF_SCRIPT_PROFILE`; nothing when off).
         rt.game.script_profile_frame();
         rt.pause_message_input = false;
-        rt.game.world_runs_in_menu = hold.as_deref().is_some_and(|h| h.world_runs());
+        rt.game.world_runs_in_menu = hold.world_runs();
     }
     st.used.extend(used.read().map(|u| (FormId(u.item), u.limb)));
     if st.rt.is_none() {
@@ -3553,6 +3554,7 @@ pub(crate) fn run_scripts(
                     // Phase 2D: hydrate `codemod_vehicles_v1` (vehicle poses & trunk items).
                     if let Some(b2d) = code_mods.as_deref().and_then(|l| l.phase2d_bridge()) {
                         b2d.restore_from_save(saved_code_mods.codemod_vehicles_v1.clone());
+                        b2d.restore_surfaces(saved_code_mods.surfaces_v1.clone());
                     }
                     // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
                     let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {
@@ -3771,7 +3773,7 @@ pub(crate) fn run_scripts(
         }
     }
     let door_holds = seamless.as_deref().is_some_and(|s| s.holds_world());
-    if (paused.0 && !hold.as_deref().is_some_and(|h| h.world_runs())) || covered || door_holds {
+    if hold.holds() || covered || door_holds {
         // Under a loading screen the game is held for everyone, not only for the
         // scripts: the AI (`nvforever` residents: packages, Dialogue packages' force
         // greets, hellos, combat) reads `Game::loading` and does nothing until the
@@ -4158,6 +4160,14 @@ pub(crate) fn run_scripts(
                 info!("test aid NVF_PLAY_TEST_STRESS: a script's move of the player to {:?} / {:?} at {:?} left out", t.interior, t.world, t.feet);
             }
             ScriptEffect::Travel(t) | ScriptEffect::DoorTravel(t, _) => {
+                if let (Some(d),Some(m))=(door,mounts.as_deref()) {
+                    if m.confirm_door(&mut sim,Some(rt),d,t,true) {
+                        screen.arriving=true;
+                        screen.black_next=true;
+                        travel.write(TravelRequest(t));
+                        continue;
+                    }
+                }
                 // A move to where the player already stands (VCG00 stage 0's MoveTo to the
                 // new game's start) needs no loading; one to a spot a step away needs none
                 // either, but the player is put there (#8915: `player.SetPos y` by 13 units

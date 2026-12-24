@@ -71,7 +71,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `ui-menus` | `ui_menus` | `v03::ui_menus` |
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
-| `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
+| `pad-input` | `input.pad_active` only (the rest is not in Luau yet) | `v03::pad_input` |
 | `player-facing` | not yet (needs a Luau host rebuild) | `v03::player_facing` |
 | `visual-share` | not yet (needs a Luau host rebuild) | `v03::visual_share` |
 
@@ -210,7 +210,10 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `clear-reverb-zone`, `clear-all-reverb-zones`, and `get-active-reverb-zone`.
 
 ### 9. Controller input (`pad-input`, `input.bind`)
-- `pad-active()`: whether the controller is the device in use this frame.
+- `pad-active()`, in Luau `input.pad_active()`: whether the controller is the
+  device in use this frame. A mod's own camera needs it: `input-camera.axis`'s
+  `look-x`/`look-y` are the right stick (-1..1, up positive) on a controller and
+  the mouse's motion (down positive) otherwise.
 - `pad-axis(axis)`: `left-x`, `left-y`, `right-x`, `right-y` (-1..1, y up, the
   game's dead zones), `left-trigger`, `right-trigger` (0..1). Like
   `input-camera.axis`, they are read only while the controller is in use.
@@ -278,6 +281,57 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   left-stick movement directly, so seated vehicle and override-camera mods
   continue receiving player movement input even while on-foot `MoveIntent` is
   zeroed [design, #6715].
+- **Player view switch (`camera.set_pov` / `camera.get_pov`, Luau 0.3 and 0.3.1):**
+  `camera.set_pov("first")` or `camera.set_pov("third")` asks the engine to switch the
+  player's view at its next frame, the same request `ToggleFirstPerson` files; any other
+  string raises a Luau error. It returns `true` when the request was filed and `false`
+  when the host refused it (no game attached, or `script.functions` / `game.write` not
+  granted), never an error. `camera.get_pov()` returns `"first"` or `"third"` (as the engine last
+  showed it: a request filed this frame reads back from the next), or `nil` when unavailable. A mod that goes third
+  person on mount reads `get_pov()` first and restores it on dismount.
+- **Quicker next holster (`SetNextHolsterSpeed`, Luau, through `script.call`):**
+  `script.call("SetNextHolsterSpeed", nil, { 2 })` plays the local player's next holster
+  twice as fast, first and third person, and the weapon counts as holstered that much
+  sooner. The speed is held to 0.25 to 4, applies to that one holster only, and is dropped
+  if no holster starts within 1 second, so call it just before (or with) the call that puts
+  the weapon away. It needs `script.functions` and `game.write`. It raises a Luau error
+  when refused or on a build without it: wrap it in `pcall`. Other players see the holster
+  at its usual speed [design].
+- **Put the weapon away (`HolsterWeapon`, Luau, through `script.call`):**
+  `script.call("HolsterWeapon", 0x14, {})` holsters the local player's weapon, on the host
+  and on a co-op guest alike. It locks nothing: the player can draw again at once. It needs
+  `script.functions` and `game.write`. `DisablePlayerControls` does nothing on a guest, so
+  use this instead.
+- **Take the weapon out (`SetWeaponOut`, Luau, through `script.call`):**
+  `script.call("SetWeaponOut", 0x14, { 1 })` draws the local player's weapon at the next
+  frame, on the host and on a co-op guest alike, as if they had pressed Ready Item.
+  Anybody but the player is an error. Where the player could not draw, it does nothing and
+  the ask is not kept for later: in a menu or a conversation, on furniture, in a vehicle,
+  in V.A.T.S., restrained, unconscious or dead, or with the fighting controls off. (On a
+  mount a mod attached the player to it draws.) Unlike a script's `SetWeaponOut 1`
+  it holds nothing drawn, so the player and `HolsterWeapon` can put the weapon away for
+  good; `{ 0 }` is `HolsterWeapon`. Read the outcome with `IsWeaponOut` once the draw has
+  played. It needs `script.functions` and `game.write`, and raises a Luau error when refused
+  or on a build without it: wrap it in `pcall`.
+- **Is the player aiming (`IsAiming`, Luau, through `script.call`):**
+  `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
+  gun out, whether aiming is set to hold or to toggle. It answers for the player only;
+  another actor is an error. On a co-op guest it answers for the guest.
+- **End an idle (`StopIdle`, Luau, through `script.call`):**
+  `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
+  package's or a script's) at the next frame. The game may start another right after: an
+  NPC still fleeing cowers again. It needs `script.functions` and `game.write`. On a co-op
+  guest it changes that player's own copy only.
+- **Nobody can use or talk to it (`SetInteractionDisabled`, Luau, through `script.call`):**
+  `script.call("SetInteractionDisabled", ref, { 1 })` takes the prompt and the name off one
+  placed reference, and activating it by hand does nothing; `{ 0 }` gives both back. A
+  script's `Activate` still works. `script.call("GetInteractionDisabled", ref, {})` returns 1
+  while a script or any mod has it off. Each mod holds its own (at most 1024 references), so
+  `{ 0 }` never undoes a script's or another mod's. It ends by itself when the mod is
+  unloaded, reloaded or stopped by an error, and with a load; no save keeps it. It counts for
+  the player on this machine only: in co-op, call it on each machine. It needs
+  `script.functions` and `game.write`, and raises a Luau error when refused or on a build
+  without it: wrap it in `pcall`.
 
 ## Clean-room & packaging rules
 
@@ -295,6 +349,23 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
 - With `assets.preload`, call `assets.preload` before travel. Poll `assets.get_status`, cancel obsolete requests with `assets.cancel` and drop finished tickets with `assets.release`. Inspect limits with `assets.budget_snapshot()`. Choose Legacy glTF import under Code Mods for base-colour-only models without mipmaps.
 - With `world.build`, use `world_builder.set_cell_environment` and `world_builder.request_travel`. Wait for `travel_status` to report arrival before starting a scene. Use `cancel_travel` or `release_travel` on the same table.
 - With `input.bind`, `camera.set_layer_with_body` can hide the player body or both body and arms. With `events`, subscribe through `events_v031.subscribe_v031` and receive `on_event_v031(kind, data)`.
+- While the full Pip-Boy is up, from the start of the raise to the end of the lowering, camera pose and body-visibility layers rest if one of them says where the player's eye is (`override_pos` with `hide-head`, weight 0 is enough): they are kept, have no effect, and are back with the view, the Pip-Boy is viewed from that eye, movement locks stay, and `camera.get_pov` keeps answering the view the player had. Without such a layer nothing changes.
+
+### Attached camera (`api = "0.3.1"`, `input.bind`)
+
+[design] `camera.set_attached_layer(spec, attach, visibility?)` puts the camera on a vehicle, one of its parts, a skinned rig or its bone, an actor, or whatever the local player sits in (`anchor = { seated = true }`, which a co-op guest can use for a host's vehicle). The engine places it once per drawn frame from the pose the anchor is drawn with, so a script does not move it each tick and it cannot step against what it follows. The calls are part of the 0.3.1 `input-camera-ext` interface; there is no new WIT version.
+
+- `offset` and `look_at` are `{x = right, y = forward, z = up}` in the anchor's space, in game units; `yaw_deg` and `pitch_deg` turn the view from the anchor's forward.
+- `look = "fixed"` (default), `"free"` (the player looks around within `yaw_limit_deg`, `pitch_up_deg`, `pitch_down_deg`; `recenter_after` seconds without input swings back at `recenter_rate`), or `"player"` (the player's own aim, with its crosshair). `camera.attached_look()` returns free look's yaw and pitch.
+- `smoothing` and `height_smoothing` are seconds of trail, `height_lag_max` limits the height trail, `tilt` is how much of the anchor's pitch and roll the camera takes (`0..1`), `collide` pulls it in at walls (on by default).
+- It is one more camera layer: `priority` orders it against the others, a layer above it that sets `override_pos` takes the camera, `camera.clear_layer(spec.name)` removes it. `lock_player_movement` is set in the attach table.
+- The first-person arms move with it while it is within 100 units of the player's eye, unless they are posed on the seat the player rides. A view that should show no arms uses `hide-all`.
+- It rests during a conversation, while another camera (free, scripted, photo, kill cam) has the view, and, with `rests_under_pipboy = true` (off by default), while the full Pip-Boy is up. If the anchor is gone the player's own camera stands.
+- As with any camera layer, shots, picking and sound come from the player, not from the camera. With `look = "player"` the crosshair and shots follow the camera's line. With `"free"` the player's pitch reads 0, so a mounted gun that aims by the player's look wants `"player"`.
+
+The offset, `look_at` and the angles you write once a movement tick are drawn in between
+the ticks, so a camera you move by script moves evenly. A move of more than 40 units or
+20 degrees in one write is a cut.
 
 ### Audio Control, Live Acoustics & Raycast-Batch (`api = "0.3.1"`)
 

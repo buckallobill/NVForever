@@ -62,7 +62,7 @@ pub struct OutfitsPlugin;
 /// [`arm_creatures`] within the same frame (unmatched/unloaded actors are dropped at the
 /// end of `arm_creatures`) [design].
 #[derive(Resource, Default)]
-struct PendingCreatureReloads(BTreeMap<FormId, u32>);
+pub(crate) struct PendingCreatureReloads(BTreeMap<FormId, u32>);
 
 impl Plugin for OutfitsPlugin {
     fn build(&self, app: &mut App) {
@@ -289,7 +289,7 @@ fn same_worn(actors: &fnv_actor::ActorForms, worn: &[FormId], weapon: Option<For
 }
 
 #[allow(clippy::too_many_arguments)]
-fn follow_inventory(
+pub(crate) fn follow_inventory(
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,
     sim: Option<Res<SimState>>,
@@ -558,7 +558,7 @@ pub(crate) mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     const ARMOUR: FormId = FormId(1);
-    const WEAPON: FormId = FormId(2);
+    pub(crate) const WEAPON: FormId = FormId(2);
     pub(crate) const OTHER: FormId = FormId(3);
 
     fn forms() -> fnv_actor::ActorForms {
@@ -805,7 +805,7 @@ pub(crate) mod tests {
             let shape = (name != "skeleton").then_some(name);
             std::fs::write(dir.0.join("meshes").join(format!("{name}.nif")), model_nif(shape)).unwrap();
         }
-        for name in ["mtidle", "1hpholster", "2hrholster", "h2hholster"] {
+        for name in ["mtidle", "1hmholster", "1hpholster", "2hrholster", "h2hholster"] {
             std::fs::write(dir.0.join("meshes").join(format!("{name}.kf")), idle_kf()).unwrap();
         }
         add_files(&dir.0);
@@ -838,7 +838,7 @@ pub(crate) mod tests {
 
     /// [`spawn_fixture`] with a change to the actor forms first. The simulation is there
     /// while the actor spawns, as in a game: the hit-volume marks are told from it.
-    fn spawn_fixture_as(dead: bool, change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
+    pub(crate) fn spawn_fixture_as(dead: bool, change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
         spawn_fixture_with(dead, equipped(), |_| {}, change)
     }
 

@@ -194,6 +194,44 @@ pub enum RigCommand {
     DeathHold { actor: u32, seconds: f32 },
 }
 
+impl RigCommand {
+    /// The actor whose rig it is for.
+    pub fn actor(&self) -> u32 {
+        match self {
+            Self::SetModes { actor, .. }
+            | Self::SetTargets { actor, .. }
+            | Self::Impulse { actor, .. }
+            | Self::HitReactions { actor, .. }
+            | Self::DeathHold { actor, .. } => *actor,
+        }
+    }
+}
+
+/// Why the engine takes no rig command for an actor now: told to the mod as the
+/// command's error, never dropped without a word (design §6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RigRefusal {
+    /// No rig is built for it (not yet, or its skeleton has no ragdoll).
+    NotBuilt,
+    /// Dead: the corpse's ragdoll has the body.
+    Dead,
+    /// Knocked out or unconscious.
+    OutCold,
+    /// In a conversation.
+    Talking,
+}
+
+impl std::fmt::Display for RigRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotBuilt => "no rig built for this actor",
+            Self::Dead => "the actor is dead: the engine has its body",
+            Self::OutCold => "the actor is out cold: the engine has its body",
+            Self::Talking => "the actor is in a conversation: the engine has its body",
+        })
+    }
+}
+
 /// A rig's bodies: their bones' names and each one's joint parent body
 /// (-1 for the root).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -660,6 +698,17 @@ pub enum RootMotionMode {
     EngineVelocity,
 }
 
+/// Where a `walk-to` stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalkState {
+    #[default]
+    Idle,
+    Walking,
+    Arrived,
+    Blocked,
+    LetGo,
+}
+
 /// Committed Phase 4A command from a gameplay-tier call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase4aCommand {
@@ -671,12 +720,27 @@ pub enum Phase4aCommand {
     ReleasePose {
         token: HandleToken,
     },
+    /// Draw this pose claim's poses as written (`on`), or blended between steps.
+    DrawAsWritten {
+        token: HandleToken,
+        on: bool,
+    },
     ClaimMovement {
         token: HandleToken,
         actor: u32,
         mode: RootMotionMode,
     },
     ReleaseMovement {
+        token: HandleToken,
+    },
+    /// Walk the player to `x`, `y`, under its movement claim `token`.
+    WalkTo {
+        token: HandleToken,
+        x: f32,
+        y: f32,
+        heading: Option<f32>,
+    },
+    StopWalk {
         token: HandleToken,
     },
     /// A physical rig on `actor` (design §6.5).
@@ -709,6 +773,11 @@ pub trait Phase4aHost: Send + Sync {
         Vec::new()
     }
 
+    /// Where the walk asked under the movement claim `token` stands.
+    fn walk_state(&self, _owner: &OwnerScope, _token: HandleToken) -> WalkState {
+        WalkState::Idle
+    }
+
     /// Bytes of `path` inside `mod_id`'s package; the engine confines the read.
     fn read_package_file(&self, _mod_id: &str, _path: &str) -> Result<Vec<u8>, String> {
         Err("package files are unavailable on this host".into())
@@ -725,6 +794,11 @@ pub trait Phase4aHost: Send + Sync {
     }
 
     fn rig_info(&self, _actor: u32) -> Option<RigInfo> {
+        None
+    }
+
+    /// Why a rig command for `actor` is not taken now; `None`: it is.
+    fn rig_refusal(&self, _actor: u32) -> Option<RigRefusal> {
         None
     }
 
@@ -746,6 +820,11 @@ pub trait Phase4aHost: Send + Sync {
 
     /// The share of the motion budget `mod_id`'s calls took the last frame.
     fn motion_load(&self, _mod_id: &str) -> Option<f32> {
+        None
+    }
+
+    /// The time the frame is drawn at, in movement steps (`motion-types.draw-clock`).
+    fn draw_clock(&self) -> Option<f64> {
         None
     }
 

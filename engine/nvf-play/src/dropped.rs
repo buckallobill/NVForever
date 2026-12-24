@@ -198,6 +198,20 @@ fn scene_descriptor(world: &fnv_sim::World<'_>, base: FormId, reference: Option<
     reference.and_then(|r| world.temporary_scene_placement(r)).or_else(|| world.temporary_scene_base(base).cloned())
 }
 
+/// The form whose record a created reference of `base` is drawn from: the original of a
+/// session alias, what a code mod's item was cloned from, else `base` itself.
+pub(crate) fn drawn_source(world: &fnv_sim::World<'_>, base: FormId) -> FormId {
+    if let Some(descriptor) = world.temporary_scene_base(base) {
+        return descriptor.original;
+    }
+    world.forms.runtime_look(base).and_then(|look| look.source).unwrap_or(base)
+}
+
+/// The own model of a code mod's item, as an archive path.
+pub(crate) fn own_model(world: &fnv_sim::World<'_>, base: FormId) -> Option<String> {
+    world.forms.runtime_look(base)?.model.clone()
+}
+
 /// The same resolved model for created drawing and collision. Session aliases keep
 /// their identity, with immutable metadata from their known authored original; the
 /// model is the one `reference` (when given) was placed with.
@@ -213,12 +227,17 @@ pub fn created_model_path(d: &crate::PlayData, world: &fnv_sim::World<'_>, base:
             // not acquire collision through the same path.
             path.filter(|path| world.forms.sig(descriptor.original) != Some(*b"MISC") || !crate::script_draw::is_marker(path))
         }
-        None => model_path(d, base, mods),
+        None => own_model(world, base).or_else(|| model_path(d, drawn_source(world, base), mods)),
     }
 }
 
 fn created_draws_model(d: &crate::PlayData, world: &fnv_sim::World<'_>, base: FormId, reference: Option<FormId>, mods: u8) -> bool {
-    let Some(descriptor) = scene_descriptor(world, base, reference) else { return draws_model(d, base, mods) };
+    let Some(descriptor) = scene_descriptor(world, base, reference) else {
+        return match own_model(world, base) {
+            Some(path) => !crate::script_draw::is_marker(&path),
+            None => draws_model(d, drawn_source(world, base), mods),
+        };
+    };
     // A selected replacement NIF may differ from an authored SpeedTree model.
     // Type comes from the original; drawable model kind comes from the same
     // selected path physics consumes, rather than the original's stale path.
@@ -334,6 +353,8 @@ struct DroppedSyncKey {
     cell_count: usize,
     cell_sig: u64,
     drawn_len: usize,
+    /// `FormStore::runtime_look_gen`: a code mod's item got another look.
+    look_gen: u64,
 }
 
 #[inline]
@@ -353,6 +374,7 @@ fn sync_drawn(
     mut models: ModelCtx,
     mut not_drawn: Local<BTreeSet<(FormId, u8)>>,
     mut last_sync: Local<Option<DroppedSyncKey>>,
+    mut look_gen: Local<u64>,
     phys: Option<Res<crate::phys::PhysState>>,
 ) {
     let redraw_empty = phys.as_deref().is_none_or(|p| p.between.redraw.is_empty());
@@ -372,6 +394,7 @@ fn sync_drawn(
         cell_count,
         cell_sig,
         drawn_len: drawn.0.len(),
+        look_gen: sim.world.forms.runtime_look_gen(),
     };
     if *last_sync == Some(sync_key) {
         if redraw_empty {
@@ -401,6 +424,18 @@ fn sync_drawn(
         }
         kept
     });
+    // A code mod's items are drawn anew when one of them got another look.
+    if std::mem::replace(&mut *look_gen, sync_key.look_gen) != sync_key.look_gen {
+        let of_mod = |base: FormId| fnv_save::is_codemod_runtime_form(base.0);
+        not_drawn.retain(|(base, _)| !of_mod(*base));
+        drawn.0.retain(|id, r| {
+            let kept = !sim.world.peek(FormId(*id)).is_some_and(|s| of_mod(s.base));
+            if !kept {
+                commands.entity(r.root).try_despawn();
+            }
+            kept
+        });
+    }
     // Created actors (PlaceAtMe of an actor base) are actors, drawn and moved by the
     // engine's residents (nvforever `residents.rs`), not dropped items.
     let forms = sim.world.forms;
@@ -436,7 +471,10 @@ fn sync_drawn(
         let w = wanted[&id];
         let (cell_e, origin) = loaded[&w.cell];
         let Some((base, mods)) = sim.world.peek(FormId(id)).map(|s| (s.base, s.extra.mods)) else { continue };
-        let original = sim.world.temporary_scene_base(base).map_or(base, |descriptor| descriptor.original);
+        let original = drawn_source(&sim.world, base);
+        let own = own_model(&sim.world, base).is_some();
+        // A code mod's own model has no look of its own for each mod combination.
+        let mods = if own { 0 } else { mods };
         let shown_mods = drawn_mods(&d, original, mods, |p| models.data.vfs.exists(p));
         if shown_mods != mods {
             warn_once!("dropped reference 0x{id:08X}: the model of its mods is in no archive or folder; it draws its plain model (#6087)");
@@ -470,7 +508,7 @@ fn sync_drawn(
             pending_spawn = true;
             continue;
         };
-        let swaps = model_swaps(&d, original, mods);
+        let swaps = if own { Vec::new() } else { model_swaps(&d, original, mods) };
         let Some(model) = models.model_swapped(&path, false, &swaps) else {
             warn_once!("dropped reference 0x{id:08X}: model {path} could not be loaded");
             pending_spawn = true;
@@ -550,6 +588,7 @@ fn sync_drawn(
             cell_count,
             cell_sig,
             drawn_len: drawn.0.len(),
+            look_gen: sync_key.look_gen,
         },
     );
 }

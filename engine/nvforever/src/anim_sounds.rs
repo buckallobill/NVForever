@@ -492,12 +492,18 @@ fn player_keys(
     mut footsteps: MessageWriter<PlayerFootstep>,
     mut seen: Local<Vec<(Playing, f32)>>,
     mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    seat: Option<Res<nvf_play::furniture::PlayerSeat>>,
 ) {
     let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
     let s = &mut *s;
     build(s, &sfx);
     s.now = time.elapsed_secs();
-    jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player);
+    // A rider's ride leaves the ground and lands, not the rider's boots.
+    if seat.is_some_and(|seat| seat.riding()) {
+        s.air = None;
+    } else {
+        jumps_and_landings(s, &mut out, &mut phys, &d, location.world, &player);
+    }
     let Some((a, first, worn)) = body.heard() else { return };
     let foley = match s.worn.get(worn) {
         Some(f) => f.clone(),

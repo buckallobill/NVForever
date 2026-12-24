@@ -2249,6 +2249,34 @@ pub(crate) struct PlacedScripted<'a> {
     refs: Vec<FormId>,
 }
 
+/// Queued vehicle ownership / upgrade / attachment update sent from a code mod
+/// via `script.call("SetVehicleCustomization", ...)` for the engine's vehicle
+/// customization bridge to apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VehicleCustomCmd {
+    pub target: String,
+    pub owner_kind: String,
+    pub owner_id: u32,
+    pub engine_stage: u8,
+    pub bobble_asset: String,
+    pub bobble_marker: String,
+    pub armor_tier: u8,
+    pub storage_tier: u8,
+}
+
+/// Queued vehicle paint update sent from a code mod via `script.call("SetVehiclePaint", ...)`.
+///
+/// `target` is `"handle:<token>"`, `"key:<vehicle_key>"`, or `"preview:<panel_key>:<widget_id>"`.
+/// Empty `color` (or `"off"`/`"clear"`/`"default"`) removes paint and restores factory textures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VehiclePaintCmd {
+    pub target: String,
+    pub color: String,
+    pub stage: u8,
+    pub material: String,
+    pub dir: String,
+}
+
 pub struct Game<'a> {
     pub data: &'a GameData,
     pub(crate) code_mod_events: Option<crate::code_mod::State>,
@@ -2748,6 +2776,12 @@ pub struct Game<'a> {
     /// Crimes being reported, trespass warnings and karma changes for the engine
     /// (`crate::crime`); what lasts is in [`PlayerState`]. Not part of the saved state.
     pub crimes: crate::crime::Crimes,
+    /// Queued general vehicle ownership/upgrade/attachment updates from code mods,
+    /// drained by the engine's vehicle customization bridge each frame. Not saved here.
+    pub vehicle_custom_cmds: Vec<VehicleCustomCmd>,
+    /// Queued vehicle paint updates from code mods (`SetVehiclePaint`), drained by the
+    /// engine's vehicle customization / paint bridge each frame. Not saved here.
+    pub vehicle_paint_cmds: Vec<VehiclePaintCmd>,
     /// Pickpocketing: who caught the player, planted explosives (`crate::pickpocket`).
     pub pickpocket: crate::pickpocket::State,
     pub world: World<'a>,
@@ -3064,6 +3098,10 @@ pub struct Game<'a> {
     /// layer that moves actors last took them ([`Game::take_teleported`]): it has to
     /// start them again from where they are now. Not saved.
     pub teleported: BTreeSet<FormId>,
+    /// Actors a code mod has down in its physical rig, or just getting up from it: the
+    /// engine tells it each frame. Off their furniture, and their package waits for them,
+    /// as for one knocked out (`fnv_ai`, `Ai::let_go_if_fallen`). Not saved.
+    pub rig_down: BTreeSet<FormId>,
     /// Rotate: this frame's turn per reference (axis 0–2, degrees per second); the last
     /// call of the frame counts. Applied at the end of [`Game::tick`]. Not saved.
     pub rotations: BTreeMap<FormId, (usize, f64)>,
@@ -4732,6 +4770,8 @@ impl<'a> Game<'a> {
             console_requests: Vec::new(),
             mfg: Default::default(),
             crimes: Default::default(),
+            vehicle_custom_cmds: Vec::new(),
+            vehicle_paint_cmds: Vec::new(),
             pickpocket: Default::default(),
             world,
             cfg,
@@ -4827,6 +4867,7 @@ impl<'a> Game<'a> {
             moved: BTreeSet::new(),
             placed_scripted: PlacedScripted::default(),
             teleported: BTreeSet::new(),
+            rig_down: BTreeSet::new(),
             rotations: BTreeMap::new(),
             turned: BTreeSet::new(),
             player_heading: None,
@@ -8666,8 +8707,32 @@ impl<'a> Game<'a> {
         Some(id)
     }
 
-    /// Discard an instance's pending boxes and replies without choosing a button.
+    /// SetInteractionDisabled for a code mod's instance: the player on this machine gets no
+    /// prompt on `target` and cannot activate it by hand. Each instance holds its own, so
+    /// turning it back on leaves a script's or another mod's in place. The game state is new
+    /// after a load and no save holds this; [`Game::code_mod_purge_boxes`] ends it with the
+    /// instance.
+    pub fn code_mod_set_interaction_disabled(&mut self, instance_id: u64, target: FormId, off: bool) -> Result<(), String> {
+        let held = &mut self.gaps.mod_interaction_disabled;
+        if off {
+            let mine = held.entry(instance_id).or_default();
+            if mine.len() >= crate::ext_state::nvse_gaps::MAX_MOD_INTERACTION_DISABLED && !mine.contains(&target) {
+                return Err("SetInteractionDisabled: too many references held by this mod".to_string());
+            }
+            mine.insert(target);
+        } else if let Some(mine) = held.get_mut(&instance_id) {
+            mine.remove(&target);
+            if mine.is_empty() {
+                held.remove(&instance_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Discard an instance's pending boxes and replies without choosing a button, and turn
+    /// back on what it had the player's interaction turned off for.
     pub fn code_mod_purge_boxes(&mut self, instance_id: u64) {
+        self.gaps.mod_interaction_disabled.remove(&instance_id);
         let Some(state) = &mut self.code_mod_events else {
             return;
         };

@@ -7,6 +7,9 @@
 //! PNG/DDS decoding), procedural mesh instances, and layered post-process
 //! overrides (with an empty-layer fast path).
 
+mod dust;
+pub use dust::DustQuality;
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
@@ -115,11 +118,17 @@ pub struct CodemodVfxState {
     emitters: BTreeMap<(OwnerScope, HandleToken), EmitterEntry>,
     pending_bone_bursts: Vec<ParticleEmitterSpec>,
     particles: Vec<LiveParticle>,
+    dust: dust::Pool,
     particle_mesh: Option<Handle<Mesh>>,
     particle_tex: Option<Handle<Image>>,
     decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
     decals: BTreeMap<(OwnerScope, HandleToken), DecalEntry>,
     meshes: BTreeMap<(OwnerScope, HandleToken), MeshEntry>,
+    /// Mesh models being read off the frame, and what is asked of the meshes waiting for one, in order.
+    models: crate::codemod_vehicles::ModelReads,
+    held: Vec<Phase2aAction>,
+    /// Each mod's ride pose clip, with the mod's reload count when it was read.
+    poses: BTreeMap<String, (u64, Option<crate::player_body::ride::BasePose>)>,
     post_layers: BTreeMap<(OwnerScope, LayerName), PostLayerEntry>,
     pub resolved_post: Option<ResolvedPostProcess>,
     pub beams_drawn: u32,
@@ -130,12 +139,22 @@ pub struct CodemodVfxState {
 }
 
 impl CodemodVfxState {
+    /// Whether the mesh `token` is still waiting for its model.
+    pub(crate) fn mesh_waits(&self, token: HandleToken) -> bool {
+        self.held.iter().any(|a| matches!(a, Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { token: t, .. }) if *t == token))
+    }
+
     pub fn mesh_root_entity(&self, owner: &OwnerScope, token: HandleToken) -> Option<Entity> {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.entity)
     }
 
     pub(crate) fn mesh_visibility(&self, owner: &OwnerScope, token: HandleToken) -> Option<Visibility> {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.requested_visibility)
+    }
+
+    /// The mesh drawn for a handle, and who owns it.
+    pub(crate) fn mesh_by_token(&self, token: HandleToken) -> Option<(&OwnerScope, Entity)> {
+        self.meshes.iter().find(|((_, tok), _)| *tok == token).map(|((owner, _), entry)| (owner, entry.entity))
     }
 
     pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
@@ -609,7 +628,7 @@ fn spawn_one_particle(
     spec: &ParticleEmitterSpec,
     rng: &mut u64,
 ) {
-    if state.particles.len() >= MAX_CODEMOD_PARTICLES {
+    if state.particles.len() + state.dust.len() >= MAX_CODEMOD_PARTICLES {
         return;
     }
     let mesh = state
@@ -761,6 +780,38 @@ fn retire_vfx_handle(
     }
 }
 
+/// Parts this frame's actions into those to run and those that wait. A mesh whose model `waits` is held back, with
+/// the later changes to that mesh; everything else runs now. A mesh released while it waits is forgotten.
+fn hold_waiting(actions: Vec<Phase2aAction>, mut waits: impl FnMut(&OwnerScope, &str) -> bool) -> (Vec<Phase2aAction>, Vec<Phase2aAction>) {
+    let (mut run, mut held) = (Vec::with_capacity(actions.len()), Vec::new());
+    let mut waiting: Vec<(OwnerScope, HandleToken)> = Vec::new();
+    for action in actions {
+        match &action {
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, spec }) if waits(owner, &spec.asset) => {
+                waiting.push((owner.clone(), *token));
+                held.push(action);
+                continue;
+            }
+            Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner, token, .. }) if waiting.iter().any(|(o, t)| o == owner && t == token) => {
+                held.push(action);
+                continue;
+            }
+            Phase2aAction::Scope(event) => {
+                let gone = |o: &OwnerScope, t: &HandleToken| match event {
+                    ScopeEvent::HandlesReleased { owner, released } => o == owner && released.iter().any(|(r, _)| r == t),
+                    ScopeEvent::OwnerRetired { owner, .. } => o == owner,
+                    ScopeEvent::LayersCleared { .. } => false,
+                };
+                waiting.retain(|(o, t)| !gone(o, t));
+                held.retain(|a| !matches!(a, Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner, token, .. } | Phase2aCommand::UpdateMeshInstance { owner, token, .. }) if gone(owner, token)));
+            }
+            _ => {}
+        }
+        run.push(action);
+    }
+    (run, held)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn drive_vfx(
     mut commands: Commands,
@@ -777,6 +828,7 @@ pub fn drive_vfx(
     mut point_lights: Query<&mut PointLight>,
     mut spot_lights: Query<&mut SpotLight>,
     mut transforms: Query<(&mut Transform, &mut Visibility)>,
+    (quality, sky): (Option<Res<DustQuality>>, Option<Res<crate::sky::SkyState>>),
 ) {
     // Expire previous frame's one-shot `draw-beam` meshes.
     for e in state.frame_beams.drain(..) {
@@ -789,8 +841,27 @@ pub fn drive_vfx(
         .ok()
         .map_or(Quat::IDENTITY, |gt| gt.to_scale_rotation_translation().1);
 
+    if state.dust.running() {
+        if let Some(mats) = pbr_materials.as_deref_mut() {
+            let eye = cam.single().map_or(Vec3::INFINITY, GlobalTransform::translation);
+            let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
+            state.dust.advance(&mut commands, mats, &mut transforms, (eye, cam_rot), wind, dt);
+        }
+    }
+
     if let Some(bridge) = bridge.as_deref() {
-        let actions = bridge.drain_vfx();
+        let mut actions = std::mem::take(&mut state.held);
+        actions.extend(bridge.drain_vfx());
+        if state.models.ready() {
+            if let (Some(cache), Some(pbr), Some(bindposes)) = (asset_cache.as_deref_mut(), pbr_materials.as_deref_mut(), inverse_bindposes.as_deref_mut()) {
+                state.models.keep(cache, &mut meshes, &mut materials, pbr, &mut images, bindposes);
+            }
+        }
+        let cached = pbr_materials.is_some() && inverse_bindposes.is_some();
+        // Reading a model here stopped the game for half a second.
+        let models = &mut state.models;
+        let (actions, held) = hold_waiting(actions, |owner, asset| cached && models.waits(asset_cache.as_deref(), Some(bridge), &owner.mod_id, asset, true));
+        state.held = held;
         let mut post_dirty = false;
         let mut beams_this_frame: HashMap<String, usize> = HashMap::new();
         for action in actions {
@@ -994,6 +1065,45 @@ pub fn drive_vfx(
                             entry.spec = spec;
                         }
                     }
+                    Phase2aCommand::EmitDust { spec, motion, facing_light } => {
+                        let VfxAnchor::World(pos) = &spec.anchor else { continue };
+                        let Ok(camera) = cam.single() else { continue };
+                        let origin = nvf_play::space::to_bevy(*pos);
+                        if !dust::nearby(origin, camera.translation()) {
+                            continue;
+                        }
+                        let quality = quality.as_deref().copied().unwrap_or_default();
+                        let count = quality.slices(pbr_materials.is_some());
+                        if state.particles.len() + state.dust.len() + count > MAX_CODEMOD_PARTICLES {
+                            continue;
+                        }
+                        let mut rng = 0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
+                        if count == 1 {
+                            let spec = match &motion {
+                                Some(m) => {
+                                    let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
+                                    dust::simple(&spec, m, wind)
+                                }
+                                None => spec,
+                            };
+                            spawn_one_particle(
+                                &mut commands, &mut state, &mut meshes, &mut images,
+                                &mut materials, cam_rot, origin, &spec, &mut rng,
+                            );
+                        } else if let Some(mats) = pbr_materials.as_deref_mut() {
+                            if !state.dust.room(count) {
+                                continue;
+                            }
+                            let mesh = state.particle_mesh.get_or_insert_with(|| {
+                                meshes.add(Rectangle::new(1.0, 1.0))
+                            }).clone();
+                            let tex = state.particle_tex.get_or_insert_with(|| {
+                                images.add(crate::codemod_weather::soft_radial_puff_image())
+                            }).clone();
+                            state.dust.emit(&mut commands, mats, (mesh, tex), (&spec, motion, facing_light), origin, &mut rng);
+                            state.particles_emitted = state.particles_emitted.wrapping_add(count as u32);
+                        }
+                    }
                     Phase2aCommand::BurstParticles { spec, .. } => match &spec.anchor {
                         VfxAnchor::World(p) => {
                             let origin = nvf_play::space::to_bevy(*p);
@@ -1192,7 +1302,49 @@ pub fn drive_vfx(
                                     &mut images,
                                     inverse_bindposes.as_deref_mut(),
                                 ) {
-                                    Ok((root, _)) => root,
+                                    Ok((root, named)) => {
+                                        if let Some(&(rider, _)) = named.get("rider") {
+                                            if let Some(side) = nvf_play::codemod_ride::get_off_side(named.keys().map(String::as_str)) {
+                                                commands.entity(root).insert(nvf_play::codemod_ride::RideGetOff(side));
+                                            }
+                                            crate::vehicle_passengers::motion::install(&mut commands, root, &named);
+                                            let reloads = asset_cache.as_deref().map_or(0, |c| c.reloads_of(&owner.mod_id));
+                                            let pose = state.poses.entry(owner.mod_id.to_string()).and_modify(|p| {
+                                                if p.0 != reloads {
+                                                    *p = (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id));
+                                                }
+                                            });
+                                            if let Some(clip) = pose.or_insert_with(|| (reloads, crate::player_body::ride::BasePose::load(bridge, &owner.mod_id))).1.clone() {
+                                                commands.entity(root).insert(clip);
+                                            }
+                                            commands.entity(root).insert((
+                                                nvf_play::codemod_ride::RideMesh {
+                                                    rider,
+                                                    seat_rear: named.get("seat_rear").map(|n| n.0),
+                                                    steer: named.get("steer").map(|n| n.0),
+                                                    grip_l: named.get("grip_l").map(|n| n.0),
+                                                    grip_r: named.get("grip_r").map(|n| n.0),
+                                                    peg_l: named.get("peg_l").map(|n| n.0),
+                                                    peg_r: named.get("peg_r").map(|n| n.0),
+                                                    wheel_f: named.get("wheel_f").map(|n| n.0),
+                                                    wheel_r: named.get("wheel_r").map(|n| n.0),
+                                                    stand: named.get("kickstand").copied(),
+                                                    display_name: named.keys().find_map(|k| {
+                                                        k.strip_prefix("display_name:")
+                                                            .map(str::trim)
+                                                            .filter(|t| !t.is_empty())
+                                                            .map(str::to_owned)
+                                                    }),
+                                                },
+                                                crate::vehicle_lights::VehicleAssetName(spec.asset.clone()),
+                                                crate::vehicle_paint::VehicleOwnerMod(owner.mod_id.to_string()),
+                                                crate::vehicle_paint::AwaitingPaint::default(),
+                                                nvf_play::vehicle_custom::VehicleHandleToken(token.get()),
+                                                nvf_play::codemod_ride::RideOwner(owner.clone()),
+                                            ));
+                                        }
+                                        root
+                                    }
                                     Err(err) => {
                                         warn!(
                                             "codemod[{}]: spawn-mesh-instance {:?} failed: {err}",
@@ -1224,14 +1376,13 @@ pub fn drive_vfx(
                             continue;
                         }
                         if let Some(entry) = state.meshes.get_mut(&(owner, token)) {
+                            let next_vis = if visible { Visibility::Inherited } else { Visibility::Hidden };
+                            entry.requested_visibility = next_vis;
                             if let Ok((mut tf, mut vis)) = transforms.get_mut(entry.entity) {
-                                *tf = next_tf;
-                                entry.requested_visibility = if visible {
-                                    Visibility::Inherited
-                                } else {
-                                    Visibility::Hidden
-                                };
-                                *vis = entry.requested_visibility;
+                                (*tf, *vis) = (next_tf, next_vis);
+                            } else {
+                                // Spawned in this run, as a held spawn and its updates are: not there to read yet.
+                                commands.entity(entry.entity).try_insert((next_tf, next_vis));
                             }
                         }
                     }
@@ -1626,6 +1777,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_shown_in_the_run_that_spawns_it_is_shown() {
+        use fnv_codemod::phase2a::MeshInstanceSpec;
+        let (mut app, bridge) = setup_bone_vfx_test_app(0x14, &[]);
+        let (owner, token) = (owner("m", 1), HandleToken::new(5).unwrap());
+        let at = |x| MeshTransform { translation: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let spec = MeshInstanceSpec { asset: "procedural:box".into(), transform: at(0.0), tint: None, visible: false };
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec }));
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform: at(64.0), visible: true }));
+        app.update();
+        let entity = app.world().resource::<CodemodVfxState>().mesh_root_entity(&owner, token).unwrap();
+        assert_eq!(app.world().get::<Visibility>(entity), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get::<Transform>(entity).unwrap().translation, game_transform_to_bevy(at(64.0)).translation);
+    }
+
+    #[test]
+    fn only_the_mesh_that_waits_is_held_with_what_is_asked_of_it() {
+        use fnv_codemod::phase2a::MeshInstanceSpec;
+        let owner = owner("m", 1);
+        let transform = MeshTransform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        let [a, b] = [1, 2].map(|n| HandleToken::new(n).unwrap());
+        let spawn = |token, asset: &str| {
+            let spec = MeshInstanceSpec { asset: asset.into(), transform, tint: None, visible: true };
+            Phase2aAction::Command(Phase2aCommand::SpawnMeshInstance { owner: owner.clone(), token, spec })
+        };
+        let update = |token| Phase2aAction::Command(Phase2aCommand::UpdateMeshInstance { owner: owner.clone(), token, transform, visible: true });
+        let asked = vec![spawn(a, "slow.glb"), update(a), spawn(b, "read.glb"), update(b)];
+        let (run, held) = hold_waiting(asked, |_, asset| asset == "slow.glb");
+        assert_eq!(run, [spawn(b, "read.glb"), update(b)]);
+        assert_eq!(held, [spawn(a, "slow.glb"), update(a)]);
+        // Released while it waits: forgotten, and the release still runs.
+        let release = Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![] });
+        let (run, held) = hold_waiting([held, vec![release.clone()]].concat(), |_, _| true);
+        assert_eq!(run, [release]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
     fn empty_post_layers_take_fast_path() {
         let layers = BTreeMap::new();
         assert!(fold_post_layers(&layers).is_none());
@@ -2015,6 +2203,47 @@ mod tests {
             burst_count: 0,
             additive: false,
             emit_radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn dust_commands_obey_quality_distance_and_reuse_the_material_pool() {
+        use crate::codemod_gltf_pbr::CodemodPbrMaterial;
+        let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
+        app.init_resource::<Assets<CodemodPbrMaterial>>();
+        app.world_mut().spawn((
+            crate::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::IDENTITY,
+        ));
+        let emit = |x| {
+            let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
+            spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
+            spec.lifetime = 0.12;
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust { spec, motion: None, facing_light: false }));
+        };
+        app.update();
+        emit(9000.0);
+        app.update();
+        assert!(app.world().resource::<Assets<CodemodPbrMaterial>>().is_empty());
+        for quality in [DustQuality::Off, DustQuality::Low] {
+            app.insert_resource(quality);
+            emit(5.0);
+            app.update();
+            let state = app.world().resource::<CodemodVfxState>();
+            assert!(!state.dust.running());
+            assert!(!state.particles.is_empty());
+        }
+        app.insert_resource(DustQuality::High);
+        for _ in 0..2 {
+            for _ in 0..150 {
+                emit(5.0);
+            }
+            app.update();
+            assert_eq!(app.world().resource::<CodemodVfxState>().dust.len(), 384);
+            assert_eq!(app.world().resource::<Assets<CodemodPbrMaterial>>().len(), 384);
+            for _ in 0..4 {
+                app.update();
+            }
+            assert!(!app.world().resource::<CodemodVfxState>().dust.running());
         }
     }
 

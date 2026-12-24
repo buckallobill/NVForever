@@ -287,6 +287,9 @@ pub(super) struct Repl {
     blasts: Vec<(Option<u8>, Option<u8>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
+    /// The guests' own explosions, near or far, for the mods that listen on the host
+    /// ([`blasts_in`]).
+    guest_booms: Vec<(u8, Blast)>,
     /// The host's: impacts to send on, with the guest each came from (None: this game's
     /// own) so it is not sent back; a guest's: none ([`impacts_out`] sends at once).
     impacts: Vec<(Option<u8>, Impact)>,
@@ -974,6 +977,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.dirty.clear();
         r.blasts.clear();
         r.blasts_in.clear();
+        r.guest_booms.clear();
         r.impacts.clear();
         r.impacts_in.clear();
         r.traps_in.clear();
@@ -1257,6 +1261,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     let from = guests.iter().find(|g| g.0 == id).map(|g| g.1);
                     if from.zip(r.host_was).is_some_and(|(at, (here, feet))| at == here && near_blast(&b, feet)) {
                         r.blasts_in.push(b);
+                    }
+                    // The water a blast throws up is not an explosion of its own.
+                    if b.look != Blast::SURFACE && r.guest_booms.len() < GUEST_BOOMS_MAX {
+                        r.guest_booms.push((id, b));
                     }
                     r.blasts.push((Some(id), None, b));
                 } else if let Some(i) = repl::unpack_impact(&item) {
@@ -2805,8 +2813,23 @@ pub(super) fn blasts_in(
     mut impacts: MessageWriter<nvf_play::combat::RemoteImpact>,
     mut booms: MessageWriter<nvf_play::combat::ExplosionFx>,
     mut sounds: MessageWriter<nvf_play::sfx::PlaySound>,
+    mut hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    combat: Option<Res<nvf_play::combat::Combat>>,
 ) {
+    use nvf_play::codemod_p2b::{Phase2bEvent, Phase2bHook};
     use nvf_play::combat::ExplosionLook;
+    // A guest's explosion does not go off again here (its damage came as hits), so this is
+    // where the host's mods hear of it.
+    for (id, b) in std::mem::take(&mut coop.repl.guest_booms) {
+        let (Some(q), Some(c)) = (hooks.as_deref_mut(), combat.as_deref()) else { continue };
+        if !q.wants(Phase2bHook::Explosion) {
+            continue;
+        }
+        let shooter = coop.peers.get(&id).and_then(|p| p.actor);
+        if let Some(blast) = c.explosion_contact(FormId(b.explosion), b.pos, shooter) {
+            q.push(Phase2bEvent::Explosion(blast));
+        }
+    }
     for b in std::mem::take(&mut coop.repl.blasts_in) {
         let look = match b.look {
             Blast::HIDDEN => ExplosionLook::Hidden,
@@ -2832,6 +2855,8 @@ pub(super) fn blasts_in(
 
 /// Shots waiting to be drawn here at most (a guest's); the rest are not kept [design].
 const SHOTS_IN_MAX: usize = 64;
+/// Guests' explosions kept between two frames for the host's mods ([`blasts_in`]).
+const GUEST_BOOMS_MAX: usize = 32;
 
 /// The host's: the shots that left in this game ([`nvf_play::combat::Combat::take_launched`]:
 /// flames, sprays, beams and flying rounds) to send on to the guests, no more often than

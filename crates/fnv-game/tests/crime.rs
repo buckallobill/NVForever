@@ -426,6 +426,35 @@ fn a_co_op_players_stand_in_owns_like_the_player_and_another_actor_does_not() {
 }
 
 #[test]
+fn reference_peer_ownership_clears_with_the_vanilla_owner() {
+    let f = fixture();
+    let mut g = game(&f);
+    let r = FormId(TRINKET_REF);
+    g.set_reference_owner(r, Some(FormId::PLAYER_BASE), Some(3)).unwrap();
+    assert!(g.owned_by_other(r).is_none());
+    assert_eq!(g.world.peek(r).unwrap().owner_peer, Some(3));
+    g.set_reference_owner(r, Some(FormId(SHOPKEEPER)), None).unwrap();
+    assert_eq!(g.world.peek(r).unwrap().owner_peer, None);
+    assert_eq!(g.owned_by_other(r).unwrap().owner, FormId(SHOPKEEPER));
+}
+
+#[test]
+fn object_theft_uses_item_karma_and_reports_detecting_witnesses() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(g.report_object_theft(FormId::PLAYER_BASE, "tool", 5, None), 0);
+    assert_eq!(g.player_stole_from_owner(FormId(SHOPKEEPER), "tool"), 0);
+    assert_eq!(karma(&mut g), 0.0);
+    assert_eq!(g.report_object_theft(FormId(SHOPKEEPER), "tool", 5, None), 0);
+    assert_eq!(karma(&mut g), -5.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER), &[]), 1.0);
+    sees(&mut g, SHOPKEEPER_REF);
+    sees(&mut g, TOWNSMAN_REF);
+    assert_eq!(g.report_object_theft(FormId(SHOPKEEPER), "tool", 5, Some([0.0; 3])), 2);
+    assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+}
+
+#[test]
 fn an_unseen_theft_costs_karma_and_turns_nobody() {
     let f = fixture();
     let mut g = game(&f);

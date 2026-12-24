@@ -164,6 +164,10 @@ impl Phase2b1Host for Phase2b1Bridge {
         snap.project_game_pos(pos)
     }
 
+    fn hud_color(&self) -> [f32; 3] {
+        crate::interface::hud_rgb().map(|c| f32::from(c) / 255.0)
+    }
+
     fn apply_action(&self, action: Phase2b1Action) {
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {

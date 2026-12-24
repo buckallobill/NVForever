@@ -762,7 +762,7 @@ struct BlackTravel {
 
 /// The black a travel goes on behind: full while its trip is up, then clearing over
 /// `FADE_IN` once the game goes on, and gone.
-fn black_fade(mut commands: Commands, loading: Res<Loading>, real: Res<Time<Real>>, mut blacks: Query<(Entity, &mut BackgroundColor, &mut BlackTravel)>) {
+fn black_fade(mut commands: Commands, mounts:Option<Res<crate::codemod_p2d::Phase2dBridge>>, mut sim:Option<ResMut<crate::sim::SimState>>, mut scripts:Option<ResMut<crate::script::ScriptState>>, loading: Res<Loading>, real: Res<Time<Real>>, mut blacks: Query<(Entity, &mut BackgroundColor, &mut BlackTravel)>) {
     let now = real.elapsed_secs_f64();
     let up = loading.behind_black();
     for (e, mut bg, mut b) in &mut blacks {
@@ -772,6 +772,7 @@ fn black_fade(mut commands: Commands, loading: Res<Loading>, real: Res<Time<Real
             let down = *b.down.get_or_insert(now);
             let a = black_after((now - down) as f32);
             if a <= 0.0 {
+                if let (Some(m),Some(s))=(mounts.as_deref(),sim.as_deref_mut()){m.finish_door(s,scripts.as_deref_mut());}
                 commands.entity(e).despawn();
                 continue;
             }
@@ -1135,8 +1136,12 @@ const PRESS_LINE: &str = "Press any key to continue";
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn finish(
     mut commands: Commands,
+    mut rides: crate::codemod_ride::DoorPlacement,
     mut loading: ResMut<Loading>,
-    phys: Option<Res<PhysState>>,
+    mut phys: Option<ResMut<PhysState>>,
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+    mut player: Option<ResMut<crate::player::Player>>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
     mut scripts: Option<ResMut<crate::script::ScriptState>>,
     paused: Option<Res<crate::pause::Paused>>,
     real: Res<Time<Real>>,
@@ -1204,6 +1209,12 @@ fn finish(
         } else if !starting && held_for_clouds(clouds, trip.ready, now) {
             // (Under the start's screen the start waits for them, once.)
             return;
+        }
+        if let (Some(m),Some(physics),Some(p),Some(s))=(mounts.as_deref(),phys.as_deref_mut(),player.as_deref_mut(),sim.as_deref_mut()) {
+            if let Some(back) = m.place_door(trip.travel, physics, p, s, scripts.as_deref_mut(), &mut rides) {
+                trip.travel=back;trip.ready=None;trip.sent=false;trip.frames=SHOW_FRAMES;trip.started=now;
+                return;
+            }
         }
         loading.trip = None;
         if starting {

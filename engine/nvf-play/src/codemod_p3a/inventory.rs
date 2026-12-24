@@ -1,0 +1,334 @@
+//! Guest-owned inventory. The host authorizes, the owner commits, the receipt
+//! completes the call. Never replay a request on reset or infer success from a snapshot.
+use super::*;
+use fnv_codemod::phase3a::{Exchange, InventoryMessage as Msg};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+struct Ticket {
+    owner: String,
+    peer: u32,
+    session: u64,
+    started: Instant,
+    result: Option<Result<(), String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Transactions {
+    pub(super) permissions: BTreeMap<String, (bool, bool)>,
+    // Host state. Ticket numbers are never recycled during this bridge's lifetime.
+    next: u32,
+    guests: BTreeMap<u32, (u64, Instant, BTreeMap<u32, i32>)>,
+    tickets: BTreeMap<u32, Ticket>,
+    // Guest state. One ordered reliable stream from the host.
+    session: Option<u64>,
+    last_ticket: u32,
+    last_snapshot: Option<(Instant, Vec<(u32, i32)>)>,
+    next_sample: Option<Instant>,
+}
+
+impl Transactions {
+    pub(super) fn leave(&mut self, peer: u32) {
+        self.guests.remove(&peer);
+        for (ticket, t) in &mut self.tickets {
+            if t.peer == peer && t.result.is_none() {
+                warn!("inventory ticket {ticket} peer {peer} disconnected, outcome unknown");
+                t.result = Some(Err("disconnected, outcome unknown".into()));
+            }
+        }
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        for peer in self.guests.keys().copied().collect::<Vec<_>>() {
+            self.leave(peer);
+        }
+        self.session = None;
+        self.last_ticket = 0;
+        self.last_snapshot = None;
+        self.next_sample = None;
+    }
+
+    fn accept(&mut self, session: u64, ticket: u32) -> bool {
+        if self.session != Some(session) || ticket <= self.last_ticket {
+            return false;
+        }
+        self.last_ticket = ticket;
+        true
+    }
+
+    pub(super) fn status(&mut self, owner: &str, ticket: u32) -> Result<bool, String> {
+        let t = self.tickets.get(&ticket).filter(|t| t.owner == owner)
+            .ok_or("unknown inventory ticket")?;
+        let result = match &t.result {
+            Some(r) => r.clone().map(|()| true),
+            None if t.started.elapsed() >= TIMEOUT => {
+                warn!("inventory timeout mod={owner} peer={} ticket={ticket}, outcome unknown", t.peer);
+                Err("timeout, outcome unknown".into())
+            }
+            None => return Ok(false),
+        };
+        self.tickets.remove(&ticket);
+        result
+    }
+}
+
+impl Phase3aInner {
+    fn inventory_packet(&mut self, to: Option<u8>, msg: Msg) -> Result<(), String> {
+        let bytes = msg.encode().ok_or("inventory message too large")?;
+        self.push_outbound(OutboundPacket { to, reliable: true, wire: CodemodWireMsg::Inventory(bytes) });
+        Ok(())
+    }
+
+    fn guest(&self, owner: &str, peer: u32) -> Result<&(u64, Instant, BTreeMap<u32, i32>), String> {
+        if !self.connected || !self.is_host || peer == 0 || !self.peer_matches_local_mod(peer, owner)
+            || !self.peers.iter().any(|p| p.peer_id == peer)
+        {
+            return Err("guest unavailable or mod mismatch".into());
+        }
+        self.transactions.guests.get(&peer).filter(|g| g.1.elapsed() < TIMEOUT)
+            .ok_or_else(|| "waiting for inventory snapshot".into())
+    }
+
+    pub(super) fn count_for(&self, owner: &str, peer: u32, item: u32) -> Result<i32, String> {
+        if !self.transactions.permissions.get(owner).is_some_and(|p| p.0) {
+            return Err("guest inventory read denied".into());
+        }
+        Ok(self.guest(owner, peer)?.2.get(&item).copied().unwrap_or(0))
+    }
+
+    pub(super) fn submit(&mut self, owner: &str, peer: u32, exchange: Exchange) -> Result<u32, String> {
+        exchange.validate()?;
+        if !self.transactions.permissions.get(owner).is_some_and(|p| p.1) {
+            return Err("guest inventory write denied".into());
+        }
+        let session = self.guest(owner, peer)?.0;
+        let to = u8::try_from(peer).map_err(|_| "invalid peer")?;
+        let tx = &mut self.transactions;
+        tx.tickets.retain(|_, t| t.started.elapsed() < TIMEOUT * 4);
+        if tx.tickets.len() >= 256 || tx.tickets.values().any(|t|
+            t.peer == peer && t.result.is_none() && t.started.elapsed() < TIMEOUT)
+        {
+            return Err("guest inventory busy".into());
+        }
+        let ticket = tx.next.checked_add(1).ok_or("ticket space exhausted")?;
+        tx.next = ticket;
+        info!("inventory request mod={owner} peer={peer} ticket={ticket} {exchange:?}");
+        self.inventory_packet(Some(to), Msg::Apply { session, ticket, owner: owner.into(), exchange })?;
+        self.transactions.tickets.insert(ticket, Ticket {
+            owner: owner.into(), peer, session, started: Instant::now(), result: None,
+        });
+        Ok(ticket)
+    }
+
+    fn snapshot(&mut self, sim: &crate::sim::SimState, force: bool) {
+        let now = Instant::now();
+        if !force && self.transactions.next_sample.is_some_and(|at| at > now) {
+            return;
+        }
+        self.transactions.next_sample = Some(now + Duration::from_millis(500));
+        if !self.transactions.permissions.iter().any(|(id, &(read, write))|
+            (read || write) && self.peer_matches_local_mod(0, id)) {
+            return;
+        }
+        let Ok(inv) = sim.world.inspect_inventory(fnv_sim::FormId::PLAYER_REF) else { return };
+        let counts: Vec<_> = inv.iter().map(|(id, n)| (id.0, n)).collect();
+        if !force && self.transactions.last_snapshot.as_ref().is_some_and(|(at, old)|
+            at.elapsed() < Duration::from_secs(5) && *old == counts) {
+            return;
+        }
+        let session = *self.transactions.session.get_or_insert_with(Msg::session_id);
+        if self.inventory_packet(None, Msg::Snapshot { session, counts: counts.clone() }).is_ok() {
+            self.transactions.last_snapshot = Some((now, counts));
+        }
+    }
+}
+
+impl Phase3aBridge {
+    pub fn publish_inventory(&self, sim: &crate::sim::SimState) {
+        let mut inner = self.lock();
+        if inner.is_client() {
+            inner.snapshot(sim, false);
+        }
+    }
+
+    pub fn receive_inventory(&self, sender: u8, data: &[u8], sim: &mut crate::sim::SimState) {
+        let mut inner = self.lock();
+        let peer = u32::from(sender);
+        if !inner.connected || inner.is_host != (sender != 0)
+            || (inner.is_host && !inner.peers.iter().any(|p| p.peer_id == peer))
+        {
+            return;
+        }
+        // A pair of full snapshots can exhaust the entire snapshot budget.
+        // Reserve a separate bounded allowance for small receipts.
+        let small = inner.is_host && data.len() <= 256;
+        let parsed = if small { Msg::decode(data) } else { None };
+        let bucket = if matches!(&parsed, Some(Msg::Receipt { .. })) {
+            "__inventory_receipt__"
+        } else {
+            "__inventory__"
+        };
+        if !inner.check_inbound_rate(peer, bucket, data.len()) {
+            return;
+        }
+        let message = if small { parsed } else { Msg::decode(data) };
+        match message {
+            Some(Msg::Snapshot { session, counts }) if inner.is_host => {
+                if counts.iter().any(|&(id, n)| id == 0 || n < 0) { return; }
+                let tx = &mut inner.transactions;
+                if tx.guests.get(&peer).is_some_and(|g| g.0 != session) { tx.leave(peer); }
+                tx.guests.insert(peer, (session, Instant::now(), counts.into_iter().collect()));
+            }
+            Some(Msg::Apply { session, ticket, owner, exchange }) if inner.is_client() => {
+                if !inner.peer_matches_local_mod(0, &owner)
+                    || !inner.transactions.permissions.get(&owner).is_some_and(|p| p.1)
+                    || !inner.transactions.accept(session, ticket) { return; }
+                let result = exchange.apply(&mut sim.world);
+                info!("inventory commit mod={owner} ticket={ticket} {exchange:?} result={result:?}");
+                inner.snapshot(sim, true);
+                let _ = inner.inventory_packet(None, Msg::Receipt { session, ticket, result });
+            }
+            Some(Msg::Receipt { session, ticket, result }) if inner.is_host => {
+                if let Some(t) = inner.transactions.tickets.get_mut(&ticket)
+                    .filter(|t| t.peer == peer && t.session == session && t.result.is_none())
+                {
+                    info!("inventory receipt mod={} peer={peer} ticket={ticket} result={result:?}", t.owner);
+                    t.result = Some(result);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reliable_exchange_commits_once_and_authenticates_receipt() {
+        use crate::sim::test_world::{item_base, sim};
+        use fnv_sim::FormId;
+        let mut world = sim(vec![item_base(0x801), item_base(0x802)], vec![]);
+        world.world.add_item(FormId::PLAYER_REF, FormId(0x801), 5).unwrap();
+        let host = Phase3aBridge::new();
+        let guest = Phase3aBridge::new();
+        let peer = |peer_id| PeerInfo { peer_id, name: String::new(), is_host: peer_id == 0, ping_ms: 0 };
+        for (bridge, id) in [(&host, 0), (&guest, 2)] {
+            bridge.update_lobby_meta(true, id == 0, id, vec![peer(0), peer(2), peer(3)]);
+            bridge.set_local_manifests(vec![LocalModManifest {
+                mod_id: "test".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+            }]);
+            bridge.set_inventory_permissions(BTreeMap::from([("test".into(), (true, true))]));
+        }
+        host.ingest_wire(2, true, guest.lock().handshake_wire());
+        guest.ingest_wire(0, true, host.lock().handshake_wire());
+        guest.publish_inventory(&world);
+        for packet in guest.drain_outbound() {
+            if let CodemodWireMsg::Inventory(data) = packet.wire {
+                host.receive_inventory(2, &data, &mut world);
+            }
+        }
+        assert_eq!(host.guest_count("test", 2, 0x801), Ok(5));
+        let request = Exchange { take: vec![(0x801, 3)], give: vec![(0x802, 1)] };
+        assert!(guest.guest_exchange("test", 2, request.clone()).is_err());
+        let ticket = host.guest_exchange("test", 2, request).unwrap();
+        for packet in host.drain_outbound() {
+            assert_eq!(packet.to, Some(2));
+            assert!(packet.reliable);
+            if let CodemodWireMsg::Inventory(data) = packet.wire {
+                guest.receive_inventory(0, &data, &mut world);
+                guest.receive_inventory(0, &data, &mut world);
+            }
+        }
+        let inv = world.world.inspect_inventory(FormId::PLAYER_REF).unwrap();
+        assert_eq!((inv.count(FormId(0x801)), inv.count(FormId(0x802))), (2, 1));
+        for packet in guest.drain_outbound() {
+            if let CodemodWireMsg::Inventory(data) = packet.wire {
+                host.receive_inventory(3, &data, &mut world);
+                assert_eq!(host.exchange_status("test", ticket), Ok(false));
+                host.receive_inventory(2, &data, &mut world);
+            }
+        }
+        assert_eq!(host.exchange_status("test", ticket), Ok(true));
+        assert!(host.exchange_status("test", ticket).is_err());
+        assert_eq!(host.guest_count("test", 2, 0x801), Ok(2));
+
+        // The local player spends stock after the snapshot. No partial grant.
+        world.world.inventory_mut(FormId::PLAYER_REF).unwrap().remove(FormId(0x801), 1);
+        let request = Exchange { take: vec![(0x801, 2)], give: vec![(0x802, 1)] };
+        let ticket = host.guest_exchange("test", 2, request).unwrap();
+        for packet in host.drain_outbound() {
+            if let CodemodWireMsg::Inventory(data) = packet.wire {
+                guest.receive_inventory(0, &data, &mut world);
+            }
+        }
+        for packet in guest.drain_outbound() {
+            if let CodemodWireMsg::Inventory(data) = packet.wire {
+                host.receive_inventory(2, &data, &mut world);
+            }
+        }
+        assert!(host.exchange_status("test", ticket).unwrap_err().contains("insufficient"));
+        let inv = world.world.inspect_inventory(FormId::PLAYER_REF).unwrap();
+        assert_eq!((inv.count(FormId(0x801)), inv.count(FormId(0x802))), (1, 1));
+
+        // Lose the connection after commit but before acknowledgement.
+        let request = Exchange { take: vec![(0x801, 1)], give: vec![(0x802, 1)] };
+        let ticket = host.guest_exchange("test", 2, request).unwrap();
+        let packet = host.drain_outbound().pop().unwrap();
+        let CodemodWireMsg::Inventory(data) = packet.wire else { panic!("missing request") };
+        guest.receive_inventory(0, &data, &mut world);
+        let replies = guest.drain_outbound();
+        host.on_peer_left(2);
+        guest.on_disconnected();
+        for packet in replies {
+            if let CodemodWireMsg::Inventory(reply) = packet.wire {
+                host.receive_inventory(2, &reply, &mut world);
+            }
+        }
+        assert!(host.exchange_status("test", ticket).unwrap_err().contains("unknown"));
+        assert!(host.guest_count("test", 2, 0x801).is_err());
+        guest.update_lobby_meta(true, false, 2, vec![peer(0), peer(2)]);
+        guest.ingest_wire(0, true, host.lock().handshake_wire());
+        guest.publish_inventory(&world);
+        guest.receive_inventory(0, &data, &mut world);
+        let inv = world.world.inspect_inventory(FormId::PLAYER_REF).unwrap();
+        assert_eq!((inv.count(FormId(0x801)), inv.count(FormId(0x802))), (0, 2));
+    }
+
+    #[test]
+    fn receipt_survives_exhausted_snapshot_budget() {
+        let host = Phase3aBridge::new();
+        let peer = PeerInfo { peer_id: 2, name: String::new(), is_host: false, ping_ms: 0 };
+        host.update_lobby_meta(true, true, 0, vec![peer]);
+        let mut world = crate::sim::test_world::sim(vec![], vec![]);
+        {
+            let mut inner = host.lock();
+            inner.transactions.tickets.insert(1, Ticket {
+                owner: "test".into(), peer: 2, session: 7,
+                started: Instant::now(), result: None,
+            });
+            assert!(inner.check_inbound_rate(2, "__inventory__", 65_536));
+        }
+        let reply = Msg::Receipt { session: 7, ticket: 1, result: Ok(()) };
+        host.receive_inventory(2, &reply.encode().unwrap(), &mut world);
+        assert_eq!(host.exchange_status("test", 1), Ok(true));
+    }
+
+    #[test]
+    fn disconnect_invalidates_pending_and_replay_cannot_commit_twice() {
+        let mut tx = Transactions { session: Some(7), ..Default::default() };
+        assert!(tx.accept(7, 1));
+        assert!(!tx.accept(7, 1));
+        tx.tickets.insert(1, Ticket { owner: "test".into(), peer: 2, session: 7,
+            started: Instant::now(), result: None });
+        assert_eq!(tx.status("test", 1), Ok(false));
+        tx.leave(2);
+        assert!(tx.status("test", 1).is_err());
+        tx.disconnect();
+        tx.session = Some(8);
+        assert!(!tx.accept(7, 2));
+        assert!(tx.accept(8, 2));
+    }
+}

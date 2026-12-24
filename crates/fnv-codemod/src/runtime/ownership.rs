@@ -18,7 +18,7 @@ use crate::owned_handles::{
 use crate::phase2a::{Phase2aAction, Phase2aCommand, Phase2aHost, WeatherStateSnapshot};
 use crate::phase2b::{Phase2bAction, Phase2bCommand, Phase2bHost};
 use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
-use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost};
+use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, SpawnTarget};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
 use crate::phase3a::{ModRateLimiter, Phase3aAction, Phase3aCommand, Phase3aHost};
@@ -385,6 +385,10 @@ impl ScopeState {
 
     pub(super) fn set_phase3e(&mut self, host: Arc<dyn Phase3eHost>) {
         self.phase3e = Some(host);
+    }
+
+    pub(super) fn phase3e(&self) -> Option<&dyn Phase3eHost> {
+        self.phase3e.as_deref()
     }
 
     pub(super) fn set_phase3f(&mut self, host: Arc<dyn Phase3fHost>) {
@@ -1491,6 +1495,12 @@ impl ScopeState {
             for action in transaction.actions {
                 match action {
                     ScopeAction::Phase2a(command) => {
+                        if let (Some(host), Phase2aCommand::UpdateMeshInstance { token, transform, visible, .. }) = (&self.phase2d, &command) {
+                            if host.frozen(*token) {
+                                continue;
+                            }
+                            host.capture_mesh(*token, *transform, *visible);
+                        }
                         if let Some(phase2a) = &self.phase2a {
                             phase2a.apply_action(Phase2aAction::Command(command));
                         }
@@ -1536,6 +1546,17 @@ impl ScopeState {
                         }
                     }
                     ScopeAction::Phase3e { owner, command } => {
+                        if let (Some(host), Phase3eCommand::SetRigTransform { token, pos, rot, scale }) = (&self.phase2d, &command) {
+                            if host.frozen(*token) { continue; }
+                            host.capture_rig(*token, *pos, *rot, *scale);
+                        }
+                        if let Some(host) = &self.phase2d {
+                            match &command {
+                                Phase3eCommand::SpawnSkinnedRig {token,spec} => host.capture_rig(*token,spec.pos,spec.rot,spec.scale),
+                                Phase3eCommand::DestroySkinnedRig {token} => host.forget_rig(*token),
+                                _ => {}
+                            }
+                        }
                         if let Some(phase3e) = &self.phase3e {
                             phase3e.apply_actions(&[Phase3eAction::Command { owner, command }]);
                         }
@@ -1667,6 +1688,9 @@ impl ScopeState {
         let mut released_count = 0;
         if let Some(phase2a) = &self.phase2a {
             for (owner, token) in phase2a.drain_finished_handles() {
+                if self.phase2d.as_ref().is_some_and(|host| host.object_load_failed(&owner, token)) {
+                    continue;
+                }
                 released_count += self.handles.release_any(&owner, token).len();
             }
         }
@@ -1712,6 +1736,9 @@ impl ScopeState {
         }
         if let Some(phase3e) = &self.phase3e {
             for (owner, token) in phase3e.drain_finished_handles() {
+                if self.phase2d.as_ref().is_some_and(|host| host.object_load_failed(&owner, token)) {
+                    continue;
+                }
                 released_count += self.handles.release_any(&owner, token).len();
             }
         }
@@ -1830,6 +1857,9 @@ impl ScopeState {
 
     pub(super) fn record_command(&mut self, owner: &OwnerScope, command: Phase2aCommand) {
         match self.open.get_mut(owner) {
+            Some(transaction) if matches!(&command, Phase2aCommand::EmitDust { .. }) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2a(command));
+            }
             Some(transaction) => transaction.actions.push(ScopeAction::Phase2a(command)),
             None => {
                 if let Some(phase2a) = &self.phase2a {
@@ -1873,6 +1903,16 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
+        // A spawn in this transaction is not visible to the engine until commit.
+        if self.open.get(owner).is_some_and(|tx| tx.actions.iter().any(|action| {
+            matches!(action, ScopeAction::Phase2c(Phase2cCommand::SpawnWorldRef { ref_id, .. }) if *ref_id == raw)
+        })) {
+            return SpawnTarget::Pending;
+        }
+        self.phase2c.as_ref().map_or(SpawnTarget::Live(raw), |host| host.spawn_target(raw))
+    }
+
     pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {
         match self.open.get_mut(owner) {
             Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command)),
@@ -1897,6 +1937,53 @@ impl ScopeState {
                 }
             }
         }
+    }
+
+    pub(super) fn pending_door_policy(&self, owner: &OwnerScope, token: HandleToken) -> Option<(bool, f32)> {
+        self.open.get(owner)?.actions.iter().rev().find_map(|action| match action {
+            ScopeAction::Phase2d {
+                command: Phase2dCommand::DoorPolicy { token: t, enabled, reach }, ..
+            } if *t == token => Some((*enabled, *reach)),
+            _ => None,
+        })
+    }
+
+    pub(super) fn pending_object(&self, owner: &OwnerScope, id: &str) -> bool {
+        self.open.get(owner).is_some_and(|tx| {
+            tx.actions.iter().any(|action| {
+                matches!(action, ScopeAction::Phase2d {
+                command: Phase2dCommand::SpawnPersistentVehicle { persist_id, .. } | Phase2dCommand::BindObject { persist_id, .. }, ..
+            } if persist_id == id)
+            })
+        })
+    }
+
+    /// The surface writes on `target` in the open transaction.
+    pub(super) fn pending_surface(&self, owner: &OwnerScope, target: &crate::surface::SurfaceTarget) -> Vec<crate::surface::SurfaceOp> {
+        self.open.get(owner).map_or_else(Vec::new, |tx| {
+            tx.actions.iter().filter_map(|action| match action {
+                ScopeAction::Phase2d { command: Phase2dCommand::Surface { target: t, op }, .. } if t == target => Some(op.clone()),
+                _ => None,
+            }).collect()
+        })
+    }
+
+    pub(super) fn check_rig_budget(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let Some(host) = &self.phase2d else { return false };
+        let mut active = host.solid_rigs(owner);
+        if let Some(tx) = self.open.get(owner) {
+            for action in &tx.actions {
+                if let ScopeAction::Phase2d {
+                    command: Phase2dCommand::RigColliders { token, spec }, ..
+                } = action {
+                    active.retain(|id| id != token);
+                    if spec.is_some() { active.push(*token); }
+                } else if let ScopeAction::Scope(ScopeEvent::HandlesReleased { released, .. }) = action {
+                    active.retain(|id| !released.iter().any(|(released, _)| released == id));
+                }
+            }
+        }
+        active.contains(&token) || active.len() < crate::phase2d::MAX_SOLID_RIGS
     }
 
     pub(super) fn record_phase2d_command(
@@ -2117,6 +2204,9 @@ impl ScopeState {
                     | Phase3eCommand::StopRigClip { .. }
                     | Phase3eCommand::SetRigJointOverride { .. }
                     | Phase3eCommand::ClearRigJointOverride { .. }
+                    | Phase3eCommand::SetRigDrawing { .. }
+                    | Phase3eCommand::SetRigHitMaterial { .. }
+                    | Phase3eCommand::TieRigJoint { .. }
                     | Phase3eCommand::DestroySkinnedRig { .. }
                     | Phase3eCommand::ImpulseActiveRagdoll { .. } => {}
                 }
@@ -2597,6 +2687,9 @@ impl std::fmt::Display for ScopeError {
 
 impl std::error::Error for ScopeError {}
 
+mod object_backend;
+pub(super) use object_backend::StreamBackend;
+
 pub(super) type SharedScope = Arc<Mutex<ScopeState>>;
 
 pub(super) fn lock(scope: &SharedScope) -> MutexGuard<'_, ScopeState> {
@@ -2764,6 +2857,9 @@ impl super::Host {
         }
         // A trapping shutdown retires through the gameplay-trap path instead.
         let _ = self.lifecycle_call(id, game.as_deref_mut(), GuestCall::Shutdown);
+        if let (Some(game), Some(host)) = (game.as_deref(), lock(&self.scope).phase2d()) {
+            host.before_object_reload(id, &game.world);
+        }
         self.retire_owner(index, RetireReason::Unload);
         let module = &mut self.mods[index];
         if let Some(tier) = module.gameplay.take() {
@@ -2987,6 +3083,43 @@ mod tests {
                 value: 1.0,
             },
         }
+    }
+
+    #[test]
+    fn persistent_rig_streams_through_the_registered_animation_host() {
+        use crate::phase2d::{ObjectBackend, ObjectSpec, StreamAction};
+        #[derive(Default)]
+        struct RigHost(Mutex<Vec<Phase3eAction>>);
+        impl Phase3eHost for RigHost {
+            fn apply_actions(&self, actions: &[Phase3eAction]) {
+                self.0.lock().unwrap().extend_from_slice(actions);
+            }
+        }
+        let m = owner(1);
+        let mut state = ScopeState::new(Box::new(NullScopeAdapter));
+        state.register(&m);
+        let host = Arc::new(RigHost::default());
+        state.set_phase3e(host.clone());
+        let token = state.insert_handle(&m, OwnedResource::new(HandleKind::SkinnedRig, 0), BTreeSet::new()).unwrap();
+        let scope = Arc::new(Mutex::new(state));
+        let backend = StreamBackend(Arc::downgrade(&scope));
+        let spec = ObjectSpec::Rig(crate::phase3e::SkinnedRigSpec {
+            asset_path: "assets/rig.glb".into(), pos: [2.; 3], rot: [0., 0., 0., 1.],
+            scale: 1., initial_clip: None, looping: true, speed: 1.,
+        });
+        assert_eq!(backend.stream(&m, token, &spec, StreamAction::Spawn), Some(token));
+        assert_eq!(backend.stream(&m, token, &spec, StreamAction::Park), Some(token));
+        lock(&scope).begin(&m);
+        assert!(backend.stream(&m, token, &spec, StreamAction::Restore).is_none());
+        lock(&scope).rollback(&m);
+        let new = backend.stream(&m, token, &spec, StreamAction::Restore).unwrap();
+        assert_ne!(token, new);
+        assert!(lock(&scope).handles.get(&m, new, HandleKind::SkinnedRig).is_ok());
+        assert!(matches!(host.0.lock().unwrap().as_slice(), [
+            Phase3eAction::Command { command: Phase3eCommand::SpawnSkinnedRig { token: a, .. }, .. },
+            Phase3eAction::Scope(ScopeEvent::HandlesReleased { .. }),
+            Phase3eAction::Command { command: Phase3eCommand::SpawnSkinnedRig { token: b, .. }, .. },
+        ] if *a == token && *b == new));
     }
 
     #[test]

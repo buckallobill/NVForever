@@ -7,6 +7,9 @@ use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// How many references one code mod may hold turned off at a time.
+pub const MAX_MOD_INTERACTION_DISABLED: usize = 1024;
+
 /// This file's session state.
 #[derive(Debug, Default)]
 pub struct GapsState {
@@ -28,6 +31,10 @@ pub struct GapsState {
     pub hidden_slots: HashSet<u32>,
     /// References whose activation SetInteractionDisabled turned off.
     pub interaction_disabled: HashSet<FormId>,
+    /// The same, turned off by code mods: by the mod's instance, so that what a mod turned
+    /// off comes back when that instance ends, however it ends
+    /// (`Game::code_mod_set_interaction_disabled`).
+    pub mod_interaction_disabled: BTreeMap<u64, HashSet<FormId>>,
     /// SetNthEffectBase's bases: (item, effect index).
     pub effect_bases: HashMap<(FormId, usize), FormId>,
     /// Actors whose special idle scripts stopped (StopIdle, ForceStopIdle), for the
@@ -58,6 +65,32 @@ pub struct GapsState {
     /// ToggleFirstPerson's and TogglePlayerSneaking's asks, for the engine to take.
     pub view_request: Option<bool>,
     pub sneak_request: Option<bool>,
+    /// SetCameraEase's ask, for the engine to take: the seconds a change of view moves over,
+    /// and whether the player's aim is taken from the screen.
+    pub ease_request: Option<(f32, bool)>,
+    /// SetKnockdownView's word, until it is taken back: a code mod's camera layer has the view
+    /// while the player lies knocked down and gets up, instead of the engine's own camera.
+    pub knockdown_view: bool,
+    /// SetViewKeyEase's ask: the seconds every first/third change moves over from now on, 0 for
+    /// none.
+    pub view_key_ease_request: Option<f32>,
+    /// SetRideLean's ask: the lean's rate limits, degrees a second, and its acceleration limit.
+    pub ride_lean_request: Option<[f32; 4]>,
+    /// SetRideAirborne's word: the mount the player is on is off the ground (or back on it).
+    pub ride_airborne_request: Option<bool>,
+    /// SetRideWaitText's words for waiting in this seat or on this mount; empty for the
+    /// engine's own.
+    pub ride_wait_text_request: Option<String>,
+    /// SetRideHandling's ask: acceleration share, turn g, its speed, fall angle, lift rate, air
+    /// share and landing angle, 0 for the engine's own.
+    pub ride_handling_request: Option<[f32; 12]>,
+    /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
+    pub ride_rebound_request: Option<f32>,
+    /// SetRideRider's ask: the rider's torso roll (degrees), hip shift (units) and head level share.
+    pub ride_rider_request: Option<[f32; 3]>,
+    /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next
+    /// holster plays (`fnv_actor::player_clips::HolsterSpeed`).
+    pub holster_speed_request: Option<f32>,
     /// JohnnyGuitar's actor value change handlers: (the function, the code it waits for,
     /// whether it takes the values as they are rather than rounded: flag bit 0).
     pub av_handlers: Vec<(XVal, Option<u16>, bool)>,
@@ -106,6 +139,11 @@ pub struct RadioSite {
 }
 
 impl GapsState {
+    /// Whether a script or a code mod turned off the player's interaction with `r`.
+    pub fn interaction_off(&self, r: FormId) -> bool {
+        self.interaction_disabled.contains(&r) || self.mod_interaction_disabled.values().any(|held| held.contains(&r))
+    }
+
     pub fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
         if mask == 0 {
             return;

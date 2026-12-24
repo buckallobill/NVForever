@@ -189,6 +189,11 @@ pub struct LockState {
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefState {
+    /// Party ownership uses the player base for vanilla crime checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_peer: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_edited: bool,
     pub base: FormId,
     pub cell: Option<FormId>,
     pub pos: [f32; 3],
@@ -1218,7 +1223,7 @@ impl<'a> World<'a> {
             None if id == FormId::PLAYER_REF => (FormId::PLAYER_BASE, None),
             None => return Err(SimError::UnknownRef(id)),
         };
-        let mut inventory = self.roll_inventory(self.inventory_base(id, base), self.item_level(id))?;
+        let mut inventory = self.roll_inventory(base, self.inventory_base(id, base), self.item_level(id))?;
         let lock_level = self.lock_read_level(id);
         if let Some(list) = self.death_items.remove(&id) {
             let level = self.item_level(id);
@@ -1243,6 +1248,7 @@ impl<'a> World<'a> {
             }
         }
         Ok(RefState {
+            owner_peer: None, owner_edited: false,
             base,
             cell: placed.and_then(|p| p.cell),
             pos: placed.map(|p| p.pos).unwrap_or_default(),
@@ -1314,8 +1320,15 @@ impl<'a> World<'a> {
     /// A fresh inventory for a container or actor base: its carried items with leveled
     /// lists resolved at `level` (the reference's, `crate::zones`). `None` for bases
     /// without carried items.
-    fn roll_inventory(&mut self, base: FormId, level: u16) -> Result<Option<Inventory>, SimError> {
-        let Some(entries) = self.base_entries(base) else { return Ok(None) };
+    fn roll_inventory(&mut self, base: FormId, source: FormId, level: u16) -> Result<Option<Inventory>, SimError> {
+        let Some(mut entries) = self.base_entries(source) else { return Ok(None) };
+        // An inventory template replaces the clone's entries, but the runtime additions
+        // belong to the new actor. Its own base already includes them.
+        if source != base {
+            if let Some(items) = self.forms.runtime_actor_items(base) {
+                entries.extend(items.iter().map(|&(entry, _)| entry));
+            }
+        }
         let mut inv = Inventory::new();
         let mut out = Vec::new();
         for e in entries {
@@ -1348,16 +1361,38 @@ impl<'a> World<'a> {
     /// statement of 2026-10-08; the weapon rule is the engine's choice standing in for the
     /// original's]. `inventory_source` is the form whose carried items were rolled;
     /// nothing happens for other bases (returns false).
-    fn equip_default(&self, inventory_source: FormId, inventory: &mut Option<Inventory>) -> bool {
+    fn equip_default(&self, base: FormId, inventory_source: FormId, inventory: &mut Option<Inventory>) -> bool {
         let Some(inv) = inventory.as_mut() else { return false };
-        let Some(chosen) = self.default_choice(inventory_source, inv) else { return false };
+        let Some(chosen) = self.initial_choice(base, inventory_source, inv) else { return false };
         for id in chosen {
             inv.set_equipped(id);
         }
         true
     }
 
-    /// The items [`World::equip_default`] equips from `inv` (armour, then the weapon);
+    /// Explicit starting gear wins over automatic choices in the same slots. It is
+    /// neither an equip lock nor a reason to consume aid items during outfitting.
+    fn initial_choice(&self, base: FormId, source: FormId, inv: &Inventory) -> Option<Vec<FormId>> {
+        let mut chosen = self.default_choice(source, inv)?;
+        if let Some(items) = self.forms.runtime_actor_items(base) {
+            for &(entry, equip) in items.iter() {
+                let item = entry.item;
+                if !equip || inv.condition_in_use(item).is_none_or(|c| c <= 0.0) {
+                    continue;
+                }
+                match self.resolve_item(item).map(|it| it.kind) {
+                    Some(ItemKind::Weapon) => {}
+                    Some(ItemKind::Armor) if self.effective_slots(item).unwrap_or(0) != 0 => {}
+                    _ => continue,
+                }
+                chosen.retain(|&other| other != item && !self.equip_clashes_item(item, other));
+                chosen.push(item);
+            }
+        }
+        Some(chosen)
+    }
+
+    /// Automatic choices from `inv` (armour, then the weapon);
     /// `None` when `inventory_source` is no actor base.
     fn default_choice(&self, inventory_source: FormId, inv: &Inventory) -> Option<Vec<FormId>> {
         if !matches!(self.forms.get(inventory_source).as_deref().map(|b| &b.data), Some(BaseData::Actor(_))) {
@@ -1428,7 +1463,7 @@ impl<'a> World<'a> {
         if s.outfitted || id == FormId::PLAYER_REF {
             return Some(inv.equipped());
         }
-        self.default_choice(self.inventory_base(id, s.base), inv)
+        self.initial_choice(s.base, self.inventory_base(id, s.base), inv)
     }
 
     /// An actor other than the player that was given something reviews its inventory and
@@ -1474,7 +1509,7 @@ impl<'a> World<'a> {
         let base = self.get(id)?.base;
         let source = self.inventory_base(id, base);
         let mut inv = self.get(id)?.inventory.take();
-        let done = self.equip_default(source, &mut inv);
+        let done = self.equip_default(base, source, &mut inv);
         let s = self.get(id)?;
         s.inventory = inv;
         s.outfitted = done;
@@ -1572,7 +1607,7 @@ impl<'a> World<'a> {
             })
             .collect();
         for (id, base) in due {
-            let inv = self.roll_inventory(base, self.item_level(id))?;
+            let inv = self.roll_inventory(base, base, self.item_level(id))?;
             let s = self.get(id)?;
             s.inventory = with_live(s.inventory.as_ref(), inv);
             s.last_restock = Some(day as f32);
@@ -2064,6 +2099,7 @@ impl<'a> World<'a> {
             self.refs.insert(
                 id,
                 RefState {
+                    owner_peer: None, owner_edited: false,
                     base: item,
                     cell: holder.cell,
                     pos,
@@ -3126,9 +3162,9 @@ impl<'a> World<'a> {
     }
 
     fn put_new(&mut self, id: FormId, base: FormId, cell: Option<FormId>, pos: [f32; 3], rot: [f32; 3], count: i32) -> Result<FormId, SimError> {
-        let mut inventory = self.roll_inventory(base, self.roll_level())?;
+        let mut inventory = self.roll_inventory(base, base, self.roll_level())?;
         // A created actor appears where the player is: it is outfitted at once.
-        let outfitted = self.equip_default(base, &mut inventory);
+        let outfitted = self.equip_default(base, base, &mut inventory);
         self.note_presence(Some(id));
         self.touch(id);
         self.touched_refs.insert(id);
@@ -3137,6 +3173,7 @@ impl<'a> World<'a> {
         self.refs.insert(
             id,
             RefState {
+                owner_peer: None, owner_edited: false,
                 base,
                 cell,
                 pos,
@@ -3239,10 +3276,10 @@ impl<'a> World<'a> {
     /// nothing and was drawn unarmed (the stress tests' battle, 2026-10-18: ten
     /// LvlNCRTrooper fought with their fists).
     pub fn give_items_of(&mut self, id: FormId, source: FormId) -> Result<(), SimError> {
-        self.get(id)?;
+        let base = self.get(id)?.base;
         self.set_inventory_source(id, Some(source));
-        let mut inv = self.roll_inventory(source, self.item_level(id))?;
-        let outfitted = self.equip_default(source, &mut inv);
+        let mut inv = self.roll_inventory(base, source, self.item_level(id))?;
+        let outfitted = self.equip_default(base, source, &mut inv);
         let s = self.get(id)?;
         s.inventory = with_live(s.inventory.as_ref(), inv);
         s.outfitted = outfitted;
@@ -3258,9 +3295,9 @@ impl<'a> World<'a> {
         self.death_items.remove(&id);
         let base = self.get(id)?.base;
         let source = self.inventory_base(id, base);
-        let mut inv = self.roll_inventory(source, self.item_level(id))?;
+        let mut inv = self.roll_inventory(base, source, self.item_level(id))?;
         if self.get(id)?.outfitted {
-            self.equip_default(source, &mut inv);
+            self.equip_default(base, source, &mut inv);
         }
         let s = self.get(id)?;
         let had = inv.is_some();
@@ -3283,7 +3320,7 @@ impl<'a> World<'a> {
     pub fn restock_inventory(&mut self, id: FormId) -> Result<Vec<(FormId, i32)>, SimError> {
         let base = self.get(id)?.base;
         let source = self.inventory_base(id, base);
-        let Some(rolled) = self.roll_inventory(source, self.item_level(id))? else { return Ok(Vec::new()) };
+        let Some(rolled) = self.roll_inventory(base, source, self.item_level(id))? else { return Ok(Vec::new()) };
         let outfitted = self.get(id)?.outfitted;
         let mut inv = self.get(id)?.inventory.clone().unwrap_or_default();
         let mut added: Vec<(FormId, i32)> = Vec::new();

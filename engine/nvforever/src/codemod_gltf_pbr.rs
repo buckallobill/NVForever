@@ -5,7 +5,9 @@ use bevy::asset::{embedded_asset, RenderAssetUsages};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::math::Affine2;
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::render::render_resource::{RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat};
 use bevy::shader::ShaderRef;
@@ -23,8 +25,9 @@ pub type CodemodGltfCacheParams<'w> = (
 );
 
 /// Uniform data for per-slot `KHR_texture_transform`, `normalTexture.scale`,
-/// and `occlusionTexture.strength` when a glTF material diverges from Bevy's
-/// single shared `StandardMaterial::uv_transform` or unit normal/occlusion factors.
+/// `occlusionTexture.strength`, and optional vehicle paint color when a glTF
+/// material diverges from Bevy's single shared `StandardMaterial::uv_transform`,
+/// unit normal/occlusion factors, or uses baked vehicle paint maps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
 pub struct CodemodPbrUniform {
     pub normal_uv0: Vec4,
@@ -36,6 +39,9 @@ pub struct CodemodPbrUniform {
     pub emissive_uv0: Vec4,
     pub emissive_uv1: Vec4,
     pub scalars: Vec4,
+    /// Vehicle paint parameters: `xyz` = paint color in sRGB `0..=255`, `w = 1.0` when painted,
+    /// `0.0` when unpainted (bit-for-bit passthrough).
+    pub paint: Vec4,
 }
 
 impl CodemodPbrUniform {
@@ -48,15 +54,104 @@ impl CodemodPbrUniform {
             Vec4::new(t.x, t.y, uv_channel as f32, 0.0),
         )
     }
+
+    /// Pack an optional sRGB `[0..=255]` vehicle paint color into the shader uniform.
+    /// `None` yields `Vec4::ZERO` (`w == 0.0`), leaving unpainted materials untouched.
+    pub fn pack_paint(rgb: Option<[u8; 3]>) -> Vec4 {
+        match rgb {
+            Some([r, g, b]) => Vec4::new(r as f32, g as f32, b as f32, 1.0),
+            None => Vec4::ZERO,
+        }
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear transfer function matching `codemod_pbr.wesl`.
+#[cfg(test)]
+#[inline]
+pub fn srgb_to_linear_channel(u: f32) -> f32 {
+    let c = u.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Pure-Rust CPU mirror of the `codemod_pbr.wesl` vehicle paint sRGB math (`bake.py` formula):
+/// `col = K + W * clamp(shade * rgb, 0, 255)` with `shade = (mrs_alpha / 255) * 1.45`.
+#[cfg(test)]
+pub fn eval_vehicle_paint_srgb(kw_rgba: [u8; 4], mrs_alpha: u8, paint_rgb: [u8; 3]) -> [f32; 3] {
+    let w = kw_rgba[3] as f32 / 255.0;
+    let shade = (mrs_alpha as f32 / 255.0) * 1.45;
+    let mut out = [0.0_f32; 3];
+    for c in 0..3 {
+        let tinted = (shade * paint_rgb[c] as f32).clamp(0.0, 255.0);
+        out[c] = (kw_rgba[c] as f32 + w * tinted).clamp(0.0, 255.0);
+    }
+    out
+}
+
+/// Pure-Rust CPU mirror of `codemod_pbr.wesl`'s final painted linear RGB base color
+/// (`srgb_to_linear(srgb / 255) * base_factor`).
+#[cfg(test)]
+pub fn eval_vehicle_paint_linear(
+    kw_rgba: [u8; 4],
+    mrs_alpha: u8,
+    paint_rgb: [u8; 3],
+    base_factor: [f32; 3],
+) -> [f32; 3] {
+    let srgb = eval_vehicle_paint_srgb(kw_rgba, mrs_alpha, paint_rgb);
+    [
+        srgb_to_linear_channel(srgb[0] / 255.0) * base_factor[0],
+        srgb_to_linear_channel(srgb[1] / 255.0) * base_factor[1],
+        srgb_to_linear_channel(srgb[2] / 255.0) * base_factor[2],
+    ]
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default, PartialEq)]
+#[bind_group_data(CodemodPbrKey)]
 pub struct CodemodPbrExt {
     #[uniform(100)]
     pub params: CodemodPbrUniform,
+    /// Linear RGBA8 paint atlas (`RGB = K` in sRGB 0..255, `A = W` paint weight 0..1).
+    /// Bound only when `params.paint.w > 0.5`; `None` for unpainted materials.
+    #[texture(101)]
+    #[sampler(102)]
+    pub paint_kw: Option<Handle<Image>>,
+    /// A dust puff lit by its card's own facing, not like open ground.
+    pub facing_light: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CodemodPbrKey {
+    dust: bool,
+    facing_light: bool,
+}
+
+impl From<&CodemodPbrExt> for CodemodPbrKey {
+    fn from(ext: &CodemodPbrExt) -> Self {
+        Self { dust: ext.params.scalars.w > 0.0, facing_light: ext.facing_light }
+    }
 }
 
 impl MaterialExtension for CodemodPbrExt {
+    fn specialize(
+        _: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _: &MeshVertexBufferLayoutRef,
+        key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if key.bind_group_data.dust {
+            if let Some(fragment) = &mut descriptor.fragment {
+                fragment.shader_defs.push("NVF_CODEMOD_DUST".into());
+                if key.bind_group_data.facing_light {
+                    fragment.shader_defs.push("NVF_CODEMOD_DUST_FACING".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn fragment_shader() -> ShaderRef {
         CODEMOD_PBR_SHADER.into()
     }
@@ -423,7 +518,10 @@ pub struct AssetCacheKey {
 #[derive(Clone)]
 pub struct CachedGltfPrimitive {
     pub mesh: Handle<Mesh>,
+    /// Its vertices to the model's rest space ([`crate::surface_draw::rest`]).
+    pub rest: Mat4,
     pub morphs: Option<std::sync::Arc<crate::codemod_gltf::MorphSpec>>,
+    pub material_name: Option<String>,
     pub base_material: StandardMaterial,
     pub standard_handle: Option<Handle<StandardMaterial>>,
     pub pbr_ext: Option<CodemodPbrExt>,
@@ -452,6 +550,8 @@ pub struct CachedGltfEntry {
     pub inverse_bindposes: Vec<Option<(Handle<SkinnedMeshInverseBindposes>, Vec<usize>)>>,
     pub gpu_bytes: usize,
     pub last_used_seq: u64,
+    /// [`crate::codemod_gltf::rest_bounds`] of the model.
+    pub bounds: Option<nvf_play::codemod_p2d::rig_box::RigBounds>,
 }
 
 /// Shared per-package glTF handle cache with bounded LRU eviction (`B1` v0.3.1 / `C5`).
@@ -465,6 +565,10 @@ pub struct CodemodAssetCache {
     pub cache_misses: u64,
     pub evictions: u64,
     access_seq: u64,
+    /// How often each mod's entries were thrown out (a hot reload), for reads that were under way at the time.
+    reloads: BTreeMap<String, u64>,
+    /// What each user of the cache has in the world now: not thrown out to make room.
+    drawn: BTreeMap<&'static str, std::collections::BTreeSet<AssetCacheKey>>,
 }
 
 impl CodemodAssetCache {
@@ -507,7 +611,12 @@ impl CodemodAssetCache {
         Ok(self.entries.entry(key).or_insert(entry))
     }
 
+    pub(crate) fn reloads_of(&self, mod_id: &str) -> u64 {
+        self.reloads.get(mod_id).copied().unwrap_or(0)
+    }
+
     pub fn evict_mod(&mut self, mod_id: &str) -> usize {
+        *self.reloads.entry(mod_id.to_owned()).or_default() += 1;
         let keys: Vec<AssetCacheKey> = self
             .entries
             .keys()
@@ -524,12 +633,19 @@ impl CodemodAssetCache {
         count
     }
 
+    /// `who` has these models in the world: a model in use frees nothing when dropped, and is read again for
+    /// the next of its kind.
+    pub(crate) fn hold_drawn(&mut self, who: &'static str, keys: std::collections::BTreeSet<AssetCacheKey>) {
+        self.drawn.insert(who, keys);
+    }
+
     fn evict_to_budget(&mut self, cap: usize, owner: Option<&str>) {
         while owner.map_or(self.total_resident_bytes, |id| self.mod_resident_bytes.get(id).copied().unwrap_or(0)) > cap {
             let candidate = self
                 .entries
                 .iter()
                 .filter(|(k, _)| owner.is_none_or(|id| k.mod_id == id))
+                .filter(|(k, _)| !self.drawn.values().any(|held| held.contains(k)))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone());
             let Some(victim_key) = candidate else {
@@ -573,5 +689,63 @@ mod tests {
         assert!(wesl.contains("@if(!PREPASS_PIPELINE)\n    out.color = main_pass_post_lighting_processing(pbr_input, out.color);"));
         assert!(wesl.contains("SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE"));
         assert!(wesl.contains("alpha_discard(\n        pbr_input.material.flags,\n        pbr_input.material.alpha_cutoff,\n        pbr_input.material.base_color,"));
+        // Vehicle paint shader bindings, uniform field, and exact sRGB EOTF present.
+        assert!(wesl.contains("paint: vec4<f32>,"));
+        assert!(wesl.contains("paint_kw_texture: texture_2d<f32>;"));
+        assert!(wesl.contains("fn srgb_to_linear_channel("));
+    }
+
+    #[test]
+    fn paint_uniform_packing_and_paint_off_identity() {
+        use super::{CodemodPbrExt, CodemodPbrUniform};
+        use bevy::prelude::Vec4;
+
+        assert_eq!(CodemodPbrUniform::pack_paint(None), Vec4::ZERO);
+        assert_eq!(
+            CodemodPbrUniform::pack_paint(Some([164, 53, 47])),
+            Vec4::new(164.0, 53.0, 47.0, 1.0)
+        );
+        let default_ext = CodemodPbrExt::default();
+        assert_eq!(default_ext.params.paint, Vec4::ZERO);
+        assert!(default_ext.paint_kw.is_none());
+    }
+
+    #[test]
+    fn cpu_paint_formula_matches_bake_py_known_pixels() {
+        use super::{eval_vehicle_paint_linear, eval_vehicle_paint_srgb, srgb_to_linear_channel};
+
+        // Pixel 1: Painted tank pixel with partial wear chip/grain offset K and weight W.
+        // K = [18, 12, 10], W = 204/255 = 0.8, mrs.a = 176 -> shade = (176/255)*1.45 = 1.0007843,
+        // paint_rgb = [164, 53, 47] (#A4352F red).
+        let kw_painted = [18u8, 12, 10, 204];
+        let mrs_alpha = 176u8;
+        let paint_red = [164u8, 53, 47];
+        let srgb1 = eval_vehicle_paint_srgb(kw_painted, mrs_alpha, paint_red);
+        let shade = (176.0_f32 / 255.0) * 1.45;
+        let w = 204.0_f32 / 255.0;
+        let exp_r = 18.0 + w * (shade * 164.0).clamp(0.0, 255.0);
+        let exp_g = 12.0 + w * (shade * 53.0).clamp(0.0, 255.0);
+        let exp_b = 10.0 + w * (shade * 47.0).clamp(0.0, 255.0);
+        assert!((srgb1[0] - exp_r).abs() < 1e-4, "srgb R mismatch: {} vs {}", srgb1[0], exp_r);
+        assert!((srgb1[1] - exp_g).abs() < 1e-4, "srgb G mismatch: {} vs {}", srgb1[1], exp_g);
+        assert!((srgb1[2] - exp_b).abs() < 1e-4, "srgb B mismatch: {} vs {}", srgb1[2], exp_b);
+
+        // Verify exact IEC 61966-2-1 sRGB EOTF (not pow 2.2) and base_factor multiplication.
+        let lin1 = eval_vehicle_paint_linear(kw_painted, mrs_alpha, paint_red, [1.0, 0.5, 1.0]);
+        assert!((lin1[0] - srgb_to_linear_channel(exp_r / 255.0)).abs() < 1e-6);
+        assert!((lin1[1] - srgb_to_linear_channel(exp_g / 255.0) * 0.5).abs() < 1e-6);
+        assert!((lin1[2] - srgb_to_linear_channel(exp_b / 255.0)).abs() < 1e-6);
+
+        // Pixel 2: Pure rust / tire / exposed-steel pixel (W = 0) must NEVER be recolored by any paint RGB.
+        let kw_rust = [112u8, 58, 34, 0];
+        let srgb_rust_red = eval_vehicle_paint_srgb(kw_rust, 255, [255, 0, 0]);
+        let srgb_rust_blue = eval_vehicle_paint_srgb(kw_rust, 255, [0, 0, 255]);
+        assert_eq!(srgb_rust_red, [112.0, 58.0, 34.0]);
+        assert_eq!(srgb_rust_blue, [112.0, 58.0, 34.0]);
+
+        // Low-intensity linear segment check (u <= 0.04045 uses u / 12.92, distinct from u.powf(2.2)).
+        let low = srgb_to_linear_channel(0.03);
+        assert!((low - 0.03 / 12.92).abs() < 1e-7);
+        assert!((low - 0.03_f32.powf(2.2)).abs() > 1e-3);
     }
 }

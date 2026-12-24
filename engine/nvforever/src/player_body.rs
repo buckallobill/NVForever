@@ -85,7 +85,7 @@
 use fnv_extender::traits::*;
 use crate::actors::{part_uses, ActorWorld};
 use crate::idles::{IdleSlot, PlayerIdles};
-use crate::sky::{Sun, ARMS_LAYER, BODY_LAYER, SHADOW_LAYER};
+use crate::sky::{Sun, ARMS_LAYER, BODY_LAYER, MIRRORED_LAYER, SHADOW_LAYER};
 use crate::world::WorldRoot;
 use crate::view_sway::{SwayInput, SwayPose, ViewSway};
 use crate::weapon_lower::{LowerInput, WeaponLower};
@@ -94,6 +94,7 @@ use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::math::Affine3A;
 use bevy::mesh::VertexAttributeValues;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::*;
 use fnv_actor::first_person::{self, is_first_person_shape, shape_shows, ArmsSource, Show};
 use fnv_actor::player_clips::{
@@ -112,6 +113,8 @@ use nvf_assets::material_anim::StoredLook;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
+use nvf_play::camera_attach::{AttachedCamera, CameraAttachSet};
+use nvf_play::view_ease::{ViewEase, ViewEaseSet};
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -341,6 +344,10 @@ const FALL_GAP: f32 = 24.0;
 /// R-BRQX496D, #3611), and the landing clip and dip that followed bobbed the view
 /// [engineering choice: real landings in that report were 144 to 442 units/s].
 const LAND_MIN_FALL: f32 = 30.0;
+/// How long after the body is the player's again (a ragdoll, a ride, a get-up) no jump or turn clip is taken from what
+/// is left over: they put empty hands up and the feet apart for a moment.
+const SETTLE: f32 = 0.5;
+
 /// Turning on the spot faster than this (radians per second) plays a turn clip
 /// [engineering choice].
 const TURN_RATE: f32 = 1.0;
@@ -804,7 +811,7 @@ fn tracks_only(clip: &Clip, keep: impl Fn(&str) -> bool) -> Option<Clip> {
 }
 
 /// A loaded clip with what the body reads from it.
-struct ClipInfo {
+pub(crate) struct ClipInfo {
     path: String,
     clip: Arc<Clip>,
     keys: ClipKeys,
@@ -1445,6 +1452,83 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
     }
 }
 
+/// The furthest an attached camera may be from the player's eye and still take the
+/// first-person arms with it, game units: a chase or fly-by view leaves them on the body.
+const ARMS_FOLLOW_REACH: f32 = 100.0;
+
+/// [design] A mod camera that stands for the player's own eye (hide-head with a position, as
+/// on a mount) whose mod asks for it each frame (`consume_control("first-person-arms")`), with
+/// a gun out: that eye sees its arms as on foot. Only this screen's picture changes: other
+/// players draw their own stand-in, and the unseen body keeps casting the shadow. The first-person arms and gun
+/// are drawn, and the body's own arms and weapon are not, so the hip hold and the sights are the
+/// ones on foot. A melee weapon, a thrown one or empty hands stay the body's.
+fn gun_for_own_eye(own_eye: bool, phase: WeaponPhase, prefix: &str) -> bool {
+    own_eye && phase != WeaponPhase::Holstered && matches!(prefix, "1hp" | "2hr" | "2ha" | "2hh" | "2hl")
+}
+
+/// The first-person arms, posed with their eye at `eye` (game space), moved to stand under
+/// `camera` (Bevy space). Their root is a child of the world root, so it moves in game space.
+fn arms_at_camera(arms: Transform, camera: Vec3, eye: Vec3) -> Transform {
+    let to = Vec3::from_array(nvf_play::space::to_game(camera));
+    Transform { translation: arms.translation + (to - eye), ..arms }
+}
+
+/// An attached camera is placed in `PostUpdate` (`nvf_play::camera_attach`), and the
+/// first-person arms were posed under the player's own: they go where this one went. Arms
+/// posed on a seat stay on it. Arms drawn for a mod's own eye ([`gun_for_own_eye`]) go to its
+/// camera wherever that is.
+fn carry_arms_with_camera(
+    state: Res<PlayerBody>,
+    (attached, ease): (Option<Res<AttachedCamera>>, Option<Res<ViewEase>>),
+    player: Option<Res<Player>>,
+    cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
+    mut transforms: Query<&mut Transform>,
+    // The arms as this left them, and the camera they stood under.
+    mut last: Local<Option<(Transform, bevy::math::Affine3A)>>,
+    // The same for a mod's own eye: the arms as written, and as they were posed.
+    mut own: Local<Option<(Transform, Transform)>>,
+) {
+    let arms_of = |state: &PlayerBody| state.body.as_ref().and_then(|b| b.first.as_ref()).map(|f| f.lens.map_or(f.root, |[outer, _]| outer));
+    let before = own.take();
+    if let Some(outer) = arms_of(&state) {
+        // What was moved last time and not posed again since stands where it was posed.
+        if let (Some((written, posed)), Ok(mut arms)) = (before, transforms.get_mut(outer)) {
+            if *arms == written {
+                *arms = posed;
+            }
+        }
+        let camera = cameras.single().ok().and_then(|c| transforms.get(c).ok()).map(|t| t.translation);
+        if let (Some(eye), Some(camera), Ok(mut arms)) = (state.own_eye_arms, camera, transforms.get_mut(outer)) {
+            let posed = *arms;
+            *arms = arms_at_camera(posed, camera, eye);
+            *own = Some((*arms, posed));
+            *last = None;
+            return;
+        }
+    }
+    let carried = (|| {
+        // The attachment's move, then the view change's.
+        let moves = [attached.as_ref().and_then(|a| a.shift()), ease.as_ref().and_then(|e| e.shift())];
+        let shift = moves.into_iter().flatten().reduce(|first, then| then * first).filter(|_| !state.seat_arms)?;
+        let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
+        let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
+        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
+            return None;
+        }
+        let f = state.body.as_ref()?.first.as_ref()?;
+        let outer = f.lens.map_or(f.root, |[outer, _]| outer);
+        let mut arms = transforms.get_mut(outer).ok()?;
+        // Arms nothing posed again since (the game paused) stand under the camera of that frame.
+        let by = match *last {
+            Some((written, stood)) if written == *arms => camera * stood.inverse(),
+            _ => shift,
+        };
+        *arms = Transform::from_matrix(Mat4::from(by) * arms.to_matrix());
+        Some((*arms, camera))
+    })();
+    *last = carried;
+}
+
 /// An entity drawn for a part of the third-person body.
 struct Drawn {
     entity: Entity,
@@ -2010,6 +2094,8 @@ struct Motion {
     landings: u32,
     last_heading: Option<f32>,
     turn_rate: f32,
+    /// Seconds more for which the body, back from a ragdoll, a ride or a get-up, neither jumps nor turns.
+    settle: f32,
     /// The view an idle gave the first-person camera last frame (`Player::body_view`).
     idle_view: Option<Quat>,
     /// Seconds until the line saying where the character stands after an idle let it
@@ -2137,6 +2223,7 @@ impl Default for Motion {
             speed: 0.0,
             last_feet: None,
             airborne: 0.0,
+            settle: 0.0,
             fall_speed: 0.0,
             landed_speed: 0.0,
             falling: false,
@@ -2192,6 +2279,30 @@ impl Default for Motion {
     }
 }
 
+/// A view moving between the eyes and outside over a seat with first-person arms: the arms and the body are both
+/// drawn, and the arms have what of the picture the body does not (`fade_own_body`).
+#[derive(Clone, Copy)]
+struct Crossing {
+    /// Out of the eyes, or into them.
+    out: bool,
+    /// The seat just left, whose grips the arms stay on.
+    held: Option<nvf_play::codemod_ride::RidePose>,
+}
+
+/// The rigs posed on a code-mod car's seat this frame.
+#[derive(Clone, Copy)]
+struct CarView {
+    pose: nvf_play::codemod_ride::RidePose,
+    third: bool,
+    first: bool,
+    hidden: bool,
+    /// Both rigs are drawn wherever the camera is ([`Crossing`]).
+    crossing: bool,
+    /// A passenger, whose arms and weapon are the walking ones: what of the rigs is seen from
+    /// the seat, and whether the arms are.
+    walking: Option<(Seen, bool)>,
+}
+
 #[derive(Resource, Default)]
 pub struct PlayerBody {
     /// Draw the body in first person too (`--first-person-body`, the settings page).
@@ -2232,10 +2343,37 @@ pub struct PlayerBody {
     /// The third-person head's eye this frame, game space, while the view is from
     /// outside; `None` in first person or without a body.
     head_eye: Option<[f32; 3]>,
+    /// The ride pose the third-person body was solved on this frame, while it is seated.
+    ridden: Option<nvf_play::codemod_ride::RidePose>,
+    /// The car pose the first-person arms were solved on this frame, at a code-mod car's wheel.
+    car_arms: Option<nvf_play::codemod_ride::RidePose>,
+    /// The first-person arms are posed on the seat the player rides this frame, and stay on it
+    /// when an attached camera moves ([`carry_arms_with_camera`]).
+    seat_arms: bool,
+    /// The eye the first-person arms were posed about this frame (game space), when they are
+    /// drawn for a mod's own eye ([`gun_for_own_eye`]).
+    own_eye_arms: Option<Vec3>,
+    /// A mod asks for those arms (`first-person-arms`): as asked before a pause while one lasts.
+    eye_arms_asked: bool,
+    /// The seat whose grips the first-person arms were last seen on.
+    arms_seat: Option<nvf_play::codemod_ride::RidePose>,
+    /// The view is on its way out of the player's eyes or into them over a seat with arms of its own.
+    crossing: Option<Crossing>,
+    /// The rigs posed on a code-mod car's seat this frame, until the one to draw is chosen
+    /// by the placed camera ([`ride::show_drawn_car_view`]).
+    car_view: Option<CarView>,
+    /// The seated body's give in a code-mod car's turns and braking.
+    seat_sway: nvf_play::codemod_ride::SeatSway,
+    /// A code-mod car passenger can shoot this frame: where the shot starts rides with the
+    /// car ([`ride::carry_passenger_shot`]).
+    carry_shot: bool,
     /// The weapon muzzle position and barrel forward unit vector (game space) in the rig
     /// in view while a weapon is drawn in hand; `None` when holstered or unarmed.
     weapon_aim: Option<([f32; 3], [f32; 3])>,
     motion: Motion,
+    /// The weapon whose model a code mod hides while the player holds it
+    /// (`codemod_weapons::hide_held`).
+    pub(crate) unseen_weapon: Option<FormId>,
     /// Why the body could not be built (reported once).
     failed: Option<String>,
     /// This frame's first-person view takes the turn of the script nodes above the camera
@@ -2364,6 +2502,14 @@ impl PlayerBody {
     pub fn first_person_root(&self) -> Option<Entity> {
         self.body.as_ref()?.first.as_ref().map(|f| f.root)
     }
+
+    /// A bone of the arms rig by its name, as [`Self::first_person_root`].
+    pub(crate) fn first_person_bone(&self, name: &str) -> Option<Entity> {
+        let a = &self.body.as_ref()?.first.as_ref()?.animator;
+        let bone = a.skel.names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+        a.nodes.get(bone).copied()
+    }
+
     /// A tried-and-missing native raise clip cannot support direct manipulation.
     /// Unknown still uses the ordinary rig.clip load/female-to-male fallback.
     #[cfg(any(target_os = "android", test))]
@@ -2375,6 +2521,12 @@ impl PlayerBody {
 
     pub(crate) fn third_person_root(&self) -> Option<Entity> {
         Some(self.body.as_ref()?.third.root)
+    }
+
+    /// The third-person skeleton's named nodes (the joint trace).
+    pub(crate) fn third_person_bones(&self) -> Option<impl Iterator<Item = (&str, Entity)> + '_> {
+        let animator = &self.body.as_ref()?.third.animator;
+        Some(animator.skel.names.iter().zip(&animator.nodes).filter_map(|(name, &node)| Some((name.as_deref()?, node))))
     }
 
     /// The root entities of the rigs built (the body's, then the arms rig's).
@@ -2434,6 +2586,13 @@ impl PlayerBody {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_first_person_bones_for_test(&mut self, skel: PreparedSkeleton, nodes: Vec<Entity>) {
+        if let Some(first) = self.body.as_mut().and_then(|b| b.first.as_mut()) {
+            first.animator = Animator::new(Arc::new(skel), nodes, None);
+        }
+    }
+
     /// The entity of the muzzle node (`ProjectileNode`) of the weapon in hand, in the
     /// rig in view; `None` without a body, a weapon in hand or such a node.
     pub fn muzzle_entity(&self) -> Option<Entity> {
@@ -2455,6 +2614,19 @@ impl PlayerBody {
     /// (`death_cam.rs`): its root entity and the rig.
     pub fn third_rig(&self) -> Option<(Entity, crate::limbs::ActorRig)> {
         self.script_rig(false)
+    }
+
+    /// The clip the player's fingers close by on a grip, for the other bodies at one.
+    pub(crate) fn grip_clip(&mut self, ctx: &mut ActorCtx) -> Option<Arc<ClipInfo>> {
+        self.body.as_mut()?.third.clip(ctx, ride::GRIP_CLIP)
+    }
+
+    /// The first-person hands, while their arms were posed at a code-mod car's wheel.
+    pub(crate) fn wheel_hands(&self) -> Option<[Entity; 2]> {
+        self.car_arms?;
+        let a = &self.body.as_ref()?.first.as_ref()?.animator;
+        let hand = |name: &str| a.nodes.get(*a.skel.by_name.get(name)?).copied();
+        Some([hand("Bip01 L Hand")?, hand("Bip01 R Hand")?])
     }
 
     /// Where a player rig's root was posed this frame, before the first-person lens
@@ -2772,6 +2944,9 @@ mod sights_shot;
 #[path = "player_body/vats_aim.rs"]
 mod vats_aim;
 
+impl PlayerBody {
+}
+
 pub struct PlayerBodyPlugin {
     /// `--first-person-body`.
     pub first_person_body: bool,
@@ -2799,6 +2974,7 @@ impl Plugin for PlayerBodyPlugin {
     fn build(&self, app: &mut App) {
         crate::idles::install_inspect_cancellation(app);
         crate::idles::install_activate_idle_hold(app);
+        crate::idles::install_player_clock(app);
         // Furniture (`furniture.rs`) says what the body plays before it is posed.
         app.insert_resource(PlayerBody { first_person_body: self.first_person_body, weapon_sway: self.weapon_sway, head_bob: self.head_bob, weapon_lower: self.weapon_lower, true_iron_sights: self.true_iron_sights, third_motion: ThirdMotionSettings { on: self.third_motion, ..default() }, ..default() })
             .init_resource::<crate::furniture::BodyOverride>()
@@ -2809,7 +2985,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
-            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
+            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_third_body, warm_new_body_shapes, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
@@ -2820,6 +2996,35 @@ impl Plugin for PlayerBodyPlugin {
                     .after(sync_hidden_biped_slots)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
+            .add_systems(
+                PostUpdate,
+                ride::show_drawn_car_view
+                    .after(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(sync_codemod_body_visibility_mask)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                Update,
+                ride::carry_passenger_shot
+                    .after(nvf_play::player::BodySet)
+                    .in_set(nvf_play::PlaySet::Activation)
+                    .before(nvf_play::combat::CombatSteps)
+                    .run_if(resource_exists::<WeaponAnim>)
+                    .run_if(resource_exists::<Player>),
+            )
+            .add_systems(
+                PostUpdate,
+                carry_arms_with_camera
+                    .after(CameraAttachSet)
+                    .after(ViewEaseSet)
+                    .after(crate::nif_mirror::MirrorSystems)
+                    .before(follow_script_nodes)
+                    .before(ride::lock_rendered_seat)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            )
+            .add_systems(PostUpdate, fade_own_body.after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
+            .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
@@ -3387,10 +3592,10 @@ fn ensure_body(
                     // included: the arms rig's weapon casts none there, and takes none
                     // from that body.
                     let e = match rig.view {
-                        View::Third => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), place, visibility)).id(),
+                        View::Third => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), place, visibility, crate::fade::drawn(crate::fade::STEPS))).id(),
                         View::First => {
                             let material = arms_material(&mut models.materials, &s.material);
-                            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER))).id()
+                            commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), place, visibility, RenderLayers::layer(ARMS_LAYER), crate::fade::drawn(crate::fade::STEPS))).id()
                         }
                     };
                     commands.entity(parent).add_child(e);
@@ -3868,6 +4073,8 @@ fn split_shape(u: &mut PartUse, meshes: &mut Assets<Mesh>, si: usize, split: &[b
     for (p, &m) in s.partitions.iter().zip(split) {
         if m { moved.push(p.clone()) } else { kept.push(p.clone()) }
     }
+    let move_index = u.part.shapes.len();
+    let eligible = s.skin.is_some() && !s.cap;
     let mut moved_shape = s.clone();
     moved_shape.partitions = Arc::new(moved);
     // The weight fallback must see only the triangles left after a hood split.
@@ -4185,6 +4392,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: extra_arm_part[p] || arm_shapes.contains(&(p, s)) || arms[p][s] })
         .collect();
+    // Every mesh of both rigs has a range from its first picture, for [`fade_own_body`] (`fade.rs`: a range
+    // given later is not dithered).
+    for &e in &spawned.drawn {
+        commands.entity(e).insert(crate::fade::drawn(crate::fade::STEPS));
+    }
     if view == View::Third {
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
             if uses[p].part.shapes[s].name.as_deref().is_some_and(fnv_actor::mesh::is_light_effect_shape) {
@@ -4400,6 +4612,9 @@ struct Frame {
     /// (`nvf_play::combat::WeaponAnim::attack_rate`, `equip_rate`).
     attack_rate: f32,
     equip_rate: f32,
+    /// How much faster than usual the holster playing now goes (`equip_rate` has it
+    /// already); 1 with none.
+    holster_speed: f32,
     /// The weapon starts to spin up this frame: its attack clip plays from the start.
     spin_now: bool,
     /// A pull starts a shot that leaves at the clip's `Hit` key (a throw's release): the
@@ -4671,7 +4886,9 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             HandEvent::StartHolster => {
                 if let Some(c) = &put_away {
                     let warped = f.inertia && rig.view == View::First && f.equip_at.is_some();
-                    let l = rig.animator.restart(&c.clip, TAG_EQUIP, 1.0, Mode::Once, if warped { 0.0 } else { c.fade() });
+                    // A quicker holster blends in as much quicker: the hand is as far along
+                    // the clip when the weapon leaves it.
+                    let l = rig.animator.restart(&c.clip, TAG_EQUIP, 1.0, Mode::Once, if warped { 0.0 } else { c.fade() / f.holster_speed });
                     rig.animator.layers[l].rate = f.equip_rate;
                     if warped {
                         rig.animator.smooth_jump();
@@ -4966,8 +5183,13 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         }
     };
     for (c, tag, w, mode) in want.iter().filter(|_| !covered) {
-        let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade()) };
+        let quicker = if *tag == TAG_EQUIP { f.holster_speed } else { 1.0 };
+        let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade() / quicker) };
+        let fresh = !a.layers.iter().any(|l| l.tag == *tag && Arc::ptr_eq(&l.clip, &c.clip));
         let l = a.want(&c.clip, *tag, *w, *mode, fade);
+        if *tag == TAG_HOLSTER && fresh {
+            a.layers[l].time = holster_from(f.hands.phase, c.clip.length());
+        }
         if *tag == TAG_EQUIP {
             a.layers[l].rate = f.equip_rate;
         }
@@ -5476,6 +5698,34 @@ mod upper_body_tests {
     }
 
     #[test]
+    fn a_mods_own_eye_sees_a_gun_as_on_foot() {
+        assert!(gun_for_own_eye(true, WeaponPhase::Drawn, "2hr") && gun_for_own_eye(true, WeaponPhase::Drawing, "1hp"));
+        assert!(!gun_for_own_eye(false, WeaponPhase::Drawn, "2hr"), "no own eye");
+        assert!(!gun_for_own_eye(true, WeaponPhase::Holstered, "2hr"), "the hands stay the body's");
+        assert!(!gun_for_own_eye(true, WeaponPhase::Drawn, "1hm"), "a melee weapon stays in the body's hand");
+    }
+
+    #[test]
+    fn a_mirror_keeps_the_arms_a_mods_eye_does_not_see() {
+        let seen = Seen { mirrored: true, ..Seen::upright(true, true, false) };
+        assert_eq!(seen.layers(false, true), RenderLayers::from_layers(&[SHADOW_LAYER, MIRRORED_LAYER]), "the sun and the mirror");
+        assert_eq!(seen.layers(false, false), Seen::layer(false), "a head stays unseen there as before");
+        assert_eq!(seen.layers(true, true), Seen::layer(true));
+        assert_eq!(Seen { body: false, ..seen }.layers(false, true), Seen::layer(false), "a hidden body is hidden everywhere");
+        assert_eq!(Seen { mirrored: false, ..seen }.layers(false, true), Seen::layer(false));
+    }
+
+    #[test]
+    fn arms_at_a_mods_camera_move_in_game_space() {
+        let posed = Transform::from_xyz(10.0, 20.0, 30.0);
+        // The eye the arms were posed about, and a camera 5 units north of it and 68 below.
+        let eye = Vec3::new(0.0, 0.0, 168.0);
+        let camera = nvf_play::space::to_bevy([0.0, 5.0, 100.0]);
+        let moved = arms_at_camera(posed, camera, eye);
+        assert!(moved.translation.abs_diff_eq(Vec3::new(10.0, 25.0, -38.0), 1e-3), "{:?}", moved.translation);
+    }
+
+    #[test]
     fn down_the_sights_the_upper_body_is_the_clips_own() {
         let pose = ThirdMotionPose {
             root_rotation: Quat::from_rotation_x(-0.1) * Quat::from_rotation_y(0.05) * Quat::from_rotation_z(0.3),
@@ -5828,6 +6078,38 @@ fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32)
     }
 }
 
+/// Where a holster clip newly taken up starts: at its end with the weapon already away, else at its start, the putting
+/// away. From the start it put empty hands up as round a gun after a get-up, or any idle that had covered the body.
+fn holster_from(phase: WeaponPhase, length: f32) -> f32 {
+    if phase == WeaponPhase::Holstered {
+        length
+    } else {
+        0.0
+    }
+}
+
+/// A rider or a thrown body has no weapon in hand, and the clips that would put it away do not run: forget that it was
+/// drawn. Kept, it put empty hands up as round a gun at the end of a get-up, then played a holster.
+fn forget_drawn_weapon(hands: &mut WeaponHands, wanted_out: bool) {
+    if !wanted_out {
+        *hands = WeaponHands::default();
+    }
+}
+
+/// Whether a mod's hide-head layer takes the head off this frame. The layer is set with the switch to
+/// first person, which a move of the view (`view_ease`) reaches only later: while the camera on the move
+/// is still out (`ease_body`), the body keeps its head.
+fn layer_hides_head(layers: Option<nvf_play::codemod_p2b::BodyVisibility>, ease_body: Option<bool>) -> bool {
+    layers == Some(nvf_play::codemod_p2b::BodyVisibility::HideHead) && ease_body != Some(true)
+}
+
+/// Whether a mod's layer hides the third-person body this frame. It too is set with the switch to first
+/// person: taken at once, the driver's seat stood empty while the camera was still coming in to it.
+fn layer_hides_third(layers: nvf_play::codemod_p2b::BodyVisibility, ease_body: Option<bool>) -> bool {
+    use nvf_play::codemod_p2b::BodyVisibility::{HideAll, HideThirdPerson};
+    matches!(layers, HideThirdPerson | HideAll) && ease_body != Some(true)
+}
+
 /// What of the third-person rig the camera sees. All of it casts the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -5837,6 +6119,8 @@ struct Seen {
     head: bool,
     arms: bool,
     weapon: bool,
+    /// Its unseen arms and weapon are still shown by a water mirror ([`Seen::layers`]).
+    mirrored: bool,
 }
 
 /// [design: show_rigs] The independently hidden parts of the third-person body.
@@ -5863,6 +6147,8 @@ fn effect_bone_part(skel: &PreparedSkeleton, mut bone: usize) -> EffectPart {
 }
 
 impl Seen {
+    const HEADLESS: Self = Self { body: true, head: false, arms: true, weapon: true, mirrored: false };
+
     fn effect_part(self, part: EffectPart) -> bool {
         self.body && match part {
             EffectPart::Body => true,
@@ -5879,7 +6165,7 @@ impl Seen {
     /// weapon is hidden while the arms rig holds it.
     fn upright(in_hand: bool, weapon_moving: bool, pipboy_up: bool) -> Self {
         let arms_up = in_hand || weapon_moving || pipboy_up;
-        Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand }
+        Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand, mirrored: false }
     }
 
     /// Seen on furniture: in third person all of it, in first person all but the head
@@ -5888,7 +6174,7 @@ impl Seen {
     /// hand by the face (`DynamicIdle_Sleep`, docs/spec-notes/furniture.md §7), and with
     /// the eye at the posed head that hand hung in front of the view (#6956) [design].
     fn on_furniture(third_view: bool, drawn: bool, out_of_view: bool, lying: bool) -> Self {
-        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true }
+        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true, mirrored: false }
     }
 
     /// The render layer of a drawn entity: the seen body's when the camera sees it, else
@@ -5896,6 +6182,16 @@ impl Seen {
     /// flashlight casts no shadow from the player (`flashlight.rs`).
     fn layer(on: bool) -> RenderLayers {
         RenderLayers::layer(if on { BODY_LAYER } else { SHADOW_LAYER })
+    }
+
+    /// The layers of a part of the rig: `on`, the camera sees it. `limb`: an arm, or the
+    /// weapon in its hand, which a mirror keeps where `mirrored` says the view alone has lost it.
+    fn layers(self, on: bool, limb: bool) -> RenderLayers {
+        if !on && limb && self.mirrored && self.body {
+            RenderLayers::from_layers(&[SHADOW_LAYER, MIRRORED_LAYER])
+        } else {
+            Self::layer(on)
+        }
     }
 
     fn part(self, d: &Drawn) -> bool {
@@ -5909,18 +6205,159 @@ impl Seen {
     }
 }
 
+/// A camera on the move sees the whole body from this far off it, and none of it from
+/// [`nvf_play::view_ease::NEAR_EYE`] in. A fast move covers the ground between in six pictures at 60 a second. A
+/// shorter move has the body whole at its far end (no nearer than `BODY_WHOLE_LEAST`), so it never starts part gone.
+const BODY_WHOLE: f32 = 220.0;
+const BODY_WHOLE_LEAST: f32 = 100.0;
+/// On the way out of the eyes the body is whole from here: faded over the longer way, a see-through person stood in
+/// the picture for eight of them.
+const BODY_WHOLE_OUT: f32 = 130.0;
+/// The player's own arms, as seen in first person, are whole within `ARMS_NEAR` units of where the player sees
+/// from and gone from `ARMS_BACK` out.
+const ARMS_NEAR: f32 = 6.0;
+const ARMS_BACK: f32 = 12.0;
+
+/// The dither step of the arms and weapon the player sees as their own, the camera `far` units from seeing as the
+/// player does while the view is on the move: from behind they fill the picture.
+fn own_rig_step(far: Option<f32>) -> u8 {
+    far.map_or(crate::fade::STEPS, |far| crate::fade::step((ARMS_BACK - far) / (ARMS_BACK - ARMS_NEAR)))
+}
+
+/// Beside a seat's first-person arms the body begins this far from its head, at least [`ARMS_CLEAR`] farther than the
+/// first-person view stands from it, and has the whole picture [`ARMS_SPAN`] units on.
+const ARMS_FROM: f32 = 12.0;
+const ARMS_CLEAR: f32 = 5.0;
+const ARMS_SPAN: f32 = 24.0;
+
+/// The body's step of a picture it shares with a seat's arms, which have the rest of [`crate::fade::STEPS`]. It is let
+/// in as soon as the camera is clear of its head, for the arms' cut ends show from farther back. The arguments are
+/// [`own_body_step`]'s.
+fn arms_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>) -> u8 {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    let off = |p: Vec3| head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)));
+    let far = head.map_or(at.distance(eye), |h| at.distance(h));
+    let into = ends.filter(|&(_, to)| off(to) < near);
+    // Coming into a view set well back from the head, how near that view is counts too. Not a saddle's, just behind
+    // the head: counted there, the arms were still drawn 47 units behind it on the way in and not on the way out.
+    let far = into.filter(|&(_, to)| off(to) > ARMS_FROM + ARMS_SPAN).map_or(far, |(_, to)| far.min(at.distance(to)));
+    // How far the move's first-person end stands from the head: the view it comes to, else the one it left.
+    let eyes = into.map(|(_, to)| to).or(ends.map(|(from, _)| from)).map(off).filter(|&d| d < near);
+    let from = eyes.map_or(ARMS_FROM, |d| ARMS_FROM.max(d + ARMS_CLEAR));
+    crate::fade::step((far - from) / ARMS_SPAN)
+}
+
+/// The body's step on a move through a car's window, gone by [`nvf_play::view_ease::NEAR_EYE`] from the head or the
+/// eye. A driver leans in ahead of the eye, so a lens coming from behind passes the head: whole until a saddle's
+/// distance, it filled half the picture and then was gone.
+fn window_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>) -> u8 {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    let far = head.map_or(at.distance(eye), |h| at.distance(h).min(at.distance(eye)));
+    crate::fade::step((far - near) / (BODY_WHOLE_OUT - near))
+}
+
+/// The one dither step (`fade.rs`) of everything of the player's body a camera sees, arms, clothes, hat and weapon
+/// alike. The camera is at `at`, on a move whose `ends` are the view it left and the one it is coming to; the
+/// player's eyes are at `eye` and the drawn head at `head`. `own_view`: first person with the head not drawn, where a
+/// move that stays at the eyes (a weapon drawn in the saddle) takes nothing away.
+fn own_body_step(at: Vec3, eye: Vec3, head: Option<Vec3>, ends: Option<(Vec3, Vec3)>, own_view: bool) -> u8 {
+    let near = nvf_play::view_ease::NEAR_EYE;
+    // How far a place is from seeing as the player does: from the eyes, or from the drawn head, where a saddle's
+    // first-person view sits, well under the eye of a body standing on the saddle.
+    let off = |p: Vec3| head.map_or(p.distance(eye), |h| p.distance(h).min(p.distance(eye)));
+    let reach = ends.map_or(BODY_WHOLE, |(from, to)| off(from).max(off(to)));
+    if own_view && reach < near {
+        return crate::fade::STEPS;
+    }
+    // A move that stays outside (asked and not yet begun, or from one outside view to another) takes nothing away,
+    // however close behind the body that camera is.
+    if ends.is_some_and(|(from, to)| off(from).min(off(to)) >= near) {
+        return crate::fade::STEPS;
+    }
+    // By the body as drawn, not the eye: getting off puts the player beside the seat while the body is still on it,
+    // and a camera passing that spot took the body away for a picture.
+    let far = head.map_or(at.distance(eye), |h| at.distance(h));
+    // A first-person view set back from the head is arrived at all the same.
+    let far = ends.filter(|&(_, to)| off(to) < near).map_or(far, |(_, to)| far.min(at.distance(to)));
+    let outward = ends.is_some_and(|(from, to)| off(to) > off(from));
+    let most = if outward { BODY_WHOLE_OUT } else { BODY_WHOLE };
+    let whole = reach.clamp(BODY_WHOLE_LEAST, most);
+    crate::fade::step((far - near) / (whole - near))
+}
+
+/// The player's body comes in and goes out softly as the view moves between the eye and outside, and a body
+/// drawn in first person stays out of the way of a camera still closing on the eye.
+fn fade_own_body(
+    control: Option<Res<nvf_play::control::PlayerControl>>,
+    (player, ease): (Option<Res<Player>>, Option<Res<ViewEase>>),
+    body: Option<Res<PlayerBody>>,
+    cameras: Query<&Transform, With<nvf_play::PlayerCamera>>,
+    bones: Query<&GlobalTransform>,
+    mut meshes: Query<(Option<&RenderLayers>, &mut bevy::camera::visibility::VisibilityRange)>,
+    knock: Option<Res<crate::player_knockdown::PlayerKnockdown>>,
+) {
+    let (Some(control), Some(player), Some(body)) = (control, player, body) else { return };
+    let crossing = body.crossing;
+    let (Some(body), Ok(camera)) = (body.body.as_ref(), cameras.single()) else { return };
+    // The ask too: a seat left late in the frame shows the body to a camera still at the eye.
+    let moving = control.ease_body.is_some() || ease.as_ref().is_some_and(|e| e.busy());
+    let (at, eye) = (camera.translation, nvf_play::space::to_bevy(player.eye()));
+    let window = ease.as_ref().is_some_and(|e| e.through_window());
+    // What a seat's arms leave of the picture, while both rigs are up.
+    let mut beside_arms = crate::fade::STEPS;
+    let head = || body.third.head.and_then(|h| bones.get(body.third.animator.nodes[h]).ok()).map(|g| g.translation());
+    // Up from a knockdown, the camera comes back to the eyes by a way of its own: the body goes before it is inside it.
+    let back = !control.third_person_view() && knock.is_some_and(|k| k.coming_back());
+    let step = if moving {
+        let head = head();
+        let ends = ease.as_ref().and_then(|e| e.ends());
+        if crossing.is_some() {
+            beside_arms = arms_body_step(at, eye, head, ends);
+            if window { window_body_step(at, eye, head) } else { beside_arms }
+        } else {
+            let own_view = !control.third_person_view() && control.ease_body != Some(true);
+            own_body_step(at, eye, head, ends, own_view)
+        }
+    } else if back {
+        window_body_step(at, eye, head())
+    } else {
+        crate::fade::STEPS
+    };
+    let third = &body.third;
+    for entity in third.drawn.iter().map(|d| d.entity).chain(third.weapon_parts.iter().map(|p| p.entity)) {
+        let Ok((layer, mut range)) = meshes.get_mut(entity) else { continue };
+        // A mesh only the sun sees keeps its whole shadow.
+        let seen = layer.is_some_and(|l| *l == Seen::layer(true));
+        range.set_if_neq(crate::fade::drawn(if seen { step } else { crate::fade::STEPS }));
+    }
+    // The first-person rig, shown or about to be. A seat's arms have what of the picture the body does not: never
+    // both gone, at any speed, either way. Not through a car's window, where the body goes well before the arms' cut
+    // ends may be seen.
+    let step = match crossing.filter(|_| moving) {
+        Some(_) => crate::fade::STEPS - beside_arms,
+        None if back => own_rig_step(Some(at.distance(eye))),
+        None => own_rig_step(ease.as_ref().filter(|e| e.moving()).map(|e| e.from_eye(at, eye))),
+    };
+    if let Some(first) = body.first.as_ref() {
+        for entity in first.drawn.iter().map(|d| d.entity).chain(first.weapon_parts.iter().map(|p| p.entity)) {
+            let Ok((_, mut range)) = meshes.get_mut(entity) else { continue };
+            range.set_if_neq(crate::fade::drawn(step));
+        }
+    }
+}
+
 /// Show the camera `seen` of the third-person rig, and the first-person rig or not.
 ///
 /// `hidden` (photo mode's Hide Player): neither is seen, whatever the view.
 fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&mut Visibility>, seen: Seen, first: bool, hidden: bool) {
-    let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false }, false) } else { (seen, first) };
+    let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false, mirrored: false }, false) } else { (seen, first) };
     let third = &mut body.third;
     if third.seen != Some(seen) {
         for d in &third.drawn {
-            commands.entity(d.entity).insert(Seen::layer(seen.part(d)));
+            commands.entity(d.entity).insert(seen.layers(seen.part(d), d.arm && !d.head));
         }
         for p in &third.weapon_parts {
-            commands.entity(p.entity).insert(Seen::layer(seen.weapon_part(p)));
+            commands.entity(p.entity).insert(seen.layers(seen.weapon_part(p), true));
         }
         third.seen = Some(seen);
         debug!("player body: the camera sees {seen:?} of the body");
@@ -5993,11 +6430,23 @@ fn apply_root_hide_mask(
     }
 }
 
+/// The heading and pitch a passenger's shot takes from the camera facing `ahead`. Only for a
+/// view its script turns: one that follows the player's own look already has the heading,
+/// and writing it back would stop the look.
+fn scripted_aim(layers: Option<&nvf_play::codemod_p2b::CameraLayerState>, ahead: Vec3) -> Option<(f32, f32)> {
+    if !layers.is_some_and(|c| c.aims_its_view()) {
+        return None;
+    }
+    let ahead = nvf_play::space::to_game(ahead);
+    Some((ahead[0].atan2(ahead[1]).rem_euclid(std::f32::consts::TAU), ahead[2].atan2(ahead[0].hypot(ahead[1]))))
+}
+
 /// Apply opt-in Code Mod camera-layer player visibility mask (`BodyVisibility`, A2 v0.3.1)
 /// right before `VisibilityPropagate`, auto-restoring the prior visibility when cleared.
 fn sync_codemod_body_visibility_mask(
     body: Res<PlayerBody>,
     cam_layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    control: Option<Res<nvf_play::control::PlayerControl>>,
     mut visibility: Query<&mut Visibility>,
     mut backup: Local<CodemodBodyMaskBackup>,
 ) {
@@ -6018,11 +6467,7 @@ fn sync_codemod_body_visibility_mask(
         .and_then(|f| f.shown)
         .map(|s| if s { Visibility::Inherited } else { Visibility::Hidden });
 
-    let hide_third = matches!(
-        policy,
-        nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson
-            | nvf_play::codemod_p2b::BodyVisibility::HideAll
-    );
+    let hide_third = layer_hides_third(policy, control.and_then(|c| c.ease_body));
     let hide_first = matches!(policy, nvf_play::codemod_p2b::BodyVisibility::HideAll);
 
     apply_root_hide_mask(third_target, hide_third, None, &mut backup.third_root, &mut visibility);
@@ -6306,6 +6751,105 @@ fn sync_third_layers(
     }
 }
 
+/// Under a warming loading screen, the whole third-person body on the camera's layer, and
+/// afterwards back as the view has it. Bevy makes a mesh's colour pipelines only for a view
+/// that sees it, and in first person the body is shadow only: the first switch to third person
+/// asked for them, and a part that waited was not drawn for about a second (the Pip-Boy,
+/// flat sky colour) [observed 2026-12-23, build 0031].
+fn warm_third_body(
+    state: Res<PlayerBody>,
+    warming: Option<Res<crate::pipeline_prewarm::Warming>>,
+    mut was: Local<bool>,
+    mut commands: Commands,
+    attached: Query<Entity, With<PlayerThirdLayer>>,
+) {
+    let on = warming.is_some_and(|w| w.0);
+    if !on && !*was {
+        return;
+    }
+    let Some(third) = state.body.as_ref().map(|b| &b.third) else { return };
+    *was = on;
+    for d in &third.drawn {
+        let layers = if on { Some(Seen::layer(true)) } else { third.seen.map(|s| s.layers(s.part(d), d.arm && !d.head)) };
+        if let Some(layers) = layers {
+            commands.entity(d.entity).try_insert(layers);
+        }
+    }
+    for p in &third.weapon_parts {
+        let layers = if on { Some(Seen::layer(true)) } else { third.seen.map(|s| s.layers(s.weapon_part(p), true)) };
+        if let Some(layers) = layers {
+            commands.entity(p.entity).try_insert(layers);
+        }
+    }
+    let layer = if on { Seen::layer(true) } else { state.third_person_layer() };
+    for e in &attached {
+        commands.entity(e).try_insert(layer.clone());
+    }
+}
+
+/// Frames a warming twin stays ([`warm_new_body_shapes`]). Bevy asks for a mesh's pipelines
+/// the first frame a view sees it with its material ready, and compiles them whether or not it
+/// is drawn again. [design: about a second, longer than a new material takes to be prepared]
+const WARM_TWIN_FRAMES: u32 = 60;
+
+#[derive(Default)]
+struct WarmTwins {
+    /// The third-person rig's shapes that have had a twin.
+    done: std::collections::HashSet<Entity>,
+    /// Twins standing, with the frames each has left.
+    live: Vec<(Entity, u32)>,
+}
+
+/// What a warming twin copies of a shape ([`warm_new_body_shapes`]).
+type TwinSources<'w, 's> =
+    Query<'w, 's, (&'static Mesh3d, &'static MeshMaterial3d<NifMaterial>, Option<&'static SkinnedMesh>)>;
+
+/// Each new shape of the third-person body (a change of outfit, hat or weapon) gets a twin
+/// for a while: its mesh and material on the camera's layer with every joint, or itself,
+/// scaled to nothing. No pixel is drawn, and the pipelines the shape wants in third person are
+/// made while the camera is still in first person.
+fn warm_new_body_shapes(
+    state: Res<PlayerBody>,
+    warming: Option<Res<crate::pipeline_prewarm::Warming>>,
+    shapes: TwinSources,
+    mut twins: Local<WarmTwins>,
+    mut commands: Commands,
+) {
+    // Under a warming screen they stay: the screen waits for their pipelines.
+    let held = warming.is_some_and(|w| w.0);
+    twins.live.retain_mut(|(twin, left)| {
+        if !held {
+            *left -= 1;
+        }
+        if *left == 0 {
+            commands.entity(*twin).try_despawn();
+        }
+        *left > 0
+    });
+    let Some(third) = state.body.as_ref().map(|b| &b.third) else { return };
+    let current: std::collections::HashSet<Entity> =
+        third.drawn.iter().map(|d| d.entity).chain(third.weapon_parts.iter().map(|p| p.entity)).collect();
+    twins.done.retain(|e| current.contains(e));
+    for &shape in &current {
+        if twins.done.contains(&shape) {
+            continue;
+        }
+        let Ok((mesh, material, skin)) = shapes.get(shape) else { continue };
+        let nothing = Transform::from_scale(Vec3::ZERO);
+        let twin = commands
+            .spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing, Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster, crate::fade::drawn(crate::fade::STEPS)))
+            .id();
+        if let Some(skin) = skin {
+            // A skinned mesh is drawn where its joints are, whatever its own transform: one
+            // joint under the twin, at its zero scale, stands for all of them.
+            let joint = commands.spawn((Transform::IDENTITY, ChildOf(twin))).id();
+            commands.entity(twin).insert(SkinnedMesh { inverse_bindposes: skin.inverse_bindposes.clone(), joints: vec![joint; skin.joints.len()] });
+        }
+        twins.live.push((twin, WARM_TWIN_FRAMES));
+        twins.done.insert(shape);
+    }
+}
+
 /// Camera idles hand back their final direction. Gameplay overlays keep player look.
 fn apply_idle_view(player: &mut Player, idle_view: &mut Option<Quat>, view: Option<IdleView>) {
     if let Some(view) = view {
@@ -6351,6 +6895,8 @@ fn aim_layers_settled(a: &Animator) -> bool {
     a.layers.iter().any(|l| aim(l.tag)) && a.layers.iter().filter(|l| aim(l.tag)).all(|l| !l.is_leaving() && l.ease >= 1.0)
 }
 
+pub(crate) mod ride;
+
 /// The game clock, and the real one (the player's aim runs on it while VATS mode marks).
 type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
 
@@ -6370,19 +6916,20 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, (scope_overlay, render_fx), mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips, phase2d, vehicle_render, global_tfs, cam_tfs, consumed, cam_layers), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, mut knock), (zoom, combat, script, mut true_sights, scope, (scope_overlay, render_fx), mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
+        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&GlobalTransform>, Query<&GlobalTransform, With<nvf_play::PlayerCamera>>, Option<Res<nvf_play::codemod_p2b::ControlConsumeState>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>),
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
-        (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
+        (Res<crate::death_cam::DeathCam>, ResMut<crate::player_knockdown::PlayerKnockdown>),
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, (Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>), Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod, layers)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -6409,14 +6956,91 @@ fn drive_body(
     anim.drawing = false;
     anim.holstering = false;
     state.head_eye = None;
-    let own_body = state.first_person_body;
+    state.ridden = None;
+    state.car_arms = None;
+    state.seat_arms = false;
+    state.own_eye_arms = None;
+    // Taken up by the walking branch alone: any other drops it.
+    let left_seat = state.arms_seat.take();
+    let was_crossing = state.crossing.take();
+    state.car_view = None;
+    state.carry_shot = false;
+    // A layer eye must not pull the seated root back under the vanilla arms camera.
+    let headless = layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.ease_body);
+    let own_body = state.first_person_body && !headless;
+    // A mod's camera that stands for the player's eye, from the feet, where the mod asks for the
+    // first-person arms there ([`gun_for_own_eye`]). Mods do not tick while the game is paused,
+    // so what was asked before a pause holds through it.
+    if !paused.as_deref().is_some_and(|p| p.0) {
+        state.eye_arms_asked = consumed.as_deref().is_some_and(|c| c.holds_first_person_arms());
+    }
+    let own_eye = layers.as_deref().and_then(|l| l.own_eye()).filter(|_| headless && state.eye_arms_asked);
     let talk = state.talk;
     let seat_look = std::mem::take(&mut seat.look);
     // A footfall since the body was last posed is used this frame or dropped, never kept
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
+    let bike_ride = ride_toggle.as_deref().and_then(|r| r.pose());
+    let car_ride = if bike_ride.is_none() && !seat.attached {
+        phase2d
+            .as_deref()
+            .zip(vehicle_render.as_deref())
+            .and_then(|(bridge, render)| {
+                render.player_ride_pose(bridge, &|e| {
+                    let (_, rotation, at) = global_tfs.get(e).ok()?.to_scale_rotation_translation();
+                    Some((rotation, at))
+                })
+            })
+    } else {
+        None
+    };
+    let ride = bike_ride.or(car_ride);
+    // A passenger in a code-mod car has no wheel to hold: the arms and the weapon are the
+    // walking ones. Not in a seat whose script holds the attack control (it has a gun of
+    // its own).
+    let vats_on = vats.as_deref().is_some_and(|v| v.active());
+    // The same behind another's bike, seen from the eye; from outside, the seated body.
+    let pillion = ride_toggle.as_deref().is_some_and(|r| r.riding_pillion()) && !knock.third_person_view(&control);
+    let armed = (pillion || phase2d.as_deref().and_then(|b| b.player_seat_company()).is_some_and(|(role, _)| role != nvf_play::codemod_p2a::fnv_codemod::phase2d::SeatRole::Driver))
+        && !consumed.as_deref().is_some_and(|c| c.is_consumed(nvf_play::bindings::Control::Use));
+    // Posed on the camera's eye and aimed by it while the view sits in the seat, else on the
+    // seat's eye. Which is drawn is chosen once the camera is placed.
+    let camera = cam_tfs.iter().next().map(|gt| (Vec3::from_array(nvf_play::space::to_game(gt.translation())), *gt.forward()));
+    let passenger = car_ride.or(bike_ride.filter(|_| pillion)).filter(|_| armed).map(|p| match camera {
+        // The pillion's view is the player's own, put at the seat's eye this frame.
+        Some((_, ahead)) if pillion => (p, p.eye, Some(ahead)),
+        Some((eye, ahead)) if ride::from_the_seat(eye, &[p.eye]) => (p, eye, Some(ahead)),
+        _ => (p, p.eye, None),
+    });
+    if let Some((_, _, Some(ahead))) = passenger.filter(|_| !vats_on) {
+        if let Some((heading, pitch)) = scripted_aim(cam_layers.as_deref(), ahead) {
+            player.heading = heading;
+            player.pitch = pitch;
+        }
+    }
+    let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
+        if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return;
+        }
+        *last_ride_log = Some(std::time::Instant::now());
+        let name = match rig.map(|r| r.view) {
+            Some(View::First) => "first",
+            Some(View::Third) => "third",
+            None => "none",
+        };
+        if let Some(toggle) = ride_toggle.as_deref() {
+            toggle.log_pose(name, rig.map_or([None; 2], ride::hands));
+        }
+        if let Some(check) = check {
+            info!(
+                "mod ride: body check pelvis_up={:.3} belly_gap={:.3} knee_gap_l={:.3} knee_gap_r={:.3} leg_penetration={:.3}",
+                check.pelvis_up, check.belly_gap, check.knee_gap_l, check.knee_gap_r, check.leg_penetration
+            );
+        }
+    };
     let Some(body) = state.body.as_mut() else {
-        player.body_eye = None;
+        log_ride(None, None);
+        player.body_eye = ride.filter(|_| !control.third_person_view()).map(|p| p.eye.to_array());
         view.pivot = None;
         // No body to time the weapon: it is ready as soon as it is wanted out.
         anim.ready = control.weapon_out;
@@ -6430,7 +7054,14 @@ fn drive_body(
     if death.down() || knock.ragdolled() {
         // Dead or knocked down: the clips stop and the ragdoll has the body
         // (`death_cam.rs`, `player_knockdown.rs`). The whole body is drawn, but for its
-        // head while the view is inside it (a knockdown's view is outside).
+        // head while the view is inside it (a knockdown's view is outside, unless a mod has put it in the head).
+        if let Some((pose, root)) = knock.take_crash_pose() {
+            let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
+            let scale = body.scale * script_scale;
+            let clip = ride_clips.get(root).ok();
+            let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+            ride::pose(&mut body.third, pose, clip, None, scale, &mut ctx, &mut transforms);
+        }
         anim.ready = false;
         anim.muzzle = None;
         anim.casing = None;
@@ -6439,12 +7070,16 @@ fn drive_body(
         state.weapon_aim = None;
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled() && !(headless && knock.lends_view()), arms: true, weapon: true, mirrored: false }, false, hidden);
+        forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
+        state.motion.settle = SETTLE;
         return;
     }
     let (time, real) = time;
     // Turbo slows the world's clock, not the player's clips (magic-archetypes.md §2).
     let dt = time.delta_secs() * turbo.as_deref().map_or(1.0, |t| t.0);
+    // Ahead of the ride and furniture returns below, so an asked speed expires there too.
+    anim.holster_speed.tick(dt);
     // The player's own aim (the aim clips, the true iron sights, the body squaring to the
     // view, the arms' sway down the sights): on the real clock while VATS mode marks, at
     // its usual pace with the world slowed (#6873, vats-mode.md §4, §11.5).
@@ -6461,12 +7096,17 @@ fn drive_body(
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
 
     // What the character is doing.
-    let (grounded, swimming, ground_gap) = phys.player.as_ref().map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
+    // A held passenger stands on nothing: not falling.
+    let character = phys.player.as_ref().filter(|_| passenger.is_none());
+    let (grounded, swimming, ground_gap) = character.map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
+    // A rider's body is posed by the seat: a car or bike that jumps and lands plays no
+    // fall or landing on it (the character itself is in the air with the ride).
+    let grounded = grounded || seat.riding();
     // The body's vertical velocity in the air, for the weapon's jump and landing.
-    let vertical = phys.player.as_ref().filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
+    let vertical = character.filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
     let stance = if swimming {
         Stance::Swim
-    } else if control.sneak {
+    } else if control.sneak && passenger.is_none() {
         Stance::Sneak
     } else {
         Stance::Stand
@@ -6488,12 +7128,15 @@ fn drive_body(
     // frame's step and turn are not counted, and the third-person body motion starts again
     // from rest. Counted, a jump of thousands of units through a door would run the smoothed
     // speed and velocity up for most of a second after it.
-    let placed = (player.placed.is_some() && player.placed != m.placed_seen) || m.last_feet.is_some_and(|l| (feet[0] - l[0]).hypot(feet[1] - l[1]) > PLACED_STEP);
+    let placed = knock.take_relaid() || (player.placed.is_some() && player.placed != m.placed_seen) || m.last_feet.is_some_and(|l| (feet[0] - l[0]).hypot(feet[1] - l[1]) > PLACED_STEP);
     m.placed_seen = player.placed;
     if placed {
         m.third.reset();
     }
-    if dt > 0.0 && !placed {
+    if passenger.is_some() || knock.planting() {
+        // Carried, not walking: the car's motion moves no arm, nor a get-up's foot the legs.
+        (m.speed, m.velocity, m.turn_rate) = (0.0, Vec2::ZERO, 0.0);
+    } else if dt > 0.0 && !placed {
         // The step's speed, velocity and turn rate, smoothed alike at any frame rate.
         let follow = |tau: f32| 1.0 - (-dt / tau).exp();
         let step = m.last_feet.map_or(Vec2::ZERO, |l| Vec2::new(feet[0] - l[0], feet[1] - l[1]) / dt);
@@ -6514,6 +7157,8 @@ fn drive_body(
     // step, so they climb it smoothly; the feet stay where the character is
     // (`nvf_play::phys::step_lift`, owner's playtest list 7 item 9).
     let feet = [feet[0], feet[1], feet[2] + phys.drawn_lift_of(FormId::PLAYER_REF.0)];
+    // A passenger's arms are built where a standing player's eye would be the camera's.
+    let feet = passenger.map_or(feet, |(_, eye, _)| [eye.x, eye.y, eye.z - player.eye_height]);
     let airborne_before = m.airborne;
     m.airborne = if grounded || swimming { 0.0 } else { m.airborne + dt };
     let was_falling = m.falling;
@@ -6531,6 +7176,14 @@ fn drive_body(
         }
         m.fall_speed = 0.0;
     }
+    if knock.active() || knock.planting() {
+        m.settle = SETTLE;
+    } else {
+        m.settle = (m.settle - dt).max(0.0);
+    }
+    if m.settle > 0.0 {
+        (m.airborne, m.fall_speed, m.falling, m.turn_rate) = (0.0, 0.0, false, 0.0);
+    }
     m.falls += u32::from(m.falling && !was_falling);
     m.landings += u32::from(landing);
     if m.falling != was_falling {
@@ -6539,13 +7192,39 @@ fn drive_body(
     }
 
     let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
-    // From outside in a co-op revive too, the view held in first person meanwhile
-    // (`PlayerKnockdown::camera_outside`): no first-person arms at the eye.
-    let third_view = knock.third_person_view(&control);
-    if seat.seated && furniture.0.is_none() {
-        // Vehicle-mounted seat without a furniture animation clip: suppress the headless
-        // first-person own-body rig so it never stands awkwardly on the vehicle chassis.
-        player.body_eye = None;
+    // From outside throughout a knockdown too (fall, lie and get-up, in solo and co-op),
+    // even while `ControlLocks::ALL` holds `control.pov` in first person
+    // (`PlayerKnockdown::camera_outside`): no first-person arms drawn over the rising body.
+    let third_view = if passenger.is_some() {
+        false
+    } else if let Some(car_pose) = car_ride {
+        cam_tfs
+            .iter()
+            .next()
+            .map(|gt| {
+                let cam_game = Vec3::from_array(nvf_play::space::to_game(gt.translation()));
+                !ride::from_the_seat(cam_game, &[car_pose.eye])
+            })
+            .unwrap_or_else(|| knock.third_person_view(&control))
+    } else if let Some(p) = ride.filter(|_| control.ease_body.is_some()) {
+        // A view change on the move over a ride: by where the camera is from the rider's eye.
+        cam_tfs
+            .iter()
+            .next()
+            .map(|gt| !ride::from_the_seat(Vec3::from_array(nvf_play::space::to_game(gt.translation())), &[p.eye]))
+            .unwrap_or_else(|| knock.third_person_view(&control))
+    } else {
+        // A view change on the move (`view_ease`) is drawn by where the camera is.
+        control.ease_body.unwrap_or_else(|| knock.third_person_view(&control))
+    };
+    // A general attachment locks the feet while the usual gun and pose-claim paths
+    // continue to drive the body. Only the legacy vehicle path owns the whole rig.
+    if passenger.is_none() && (ride.is_some() || (seat.seated && !seat.attached && furniture.0.is_none())) {
+        forget_drawn_weapon(&mut m.hands, control.weapon_out);
+        m.settle = SETTLE;
+        // Other vehicle seats have no pose. Ride rigs use world scale, including
+        // the first-person arms, so changing FOV cannot pull hands off the bars.
+        player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
         view.pivot = None;
         m.head.pivot_reset();
         anim.ready = false;
@@ -6554,7 +7233,70 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: false, head: false, arms: false, weapon: false }, false, hidden);
+        let mut first = false;
+        let mut third = false;
+        let mut crossing = false;
+        let mut body_check = None;
+        // A code-mod car's camera is a layer its script writes after this: pose both rigs
+        // and choose once it is placed. Any other ride knows its view now.
+        let either = car_ride.is_some();
+        if let Some(p) = ride {
+            let scale = body.scale * script_scale;
+            let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
+                .and_then(|root| ride_clips.get(root).ok());
+            let surface = ride_toggle.as_deref().and_then(|r| r.surface());
+            // Also while it is not drawn: a crash builds the ragdoll on this body, which left
+            // where the player got on was spun from there into the sky.
+            // A car seat gives a little to braking and turns. The body seen from outside
+            // only: the eye and the arms in first person stay where the seat puts them.
+            let velocity = car_ride.and(phase2d.as_deref()).zip(vehicle_render.as_deref())
+                .and_then(|(bridge, render)| render.seat_velocity(bridge));
+            let outside = match velocity {
+                Some(v) => {
+                    let v = Vec3::from_array(nvf_play::space::to_game(v));
+                    nvf_play::codemod_ride::RidePose { sway: state.seat_sway.step(v, p.bike_frame, dt), ..p }
+                }
+                None => {
+                    state.seat_sway = Default::default();
+                    p
+                }
+            };
+            (third, body_check) = ride::pose(&mut body.third, outside, clip, surface, scale, &mut ctx, &mut transforms);
+            state.ridden = third.then_some(p);
+            // The arms are posed for the whole of a view's way into the eyes, and out of them (the view key).
+            crossing = control.ease_body.is_some()
+                && !hidden
+                && !knock.hides_first_person()
+                && (!control.third_person_view() || left_seat.is_some() || was_crossing.is_some_and(|c| c.out));
+            if (either || !third_view || crossing) && p.grips.iter().any(Option::is_some) {
+                if let Some(f) = body.first.as_mut() {
+                    (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
+                    state.car_arms = car_ride.filter(|_| first);
+                    state.seat_arms = first;
+                    for part in &mut f.weapon_parts {
+                        if let Ok(mut v) = visibility.get_mut(part.entity) {
+                            *v = Visibility::Hidden;
+                            part.shown = Some(false);
+                        }
+                    }
+                }
+            }
+        }
+        let crossing = crossing && state.seat_arms;
+        state.crossing = crossing.then(|| Crossing { out: control.third_person_view(), held: None });
+        state.car_view = car_ride.map(|pose| CarView { pose, third, first, hidden, crossing, walking: None });
+        // Until the camera is placed, last frame's says which is drawn.
+        third &= third_view || crossing;
+        if either {
+            first &= !third_view || crossing;
+        }
+        state.arms_seat = ride.filter(|_| first);
+        let body_check = body_check.filter(|_| third);
+        log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None }, body_check);
+        // On a bike the gun stays on the rider's back all the way: hidden while riding, it was gone
+        // the moment they got on and back the moment they got off. A car's seat and roof would cut it.
+        let slung = third && bike_ride.is_some();
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: slung, mirrored: false }, first, hidden);
         return;
     }
     if let Some(o) = furniture.0.as_ref() {
@@ -6664,7 +7406,7 @@ fn drive_body(
     // The weapon: draw and holster, timed by the clips of the rig in view.
     let prefix = m.prefix;
     let timing_rig = match body.first.as_mut() {
-        Some(f) if !third_view => f,
+        Some(f) if !third_view && (!headless || gun_for_own_eye(own_eye.is_some(), m.hands.phase, prefix)) => f,
         _ => &mut body.third,
     };
     let (draw_t, away_t) = timing_rig.transitions(&mut ctx, stance, prefix);
@@ -6687,9 +7429,15 @@ fn drive_body(
         fnv_actor::player_clips::Transition { length, switch_at }
     };
     let (draw_t, away_t) = (quick(draw_t, draw_c.as_ref()), quick(away_t, away_c.as_ref()));
+    // A script's speed for this holster: its length and hand-over come that much sooner.
+    let asked = anim.holster_speed.speed();
+    let away_t = fnv_actor::player_clips::Transition { length: away_t.length / asked, switch_at: away_t.switch_at / asked };
     let want_out = control.weapon_out && stance != Stance::Swim;
     let mut events = std::mem::take(&mut m.events);
     m.hands.update(want_out, dt, draw_t, away_t, &mut events);
+    let holstering = m.hands.phase == WeaponPhase::Holstering;
+    anim.holster_speed.follow(holstering);
+    let holster_speed = if holstering { anim.holster_speed.speed() } else { 1.0 };
     let equip_at = match m.hands.phase {
         WeaponPhase::Drawing if warped && draw_t.length > 0.0 => Some(equip_curve(m.hands.time / draw_t.length)),
         WeaponPhase::Holstering if warped && away_t.length > 0.0 => Some(equip_curve(m.hands.time / away_t.length)),
@@ -6860,7 +7608,7 @@ fn drive_body(
         // Not while an idle drives the view (the opening's wake-up): the arms rig plays
         // the idle and the body would stand where the view lies [design: owner report
         // 2026-10-16, "the players own body standing over themselves"].
-        upright: own_body && !third_view && body.first.is_some() && idles.held.is_none(),
+        upright: own_body && !third_view && passenger.is_none() && body.first.is_some() && idles.held.is_none(),
         aiming: control.aiming,
         speed: m.speed,
         sprint_share,
@@ -6873,7 +7621,8 @@ fn drive_body(
         reload_round_now,
         reload_rate: if anim.reload_rate > 0.0 { anim.reload_rate } else { 1.0 },
         attack_rate: if anim.attack_rate > 0.0 { anim.attack_rate } else { 1.0 },
-        equip_rate: eq,
+        equip_rate: eq * holster_speed,
+        holster_speed,
         spin_now,
         wind_now,
         throw_held: anim.throw_held,
@@ -7290,7 +8039,16 @@ fn drive_body(
     if let Some(l) = body.first.as_ref().map(|f| f.sights_line) {
         m.sights_peak = [m.sights_peak[0].max(l.gun_off_hold), m.sights_peak[1].max(l.arms_off_hold), m.sights_peak[2].max(l.sight_off_line)];
     }
-    let first_eye = first.map(|(e, _)| e);
+    let mut first_eye = first.map(|(e, _)| e);
+    // While mod camera layers rest under the full Pip-Boy, the arms and the view go to the
+    // eye those layers gave (a rider's, not a body standing on the saddle).
+    let rest_eye = layers.as_deref().and_then(|l| l.resting_eye()).map(|o| Vec3::from_array(player.feet) + Vec3::from_array(o));
+    if let (Some(want), Some(f), Some(e)) = (rest_eye, body.first.as_ref(), first_eye) {
+        first_eye = transforms.get_mut(f.root).map_or(first_eye, |mut root| {
+            root.translation += want - e;
+            Some(want)
+        });
+    }
     // The steps of the phase the rig's movement clips just advanced, for the exit summary.
     if let Some(phase) = body.first.as_ref().map(|f| f.animator.phase) {
         m.steps.update(dt, phase, m.speed, fast, !third_view && !m.falling && stance == Stance::Stand && m.speed > 20.0);
@@ -7402,7 +8160,7 @@ fn drive_body(
         }
         Some(e)
     });
-    player.body_eye = eye.map(|e| e.to_array());
+    player.body_eye = rest_eye.or(eye).map(|e| e.to_array());
     // Test aid: one line a frame of the first-person motion (`MotionTrace`).
     if trace.wanted() {
         let left = body.first.as_ref().and_then(|f| {
@@ -7477,6 +8235,7 @@ fn drive_body(
 
     // The weapon nodes' parents, and the weapon parts the clips show or hide (a part
     // no playing clip speaks for stays as it was).
+    let unseen = m.weapon.is_some() && m.weapon == state.unseen_weapon;
     for rig in std::iter::once(&mut body.third).chain(body.first.as_mut()) {
         for p in &mut rig.weapon_parts {
             for (tag, on) in &mut p.tags {
@@ -7484,7 +8243,7 @@ fn drive_body(
                     *on = v;
                 }
             }
-            let shown = !p.never && p.tags.iter().all(|(_, on)| *on);
+            let shown = !unseen && !p.never && p.tags.iter().all(|(_, on)| *on);
             if p.shown != Some(shown) {
                 if let Ok(mut v) = visibility.get_mut(p.entity) {
                     *v = if shown { Visibility::Inherited } else { Visibility::Hidden };
@@ -7512,13 +8271,20 @@ fn drive_body(
     // in for the body's own while they are up (weapon out, drawing or putting away, or
     // the Pip-Boy raised: `Seen::upright`).
     let has_first = body.first.is_some();
+    let eye_gun = !third_view && has_first && pipboy.is_none() && gun_for_own_eye(own_eye.is_some(), m.hands.phase, m.prefix);
     // The muzzle of the weapon in hand, for combat (shots are drawn from it;
     // `WeaponAnim::muzzle`): in the first-person rig while that view is on (its weapon
     // is the one seen in hand, with or without the body below it), else the body's.
     let seen = match body.first.as_ref() {
-        Some(f) if !third_view => f,
+        Some(f) if !third_view && (!headless || eye_gun) => f,
         _ => &body.third,
     };
+    // Those arms are drawn at the mod's eye, so their muzzle and ejection port are there too.
+    let root = match (eye_gun, own_eye, first_eye) {
+        (true, Some(o), Some(e)) => Transform { translation: root.translation + (Vec3::from_array(player.feet) + Vec3::from_array(o) - e), ..root },
+        _ => root,
+    };
+    state.own_eye_arms = first_eye.filter(|_| eye_gun);
     anim.muzzle = if m.hands.in_hand { seen.muzzle_at(root).map(|p| p.to_array()) } else { None };
     state.weapon_aim = if m.hands.in_hand { seen.weapon_aim_at(root) } else { None };
     state.muzzle_entity = seen.muzzle_entity.filter(|_| m.hands.in_hand);
@@ -7527,12 +8293,14 @@ fn drive_body(
     if seen.ejected && m.hands.in_hand {
         anim.ejects = anim.ejects.wrapping_add(1);
     }
-    let seen = if frame.upright {
+    let seen = if headless && !eye_gun { Seen::HEADLESS } else if headless || frame.upright {
         Seen::upright(m.hands.in_hand, m.hands.phase != WeaponPhase::Holstered, pipboy.is_some())
     } else {
         // The glance checked: the weapon in the hand is not seen (`pipboy_check.rs`).
-        Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
+        Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()), mirrored: false }
     };
+    // The body's arms stand back for the first-person ones in this view alone: a mirror keeps them.
+    let seen = Seen { mirrored: eye_gun, ..seen };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
     // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
     // drawable shapes (no 2D mask drawn, e.g. scripted 3D PiP scopes) [design].
@@ -7548,7 +8316,47 @@ fn drive_body(
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
-    show_rigs(body, &mut commands, &mut visibility, seen, (!third_view || s1st) && !scoped && !targeting, hidden);
+    let first_shown = (!headless || eye_gun) && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
+    // A passenger, until the camera is placed: last frame's says which is drawn.
+    let walk = (seen, first_shown);
+    let (seen, first_shown) = match passenger {
+        Some((_, _, None)) => (Seen { body: true, head: true, arms: true, weapon: false, mirrored: false }, false),
+        _ => walk,
+    };
+    // Getting off: the arms stay on the seat's grips while the view leaves them, and give way to the body as the
+    // camera gets clear of its head (`fade_own_body`). Dropped at once, they left a bike's bars bare.
+    let held = left_seat
+        .or(was_crossing.and_then(|c| c.held))
+        .filter(|_| control.ease_body.is_some() && control.third_person_view() && !hidden && !knock.hides_first_person());
+    state.crossing = held.map(|p| Crossing { out: true, held: Some(p) });
+    state.seat_arms = held.is_some();
+    let seen = if held.is_some() { Seen { body: !state.out_of_view, head: true, ..seen } } else { seen };
+    show_rigs(body, &mut commands, &mut visibility, seen, first_shown || held.is_some(), hidden);
+    let scale = body.scale * script_scale;
+    if let (Some(p), Some(f)) = (held, body.first.as_mut()) {
+        ride::pose(f, p, None, None, scale, &mut ctx, &mut transforms);
+        for part in &mut f.weapon_parts {
+            if let Ok(mut v) = visibility.get_mut(part.entity) {
+                *v = Visibility::Hidden;
+                part.shown = Some(false);
+            }
+        }
+    }
+    if let Some((p, eye, ahead)) = passenger {
+        // The body stays in its seat, for its shadow and for the view from outside.
+        let scale = body.scale * script_scale;
+        let (third, _) = ride::pose(&mut body.third, p, None, None, scale, &mut ctx, &mut transforms);
+        state.ridden = third.then_some(p);
+        state.car_view = Some(CarView { pose: p, third: true, first: false, hidden, crossing: false, walking: Some(walk) });
+        // Shots and swings start at the camera's eye ([`ride::carry_passenger_shot`]). No
+        // shooting with the view outside the seat, unless it is VATS that has the camera.
+        player.body_eye = Some(eye.to_array());
+        state.carry_shot = ahead.is_some() || vats_on;
+        if !state.carry_shot {
+            anim.ready = false;
+            anim.muzzle = None;
+        }
+    }
 
     m.log_elapsed += dt;
     if m.log_elapsed >= 1.0 {
@@ -7584,6 +8392,19 @@ fn should_suppress_first_person(
     scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
 ) -> bool {
     scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+}
+
+/// Whether the first-person arms/weapon rig is drawn this frame: only in first person
+/// (or with `Show1stPerson`), never through a 2D scope, in classic VATS targeting, or
+/// during a player knockdown (fall, lying and get-up).
+fn show_first_person_rig(
+    third_view: bool,
+    s1st: bool,
+    scoped: bool,
+    targeting: bool,
+    knockdown_hides_first: bool,
+) -> bool {
+    (!third_view || s1st) && !scoped && !targeting && !knockdown_hides_first
 }
 
 /// Whether true iron sights (or a 3D scope eyepiece) may align the first-person weapon
@@ -7732,6 +8553,31 @@ mod tests {
     /// held its type's default pose in first person); the default grip plays none, save
     /// the Land Mine type's `1lmhandgrip1.kf`.
     #[test]
+    fn a_passengers_shot_goes_where_a_script_turned_camera_looks() {
+        use nvf_play::camera_attach::{Anchor, AttachSpec, Look, LookLimits};
+        use nvf_play::codemod_p2b::{CameraLayerSpec, CameraLayerState};
+        // Facing east and a little up, in the engine's space.
+        let ahead = nvf_play::space::to_bevy([1.0, 0.0, 0.2]).normalize();
+        let view = |look: Look, look_at: Option<[f32; 3]>| {
+            let mut layers = CameraLayerState::default();
+            let mut attach = AttachSpec::new(Anchor::Seated);
+            attach.look = look;
+            attach.look_at = look_at;
+            let spec = CameraLayerSpec { weight: 1.0, ..Default::default() };
+            assert!(layers.set_attached_layer("m", "view", spec, attach));
+            scripted_aim(Some(&layers), ahead)
+        };
+        for (look, look_at) in [(Look::Fixed, None), (Look::Fixed, Some([0.0, 100.0, 0.0])), (Look::Free(LookLimits { yaw: 1.0, up: 1.0, down: 1.0, recenter_after: 0.0, recenter_rate: 0.0 }), None)] {
+            let (heading, pitch) = view(look, look_at).expect("the script turns this view");
+            assert!((heading - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{heading}");
+            assert!((pitch - 0.2f32.atan()).abs() < 1e-4, "{pitch}");
+        }
+        assert_eq!(view(Look::Player, None), None, "the player's own look is kept");
+        assert_eq!(scripted_aim(Some(&CameraLayerState::default()), ahead), None);
+        assert_eq!(scripted_aim(None, ahead), None);
+    }
+
+    #[test]
     fn the_weapons_hand_grip_is_played_in_both_rigs() {
         // A rig asks for the same grip whichever view it is: the choice takes no view.
         assert_eq!(grip_clip(Some(3), "2hr"), Some(3));
@@ -7879,6 +8725,13 @@ mod tests {
         apply_idle_view(&mut player, &mut idle_view, None);
         assert_eq!(player.heading, 0.0);
         assert!((player.pitch + 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn layer_eye_keeps_the_body_arms_and_weapon() {
+        let seen = Seen::HEADLESS;
+        assert!(seen.effect_part(EffectPart::Body) && seen.effect_part(EffectPart::Arms) && seen.weapon);
+        assert!(!seen.effect_part(EffectPart::Head));
     }
 
     #[test]
@@ -8897,7 +9750,7 @@ mod tests {
         world.insert_resource(pb);
         for outside in [true, false] {
             world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
-                let seen = Seen { body: outside, head: true, arms: true, weapon: true };
+                let seen = Seen { body: outside, head: true, arms: true, weapon: true, mirrored: false };
                 show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, !outside, false);
             }).unwrap();
         }
@@ -8940,7 +9793,7 @@ mod tests {
             ..Default::default()
         };
         world.insert_resource(pb);
-        let seen = Seen { body: false, head: true, arms: true, weapon: true };
+        let seen = Seen { body: false, head: true, arms: true, weapon: true, mirrored: false };
         world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
             show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, true, false);
         }).unwrap();
@@ -8970,13 +9823,193 @@ mod tests {
     }
 
     #[test]
+    fn a_warming_screen_puts_the_unseen_body_on_the_cameras_layer_and_back() {
+        use crate::pipeline_prewarm::Warming;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let third_root = world.spawn_empty().id();
+        let first_root = world.spawn_empty().id();
+        let part = world.spawn(Seen::layer(false)).id();
+        let mut pb = PlayerBody::for_extra_camera_test(third_root, first_root, true);
+        let third = &mut pb.body.as_mut().unwrap().third;
+        third.drawn.push(Drawn { entity: part, head: false, arm: false });
+        third.seen = Some(Seen { body: false, head: false, arms: false, weapon: false, mirrored: false });
+        world.insert_resource(pb);
+        world.insert_resource(Warming(true));
+        let mut schedule = Schedule::default();
+        schedule.add_systems(warm_third_body);
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(true)));
+        world.insert_resource(Warming(false));
+        schedule.run(&mut world);
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(false)));
+        // With no screen it leaves the body alone.
+        world.entity_mut(part).insert(Seen::layer(true));
+        world.run_system_once(warm_third_body).unwrap();
+        assert_eq!(world.get::<RenderLayers>(part), Some(&Seen::layer(true)));
+    }
+
+    #[test]
+    fn a_new_shape_of_the_body_gets_an_unseeable_twin_for_a_while() {
+        let mut world = World::new();
+        let third_root = world.spawn_empty().id();
+        let first_root = world.spawn_empty().id();
+        let bone = world.spawn_empty().id();
+        let shape = world
+            .spawn((Mesh3d::default(), MeshMaterial3d(Handle::<NifMaterial>::default()), SkinnedMesh { inverse_bindposes: Handle::default(), joints: vec![bone, bone] }))
+            .id();
+        let mut pb = PlayerBody::for_extra_camera_test(third_root, first_root, true);
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: shape, head: false, arm: false });
+        world.insert_resource(pb);
+        let mut schedule = Schedule::default();
+        schedule.add_systems(warm_new_body_shapes);
+        schedule.run(&mut world);
+        let mut twins = world.query_filtered::<(&SkinnedMesh, &Transform, &RenderLayers), With<NoFrustumCulling>>();
+        let found: Vec<_> = twins.iter(&world).collect();
+        assert_eq!(found.len(), 1);
+        let (skin, place, layers) = found[0];
+        assert_eq!(place.scale, Vec3::ZERO);
+        assert_eq!(*layers, Seen::layer(true));
+        assert_eq!(skin.joints.len(), 2);
+        assert!(skin.joints.iter().all(|&j| j != bone && j == skin.joints[0]));
+        let joint = skin.joints[0];
+        for _ in 0..WARM_TWIN_FRAMES {
+            schedule.run(&mut world);
+        }
+        assert_eq!(twins.iter(&world).count(), 0, "gone, and not made again for the same shape");
+        assert!(world.get_entity(joint).is_err());
+    }
+
+    #[test]
+    fn knockdown_hides_first_person_rig_until_back_up() {
+        // Standing in first person: first-person rig is drawn.
+        assert!(show_first_person_rig(false, false, false, false, false));
+        // Fall, lying and rising (get-up): hidden even if `pov` was forced to First
+        // (`third_view == false`) or `Show1stPerson` (`s1st == true`) is enabled.
+        assert!(!show_first_person_rig(true, false, false, false, true));
+        assert!(!show_first_person_rig(false, false, false, false, true));
+        assert!(!show_first_person_rig(true, true, false, false, true));
+        // Back up in first person: shown again; in third person: stays hidden.
+        assert!(show_first_person_rig(false, false, false, false, false));
+        assert!(!show_first_person_rig(true, false, false, false, false));
+    }
+
+    #[test]
+    fn through_a_cars_window_the_body_is_gone_before_the_lens_nears_the_head() {
+        // The head leans in ahead of the eye; the lens comes from behind.
+        let (eye, head) = (Vec3::ZERO, Vec3::new(0.0, 0.0, -18.0));
+        let (mut last, mut steps) = (0, 0);
+        for back in 0..300 {
+            let at = Vec3::new(0.0, 0.0, back as f32);
+            let step = window_body_step(at, eye, Some(head));
+            assert!(step == 0 || at.distance(head) > nvf_play::view_ease::NEAR_EYE, "{back}: {step}");
+            assert!(step >= last);
+            steps += usize::from(step != last);
+            last = step;
+        }
+        assert_eq!(last, crate::fade::STEPS);
+        assert!(steps > 4, "faded in {steps} steps");
+    }
+
+    #[test]
+    fn the_body_fades_as_a_moving_view_nears_the_eye() {
+        let whole = crate::fade::STEPS;
+        // Getting on a horse, the camera's own path into the saddle's first-person view (pictures 4167 to 4183).
+        let at = |y: f32, z: f32| Vec3::new(-66555.0, y, z);
+        let (from, to) = (at(864.0, 8507.1), at(504.7, 8525.4));
+        let (head, eye) = (to, to + Vec3::Z * 65.0);
+        let path = [
+            (787.6, 8510.9), (759.7, 8512.3), (736.3, 8513.5), (708.0, 8515.0), (684.7, 8516.2), (652.2, 8517.8),
+            (629.0, 8519.0), (600.3, 8520.5), (581.0, 8521.5), (558.0, 8522.7), (541.4, 8523.6), (528.8, 8524.2),
+            (519.1, 8524.7), (510.6, 8525.1), (506.6, 8525.3), (505.0, 8525.4), (504.7, 8525.4),
+        ];
+        let steps: Vec<u8> =
+            path.iter().map(|&(y, z)| own_body_step(at(y, z), eye, Some(head), Some((from, to)), false)).collect();
+        assert_eq!(steps[0], whole);
+        assert!(steps.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= 4), "{steps:?}");
+        assert!(steps.iter().filter(|&&s| s > 0 && s < whole).count() >= 5, "{steps:?}");
+        assert!(path.iter().zip(&steps).all(|(&(y, z), &s)| at(y, z).distance(to) > 60.0 || s == 0), "{steps:?}");
+        // A move that stays at the eyes takes nothing away (a weapon drawn in the saddle); the same camera with the
+        // body just shown to it (a seat left late in the frame) sees none of it.
+        let drawn = Some((to, to + Vec3::Y * 8.0));
+        assert_eq!(own_body_step(to, eye, Some(head), drawn, true), whole);
+        assert_eq!(own_body_step(to, eye, Some(head), drawn, false), 0);
+        // A short move starts with the body whole at its far end.
+        let near_orbit = to + Vec3::Y * 130.0;
+        assert_eq!(own_body_step(near_orbit, eye, Some(head), Some((near_orbit, to)), false), whole);
+        // An asked move that has not begun, with the camera close behind the body: nothing is taken away.
+        let behind = to + Vec3::Y * 182.0;
+        assert_eq!(own_body_step(behind, eye, Some(head), Some((behind, behind)), false), whole);
+        // Out of the eyes the body is whole sooner than it is gone on the way in.
+        let out_at = at(504.7 + 130.0, 8525.4);
+        assert_eq!(own_body_step(out_at, eye, Some(head), Some((to, from)), false), whole);
+        assert!(own_body_step(out_at, eye, Some(head), Some((from, to)), false) < whole);
+        // The first-person rig: only at the eye.
+        assert_eq!(own_rig_step(None), whole);
+        assert_eq!(own_rig_step(Some(3.0)), whole);
+        assert_eq!(own_rig_step(Some(9.0)), whole / 2);
+        assert_eq!(own_rig_step(Some(50.0)), 0);
+    }
+
+    /// A saddle view 20 behind the rider's head to the chase camera and back, at the rates films run at.
+    #[test]
+    fn a_seats_arms_give_way_to_the_body_close_behind_its_head() {
+        let whole = crate::fade::STEPS;
+        let (saddle, chase, head) = (Vec3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 40.0, 340.0), Vec3::ZERO);
+        let quintic = |u: f32| u * u * u * (u * (6.0 * u - 15.0) + 10.0);
+        for rate in [30.0f32, 60.0, 120.0, 143.0] {
+            for out in [true, false] {
+                let (from, to) = if out { (saddle, chase) } else { (chase, saddle) };
+                let mut last = if out { 0 } else { whole };
+                let pictures = (0.45 * rate).round() as usize;
+                for i in 0..=pictures {
+                    let at = from.lerp(to, quintic(i as f32 / pictures as f32));
+                    let body = arms_body_step(at, head, Some(head), Some((from, to)));
+                    let arms = whole - body;
+                    assert!(arms + body >= whole);
+                    assert!(if out { body >= last } else { body <= last }, "{rate} {out}: {body} after {last}");
+                    let far = at.distance(head);
+                    assert!(far > ARMS_FROM || body == 0, "{rate} {out}: {body} at {far}");
+                    // The arms are gone by the time their ends could show.
+                    assert!(far < ARMS_FROM + ARMS_SPAN || at.distance(saddle) < ARMS_FROM + ARMS_SPAN || arms == 0, "{rate} {out}: {arms} at {far}");
+                    last = body;
+                }
+                assert_eq!(last, if out { whole } else { 0 }, "{rate} {out}");
+            }
+        }
+        // A move that stays at the eyes, and one into a view set far back, keep the arms whole.
+        assert_eq!(arms_body_step(saddle, head, Some(head), Some((saddle, saddle))), 0);
+        let back = Vec3::Z * 45.0;
+        assert_eq!(arms_body_step(back + Vec3::Z * 40.0, head, Some(head), Some((chase, back))), 0);
+    }
+
+    #[test]
+    fn a_hide_head_layer_waits_for_a_camera_on_the_move() {
+        use nvf_play::codemod_p2b::BodyVisibility::{HideHead, Inherit};
+        // Still out behind the player: the head stays on.
+        assert!(!layer_hides_head(Some(HideHead), Some(true)));
+        // In at the eye, or no move at all: the layer has it.
+        assert!(layer_hides_head(Some(HideHead), Some(false)));
+        assert!(layer_hides_head(Some(HideHead), None));
+        assert!(!layer_hides_head(Some(Inherit), None));
+        assert!(!layer_hides_head(None, Some(false)));
+        // The same for a layer that takes the whole body.
+        use nvf_play::codemod_p2b::BodyVisibility::{HideAll, HideThirdPerson};
+        for layer in [HideThirdPerson, HideAll] {
+            assert!(!layer_hides_third(layer, Some(true)));
+            assert!(layer_hides_third(layer, Some(false)) && layer_hides_third(layer, None));
+        }
+        assert!(!layer_hides_third(Inherit, None) && !layer_hides_third(HideHead, None));
+    }
+
+    #[test]
     fn the_raised_pip_boy_hides_the_bodys_arms_in_first_person() {
         // Weapon away, Pip-Boy down: the body's own arms are seen.
         assert!(Seen::upright(false, false, false).arms);
         // Weapon away, Pip-Boy up: the arms rig's raised arm stands in for them (#1523).
-        assert_eq!(Seen::upright(false, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::upright(false, false, true), Seen { body: true, head: false, arms: false, weapon: true, mirrored: false });
         // Weapon out or moving, as before.
-        assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false });
+        assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false, mirrored: false });
         assert!(!Seen::upright(false, true, false).arms);
     }
 
@@ -8984,11 +10017,11 @@ mod tests {
     fn on_a_bed_the_bodys_arms_are_hidden_from_the_first_person_view() {
         // #6956: first person with the body drawn, on a bed (getting on, lying, getting
         // off): the body but neither its head nor its arms.
-        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true, mirrored: false });
         // On a seat the arms stay seen, as before.
-        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true, mirrored: false });
         // Third person on a bed: all of it.
-        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true, mirrored: false });
         // First person, body not drawn (or out of view): nothing of it, bed or not.
         for lying in [false, true] {
             assert!(!Seen::on_furniture(false, false, false, lying).body);
@@ -9036,11 +10069,11 @@ mod tests {
     #[test]
     fn effect_addons_follow_first_person_headless_and_third_person_parts() {
         let parts = [EffectPart::Body, EffectPart::Head, EffectPart::Arms];
-        let first = Seen { body: false, head: true, arms: true, weapon: true };
+        let first = Seen { body: false, head: true, arms: true, weapon: true, mirrored: false };
         assert_eq!(parts.map(|p| first.effect_part(p)), [false, false, false]);
-        let headless = Seen { body: true, head: false, arms: false, weapon: false };
+        let headless = Seen { body: true, head: false, arms: false, weapon: false, mirrored: false };
         assert_eq!(parts.map(|p| headless.effect_part(p)), [true, false, false]);
-        let third = Seen { body: true, head: true, arms: true, weapon: true };
+        let third = Seen { body: true, head: true, arms: true, weapon: true, mirrored: false };
         assert_eq!(parts.map(|p| third.effect_part(p)), [true, true, true]);
         assert!(!PlayerBody::default().sees_effect(EffectPart::Body));
     }
@@ -9462,6 +10495,47 @@ mod tests {
         let body2 = app.world().resource::<PlayerBody>().body.as_ref().unwrap();
         assert_eq!(body2.third.root, after_root);
         assert_eq!(body2.third.weapon_model, Some(after_weapon));
+    }
+
+    /// A weapon a code mod defined is held by the player as the one it was cloned from, by
+    /// its own model where it has one, and hidden only while it is held.
+    #[test]
+    fn a_mods_weapon_is_held_as_the_one_it_was_cloned_from() {
+        use crate::codemod_weapons::tests::{define, package, with_baton, BATON};
+        use fnv_sim::Inventory;
+        let (mut app, _files) = player_refresh_fixture();
+        with_baton(&mut app.world_mut().resource_mut::<ActorWorld>());
+        let bridge = nvf_play::codemod_p2c::Phase2cBridge::default();
+        let (_package, assets) = package();
+        app.insert_resource(bridge.clone()).insert_resource(assets).init_resource::<Time>();
+        app.add_systems(Update, (crate::codemod_weapons::draw_defined.before(ensure_body), crate::codemod_weapons::hide_held.after(ensure_body)));
+        let rifle = define(&bridge, "rifle", Some(crate::outfits::tests::WEAPON), None);
+        let baton = define(&bridge, "baton", Some(BATON), None);
+        let coil = define(&bridge, "coil", Some(BATON), Some("assets/coil.glb"));
+        let hold = |app: &mut App, weapon: FormId| {
+            let mut inv = Inventory::new();
+            inv.add(weapon, 1);
+            inv.set_equipped(weapon);
+            app.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().inventory = Some(inv);
+            app.update();
+            let body = app.world().resource::<PlayerBody>();
+            assert_eq!(body.motion.weapon, Some(weapon));
+            assert!(body.body.as_ref().unwrap().third.weapon_model.is_some());
+            (body.motion.prefix, body.motion.weapon_models.clone().map(Option::unwrap))
+        };
+        let (prefix, models) = hold(&mut app, baton);
+        assert_eq!((prefix, models), ("1hm", ["weapon.nif".to_string(), "weapon.nif".to_string()]));
+        assert_eq!(hold(&mut app, rifle).0, "2hr");
+        let (prefix, models) = hold(&mut app, coil);
+        assert_eq!(prefix, "1hm");
+        assert!(models.iter().all(|m| m.starts_with(r"meshes\codemod\provided\")), "{models:?}");
+
+        crate::codemod_weapons::tests::hide(&bridge, FormId::PLAYER_REF.0, coil);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerBody>().unseen_weapon, Some(coil));
+        hold(&mut app, rifle);
+        assert_eq!(app.world().resource::<PlayerBody>().unseen_weapon, None);
+        assert!(bridge.held_hidden().is_empty());
     }
 
     #[test]
@@ -10554,3 +11628,24 @@ mod sequence_consumer_tests;
 #[cfg(test)]
 #[path="player_body/arm_gesture_tests.rs"]
 mod arm_gesture_tests;
+
+#[cfg(test)]
+mod drawn_weapon_tests {
+    use super::*;
+
+    #[test]
+    fn a_weapon_already_away_is_not_put_away_again() {
+        assert_eq!(holster_from(WeaponPhase::Holstered, 1.5), 1.5);
+        assert_eq!(holster_from(WeaponPhase::Holstering, 1.5), 0.0);
+    }
+
+    #[test]
+    fn a_thrown_rider_forgets_the_drawn_weapon_unless_it_is_wanted_out() {
+        let drawn = WeaponHands { phase: WeaponPhase::Drawn, in_hand: true, ..default() };
+        let mut hands = drawn;
+        forget_drawn_weapon(&mut hands, true);
+        assert_eq!(hands, drawn);
+        forget_drawn_weapon(&mut hands, false);
+        assert_eq!(hands, WeaponHands::default());
+    }
+}

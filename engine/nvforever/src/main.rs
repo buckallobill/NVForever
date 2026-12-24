@@ -57,27 +57,40 @@ mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
 mod native_crash_unix;
+mod camera_anchor;
 mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod rider_pose;
 mod codemod_motion_debug;
 mod codemod_destruct;
 mod codemod_procedural;
 mod codemod_rig;
 mod codemod_ui_menus;
+mod codemod_ui_live_camera;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
 mod codemod_gltf_pbr;
 mod codemod_gltf_prep;
 mod codemod_content;
+mod codemod_weapon_model;
+mod codemod_weapons;
 mod codemod_hud;
 mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
+mod joint_trace;
+mod vehicle_lights;
+mod vehicle_paint;
+mod vehicle_dents;
+mod surface_draw;
+mod vehicle_passengers;
+mod vehicle_replica;
+mod vehicle_tracks;
 mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;
@@ -1688,7 +1701,16 @@ pub fn run_android() {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VehicleLightSyncSet;
+
 fn register_codemod_asset_consumers(app: &mut App) {
+    app.add_systems(PostUpdate, (
+        codemod_vehicles::body_props::drive.before(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+        codemod_vehicles::body_props::capture.after(bevy::transform::TransformSystems::Propagate)
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+    ).run_if(nvf_play::codemods::host_active));
     app.add_systems(
         Update,
         codemod_vfx::drive_vfx
@@ -1701,6 +1723,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
         Update,
         (
             codemod_hud::drive_codemod_hud,
+            codemod_hud::style_hud_letters.after(codemod_hud::drive_codemod_hud),
             (
                 codemod_projectiles::drive_codemod_projectiles,
                 codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>),
@@ -1712,6 +1735,83 @@ fn register_codemod_asset_consumers(app: &mut App) {
         )
             .after(nvf_play::PlaySet::Scripts)
             .run_if(nvf_play::codemods::host_active),
+    );
+    if std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1") {
+        app.add_systems(Last, codemod_vehicles::trace_drawn_cars.run_if(nvf_play::codemods::host_active));
+        app.add_systems(Last, player_body::ride::trace_seated_view.run_if(nvf_play::codemods::host_active));
+    }
+    if joint_trace::enabled() {
+        app.add_systems(Last, joint_trace::trace_joints);
+    }
+    app.add_systems(
+        PostUpdate,
+        vehicle_passengers::motion::draw
+            .after(vehicle_passengers::lock_seated_rigs)
+            .after(player_body::ride::lock_rendered_seat)
+            .before(bevy::transform::TransformSystems::Propagate)
+            .run_if(nvf_play::codemods::host_active)
+            .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
+    )
+    .add_systems(
+        PostUpdate,
+        vehicle_passengers::grips::hold
+            .after(vehicle_passengers::lock_seated_rigs)
+            .after(vehicle_passengers::motion::draw)
+            .after(nvf_assets::bone_overrides::BoneOverrideSystems::Apply)
+            .before(bevy::transform::TransformSystems::Propagate)
+            .run_if(nvf_play::codemods::host_active)
+            .run_if(resource_exists::<nvf_assets::actor::ActorParts>)
+            .run_if(resource_exists::<GameData>),
+    )
+    .init_resource::<vehicle_passengers::grips::Hands>()
+    .add_systems(First, vehicle_passengers::grips::restore)
+    .init_resource::<vehicle_passengers::motion::History>()
+    .add_systems(PreUpdate, vehicle_passengers::motion::restore)
+    .add_systems(
+        PostUpdate,
+        vehicle_passengers::lock_seated_rigs
+            .after(nif_mirror::MirrorSystems)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
+    app.add_systems(
+        Update,
+        (
+            vehicle_lights::sync_vehicle_lights
+                .in_set(VehicleLightSyncSet)
+                .after(codemod_vehicles::drive_vehicles)
+                .after(nvf_play::PlaySet::Sync),
+            vehicle_paint::sync_vehicle_paint
+                .after(codemod_vehicles::drive_vehicles)
+                .after(codemod_vfx::drive_vfx)
+                .after(nvf_play::PlaySet::Sync),
+            vehicle_tracks::roll_tracks
+                .after(vehicle_paint::sync_vehicle_paint)
+                .after(codemod_vehicles::drive_vehicles),
+            vehicle_dents::sync_vehicle_dents
+                .after(codemod_vehicles::drive_vehicles)
+                .after(nvf_play::PlaySet::Sync),
+            codemod_vehicles::turn_grips
+                .after(codemod_vehicles::drive_vehicles)
+                .run_if(nvf_play::codemods::host_active),
+            vehicle_passengers::drive_passengers
+                .after(codemod_vehicles::turn_grips)
+                .after(codemod_vehicles::drive_vehicles)
+                .after(nvf_play::PlaySet::Sync)
+                .after(residents::drive)
+                .after(nav::drive)
+                .after(coop::CoopDrawSet)
+                .before(locomotion::walk_test)
+                .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>)
+                .run_if(resource_exists::<nvf_assets::actor::ActorParts>)
+                .run_if(resource_exists::<GameData>),
+            vehicle_passengers::throws::throw_people
+                .before(player_knockdown::watch)
+                .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>)
+                .run_if(resource_exists::<ragdoll::Ragdolls>),
+            vehicle_passengers::follow_guest_seat
+                .after(vehicle_passengers::drive_passengers)
+                .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
+        ),
     );
 }
 
@@ -2598,9 +2698,22 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // plugin, which keeps it), so the test aids reach the same view on the same frame in every
     // run: renderer changes compared frame by frame (docs/design/fsr-upscaling.md, "Mip
     // bias"). A diagnostic, not a setting.
-    if let Some(ms) = std::env::var("NVF_FIXED_FRAME_TIME_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| ms.is_finite() && *ms > 0.0) {
-        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(ms / 1000.0)));
-        app.add_systems(Startup, move || info!("fixed frame time: every frame {ms} ms (NVF_FIXED_FRAME_TIME_MS)"));
+    let frame_ms: Vec<f64> = std::env::var("NVF_FIXED_FRAME_TIME_MS")
+        .ok()
+        .and_then(|v| v.split(',').map(|ms| ms.trim().parse::<f64>().ok().filter(|ms| ms.is_finite() && *ms > 0.0)).collect())
+        .unwrap_or_default();
+    if let Some(&first) = frame_ms.first() {
+        let step = |ms: f64| bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(ms / 1000.0));
+        app.insert_resource(step(first));
+        let shown = frame_ms.clone();
+        app.add_systems(Startup, move || info!("fixed frame time: every frame {shown:?} ms (NVF_FIXED_FRAME_TIME_MS)"));
+        // Several values are used in turn, one a frame: uneven frames that repeat exactly.
+        if frame_ms.len() > 1 {
+            app.add_systems(Last, move |mut strategy: ResMut<bevy::time::TimeUpdateStrategy>, mut at: Local<usize>| {
+                *at = (*at + 1) % frame_ms.len();
+                *strategy = step(frame_ms[*at]);
+            });
+        }
     }
     // Asks for VK_AMD_anti_lag or VK_NV_low_latency2 when Bevy creates the device: before
     // DefaultPlugins (anti_lag.rs, nv_low_latency.rs).
@@ -3024,6 +3137,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_weather::CodemodWeather>()
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
+    .init_resource::<vehicle_lights::VehicleLightsState>()
+    .init_resource::<vehicle_paint::VehiclePaintState>()
+    .add_systems(PostUpdate, vehicle_paint::hold_unpainted.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+    .init_resource::<vehicle_dents::VehicleDentsState>()
+    .init_resource::<vehicle_passengers::VehiclePassengersState>()
     .init_resource::<codemod_hud::CodemodHudState>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()
     .init_resource::<codemod_content::CodemodContentState>()
@@ -3037,6 +3155,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::codemods::host_active),
     )
     .add_plugins(register_codemod_asset_consumers)
+    .add_plugins(nvf_play::camera_attach::CameraAttachPlugin)
+    .add_systems(PostUpdate, codemod_vehicles::view_move_cars.before(nvf_play::view_ease::ViewEaseSet))
+    .add_systems(Update, codemod_vehicles::ragdoll_over_cars)
+    .add_systems(PostUpdate, camera_anchor::resolve
+                .after(nvf_play::camera_attach::CameraWantSet)
+                .after(crate::nif_mirror::MirrorSystems)
+                .before(nvf_play::camera_attach::CameraAttachSet))
     .add_systems(
         PostUpdate,
         (
@@ -3243,6 +3368,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
         app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
+        app.add_plugins(surface_draw::SurfaceDrawPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3366,6 +3492,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins((cell_resets::CellResetsPlugin, resurrect::ResurrectPlugin, appearance::AppearancePlugin, zones::ZonesPlugin));
             // Weapon models scripts set, drawn (weapon_models.rs).
             app.add_plugins(weapon_models::WeaponModelsPlugin);
+            // Weapons code mods defined, drawn (codemod_weapons.rs).
+            app.add_plugins(codemod_weapons::CodemodWeaponsPlugin);
             // What drawn NPCs wear and hold follows their inventories (outfits.rs).
             app.add_plugins(outfits::OutfitsPlugin);
             if shadow_probe::enabled() {
@@ -3522,6 +3650,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if play.is_some() {
             app.init_resource::<nav::Phase2bNavSlot>()
                 .add_systems(Startup, nav::install_phase2b_nav_provider)
+                .add_systems(PreUpdate, nav::project_mount_door)
                 .add_systems(
                     Update,
                     nav::publish_phase2b_nav_graph
@@ -4015,7 +4144,12 @@ fn install_code_mods(
             .cloned()
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
+        app.insert_resource(nvf_play::surface::SurfaceBridge::from(bridge2d.clone()));
         app.insert_resource(bridge2d);
+        // Only mod vehicles need to capture a switch change on the save frame.
+        app.configure_sets(Update, VehicleLightSyncSet
+            .after(codemod_vfx::drive_vfx)
+            .before(nvf_play::save::SaveSnapshotSystems));
         let bridge3a = app
             .world()
             .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
@@ -4076,6 +4210,14 @@ fn install_code_mods(
         launch.set_phase3f_bridge(bridge3f.clone());
         app.insert_resource(bridge3f);
         app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        // A `preview-3d` naming a live vehicle (`vehicle=`) frames it with the game camera,
+        // after `place_camera` so the eased shot wins (`codemod_ui_live_camera`).
+        app.init_resource::<codemod_ui_live_camera::LiveVehicleCamera>().add_systems(
+            Update,
+            codemod_ui_live_camera::live_vehicle_camera_system
+                .in_set(nvf_play::PlaySet::Physics)
+                .after(nvf_play::control::place_camera),
+        );
         let bridge3g = app
             .world()
             .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()

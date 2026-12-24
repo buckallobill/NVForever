@@ -638,6 +638,88 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+/// A figure thrown fast at the ground never leaves a step much faster than it went in, at any
+/// step length, and ends lying on it.
+#[test]
+fn a_fast_throw_is_not_kicked_off_the_ground() {
+    for dt in [0.007, 0.016, 0.033] {
+        let mut w = ground();
+        w.set_step(dt);
+        let rag = figure();
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-1500.0, 100.0, 150.0]).compose(&b.rest())).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [1600.0, 0.0, -900.0], ..start(0x10, &rag, &poses) });
+        let mut last = w.ragdoll_speed(0x10).unwrap().0;
+        for _ in 0..(12.0 / dt) as usize {
+            w.step();
+            let speed = w.ragdoll_speed(0x10).map_or(0.0, |s| s.0);
+            assert!(speed <= last.max(600.0) + 61.0, "{dt}: {last} -> {speed}");
+            last = speed;
+        }
+        for (i, p) in nodes(&w, 0x10).iter().enumerate() {
+            let z = p.translation[2];
+            assert!(z > -10.0 && z < 80.0, "{dt}: body {i} at {:?}", p.translation);
+        }
+    }
+}
+
+/// A figure thrown fast down and at a thin wall goes through neither the wall nor the ground,
+/// at any step length.
+#[test]
+fn a_fast_throw_goes_through_no_thin_wall_or_ground() {
+    for dt in [0.007, 0.016, 0.033] {
+        let mut w = ground();
+        w.set_step(dt);
+        assert!(w.add_static_box(0x500, [0.0, 0.0, 200.0], [0.25, 500.0, 200.0]));
+        let rag = figure();
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([-200.0, 100.0, 40.0]).compose(&b.rest())).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [2500.0, 0.0, -1500.0], ..start(0x10, &rag, &poses) });
+        for _ in 0..(3.0 / dt) as usize {
+            w.step();
+            for (i, p) in nodes(&w, 0x10).iter().enumerate() {
+                let [x, _, z] = p.translation;
+                assert!(x < 10.0 && z > -15.0, "{dt}: body {i} at {:?}", p.translation);
+            }
+        }
+    }
+}
+
+/// A person's pelvis body is "Bip01 NonAccum": thrown, their thighs come forward all the same.
+#[test]
+fn a_thrown_persons_thighs_are_braced() {
+    let mut w = ground();
+    let cap = |a: [f32; 3], b: [f32; 3], radius: f32| Shape::Capsule { a, b, radius };
+    let down = [0.0, 0.0, -1.0];
+    let hip = JointKind::Ragdoll { twist_a: down, plane_a: X, twist_b: down, plane_b: X, cone_max: 1.5, plane_min: -1.2, plane_max: 1.2, twist_min: -0.4, twist_max: 0.4 };
+    let waist = JointKind::Ragdoll { twist_a: Z, plane_a: X, twist_b: Z, plane_b: X, cone_max: 0.4, plane_min: -0.4, plane_max: 0.4, twist_min: -0.2, twist_max: 0.2 };
+    let knee = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-0.1, 2.2]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 NonAccum", cap([-6.0, 0.0, 0.0], [6.0, 0.0, 0.0], 7.0), 12.0, [0.0, 0.0, 66.0]),
+            body("Bip01 Spine2", cap([0.0, 0.0, 6.0], [0.0, 0.0, 26.0], 9.0), 20.0, [0.0, 0.0, 74.0]),
+            body("Bip01 L Thigh", cap([0.0, 0.0, -4.0], [0.0, 0.0, -28.0], 5.0), 7.0, [-8.0, 0.0, 62.0]),
+            body("Bip01 L Calf", cap([0.0, 0.0, -3.0], [0.0, 0.0, -24.0], 4.0), 4.0, [-8.0, 0.0, 32.0]),
+        ],
+        joints: vec![
+            joint(1, 0, [0.0; 3], [0.0, 0.0, 8.0], waist),
+            joint(2, 0, [0.0; 3], [-8.0, 0.0, -4.0], hip),
+            joint(3, 2, [0.0; 3], [0.0, 0.0, -30.0], knee),
+        ],
+        problems: vec![],
+    });
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([0.0, 0.0, 600.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x14, &rag, &poses));
+    assert!(w.tumble_ragdoll(0x14, [0.0, 0.0, 600.0]));
+    for _ in 0..48 {
+        w.step();
+    }
+    let n = nodes(&w, 0x14);
+    // The knee is ahead of the hip as the pelvis has it: the whole body turns over in the air. This figure's knees bend
+    // toward +y, so forward is the pelvis's -y.
+    let (knee, hip) = (n[3].translation, n[2].translation);
+    let thigh = n[0].inverse().rotate([knee[0] - hip[0], knee[1] - hip[1], knee[2] - hip[2]]);
+    assert!(thigh[1] < -8.0, "hip to knee {thigh:?} as the pelvis has it: knee {knee:?}, hip {hip:?}");
+}
+
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
 #[test]
 fn a_ragdolls_speed_is_capped() {
@@ -1876,4 +1958,104 @@ fn a_corpse_on_a_floor_is_freed_of_nothing() {
         }
     }
     assert!(lowest(&w, &rag) > 59.0);
+}
+
+/// A thigh lying flat, `rise` units over the ground, its shin folded back over it past upright.
+fn folded_leg(w: &mut PhysWorld, rise: f32) -> Arc<Ragdoll> {
+    // As a man's: straight at 1.22 of the hinge's own angle, folding downwards from there.
+    let (sin, cos) = 1.22f32.sin_cos();
+    let knee = JointKind::Hinge { axis_a: Y, perp_a: [cos, 0.0, -sin], axis_b: Y, perp_b: X, limits: Some([-0.87, 1.52]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 L Calf", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [28.0, 0.0, 0.0], radius: 4.0 }, 5.0, [20.0, 0.0, 5.0 + rise]),
+            body("Bip01 L Thigh", Shape::Box { half_extents: [20.0, 6.0, 5.0] }, 20.0, [0.0, 0.0, 5.0 + rise]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [20.0, 0.0, 0.0], knee)],
+        problems: vec![],
+    });
+    let (s, c) = (-2.08f32).sin_cos();
+    let poses = [Iso { translation: [20.0, 0.0, 5.0 + rise], rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }, rag.bodies[1].rest()];
+    w.add_ragdoll(&start(9, &rag, &poses));
+    rag
+}
+
+#[test]
+fn a_shin_folded_over_a_lying_thigh_falls_back() {
+    let mut w = ground();
+    folded_leg(&mut w, 0.0);
+    for _ in 0..60 {
+        w.step();
+    }
+    let foot = nodes(&w, 9)[0].apply([28.0, 0.0, 0.0]);
+    assert!(foot[2] < 9.0, "the foot is down: {foot:?}");
+}
+
+#[test]
+fn a_knee_in_the_air_is_left_bent() {
+    let mut w = ground();
+    let rag = folded_leg(&mut w, 600.0);
+    for _ in 0..30 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let angle = rag.joints[0].angles(&n[0], &n[1]).twist;
+    assert!(1.22 - angle > 1.6, "still bent past a right angle: {angle}");
+}
+
+/// A man's elbows are stored further down the upper arm than his skeleton's: thrown, his arm must not stretch.
+#[test]
+fn a_joint_stored_off_the_skeletons_keeps_the_bones_length() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("Bip01 L Forearm", Shape::Capsule { a: [3.0, 0.0, 0.0], b: [15.0, 0.0, 0.0], radius: 2.0 }, 2.0, [17.0, 0.0, 300.0]),
+            body("Bip01 L UpperArm", Shape::Capsule { a: [0.0, 0.0, 0.0], b: [14.0, 0.0, 0.0], radius: 2.0 }, 3.0, [0.0, 0.0, 300.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [19.4, 0.0, 0.0], JointKind::Ball)],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    w.add_ragdoll(&start(9, &rag, &rest));
+    for _ in 0..30 {
+        w.step();
+    }
+    let n = nodes(&w, 9);
+    let (e, s) = (n[0].translation, n[1].translation);
+    let length = ((e[0] - s[0]).powi(2) + (e[1] - s[1]).powi(2) + (e[2] - s[2]).powi(2)).sqrt();
+    assert!((length - 17.0).abs() < 0.3, "the upper arm is {length} long");
+}
+
+/// The share of 0.3 to 1.2 s of a flight a limb thrown flipping, `bend` bent, stays between some 30 and 95 degrees.
+fn thrown_bent(lower: &str, upper: &str, bend: f32) -> f32 {
+    let mut w = ground();
+    let (sin, cos) = 1.22f32.sin_cos();
+    let hinge = JointKind::Hinge { axis_a: Y, perp_a: [cos, 0.0, -sin], axis_b: Y, perp_b: X, limits: Some([-0.87, 1.52]) };
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body(lower, Shape::Capsule { a: [3.0, 0.0, 0.0], b: [28.0, 0.0, 0.0], radius: 4.0 }, 5.0, [20.0, 0.0, 700.0]),
+            body(upper, Shape::Box { half_extents: [20.0, 6.0, 5.0] }, 20.0, [0.0, 0.0, 700.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [20.0, 0.0, 0.0], hinge)],
+        problems: vec![],
+    });
+    let (s, c) = (-bend).sin_cos();
+    let poses = [Iso { translation: [20.0, 0.0, 700.0], rotation: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c] }, rag.bodies[1].rest()];
+    w.add_ragdoll(&start(9, &rag, &poses));
+    assert!(w.set_ragdoll_rigid_velocity(9, [5.0, 0.0, 700.0], [500.0, 0.0, 0.0], [0.0, 5.0, 0.0]));
+    let mut held = 0;
+    for step in 0..72 {
+        w.step();
+        let n = nodes(&w, 9);
+        let now = 1.22 - rag.joints[0].angles(&n[0], &n[1]).twist;
+        held += i32::from(step >= 18 && now > 0.5 && now < 1.7);
+    }
+    held as f32 / 54.0
+}
+
+/// Thrown, a rider was a stiff doll: the launch's spin drove knees and elbows straight and nothing bent them again.
+#[test]
+fn a_thrown_riders_knees_and_elbows_stay_bent_through_a_flip() {
+    let knee = thrown_bent("Bip01 L Calf", "Bip01 L Thigh", 1.73);
+    let elbow = thrown_bent("Bip01 L Forearm", "Bip01 L UpperArm", 1.26);
+    assert!(knee > 0.75 && elbow > 0.75, "bent for {knee} and {elbow} of the flight");
 }

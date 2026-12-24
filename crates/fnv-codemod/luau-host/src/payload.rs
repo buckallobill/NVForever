@@ -57,7 +57,10 @@ pub fn lua_value(lua: &Lua, value: Value) -> Result<LuaValue> {
 pub fn script_value(_lua: &Lua, value: LuaValue) -> Result<Value> {
     Ok(match value {
         LuaValue::Nil => Value::None,
-        LuaValue::Integer(n) => Value::Int(n),
+        LuaValue::Integer(n) => match crate::lua_integer_to_i32(n) {
+            Ok(value) => Value::Int(value),
+            Err(_) => Value::Number(n as f64),
+        },
         LuaValue::Number(n) if n.is_finite() => {
             if n.fract() == 0.0 && n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) {
                 Value::Int(n as i32)

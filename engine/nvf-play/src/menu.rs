@@ -1531,6 +1531,10 @@ fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
     coop && (drop(cmd) || (cmd == Command::AmountOk && asked.is_some_and(drop)))
 }
 
+/// What applying a command reads besides the model: the combat records, the co-op lobby and
+/// what code mods say of their containers.
+type InputSources<'w> = (Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::lobby::LobbyState>>, Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>);
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1545,7 +1549,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (combat, coop): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>),
+    (combat, coop, codemods): InputSources,
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1612,6 +1616,8 @@ fn apply_input(
             if let (true, Mode::Container(c)) = (moves_items, m.mode) {
                 let cap = teammate_capacity(script.as_deref_mut(), &mut sim, c);
                 m.teammate_capacity = cap;
+                // What a code mod lets into its own container, the newest rules each time.
+                m.container_rules = codemods.as_deref().and_then(|mods| mods.container_rules(c.0));
                 if matches!(cmd, Command::One | Command::Select(..)) {
                     let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
                     m.companion_carry = cap.filter(|_| tweak);
@@ -1866,6 +1872,9 @@ pub(crate) fn note(m: &MenuModel) -> Option<String> {
     // A co-op trade: the line its module keeps (where the selected item's trade stands).
     if m.coop {
         return m.status.clone();
+    }
+    if m.refusal.is_some() {
+        return m.refusal.clone();
     }
     let refused = m.status.as_deref().filter(|s| s.ends_with("enough caps.") || s.starts_with("Cannot"));
     if let Some(s) = refused {

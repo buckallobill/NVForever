@@ -56,6 +56,10 @@ pub const CONTAINER_MENU: &str = "ContainerMenu";
 
 const BACKGROUND: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Background";
 const SUBTITLE: &str = "ContainerMenu/NOGLOW_BRANCH/CM_Subtitle";
+/// How far a refusal's line stands above the file's place for the line under the menu, in the
+/// layout's units: on the window's backing below the figures, where it reads on bright ground
+/// too [design].
+const REFUSAL_RISE: f64 = 62.0;
 const WEIGHT: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemsRect/CM_Items_CapsLabel";
 const ARROW: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ArrowIcon";
 const ICON: &str = "ContainerMenu/NOGLOW_BRANCH/CM_ItemIcon";
@@ -167,6 +171,7 @@ impl Snapshot {
             icon: selected.and_then(|r| r.icon.clone()),
             take_all: !m.list(Side::Container).rows.is_empty(),
             take_all_hint,
+            refusal: m.refusal.is_some() && note == m.refusal,
             note,
             ysi_icons: m.ysi_icons,
         }
@@ -188,9 +193,28 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     super::item_card::write(ui, CARD, s.card.as_ref());
     // The file's own one blank without a note [documented].
     set(ui, SUBTITLE, "string", Value::Str(s.note.clone().unwrap_or_else(|| " ".into())));
+    place_note(ui, s.refusal, st);
     set(ui, TAKE_ALL, "target", on(s.take_all));
     set(ui, TAKE_ALL, "_PCButtonText", Value::Str(s.take_all_hint.clone()));
     set(ui, BACKGROUND, "alpha", Value::Num(BACKGROUND_ALPHA));
+}
+
+/// Raise the line under the menu into the window for a refusal, and put it back after.
+fn place_note(ui: &mut Ui, refusal: bool, st: &mut ContainerTiles) {
+    let (Some(menu), Some(tile)) = (ui.menu(CONTAINER_MENU), ui.find_tile(SUBTITLE)) else { return };
+    let moved = st.note_moved.filter(|(of, _)| *of == menu);
+    match (refusal, moved) {
+        (true, None) => {
+            let y = ui.tile(tile).get("y").map_or(0.0, Value::num);
+            ui.set_trait(tile, "y", Value::Num(y - REFUSAL_RISE));
+            st.note_moved = Some((menu, y));
+        }
+        (false, Some((_, y))) => {
+            ui.set_trait(tile, "y", Value::Num(y));
+            st.note_moved = None;
+        }
+        _ => {}
+    }
 }
 
 /// [design] Use the shared measuring, row placement and scrolling path.
@@ -324,6 +348,7 @@ mod tests {
             take_all: !right.is_empty(),
             take_all_hint: "[R]".into(),
             note: None,
+            refusal: false,
             ysi_icons: true,
         }
     }
@@ -370,6 +395,29 @@ mod tests {
 
     fn refs(v: &[(u32, String)]) -> Vec<(u32, &str)> {
         v.iter().map(|(i, s)| (*i, s.as_str())).collect()
+    }
+
+    /// A refusal stands in the window; any other line, and the same menu after it, where the
+    /// file has it.
+    #[test]
+    fn a_refusal_stands_in_the_window() {
+        let mut ui = menu_changed(|xml| xml.replace(r#"<rect name="CM_Subtitle"/>"#, r#"<rect name="CM_Subtitle"><y>800</y></rect>"#));
+        let mut st = ContainerTiles::default();
+        let y = format!("{SUBTITLE}/y");
+        let mut s = snapshot(&[(1, "9mm Pistol")], &[], Side::Player, 0);
+        s.note = Some("It comes back empty.".into());
+        frame(&mut ui, &s, &mut st);
+        assert_eq!(at(&ui, &y), 800.0);
+        (s.note, s.refusal) = (Some("Not in here.".into()), true);
+        frame(&mut ui, &s, &mut st);
+        assert_eq!(at(&ui, &y), 800.0 - REFUSAL_RISE);
+        // Refused again with another line: no higher.
+        s.note = Some("One is enough.".into());
+        frame(&mut ui, &s, &mut st);
+        assert_eq!(at(&ui, &y), 800.0 - REFUSAL_RISE);
+        (s.note, s.refusal) = (None, false);
+        frame(&mut ui, &s, &mut st);
+        assert_eq!(at(&ui, &y), 800.0);
     }
 
     #[test]

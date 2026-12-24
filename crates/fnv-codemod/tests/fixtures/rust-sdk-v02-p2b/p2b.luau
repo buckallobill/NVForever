@@ -141,8 +141,8 @@ function on_call(id, args, _ctx)
     elseif id == ids.trap then
         physics.attach_tether(0x14, v3(0.0, 0.0, 500.0), 300.0, 50.0, 4.0, "spring")
         camera.set_layer(layer("trap-cam"), { roll_deg = 15.0 })
-        while true do
-        end
+        -- Swallowing the budget stop runs past the reserve: a real fuel trap.
+        while true do pcall(function() while true do end end) end
     elseif id == ids.perm then
         local which = args[1]
         if which == "physics" then

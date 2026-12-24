@@ -23,18 +23,22 @@ use nvf_assets::actor::LiveSkeleton;
 use nvf_assets::bone_overrides::{BoneOverridePlugin, BoneOverrideSystems, BoneOverrides};
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2c::Phase2cBridge;
+use nvf_play::codemod_p2d::rig_box::{rig_box, RigBounds};
 use nvf_play::codemod_p3e::{
     fnv_codemod, ActiveIkLayer, Phase3eBridge, Phase3eEngineOp,
 };
 use nvf_play::combat::ActorPush;
+use nvf_play::tick_interp::{Blend, PoseSample, TickClock, TickTrack, MAX_EXTRAPOLATE_TICKS, TELEPORT_UNITS};
 use nvf_play::DrawOnly;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3e::{
-    IkLimb, IkSolver, IkSubject, RagdollBoneGroup, MAX_ACTIVE_CLIPS_PER_RIG,
+    IkLimb, IkSolver, IkSubject, RagdollBoneGroup, RigDrawing, MAX_ACTIVE_CLIPS_PER_RIG,
 };
+
+mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
 const RAGDOLL_MAX_SUBSTEP: f32 = 1.0 / 120.0;
@@ -56,7 +60,10 @@ impl Plugin for CodemodAnimIkPlugin {
                     advance_skinned_rigs_and_springs,
                     drive_anim_ik_v04,
                 )
-                    .chain(),
+                    .chain()
+                    // After the scripts ran, so the rig poses they wrote answer the steps
+                    // taken so far this frame (`nvf_play::tick_interp`).
+                    .after(nvf_play::PlaySet::Scripts),
             )
             .add_systems(
                 PostUpdate,
@@ -66,7 +73,21 @@ impl Plugin for CodemodAnimIkPlugin {
             )
             .add_systems(
                 PostUpdate,
+                sample_actor_bones
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .run_if(nvf_play::codemods::host_active),
+            )
+            .add_systems(
+                PostUpdate,
                 apply_anim_ik_actor_overrides.in_set(BoneOverrideSystems::Visual),
+            )
+            // Where every bone is drawn is settled only once the transforms are propagated.
+            .add_systems(
+                PostUpdate,
+                ties::hold_tied_joints
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                    .run_if(|runtime: Res<AnimIkRuntime>| !runtime.ties.is_empty()),
             );
     }
 }
@@ -77,6 +98,7 @@ pub struct RigClipLayer {
     pub clip_index: usize,
     pub clip_name: String,
     pub time: f32,
+    clock: ClipClock,
     pub speed: f32,
     pub looping: bool,
     pub current_weight: f32,
@@ -93,6 +115,212 @@ pub struct RigJointOverride {
     pub weight: f32,
 }
 
+#[derive(Clone, Copy)]
+struct JointSample {
+    rotation: Quat,
+    offset: Vec3,
+    weight: f32,
+}
+
+impl From<RigJointOverride> for JointSample {
+    fn from(value: RigJointOverride) -> Self {
+        let [x, y, z] = value.rot_euler_deg.map(f32::to_radians);
+        Self {
+            rotation: Quat::from_euler(EulerRot::XYZ, x, y, z).normalize(),
+            offset: value.pos_offset.into(),
+            weight: value.weight,
+        }
+    }
+}
+
+impl Blend for JointSample {
+    fn blend(&self, newer: &Self, f: f32) -> Self {
+        Self {
+            rotation: self.rotation.slerp(newer.rotation, f).normalize(),
+            offset: self.offset.lerp(newer.offset, f),
+            weight: (self.weight + (newer.weight - self.weight) * f).clamp(0.0, 1.0),
+        }
+    }
+
+    fn jumped(&self, newer: &Self) -> bool {
+        self.offset.distance(newer.offset) > TELEPORT_UNITS
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IkSample {
+    target: Vec3,
+    pole: Option<Vec3>,
+    weight: f32,
+}
+
+impl Blend for IkSample {
+    fn blend(&self, newer: &Self, f: f32) -> Self {
+        Self {
+            target: self.target.lerp(newer.target, f),
+            pole: match (self.pole, newer.pole) {
+                (Some(a), Some(b)) => Some(a.lerp(b, f)),
+                (_, b) => b,
+            },
+            weight: (self.weight + (newer.weight - self.weight) * f).clamp(0.0, 1.0),
+        }
+    }
+
+    fn jumped(&self, newer: &Self) -> bool {
+        self.target.distance(newer.target) > TELEPORT_UNITS
+            || matches!((self.pole, newer.pole), (Some(a), Some(b)) if a.distance(b) > TELEPORT_UNITS)
+    }
+}
+
+/// Evaluate a smooth turn at draw time in the plane of the last three targets.
+/// Work in chord-relative coordinates to preserve precision far from world zero.
+/// A plant, reversal, sudden speed change or nearly straight path uses the regular blend.
+fn draw_ik(track: &TickTrack<IkSample>, time: f64) -> Option<IkSample> {
+    let mut value = track.sample(time, MAX_EXTRAPOLATE_TICKS)?;
+    let Some((a, b, c, f)) = track.arc_window(time) else { return Some(value) };
+    let u = b.target - a.target;
+    let v = c.target - b.target;
+    let normal = u.cross(v);
+    let dot = u.dot(v);
+    let ratio = u.length_squared() / v.length_squared();
+    if dot > 1e-6 && (0.64..=1.5625).contains(&ratio) && normal.length_squared() > 1e-6 * dot * dot {
+        // Constant angular velocity on the osculating circle through a,b,c.
+        let center = (v.length_squared() * normal.cross(u) - u.length_squared() * v.cross(normal))
+            / (2.0 * normal.length_squared());
+        let radius = -center;
+        let end = v - center;
+        let angle = radius.cross(end).length().atan2(radius.dot(end));
+        if angle < 1.5 && f != 0.0 && f != 1.0 {
+            let rotation = Quat::from_axis_angle(normal.normalize(), angle * f);
+            value.target = b.target + (rotation * radius - radius);
+        }
+    }
+    Some(value)
+}
+
+/// A joint at `time`. Past its newest write it goes on at no more than the pace of its last two steps
+/// together: one quick step, carried on for two more, throws a head well past where it is going.
+fn draw_joint(track: &TickTrack<JointSample>, time: f64) -> Option<JointSample> {
+    let value = track.sample(time, MAX_EXTRAPOLATE_TICKS)?;
+    let Some((a, b, c, f)) = track.arc_window(time) else { return Some(value) };
+    let quick = b.rotation.angle_between(c.rotation) > 0.5 * a.rotation.angle_between(c.rotation);
+    Some(if f > 1.0 && quick { a.blend(c, 1.0 + 0.5 * (f - 1.0)) } else { value })
+}
+
+/// How many steps behind the frame's own time a rig drawn between its writes has to be for the
+/// newest write to be there. A mod that hears of a frame's steps in the next frame is behind by
+/// the steps of one frame, a mod told at once by none.
+#[derive(Default)]
+struct WriteLag {
+    steps: u64,
+    seen: Option<u64>,
+    early: u32,
+}
+
+/// Frames in a row with the write there sooner before the rig is drawn nearer again: at uneven
+/// frame times the steps of a frame change all the time, and following each change would shake [design].
+const EARLY_FRAMES: u32 = 30;
+
+impl WriteLag {
+    fn note(&mut self, now: u64, answered: u64) {
+        // A frame without a step says nothing: its writes answer the newest step in any case.
+        if self.seen.replace(now) == Some(now) {
+            return;
+        }
+        let steps = now.saturating_sub(answered).min(MAX_EXTRAPOLATE_TICKS as u64);
+        self.early = if steps < self.steps { self.early + 1 } else { 0 };
+        if steps > self.steps || self.early >= EARLY_FRAMES {
+            (self.steps, self.early) = (steps, 0);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RigTracks {
+    drawing: RigDrawing,
+    lag: WriteLag,
+    root: TickTrack<PoseSample>,
+    last_root: Option<PoseSample>,
+    joints: BTreeMap<usize, TickTrack<JointSample>>,
+    ik: BTreeMap<fnv_codemod::modifiers::LayerName, TickTrack<IkSample>>,
+}
+
+impl RigTracks {
+    fn write_root(&mut self, tf: Transform) {
+        let pose = PoseSample(tf);
+        if self.last_root.is_some_and(|last| last.jumped(&pose)) {
+            self.joints.clear();
+            self.ik.clear();
+        }
+        self.last_root = Some(pose);
+        self.root.write(pose);
+    }
+
+    fn commit(&mut self, tick: u64) {
+        self.root.commit_persistent(tick);
+        for track in self.joints.values_mut() {
+            track.commit_persistent(tick);
+        }
+        for track in self.ik.values_mut() {
+            track.commit_persistent(tick);
+        }
+    }
+
+    /// A track as this rig is drawn ([`RigDrawing`]): `ahead` past the newest write, or between the
+    /// last two; none draws the newest write.
+    fn draw<T: Blend>(&self, track: Option<&TickTrack<T>>, clock: Option<TickClock>, ahead: impl FnOnce(&TickTrack<T>, f64) -> Option<T>) -> Option<T> {
+        let (track, time) = (track?, clock?.render_time());
+        match self.drawing {
+            RigDrawing::Ahead => ahead(track, time),
+            RigDrawing::Between => track.sample(time - self.lag.steps as f64, 0.0),
+            RigDrawing::Written => None,
+        }
+    }
+
+    fn joint(&self, node: usize, latest: RigJointOverride, clock: Option<TickClock>) -> JointSample {
+        self.draw(self.joints.get(&node), clock, draw_joint).unwrap_or_else(|| latest.into())
+    }
+}
+
+fn drawn_root(rig: &LiveSkinnedRig, clock: Option<TickClock>) -> Transform {
+    rig.tracks.draw(Some(&rig.tracks.root), clock, |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
+        .map_or(rig.root_transform, |p| p.0)
+}
+
+/// Keep the final step unwrapped until sampling, including reverse playback
+/// and frames that cross the loop boundary more than once.
+#[derive(Clone, Debug, Default)]
+struct ClipClock {
+    tick: Option<u64>,
+    previous: f32,
+    delta: f32,
+}
+
+impl ClipClock {
+    fn advance(&mut self, clock: Option<TickClock>, step: f32, frame: f32, duration: f32, looping: bool) -> f32 {
+        let wrap = |t: f32| if looping { t.rem_euclid(duration) } else { t.clamp(0.0, duration) };
+        let Some(clock) = clock else {
+            self.tick = None;
+            self.previous = wrap(self.previous + self.delta + frame);
+            self.delta = 0.0;
+            return self.previous;
+        };
+        match self.tick.replace(clock.tick) {
+            Some(last) if last == clock.tick => {}
+            Some(last) if last < clock.tick => {
+                self.previous = wrap(self.previous + self.delta + (clock.tick - last - 1) as f32 * step);
+                self.delta = step;
+            }
+            _ => {
+                self.previous = wrap(self.previous + self.delta);
+                self.delta = 0.0;
+            }
+        }
+        wrap(self.previous + self.delta * clock.alpha.clamp(0.0, 1.0))
+    }
+}
+
+
 /// Live spawned `.glb`/`.gltf` skinned rig state.
 pub struct LiveSkinnedRig {
     #[allow(dead_code)]
@@ -107,31 +335,33 @@ pub struct LiveSkinnedRig {
     pub active_clips: Vec<RigClipLayer>,
     pub joint_overrides: BTreeMap<usize, RigJointOverride>,
     pub morphs: Vec<crate::codemod_gltf::RigMorph>,
+    /// The root poses the mod wrote, by the step each answers: the rig is drawn between
+    /// steps from these (`nvf_play::tick_interp`), `root_transform` stays the newest.
+    pub(crate) tracks: RigTracks,
     /// Synthetic world-reference FormID registered in `PhysWorld` and `Phase4bBridge`
     /// so VATS object targeting can discover and hit this rig.
     pub vats_ref_id: Option<u32>,
+    /// The model's extent at rest, which sizes the rig's box.
+    pub bounds: Option<RigBounds>,
+    /// What weapon fire strikes on that box (`fnv_combat::fx::body_material`).
+    pub hit_material: Option<u32>,
 }
 
-fn rig_collider_box(center: [f32; 3], scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let [cx, cy, cz] = center;
-    let s = scale.abs().max(0.25);
-    let (hx, hy, hz) = (24.0 * s, 24.0 * s, 64.0 * s);
-    let verts = vec![
-        [cx - hx, cy - hy, cz],
-        [cx + hx, cy - hy, cz],
-        [cx + hx, cy + hy, cz],
-        [cx - hx, cy + hy, cz],
-        [cx - hx, cy - hy, cz + hz * 2.0],
-        [cx + hx, cy - hy, cz + hz * 2.0],
-        [cx + hx, cy + hy, cz + hz * 2.0],
-        [cx - hx, cy + hy, cz + hz * 2.0],
-    ];
-    let indices = vec![
-        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
-        [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
-        [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
-    ];
-    (verts, indices)
+/// Put the box round a rig where the rig is, sized from its model
+/// ([`nvf_play::codemod_p2d::rig_box`]).
+fn place_rig_box(
+    world: &mut fnv_phys::PhysWorld,
+    id: u32,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    scale: f32,
+    bounds: Option<RigBounds>,
+    hit_material: Option<u32>,
+) {
+    let b = rig_box(rot, scale, bounds);
+    world.set_rig_box(id, pos, b.yaw, b.center.to_array(), b.half.to_array());
+    // A box of another size is a new one.
+    world.set_body_material(id, hit_material);
 }
 
 impl LiveSkinnedRig {
@@ -146,7 +376,7 @@ impl LiveSkinnedRig {
             })
     }
 
-    fn find_node_index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn find_node_index(&self, name: &str) -> Option<usize> {
         self.named_nodes.get(name).copied().or_else(|| {
             self.named_nodes
                 .iter()
@@ -201,6 +431,7 @@ impl LiveSkinnedRig {
             clip_index,
             clip_name: self.animations[clip_index].name.clone(),
             time: 0.0,
+            clock: ClipClock::default(),
             speed,
             looping,
             current_weight: if blend_secs <= 1e-4 {
@@ -310,6 +541,8 @@ const RIG_VATS_REF_BASE: u32 = 0x7EA0_0000;
 #[derive(Resource, Default)]
 pub struct AnimIkRuntime {
     pub rigs: BTreeMap<(OwnerScope, HandleToken), LiveSkinnedRig>,
+    /// The joints each rig has at actors' bones, by the joint's node.
+    ties: BTreeMap<(OwnerScope, HandleToken), BTreeMap<usize, ties::Tie>>,
     pub springs: HashMap<(u32, RagdollBoneGroup), ActiveRagdollSpring>,
     pub tracked_actors: HashSet<Entity>,
     pub active_override_mods: HashSet<String>,
@@ -466,7 +699,7 @@ fn sample_quat_track(
 }
 
 /// Evaluate multi-clip blend tree for a rig and return per-node blended local `Transform`s.
-pub fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig) -> BTreeMap<usize, Transform> {
+fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig, clock: Option<TickClock>, authoritative: bool) -> BTreeMap<usize, Transform> {
     let mut out = rig.node_base_transforms.clone();
 
     if !rig.active_clips.is_empty() {
@@ -490,8 +723,15 @@ pub fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig) -> BTreeMap<usize, Transfor
             let Some(anim) = rig.animations.get(layer.clip_index) else {
                 continue;
             };
+            // Draw alpha must not feed back into a physics socket.
+            let time = if authoritative && layer.clock.tick.is_some() && anim.duration > 1e-5 {
+                let end = layer.clock.previous + layer.clock.delta;
+                if layer.looping { end.rem_euclid(anim.duration) } else { end.clamp(0.0, anim.duration) }
+            } else {
+                layer.time
+            };
             for ch in &anim.channels {
-                let (t, r, s) = evaluate_channel(ch, layer.time);
+                let (t, r, s) = evaluate_channel(ch, time);
                 let entry = accums.entry(ch.target_node).or_insert(Accum {
                     t_sum: Vec3::ZERO,
                     t_w: 0.0,
@@ -553,18 +793,12 @@ pub fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig) -> BTreeMap<usize, Transfor
     // Apply per-joint procedural overrides on top of blended (or base) poses.
     for (&node_idx, ov) in &rig.joint_overrides {
         if let Some(tf) = out.get_mut(&node_idx) {
+            let ov = rig.tracks.joint(node_idx, *ov, clock);
             let w = ov.weight.clamp(0.0, 1.0);
             if w > 1e-5 {
-                let delta_q = Quat::from_euler(
-                    EulerRot::XYZ,
-                    ov.rot_euler_deg[0].to_radians(),
-                    ov.rot_euler_deg[1].to_radians(),
-                    ov.rot_euler_deg[2].to_radians(),
-                )
-                .normalize();
-                let target_q = (tf.rotation * delta_q).normalize();
+                let target_q = (tf.rotation * ov.rotation).normalize();
                 tf.rotation = tf.rotation.slerp(target_q, w).normalize();
-                tf.translation += Vec3::from_array(ov.pos_offset) * w;
+                tf.translation += ov.offset * w;
             }
         }
     }
@@ -792,6 +1026,9 @@ type LivingActorRigQuery<'w, 's> = Query<
     (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>),
 >;
 
+/// Everyone with a skeleton of their own, those who lie as a ragdoll too.
+type ActorRigQuery<'w, 's> = Query<'w, 's, (Entity, &'static ActorRig), (With<LiveSkeleton>, Without<DrawOnly>)>;
+
 fn resolve_actor_entity(
     actor_ref: u32,
     p2c: Option<&Phase2cBridge>,
@@ -812,6 +1049,7 @@ fn resolve_actor_entity(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
+    mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
@@ -831,6 +1069,7 @@ fn drain_anim_ik_ops(
         Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
     ),
     mut transforms: Query<&mut Transform>,
+    hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let Some(bridge) = bridge else {
         return;
@@ -871,8 +1110,11 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
+                            tracks: RigTracks::default(),
                             morphs: spawned.morphs,
                             vats_ref_id: None,
+                            hit_material: None,
+                            bounds: spawned.bounds,
                         };
                         if let Some(clip) = &spec.initial_clip {
                             live.play_clip(clip, 1.0, spec.speed, spec.looping, 0.0);
@@ -891,15 +1133,18 @@ fn drain_anim_ik_ops(
                         let ref_id = RIG_VATS_REF_BASE.wrapping_add(runtime.next_rig_ref_seq);
                         runtime.next_rig_ref_seq = runtime.next_rig_ref_seq.wrapping_add(1);
                         live.vats_ref_id = Some(ref_id);
-                        if let Some(prev) = runtime.rigs.insert((owner, token), live) {
+                        let key = (owner, token);
+                        runtime.ties.remove(&key);
+                        let bounds = live.bounds;
+                        if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); m.set_rig_bounds(token,bounds); }
+                        if let Some(prev) = runtime.rigs.insert(key, live) {
                             commands.entity(prev.root).try_despawn();
                             if let (Some(old_id), Some(phys)) = (prev.vats_ref_id, phys.as_deref_mut()) {
                                 phys.world.remove_ref(old_id);
                             }
                         }
                         if let Some(phys) = phys.as_deref_mut() {
-                            let (verts, indices) = rig_collider_box(spec.pos, spec.scale);
-                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            place_rig_box(&mut phys.world, ref_id, spec.pos, spec.rot, spec.scale, bounds, None);
                             phys.world.update_queries();
                         }
                         if let Some(p4b) = p4b.as_deref() {
@@ -926,6 +1171,7 @@ fn drain_anim_ik_ops(
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     let tf = game_transform_to_bevy(pos, rot, scale);
                     rig.root_transform = tf;
+                    rig.tracks.write_root(tf);
                     if let Ok(mut root_tf) = transforms.get_mut(rig.root) {
                         *root_tf = tf;
                     } else {
@@ -936,10 +1182,8 @@ fn drain_anim_ik_ops(
                             p4b.update_bound_object_pose(ref_id, pos);
                         }
                         if let Some(phys) = phys.as_deref_mut() {
-                            phys.world.remove_ref(ref_id);
-                            let (verts, indices) = rig_collider_box(pos, scale);
-                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
-                            phys.world.update_queries();
+                            // Moves the box; queries refresh when next asked.
+                            place_rig_box(&mut phys.world, ref_id, pos, rot, scale, rig.bounds, rig.hit_material);
                         }
                     }
                 }
@@ -967,6 +1211,20 @@ fn drain_anim_ik_ops(
                     rig.stop_clip(&clip_name, blend_out_secs);
                 }
             }
+            Phase3eEngineOp::SetRigDrawing { owner, token, drawing } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    rig.tracks.drawing = drawing;
+                }
+            }
+            Phase3eEngineOp::SetRigHitMaterial { owner, token, material } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    rig.hit_material = material.and_then(fnv_combat::fx::body_material);
+                    if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                        phys.world.set_body_material(ref_id, rig.hit_material);
+                    }
+                }
+            }
+            Phase3eEngineOp::TieRigJoint { owner, token, joint, tie } => ties::change(&mut runtime, (owner, token), &joint, tie),
             Phase3eEngineOp::SetRigJointOverride {
                 owner,
                 token,
@@ -977,14 +1235,9 @@ fn drain_anim_ik_ops(
             } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     if let Some(node_idx) = rig.find_node_index(&joint_name) {
-                        rig.joint_overrides.insert(
-                            node_idx,
-                            RigJointOverride {
-                                rot_euler_deg,
-                                pos_offset,
-                                weight,
-                            },
-                        );
+                        let value = RigJointOverride { rot_euler_deg, pos_offset, weight };
+                        rig.joint_overrides.insert(node_idx, value);
+                        rig.tracks.joints.entry(node_idx).or_default().write(value.into());
                     }
                 }
             }
@@ -996,11 +1249,14 @@ fn drain_anim_ik_ops(
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     if let Some(node_idx) = rig.find_node_index(&joint_name) {
                         rig.joint_overrides.remove(&node_idx);
+                        rig.tracks.joints.remove(&node_idx);
                     }
                 }
             }
             Phase3eEngineOp::DestroySkinnedRig { owner, token } => {
-                if let Some(rig) = runtime.rigs.remove(&(owner, token)) {
+                let key = (owner, token);
+                runtime.ties.remove(&key);
+                if let Some(rig) = runtime.rigs.remove(&key) {
                     commands.entity(rig.root).try_despawn();
                     if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
                         phys.world.remove_ref(ref_id);
@@ -1024,6 +1280,19 @@ fn drain_anim_ik_ops(
                     .or_default()
                     .apply_impulse(Vec3::from_array(impulse), duration_secs);
             }
+            Phase3eEngineOp::RigIkWrite { owner, token, layer, restart, target, pole, weight } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    let track = rig.tracks.ik.entry(layer).or_default();
+                    if restart {
+                        track.reset();
+                    }
+                    track.write(IkSample {
+                        target: target.into(),
+                        pole: pole.map(Vec3::from_array),
+                        weight,
+                    });
+                }
+            }
             Phase3eEngineOp::IkLayersChanged | Phase3eEngineOp::RagdollLayersChanged => {}
             Phase3eEngineOp::RetireOwner { owner } => {
                 let to_remove: Vec<(OwnerScope, HandleToken)> = runtime
@@ -1033,6 +1302,7 @@ fn drain_anim_ik_ops(
                     .cloned()
                     .collect();
                 for key in to_remove {
+                    runtime.ties.remove(&key);
                     if let Some(rig) = runtime.rigs.remove(&key) {
                         commands.entity(rig.root).try_despawn();
                         if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
@@ -1048,10 +1318,20 @@ fn drain_anim_ik_ops(
             }
         }
     }
+    // Queued movement events answer the previous frame's steps, one told directly `now`.
+    if let Some(phys) = phys.filter(|_| !runtime.rigs.is_empty()) {
+        let now = phys.world.steps();
+        let answered = hooks.as_deref().map_or(now, |q| q.write_tick(now));
+        for rig in runtime.rigs.values_mut() {
+            rig.tracks.lag.note(now, answered);
+            rig.tracks.commit(answered);
+        }
+    }
 }
 
 fn compute_rig_node_world(
     rig: &LiveSkinnedRig,
+    root: Transform,
     local_poses: &BTreeMap<usize, Transform>,
     node_idx: usize,
 ) -> Transform {
@@ -1064,7 +1344,7 @@ fn compute_rig_node_world(
             break;
         }
     }
-    let mut tf = rig.root_transform;
+    let mut tf = root;
     for idx in chain.into_iter().rev() {
         let local = local_poses
             .get(&idx)
@@ -1078,6 +1358,8 @@ fn compute_rig_node_world(
 
 fn apply_ik_to_rig(
     rig: &LiveSkinnedRig,
+    root: Transform,
+    clock: Option<TickClock>,
     layer: &ActiveIkLayer,
     local_poses: &mut BTreeMap<usize, Transform>,
 ) {
@@ -1095,12 +1377,19 @@ fn apply_ik_to_rig(
     }
     let world_tfs: Vec<Transform> = node_chain
         .iter()
-        .map(|&idx| compute_rig_node_world(rig, local_poses, idx))
+        .map(|&idx| compute_rig_node_world(rig, root, local_poses, idx))
         .collect();
     let orig_pos: Vec<Vec3> = world_tfs.iter().map(|t| t.translation).collect();
-    let target_bevy = nvf_play::space::to_bevy(layer.spec.target_pos);
-    let pole_bevy = layer.spec.pole_vec.map(nvf_play::space::to_bevy);
-    let weight = layer.spec.weight.clamp(0.0, 1.0);
+    let sample = rig.tracks
+        .draw(rig.tracks.ik.get(&layer.layer), clock, draw_ik)
+        .unwrap_or_else(|| IkSample {
+            target: layer.spec.target_pos.into(),
+            pole: layer.spec.pole_vec.map(Vec3::from_array),
+            weight: layer.spec.weight,
+        });
+    let target_bevy = nvf_play::space::to_bevy(sample.target.to_array());
+    let pole_bevy = sample.pole.map(|p| nvf_play::space::to_bevy(p.to_array()));
+    let weight = sample.weight.clamp(0.0, 1.0);
     if weight <= 1e-5 {
         return;
     }
@@ -1132,13 +1421,89 @@ fn apply_ik_to_rig(
     }
 }
 
+/// The seat offset the attached player's pose is laid from, drawn between the same steps
+/// as the pose's bones (`codemod_motion`), so the two cannot shake against each other.
+#[derive(Default)]
+pub(crate) struct SeatTrack {
+    at: Option<(HandleToken, Vec3)>,
+    offset: TickTrack<PoseSample>,
+}
+
+impl SeatTrack {
+    pub(crate) fn draw(&mut self, token: HandleToken, feet: [f32; 3], offset: Vec3, clock: Option<(TickClock, u64)>) -> Vec3 {
+        let feet = Vec3::from_array(feet);
+        // The bones forget their steps on the same jump.
+        if self.at.replace((token, feet)).is_none_or(|(old, at)| old != token || at.distance(feet) > TELEPORT_UNITS) {
+            self.offset.reset();
+        }
+        let Some((clock, stamp)) = clock else {
+            self.offset.reset();
+            return offset;
+        };
+        self.offset.write(PoseSample(Transform::from_translation(offset)));
+        self.offset.commit(stamp);
+        self.offset.sample(clock.render_time(), MAX_EXTRAPOLATE_TICKS).map_or(offset, |p| p.0.translation)
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct RigScene<'w, 's> {
+    body: Option<Res<'w, crate::player_body::PlayerBody>>,
+    player: Option<Res<'w, nvf_play::player::Player>>,
+    hooks: Option<Res<'w, nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    seat: Local<'s, SeatTrack>,
+    claims: Option<Res<'w, nvf_play::codemod_p4a::Phase4aBridge>>,
+    frame: Option<Res<'w, bevy::diagnostic::FrameCount>>,
+    had_colliders: Local<'s, bool>,
     scene: Option<Res<'w, nvf_play::codemod_p3b::Phase3bBridge>>,
     phys: Option<ResMut<'w, nvf_play::phys::PhysState>>,
     faces: Query<'w, 's, &'static mut bevy::mesh::morph::MeshMorphWeights>,
 }
 
+#[derive(Default)]
+struct InterpTrace {
+    on: Option<bool>,
+    baseline: bool,
+    last_tick: Option<u64>,
+}
+
+impl InterpTrace {
+    fn begin_frame(&mut self, clock: Option<TickClock>) -> Option<(TickClock, u64)> {
+        let clock = clock?;
+        if self.on.is_none() {
+            self.baseline = std::env::var_os("NVF_INTERP_BASELINE").is_some_and(|v| v == "1");
+        }
+        if !*self.on.get_or_insert_with(|| {
+            std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1")
+        }) {
+            return None;
+        }
+        let last = self.last_tick.replace(clock.tick).unwrap_or(clock.tick);
+        Some((clock, clock.tick.saturating_sub(last)))
+    }
+}
+
+type JointMap = BTreeMap<usize, Transform>;
+
+/// Use a solved chain joint in preference to a sparse procedural override.
+fn trace_pose(
+    rig: &LiveSkinnedRig, drawn: Transform, clock: TickClock, steps: u64, frame: u32,
+    node: Option<usize>, poses: (&JointMap, &JointMap),
+) {
+    let n = nvf_play::space::to_game(rig.root_transform.translation);
+    let d = nvf_play::space::to_game(drawn.translation);
+    let mut joint = String::new();
+    if let Some(node) = node.or_else(|| rig.joint_overrides.keys().next().copied()) {
+        if let (Some(newest), Some(shown)) = (poses.0.get(&node), poses.1.get(&node)) {
+            let angle = |q: Quat| (2.0 * Vec3::new(q.x, q.y, q.z).length().atan2(q.w.abs())).to_degrees();
+            joint = format!(" joint={node} newest_deg={} drawn_deg={}", angle(newest.rotation), angle(shown.rotation));
+        }
+    }
+    info!("interp-trace steps={steps} frame={frame} tick={} alpha={:.5} newest={} {} drawn={} {} rig={:?}{joint}",
+        clock.tick, clock.alpha, n[0], n[1], d[0], d[1], rig.root);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn advance_skinned_rigs_and_springs(
     time: Res<Time>,
     bridge: Option<Res<Phase3eBridge>>,
@@ -1146,7 +1511,9 @@ fn advance_skinned_rigs_and_springs(
     mut pushes: MessageReader<ActorPush>,
     mut runtime: ResMut<AnimIkRuntime>,
     mut transforms: Query<&mut Transform>,
-    RigScene { scene, mut phys, mut faces }: RigScene,
+    seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    RigScene { scene, mut phys, mut faces, mut had_colliders, frame, body, player, hooks, mut seat, claims }: RigScene,
+    mut trace: Local<InterpTrace>,
 ) {
     let dt = time.delta_secs();
     let Some(bridge) = bridge else {
@@ -1200,18 +1567,29 @@ fn advance_skinned_rigs_and_springs(
         runtime.springs.clear();
     }
 
-    if runtime.rigs.is_empty() {
-        return;
-    }
+    let seats = seats.as_deref();
+    let solid = seats.is_some_and(|b| b.colliders_active());
+    let reconcile = solid || *had_colliders;
+    if runtime.rigs.is_empty() && !reconcile { return; }
+    let sample = seats.filter(|b| solid || b.attachments_active());
+    if let Some(b) = seats.filter(|_| solid) { b.begin_rig_frame(); }
 
     // 2. Advance skinned rig clip blend trees and evaluate Rig-targeted IK in the same frame.
+    let clock = phys.as_deref().map(|p| p.draw_clock());
+    let step = phys.as_deref().map_or(dt, |p| p.world.params.dt);
+    let tracing = trace.begin_frame(clock);
     let ik_layers = bridge.active_ik_layers();
     for ((owner, token), rig) in &mut runtime.rigs {
+        rig.tracks.ik.retain(|name, _| ik_layers.iter().any(|layer| {
+            layer.owner == *owner && layer.spec.subject == IkSubject::Rig(*token) && layer.layer == *name
+        }));
         if let Some(scene) = scene.as_deref() {
             let old = nvf_play::space::to_game(rig.root_transform.translation);
             let pos = scene.advance_rig(owner, *token, old, dt, phys.as_deref_mut());
             if pos != old {
                 rig.root_transform.translation = nvf_play::space::to_bevy(pos);
+                rig.tracks.root.reset();
+                rig.tracks.last_root = None;
             }
         }
         for layer in &mut rig.active_clips {
@@ -1220,12 +1598,7 @@ fn advance_skinned_rigs_and_springs(
                 .get(layer.clip_index)
                 .map_or(0.0, |a| a.duration);
             if dur > 1e-5 {
-                layer.time += dt * layer.speed;
-                if layer.looping {
-                    layer.time = layer.time.rem_euclid(dur);
-                } else {
-                    layer.time = layer.time.min(dur);
-                }
+                layer.time = layer.clock.advance(clock, step * layer.speed, dt * layer.speed, dur, layer.looping);
             }
             if layer.blend_rate.is_finite() {
                 let delta = layer.blend_rate * dt;
@@ -1265,24 +1638,110 @@ fn advance_skinned_rigs_and_springs(
                 scene.mix_face(owner, *token, &binding.spec.names, weights);
             }
         }
-        let mut local_poses = evaluate_rig_blend_tree(rig);
+        let drawn = drawn_root(rig, clock);
+        // Gameplay sockets and colliders must never follow predicted visual targets.
+        let evaluate = |root, at, authoritative| {
+            let mut poses = evaluate_rig_blend_tree(rig, at, authoritative);
+            for ik in &ik_layers {
+                if ik.owner == *owner && ik.spec.subject == IkSubject::Rig(*token) {
+                    apply_ik_to_rig(rig, root, at, ik, &mut poses);
+                }
+            }
+            poses
+        };
+        let latest = (sample.is_some() || tracing.is_some()).then(|| evaluate(rig.root_transform, None, true));
+        // Diagnostic A/B: keep root and camera identical, draw the held limb inputs.
+        let local_poses = if tracing.is_some() && trace.baseline {
+            evaluate(rig.root_transform, None, false)
+        } else {
+            evaluate(drawn, clock, false)
+        };
+        if let (Some((clock, steps)), Some(newest)) = (tracing, latest.as_ref()) {
+            let node = ik_layers.iter()
+                .filter(|ik| ik.owner == *owner && ik.spec.subject == IkSubject::Rig(*token) && ik.spec.weight > 0.0)
+                .filter_map(|ik| {
+                    let bones = &ik.spec.chain_bones;
+                    let name = if bones.is_empty() {
+                        *default_limb_bones(ik.spec.limb).first()?
+                    } else {
+                        bones.first()?.as_str()
+                    };
+                    rig.find_node_index(name)
+                }).min();
+            trace_pose(rig, drawn, clock, steps, frame.as_deref().map_or(0, |f| f.0), node, (newest, &local_poses));
+        }
+        if let Ok(mut root_tf) = transforms.get_mut(rig.root) {
+            root_tf.set_if_neq(drawn);
+        }
 
-        for ik in &ik_layers {
-            if ik.owner == *owner && ik.spec.subject == IkSubject::Rig(*token) {
-                apply_ik_to_rig(rig, ik, &mut local_poses);
+        let has_shapes = if let (Some(seats), Some(latest_poses)) = (sample, latest.as_ref()) {
+            let inverted = (rig.root_transform.rotation * Vec3::Y).y < 0.;
+            let socket = |bone: Option<&str>, root: Transform, poses: &BTreeMap<usize, Transform>| {
+                let tf = match bone {
+                    Some(name) => compute_rig_node_world(rig, root, poses, rig.find_node_index(name)?),
+                    None => root,
+                };
+                let basis = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                let rot = (basis * tf.rotation * basis.conjugate()).normalize();
+                Some((nvf_play::space::to_game(tf.translation), rot.to_array()))
+            };
+            // BodySet placed the body at the controller before scripts. Apply only
+            // the socket displacement to its game-space draw transform.
+            if seats.attachments_active() {
+                if let (Some(root), Some(player)) = (
+                    body.as_deref().and_then(crate::player_body::PlayerBody::third_person_root),
+                    player.as_deref(),
+                ) {
+                    // A pose drawn as written is laid from where the feet stand: blending the
+                    // offset alone would move the whole rider on a long or short frame. No clock
+                    // also forgets the steps kept, as the pose's bones do, so both start over together.
+                    let as_written = claims.as_deref().is_some_and(|c| c.actor_drawn_as_written(nvf_play::codemod_p4a::PLAYER));
+                    let stamp = clock.filter(|_| !as_written)
+                        .map(|c| (c, hooks.as_deref().map_or(c.tick, |q| q.write_tick(c.tick))));
+                    let pos = seats.drawn_player_seat(
+                        owner,
+                        *token,
+                        player.feet,
+                        |bone| socket(bone, drawn, &local_poses),
+                        |offset| {
+                            let drawn = seat.draw(*token, player.feet, offset, stamp);
+                            if tracing.is_some() {
+                                info!("interp-trace seat stood={offset} drawn={drawn} as_written={as_written}");
+                            }
+                            drawn
+                        },
+                    );
+                    if let (Some(pos), Ok(mut tf)) = (pos, transforms.get_mut(root)) {
+                        tf.translation += Vec3::from_array(pos) - Vec3::from_array(player.feet);
+                    }
+                }
+            }
+            seats.sample_attachment_rig(owner, *token, inverted, |bone| socket(bone, rig.root_transform, latest_poses))
+        } else {
+            false
+        };
+        if reconcile {
+            if let (Some(id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                phys.world.set_rig_target(id, has_shapes);
             }
         }
-
-        if let Ok(mut root_tf) = transforms.get_mut(rig.root) {
-            root_tf.set_if_neq(rig.root_transform);
-        }
-
         for (node_idx, tf) in local_poses {
             if let Some(&ent) = rig.node_entities.get(&node_idx) {
                 if let Ok(mut cur) = transforms.get_mut(ent) {
                     cur.set_if_neq(tf);
                 }
             }
+        }
+    }
+    // Reconcile once more on last release, including when no rigs remain.
+    if reconcile {
+        if let Some(mut phys) = phys {
+            if let Some(b) = seats {
+                b.sync_rig_colliders(&mut phys.world);
+            } else {
+                phys.world.sync_rig_colliders([]);
+            }
+            *had_colliders = solid;
         }
     }
 }
@@ -1515,6 +1974,39 @@ fn apply_anim_ik_actor_overrides(
             overrides.set_local_override(&mod_key, 1100, root, bone_idx, local_tf);
         }
     }
+}
+
+/// Bones are read off a body that lies as a ragdoll too: the physics moves the same skeleton.
+fn sample_actor_bones(
+    bridge: Option<Res<Phase3eBridge>>,
+    p2c: Option<Res<Phase2cBridge>>,
+    rigs: ActorRigQuery,
+    player: Option<Res<PlayerBody>>,
+    live: Query<&LiveSkeleton>,
+    globals: Query<&GlobalTransform>,
+) {
+    let Some(bridge) = bridge else { return };
+    bridge.sample_actor_bones(|actor, name| {
+        let actor = p2c.as_deref().map_or(actor, |b| b.resolve_world_ref(actor));
+        let root = if actor == PLAYER_REF {
+            player.as_deref()?.third_person_root()?
+        } else {
+            rigs.iter().find(|(_, rig)| rig.reference == actor)?.0
+        };
+        let skel = live.get(root).ok()?;
+        let bone = skel.get(find_live_bone_index(skel, name)?)?;
+        let global = globals.get(bone.entity).ok()?;
+        let (scale, rotation, pos) = global.to_scale_rotation_translation();
+        if !scale.is_finite() || !rotation.is_finite() || !pos.is_finite() {
+            return None;
+        }
+        // Keep the NIF bone's local axes. Only change the world basis.
+        let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * rotation;
+        Some(fnv_codemod::phase3e::BonePose {
+            pos: nvf_play::space::to_game(pos),
+            rot: rot.to_array(),
+        })
+    });
 }
 
 fn find_live_bone_index(skel: &LiveSkeleton, name: &str) -> Option<u32> {
@@ -1874,6 +2366,187 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fast_circular_foot_path_preserves_radius_between_and_beyond_ticks() {
+        let mut track = TickTrack::default();
+        let point = |t: f32| Vec3::new(20.0, 30.0, -5.0)
+            + Quat::from_rotation_y(t * 0.9) * Vec3::X * 40.0;
+        for tick in 0..3 {
+            track.write(IkSample { target: point(tick as f32), pole: None, weight: 1.0 });
+            track.commit(tick);
+        }
+        // The straight chord would lose nearly ten percent at the midpoint.
+        for i in 0..=24 {
+            let t = 1.0 + f64::from(i) / 8.0;
+            let drawn = draw_ik(&track, t).unwrap().target;
+            assert!(drawn.distance(point(t as f32)) < 0.01, "{t}: {drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_quick_joint_step_is_not_carried_on_at_full_pace() {
+        let turned = |degrees: f32| JointSample { rotation: Quat::from_rotation_y(degrees.to_radians()), offset: Vec3::ZERO, weight: 1.0 };
+        let shown = |poses: [f32; 3], time: f64| {
+            let mut track = TickTrack::default();
+            for (i, degrees) in poses.into_iter().enumerate() {
+                track.write(turned(degrees));
+                track.commit(i as u64 + 1);
+            }
+            draw_joint(&track, time).unwrap().rotation.to_euler(EulerRot::YXZ).0.to_degrees()
+        };
+        // Still, then 6 degrees in one step: two steps on it is 6 further, not 12.
+        assert!((shown([0.0, 0.0, 6.0], 5.0) - 12.0).abs() < 0.01);
+        // A steady turn goes on at its pace, a stopped one stays, and between writes nothing changes.
+        assert!((shown([0.0, 6.0, 12.0], 5.0) - 24.0).abs() < 0.01);
+        assert!((shown([0.0, 6.0, 6.0], 5.0) - 6.0).abs() < 0.01);
+        assert!((shown([0.0, 0.0, 6.0], 2.5) - 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn joint_samples_cross_the_short_arc_and_hold_when_writes_stop() {
+        let joint = |yaw, x, weight| JointSample::from(RigJointOverride {
+            rot_euler_deg: [0.0, yaw, 0.0],
+            pos_offset: [x, 0.0, 0.0],
+            weight,
+        });
+        let mut t = TickTrack::default();
+        t.write(joint(170.0, 0.0, 0.5));
+        t.commit_persistent(4);
+        t.write(joint(-170.0, 4.0, 1.0));
+        t.commit_persistent(5);
+        let mid = t.sample(4.5, MAX_EXTRAPOLATE_TICKS).unwrap();
+        assert!((mid.rotation * Vec3::X + Vec3::X).length() < 1e-4);
+        assert_eq!(mid.offset.x, 2.0);
+        assert_eq!(mid.weight, 0.75);
+        t.commit_persistent(6);
+        assert_eq!(t.sample(6.5, MAX_EXTRAPOLATE_TICKS).unwrap().offset.x, 4.0);
+    }
+
+    #[test]
+    fn rig_ik_preserves_substeps_and_resets_on_placement() {
+        let mut tracks = RigTracks::default();
+        let name = fnv_codemod::modifiers::LayerName::new("reach").unwrap();
+        let sample = |x: f32| IkSample {
+            target: Vec3::X * x,
+            pole: Some(Vec3::Y * x),
+            weight: x / 10.0,
+        };
+        tracks.write_root(Transform::IDENTITY);
+        let t = tracks.ik.entry(name.clone()).or_default();
+        t.write(sample(2.0));
+        t.write(sample(6.0));
+        tracks.commit(10);
+        let draw = |alpha| {
+            let time = TickClock { tick: 10, alpha }.render_time();
+            tracks.ik[&name].sample(time, MAX_EXTRAPOLATE_TICKS).unwrap()
+        };
+        assert_eq!(draw(0.25).target.x, 3.0);
+        assert_eq!(draw(0.75).target.x, 5.0);
+        assert_eq!(draw(0.5).pole, Some(Vec3::Y * 4.0));
+        assert!((draw(0.5).weight - 0.4).abs() < 1e-5);
+        tracks.write_root(Transform::from_xyz(2000.0, 0.0, 0.0));
+        assert!(tracks.ik.is_empty());
+    }
+
+    #[test]
+    fn clip_clock_interpolates_across_wrap_in_both_directions() {
+        let mut clip = ClipClock::default();
+        let mut at = |tick, alpha, step| {
+            clip.advance(Some(TickClock { tick, alpha }), step, 0.0, 1.0, true)
+        };
+        assert_eq!(at(0, 0.0, 0.25), 0.0);
+        assert_eq!(at(4, 0.5, 0.25), 0.875);
+        assert_eq!(at(4, 0.75, 0.25), 0.9375);
+        assert_eq!(at(5, 0.5, -0.25), 0.875);
+        assert_eq!(at(6, 0.5, -0.25), 0.625);
+    }
+
+    fn bare_rig(owner: OwnerScope) -> LiveSkinnedRig {
+        LiveSkinnedRig {
+            owner,
+            root: Entity::PLACEHOLDER,
+            root_transform: Transform::IDENTITY,
+            node_entities: BTreeMap::new(),
+            node_base_transforms: BTreeMap::new(),
+            node_parents: BTreeMap::new(),
+            named_nodes: BTreeMap::new(),
+            animations: Vec::new(),
+            active_clips: Vec::new(),
+            joint_overrides: BTreeMap::new(),
+            morphs: Vec::new(),
+            vats_ref_id: None,
+            hit_material: None,
+            bounds: None,
+            tracks: RigTracks::default(),
+        }
+    }
+
+    #[test]
+    fn rig_root_is_drawn_between_the_mods_ticks() {
+        let owner = OwnerScope::new(
+            fnv_codemod::modifiers::SessionEpoch(1),
+            "test",
+            fnv_codemod::modifiers::InstanceGeneration(1),
+            fnv_codemod::modifiers::TierKind::Gameplay,
+        );
+        let mut rig = bare_rig(owner);
+        let at = |x: f32| Transform::from_translation(Vec3::new(x, 0.0, 0.0));
+        // No stamped write yet, or no clock: the newest write.
+        assert_eq!(drawn_root(&rig, Some(TickClock { tick: 1, alpha: 0.5 })), rig.root_transform);
+        for tick in 1..=3u64 {
+            rig.root_transform = at(tick as f32 * 30.0);
+            rig.tracks.root.write(PoseSample(rig.root_transform));
+            rig.tracks.root.commit(tick);
+        }
+        assert_eq!(drawn_root(&rig, None), at(90.0));
+        // At tick 3 the frame draws between steps 2 and 3, as the player does.
+        let x = |alpha: f32| drawn_root(&rig, Some(TickClock { tick: 3, alpha })).translation.x;
+        assert!((x(0.0) - 60.0).abs() < 1e-3);
+        assert!((x(0.5) - 75.0).abs() < 1e-3);
+        assert!((x(1.0) - 90.0).abs() < 1e-3);
+        // A placement is not smeared across the distance.
+        rig.root_transform = at(9000.0);
+        rig.tracks.root.write(PoseSample(rig.root_transform));
+        rig.tracks.root.commit(4);
+        assert_eq!(drawn_root(&rig, Some(TickClock { tick: 4, alpha: 0.3 })).translation.x, 9000.0);
+    }
+
+    #[test]
+    fn seat_offset_draws_between_the_steps_its_pose_does() {
+        let token = HandleToken::new(7).unwrap();
+        let at = |x: f32| Vec3::new(x, 0.0, 0.0);
+        let clock = |tick: u64, alpha: f32| Some((TickClock { tick, alpha }, tick));
+        let mut seat = SeatTrack::default();
+        // A steady offset draws as it is, whatever the share of the step.
+        for (tick, alpha) in [(1, 0.2), (1, 0.8), (2, 0.4), (3, 0.0)] {
+            assert!((seat.draw(token, [0.0; 3], at(5.0), clock(tick, alpha)) - at(5.0)).length() < 1e-4);
+        }
+        // A moving one draws as far between two steps as a bone written on the same steps.
+        let mut bone = TickTrack::default();
+        bone.write(PoseSample(Transform::from_translation(at(-5.0))));
+        bone.commit(3);
+        for (tick, x) in [(4u64, 8.0), (5, 11.0), (6, 9.0)] {
+            bone.write(PoseSample(Transform::from_translation(at(-x))));
+            bone.commit(tick);
+            for alpha in [0.0, 0.3, 0.7, 1.0] {
+                let drawn = seat.draw(token, [0.0; 3], at(x), clock(tick, alpha));
+                let time = TickClock { tick, alpha }.render_time();
+                let held = bone.sample(time, MAX_EXTRAPOLATE_TICKS).unwrap().0.translation;
+                // The body stays where the pose puts it: offset and bone cancel out.
+                assert!((drawn + held).length() < 1e-3, "tick {tick} alpha {alpha}: {drawn:?} {held:?}");
+            }
+        }
+        // Another mount, or a jump of the feet, starts over.
+        let other = HandleToken::new(8).unwrap();
+        assert_eq!(seat.draw(other, [0.0; 3], at(40.0), clock(7, 0.1)), at(40.0));
+        assert_eq!(seat.draw(other, [9000.0, 0.0, 0.0], at(50.0), clock(8, 0.1)), at(50.0));
+        // Drawn as written (no clock): exactly what the feet stand at, however it moved.
+        assert_eq!(seat.draw(token, [0.0; 3], at(2.0), None), at(2.0));
+        assert_eq!(seat.draw(token, [0.0; 3], at(-7.0), None), at(-7.0));
+        // And the first blended draw after has nothing from before to blend with.
+        assert!((seat.draw(token, [0.0; 3], at(9.0), clock(20, 0.5)) - at(9.0)).length() < 1e-4);
+    }
+
+    #[test]
     fn two_bone_ik_converges_and_preserves_bone_lengths() {
         let root = Vec3::new(0.0, 0.0, 0.0);
         let mid = Vec3::new(0.0, 10.0, 0.0);
@@ -1883,7 +2556,7 @@ mod tests {
 
         let (new_mid, new_end) = solve_two_bone_ik(root, mid, end, target, pole);
         assert!(new_mid.is_finite() && new_end.is_finite());
-        assert!((new_end - target).length() < 1e-2, "end={new_end:?} target={target:?}");
+        assert!((new_end - target).length() < 1e-5, "end={new_end:?} target={target:?}");
         assert!(((new_mid - root).length() - 10.0).abs() < 1e-3);
         assert!(((new_end - new_mid).length() - 10.0).abs() < 1e-3);
     }
@@ -1897,6 +2570,7 @@ mod tests {
         // Far unreachable target
         let (m1, e1) = solve_two_bone_ik(root, mid, end, Vec3::new(100.0, 0.0, 0.0), None);
         assert!(m1.is_finite() && e1.is_finite());
+        assert!(e1.distance(Vec3::X * 10.0) < 2e-4, "end={e1:?}");
         assert!(((m1 - root).length() - 5.0).abs() < 1e-2);
         assert!(((e1 - m1).length() - 5.0).abs() < 1e-2);
 
@@ -1975,6 +2649,7 @@ mod tests {
                     clip_index: 0,
                     clip_name: "a".into(),
                     time: 0.5,
+                    clock: ClipClock::default(),
                     speed: 1.0,
                     looping: true,
                     current_weight: 0.5,
@@ -1986,6 +2661,7 @@ mod tests {
                     clip_index: 1,
                     clip_name: "b".into(),
                     time: 0.5,
+                    clock: ClipClock::default(),
                     speed: 1.0,
                     looping: true,
                     current_weight: 0.5,
@@ -1995,11 +2671,14 @@ mod tests {
                 },
             ],
             joint_overrides: BTreeMap::new(),
+            tracks: RigTracks::default(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
+            bounds: None,
         };
 
-        let poses = evaluate_rig_blend_tree(&rig);
+        let poses = evaluate_rig_blend_tree(&rig, None, false);
         let blended = poses[&0].rotation;
         let expected = Quat::from_rotation_y(1.0);
         assert!(
@@ -2062,6 +2741,9 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
+            bounds: None,
+            tracks: RigTracks::default(),
         };
 
         // Target in Bevy world space: (1, 0, 1) -> in game space: to_game((1, 0, 1)) = [1, -1, 0].
@@ -2083,9 +2765,9 @@ mod tests {
         };
 
         let mut local_poses = rig.node_base_transforms.clone();
-        apply_ik_to_rig(&rig, &layer, &mut local_poses);
+        apply_ik_to_rig(&rig, rig.root_transform, None, &layer, &mut local_poses);
 
-        let end_world = compute_rig_node_world(&rig, &local_poses, 2).translation;
+        let end_world = compute_rig_node_world(&rig, rig.root_transform, &local_poses, 2).translation;
         assert!(
             (end_world - target_bevy).length() < 1e-2,
             "3D out-of-plane FK end={end_world:?} missed target={target_bevy:?}"
@@ -2112,6 +2794,9 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
+            bounds: None,
+            tracks: RigTracks::default(),
         };
         rig.joint_overrides.insert(
             0,
@@ -2122,7 +2807,7 @@ mod tests {
             },
         );
 
-        let poses = evaluate_rig_blend_tree(&rig);
+        let poses = evaluate_rig_blend_tree(&rig, None, false);
         let tf = poses[&0];
         assert!(
             (tf.translation - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4,
@@ -2135,5 +2820,71 @@ mod tests {
             "expected 90deg Y rotation applied, got {:?}",
             tf.rotation
         );
+    }
+
+    #[test]
+    fn a_rigs_box_goes_where_an_override_moves_a_joint() {
+        use bevy::asset::{AssetApp, AssetPlugin};
+        use bevy::camera::primitives::Aabb;
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::mesh::skinning::SkinnedMesh;
+
+        fn box_x(app: &mut App) -> (f32, f32) {
+            app.update();
+            let world = app.world_mut();
+            let aabb = world.query_filtered::<&Aabb, With<SkinnedMesh>>().single(world).unwrap();
+            (aabb.min().x, aabb.max().x)
+        }
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::transform::TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .add_plugins(VisibilityPlugin);
+        let spawned = app
+            .world_mut()
+            .run_system_once(
+                |mut commands: Commands,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut materials: ResMut<Assets<StandardMaterial>>,
+                 mut images: ResMut<Assets<Image>>,
+                 mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>| {
+                    let glb = crate::codemod_gltf::tests::build_skinned_animated_glb(false, "LINEAR");
+                    let parsed = crate::codemod_gltf::parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into())).unwrap();
+                    crate::codemod_gltf::spawn_parsed_gltf_skinned(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                        &mut binds,
+                        parsed,
+                        Transform::IDENTITY,
+                        Visibility::Visible,
+                    )
+                },
+            )
+            .unwrap();
+        let (low, high) = box_x(&mut app);
+        assert!(low.abs() < 1e-3 && (high - 1.0).abs() < 1e-3, "at rest: {low} to {high}");
+
+        let owner = OwnerScope::new(
+            fnv_codemod::modifiers::SessionEpoch(1),
+            "test",
+            fnv_codemod::modifiers::InstanceGeneration(1),
+            fnv_codemod::modifiers::TierKind::Gameplay,
+        );
+        let mut rig = bare_rig(owner);
+        rig.node_base_transforms = spawned.node_base_transforms;
+        let tip = spawned.named_nodes["TipJoint"];
+        rig.joint_overrides.insert(tip, RigJointOverride { rot_euler_deg: [0.0; 3], pos_offset: [500.0, 0.0, 0.0], weight: 1.0 });
+        let moved = evaluate_rig_blend_tree(&rig, None, false)[&tip];
+        *app.world_mut().get_mut::<Transform>(spawned.node_entities[&tip]).unwrap() = moved;
+
+        // The middle corner hangs half on the moved joint: it is drawn at 251.
+        let (low, high) = box_x(&mut app);
+        assert!(low < 1e-3 && high > 251.0, "moved: {low} to {high}");
     }
 }

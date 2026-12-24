@@ -1,0 +1,10 @@
+id = "held-rope"
+name = "Held Rope"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Press K to take a rope in the right hand and let go of it again."
+permissions = ["events", "input.bind", "anim.rig"]

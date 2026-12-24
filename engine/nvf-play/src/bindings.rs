@@ -1966,6 +1966,11 @@ fn write(path: &Path, b: &Bindings) -> Result<(), String> {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardCapture(pub bool);
 
+/// A code mod's text box has the keyboard. Written by the app that draws mod panels;
+/// [`KeyboardCapture`] follows it.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModTextFocus(pub bool);
+
 /// The vanity camera's double tap on the keyboard (module notes; `crate::vanity`), worked out
 /// each frame from Vanity Camera's key and mouse button as the controller's binding kinds are
 /// (`crate::pad::resolver`) [design, #6536]. While armed (`crate::vanity::Vanity::armed`, the
@@ -2435,7 +2440,28 @@ impl ControlInput<'_, '_> {
     /// A playing kill camera holds `c`: every control but those that open a menu or
     /// save, so the game can still be paused or left (`crate::kill_cam`, module notes).
     pub fn held(&self, c: Control) -> bool {
-        self.held_by_game(c) || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
+        self.held_by_game(c) || self.consumed_by_mod(c)
+    }
+
+    /// A code mod holds the player standing for this frame (`consume-control("stance")`).
+    pub fn stance_held_by_mod(&self) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.holds_stance())
+    }
+
+    /// A code mod keeps the player's gun from being aimed this frame
+    /// (`consume-control("sights")`).
+    pub fn sights_held_by_mod(&self) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.holds_sights())
+    }
+
+    /// A code mod holds the ridden bike for this frame (`consume-control("ride")`).
+    pub fn ride_held_by_mod(&self) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.holds_ride())
+    }
+
+    /// A code mod consumed `c` for this frame (`consume-control`).
+    pub fn consumed_by_mod(&self, c: Control) -> bool {
+        self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
     }
 
     /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,

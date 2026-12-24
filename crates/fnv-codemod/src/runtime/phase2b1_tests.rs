@@ -144,14 +144,23 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
         is_critical: false,
         is_headshot: false,
         hit_pos: Some([10.0, 20.0, 30.0]),
+        blast_center: None,
+        source_pos: None,
+        victim_pos: None,
     };
     let head_event = PreDamageEvent {
         is_headshot: true,
         is_critical: true,
+        blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]),
+        victim_pos: Some([7.0, 8.0, 9.0]),
         ..body_event.clone()
     };
     let body_decision = h.run_pre_damage(None, &body_event).expect("subscribed");
     let head_decision = h.run_pre_damage(None, &head_event).expect("subscribed");
+
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert!(super::v02::combat_pipeline::Host::get_damage_origins(data).is_none());
 
     // Verify full retirement on unload.
     assert!(h.unload(ID).unwrap());
@@ -165,6 +174,22 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
     assert_eq!(h.with_scope(|s| s.handles().len()), 0);
 
     (commands, body_decision, head_decision)
+}
+
+#[test]
+fn pre_damage_keeps_blast_center_separate_from_contact_positions() {
+    let event = PreDamageEvent {
+        attacker: Some(10), target: 20, base_damage: 50.0, weapon: None,
+        damage_kind: DamageKind::Explosion, is_critical: false, is_headshot: false,
+        hit_pos: None, blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]), victim_pos: Some([7.0, 8.0, 9.0]),
+    };
+    let wit = super::v02::to_wit_pre_damage_event(&event);
+    assert!(wit.hit_pos.is_none());
+    let origins = super::v02::to_wit_damage_origins(&event);
+    assert_eq!(origins.blast_center.map(super::v02::from_wit_vec3), event.blast_center);
+    assert_eq!(origins.source_pos.map(super::v02::from_wit_vec3), event.source_pos);
+    assert_eq!(origins.victim_pos.map(super::v02::from_wit_vec3), event.victim_pos);
 }
 
 #[test]
@@ -411,4 +436,70 @@ end
 
     // Unload triggers `on_shutdown` which verifies `wrong-stage` guard.
     assert!(h.unload("p2b1-lifecycle").unwrap());
+}
+
+#[test]
+fn a_mod_reads_the_hud_colour_as_it_is_now() {
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+
+function on_event()
+    local c, err = hud_overlay.color()
+    storage.set("seen", c and string.format("%g %g %g", c.r, c.g, c.b) or err.code)
+end
+"#;
+    let seen = |id: &str, api: &str, permissions: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, api, "luau", "luau", permissions, SRC);
+        let hud = Arc::new(RecordingPhase2b1Host::default());
+        let mut h = host();
+        h.set_phase2b1_host(Arc::clone(&hud) as Arc<dyn crate::phase2b1::Phase2b1Host>)
+            .unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        [[1.0, 0.75, 0.25], [0.0, 1.0, 0.5]].map(|color| {
+            hud.set_hud_color(color);
+            h.gameplay_stage(&mut game, Some(0.016));
+            String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap()
+        })
+    };
+    // The second answer is the colour the player changed to in between.
+    let all = r#""ui.overlay", "events", "save""#;
+    assert_eq!(seen("hud-colour", "0.4", all), ["1 0.75 0.25", "0 1 0.5"]);
+    assert_eq!(seen("hud-colour-denied", "0.4", r#""events", "save""#), ["denied", "denied"]);
+}
+
+#[test]
+fn a_mod_asks_how_high_the_water_stands() {
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+
+function on_event()
+    local z, err = spatial.water_height({ x = 1, y = 2, z = 3 })
+    storage.set("seen", z and string.format("%g", z) or err and err.code or "dry")
+end
+"#;
+    let seen = |id: &str, permissions: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, "0.4", "luau", "luau", permissions, SRC);
+        let p2b = Arc::new(crate::phase2b::RecordingPhase2bHost::default());
+        let mut h = host();
+        h.set_phase2b_host(Arc::clone(&p2b) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+        [Some(64.5), None].map(|surface| {
+            p2b.set_water_surface(surface);
+            h.gameplay_stage(&mut game, Some(0.016));
+            String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap()
+        })
+    };
+    assert_eq!(seen("water-height", r#""game.read", "events", "save""#), ["64.5", "dry"]);
+    assert_eq!(seen("water-height-denied", r#""events", "save""#), ["denied", "denied"]);
 }

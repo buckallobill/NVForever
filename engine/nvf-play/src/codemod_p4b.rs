@@ -147,6 +147,15 @@ struct PendingEventV04 {
 #[derive(Default)]
 struct Phase4bState {
     stations: BTreeMap<HandleToken, ActiveRadioStation>,
+    /// Game stations played from mod sources, by `(mod_id, key)`.
+    sources: BTreeMap<(String, String), crate::radio::ModSource>,
+    source_lines: BTreeMap<(String, String), fnv_codemod::phase4b::SourceLine>,
+    game_stations: Vec<(u32, String, bool)>,
+    /// The balance ring on screen, and the other players' actors and friendly fire.
+    balance: Option<crate::mod_balance::Run>,
+    balance_count: u64,
+    players: BTreeMap<u8, u32>,
+    friendly_fire_off: bool,
     music_stems: BTreeMap<HandleToken, ActiveMusicStems>,
     vats_parts: BTreeMap<HandleToken, ActiveVatsPart>,
     cutscenes: BTreeMap<HandleToken, ActiveCutscene>,
@@ -164,6 +173,8 @@ struct Phase4bState {
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     vehicle_ref_by_token: BTreeMap<HandleToken, u32>,
     vehicle_token_by_ref: BTreeMap<u32, HandleToken>,
+    vehicle_ref_by_body: BTreeMap<u32, u32>,
+    vehicle_net_by_ref: BTreeMap<u32, u64>,
     /// Bidirectional bindings between live spawned Rig `HandleToken`s and their
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     rig_ref_by_token: BTreeMap<HandleToken, u32>,
@@ -192,6 +203,17 @@ pub struct Phase4bBridge {
 impl Phase4bBridge {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_balance<R>(&self, f: impl FnOnce(&mut Option<crate::mod_balance::Run>) -> R) -> R {
+        f(&mut self.state.lock().unwrap().balance)
+    }
+
+    /// Who the other players are in this world, and whether they can hurt each other.
+    pub fn set_players(&self, players: BTreeMap<u8, u32>, friendly_fire_off: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.players = players;
+        s.friendly_fire_off = friendly_fire_off;
     }
 
     /// Register a discovered mod's package root for `AnchoredDir`-confined asset reads.
@@ -483,6 +505,8 @@ impl Phase4bBridge {
         if let Some(old_ref) = s.vehicle_ref_by_token.insert(token, ref_id) {
             if old_ref != ref_id {
                 s.vehicle_token_by_ref.remove(&old_ref);
+                s.vehicle_ref_by_body.retain(|_, r| *r != old_ref);
+                s.vehicle_net_by_ref.remove(&old_ref);
                 s.bound_object_poses.remove(&old_ref);
             }
         }
@@ -493,11 +517,38 @@ impl Phase4bBridge {
         }
     }
 
+    /// The physical chassis and the query-only VATS box can both stop a shot.
+    pub fn bind_vehicle_body(&self, body: u32, reference: u32) {
+        self.state.lock().unwrap().vehicle_ref_by_body.insert(body, reference);
+    }
+
+    pub fn bind_vehicle_net(&self, reference: u32, net: u64) {
+        self.state.lock().unwrap().vehicle_net_by_ref.insert(reference, net);
+    }
+
+    pub fn vehicle_net_for_hit(&self, object: u32) -> Option<u64> {
+        let s = self.state.lock().unwrap();
+        let reference = s.vehicle_ref_by_body.get(&object).unwrap_or(&object);
+        s.vehicle_net_by_ref.get(reference).copied()
+    }
+
+    pub fn vehicle_ref_for_host_token(&self, net: u64) -> Option<u32> {
+        self.state.lock().unwrap().vehicle_ref_by_token.get(&HandleToken::new(net)?).copied()
+    }
+
+    pub fn vehicle_token_for_hit(&self, object: u32) -> Option<HandleToken> {
+        let s = self.state.lock().unwrap();
+        let reference = s.vehicle_ref_by_body.get(&object).unwrap_or(&object);
+        s.vehicle_token_by_ref.get(reference).copied()
+    }
+
     /// Remove the world-reference binding for a despawned/retired Vehicle `HandleToken`.
     pub fn unbind_vehicle_ref(&self, token: HandleToken) {
         let mut s = self.state.lock().unwrap();
         if let Some(ref_id) = s.vehicle_ref_by_token.remove(&token) {
             s.vehicle_token_by_ref.remove(&ref_id);
+            s.vehicle_ref_by_body.retain(|_, r| *r != ref_id);
+            s.vehicle_net_by_ref.remove(&ref_id);
             s.bound_object_poses.remove(&ref_id);
         }
     }
@@ -955,6 +1006,22 @@ impl Phase4bBridge {
         std::mem::take(&mut self.state.lock().unwrap().pending_navmesh_invalidations)
     }
 
+    /// The sources mods have on now.
+    pub(crate) fn radio_sources(&self) -> Vec<crate::radio::ModSource> {
+        self.state.lock().unwrap().sources.values().cloned().collect()
+    }
+
+    /// What the radios are playing, for the mods to ask.
+    pub(crate) fn set_radio_report(
+        &self,
+        lines: BTreeMap<(String, String), fnv_codemod::phase4b::SourceLine>,
+        stations: Vec<(u32, String, bool)>,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        s.source_lines = lines;
+        s.game_stations = stations;
+    }
+
     pub fn drain_retired_owners(&self) -> Vec<(String, u64)> {
         std::mem::take(&mut self.state.lock().unwrap().retired_owners)
     }
@@ -968,6 +1035,45 @@ impl Phase4bHost for Phase4bBridge {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         match command {
+            Phase4bCommand::Balance { owner, spec } => {
+                let owner = owner.mod_id.to_string();
+                let Some(spec) = spec else {
+                    s.balance = s.balance.take().filter(|r| r.owner != owner);
+                    return Ok(());
+                };
+                if s.balance.as_ref().is_some_and(|r| r.owner != owner && !r.game.over()) {
+                    return Err("another mod's balance game is running".into());
+                }
+                s.balance_count += 1;
+                let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+                let rules = fnv_game::balance::Rules {
+                    ring: spec.ring,
+                    ball: spec.ball,
+                    push: spec.push,
+                    push_gap: spec.push_gap,
+                    steer: spec.steer,
+                    damping: spec.damping,
+                    hold_secs: spec.hold_secs,
+                    out_secs: spec.out_secs,
+                };
+                let game = fnv_game::balance::Balance::new(rules, time ^ s.balance_count);
+                s.balance = Some(crate::mod_balance::Run::new(owner, spec.title, game));
+            }
+            Phase4bCommand::SetRadioSource { owner, key, spec } => {
+                let id = (owner.mod_id.to_string(), key);
+                let Some(spec) = spec else {
+                    s.sources.remove(&id);
+                    s.source_lines.remove(&id);
+                    return Ok(());
+                };
+                let slot = match s.sources.get(&id) {
+                    Some(old) => old.slot,
+                    None => (0..fnv_codemod::phase4b::MAX_RADIO_SOURCES)
+                        .find(|&n| s.sources.values().all(|v| v.slot != n))
+                        .ok_or("too many radio sources")?,
+                };
+                s.sources.insert(id.clone(), crate::radio::ModSource { owner, key: id.1, slot, spec });
+            }
             Phase4bCommand::RegisterRadioStation { owner, token, spec } => {
                 let signal_strength = if spec.transmitter.is_none() && spec.initial_enabled {
                     1.0
@@ -1204,6 +1310,7 @@ impl Phase4bHost for Phase4bBridge {
                 let owner_id = owner.mod_id.as_ref();
                 let owner_gen = owner.generation.0;
                 s.stations.retain(|_, v| v.owner != owner);
+                s.sources.retain(|_, v| v.owner != owner);
                 s.music_stems.retain(|_, v| v.owner != owner);
                 s.vats_parts.retain(|_, v| v.owner != owner);
                 let active_cs = s.last_cutscene_frame.active_handle;
@@ -1222,6 +1329,7 @@ impl Phase4bHost for Phase4bBridge {
                     s.last_cutscene_frame = CutsceneFrameState::default();
                 }
                 s.destructibles.retain(|_, v| v.owner != owner);
+                s.balance = s.balance.take().filter(|r| r.owner != owner_id);
                 s.pending_events.retain(|ev| {
                     !(ev.owner_mod_id == owner_id && ev.owner_generation == owner_gen)
                 });
@@ -1249,6 +1357,42 @@ impl Phase4bHost for Phase4bBridge {
             }
         }
         Ok(())
+    }
+
+    fn game_stations(&self) -> Vec<(u32, String, bool)> {
+        self.state.lock().unwrap().game_stations.clone()
+    }
+
+    fn balance_view(&self, owner: &OwnerScope) -> Option<fnv_codemod::phase4b::BalanceView> {
+        use fnv_codemod::phase4b::BalanceOutcome;
+        use fnv_game::balance::Outcome;
+        let s = self.state.lock().unwrap();
+        let run = s.balance.as_ref().filter(|r| r.owner == *owner.mod_id)?;
+        Some(fnv_codemod::phase4b::BalanceView {
+            state: match run.game.outcome {
+                Outcome::Countdown => BalanceOutcome::Countdown,
+                Outcome::Running => BalanceOutcome::Running,
+                Outcome::Won => BalanceOutcome::Won,
+                Outcome::Lost => BalanceOutcome::Lost,
+            },
+            held: run.game.held(),
+            out: run.game.out(),
+            x: run.game.pos[0],
+            y: run.game.pos[1],
+        })
+    }
+
+    fn player_actor(&self, peer: u8) -> Option<u32> {
+        self.state.lock().unwrap().players.get(&peer).copied()
+    }
+
+    fn friendly_fire(&self) -> bool {
+        !self.state.lock().unwrap().friendly_fire_off
+    }
+
+    fn radio_source_line(&self, owner: &OwnerScope, key: &str) -> Option<fnv_codemod::phase4b::SourceLine> {
+        let id = (owner.mod_id.to_string(), key.to_owned());
+        self.state.lock().unwrap().source_lines.get(&id).cloned()
     }
 
     fn get_vats_part_hp(&self, owner: &OwnerScope, token: HandleToken) -> Option<f32> {
@@ -1437,8 +1581,30 @@ impl Plugin for CodemodPhase4bPlugin {
                 (step_phase4b_runtime, sync_cutscene_hud_ui)
                     .chain()
                     .in_set(crate::ScriptStep::CodeModPhase4b),
+            )
+            .add_systems(
+                Update,
+                (share_players, crate::mod_balance::play_balance, crate::mod_balance::draw_balance)
+                    .chain()
+                    .in_set(crate::PlaySet::Ui),
             );
     }
+}
+
+/// The other players' actors and the host's friendly-fire setting, for `coop-players`.
+fn share_players(
+    bridge: Res<Phase4bBridge>,
+    tables: Option<Res<crate::coop_tables::Tables>>,
+    stats: Option<Res<crate::combat::CombatStats>>,
+) {
+    let mut players = BTreeMap::new();
+    if let Some(t) = tables.as_deref().filter(|t| t.on) {
+        for (&peer, _) in t.names.iter().filter(|&(&peer, _)| peer != 0) {
+            players.insert(peer, crate::coop_downed::PUPPET_BASE + u32::from(peer));
+        }
+        players.extend(t.actors.iter().map(|(&peer, &actor)| (peer, actor)));
+    }
+    bridge.set_players(players, stats.is_some_and(|s| s.coop_friendly_fire_off));
 }
 
 #[allow(clippy::too_many_arguments)]

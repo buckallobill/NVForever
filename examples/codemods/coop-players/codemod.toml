@@ -1,0 +1,10 @@
+id = "coop-players"
+name = "Co-op Players"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Press L to see which actor stands for each other player and whether friendly fire is on."
+permissions = ["events", "input.bind", "ui", "net.sync"]

@@ -223,12 +223,15 @@ pub(super) enum GuestCall<'a> {
     Tick,
     Config(&'a str),
     Event(events::Event),
-    EventV02(super::v02::events_v02::EventV02),
+    EventV02(super::v02::EventCallback),
     EventV03(super::v03::events_v03::EventV03),
     PipboyInput(String),
     EventV031(super::v031::events_v031::ExtensionEvent),
     EventV04(super::v04::events_v04::EventV04),
-    PreDamage(super::v02::combat_pipeline::PreDamageEvent),
+    PreDamage(
+        super::v02::combat_pipeline::PreDamageEvent,
+        super::v02::combat_pipeline::DamageOrigins,
+    ),
     DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
     Shutdown,
@@ -245,6 +248,52 @@ pub(super) enum GuestCall<'a> {
 }
 
 impl GuestCall<'_> {
+    /// Whether this call tells a mod that play goes on, so it waits while the game stands still
+    /// (`Host::set_held`). A new kind of call is asked about here, by the compiler. A mod's menu
+    /// is told of its own events in any menu.
+    pub(super) fn waits_for_play(&self) -> bool {
+        match self {
+            // A mod switched on in the pause menu is told of the game it joins there.
+            Self::Event(e) => !matches!(e, events::Event::GameLoaded),
+            Self::Tick | Self::EventV02(_) | Self::EventV031(_) | Self::EventV04(_) => true,
+            Self::EventV03(e) => !matches!(e, super::v03::events_v03::EventV03::UiMenu(_)),
+            Self::GameLoaded
+            | Self::Config(_)
+            | Self::PreDamage(..)
+            | Self::DialogueChoice(_)
+            | Self::Hook(..)
+            | Self::Shutdown
+            | Self::Function { .. }
+            | Self::PipboyInput(_)
+            | Self::InteropCall { .. } => false,
+        }
+    }
+
+    /// The guest export this call enters, for log lines.
+    pub(super) fn export_name(&self) -> &'static str {
+        match self {
+            Self::GameLoaded => "on-game-loaded",
+            Self::Tick => "tick",
+            Self::Config(_) => "on-config-changed",
+            Self::Event(_) => "on-event",
+            Self::EventV02(super::v02::EventCallback::Door(..)) => "on-door-travel",
+            Self::EventV02(super::v02::EventCallback::VehicleHit(_)) => "on-vehicle-hit",
+            Self::EventV02(super::v02::EventCallback::VehicleActorHit(_)) => "on-vehicle-actor-hit",
+            Self::EventV02(super::v02::EventCallback::Explosion(_)) => "on-explosion",
+            Self::EventV02(_) => "on-event-v02",
+            Self::EventV03(_) => "on-event-v03",
+            Self::EventV031(_) => "on-event-v031",
+            Self::EventV04(_) => "on-event-v04",
+            Self::PreDamage(..) => "on-pre-damage",
+            Self::DialogueChoice(_) => "on-dialogue-choice",
+            Self::Hook(..) => "on-hook",
+            Self::Shutdown => "on-shutdown",
+            Self::PipboyInput(_) => "on-pipboy-input",
+            Self::Function { .. } => "call-function",
+            Self::InteropCall { .. } => "on-interop-call",
+        }
+    }
+
     pub(super) fn is_exported(&self, tier: &Tier) -> bool {
         match self {
             Self::GameLoaded => tier.game_loaded.is_some(),
@@ -277,7 +326,28 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
-            Self::EventV02(event) => {
+            Self::EventV02(super::v02::EventCallback::Door(event, allowed)) => {
+                if let Some(f) = tier.on_door_travel {
+                    let (allow,) = f.call_async(&mut tier.store, (event,)).await?;
+                    allowed.store(allow, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::VehicleHit(hit)) => {
+                if let Some(f) = tier.on_vehicle_hit {
+                    f.call_async(&mut tier.store, (hit,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::VehicleActorHit(hit)) => {
+                if let Some(f) = tier.on_vehicle_actor_hit {
+                    f.call_async(&mut tier.store, (hit,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::Explosion(blast)) => {
+                if let Some(f) = tier.on_explosion {
+                    f.call_async(&mut tier.store, (blast,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::Standard(event)) => {
                 if let Some(f) = tier.on_event_v02 {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
@@ -302,9 +372,12 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
-            Self::PreDamage(event) => {
+            Self::PreDamage(event, origins) => {
                 if let Some(f) = tier.on_pre_damage {
-                    let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
+                    tier.store.data_mut().extensions.damage_origins = Some(origins);
+                    let result = f.call_async(&mut tier.store, (event,)).await;
+                    tier.store.data_mut().extensions.damage_origins = None;
+                    let (decision,) = result?;
                     return Ok(GuestOutput::PreDamage(decision));
                 }
             }

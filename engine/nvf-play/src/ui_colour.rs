@@ -331,6 +331,22 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_reads_the_hud_colour_the_setting_has_now() {
+        use fnv_codemod::phase2b1::Phase2b1Host as _;
+        let _colours = crate::interface::colours_at(AMBER_RGB, AMBER_RGB);
+        let bridge = crate::codemod_p2b1::Phase2b1Bridge::default();
+        let part = |c: u8| f32::from(c) / 255.0;
+        assert_eq!(bridge.hud_color(), AMBER_RGB.map(part));
+        let mut world = World::new();
+        assert!(pick::<0>(&mut world, "Green"));
+        assert_eq!(bridge.hud_color(), [26, 255, 128].map(part));
+        set_channel::<0, 2>(&mut world, 1.0);
+        assert_eq!(bridge.hud_color(), [26, 255, 255].map(part), "a custom colour too");
+        assert!(pick::<1>(&mut world, "White"));
+        assert_eq!(bridge.hud_color(), [26, 255, 255].map(part), "not the Pip-Boy's");
+    }
+
+    #[test]
     fn a_slider_part_is_a_channel_and_survives_its_steps() {
         let s = slider::<0, 0>();
         for x in [0u8, 1, 66, 128, 182, 254, 255] {

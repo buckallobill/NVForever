@@ -165,6 +165,8 @@ pub(crate) const MARGIN_X: f32 = 40.0;
 /// (`tiles::vanilla::RIGHT_BRACKET_X`).
 pub(crate) const RIGHT_BRACKET_X: f32 = 4.0;
 pub(crate) const MARGIN_Y: f32 = 30.0;
+/// How far the ammo counter's end stands in from the right corner piece's right edge.
+pub(crate) const AMMO_INSET: f32 = AP_PANEL.x - RIGHT_UPRIGHT + 2.0 * LABEL_GAP;
 /// The bars stand this far above the long line.
 const METER_GAP: f32 = 4.0;
 /// Room between a label and what it labels.
@@ -579,7 +581,12 @@ fn gather(
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     arm: Option<Res<crate::armwrestle_coop::ArmSeat>>,
+    phase3f: Option<Res<crate::codemod_p3f::Phase3fBridge>>,
 ) {
+    // A visible modal code-mod panel (`ui-menus` `create_panel` with `modal`) is a menu: the HUD
+    // goes behind it as behind the Pip-Boy or barter, and returns when it closes [owner
+    // 2026-12-18: "no hud behind the menu"].
+    let modal = crate::codemod_p3f::Phase3fBridge::modal_hides_hud(phase3f.as_deref());
     // [documented: GECK wiki DisablePlayerControls, the movement flag: "HUD is partially
     // disabled: Action Points, Health, Crosshair".]
     let held = locks.is_some_and(|l| l.movement);
@@ -620,6 +627,8 @@ fn gather(
         Some("a kill camera or VATS playback has the view")
     } else if wrestling {
         Some("an arm-wrestling bout's own HUD is up")
+    } else if modal {
+        Some("a code-mod menu panel is up")
     } else {
         None
     };
@@ -627,7 +636,7 @@ fn gather(
     let mut sneak_who: Option<String> = None;
     // [design, #2659] Only the classic enemy piece survives playback, including its
     // attack camera, but not a kill camera. All other HUD visibility rules keep using `shown`.
-    now.enemy_shown = *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open
+    now.enemy_shown = *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open && !modal
         && (!killcam || (!kill_playing && vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active())));
     if let Some(p) = &player {
         // Where the camera looks, not where the character faces (third person).
@@ -737,7 +746,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HudView>()
             .init_resource::<crate::interface::HudBuild>()
-            .add_plugins((crate::hud_target::HudTargetPlugin, crate::hud_limbs::HudLimbsPlugin, crate::hud_needs::HudNeedsPlugin, crate::hud_breath::HudBreathPlugin, crate::grenade_indicator::GrenadeIndicatorPlugin, crate::heartbeat::HeartbeatPlugin, crate::marker_added::MarkerAddedPlugin))
+            .add_plugins((crate::hud_target::HudTargetPlugin, crate::hud_limbs::HudLimbsPlugin, crate::hud_needs::HudNeedsPlugin, crate::hud_breath::HudBreathPlugin, crate::grenade_indicator::GrenadeIndicatorPlugin, crate::heartbeat::HeartbeatPlugin, crate::marker_added::MarkerAddedPlugin, crate::hud_widget::HudWidgetPlugin))
             .init_resource::<HudHidden>()
             .init_resource::<crate::vector_hud::VectorPictures>()
             .add_systems(Update, (gather, draw, sharp_strip, relabel, pips, texts, enemy_colours, place_name, armor_row).chain().in_set(HudSet).in_set(PlaySet::Ui))

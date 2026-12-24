@@ -406,6 +406,20 @@ impl PipBoy {
         self.manual_pose
     }
 
+    /// Whether the full Pip-Boy has the view, from the start of the raise to the end of the
+    /// lowering. A first raise held while it warms counts: the player's view has already gone
+    /// to first person, and the camera must show the Pip-Boy's view from that frame on. Not
+    /// the live glance, the covered start-up warm-up or the screen menu.
+    pub fn has_the_view(&self) -> bool {
+        let covered = self.warming.as_ref().is_some_and(|w| w.covered);
+        !self.live && !covered && self.phase != Phase::Down && self.frame == Frame::Device
+    }
+
+    /// The view the player had before the full Pip-Boy took it.
+    pub fn view_behind(&self) -> Option<Pov> {
+        self.saved_pov.filter(|_| self.has_the_view())
+    }
+
     /// Whether to draw the Pip-Boy, including hidden warming [design: nvforever/pipboy_arm.rs].
     pub fn shown(&self) -> bool {
         self.warming.is_some() || self.phase != Phase::Down
@@ -1804,6 +1818,19 @@ mod tests {
         pip.phase = Phase::Raising;
         pip.warming = Some(warming(true, true));
         assert!(!pip.app_open());
+    }
+
+    #[test]
+    fn a_held_first_raise_has_the_view_and_the_start_up_warm_does_not() {
+        let mut p = PipBoy::default();
+        p.raise();
+        p.saved_pov = Some(Pov::Third);
+        p.warming = Some(warming(false, true));
+        assert!(p.has_the_view());
+        assert_eq!(p.view_behind(), Some(Pov::Third));
+        p.warming = Some(warming(true, true));
+        assert!(!p.has_the_view());
+        assert_eq!(p.view_behind(), None);
     }
 
     #[test]

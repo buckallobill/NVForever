@@ -105,6 +105,7 @@ world code-mod-motion {
 |---|---|---|
 | Motion tier time per frame, all mods | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`, 2 to 8) | Measured like the visual tier: epoch interruption, not fuel, unless §5.5 picks determinism |
 | What a mod sees of it | `motion-types.motion-load()`: the share of the budget its prepare and finalize took the last frame (0 before one is measured); recorded in captures as an answer | A mod cannot time itself (its clock is the frame count), and past the budget its instance stops: it sheds work as the load nears 1. Built 2026-12-12 |
+| The frame's place in the steps | `motion-types.draw-clock()`: the steps taken, less one, plus the share of the next step the frame has gone into, as the engine draws stepped things. A mod that writes once a step samples between two writes with it instead of estimating the share from frame times. This frame's in `on-pose-finalize`, the last frame's in `on-motion-prepare`; 0 outside the motion tier; recorded in captures as an answer |
 | An instance's first motion call | 1 s once (`FIRST_MOTION_CALL_BUDGET_MS`), a restart's first call too | A mod loads its clip bank there; the motion-overhaul's 52 MB bank took 126 to 140 ms alone and ran past 250 ms with three games loading at once [observed 2026-12-12, smoke]. Built 2026-12-12 |
 | Per-actor fallback | Trap or invalid output → that actor gets vanilla pose and movement this frame | The mod stays loaded; a counter shows in F9 |
 | Soft and hard limits | A call past the frame's budget finishes and counts as an overrun (logged the first time and every hundredth; the mod sees it in `motion-load`, over 1); only one past the hard limit, 25 ms (`MOTION_HARD_LIMIT_MS`, or the budget if longer), is stopped | A 0.4 ms call ran past 4 ms once when the system put the game's thread aside mid-call, and the instance was stopped and started again [observed 2026-12-13, a contributor's play]; the hard limit still stops a mod caught in a loop within a frame or two [design: HazelHS 2026-12-13, "add the soft and hard limits"] |
@@ -254,6 +255,20 @@ interface movement-control {
 }
 ```
 
+- **`movement-control.walk-to(claim, x, y, heading)`** walks the player to a spot with the
+  game's own movement (speed, collision, slopes, clips, footsteps), turns to `heading` there,
+  and `get-walk-state` says `walking`, `arrived`, `blocked` (no nearer for 0.7 s, for 0.12 s
+  within 32 units of the spot, where it then still turns to `heading`, or 10 s in
+  all) or `let-go` (the player's movement keys or Jump, a menu, a seat, a driven view, a stun, a hit, a fall,
+  another walk). Without `heading` the spot is a point on the way: the player turns to where
+  they go and goes at the pace of their own keys. It works by writing the frame's movement keys in `player::read_input`, after
+  the player's own, so it passes the same gates; only the local player, so co-op peers see it
+  through the usual player sync. Unused, it changes nothing. Checked by the `walk_to_*` unit
+  tests. [design: 2026-12-22]
+  Luau scripts reach it as `movement.claim_movement`, `walk_to`, `get_walk_state`,
+  `stop_walk` and `release_movement`, under the same permission.
+  A script mod may ask for `anim.movement` without being a compiled component; the
+  other motion-tier permissions and the motion tier itself stay compiled-only.
 - The engine still runs the capsule: collision, step-up, slopes, gravity, water. The
   difference between wanted and actual displacement comes back in `actor-post` so the
   mod can correct its trajectory and pose (warping, §5 of the mod doc). [design]
@@ -760,8 +775,23 @@ bodies' poses. [design]
   applies), its root motion is held at zero (`RootMotionOverride`) and an NPC does not
   attack (`npc_combat.rs`). Powering only an arm leaves the actor on its feet. Setting
   the root body kinematic again moves the character under the pelvis (the ground below
-  it, checked as `npc_spot` checks a spot; for the player `place_player`); the get-up
-  clip is the mod's to play.
+  it, checked as `npc_spot` checks a spot; for the player `place_player`; an NPC that stood
+  or sat has no character, and its walker is put there); the get-up clip is the mod's to
+  play.
+- **Over the engine's own animation** (2026-12-24). An NPC playing one of the engine's idles
+  or on furniture is sent `suspended`: its pose is the engine's, its rig still the mod's.
+  Rig commands for it are taken, so a mod need not wait for the flag to go. With the root
+  body powered or limp the NPC counts as fallen (`codemod_rig::RigDown`, while stunned and
+  for the 3 s of `RISE_GRACE` after): its idle ends and none begins, it is off its
+  furniture as when knocked out (`furniture::Fallen`), and its AI lets go of the seat and
+  takes its package up again once it is up (`Game::rig_down`). An idle a script asked for
+  (`PlayIdle`, `PickIdle`) goes on under the body and is seen again afterwards; a
+  package's begin, end or change idle asked for meanwhile starts once the NPC is up. An arm
+  or leg alone ends nothing. Before, these commands were dropped without a word
+  [observed: the lasso mod's film of 2026-12-23, a cowering settler roped and not dragged].
+- **Refused, not dropped.** A rig command the engine cannot take is the call's error:
+  `denied` for an actor dead (outside a death hold), out cold or in a conversation,
+  `not-found` while no rig is built (`Phase4aHost::rig_refusal`).
 - Death and knock-outs: an actor that gets a corpse leaves its rig to the engine's
   ragdoll, built again from the bones' pose then (the bodies' velocity is not carried
   over). After a knock-out the rig is built again while the mod holds it. Nothing of a
@@ -771,7 +801,8 @@ bodies' poses. [design]
 stunned and impacts did not damage the actor: both built since (§24); there is no
 hit-reaction hook (a mod reacts to `hit-taken` events, §14, alongside the engine's own
 stagger); the
-velocity is not handed over to a corpse; rigs are not replicated in co-op.
+velocity is not handed over to a corpse; rigs are not replicated in co-op: a guest without the mod
+sees the host's NPC leave its furniture and stand where it went down, then where it got up.
 
 
 ## 17. M5 record and replay as built (2026-12-09)
@@ -780,10 +811,11 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
   `NVF_PLAY_TEST_MOTION_CAPTURE=<seconds>` starts one at the first motion call. While it
   runs, every `on-motion-prepare` and `on-pose-finalize` call of every mod is kept with
   its input, the answers the engine gave the mod's host calls during it (ray and sweep
-  batches, rig layout and body states) and a digest of its checked result (keys and rig
-  commands included). Skeletons are sent again when it starts, so the capture holds them.
+  batches, rig layout and body states, whether each rig command was taken) and a digest of
+  its checked result (keys and rig commands included). Skeletons are sent again when it
+  starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
-  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 1).
+  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 2).
   [design]
 - **Replay.** `fnvtool codemod motion-replay <mod folder> <capture> [--budget-ms N]` loads
   the mod without a game (its settings from the engine home's `codemods.ini`; package
@@ -959,6 +991,7 @@ foot rays and look points faced north. An NPC the engine animates itself for now
 furniture (getting on, on it, getting off) or playing a special idle (`ActorIdle`), is sent
 suspended, its `pose-suspended` reason `scripted` (`MotionFrame::npc_busy`,
 `derive_events_scripted`), so a locomotion mod leaves sitting and package idles to the game.
+Its rig still takes commands (§16, "Over the engine's own animation").
 Unit test `an_npc_busy_with_the_engines_own_animation_is_suspended_as_scripted`. [design]
 
 **NPCs standing without a walking body** (2026-12-12). The residents keep a character (a
@@ -1230,3 +1263,25 @@ overhaul; kept here as the design for the native or generic replacement.
 - **Used by** the motion overhaul's first-person slide. Checked: unit tests
   `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; the mod's smoke
   `codemod-motion-overhaul-slide-first-person` [observed 2026-12-12, on the fork].
+
+## Rigs drawn between writes, and joints held at a bone
+
+[design] `rig-joints@0.4.0` also has `set-rig-drawing`, `tie-rig-joint` and
+`untie-rig-joint` ([use](../codemods/api-0.4.md#rigs-drawn-between-writes-and-joints-held-at-a-bone)).
+They extend the rig that is there: `anim-ik@0.3.0` is frozen, and the other ways to
+join things do not fit. `attach-prop-to-bone` hangs a whole mesh from a bone, seats
+put an actor on a rig, and an IK target is a point the mod writes, so it is as late
+as the joint is.
+
+- **Drawing.** `"ahead"` is the draw that was there (`tick_interp.rs`), unchanged.
+  `"between"` reads the same samples later by the steps the mod's writes are behind the
+  draw clock: 0 when it is told of a step at once, otherwise the steps of one frame, at
+  most 2. The delay grows at once and shrinks after 30 frames without need
+  [design: following each uneven frame would shake].
+- **Ties** run in `PostUpdate` after `TransformSystems::Propagate` and before the boxes
+  are computed (`codemod_anim_ik/ties.rs`). Only there is every bone final: actors' poses,
+  the arms carried with an attached camera, seated riders and ragdolls each end in their
+  own system before it. The rig's nodes and what hangs from them get their transforms
+  written again; the next frame starts from the mod's pose.
+- **Checked** by unit tests at 7, 16 and 33 ms frames with a shape that jumps and a hand
+  that moves under a scaled, turning lens. Not yet checked in the game.

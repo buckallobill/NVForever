@@ -15,6 +15,51 @@ mod dear;
 mod drops;
 mod reach;
 
+#[test]
+fn moving_obstacle_reroutes_an_existing_walk_inside_one_large_triangle() {
+    let mut g = graph(&[(grid(1, [0.0; 2], 1, 1, 1200.0, &[], flat), W)]);
+    let start = [400.0, 200.0, 0.0];
+    let goal = Place { space: W, pos: [1000.0, 200.0, 0.0] };
+    let mut w = Walker::new(W, start, std::f32::consts::FRAC_PI_2, 150.0);
+    assert_eq!(w.go_to(&g, goal, &PathParams::default()).unwrap().legs[0].points.len(), 2);
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let body = fnv_world::footprint::Footprint { center: [700.0, 200.0, 24.0], x: [s, s], half: [75.0, 35.0, 20.0] };
+    g.sync_moving_obstacles([(W, body)]);
+    assert!(g.body_between(Space::Interior(1), start, goal.pos, 24.0).is_none());
+    assert!(g.body_between(W, [400.0, 200.0, 200.0], [1000.0, 200.0, 200.0], 24.0).is_none());
+    let mut detoured = false;
+    for _ in 0..300 {
+        let from = w.feet;
+        w.update(&g, 0.025);
+        assert!(!body.blocks(from, w.feet, 22.0, 129.0));
+        detoured |= (w.feet[1] - start[1]).abs() > 70.0;
+        if w.follower.is_none() {
+            break;
+        }
+    }
+    assert!(detoured && w.follower.is_none());
+    assert!((w.feet[0] - goal.pos[0]).abs() < 2.0);
+}
+
+#[test]
+fn moving_obstacle_holds_a_blocked_trip_until_the_way_opens() {
+    let mut g = graph(&[(grid(1, [0.0; 2], 5, 1, 100.0, &[], flat), W)]);
+    let start = [50.0, 50.0, 0.0];
+    let mut w = Walker::new(W, start, std::f32::consts::FRAC_PI_2, 100.0);
+    w.go_to(&g, Place { space: W, pos: [450.0, 50.0, 0.0] }, &PathParams::default()).unwrap();
+    let wall = fnv_world::footprint::Footprint { center: [250.0, 50.0, 5.0], x: [1.0, 0.0], half: [15.0, 85.0, 5.0] };
+    g.sync_moving_obstacles([(W, wall)]);
+    for _ in 0..10 {
+        w.update(&g, 0.1);
+        assert!(w.follower.is_some() && w.feet[0] < 235.0);
+    }
+    g.sync_moving_obstacles([]);
+    for _ in 0..60 {
+        w.update(&g, 0.1);
+    }
+    assert!(w.follower.is_none() && w.feet[0] > 448.0);
+}
+
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
 /// square two counter-clockwise triangles (south-east and north-west of its diagonal),
 /// except the squares in `holes`. Heights follow `z(x, y)`.

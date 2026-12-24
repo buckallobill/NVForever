@@ -1,0 +1,11 @@
+id = "anchor-probe"
+name = "Actor anchor probe"
+version = "0.1.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+license = "GPL-3.0-or-later"
+authors = ["NVForever"]
+description = "Probe a nearby reference, update the seat and release the player."
+permissions = ["actors.attach", "game.read", "events"]
+function-prefix = "AnchorProbe_"

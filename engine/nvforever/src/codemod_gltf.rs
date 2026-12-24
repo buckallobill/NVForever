@@ -18,8 +18,10 @@ use crate::codemod_gltf_pbr::{
     CachedGltfPrimitive, CodemodAssetCache, CodemodPbrExt, CodemodPbrMaterial, CodemodPbrUniform,
     DecodedRawRgba, GltfSamplerKey, ImageRoleKey, MipKind,
 };
+use crate::surface_draw::rest::triangles;
 use nvf_play::codemod_p2a::fnv_codemod::phase2a::Rgb;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
+use nvf_play::codemod_p2d::rig_box::RigBounds;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 pub(crate) mod budget;
@@ -324,6 +326,8 @@ struct GltfPrimitive {
 #[serde(rename_all = "camelCase")]
 struct GltfMaterial {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     pbr_metallic_roughness: Option<GltfPbr>,
     #[serde(default)]
     normal_texture: Option<GltfNormalTextureInfo>,
@@ -544,6 +548,20 @@ struct GltfAnimSampler {
     output: usize,
 }
 
+/// Original glTF material name attached to a spawned primitive entity (e.g.
+/// `headlight_glass`, `taillight_glass`, `brakelight_glass`) so runtime vehicle
+/// lights can locate and update lens emissive materials per instance.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct GltfMaterialName(pub String);
+
+pub(crate) fn is_dynamic_lens_material(name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    name.eq_ignore_ascii_case("headlight_glass")
+        || name.eq_ignore_ascii_case("taillight_glass")
+        || name.eq_ignore_ascii_case("brakelight_glass")
+        || name.eq_ignore_ascii_case("reverselight_glass")
+}
+
 /// Ready-to-spawn parsed glTF primitive with its local transform relative to its
 /// parent node and decoded Bevy `Mesh` + `StandardMaterial` (plus optional
 /// `CodemodPbrExt` for per-slot `KHR_texture_transform`, `normalTexture.scale`,
@@ -551,6 +569,7 @@ struct GltfAnimSampler {
 pub struct ParsedGltfPrimitive {
     pub mesh: Mesh,
     pub morphs: Option<std::sync::Arc<MorphSpec>>,
+    pub material_name: Option<String>,
     pub material: StandardMaterial,
     pub pbr_ext: Option<CodemodPbrExt>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -664,6 +683,89 @@ pub struct SpawnedGltfRig {
     pub node_parents: BTreeMap<usize, Option<usize>>,
     pub named_nodes: BTreeMap<String, usize>,
     pub animations: Vec<ParsedGltfAnimation>,
+    pub bounds: Option<RigBounds>,
+}
+
+/// The extent of a model at rest (its bind pose for skinned parts) at scale one, in game
+/// axes: the model's up (glTF +Y) is +Z. `None` for a model with no vertices.
+///
+/// Only what covers an area at rest counts: a model may have points far out that nothing draws,
+/// to stay in view while its joints reach there, and no shot should stop at those. The box that
+/// decides whether a part is in view is another one and keeps them. A model with no area at all
+/// has the extent of its points.
+pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
+    fn walk<'a>(
+        node: &'a ParsedGltfNode,
+        parent: Mat4,
+        world: &mut BTreeMap<usize, Mat4>,
+        parts: &mut Vec<(Mat4, Option<usize>, &'a Mesh)>,
+    ) {
+        let here = parent * Mat4::from(node.transform.compute_affine());
+        world.insert(node.node_index, here);
+        parts.extend(node.primitives.iter().map(|p| (here, node.skin, &p.mesh)));
+        for child in &node.children {
+            walk(child, here, world, parts);
+        }
+    }
+    let (mut world, mut parts) = (BTreeMap::new(), Vec::new());
+    for root in &asset.roots {
+        walk(root, Mat4::IDENTITY, &mut world, &mut parts);
+    }
+    let none = (Vec3::MAX, Vec3::MIN);
+    let with = |(low, high): (Vec3, Vec3), at: Vec3| if at.is_finite() { (low.min(at), high.max(at)) } else { (low, high) };
+    let (mut drawn, mut all) = (none, none);
+    for (place, skin, mesh) in parts {
+        let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else {
+            continue;
+        };
+        // A skinned part stands where its joints put it, not where its own node is.
+        let bones: Vec<Mat4> = skin.and_then(|s| asset.skins.get(s)).map_or_else(Vec::new, |s| {
+            s.joints
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    let bind = s.inverse_bind_matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                    world.get(j).copied().unwrap_or(Mat4::IDENTITY) * bind
+                })
+                .collect()
+        });
+        let skinned = match (mesh.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), mesh.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)) {
+            (Some(VertexAttributeValues::Uint16x4(j)), Some(VertexAttributeValues::Float32x4(w))) if !bones.is_empty() => {
+                Some((j, w))
+            }
+            _ => None,
+        };
+        let mut placed = Vec::with_capacity(positions.len());
+        for (v, &p) in positions.iter().enumerate() {
+            let p = Vec3::from_array(p);
+            let mut at = place.transform_point3(p);
+            if let Some((joint, weight)) = skinned.and_then(|(j, w)| j.get(v).zip(w.get(v))) {
+                let (mut sum, mut total) = (Vec3::ZERO, 0.);
+                for (&joint, &weight) in joint.iter().zip(weight) {
+                    let Some(bone) = bones.get(joint as usize).filter(|_| weight > 0.) else {
+                        continue;
+                    };
+                    sum += bone.transform_point3(p) * weight;
+                    total += weight;
+                }
+                if total > 1e-6 {
+                    at = sum / total;
+                }
+            }
+            all = with(all, at);
+            placed.push(at);
+        }
+        for corners in triangles(mesh, placed.len()) {
+            let [a, b, c] = corners.map(|i| placed[i]);
+            if (b - a).cross(c - a).length_squared() > 1e-20 {
+                drawn = [a, b, c].into_iter().fold(drawn, with);
+            }
+        }
+    }
+    [drawn, all]
+        .into_iter()
+        .find(|(low, high)| low.cmple(*high).all())
+        .map(|(low, high)| (Vec3::new(low.x, -high.z, low.y), Vec3::new(high.x, -low.z, high.y)))
 }
 
 /// Parse and validate a package-local `.glb` or `.gltf` asset using `bridge`
@@ -719,6 +821,7 @@ fn spawn_prim_entity(
     let is_skinned = prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
         && prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT);
     let mesh_h = meshes.add(prim.mesh);
+    let mat_name = prim.material_name.take();
     let mat_component_inserted = if let (Some(ext), Some(pbr_mats)) = (prim.pbr_ext, pbr_materials) {
         let mat_h = pbr_mats.add(CodemodPbrMaterial {
             base: prim.material,
@@ -745,6 +848,11 @@ fn spawn_prim_entity(
             ))
             .id()
     };
+    if let Some(name) = mat_name {
+        commands
+            .entity(mat_component_inserted)
+            .insert(GltfMaterialName(name));
+    }
     (mat_component_inserted, is_skinned)
 }
 
@@ -946,6 +1054,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
     root_transform: Transform,
     visibility: Visibility,
 ) -> SpawnedGltfRig {
+    let bounds = rest_bounds(&asset);
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
@@ -1086,6 +1195,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
         node_parents,
         named_nodes,
         animations: asset.animations,
+        bounds,
     }
 }
 
@@ -1135,6 +1245,9 @@ fn upload_parsed_to_cache_entry(
     images: &mut Assets<Image>,
     inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> CachedGltfEntry {
+    // Read before the images and meshes move out of the asset.
+    let bounds = rest_bounds(&asset);
+    let rest = crate::surface_draw::rest::matrices(&asset, &key.asset_path);
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
@@ -1147,9 +1260,10 @@ fn upload_parsed_to_cache_entry(
         materials: &mut Assets<StandardMaterial>,
         pbr_materials: &mut Assets<CodemodPbrMaterial>,
         uploaded: &BTreeMap<ImageRoleKey, Handle<Image>>,
+        rest: &BTreeMap<usize, Vec<Mat4>>,
     ) -> CachedGltfNode {
         let mut prims = Vec::with_capacity(node.primitives.len());
-        for mut prim in node.primitives {
+        for (i, mut prim) in node.primitives.into_iter().enumerate() {
             attach_prim_textures(&mut prim, uploaded);
             let mesh_h = meshes.add(prim.mesh);
             let base_material = prim.material.clone();
@@ -1166,6 +1280,8 @@ fn upload_parsed_to_cache_entry(
             prims.push(CachedGltfPrimitive {
                 morphs: prim.morphs,
                 mesh: mesh_h,
+                rest: rest.get(&node.node_index).and_then(|parts| parts.get(i)).copied().unwrap_or(Mat4::IDENTITY),
+                material_name: prim.material_name,
                 base_material,
                 standard_handle,
                 pbr_ext,
@@ -1175,7 +1291,7 @@ fn upload_parsed_to_cache_entry(
         let children = node
             .children
             .into_iter()
-            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded))
+            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded, rest))
             .collect();
         CachedGltfNode {
             node_index: node.node_index,
@@ -1190,7 +1306,7 @@ fn upload_parsed_to_cache_entry(
     let roots = asset
         .roots
         .into_iter()
-        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded))
+        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded, &rest))
         .collect();
     let inverse_bindposes_vec = asset
         .skins
@@ -1212,6 +1328,7 @@ fn upload_parsed_to_cache_entry(
         inverse_bindposes: inverse_bindposes_vec,
         gpu_bytes,
         last_used_seq: 0,
+        bounds,
     }
 }
 
@@ -1285,7 +1402,7 @@ pub fn spawn_cached_gltf_named(
     root_transform: Transform,
     visibility: Visibility,
 ) -> (Entity, BTreeMap<String, (Entity, Transform)>) {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::surface_draw::rest::ModelRoot)).id();
     let mut named = BTreeMap::new();
     #[allow(clippy::too_many_arguments)]
     fn spawn_rec(
@@ -1308,12 +1425,18 @@ pub fn spawn_cached_gltf_named(
             }
         }
         for prim in &node.primitives {
-            if let Some(ext) = &prim.pbr_ext {
+            let unique_instance = is_dynamic_lens_material(prim.material_name.as_deref());
+            let prim_entity = if let Some(ext) = &prim.pbr_ext {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     pbr_materials.add(CodemodPbrMaterial {
                         base: mat,
+                        extension: ext.clone(),
+                    })
+                } else if unique_instance {
+                    pbr_materials.add(CodemodPbrMaterial {
+                        base: prim.base_material.clone(),
                         extension: ext.clone(),
                     })
                 } else {
@@ -1324,30 +1447,42 @@ pub fn spawn_cached_gltf_named(
                         })
                     })
                 };
-                commands.spawn((
-                    Mesh3d(prim.mesh.clone()),
-                    MeshMaterial3d(mat_h),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                    ChildOf(entity),
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(prim.mesh.clone()),
+                        MeshMaterial3d(mat_h),
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        ChildOf(entity),
+                    ))
+                    .id()
             } else {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     materials.add(mat)
+                } else if unique_instance {
+                    materials.add(prim.base_material.clone())
                 } else {
                     prim.standard_handle
                         .clone()
                         .unwrap_or_else(|| materials.add(prim.base_material.clone()))
                 };
-                commands.spawn((
-                    Mesh3d(prim.mesh.clone()),
-                    MeshMaterial3d(mat_h),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                    ChildOf(entity),
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(prim.mesh.clone()),
+                        MeshMaterial3d(mat_h),
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        ChildOf(entity),
+                    ))
+                    .id()
+            };
+            commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
+            if let Some(name) = &prim.material_name {
+                commands
+                    .entity(prim_entity)
+                    .insert(GltfMaterialName(name.clone()));
             }
         }
         for child in &node.children {
@@ -1395,7 +1530,7 @@ pub fn spawn_cached_gltf_skinned(
     root_transform: Transform,
     visibility: Visibility,
 ) -> SpawnedGltfRig {
-    let root = commands.spawn((root_transform, visibility)).id();
+    let root = commands.spawn((root_transform, visibility, crate::surface_draw::rest::ModelRoot)).id();
     let mut node_entities: BTreeMap<usize, Entity> = BTreeMap::new();
     let mut node_base_transforms: BTreeMap<usize, Transform> = BTreeMap::new();
     let mut node_parents: BTreeMap<usize, Option<usize>> = BTreeMap::new();
@@ -1433,12 +1568,18 @@ pub fn spawn_cached_gltf_skinned(
             }
         }
         for prim in &node.primitives {
+            let unique_instance = is_dynamic_lens_material(prim.material_name.as_deref());
             let prim_entity = if let Some(ext) = &prim.pbr_ext {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     pbr_materials.add(CodemodPbrMaterial {
                         base: mat,
+                        extension: ext.clone(),
+                    })
+                } else if unique_instance {
+                    pbr_materials.add(CodemodPbrMaterial {
+                        base: prim.base_material.clone(),
                         extension: ext.clone(),
                     })
                 } else {
@@ -1463,6 +1604,8 @@ pub fn spawn_cached_gltf_skinned(
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     materials.add(mat)
+                } else if unique_instance {
+                    materials.add(prim.base_material.clone())
                 } else {
                     prim.standard_handle
                         .clone()
@@ -1478,6 +1621,12 @@ pub fn spawn_cached_gltf_skinned(
                     ))
                     .id()
             };
+            commands.entity(prim_entity).insert(crate::surface_draw::rest::RestFromMesh(prim.rest));
+            if let Some(name) = &prim.material_name {
+                commands
+                    .entity(prim_entity)
+                    .insert(GltfMaterialName(name.clone()));
+            }
             if let Some(spec) = &prim.morphs {
                 attach_morph(commands, prim_entity, node.node_index, spec.clone(), morphs);
             }
@@ -1554,6 +1703,7 @@ pub fn spawn_cached_gltf_skinned(
         node_parents,
         named_nodes,
         animations: entry.animations.clone(),
+        bounds: entry.bounds,
     }
 }
 
@@ -2381,6 +2531,11 @@ where
                     Mesh::ATTRIBUTE_JOINT_WEIGHT,
                     VertexAttributeValues::Float32x4(w),
                 );
+                // What `DynamicSkinnedMeshBounds` places by the joints. Without it the part is
+                // culled by where it lies at rest.
+                if let Err(e) = mesh.generate_skinned_mesh_bounds() {
+                    warn!("codemod[gltf]: mesh {mesh_idx} is culled by its rest pose: {e}");
+                }
             }
             (None, None) => {}
             _ => {
@@ -2513,6 +2668,7 @@ where
         out.push(ParsedGltfPrimitive {
             morphs,
             mesh,
+            material_name: built.material_name,
             material: built.material,
             pbr_ext: built.pbr_ext,
             base_color_image_idx: built.base_color_image.map(|k| k.image_idx),
@@ -2534,6 +2690,7 @@ struct ResolvedTexSlot {
 }
 
 struct BuiltGltfMaterial {
+    material_name: Option<String>,
     material: StandardMaterial,
     pbr_ext: Option<CodemodPbrExt>,
     base_color_image: Option<ImageRoleKey>,
@@ -2955,7 +3112,11 @@ where
         uniform.emissive_uv1 = u1;
     }
     uniform.scalars = Vec4::new(normal_scale, occlusion_strength, extra_flags as f32, 0.0);
-    let pbr_ext = (extra_flags != 0).then_some(CodemodPbrExt { params: uniform });
+    let pbr_ext = (extra_flags != 0).then_some(CodemodPbrExt {
+        params: uniform,
+        paint_kw: None,
+        facing_light: false,
+    });
 
     let mat = StandardMaterial {
         base_color: Color::LinearRgba(LinearRgba::new(
@@ -2988,6 +3149,7 @@ where
     };
 
     Ok(BuiltGltfMaterial {
+        material_name: gltf_mat.and_then(|m| m.name.clone()),
         material: mat,
         pbr_ext,
         base_color_image: base_slot.as_ref().map(|s| s.key),
@@ -3987,8 +4149,70 @@ fn read_vec4_f32(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn rest_bounds_follow_nodes_and_joints_and_put_model_up_on_z() {
+        fn asset(skin: Option<usize>) -> ParsedGltfAsset {
+            // Three corners: 2 across, 4 up, 6 towards the viewer.
+            let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0., 0.], [2., 4., 0.], [0., 0., 6.]]);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 3]));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1., 0., 0., 0.]; 3]));
+            let part = ParsedGltfPrimitive {
+                mesh,
+                morphs: None,
+                material_name: None,
+                material: StandardMaterial::default(),
+                pbr_ext: None,
+                base_color_image_idx: None,
+                base_color_image: None,
+                normal_image: None,
+                metallic_roughness_image: None,
+                occlusion_image: None,
+                emissive_image: None,
+            };
+            let node = |node_index, at, skin, primitives| ParsedGltfNode {
+                node_index,
+                name: None,
+                transform: Transform::from_translation(at),
+                skin,
+                primitives,
+                children: Vec::new(),
+            };
+            ParsedGltfAsset {
+                roots: vec![
+                    node(0, Vec3::new(10., 0., 0.), skin, vec![part]),
+                    node(1, Vec3::new(0., 100., 0.), None, Vec::new()),
+                ],
+                images: BTreeMap::new(),
+                skins: vec![ParsedGltfSkin { joints: vec![1], inverse_bind_matrices: vec![Mat4::IDENTITY], skeleton: None }],
+                animations: Vec::new(),
+                total_vertices: 3,
+                total_indices: 0,
+                total_primitives: 1,
+            }
+        }
+        // Unskinned: the mesh's own node places it.
+        assert_eq!(rest_bounds(&asset(None)), Some((Vec3::new(10., -6., 0.), Vec3::new(12., 0., 4.))));
+        // Skinned: the joint places it, not the mesh's node.
+        assert_eq!(rest_bounds(&asset(Some(0))), Some((Vec3::new(0., -6., 100.), Vec3::new(2., 0., 104.))));
+        // Points far out count neither in a triangle without area nor in none.
+        let mut far = asset(Some(0));
+        let mesh = &mut far.roots[0].primitives[0].mesh;
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0., 0.], [2., 4., 0.], [0., 0., 6.], [-300., -20., 450.], [300., 260., -250.]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 5]));
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1., 0., 0., 0.]; 5]));
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 3, 3]));
+        assert_eq!(rest_bounds(&far), rest_bounds(&asset(Some(0))));
+        // With nothing but points, they are the extent.
+        far.roots[0].primitives[0].mesh.insert_indices(Indices::U32(vec![3, 3, 3, 4, 4, 4]));
+        assert_eq!(rest_bounds(&far), Some((Vec3::new(-300., -450., 80.), Vec3::new(300., 250., 360.))));
+        let mut empty = asset(None);
+        empty.roots[0].primitives.clear();
+        assert_eq!(rest_bounds(&empty), None);
+    }
 
     #[test]
     fn generated_example_meshes_parse_and_keep_vehicle_part_names() {
@@ -4019,7 +4243,17 @@ mod tests {
         }
     }
 
-    fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
+    #[test]
+    fn the_example_rope_has_the_joints_its_mod_writes() {
+        let glb = include_bytes!("../../../examples/codemods/held-rope/assets/rope.glb");
+        let parsed = parse_gltf_bytes(glb, true, "assets", None, &|_, _| Err("external file forbidden".into())).unwrap();
+        assert_eq!(parsed.skins.len(), 1);
+        let rings: Vec<_> = parsed.roots[0].children.iter().map(|n| (n.name.clone().unwrap(), n.transform)).collect();
+        let expected: Vec<_> = (0..12).map(|i| (format!("Ring{i}"), Transform::IDENTITY)).collect();
+        assert_eq!(rings, expected);
+    }
+
+    pub(crate) fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
         let indices: [u16; 3] = [0, 1, 2];
         let mut bin = Vec::new();
@@ -4315,7 +4549,7 @@ mod tests {
         assert_eq!(parsed.roots[0].primitives[1].base_color_image_idx, Some(0));
     }
 
-    fn build_skinned_animated_glb(oob_joint: bool, interp: &str) -> Vec<u8> {
+    pub(crate) fn build_skinned_animated_glb(oob_joint: bool, interp: &str) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let joints: [[u8; 4]; 3] = if oob_joint {
             [[0, 0, 0, 0], [5, 0, 0, 0], [0, 0, 0, 0]]
@@ -4829,7 +5063,7 @@ mod tests {
         let key = AssetCacheKey { mod_id: owner.into(), asset_path: path.into(), legacy_profile: false };
         cache.admit(key, bytes, |k| CachedGltfEntry {
             key: k.clone(), roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(),
-            animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0,
+            animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0, bounds: None,
         }).map(|_| ())
     }
 

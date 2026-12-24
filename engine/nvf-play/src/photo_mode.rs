@@ -714,6 +714,12 @@ pub struct PhotoMode {
     folder_aid: Option<PathBuf>,
 }
 
+/// Photo mode open, alone or in co-op, for other modules' tests.
+#[cfg(test)]
+pub(crate) fn open_for_test(coop: bool) -> PhotoMode {
+    PhotoMode { on: true, coop, ..Default::default() }
+}
+
 impl PhotoMode {
     /// Alone, photo mode holds the world as a menu does.
     pub fn holds_world(&self) -> bool {
@@ -1021,7 +1027,7 @@ impl Sample {
 /// The test aid's replay clock and samples (`path=clock=`, `path=samples=`), and what the
 /// replays did: the camera at those seconds and its largest distance from the path.
 #[derive(Resource, Default)]
-struct PathAid {
+pub(crate) struct PathAid {
     clock: Option<f64>,
     samples: Vec<f64>,
     /// `path=poke=<s>`: the second of the next replay at which the hands act (`place`).
@@ -1570,7 +1576,7 @@ fn trigger(pads: &crate::pad::ActionPads, b: GamepadButton) -> f32 {
 
 /// Move the camera and put the view there; after `place_camera`, so it wins.
 #[allow(clippy::too_many_arguments)]
-fn place(
+pub(crate) fn place(
     real: Res<Time<Real>>,
     keys: Res<ButtonInput<KeyCode>>,
     (motion, scroll): (Res<AccumulatedMouseMotion>, Res<AccumulatedMouseScroll>),

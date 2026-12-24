@@ -1120,6 +1120,7 @@ impl NavGraph {
             }
         }
         let points = self.shortcut(space, start_tri, bent, corridor, p);
+        let points = self.around_bodies(space, points, p);
         let (points, stops) = self.door_stops(space, &leg.corridor[piece.first..], points, p);
         let base = leg.points.len();
         leg.stops.extend(stops.into_iter().map(|s| DoorStop { door: s.door, point: s.point + base }));
@@ -1350,7 +1351,7 @@ impl NavGraph {
         while i + 1 < pts.len() {
             let mut next = (i + 1, NONE);
             for j in ((i + 2)..pts.len().min(i + 33)).rev() {
-                if cuts_into_avoided(&pts[i..=j], p) {
+                if cuts_into_avoided(&pts[i..=j], p) || self.body_between(space, pts[i], pts[j], p.radius).is_some() {
                     continue;
                 }
                 let (a, b) = (pts[i], pts[j]);
