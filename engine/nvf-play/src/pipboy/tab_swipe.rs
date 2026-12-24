@@ -177,11 +177,7 @@ fn dispatch(mut state:ResMut<Swipe>,options:Res<Options>,pip:Res<PipBoy>,screen:
             }
         }
     }
-    let (page,tab)=match request.input {
-        PipBoyInput::Page(page)=>(page,if page==pip.page {pip.tab()}else{pip.tabs[page.index()]}),
-        PipBoyInput::Tab(tab)=>(pip.page,tab.min(4)),
-        PipBoyInput::StepTab(step)=>(pip.page,(pip.tab() as i32+step).rem_euclid(5) as usize),
-    };
+    let (page,tab)=pip.target(request.input);
     state.restore=Some((page,tab));
     out.write(request.input);
 }

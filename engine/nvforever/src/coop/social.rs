@@ -624,7 +624,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     let me = link.id();
     let host = link.is_host();
-    let names = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
+    let names: std::collections::HashMap<u8, String> = coop.peers.iter().map(|(&id, p)| (id, label(id, &p.name))).chain(me.map(|id| (id, coop.name.clone()))).collect();
     let on = me.is_some();
     let radio_sync = on && link.radio_sync();
     if tables.radio_sync != radio_sync {
@@ -645,6 +645,16 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.terminals = terminals;
     }
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
+        // Chat queued before the roster refresh still addresses the previous occupants.
+        if tables.names != names {
+            let tables = &mut *tables;
+            let previous = &tables.names;
+            tables.actions_out.retain(|&(table, g, _)| {
+                g != game::CHAT || table == game::EVERYONE || u8::try_from(table).is_ok_and(|id| {
+                    previous.get(&id).is_some_and(|old| names.get(&id) == Some(old))
+                })
+            });
+        }
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
@@ -653,6 +663,18 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.actors = actors;
     }
     let spots: std::collections::HashMap<u8, (u32, [f32; 3])> = if host { coop.peers.iter().filter_map(|(&id, p)| p.newest().map(|s| (id, (super::space_of(s.place), s.feet)))).collect() } else { Default::default() };
+    // A player behind a loading screen, or whose link is lost, hears nothing where it was last seen.
+    let chat_spots: std::collections::HashMap<u8, (u32, [f32; 3])> = if host && chat {
+        spots.iter().filter_map(|(&id, &spot)| {
+            let peer = coop.peers.get(&id)?;
+            (!peer.lost && !peer.newest()?.loading()).then_some((id, spot))
+        }).collect()
+    } else {
+        Default::default()
+    };
+    if tables.chat_spots != chat_spots {
+        tables.chat_spots = chat_spots;
+    }
     if tables.spots != spots {
         tables.spots = spots;
     }

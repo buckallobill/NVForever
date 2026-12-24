@@ -1335,6 +1335,18 @@ rules, tested), `data/read.rs` (records). Sources: `menus\main\map_menu.xml` (pl
 fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
 `NVF_PLAY_TEST_SHOTS` runs; px below are those screenshots' pixels, about 0.62 to a unit.
 
+**Social (co-op only, NVForever's own) [design, #6648].** When a co-op session has negotiated
+chat, DATA shows Local Map, World Map, Quests, Social, Misc and Radio (`Page::order`). Social
+uses number 5 (`data::SOCIAL`) so the original tabs keep their numbers. Both tab bars use
+this order, with `_CurrentTab` giving the position in the file's bar. Social itself is drawn
+by hand. The device's knob stays at Quests. Losing chat or leaving the session returns a
+selected Social tab to Quests.
+
+The left list shows the other players. Click Chat or press Y (unless rebound) to open a public line.
+The right pane shows the newest lines that fit, oldest first, with the open line below them. Enter
+sends and Escape closes the line while leaving the Pip-Boy open. Use `NVF_PLAY_TEST_PIPBOY`
+with `page=data` and `tab=5` in a negotiated session.
+
 - **Heading** [documented: map_menu.xml]: the title 70 in after a line of 50; a line from
   180, 470 long; the place right-aligned at 630 and the date and time at 845, both 20 down
   in font 2; lines fading down at 650 and at the end, a line from 660 to the end.

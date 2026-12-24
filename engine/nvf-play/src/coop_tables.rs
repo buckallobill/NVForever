@@ -117,6 +117,8 @@ pub struct Tables {
     /// A guest: the host runs what a terminal's item does in its world when told of the choice
     /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
     pub terminals: bool,
+    /// The host: chat positions for peers that are connected and out of loading screens.
+    pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.
