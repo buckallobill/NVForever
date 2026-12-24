@@ -4,7 +4,7 @@ The collision objects' velocities, layers and surface and mass properties, conta
 ground under an actor, phantoms, materials, grabbing, collision on and off, the local
 gravity, pushes, script-forced travel, moves to a node, the reticle and after a fade,
 PlaceAtCell, rotations, turning, and the reticle's node and position, in
-`crates/fnv-game/src/nvse_jip13.rs`. Sources: the GECK wiki export, each function's page
+`crates/fnv-extender/src/nvse_jip13.rs`. Sources: the GECK wiki export, each function's page
 [documented: the page named]. The probe set `jip13` (`tools/capture/jip_probes.py`, lab
 `L5.ext.jip13`) asks the original what the [hypothesis] values below leave open.
 

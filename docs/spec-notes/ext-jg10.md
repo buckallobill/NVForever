@@ -1,7 +1,7 @@
 # JohnnyGuitar NVSE, batch 10 (2026-11-09, #1007)
 
 The last 26 JohnnyGuitar functions the census lists once batch 9 (#1930) and the NIF and
-camera slice (#1928) are counted, in `crates/fnv-game/src/nvse_jg10.rs`. Sources: the
+camera slice (#1928) are counted, in `crates/fnv-extender/src/nvse_jg10.rs`. Sources: the
 GECK wiki export [documented: the page named, in our own words], the ESM records, and
 NVForever's own systems where a page leaves a value open [hypothesis, with the reason].
 Probe set `jg10` (`tools/capture/jip_probes.py`, lab scenario `L5.ext.jg10`) was run in the

@@ -39,7 +39,7 @@ fn authored_save(path: &Path) -> Vec<u8> {
     let forms = Box::leak(Box::new(fnv_sim::FormStore::build(&lo, &schema)));
     let refs = Box::leak(Box::new(fnv_sim::RefTable::build(&lo, &schema)));
     let data = Box::leak(Box::new(fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, refs)));
-    let game = fnv_game::Game::new(data, fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()), fnv_game::GameConfig::default());
+    let game = fnv_extender::new_game(data, fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()), fnv_game::GameConfig::default());
     let body = nvf_play::save::SaveBody::new(game.snapshot(), nvf_play::save::EngineSnapshot::new());
     let mut header = fnv_save::SaveHeader::new(fnv_save::SaveKind::Auto);
     header.player_name = "Authored living recovery sentinel".into();

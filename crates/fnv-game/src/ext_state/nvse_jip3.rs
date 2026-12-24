@@ -40,7 +40,7 @@ pub struct Jip3State {
 
 impl Game<'_> {
     /// The player used door `door`: kept when it stands outside (GetPCLastExteriorDoor).
-    pub(crate) fn note_player_door(&mut self, door: FormId) {
+    pub fn note_player_door(&mut self, door: FormId) {
         let outside = self.cell_of(door).is_some_and(|c| self.world.placed.world_of(c).is_some());
         if outside {
             self.gaps.jip3.last_exterior_door = Some(door);

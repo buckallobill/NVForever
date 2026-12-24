@@ -122,7 +122,7 @@ fn a_drop_becomes_a_spawn_and_a_take_a_despawn() {
 
 #[test]
 fn a_shots_reference_is_neither_drawn_nor_collided() {
-    // A shot's reference for scripts (`fnv_game::nvse_proj`, #2186): its flying model is
+    // A shot's reference for scripts (`fnv_extender::nvse_proj`, #2186): its flying model is
     // `shot_fx`'s, so the reference itself is not a dropped item; one put back from a save
     // keeps the mark.
     let ix = index();

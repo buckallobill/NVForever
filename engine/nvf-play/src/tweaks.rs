@@ -12,6 +12,7 @@
 //! made after the settings are read, and again for a loaded save); the engine's own
 //! modules read the rest from the resource.
 
+use fnv_extender::traits::*;
 use crate::script::ScriptState;
 use crate::settings::{add_choice_list, add_setting, choice_index, choice_of, choice_part, ChoiceList, Setting, Slider};
 use bevy::prelude::*;

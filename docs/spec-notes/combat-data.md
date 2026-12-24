@@ -144,6 +144,36 @@ angles are degrees unless a name says otherwise.
   - gore position and rotation, limb replacement scale.
 - In the masters [observed]: 58 records, most with 6 parts. Head damage multipliers:
   2 (24 parts), 1 (17), 1.5 (5), 0.5 (3), 3 (1).
+- **V.A.T.S. offers one choice per limb condition, not per part** (#9449) [observed: capture
+  `o50e_vats_parts_9449`, save nvfgsout, 9mm pistol, 2026-12-23; the creature seen from the
+  front, the side and, for the giant radscorpion, behind and at 45 degrees]. The menu's
+  tiles hold every part of the record, but the parts that damage the same actor value get
+  one box on the screen, one name and one chance (the parts described in our own words):
+
+  | Creature (BPTD) | Parts in the record | Boxes drawn |
+  |---|---|---|
+  | Radscorpion, giant and bark too (RadScorpionBodyPart) | 12 | 6: body, stinger, each claw, the legs of each side |
+  | Mole rat (MoleRat) | 6 | 4: torso, head, the legs of each side |
+  | Gecko (NVGecko) | 6 | 6: torso, head, each of the four legs |
+  | Cazador (NVCazadorBodyPartData) | 14 | 7: torso, head, antennae, the wings of each side, the legs of each side |
+  | Giant mantis (NVMantis) | 10 | 7: torso, head, antennae, each arm, the legs of each side |
+  | Mister Gutsy (MRGutsyBodyPartData) | 9 | 5: body, eyes, inhibitor, arms, thruster |
+
+  - The part type is not the key: a radscorpion's legs of the left side have the types Left
+    Leg 1 to 3 and Left Arm 2, a Gutsy's eyes Head 1, Left Arm 1 and Right Arm 1. Nor is the
+    VATS target node, which each part has for itself.
+  - The parts of one box share the actor value and the name. In all 49 body part records of
+    FalloutNV.esm the two make the same groups [observed: `fnvtool esm decode`], so the
+    capture cannot tell which of them the original reads. The box carries that limb's
+    condition bar, so group by the actor value [hypothesis].
+  - The chance is the group's: the four legs of a side read the same (6 %, 20 %, 73 %, 78 %
+    by the view; once 48 % beside 49 %, read some frames apart). How the group's one
+    chance comes from its parts was not measured.
+  - Picking the box lights every part of the group (the cazador's legs of the right side,
+    `.cazador_90`; the Gutsy's three eyes, `.gutsy_180`).
+  - Not observed: which leg the shot is aimed at (observer check
+    9449-which-leg-a-vats-shot-is-aimed-at). NVForever groups by the actor value and aims at the
+    nearest in sight [design: docs/design/vats-mode.md §17.5].
 
 ### 1.6 ENCH, SPEL
 

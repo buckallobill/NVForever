@@ -14,6 +14,7 @@
 //!   and the player's teammates
 //!   come along (`fnv_game::Game::bring_teammates`).
 
+use fnv_extender::traits::*;
 use super::{read, DataState};
 use crate::hitvol::HitVolumes;
 use crate::loading::TravelRequest;
@@ -290,12 +291,12 @@ fn setting_str(sim: &SimState, name: &str) -> Option<String> {
 /// flagged Can Travel To, or made a target by ShowMap or ShowAllMapMarkers.
 fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker) -> bool {
     if super::is_codemod_marker(m.form) {
-        return st.discovered.contains(&m.form) && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0);
+        return st.discovered.contains(&m.form) && (m.flags & fnv_extender::nvse_lu2::MARKER_TRAVEL != 0);
     }
     if let Some(rt) = script.and_then(|s| s.rt.as_ref()) {
         let id = FormId(m.form);
         if rt.game.marker_flags(id).is_some() {
-            if rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL) == Some(false) {
+            if rt.game.marker_flag_override(id, fnv_extender::nvse_lu2::MARKER_TRAVEL) == Some(false) {
                 return false;
             }
             return st.discovered.contains(&m.form) || rt.game.marker_travel(id);
@@ -661,7 +662,7 @@ pub fn depart(
             (p.cell, p.pos, p.rot) = (cell, t.travel.feet, [0.0, 0.0, t.rot[2]]);
         }
         g.player_entered(cell);
-        // GetPCFastTravelled (`fnv_game::nvse_jip12`).
+        // GetPCFastTravelled (`fnv_extender::nvse_jip12`).
         g.note_fast_travel();
         let brought = g.bring_teammates(from);
         info!("fast travel: under way to {}; {} teammate(s) or follower(s) come along", FormId(t.to), brought.len());

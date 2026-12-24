@@ -1275,7 +1275,22 @@ pub fn parse_switch(v: &str) -> Option<bool> {
 
 /// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]`.
 fn with_switches(text: &str, states: &[(&str, String)]) -> String {
-    states.iter().fold(text.to_string(), |t, (key, v)| ini_set(&t, SECTION, key, v))
+    let text = states.iter().fold(text.to_string(), |t, (key, v)| ini_set(&t, SECTION, key, v));
+    // Every row is written as it is now, so the two freed rows' own values count from here on.
+    if states.iter().any(|(key, _)| *key == crate::settings_layout::GLOBAL_TOGGLE_KEY) {
+        return ini_set(&text, SECTION, crate::settings_layout::FREED_MARK, "1");
+    }
+    text
+}
+
+/// An INI migration ([`add_ini_migration`]): an INI saved with the Global Toggle off while that
+/// switched Advanced Recoil and Weapon Inertia off too reads as both off
+/// (`settings_layout::freed_rows_off`; the launcher's `stored_rows` alike) [design, #9744].
+pub fn with_freed_rows(text: &str) -> String {
+    if !crate::settings_layout::freed_rows_off(|key| ini_get(text, SECTION, key)) {
+        return text.to_string();
+    }
+    crate::settings_layout::FREED_ROWS.iter().fold(text.to_string(), |t, key| ini_set(&t, SECTION, key, "0"))
 }
 
 /// The rows' states stored in `text`: (index in `list`, [`Setting::value`]); values that
@@ -1769,6 +1784,29 @@ mod tests {
         assert_eq!(stored(&text, &list, &[], &mut bad), [(1, 1.0), (2, 1.0)]);
         assert_eq!(bad, ["lamp=maybe"]);
         assert_eq!(parse_switch(" Off "), Some(false));
+    }
+
+    /// #9744: a Global Toggle saved off from before it left Advanced Recoil and Weapon Inertia
+    /// alone reads as both off; once the game has saved the rows, their own values count.
+    #[test]
+    fn a_global_toggle_saved_off_keeps_recoil_and_inertia_off_once() {
+        let rows = |t: &str| ["advanced-recoil", "weapon-inertia"].map(|k| ini_get(t, SECTION, k));
+        let off = [Some("0".to_string()), Some("0".to_string())];
+        let old = "[Settings]\nadvanced-movement=0\nadvanced-recoil=1\nweapon-inertia=1\n";
+        let read = with_freed_rows(old);
+        assert_eq!(rows(&read), off);
+        assert_eq!(with_freed_rows(&read), read, "the same when read again before a save");
+        // Weapon Inertia's older key, or no line at all.
+        assert_eq!(rows(&with_freed_rows("[Settings]\nadvanced-movement=off\nweapon-sway=1\n")), off);
+        // The toggle on or absent: as it is.
+        for ini in ["[Settings]\nadvanced-movement=1\nadvanced-recoil=1\n", "[Settings]\nadvanced-recoil=1\n", ""] {
+            assert_eq!(with_freed_rows(ini), ini);
+        }
+        // Saved by the game with recoil switched on again: it stays on.
+        let state = |k: &'static str, v: &str| (k, v.to_string());
+        let saved = with_switches(old, &[state("advanced-movement", "0"), state("advanced-recoil", "1"), state("weapon-inertia", "0")]);
+        assert_eq!(with_freed_rows(&saved), saved);
+        assert_eq!(rows(&saved), [Some("1".to_string()), Some("0".to_string())]);
     }
 
     #[test]

@@ -3179,7 +3179,8 @@ mod given_control_lock_tests {
     }
 
     #[test]
-    fn snapshot_restore_reconstructs_story_locked_and_reconciles_control_holds() {
+fn snapshot_restore_reconstructs_story_locked_and_reconciles_control_holds() {
+        use crate::traits::*;
         let f = fixture();
         let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
         assert!(g.set_stage(FormId(Q_B), 0));

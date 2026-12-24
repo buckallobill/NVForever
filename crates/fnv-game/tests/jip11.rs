@@ -3,6 +3,7 @@
 //! base faction ranks, the unarmed effect, the dead) and the engine channels (breath,
 //! falls, armour hits, the weapon condition penalty).
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -121,7 +122,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -431,7 +432,7 @@ fn actor_velocity_getters_prefer_phys_velocity_over_position_diff() {
 /// The engine's physics, lent for a script tick: the player's character velocity only.
 struct PlayerMoving;
 impl fnv_game::phys_ask::PhysAsk for PlayerMoving {
-    fn view(&self, _r: FormId) -> Option<fnv_game::nvse_jip13::PhysView> {
+    fn view(&self, _r: FormId) -> Option<fnv_extender::nvse_jip13::PhysView> {
         None
     }
     fn velocity(&self, r: FormId) -> Option<[f32; 3]> {

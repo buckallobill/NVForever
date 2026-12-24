@@ -28,7 +28,7 @@ use fnv_sim::FormId;
 
 /// The player's custom map marker: the worldspace (outdoors) or interior cell it is in,
 /// and the point in that space's game units (the game's own copy holds the same,
-/// `fnv_game::nvse_jg8`).
+/// `fnv_extender::nvse_jg8`).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CustomMarker {
     pub space: u32,

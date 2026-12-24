@@ -38,6 +38,24 @@ the bullet and note the ruling in the spec it links to.
   ordinary blow; (c) leave it, if the original is the same. Observer check 253 asks the
   original. Until you rule, nothing changes
   ([combat rules](spec-notes/combat-rules.md), "Knockback").
+- **How often should creatures and melee fighters strike (#9452, #6083)?** Measured in the
+  original against a player standing still [observed: campaign `creature_blows`,
+  2026-12-24]: a mole rat every 3.4 s, a gecko 2.6 s, a radscorpion 2.4 s, a super mutant
+  with a sledge 2.2 s, a deathclaw 1.6 s, with uneven pauses. Ours: 1.2, 0.7, 1.5, 1.2 and
+  1.5 s. Each blow does the same damage as in the original, so a mole rat hurts you 2.4
+  times and a gecko 2.6 times as fast. Options: (a) the original's pace per creature; (b) the
+  recovery after a run of blows in PR #7297, whose mutant struck every 2.2 to 2.4 s;
+  (c) leave it. Until you rule, nothing changes ([combat rules](spec-notes/combat-rules.md)
+  §10.2).
+- **Should hits on a foe already fighting you stop being sneak criticals for 10 s after it
+  last detected you (#9215)?** Your rule of 2026-10-25, "all unseen hits from a sneaking
+  player are criticals", stands and nothing about it changed: a foe that turns its back in
+  the middle of a fight takes a sneak critical, and the sneak word goes by detection. What
+  is new [design; player reports R-QQ6LZA5M, R-FA2WX82G]: for those 10 s
+  (`awareness::TARGET_HOLD`) a fighter still knows of its foe, turns back to where it last
+  knew it to be, and goes on firing at one in its plain view that it does not detect (a
+  Stealth Boy, the dark; #9213). What the original does with such a hit is observer check
+  9215-fighter-that-turns-its-back ([alert](design/alert.md) §2).
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with
@@ -329,9 +347,9 @@ the bullet and note the ruling in the spec it links to.
     and its tweak waits. (`engine/nvf-play/src/key_repeat.rs`, `shake.rs`)
 66. **A grenade indicator on the HUD (#1891).** NVForever had none; it now draws the
     menu files' own explosive indicator for every live grenade whose blast would reach
-    you, on the grenade or on the view's edge pointing at it, for everyone. Where the
-    original puts it is a guess (observer check 190). The Tweaks tab's Hide Grenade
-    Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
+    you, for everyone. It stays round the crosshair and turns to point at the grenade
+    (your word, 2026-12-22, #9664); how near a grenade must be is a guess (observer check
+    190). The Tweaks tab's Hide Grenade Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
 67. **An idle vanity camera (#1891).** After 120 s with no input (the master's
     `fVanityModeAutoDelay`), the camera goes to third person and slowly circles you (a
     turn in about 42 s, our number); any input ends it and the view stays third person,
@@ -378,6 +396,17 @@ the bullet and note the ruling in the spec it links to.
   ([pipboy.md §6](spec-notes/pipboy.md)).
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
+
+- **Honest Hearts' arrival in co-op ends itself after 30 s if Jed has not greeted
+  (#9673).** [design] A temporary stand-in, in co-op only: the game asks him to choose
+  again after 8 s, and at 30 s sets the stage his greeting sets, which gives the controls
+  back and skips his opening lines. Why he did not greet is not known; the log now names
+  what he does and what could hold him, and the guard goes when that is fixed. One hold is
+  our own rule: a story NPC's greeting waits until every player is near, with no limit,
+  also while a scene has the host's controls. Rule that such a wait ends after a while and
+  a guest far off or still loading misses the lines; rule the guard out and a stall needs
+  the console. ([shared progress §6](design/coop-shared-progress.md),
+  `crates/fnv-game/src/story_guards.rs`)
 
 - **Disarming a mine you put down yourself gives no XP, Mines Disarmed or challenge
   progress (#9239).** [hypothesis; player report R-PX6P2Z7Q] Placing a Bottlecap Mine,
@@ -1093,6 +1122,29 @@ the bullet and note the ruling in the spec it links to.
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
+- **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
+  showing of the list (#9700).** [design, #9700] A body or container whose OnActivate block
+  always reaches a bare `Activate` (Primm's residents) now gets its list. Chosen: looking
+  runs nothing; the first take of each showing runs the block as E would, without the menu;
+  later takes from the same list do not run it again. *Rule otherwise on:* (1) every take
+  runs it (as the extender's events do, #9036): a block that shows a message or counts would
+  do so per item; (2) showing the list runs it (the nearest to "E was pressed"): a quest
+  could then move on by looking at a body. (3) The rule is narrow: `Activate` on a condition
+  only still keeps its prompt, since that block may refuse the search; widening it would
+  show lists a script meant to keep shut ([quick-loot.md](design/quick-loot.md) §2).
+
+- **An actor whose direct way is cut walks any distance round (#9535).** [design, #9535] In
+  Tale of Two Wastelands a quest actor set out on 208,000 units for a place 10,800 away.
+  What cuts his direct way is a vertibird that comes and goes, 0x0A07FC3B [observed: fnvtool nav path, 2026-12-24]. Nothing refuses such a walk today;
+  the log now names what cuts the direct way. *Rule otherwise
+  on:* where an obstacle that comes and goes, or a closed door, cuts a direct way at most a
+  quarter as long, the actor goes up to it and waits there until it opens, then goes on. Its
+  effect on ordinary travel: none where nothing of that kind is on the direct way, so long
+  walks round mountains, rivers and walls stay; but an actor would then wait for ever at an
+  obstacle no script ever takes away, where today it arrives late. Not known: whether a
+  script takes this vertibird away while he would wait. Recommended: check that before
+  ruling. [navmesh](design/navmesh.md) §3.
+
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 
@@ -1241,6 +1293,24 @@ Not a gameplay decision, and not needed before phase M5. The script host (an aut
 route with no compiler) runs either Lua or GECK/xNVSE-style script compiled by
 NVForever's own compiler. Hooks for ESP scripts are a third option.
 [code-mods](design/code-mods.md) §12.1, §17 item 8.
+
+## Code mods: what moving NVForever's own content needs from you (2026-12-23)
+
+Asked under #6538 Part 2 (your ruling of 2026-12-22, #9668). Nothing below is built.
+
+- **How the first-party mod ships and starts (#6540, step 3).** Proposed: its files are
+  built into the game and written to the home's `codemods` folder at start, it is on
+  with its permissions accepted without the prompt, and the launcher and the Code Mods
+  page list it and turn it off like any mod. Rule otherwise (a folder in the release
+  archive, or the prompt shown once) and the step changes shape, not size.
+- **New API areas the other rows need** (AGENTS.md: a new capability domain needs your
+  word). A prompt with a second action beside the original one (campfire, #9732); the
+  cursor's position and models from the game's files as light visuals and hand props
+  (darts, pool, fillet, #9733); created references under a key that is the same on
+  every co-op machine, the player knocked out, an NPC seated on a given chair (arm
+  wrestling, drinking contest, #7405); where grass grows, the grass burn map and an
+  explosion event (grass fires, #9734); premade characters handed over as data
+  (#9735). Say which of these you want built and each gets its design first.
 
 ## Launcher: the mod list on the game's command line (2026-12-10)
 

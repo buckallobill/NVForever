@@ -14,7 +14,7 @@ pub struct LevList {
     pub entries: Vec<(u16, FormId, u16, Option<f32>)>,
 }
 
-pub(crate) fn item_list_flags(l: &fnv_sim::forms::LeveledList) -> u8 {
+pub fn item_list_flags(l: &fnv_sim::forms::LeveledList) -> u8 {
     u8::from(l.all_levels) | u8::from(l.each) << 1 | u8::from(l.use_all) << 2
 }
 
@@ -66,7 +66,7 @@ impl Game<'_> {
     /// Refresh source metadata without generating or replacing inventory contents.
     /// List edits update cold inventories; restoration reconstructs every placed
     /// source after saved additions/rolls are available, including generated ones.
-    pub(crate) fn refresh_actor_inventory_sources(&mut self, include_generated: bool) {
+    pub fn refresh_actor_inventory_sources(&mut self, include_generated: bool) {
         #[cfg(test)]
         {
             self.actor_source_walks += 1;
@@ -85,7 +85,7 @@ impl Game<'_> {
 
     /// Bring the placed actors' inventory sources up to date if an NPC or creature list
     /// changed since they were last worked out ([`Game::actor_sources_stale`]).
-    pub(crate) fn settle_actor_sources(&mut self) {
+    pub fn settle_actor_sources(&mut self) {
         if std::mem::take(&mut self.actor_sources_stale) {
             self.refresh_actor_inventory_sources(false);
         }

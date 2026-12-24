@@ -324,6 +324,12 @@ target taking the click. Anything else: the whole hand-built menu, a warning
 once per reason, the made rows unloaded, the safe zone given back, and the preparation tried
 again next frame. The Tab hint and the frame's fill never stand alone.
 
+One exception [design, #9606]: once a conversation's menu has been drawn whole, a script that
+hides its name, band, line or list (`visible` 0 or `alpha` 0, on the part or above it) keeps the
+tile menu, drawn as the script left it. The Dialogue History mod puts those parts away while its
+own list, in the same tree, is up [hypothesis: from a player's log]. A picture or a click region
+lost while nothing is hidden is still a broken file.
+
 ### 6.5a The order in a frame
 
 - At each transition of the conversation, inside the runtime's own work, when a line goes up,

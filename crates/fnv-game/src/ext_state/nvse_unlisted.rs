@@ -26,7 +26,7 @@ pub struct UnlistedState {
 }
 
 impl UnlistedState {
-    pub(crate) fn queue_anim_refresh(&mut self, actor: FormId) {
+    pub fn queue_anim_refresh(&mut self, actor: FormId) {
         let set = &mut self.anim_refreshes;
         if actor != FormId::PLAYER_REF && !set.contains(&actor) {
             let non_player = set.len().saturating_sub(usize::from(set.contains(&FormId::PLAYER_REF)));
@@ -39,11 +39,11 @@ impl UnlistedState {
         set.insert(actor);
     }
 
-    pub(crate) fn take_player_anim_refresh(&mut self) -> bool {
+    pub fn take_player_anim_refresh(&mut self) -> bool {
         self.anim_refreshes.remove(&FormId::PLAYER_REF)
     }
 
-    pub(crate) fn take_npc_anim_refreshes(&mut self) -> BTreeSet<FormId> {
+    pub fn take_npc_anim_refreshes(&mut self) -> BTreeSet<FormId> {
         let player = self.anim_refreshes.remove(&FormId::PLAYER_REF);
         let npcs = std::mem::take(&mut self.anim_refreshes);
         if player {
@@ -55,4 +55,4 @@ impl UnlistedState {
 
 /// Bound on queued non-player `RefreshAnimData` requests when no renderer drains them
 /// (mirrors `nvse_vheyes::QUEUE_LIMIT`) [design].
-pub(crate) const REFRESH_QUEUE_LIMIT: usize = 1024;
+pub const REFRESH_QUEUE_LIMIT: usize = 1024;

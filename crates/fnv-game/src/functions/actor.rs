@@ -487,7 +487,7 @@ fn add_modifier_untold(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result
 }
 
 /// Move the base by `d`, leaving the modifier and the damage alone.
-pub(crate) fn shift_base(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result<(), String> {
+pub fn shift_base(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result<(), String> {
     // God mode: the player's rads do not rise ([`god_spares`]): the world's radiation,
     // irradiated water, food and drink and a script's DamageActorValue all come here.
     if code == crate::aid::RAD_LEVEL && d > 0.0 && god_spares(g, actor, code) {
@@ -912,7 +912,7 @@ pub fn get_dead_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 
 /// The factions and ranks the records give an actor: its base's `SNAM` list, or its
 /// template's with the template flag "Factions" (docs/spec-notes/factions.md §2).
-pub(crate) fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
+pub fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
     base_of(g, r).and_then(|b| g.template_source(b, r, |d| d.template_factions)).map_or(&[], |(_, d)| &d.factions)
 }
 
@@ -1411,7 +1411,7 @@ fn resolve_factions_source(g: &Game, r: FormId) -> Option<FormId> {
 }
 
 /// SetBaseFactionRank or SetFactionRank changed a base: every kept faction list goes.
-pub(crate) fn forget_all_factions(g: &Game) {
+pub fn forget_all_factions(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.factions.write() {
             k.clear();
@@ -1480,7 +1480,7 @@ pub fn faction_relation(g: &Game, r: FormId, o: FormId) -> i64 {
 
 /// Factions, faction reactions or the player's faction enemies changed: the kept faction
 /// relations go ([`FactionKeep`]).
-pub(crate) fn forget_relations(g: &Game) {
+pub fn forget_relations(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.relations.write() {
             k.clear();

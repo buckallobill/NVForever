@@ -93,8 +93,20 @@ the saves folder (`Save 3.nvfsave`, extension kept), and each the name's length 
 characters as the second argument [design: the docs say "full" and "relative" file name
 and "its length" without the exact forms; observer check
 `docs/handoff/observer-checks/9155-delete-game-names.md`]. The `.bak` a quick or auto slot
-keeps is removed with the save and fires nothing of its own [design]. RenameGame /
-RenameGameName follow once saves can be renamed (#9049, PR #9152).
+keeps is removed with the save and fires nothing of its own [design].
+
+**RenameGame / RenameGameName and RenameNewGame / RenameNewGameName in NVForever**
+(#9155). A rename has two names: RenameGame and RenameGameName carry the old one,
+RenameNewGame and RenameNewGameName the new one, full and relative, each with its length
+[documented: NVSE Event Handling; the Events table below]. They fire when the pause menu's load
+page renames a save (#9049, save-load.md §6.1.2), once the file has its new name, in the
+order RenameGame, RenameGameName, RenameNewGame, RenameNewGameName, so the old path no
+longer exists when the handlers run [design: the docs give neither the order nor the
+moment; observer check 9155-delete-game-names]. The name forms and the length are
+DeleteGame's above [design]. A refused rename, a cancelled one and the same name entered
+again rename nothing and fire nothing; a change of case only is a rename; the `.bak` moves
+with the save and fires nothing of its own [design]. A save renamed in the launcher fires
+nothing: no scripts run there.
 
 RuntimeScriptError in NVForever (`fnv_game::xnvse_runtime_error`, #9156): every script
 error the engine raises is traced as a `ScriptError` through `Game::emit`, and that is

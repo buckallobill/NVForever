@@ -299,7 +299,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture, package_interval: Option<f64>) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval, ..GameConfig::default() });
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
     g.player_entered(Some(FormId(CELL)));
     g
@@ -1036,7 +1036,7 @@ fn navmesh_switches_are_kept_and_saved() {
     assert_eq!(g.nav_switches.by_id(), [(0xA553, false), (0xA555, true)].into());
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let back = Game::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+    let back = fnv_extender::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
     assert_eq!(back.nav_switches, g.nav_switches);
     // None switched: nothing written to the save.
     let fresh = game(&f, None);
@@ -1220,7 +1220,7 @@ fn package_change_script_calling_evaluate_package_does_not_recurse() {
         &[(G_FIRST, "GFirst", 1.0), (G_CHANGE, "GChange", 0.0), (G_BEGIN, "GBegin", 0.0)],
     );
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
 
     assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
@@ -1263,7 +1263,7 @@ fn on_package_change_block_calling_evaluate_package_does_not_recurse() {
         &[(G_FIRST, "GFirst", 1.0), (G_CHANGE, "GChange", 0.0)],
     );
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
 
     assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
@@ -1316,7 +1316,7 @@ fn package_change_script_switching_to_third_package_skips_superseded_begin() {
         ],
     );
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
 
     assert_eq!(g.evaluate_package(actor), Some(FormId(P_FIRST)));
@@ -1365,7 +1365,7 @@ fn a_timed_package_kept_for_want_of_another_does_not_change_but_one_chosen_again
             ],
         );
         let world = World::new(&f.forms, &f.refs, SimConfig::default());
-        let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+        let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
         let actor = FormId(ref_id);
 
         assert_eq!(g.evaluate_package(actor), Some(FormId(P_TIMED)));
@@ -1426,7 +1426,7 @@ fn reset_ai_on(g: &mut Game, actor: FormId) {
 fn reset_ai_restarts_a_finished_package_chosen_again_but_not_a_running_one() {
     let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
 
     assert_eq!(g.evaluate_package(actor), Some(FormId(P_RESTART_LIST)));
@@ -1455,7 +1455,7 @@ fn a_finished_script_package_added_again_in_a_co_op_conversation_restarts_once_i
     use fnv_script::vm::{ArgValue, Value};
     let (f, ref_id) = restart_plugin(&[]);
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
     let add = |g: &mut Game| {
         let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
@@ -1482,7 +1482,7 @@ fn a_finished_script_package_added_again_in_a_co_op_conversation_restarts_once_i
 fn an_invalidated_errand_chosen_again_begins_afresh_once() {
     let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
     let actor = FormId(ref_id);
     let package = FormId(P_RESTART_LIST);
 
@@ -1600,6 +1600,32 @@ fn a_talked_package_is_left_out_until_its_conditions_fail() {
     assert_eq!(g.extra[&actor].talked_package, None);
     set(&mut g, G_SWITCH, 1.0);
     assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+}
+
+/// #9605: the end of a conversation is a periodic choice for an actor that runs anything but a
+/// Dialogue package, so what its last line made valid starts at once; a Must Complete
+/// package still holds it.
+#[test]
+fn a_conversations_end_takes_up_the_package_its_last_line_made_valid() {
+    use fnv_game::dialogue::Conversation;
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let (a, e) = (id(REF_A), id(REF_E));
+    let talk = |actor| Some(Conversation { actor, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 1, then: None, ending: false });
+    g.frames(2);
+    assert_eq!(g.extra[&a].current_package, Some(id(P_DEFAULT)));
+    g.dialogue = talk(a);
+    // The line's end script, with no EvaluatePackage.
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.extra[&a].current_package, Some(id(P_DEFAULT)));
+    assert!(g.end_dialogue());
+    assert_eq!(g.extra[&a].current_package, Some(id(P_COND)));
+    // Must Complete, its conditions failing as the talk ends.
+    assert_eq!(g.update_package(e), Some(id(P_MUST)));
+    g.dialogue = talk(e);
+    set(&mut g, G_SWITCH, 0.0);
+    assert!(g.end_dialogue());
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)));
 }
 
 /// An unloaded actor flagged No Low Level Processing (`ACBS` bit 9) neither chooses a

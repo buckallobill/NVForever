@@ -26,6 +26,7 @@
 //! One log line per change (`appearance: …`; the smoke tests `agerace-sexchange-npc` and
 //! `sexchange-player-reset` read them).
 
+use fnv_extender::traits::*;
 use crate::actors::ActorWorld;
 use crate::limbs::ActorRig;
 use crate::world::WorldData;

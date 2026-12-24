@@ -3494,7 +3494,7 @@ mod switch_detour_tests {
         data.sigs.insert(ALT_DOOR, *b"REFR");
         let source = "Begin OnActivate\nAlternateDoorRef.Enable\nEnd";
         let compiled = {
-            let g = Game::new(&data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+            let g = fnv_extender::new_game(&data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
             fnv_script::compile::compile_runtime(source, &data.table, &GameEnv { g: &g })
         };
         assert!(compiled.errors().next().is_none(), "{:?}", compiled.diags);
@@ -4427,7 +4427,7 @@ mod say_info_completion_tests {
         data.topics.insert(TOPIC, vec![INFO]);
         let source = format!("DisablePlayerControls\nPrintC \"{END_MARKER}\"");
         let (unit, program) = {
-            let g = Game::new(&data, world(), Default::default());
+            let g = fnv_extender::new_game(&data, world(), Default::default());
             let compiled = fnv_script::compile::compile_runtime(&source, &data.table, &GameEnv { g: &g });
             assert!(compiled.errors().next().is_none(), "{:?}", compiled.diags);
             let decoded = fnv_script::decode(&compiled.bytes, &data.table);
@@ -4445,7 +4445,7 @@ mod say_info_completion_tests {
             responses: (1..=responses).map(|number| Response { number, text: "Test line.".into(), ..Default::default() }).collect(),
             ..Default::default()
         });
-        let mut g = Game::new(Box::leak(Box::new(data)), world(), Default::default());
+        let mut g = fnv_extender::new_game(Box::leak(Box::new(data)), world(), Default::default());
         let actor = FormId::PLAYER_REF;
         g.world.get(actor).unwrap();
         g.dialogue = Some(Conversation {
@@ -4731,7 +4731,7 @@ mod say_info_dialogue_tests {
         let mut data = GameData::build(&order, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
         data.infos.insert(OTHER, InfoDef { topic: Some(TOPIC), add_topics: vec![TARGET_TOPIC], response_chars: vec![12], ..Default::default() });
         data.infos.insert(WANTED, InfoDef { topic: Some(TARGET_TOPIC), response_chars: vec![12], ..Default::default() });
-        let mut g = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut g = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         g.dialogue_serial = SERIAL;
         g.dialogue = Some(Conversation {
             actor: SPEAKER, through: None, line: None, topic_list: true, lines: 1, then: None, ending: false,

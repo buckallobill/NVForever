@@ -24,7 +24,7 @@ pub(crate) mod bmdt {
 
 /// Decode `ArmorClass` from `ARMO` `BMDT/general_flags` [documented: SetArmorClass;
 /// `schemas/fnv/objects.json` ARMO BMDT]: Heavy overrides Medium; neither is Light.
-pub(crate) fn armor_class_from_flags(flags: u8) -> ArmorClass {
+pub fn armor_class_from_flags(flags: u8) -> ArmorClass {
     if flags & bmdt::HEAVY != 0 {
         ArmorClass::Heavy
     } else if flags & bmdt::MEDIUM != 0 {
@@ -36,13 +36,13 @@ pub(crate) fn armor_class_from_flags(flags: u8) -> ArmorClass {
 
 impl Game<'_> {
     /// Whether `f` (or its `TempCloneForm` source) is an `ARMO` record.
-    pub(crate) fn is_armo(&self, f: FormId) -> bool {
+    pub fn is_armo(&self, f: FormId) -> bool {
         self.data.sig(self.unclone(f)) == Some(*b"ARMO")
     }
 
     /// Current `ARMO` `BMDT/general_flags` byte for `armor` (session override first, then
     /// decoded record field, else reconstructed from `World::resolve_item`).
-    pub(crate) fn armo_general_flags(&self, armor: FormId) -> u8 {
+    pub fn armo_general_flags(&self, armor: FormId) -> u8 {
         if let Some(XVal::Num(x)) = crate::live_reads::record_value(self, armor, "BMDT", "general_flags") {
             return (x.max(0.0) as u32 & 0xFF) as u8;
         }
@@ -64,7 +64,7 @@ impl Game<'_> {
 
     /// Write `ARMO` `BMDT/general_flags` for this session and synchronize every derived
     /// store (`field_overrides`, `other.power_armor`, `playable_overrides`, `World`).
-    pub(crate) fn set_armo_general_flags(&mut self, armor: FormId, flags: u8) {
+    pub fn set_armo_general_flags(&mut self, armor: FormId, flags: u8) {
         self.field_overrides.insert((armor, "BMDT/general_flags".into()), XVal::Num(f64::from(flags)));
         let class = armor_class_from_flags(flags);
         let power_armor = flags & bmdt::POWER_ARMOR != 0;
@@ -79,7 +79,7 @@ impl Game<'_> {
     }
 
     /// Write `ARMO` `BMDT/biped_flags` (slot mask) for this session and synchronize `World`.
-    pub(crate) fn set_armo_slots(&mut self, armor: FormId, slots: u32) {
+    pub fn set_armo_slots(&mut self, armor: FormId, slots: u32) {
         self.field_overrides.insert((armor, "BMDT/biped_flags".into()), XVal::Num(f64::from(slots)));
         self.world.mutate_item_override(armor, |ov| {
             ov.slots = Some(slots);
@@ -87,7 +87,7 @@ impl Game<'_> {
     }
 
     /// Write `ARMO` class (`1` Light, `2` Medium, `3` Heavy) through `BMDT/general_flags`.
-    pub(crate) fn set_armo_class(&mut self, armor: FormId, class: u8) {
+    pub fn set_armo_class(&mut self, armor: FormId, class: u8) {
         let mut flags = self.armo_general_flags(armor) & !(bmdt::MEDIUM | bmdt::HEAVY);
         match class {
             2 => flags |= bmdt::MEDIUM,
@@ -100,7 +100,7 @@ impl Game<'_> {
     /// Write `SetIsPowerArmor` for `f`: updates `BMDT/general_flags` bit 5 on `ARMO` (so
     /// `GetEquipmentBipedMask`, `IsPowerArmor`, `World::equip_check`, `carried_weight`, and
     /// `wears_power_armor` all agree), or `other.power_armor` for non-`ARMO` forms.
-    pub(crate) fn set_armo_power_armor(&mut self, f: FormId, on: bool) {
+    pub fn set_armo_power_armor(&mut self, f: FormId, on: bool) {
         if self.is_armo(f) {
             let cur = self.armo_general_flags(f);
             let next = if on { cur | bmdt::POWER_ARMOR } else { cur & !bmdt::POWER_ARMOR };
@@ -112,7 +112,7 @@ impl Game<'_> {
 
     /// Write `SetIsPlayable` / `LNSetIsPlayable` for an item (`ARMO`, `WEAP`, `AMMO`): on
     /// `ARMO`, synchronizes `BMDT/general_flags` bit 6 (`Non-Playable`) and `World`.
-    pub(crate) fn set_item_playable(&mut self, f: FormId, playable: bool) {
+    pub fn set_item_playable(&mut self, f: FormId, playable: bool) {
         if self.is_armo(f) {
             let cur = self.armo_general_flags(f);
             let next = if playable { cur & !bmdt::NON_PLAYABLE } else { cur | bmdt::NON_PLAYABLE };
@@ -128,7 +128,7 @@ impl Game<'_> {
     /// Mirror a generic `nvse.rs` `field_overrides` write (`DNAM/dt`, `DNAM/dr`,
     /// `DATA/weight`, `DAT2/weight`, `DATA/`, `DATA/health`) into `World::item_overrides`
     /// so equip/outfitting/weight/rating consumers see the updated value immediately.
-    pub(crate) fn sync_item_field_override(&mut self, f: FormId, sub: &str, path: &str, v: &XVal) {
+    pub fn sync_item_field_override(&mut self, f: FormId, sub: &str, path: &str, v: &XVal) {
         let Ok(x) = v.num() else { return };
         if !x.is_finite() {
             return;
@@ -157,7 +157,7 @@ impl Game<'_> {
     /// Snapshot `source`'s current live `ARMO` traits/flags/slots/repair-list onto `clone`
     /// at `TempCloneForm` creation time so edits to `clone` and later edits to `source`
     /// stay isolated in both directions.
-    pub(crate) fn snapshot_armor_overrides(&mut self, source: FormId, clone: FormId) {
+    pub fn snapshot_armor_overrides(&mut self, source: FormId, clone: FormId) {
         if !self.is_armo(source) {
             return;
         }

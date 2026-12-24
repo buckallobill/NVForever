@@ -1,6 +1,7 @@
 //! WorldStreamingPlugin: load the cells around the camera and spawn their terrain and
 //! references; unload cells that fall out of range.
 
+use fnv_extender::traits::*;
 use crate::fade::CellFade;
 use crate::place_layers::{self, Layered, PlaceRoot, PlaceSlots, Slot};
 use crate::terrain::{prepare_terrain, TerrainCtx, TerrainMaterials, TerrainPrep};
@@ -2688,7 +2689,7 @@ pub struct CellImageSpaceState {
 
 /// SetCellImageSpace (`fnv_game::game::FormChanges::cell_image_spaces`), live
 /// `SetWorldspaceImagespace` (`WRLD INAM/`), and live `SetImageSpaceTrait`
-/// (`fnv_game::nvse_traits::TraitState`):
+/// (`fnv_extender::nvse_traits::TraitState`):
 /// - A cell's `SetCellImageSpace` assignment is bound when the cell loads (on travel,
 ///   cell entry, or when the script runtime with a loaded save's changes becomes ready):
 ///   the original shows a `SetCellImageSpace` change to the cell the player is already
@@ -3409,18 +3410,10 @@ pub fn spawn_model(
         }
         return false;
     };
-    // A door that opens in place (no XTEL) and has Open/Close sequences: posed from
-    // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static, except
-    // under the seamless doors' FadeAjar transition (`ajar_doors`, doors.rs
-    // `AjarLeaf`): then every load door with bounds is drawn as one piece under a
-    // holder (in the static path below) or at its rig root (when rigged for another
-    // reason), and swung outward as one piece while a crossing takes it, whatever
-    // sequences or rig its model holds [design, #8227; the owner, 2026-12-15]. No rig
-    // is spawned for the ajar swing. A container whose model has
-    // them (a locker, a safe) is drawn and timed the same way
-    // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
-    // out (`nvf_play::terminal`, #1532).
-    let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
+    // A door that opens in place, a container or terminal timed as one, or an activator
+    // with Open/Close or an idle (a radio, a jukebox): the rule script-drawn references
+    // are rigged by too (`nvf_play::script_draw::rig_role`, placed_rigs.rs).
+    let role = model.rig.as_ref().and_then(|rig| nvf_play::script_draw::rig_role(&base.sig, rig, p.teleport));
     // Every load door with bounds swings as one piece outward while a crossing
     // takes it (`AjarLeaf`, doors.rs) [design, #8227; the owner, 2026-12-15].
     // Bounds are the base record's OBND (`base.bounds`, the same source
@@ -3429,9 +3422,6 @@ pub fn spawn_model(
     // required: a model without one (the Goodsprings house doors) still gets the
     // crack.
     let ajar_leaf = ajar_doors && &base.sig == b"DOOR" && p.teleport && (base.bounds.is_some() || model.bounds.is_some());
-    // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
-    // looks follow its state (activators.rs).
-    let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
     // A sequence only scripts play (PlayGroup Forward, Left, …): its own node hierarchy
     // too, so a script can play it (object_anims.rs).
     let scripted = model.rig.as_ref().is_some_and(|rig| rig.has_script_groups());
@@ -3455,7 +3445,7 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || role.is_some() || scripted || jointed || wreck,
     };
     if let Some(rig) = model.rig.as_ref().filter(rigged) {
         // Animated (Idle sequence): its own node hierarchy per reference.
@@ -3492,11 +3482,10 @@ pub fn spawn_model(
                 commands.entity(*e).insert(crate::mesh_terrain_blend::BlendCensus { shape: index, ..census.clone() });
             }
         }
-        if door.is_some() {
-            commands.entity(root).insert(crate::doors::DoorRig::new(r, model.clone(), &path, nodes.clone(), p.open_by_default));
-            stats.refs_doors += 1;
-        } else if activator.is_some() {
-            commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
+        if let Some(role) = role {
+            let rigged = crate::placed_rigs::Rigged { role, reference: r, base: base.form_id, model: model.clone(), path: &path, nodes: nodes.clone(), open_by_default: p.open_by_default };
+            crate::placed_rigs::attach(commands, root, rigged);
+            stats.refs_doors += usize::from(role == nvf_play::script_draw::RigRole::Door);
         }
         if ajar_leaf {
             // A load door rigged for another reason (an idle, script groups): its
@@ -4038,7 +4027,7 @@ fn base_type_name(b: Option<&BaseObject>) -> String {
     b.map_or("none".into(), |b| String::from_utf8_lossy(&b.sig).into_owned())
 }
 
-/// The base forms SetInternalMarker changed (`fnv_game::nvse_jip12`): drawn (false) or
+/// The base forms SetInternalMarker changed (`fnv_extender::nvse_jip12`): drawn (false) or
 /// not (true), for the references drawn from then on. Kept here, filled by
 /// [`script_markers`], because every drawing path reads [`spawn_model`]'s marker test.
 static SCRIPT_MARKERS: std::sync::RwLock<std::collections::BTreeMap<u32, bool>> = std::sync::RwLock::new(std::collections::BTreeMap::new());

@@ -52,7 +52,7 @@ impl Game<'_> {
 
     /// Clear a script override bit on `r` (used when `ShowMap` re-enables travel after a
     /// prior `SetMapMarkerTravel 0`).
-    pub(crate) fn clear_marker_flag_override(&mut self, r: FormId, bit: u8) {
+    pub fn clear_marker_flag_override(&mut self, r: FormId, bit: u8) {
         if let Some(mask) = self.other.lutana.lu2.marker_flag_overrides.get_mut(&r) {
             *mask &= !bit;
             if *mask == 0 {

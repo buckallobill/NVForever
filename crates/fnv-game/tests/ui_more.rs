@@ -65,7 +65,7 @@ fn files() -> MemSource {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     let src = files();
     g.ui_tree.load_menu(&src, "menus\\test.xml").unwrap();
     g.ui_tree.load_menu(&src, "menus\\hud.xml").unwrap();
@@ -1193,9 +1193,9 @@ fn compiled_projection_source_command_reaches_typed_state_without_writing_ui_tra
 #[test]
 fn projection_source_route_ignores_missing_reference_and_real_tree_reset_clears_requests() {
     let f=fixture();let mut g=game(&f);let args=[s("TestMenu/Box"),s("screen"),x(0.),x(0.),x(80.),x(40.)];
-    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap(),Ok(x(0.)));
+    assert_eq!(fnv_extender::nvse::call(&mut g,&Default::default(),"projectuitile",None,&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
-    assert_eq!(fnv_game::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap(),Ok(x(0.)));
+    assert_eq!(fnv_extender::nvse::call(&mut g,&Default::default(),"projectuitile",Some(FormId(REFERENCE)),&args).unwrap(),Ok(x(0.)));
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),1);
     fnv_game::ui_more::tree_rebuilt(&mut g);assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(),0);
 }
@@ -1289,7 +1289,7 @@ fn corrected_projection_catalogue_metadata_drives_the_real_source_vm() {
         assert_eq!((viewport.x, viewport.y, viewport.width, viewport.height), (-7., 11., 80, 40));
     }
     let old_stub_shape = [x(1.), x(2.), x(3.), x(4.), x(5.), x(6.)];
-    assert!(fnv_game::nvse::call(&mut g, &context, "projectuitile", Some(FormId(REFERENCE)), &old_stub_shape).unwrap().is_err());
+    assert!(fnv_extender::nvse::call(&mut g, &context, "projectuitile", Some(FormId(REFERENCE)), &old_stub_shape).unwrap().is_err());
     assert_eq!(g.ui_extra.projections.source_requests(&g.ui_tree).count(), 1);
     let withdrawn = g.run_query("float returned\nBegin Function { }\nlet returned := ProjectUITile \"missing\" \"screen\" 0 0 1 1\nSetFunctionValue returned\nEnd\n", context).unwrap();
     assert_eq!(withdrawn, x(0.));

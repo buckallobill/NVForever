@@ -436,7 +436,7 @@ impl<'w> AddedNames<'w> {
 }
 
 /// The Script Runner's script function.
-pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
+pub fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
     match name {
         "registersrscript" => {
             let path = match args.first() {

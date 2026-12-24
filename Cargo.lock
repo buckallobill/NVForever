@@ -1413,6 +1413,7 @@ name = "fnv-ai"
 version = "0.10.1"
 dependencies = [
  "fnv-esm",
+ "fnv-extender",
  "fnv-game",
  "fnv-nav",
  "fnv-script",
@@ -1444,6 +1445,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "fnv-esm",
+ "fnv-extender",
  "fnv-game",
  "fnv-install",
  "fnv-save",
@@ -1525,6 +1527,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv-extender"
+version = "0.10.1"
+dependencies = [
+ "fnv-esm",
+ "fnv-game",
+ "fnv-install",
+ "fnv-nav",
+ "fnv-script",
+ "fnv-sim",
+ "fnv-ui",
+ "fnv-util",
+ "fnv-vfs",
+ "fnv-world",
+ "jiff",
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "fnv-font"
 version = "0.10.1"
 dependencies = [
@@ -1537,6 +1561,7 @@ name = "fnv-game"
 version = "0.10.1"
 dependencies = [
  "fnv-esm",
+ "fnv-extender",
  "fnv-install",
  "fnv-nav",
  "fnv-save",
@@ -1759,6 +1784,7 @@ dependencies = [
  "fnv-combat",
  "fnv-dds",
  "fnv-esm",
+ "fnv-extender",
  "fnv-game",
  "fnv-inflate",
  "fnv-install",

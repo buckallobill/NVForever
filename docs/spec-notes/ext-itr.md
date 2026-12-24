@@ -2,7 +2,7 @@
 
 ITR's (itr-nvse's) script functions as NVForever builds them: the pure ones in the
 script VM (`crates/fnv-script/src/vm/itr.rs`), the ones on the game in
-`crates/fnv-game/src/nvse_itr1.rs` (batch 1) and `nvse_itr2.rs` (batch 2). Sources: the
+`crates/fnv-extender/src/nvse_itr1.rs` (batch 1) and `nvse_itr2.rs` (batch 2). Sources: the
 GECK wiki export [documented: the page named], then the probe set `itr`
 (`tools/capture/jip_probes.py`, run in the original with itr-nvse.dll installed, from the
 owner's save; lab `L5.ext.itr`, §13) [observed]: where a probe confirmed a page the row

@@ -492,13 +492,19 @@ pub fn show_trait_menu(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, Str
 }
 
 /// `merchant.ShowBarterMenu [discount]`: the barter menu with the calling actor as the
-/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). The
+/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). From the
+/// begin script of a line it opens when the line is over (`Game::open_held_barter`). The
 /// discount is clamped to its documented range, -100 to 100 [documented: GECK wiki
 /// ShowBarterMenu].
 pub fn show_barter_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let merchant = ctx.subject()?;
     let discount = a.num_or(0, 0.0).clamp(-100.0, 100.0) as i32;
-    g.barter_requests.push(crate::game::BarterRequest { merchant, discount, opened_in_game: true });
+    let request = crate::game::BarterRequest { merchant, discount, opened_in_game: true };
+    if g.line_beginning {
+        g.barter_after_line.push(request);
+        return none();
+    }
+    g.barter_requests.push(request);
     open(g, menus::BARTER)
 }
 
@@ -801,7 +807,7 @@ impl TextureSwaps {
     /// repeats the swap in place changes nothing, so `generation` stays: scripts that swap
     /// every frame (an ability's ScriptEffectUpdate, Securitrons On Alert's faces) do not
     /// make the engine redo its swaps each frame.
-    pub(crate) fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
+    pub fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
         let swaps = self.by_ref.entry(on).or_default();
         if swaps.iter().any(|(s, t)| *s == shape && *t == texture) {
             return;

@@ -75,7 +75,7 @@ pub const GLANCE_HOLD: f32 = 0.31;
 /// The setting's key (`crate::settings`).
 pub const SETTING_KEY: &str = "PipBoyGlance";
 
-/// The keys of the glance's two size rows (Gameplay › Game, `crate::settings`, #6621): the screen
+/// The keys of the glance's two size rows (NVF Features › Gameplay, `crate::settings`, #6621): the screen
 /// held on the arm in first person, and the flat screen drawn in the lower left in third person
 /// (`super::glance_flat`).
 pub const SIZE_FIRST_KEY: &str = "pipboy-glance-size-first-person";
@@ -709,7 +709,7 @@ pub fn masked_keys(bindings: &crate::bindings::Bindings) -> Vec<KeyCode> {
 /// game, while it is up; its own buttons on a controller; and the keys its pages do not see.
 pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bindings>, mut hold: ResMut<ControlHold>, mut keys: ResMut<crate::pad::LiveKeys>) {
     let up = pip.live && pip.open();
-    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up };
+    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up, ..*hold };
     if *hold != want {
         *hold = want;
     }

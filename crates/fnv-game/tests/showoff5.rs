@@ -3,6 +3,7 @@
 //! pause menu ask, live explosions, the shot switches, fast travel, AP costs and
 //! RemoveAllItemsShowOff's flags.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -139,7 +140,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -250,7 +251,7 @@ fn s(g: &mut Game, body: &str) -> String {
 
 #[test]
 fn calculated_item_value_includes_weapon_mods_and_live_barter_multipliers() {
-    use fnv_game::nvse_jip12::BarterView;
+    use fnv_extender::nvse_jip12::BarterView;
     use fnv_sim::inventory::Extra;
 
     let f = fixture();

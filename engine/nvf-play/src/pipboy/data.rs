@@ -75,6 +75,7 @@ pub fn place_name(d: &crate::PlayData, loc: Location, feet: [f32; 3]) -> String 
 pub mod travel;
 pub mod view;
 
+use fnv_extender::traits::*;
 use super::frame::{Align, Ctx, Hint, Kit, FADE, FILL, LINE, MAIN, THICK};
 use super::{Page, PageBody, PipBoy, PipBoyAid, PipBoyInput, PipBoyScreen};
 use crate::interface::{pipboy_amber as amber, at, u};
@@ -435,8 +436,12 @@ pub struct DataState {
     guest_listed: Vec<u32>,
     /// The notes' filter is on: only the active quest's notes (`sShowActiveNotes`).
     notes_of_active: bool,
-    /// The note whose page was last shown, so it is marked read once (GetNoteRead).
+    /// The note whose page was last shown.
     note_shown: Option<u32>,
+    /// The note shown was marked read since it came up, so that is done once (GetNoteRead).
+    note_marked: bool,
+    /// The note picked last while the notes are up: the filled square before it.
+    note_picked: Option<u32>,
     /// The Notes tab shows the challenges instead ("Challenges", R; `crate::challenges`).
     challenges: bool,
     /// The point shown at each map's middle (world: the picture's 0–1; local: game x, y)
@@ -1093,7 +1098,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         if let Some(touch)=input.touch_map.as_deref_mut() {touch.cancel();}
         st.was_open = false;
         st.popup = None;
-        st.note_shown = None;
+        st.leave_notes();
         st.travel_marker = None;
         st.bar_drag = None;
         // A press held while the page closes (another page, the Pip-Boy down) is let go with it:
@@ -1145,7 +1150,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         mark_read(st, &lists, game);
     } else {
         // Left the notes: the next note shown comes up again.
-        st.note_shown = None;
+        st.leave_notes();
     }
     if tab == LOCAL {
         advance_outline(st, game, images);
@@ -1285,6 +1290,11 @@ fn hold_input(st: &mut DataState, tab: usize, l: &Lists, input: &mut Input) {
 /// Note the order quests are listed in, the markers the player finds, and where the
 /// player was last outdoors.
 impl DataState {
+    /// The notes are no longer on the page: none is shown, marked or picked.
+    fn leave_notes(&mut self) {
+        (self.note_shown, self.note_marked, self.note_picked) = (None, false, None);
+    }
+
     #[cfg(test)]
     pub(crate) fn take_touch_test_actions(&mut self) -> Vec<Act> { std::mem::take(&mut self.acts) }
 
@@ -1507,6 +1517,22 @@ impl DataState {
         st.discovered = found;
     }
 
+    /// When each quest was first listed, for a save ([`QUEST_ORDER_SAVE_HOOK`]).
+    fn quest_order(&self) -> Vec<(u32, u64)> {
+        let mut v: Vec<(u32, u64)> = self.seen.iter().map(|(q, n)| (*q, *n)).collect();
+        v.sort_unstable_by_key(|(q, n)| (*n, *q));
+        v
+    }
+
+    /// A save's quest order in place of this run's; an empty one (a save from before #9600)
+    /// lists every quest as first seen together.
+    pub(crate) fn restore_quest_order(world: &mut bevy::prelude::World, order: Vec<(u32, u64)>) {
+        if let Some(mut st) = world.get_resource_mut::<DataState>() {
+            st.seen_count = order.iter().map(|(_, n)| *n).max().unwrap_or(0);
+            st.seen = order.into_iter().collect();
+        }
+    }
+
     /// The markers found since the last call, with their effective names (respecting
     /// `SetMapMarkerName` when the script runtime is present).
     pub fn take_newly_found(&mut self, game: Option<&fnv_game::Game>) -> Vec<(u32, String)> {
@@ -1589,10 +1615,10 @@ impl DataState {
                     return false;
                 }
                 let flags = game.and_then(|g| g.marker_flags(FormId(m.form))).unwrap_or(m.flags);
-                if flags & fnv_game::nvse_lu2::MARKER_VISIBLE != 0 {
+                if flags & fnv_extender::nvse_lu2::MARKER_VISIBLE != 0 {
                     return false;
                 }
-                !game.is_some_and(|g| g.map_marker_shown(FormId(m.form), flags & fnv_game::nvse_lu2::MARKER_HIDDEN != 0))
+                !game.is_some_and(|g| g.map_marker_shown(FormId(m.form), flags & fnv_extender::nvse_lu2::MARKER_HIDDEN != 0))
             })
             .map(|m| m.form)
             .collect()
@@ -1625,6 +1651,24 @@ pub const CUSTOM_MARKER_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook
     remap: Some(|v, r| match v.get("space").and_then(serde_json::Value::as_u64).and_then(|n| r.map(n as u32)) {
         Some(n) => v["space"] = serde_json::Value::from(n),
         None => *v = serde_json::Value::Null,
+    }),
+};
+
+/// The quest list's order in a save, under `quests_listed`: each quest and when it was first
+/// listed ([`DataState::seen`]'s count), the oldest first, so the list is the same after a
+/// load [observed: the original's is, captures `o50i_notes_quests_9600` and
+/// `o50d_notes_loaded_9600`, 2026-12-23, docs/spec-notes/pipboy.md §5.3; the form it is kept
+/// in is ours].
+pub const QUEST_ORDER_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
+    key: "quests_listed",
+    save: |w| serde_json::to_value(w.get_resource::<DataState>()?.quest_order()).ok(),
+    load: |w, v| DataState::restore_quest_order(w, serde_json::from_value(v.clone()).unwrap_or_default()),
+    // Quests by FormID: moved to the current load order, those of plugins no longer loaded
+    // dropped.
+    remap: Some(|v, r| {
+        let old: Vec<(u32, u64)> = serde_json::from_value(v.take()).unwrap_or_default();
+        let new: Vec<(u32, u64)> = old.into_iter().filter_map(|(q, n)| Some((r.map(q)?, n))).collect();
+        *v = serde_json::json!(new);
     }),
 };
 
@@ -1846,6 +1890,8 @@ fn opened(st: &mut DataState, game: &Game) {
 struct Lists {
     quests: Vec<QuestKey>,
     notes: Vec<read::Note>,
+    /// Those of the notes the player has read (`Game::note_read`): drawn grey in place.
+    notes_read: BTreeSet<u32>,
     /// The player has a note, whether or not the notes' filter keeps it (the notes' X
     /// hint, [`tab_buttons`]).
     has_notes: bool,
@@ -1938,7 +1984,8 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             });
         }
     }
-    out.notes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.cmp(&b.form)));
+    sort_notes(&mut out.notes, &g.player.note_order);
+    out.notes_read = out.notes.iter().map(|n| n.form).filter(|n| g.note_read(FormId(*n))).collect();
     if st.challenges {
         out.challenges = Some(crate::challenges::rows(g));
     }
@@ -1970,22 +2017,38 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
     out
 }
 
-/// The note whose page is shown is read, once each time it comes up (GetNoteRead,
+/// The notes' order: the newest first, by when the player got them (`order`, the newest
+/// last: `PlayerState::note_order`) [observed: captures `o50i_notes_quests_9600`,
+/// `o50d_notes_loaded_9600`, 2026-12-23, docs/spec-notes/pipboy.md §5.3]; the notes not in it,
+/// got at an unknown time (a save from before #9600, an imported one, a code mod's), after
+/// them by name [design].
+fn sort_notes(notes: &mut [read::Note], order: &[FormId]) {
+    let at: HashMap<u32, usize> = order.iter().enumerate().map(|(i, n)| (n.0, i)).collect();
+    notes.sort_by_cached_key(|n| (std::cmp::Reverse(at.get(&n.form).copied()), n.name.to_lowercase(), n.form));
+}
+
+/// The note whose page is shown is read once it is picked (a click or Enter, [`use_row`])
+/// or the keys or the controller move onto it; not by the pointer over its row, nor by the
+/// page coming up on it [observed: the pointer over a row shows the note's text and leaves the
+/// row bright, a click greys it, capture `o50i_notes_quests_9600`, 2026-12-23,
+/// docs/spec-notes/pipboy.md §5.3; hypothesis: the keys and the controller, which have no
+/// other way to pick a text note]. Marked once each time it comes up (GetNoteRead,
 /// `fnv_game::game::Game::mark_note_read`), so a script's SetNoteRead 0 holds while it stays.
 /// It comes up again after the player leaves the notes or closes the Pip-Boy; a frame
 /// with no scripts' game marks nothing and tries again on the next.
 fn mark_read(st: &mut DataState, l: &Lists, game: &mut Game) {
     let shown = l.notes.get(st.sel[NOTES]).map(|n| n.form);
-    if shown == st.note_shown {
+    if shown != st.note_shown {
+        (st.note_shown, st.note_marked) = (shown, false);
+    }
+    let Some(f) = shown else { return };
+    let picked = st.note_picked == shown || (st.boxed && !st.pointer_pick);
+    if st.note_marked || !picked {
         return;
     }
-    let Some(f) = shown else {
-        st.note_shown = None;
-        return;
-    };
     let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
     rt.game.mark_note_read(FormId(f));
-    st.note_shown = shown;
+    st.note_marked = true;
 }
 
 fn list_len(tab: usize, l: &Lists) -> usize {
@@ -2402,6 +2465,8 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             }
         }
         NOTES if l.challenges.is_none() => {
+            // Read, and marked by the filled square [observed: pipboy.md §5.3, #9600].
+            st.note_picked = l.notes.get(i).map(|n| n.form);
             // A Sound or Voice note plays from its start, or pauses and goes on when it
             // is the one playing (`crate::holotape`, holotapes.md §3).
             let Some(n) = l.notes.get(i).filter(|n| n.kind == 0 || n.kind == 3) else { return };
@@ -2797,7 +2862,7 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
             Body::List { rows, first: st.first[NOTES], boxed: st.boxed.then_some(st.sel[NOTES]), right }
         }
         NOTES => {
-            let rows = l.notes.iter().map(|n| Row { text: n.name.clone(), mark: Mark::None, done: false }).collect();
+            let rows = l.notes.iter().map(|n| Row { text: n.name.clone(), mark: if st.note_picked == Some(n.form) { Mark::Filled } else { Mark::None }, done: l.notes_read.contains(&n.form) }).collect();
             let right = match l.notes.get(st.sel[NOTES]) {
                 Some(n) if n.kind == 1 => Right::Text { text: n.text.clone().unwrap_or_default(), first: st.text_first },
                 Some(n) if n.kind == 2 => n.image.clone().map_or(Right::None, Right::Image),
@@ -2902,8 +2967,8 @@ fn x_key() -> String {
 ///   a station is received.
 /// - X: the maps' Place Marker with either device (with the keyboard and mouse the word
 ///   alone, a button to click [observed: the original, 2026-11-10]); Quests Show Location when a quest
-///   is listed; Misc, when the player has a note, the notes' filter (Active Notes while
-///   all show, All Notes while filtered) or, while the challenges show, Next Challenge.
+///   is listed; Misc, when the player has a note, the notes' filter (Show Active Quest Notes
+///   while all show, Show All Notes while filtered) or, while the challenges show, Next Challenge.
 /// - Y: Misc's challenges toggle, with either device [documented]; the file also names the
 ///   maps with a controller, but the original's controller screenshots show no Y hint on
 ///   either map [observed: issue #1897], so it is left out there.
@@ -3007,7 +3072,7 @@ fn objectives(game: &Game, q: u32) -> Vec<Row> {
         .into_iter()
         .filter_map(|(i, done)| {
             def.objectives.get(&i)?;
-            // SetObjectiveText's first (`fnv_game::nvse_jip10`).
+            // SetObjectiveText's first (`fnv_extender::nvse_jip10`).
             let text = g.expand_codes(&g.objective_text(FormId(q), i)?);
             (!text.trim().is_empty()).then(|| ObjectiveLine { index: i, text: text.trim().to_string(), done })
         })
@@ -3209,10 +3274,10 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref());
     let id = FormId(m.form);
     let flags = rt.and_then(|rt| rt.game.marker_flags(id)).unwrap_or(m.flags);
-    let hidden = flags & fnv_game::nvse_lu2::MARKER_HIDDEN != 0;
-    let visible_flag = flags & fnv_game::nvse_lu2::MARKER_VISIBLE != 0;
-    let script_visible = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_VISIBLE));
-    let script_travel = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL));
+    let hidden = flags & fnv_extender::nvse_lu2::MARKER_HIDDEN != 0;
+    let visible_flag = flags & fnv_extender::nvse_lu2::MARKER_VISIBLE != 0;
+    let script_visible = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_extender::nvse_lu2::MARKER_VISIBLE));
+    let script_travel = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_extender::nvse_lu2::MARKER_TRAVEL));
     let shown = rt.is_some_and(|rt| rt.game.map_marker_shown(id, hidden));
     let is_cm = is_codemod_marker(m.form);
     let enabled = is_cm || game.sim.as_ref().is_none_or(|s| s.present(m.form));
@@ -3225,7 +3290,7 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
         return None;
     }
     let travel = if is_cm {
-        discovered && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0)
+        discovered && (m.flags & fnv_extender::nvse_lu2::MARKER_TRAVEL != 0)
     } else if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
         if script_travel == Some(false) {
             false
@@ -4260,15 +4325,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
     let checks: Vec<_> = st.target_checks.iter().filter(|c| c.quest.0 == q && c.shown).copied().collect();
     let destroyed = rt.game.destroyed_refs();
     let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
-    // A door's place now: its interior (or `None`), its worldspace, where it stands.
-    let door_at = |d: FormId| {
-        let pos = sim.world.peek(d).map(|s| s.pos).or_else(|| refs.get(d).map(|p| p.pos))?;
-        let cell = refs.get(d)?.cell?;
-        Some(match refs.cell_world.get(&cell) {
-            Some(w) => (None, w.0, pos),
-            None => (Some(cell.0), 0, pos),
-        })
-    };
+    let door_at = |d: FormId| door_place(sim, &rt.game.data.object_bounds, d);
     for c in checks {
         let r = c.target;
         let at = c.at.or_else(|| match sim.world.peek(r) {
@@ -4310,6 +4367,18 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
         }
     }
     out
+}
+
+/// A door's place now for the maps' quest markers: its interior (or `None`), its worldspace
+/// (0 indoors) and where it is marked, as the compass marks it
+/// (`crate::compass::door_stand`, #9314).
+fn door_place(sim: &SimState, bounds: &HashMap<FormId, [i16; 6]>, d: FormId) -> Option<(Option<u32>, u32, [f32; 3])> {
+    let pos = crate::compass::door_stand(sim, Some(bounds), d)?;
+    let cell = sim.refs.get(d)?.cell?;
+    Some(match sim.refs.cell_world.get(&cell) {
+        Some(w) => (None, w.0, pos),
+        None => (Some(cell.0), 0, pos),
+    })
 }
 
 // ---- drawing ------------------------------------------------------------------------------
@@ -5165,6 +5234,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// #9314: the maps mark a door where it is drawn, as the compass does, and not at its
+    /// reference's origin.
+    #[test]
+    fn a_quest_marker_through_a_door_stands_on_the_door_drawn() {
+        let at = [1000.0, 4000.0, 64.0];
+        let sim = crate::compass::tests::sim_with_a_door(at, [0.0; 3], None, [1000.0, 4700.0, 64.0]);
+        // The model's middle is 800 units along its own +y.
+        let bounds: HashMap<_, _> = [(FormId(0x100), [-100, 780, 0, 100, 820, 250])].into_iter().collect();
+        let (interior, world, pos) = door_place(&sim, &bounds, FormId(0x10)).unwrap();
+        assert_eq!((interior, world), (None, 0x40));
+        assert!((0..3).all(|i| (pos[i] - [1000.0, 4800.0, 64.0][i]).abs() < 0.01), "{pos:?}");
+        // Indoors by its cell; without bounds at the reference.
+        assert_eq!(door_place(&sim, &HashMap::new(), FormId(0x11)), Some((Some(0x21), 0, [0.0; 3])));
+        assert_eq!(door_place(&sim, &HashMap::new(), FormId(0x10)), Some((None, 0x40, at)));
+        assert_eq!(door_place(&sim, &bounds, FormId(0x99)), None);
+    }
 
     #[test]
     fn outline_batches_match_sequential_rays_and_ordered_ground_fallback() {
@@ -6073,8 +6159,8 @@ mod tests {
             assert_eq!(shown(tab, &all), [hint("Place Marker", false)], "tab {tab}");
         }
         assert_eq!(shown(QUESTS, &all), [hint("Show Location X)", false)]);
-        assert_eq!(shown(NOTES, &all), [hint("Active Notes X)", false), hint("Challenges R)", false)]);
-        assert_eq!(shown(NOTES, &HintFacts { notes_of_active: true, ..all }), [hint("All Notes X)", false), hint("Challenges R)", false)]);
+        assert_eq!(shown(NOTES, &all), [hint("Show Active Quest Notes X)", false), hint("Challenges R)", false)]);
+        assert_eq!(shown(NOTES, &HintFacts { notes_of_active: true, ..all }), [hint("Show All Notes X)", false), hint("Challenges R)", false)]);
         assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..all }), [hint("Next Challenge X)", true), hint("Challenges R)", false)]);
         // An audio note's Play is the controller's only.
         assert_eq!(shown(NOTES, &HintFacts { audio: Some(false), ..all }), shown(NOTES, &all));
@@ -6117,9 +6203,9 @@ mod tests {
             vec![hint("Set Active A)", false), hint("Show Location X)", false)],
             vec![hint("Set Active A)", true), hint("Show Location X)", false)],
             vec![],
-            vec![hint("Active Notes X)", false), hint("Challenges Y)", false)],
-            vec![hint("Play A)", false), hint("Active Notes X)", false), hint("Challenges Y)", false)],
-            vec![hint("Stop A)", false), hint("All Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Show Active Quest Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Play A)", false), hint("Show Active Quest Notes X)", false), hint("Challenges Y)", false)],
+            vec![hint("Stop A)", false), hint("Show All Notes X)", false), hint("Challenges Y)", false)],
             vec![hint("Next Challenge X)", true), hint("Challenges Y)", false)],
             vec![hint("Challenges Y)", false)],
             vec![hint("Tune In A)", false)],
@@ -7409,6 +7495,81 @@ mod tests {
         assert_eq!(nodes, [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(0.0, 60.0)]);
         assert_eq!(lines.iter().map(|l| l.0).collect::<Vec<_>>(), [LineTo::Marker, LineTo::Quest]);
         assert!(lines.iter().all(|l| !l.1.is_empty()));
+    }
+
+    /// #9600: the notes newest first, by when they were got; the ones of an unknown time
+    /// (an old save's) after them by name.
+    #[test]
+    fn the_notes_are_listed_newest_first() {
+        let note = |form, name: &str| read::Note { form, name: name.into(), kind: 1, text: None, image: None, quest: None };
+        let mut notes = vec![note(1, "Beta"), note(2, "Alpha"), note(3, "Gamma"), note(4, "delta"), note(5, "Charlie")];
+        sort_notes(&mut notes, &[FormId(3), FormId(1), FormId(2)]);
+        assert_eq!(notes.iter().map(|n| n.form).collect::<Vec<_>>(), [2, 1, 3, 5, 4]);
+        sort_notes(&mut notes, &[]);
+        assert_eq!(notes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta", "Charlie", "delta", "Gamma"], "an old save's");
+    }
+
+    /// #9600: a note is read when it is picked or the keys move onto it, not when the page
+    /// comes up on it or the pointer is over it.
+    #[test]
+    fn a_note_is_read_when_picked_not_when_pointed_at() {
+        use bevy::ecs::system::SystemState;
+        let note = |form| read::Note { form, name: String::new(), kind: 1, text: None, image: None, quest: None };
+        let l = Lists { notes: vec![note(0x30), note(0x31), note(0x32)], ..default() };
+        let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let body = [b"HEDR".to_vec(), 12u16.to_le_bytes().to_vec(), hedr].concat();
+        let bytes = [b"TES4".to_vec(), (body.len() as u32).to_le_bytes().to_vec(), vec![0; 4], vec![0; 8], 15u16.to_le_bytes().to_vec(), vec![0; 2], body].concat();
+        let mut world = page_world(true, data_open(NOTES));
+        world.insert_resource(ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "Notes.esm".into()).unwrap()]));
+        let mut state = SystemState::<Game>::new(&mut world);
+        let mut game = state.get_mut(&mut world).unwrap();
+        let read = |game: &Game| -> Vec<u32> {
+            let g = &game.script.as_ref().unwrap().rt.as_ref().unwrap().game;
+            l.notes.iter().map(|n| n.form).filter(|n| g.note_read(FormId(*n))).collect()
+        };
+        let mut st = DataState::default();
+        mark_read(&mut st, &l, &mut game);
+        assert!(read(&game).is_empty(), "the page came up on it");
+        (st.sel[NOTES], st.boxed, st.pointer_pick) = (1, true, true);
+        mark_read(&mut st, &l, &mut game);
+        assert!(read(&game).is_empty(), "the pointer is over it");
+        use_row(&mut st, NOTES, 1, &l, &mut game);
+        mark_read(&mut st, &l, &mut game);
+        assert_eq!((read(&game), st.note_picked), (vec![0x31], Some(0x31)), "clicked");
+        // A script's SetNoteRead 0 holds while it stays shown.
+        game.script.as_mut().unwrap().rt.as_mut().unwrap().game.mark_note_unread(FormId(0x31));
+        mark_read(&mut st, &l, &mut game);
+        assert!(read(&game).is_empty());
+        step_rows(&mut st, NOTES, &[1], 3);
+        mark_read(&mut st, &l, &mut game);
+        assert_eq!(read(&game), [0x32], "moved onto by the keys");
+        st.leave_notes();
+        assert_eq!((st.note_shown, st.note_picked), (None, None));
+    }
+
+    /// #9600: the quests keep their order over a save and a load; a save without it lists
+    /// them as first seen together.
+    #[test]
+    fn the_save_keeps_the_quests_order() {
+        let mut w = World::new();
+        w.insert_resource(DataState { seen: [(0x10, 2), (0x20, 1), (0x0100_0030, 3)].into(), seen_count: 3, ..DataState::default() });
+        let v = (QUEST_ORDER_SAVE_HOOK.save)(&w).expect("saved");
+        w.insert_resource(DataState { seen: [(0x20, 9), (0x99, 8)].into(), seen_count: 9, ..DataState::default() });
+        (QUEST_ORDER_SAVE_HOOK.load)(&mut w, &v);
+        let st = w.resource::<DataState>();
+        assert_eq!((st.quest_order(), st.seen_count), (vec![(0x20, 1), (0x10, 2), (0x0100_0030, 3)], 3), "the save's, none of the run's");
+        // Another load order: a plugin moved takes its quest along, one gone drops it.
+        let entry = |name: &str| fnv_save::PluginEntry { name: name.into(), size: 0 };
+        let saved = [entry("FalloutNV.esm"), entry("Mod.esp")];
+        let remapped = |now: &[fnv_save::PluginEntry]| {
+            let mut v = v.clone();
+            QUEST_ORDER_SAVE_HOOK.remap.unwrap()(&mut v, &fnv_save::PluginRemap::new(&saved, now));
+            serde_json::from_value::<Vec<(u32, u64)>>(v).unwrap()
+        };
+        assert_eq!(remapped(&[entry("FalloutNV.esm"), entry("Other.esp"), entry("Mod.esp")]), [(0x20, 1), (0x10, 2), (0x0200_0030, 3)]);
+        assert_eq!(remapped(&[entry("FalloutNV.esm")]), [(0x20, 1), (0x10, 2)]);
+        DataState::restore_quest_order(&mut w, Vec::new());
+        assert!(w.resource::<DataState>().quest_order().is_empty());
     }
 
     #[test]

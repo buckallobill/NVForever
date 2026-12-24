@@ -16,6 +16,7 @@
 //!   [observed: docs/spec-notes/quest-messages.md §4] and advance on `Time<Real>`
 //!   [design: docs/spec-notes/hud.md §10].
 
+use fnv_extender::traits::*;
 use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::{Objective, QuestNotice};

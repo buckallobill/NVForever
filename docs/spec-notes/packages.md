@@ -247,6 +247,15 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
 - A script package (`AddScriptPackage`) takes precedence over all other packages until
   it is done; an actor has one at a time; without Must Complete / Must Reach Location it
   is removed at the next evaluation; it is saved with the game.
+- A script package that is a Dialogue package talking to another actor goes at once when its
+  talk (its conversation, or its Say To line and what that leads on to) is over, and the
+  actor chooses again: the 14.4 s a finished script package otherwise stays (§4) and
+  Continue If PC Near do not keep it; a schedule duration still running does [hypothesis,
+  #9161, `Game::let_go_script_talk`: TTW's Protector Casdin refuses the player while
+  Defender Morgan's current package is FFOutcastMorganYellForCasdin 0x0A0777B5, one Say To
+  line to him; the package's goal was marked as the line ended, but no choice followed for
+  14.4 to 24.4 s, or while the player stayed near with that flag; observer check
+  9161-script-talk-package-end]. A talk with the player is left as it was.
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
   takes it up anew, as after ResetAI, and as a newly given package its schedule duration
@@ -543,7 +552,13 @@ location, in cell (radius ignored), near reference; the radius is editable.
   - **A target other than the player** (an actor, or a talking activator, which speaks
     for its talking actor): the actor goes up to it as to the player and starts a
     conversation between actors (`Game::start_actor_conversation`, dialogue.md §5.1);
-    the package lasts while the two talk (issue #2451: Veronica's
+    the package lasts while the two talk, also when their lines fail its own conditions
+    (#9508, dialogue.md §5.1). A walk up that ends farther off than any way to the target
+    can (its activate distance and the navmesh snap radius, 512), its body stopped on the
+    way, opens no talk from there: the actor waits, tries again with growing waits (2 to
+    16 s) and sets the package aside after 180 s of it [design, #9491: TTW's
+    MQ04MabelTalktoMartha talked from 1,759 units away; hypothesis: the original's package
+    goes on walking, observer check 9491-walk-up-cut-short] (issue #2451: Veronica's
     FollowersVeronicaForceGreetIntercom, target HVIntercomREF). Only the player is
     measured for a clear line. Before, such packages were parked "not carried out"; the
     masters' others are the Strip's VStripSS1* street scenes and
@@ -562,8 +577,8 @@ location, in cell (radius ignored), near reference; the radius is editable.
     file's, or for a line with none its timed length, as for any said line
     (`Game::say`); a line cut short ends the package too. A topic with no line to say
     ends the package at once [our choice]. A Say To line to another actor that leads on
-    to a conversation (dialogue.md §5.1) holds the package for its own line only; the
-    conversation goes on after [hypothesis]. A Say To line starts no
+    to a conversation (dialogue.md §5.1) holds the package until that is over
+    [hypothesis, #9508; before, for its own line only]. A Say To line starts no
     `TRIGGER_AGAIN_SECONDS` wait (it opens no conversation) [design]. Before #7416 the
     package was done the update its line started (`fnv_ai` `talk_start`), so a tour
     hand-over such as Sarah's cut in while she still spoke.
@@ -621,6 +636,19 @@ chooses as any actor does. Not observed, and so not built: whether a flagged act
 ran a package while loaded drops it when its cell unloads (we keep it, unchanged until
 the cell loads again) [hypothesis]; what an EvaluatePackage a script calls on such an
 actor does (we choose, as for any actor) [design].
+**A flagged actor does not walk while unloaded** [observed: capture `o50v_neil_walk_9782`,
+save nvfgsout, 2026-12-23, #9782]: Neil (`NeilREF` 0x000E61A3, base flagged) with
+`NeilState` 1 read `GetIsCurrentPackage` 1 for his run to the village
+(`BMNeilHeadToVillagePackage` 0x000E853B) and stood at (-10505, 12532) to the unit, from
+9.53 to 12.23 on the game clock, while the player was at the village marker 13,500 units
+away, at Goodsprings, and at the village again. When the player came back to him he set
+off at once and ran the route while the player kept near, to (-1757, 16466), where a
+message box paused the game and the reading. One already on his way stops too [observed:
+capture `p50e_neil_unload_9782`, 2026-12-24]: running at (-7534, 14418) when the player left
+for Goodsprings, he stood at (-7420, 14720) in all 45 readings from 9.57 to 10.31, and ran on
+once the player was back beside him. While his cells stay loaded he needs nobody near: with
+the player waiting at the village marker, up to 12,100 units away, he ran the whole way, stood
+there at 10.29 and `NeilState` went to 2 [observed: `p50a_neil_walk_9782`, 2026-12-24].
 
 **Procedures**: a package runs procedures (`GetCurrentAIProcedure`, 0 TRAVEL … 45 SANDBOX,
 46 USE_IDLE_MARKER, 48 SITTING …): a Travel package runs TRAVEL while moving, then WAIT
@@ -1290,7 +1318,12 @@ packages, packages in no list, placed actors whose base lists packages).
   `Game::let_go_talked_package` [hypothesis, from the data: Camp McCarran's
   V22AngelaWilliamsTalkTrigger, SCPT 0x0017B776, takes the controls every frame
   Angela's Dialogue package is current and only her greeting gives them back; REPCONN's
-  HarlandResetTrigger uses ResetAI to have Harland greet again; #6807]), and whether "radius 0" tests the reference's box (the
+  HarlandResetTrigger uses ResetAI to have Harland greet again; #6807]), whether an actor
+  running any other package chooses again as the conversation ends (NVForever: yes, by the
+  periodic choice's rules, so a Must Complete package still holds it, and only when some
+  package is valid [hypothesis, from the
+  data: Doctor Lesko's injection in Fallout 3's MS04 has no EvaluatePackage and a timer that
+  leaves room for it only if he starts at once; #9605]), and whether "radius 0" tests the reference's box (the
   data says so, §2; the documentation does not).
 - The sandbox and ambush settings' values in the game (capture with `GetGameSetting`).
 - Low-level processing: whether and how unloaded actors advance their packages (the
@@ -1479,7 +1512,10 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   is a resident in Combat, or the player while someone in Combat (not Alert or Lost: a
   search is no fight) fights it within 1,500 units of it. The player's teammates, those
   following someone (Follow, Accompany) and allies or friends of the fighter by faction
-  take a side and do not run. It runs from the middle of the fighters within 1,500
+  take a side and do not run. Nor does an actor made a helper in that fight (an assist
+  grudge or an ally's call, `social::helps_in`), from that moment, before its own combat
+  state starts; one made a helper while it runs stops running [design, #9221: a super
+  mutant ran from a protectron in the frame it took up the fight against it]. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
   While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9
@@ -1895,6 +1931,24 @@ way]. Per actor [observed: `fnvtool ai show`, `nav path`, `nav graph`, `esm deco
   report says "no door at all joins the two places".
 - A door that opens in place and is not in the world bars nothing and gets no stop
   (navmesh.md).
+- **A follower's round trip through a door** (`Ai::follow_passed`, #9509) [design]. A way
+  after a moving target is planned again as it moves, and two plans need not agree: with
+  the target seen on one part of a cell's navmesh the way can lead out by a load door, and
+  from beyond that door, with the target on another part, straight back. One path never
+  does this. A follower that went through a load door and came straight back by the door
+  beyond it, its target in the first space all the while, leaves that door out of its ways
+  there until the target leaves the space ("went through load door … and came straight
+  back"). Without another way it stands and tries again (#7047 above). A new way planned on
+  the go that takes other load doors is logged as the first way is; before, the log had
+  only the first way's count ("0 doors") for a walk that then went through one.
+  The case is a follower in the Citadel's A Ring (Tale of Two Wastelands, cell 0x0A0207A2,
+  doors 0x0A020A5D and 0x0A020A5F). Its two floors are joined in our navmesh: the way from
+  the door to the player's place is one leg, with doors allowed or not
+  [observed: fnvtool nav path, 2026-12-24]. So a missing join is ruled out, and what sent
+  the follower through the door is not known; the line for a way planned on the go should
+  show it. One harmless case is caught too: the target goes through a building and out by
+  another door while the follower is on its way in; the follower comes straight back, and
+  the first door is left out while the target stays in that space.
 - **A genuinely unreachable place** [hypothesis: the original's handling is not
   documented; docs/design/actor-behaviour.md, "No way there"]: as before, the package is
   set aside for a game hour and the actor takes the next valid package of its list (§11

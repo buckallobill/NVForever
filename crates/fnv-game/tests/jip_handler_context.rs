@@ -62,7 +62,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut game = Game::new(&f.data, world, GameConfig { strict: true, ..Default::default() });
+    let mut game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..Default::default() });
     let source = MemSource::default().with("owned.xml", r#"<menu name="HUDMainMenu"><rect name="Probe"><_calls>0</_calls></rect></menu>"#);
     game.ui_tree.load_menu(&source, "owned.xml").unwrap();
     game.ui_tree.update();
@@ -304,7 +304,7 @@ fn real_dialogue_start_and_end_dispatch_dialog_menu_events_and_active_mode() {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &catalog, &refs);
     let world = World::new(&forms, &refs, SimConfig::default());
-    let mut game = Game::new(&data, world, GameConfig { strict: true, ..Default::default() });
+    let mut game = fnv_extender::new_game(&data, world, GameConfig { strict: true, ..Default::default() });
     let source = MemSource::default().with(
         "owned.xml",
         r#"<menu name="HUDMainMenu"><rect name="Probe"><_hook>0</_hook><_hook_at_open>0</_hook_at_open><_open_mode>0</_open_mode><_close_mode>0</_close_mode></rect></menu>"#,

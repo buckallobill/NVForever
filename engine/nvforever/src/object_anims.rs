@@ -53,6 +53,7 @@
 //! [design]. Log: `playgroup: <ref> plays <group> (once|loop, <s> s, flag n)`, and at
 //! exit `playgroup summary: …`.
 
+use fnv_extender::traits::*;
 use crate::actor_groups::ActorGroups;
 use crate::limbs::ActorRig;
 use bevy::prelude::*;
@@ -581,7 +582,7 @@ fn script_drawn(mut commands: Commands, mut models: ModelCtx, added: Query<(Enti
 }
 
 /// Tells the game which sequences each drawn object's model has, for
-/// GetAnimSequenceFrequency (`fnv_game::nvse_jip14`), and forgets it when it is no
+/// GetAnimSequenceFrequency (`fnv_extender::nvse_jip14`), and forgets it when it is no
 /// longer drawn.
 fn publish_sequences(
     mut script: Option<ResMut<ScriptState>>,

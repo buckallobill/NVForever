@@ -553,7 +553,9 @@ menu's (`dialogue_menu.rs`).
   `Map Markers`] An actor is a tick over the strip, red when hostile and amber (the HUD's
   colour) otherwise; a map marker is a small triangle under the letters, hollow before
   the player has been there (`glow_hud_compass_landmark.dds`) and filled after
-  (`…_landmark_discovered.dds`). The triangle's size and place are fitted to those
+  (`…_landmark_discovered.dds`). The HUD file names only the hollow one, so the code sets
+  the other [hypothesis]; the tile-drawn HUD does the same (#9765, `ui_hud::copies`), and
+  a HUD mod's own hollow picture stays. The triangle's size and place are fitted to those
   screenshots: drawn at 0.6 of its texture with its middle 46.7 down the window. So were
   the tick's until #3310 (26 units high, its top 9 below the window's).
 - **The actor ticks' box** (#3310; the hand-built HUD, `compass::mark_box`; the tile HUD
@@ -632,11 +634,16 @@ menu's (`dialogue_menu.rs`).
   "Ignores Locks" (`fnv_game::quest_targets::DoorGraph`, 2026-10-25) [hypothesis: the
   shortest way; one step of doors before]. The mark stands on the middle of the door's
   bounds (the DOOR record's OBND, turned and scaled as the door is placed), at the height
-  of their lowest point, and at the reference's origin when the record has none (#9314)
-  [design; hypothesis: that the original marks the door that is seen. In a player's report
-  the mark for a Tale of Two Wastelands door stood about 860 units from where that door
-  sets the player down, out on the floor; that its model's offset is the cause was not
-  checked against the data]. No distance figure: the icon file sets
+  of their lowest point, when that is nearer the spot where the way back through the door
+  sets the player down than the reference's origin is; otherwise, and without bounds or a
+  way back, at the origin (#9314). The Pip-Boy maps' quest markers stand there too
+  [design; hypothesis: that the original marks the door that is seen, and that this spot
+  tells best where the doorway is. In a player's report the mark for a Tale of Two
+  Wastelands door stood about 860 units from where that door sets the player down, out on
+  the floor; observed in that load order's data: that door's bounds lie that far from its origin. Of
+  2,885 teleport doors of that load order, 174 have no bounds, 79 have their middle over
+  200 units from the origin and 91 more 100 to 200; for many of those the origin is the
+  nearer to the spot, so the bounds alone do not decide]. No distance figure: the icon file sets
   `_Distance` "set by code, distance to this object in game" and no trait reads it, so the
   original's compass shows none [documented: `menus/prefabs/compassicon.xml`, Fallout -
   Misc.bsa].
@@ -1784,10 +1791,19 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
 - **NVForever** (`engine/nvf-play/src/grenade_indicator.rs`): the picture at zoom 120 from
   the box's top left, cut to the box, as the tile renderer reads `zoom`; one mark per live
   grenade whose explosion radius + 64 reaches the player's feet (the rule actors use to
-  get away, combat-ai.md §17.7), the nearest 8; on the grenade upright while it is in
-  view, else on the view's edge 90 pixels in, turned so the point faces it
-  [hypothesis: all of the placing; observer check 190]. Not the player's own grenade in
-  its first 0.5 s. The Tweaks tab's three grenade-indicator switches (tweaks.md).
+  get away, combat-ai.md §17.7), the nearest 8 [hypothesis: the reach; observer check
+  190]. Not the player's own grenade in its first 0.5 s [design]. The Tweaks tab's three
+  grenade-indicator switches (tweaks.md).
+- **Its place and turn** [design: owner 2026-12-22, #9664]: the mark does not move. It
+  stays at `Explosive_positioning_rect`'s place, the middle of the view (W/2, 480
+  [documented: the menu file]), where the crosshair is, for every grenade, in view or not.
+  The picture turns about that point so its point faces the explosive: the way it lies on
+  the screen from the crosshair, and for one out of view or behind the camera the way it
+  lies from the line of sight (camera space: right and up). It follows the explosive as it
+  or the player moves. Exactly on the line of sight the point is up for one ahead and down
+  for one behind [design]. Several marks share the spot, each with its own turn; the
+  crosshair does not turn. (Until then the mark stood on the grenade while it was in view,
+  else on the view's edge, a guess.)
 
 
 ### Hover text consumers of the ammo copy's alpha

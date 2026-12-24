@@ -196,7 +196,8 @@ them in again.
 - **Missing files and script errors.** The engine's own warnings while a cell is the one
   visited (from its start line to the next cell's) are that cell's: `model not loaded:` and
   `texture not loaded:` (nvf-assets `guard::failed`), `script error in` (nvf-play
-  script.rs). Each OK row keeps them; the results group them by file (a model's or
+  script.rs; an error that repeats is logged at its 1st, 10th, 100th … time and again
+  after each travel, `script_error_log.rs`). Each OK row keeps them; the results group them by file (a model's or
   texture's path) or by script and error (numbers taken out), with the cells that met each,
   and the report lists the commonest.
 - **Stray entity commands.** A command the engine sends to an entity that is gone is

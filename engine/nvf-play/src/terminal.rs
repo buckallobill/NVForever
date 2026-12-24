@@ -1168,7 +1168,7 @@ fn apply(
     let mut sound = |event| {
         sounds.write(UiSound { menu: UiMenu::Terminal, event });
     };
-    // RefreshTerminalMenu (`fnv_game::nvse_jg9`): the open menu's list is read again; with
+    // RefreshTerminalMenu (`fnv_extender::nvse_jg9`): the open menu's list is read again; with
     // no terminal open the request is dropped.
     if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
         if std::mem::take(&mut rt.game.other.jg9.refresh_terminal) {

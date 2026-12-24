@@ -1229,6 +1229,8 @@ fn init_logging() {
 
 fn main() -> ExitCode {
     crash_report::install();
+    // The headless runner (`fnv_game::runner`) makes its games without them.
+    fnv_extender::install();
     // `--mo2-profile <dir>` becomes the profile's plugins as full paths (mo2_args).
     let args = match mo2_args::expand(std::env::args_os().collect()) {
         Ok(a) => a,

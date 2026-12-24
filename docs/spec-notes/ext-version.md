@@ -185,7 +185,7 @@ low.
   the dll is present, just in engine"]: Tale of Two Wastelands' start-up checks
   (`TTWGenericHandlerScript`, TTW 3.4) show a "missing" message for Stewie's Tweaks
   below 941 and for `IsPluginInstalled ttw_nvse` 0, while NVForever runs the functions
-  TTW calls from both (`TTW_*`, StewieGetValue, `fnv_game::nvse_small`). Neither plugin
+  TTW calls from both (`TTW_*`, StewieGetValue, `fnv_extender::nvse_small`). Neither plugin
   is on the owner's install, so neither version was read: 941 was the lowest TTW accepts,
   and TTW never asks ttw_nvse's. Most of Stewie's tweaks were not built initially
   (ext-small.md); Stewie's was promoted to `945` on 2026-11-23 (#3179), to `960` on

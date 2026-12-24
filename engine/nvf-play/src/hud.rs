@@ -881,7 +881,7 @@ fn place_name(
         let game = &script.as_deref()?.rt.as_ref()?.game;
         let cell = game.cell_of(fnv_sim::FormId::PLAYER_REF);
         if region.0 != cell || cell.is_none() {
-            *region = (cell, fnv_game::nvse_jg5::player_region_name(game));
+            *region = (cell, fnv_extender::nvse_jg5::player_region_name(game));
         }
         region.1.clone()
     })();

@@ -269,7 +269,7 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 ## Settings
 
-Gameplay > Co-op: `name-tags`, `name-tag-near`, `name-tag-far`. All three are greyed while the
+The Co-op tab: `name-tags`, `name-tag-near`, `name-tag-far`. All three are greyed while the
 Co-op switch is off. Their entries are in [settings-reference](../settings-reference.md).
 
 ## The Lobby menu (pause menu)

@@ -25,11 +25,11 @@ pub struct Jip8State {
     pub water_effects: HashMap<FormId, Option<FormId>>,
 }
 
-pub(crate) fn json_form(v: Option<&Json>) -> Option<FormId> {
+pub fn json_form(v: Option<&Json>) -> Option<FormId> {
     v.and_then(Json::as_str).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).filter(|&f| f != 0).map(FormId)
 }
 
-pub(crate) fn as_ref(v: Option<XVal>) -> Option<FormId> {
+pub fn as_ref(v: Option<XVal>) -> Option<FormId> {
     match v? {
         XVal::Ref(0) => None,
         XVal::Ref(r) => Some(FormId(r)),
@@ -174,7 +174,7 @@ impl Game<'_> {
     }
 
     /// The subrecords of one part of body-part data, BPTN (or BPNN) to the next.
-    pub(crate) fn body_part_group(&self, bptd: FormId, part: i64) -> Option<Vec<([u8; 4], &Json)>> {
+    pub fn body_part_group(&self, bptd: FormId, part: i64) -> Option<Vec<([u8; 4], &Json)>> {
         let subs = self.data.record_fields.get(&bptd)?;
         let mut group: Vec<([u8; 4], &Json)> = Vec::new();
         let mut named = false;

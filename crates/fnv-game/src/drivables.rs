@@ -683,7 +683,7 @@ pub(crate) fn checks_condition_actor(opcode: u16) -> bool {
     matches!(opcode, 0x430b | 0x430c)
 }
 
-pub(crate) fn call(
+pub fn call(
     g: &mut Game,
     name: &str,
     subject: Option<FormId>,

@@ -755,7 +755,7 @@ impl<'a> Game<'a> {
     /// way (or `gated`, said of those above) gates `kind`.
     /// PlayIdleEx's pick under a parent idle (`crate::nvse_jip14`): its first leaf whose
     /// conditions, and its branches', pass.
-    pub(crate) fn first_idle_leaf(&mut self, actor: FormId, parent: FormId) -> Option<FormId> {
+    pub fn first_idle_leaf(&mut self, actor: FormId, parent: FormId) -> Option<FormId> {
         self.first_leaf(actor, parent, None, true, &|_| false).found().map(|(leaf, _)| leaf)
     }
 

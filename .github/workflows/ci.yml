@@ -439,6 +439,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The merge's first parent is the base: the smoke self-tests count the source files
+          # the pull request adds from it (NVF_SMOKE_BASE below, #7978).
+          fetch-depth: 2
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -468,6 +472,10 @@ jobs:
       - name: Capture-tool self-tests
         run: python -m unittest discover -s tools/capture/tests -v
       - name: Smoke-runner self-tests
+        env:
+          # A pull request: its new source files need a scenario (test_fallback). A push has
+          # no base here (one commit, no origin/main), so that one test is skipped and says so.
+          NVF_SMOKE_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: python -m unittest discover -s tools/smoke/tests -v
       - name: Stress-tool self-tests
         run: python -m unittest discover -s tools/stress/tests -v

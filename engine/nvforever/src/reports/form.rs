@@ -27,8 +27,8 @@
 //! - **The answer**: the server's reference (`R-…`) is shown; a refusal or no answer says why and keeps the form to try again.
 //!
 //! The screenshot is taken the way a save takes its picture (`nvf_play::save`): the
-//! interface hidden for the frame. Bevy's own font draws the form [our choice: the text is
-//! the player's own, in any script].
+//! interface hidden for the frame. The menus' sharp font draws the form, and Chinese and
+//! Korean letters come from the interface's fallback fonts (`form_font`).
 //!
 //! Test aid `NVF_PLAY_TEST_REPORT_FORM=<description>[|save][|contact=<name>][|category=<id>]`:
 //! once the form is open, it is filled so and sent.
@@ -46,6 +46,7 @@ use fnv_util::words::{tr, trf};
 use nvf_play::interface::{amber, font_units, u};
 use nvf_play::pause::{FormOver, FormTextInput, Paused, ReportEntry};
 use nvf_play::ui_pointer::{Button as UiButton, PointerState};
+use nvf_play::vector_font::FallbackText;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -830,13 +831,14 @@ const PANEL_WIDTH: f32 = 1000.0;
 const TEXT: f32 = 17.0;
 
 fn text_bundle(s: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (Text::new(s), form_font(size), TextColor(color))
+    (Text::new(s), form_font(size), TextColor(color), FallbackText)
 }
 
 /// The form's letters: the menus' sharp font (`nvf_play::vector_font`; Latin with its
 /// accented letters, and Cyrillic), in every language. Bevy's own font has only the 95
 /// ASCII letters [observed: bevy_text 0.20.1 `FiraMono-subset.ttf`, its `cmap`], so a typed
-/// `ñ`, `é` or `ß` was kept but not drawn (#9028).
+/// `ñ`, `é` or `ß` was kept but not drawn (#9028). The sharp font has no Chinese or Korean
+/// letters: every text of the form is a [`FallbackText`], which adds a font that has (#9748).
 fn form_font(size: f32) -> TextFont {
     TextFont { font_size: font_units(size), ..default() }.with_font(nvf_play::vector_font::FONT_HANDLE)
 }
@@ -995,8 +997,8 @@ fn field_text(p: &mut ChildSpawnerCommands, node: Node, (before, under, after): 
     let lit = chars.next().map(String::from).unwrap_or_default();
     let rest: String = chars.collect();
     p.spawn((text_bundle(before, TEXT, color), node)).with_children(|t| {
-        t.spawn((TextSpan::new(lit), font.clone(), TextColor(Color::BLACK), bevy::text::TextBackgroundColor(color)));
-        t.spawn((TextSpan::new(format!("{rest}{after}")), font, TextColor(color)));
+        t.spawn((TextSpan::new(lit), font.clone(), TextColor(Color::BLACK), bevy::text::TextBackgroundColor(color), FallbackText));
+        t.spawn((TextSpan::new(format!("{rest}{after}")), font, TextColor(color), FallbackText));
     });
 }
 
@@ -1290,6 +1292,21 @@ mod tests {
     #[test]
     fn the_form_draws_in_a_font_with_accented_letters() {
         assert_eq!(form_font(TEXT).font, bevy::text::FontSource::Handle(nvf_play::vector_font::FONT_HANDLE));
+    }
+
+    #[test]
+    fn every_text_of_the_form_takes_the_chinese_and_korean_fallback() {
+        // #9748: the sharp font has none of their letters.
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(Form { phase: Phase::Open, description: "한글 中文".into(), ticks: [true; 5], dirty: true, ..default() })
+            .add_systems(Update, draw);
+        app.update();
+        let world = app.world_mut();
+        let texts = world.query_filtered::<(), Or<(With<Text>, With<TextSpan>)>>().iter(world).count();
+        let marked = world.query_filtered::<(), (With<FallbackText>, With<TextFont>)>().iter(world).count();
+        assert!(texts > 10);
+        assert_eq!(marked, texts);
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl Game<'_> {
     /// script allocated one [observed: 2026-12-12, the script profiler, 244-plugin load
     /// order: scripts average 2.1 ms a frame, some run 186 times a frame; that this was a
     /// visible part is a hypothesis].
-    pub(crate) fn script_blocked(&self, key: InstKey, script: FormId, event: u16) -> bool {
+    pub fn script_blocked(&self, key: InstKey, script: FormId, event: u16) -> bool {
         let j = &self.other.jip10;
         if j.disabled_scripts.contains(&script) {
             return true;
@@ -126,13 +126,13 @@ impl Game<'_> {
     }
 
     /// The save's part of this batch.
-    pub(crate) fn jip10_saved(&self) -> Jip10Saved {
+    pub fn jip10_saved(&self) -> Jip10Saved {
         let j = &self.other.jip10;
         Jip10Saved { added_vars: j.added_vars.clone(), extra: j.extra.clone() }
     }
 
     /// A save's part of this batch back.
-    pub(crate) fn restore_jip10(&mut self, s: &Jip10Saved) {
+    pub fn restore_jip10(&mut self, s: &Jip10Saved) {
         let j = &mut self.other.jip10;
         j.added_vars = s.added_vars.clone();
         j.extra = s.extra.clone();

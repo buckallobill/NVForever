@@ -142,7 +142,7 @@ pub struct Jip12State {
 /// for the player list (`CM_Items*` / `BM_Items*`) and `1` for the container/merchant list
 /// (`CM_Container*` / `BM_Container*`), and `step` is `+1` or `-1` [documented:
 /// `menus\container_menu.xml`, `menus\barter_menu.xml`].
-pub(crate) fn item_menu_filter_target(ui: &fnv_ui::Ui, tile: fnv_ui::TileId) -> Option<(u16, u8, i32)> {
+pub fn item_menu_filter_target(ui: &fnv_ui::Ui, tile: fnv_ui::TileId) -> Option<(u16, u8, i32)> {
     if !ui.is_live(tile) {
         return None;
     }
@@ -193,7 +193,7 @@ pub(crate) fn item_menu_filter_target(ui: &fnv_ui::Ui, tile: fnv_ui::TileId) -> 
 impl Game<'_> {
     /// The references TogglePurgeOnUnload marked in cells that leave the loaded area are
     /// deleted [documented: "deleted once its 3D is unloaded"].
-    pub(crate) fn purge_left(&mut self, left: &[FormId]) {
+    pub fn purge_left(&mut self, left: &[FormId]) {
         if self.other.jip12.purge.is_empty() {
             return;
         }
@@ -211,7 +211,7 @@ impl Game<'_> {
     /// / `ClickMenuTile`), so an immediate `GetMenuItemFilter` read in the same script
     /// handler sees the updated category while queuing one engine-side model step without
     /// double-advancing when the queued tile clicks drain [design].
-    pub(crate) fn apply_script_item_filter_click(&mut self, tile: fnv_ui::TileId, times: usize) -> bool {
+    pub fn apply_script_item_filter_click(&mut self, tile: fnv_ui::TileId, times: usize) -> bool {
         if times == 0 {
             return false;
         }

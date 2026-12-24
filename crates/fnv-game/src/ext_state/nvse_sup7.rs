@@ -103,7 +103,7 @@ impl Interp {
         (t / d).floor().max(0.0) as u64
     }
 
-    pub(crate) fn edit(&self, v: [f32; 3]) -> SceneEdit {
+    pub fn edit(&self, v: [f32; 3]) -> SceneEdit {
         let (r, node) = (self.r, self.node.clone());
         match self.kind {
             TRANSLATION => SceneEdit::Translation { r, node, v },
@@ -124,7 +124,7 @@ pub const TRANSLATION: u8 = 2;
 
 impl Game<'_> {
     /// A variable's place for HudBarSetValueScriptVar: its number in [`Sup7State::places`].
-    pub(crate) fn add_var_place(&mut self, p: VarPlace) -> u32 {
+    pub fn add_var_place(&mut self, p: VarPlace) -> u32 {
         if let Some(i) = self.sup7.places.iter().position(|q| *q == p) {
             return i as u32;
         }

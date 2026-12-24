@@ -311,13 +311,13 @@ impl Game<'_> {
 
     /// The space `r` is in: its cell's worldspace outdoors, the cell itself indoors (or
     /// when the cell's worldspace is not known).
-    pub(crate) fn space_of(&self, r: FormId) -> Option<FormId> {
+    pub fn space_of(&self, r: FormId) -> Option<FormId> {
         self.cell_of(r).map(|c| self.world.placed.world_of(c).unwrap_or(c))
     }
 
     /// Whether an enabled reference is in the loaded area and, when known, in the
     /// requested space. Headless runs can supply positions before loading any cells.
-    pub(crate) fn present_in_loaded_space(&self, r: FormId, space: Option<FormId>) -> bool {
+    pub fn present_in_loaded_space(&self, r: FormId, space: Option<FormId>) -> bool {
         let Some(cell) = self.cell_of(r) else {
             let player = FormId::PLAYER_REF;
             // Script-only combat can involve the implicit player before it is placed.
@@ -364,14 +364,15 @@ impl Game<'_> {
             .teammates()
             .into_iter()
             .filter(|&t| {
-                // A guest's companion perceives its leader's stand-in (`crate::coop_companions`).
+                // [design] A downed leader cannot call for help. A detected survivor
+                // can, until the leader is back up.
                 let leader = self.follow_target(t);
-                self.present(t)
-                    && self
-                        .detection
-                        .pairs
-                        .get(&(t, leader))
-                        .is_some_and(|(d, _)| d.band == Band::Detected)
+                let detected = |p| self.detection.pairs.get(&(t, p)).is_some_and(|(d, _)| d.band == Band::Detected);
+                self.present(t) && if self.coop_game && self.is_dead(leader) {
+                    self.living_players().any(detected)
+                } else {
+                    detected(leader)
+                }
             })
             .collect();
         if mates.is_empty() {
@@ -382,14 +383,7 @@ impl Game<'_> {
             .actors
             .iter()
             .filter(|(id, a)| {
-                // A foe of another teammate's counts as one of the player's, as in
-                // `Game::fights_the_players_side` (#7068).
-                a.state.in_combat()
-                    && (a.targets.contains_key(&FormId::PLAYER_REF)
-                        || self.coop_actors.keys().any(|p| a.targets.contains_key(p))
-                        || a.targets.keys().any(|t| self.is_teammate(*t)))
-                    && self.present(**id)
-                    && !self.is_teammate(**id)
+                a.state.in_combat() && a.targets.keys().any(|&t| self.on_players_side(t)) && self.present(**id) && !self.is_teammate(**id)
             })
             .filter_map(|(id, _)| {
                 self.world

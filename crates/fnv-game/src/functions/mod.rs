@@ -15,27 +15,28 @@
 //! our wording of the GECK wiki) unless tagged otherwise. docs/spec-notes/scripts.md §7
 //! lists every function with its evidence.
 
-pub(crate) mod actor;
+pub mod actor;
 mod ai_state;
 pub mod camera;
 pub mod console;
 pub mod codemod;
 mod fighting;
-pub(crate) mod fo3;
+pub mod fo3;
 pub mod toggles;
 pub(crate) mod furniture;
-pub(crate) mod items;
+pub mod items;
 mod magic;
 pub mod misc;
 pub mod navigation;
-pub(crate) mod objects;
+pub mod objects;
 pub use objects::{critical_stage_culls, CRITICAL_DISINTEGRATE_END, CRITICAL_GOO_END};
 pub(crate) mod player;
 pub(crate) mod player_source;
 mod quest;
-pub(crate) mod refs;
+pub mod refs;
 pub use refs::FADE_OUT_HOLD;
-mod reputation;
+pub(crate) use fighting::fire_waiting;
+pub(crate) mod reputation;
 pub mod senses;
 pub mod stubs;
 pub mod ui;

@@ -1261,7 +1261,7 @@ mod tests {
 
     #[test]
     fn switched_off_the_arms_are_exactly_the_clips() {
-        // Weapon Inertia (or the Global Toggle) off from the start: no pose at all, whatever
+        // Weapon Inertia off from the start: no pose at all, whatever
         // the player does, so `player_body` leaves `Bip01 Translate` as the clips put it, as
         // in the original. Rescaled for another viewmodel field of view, still none.
         let mut s = ViewSway::default();

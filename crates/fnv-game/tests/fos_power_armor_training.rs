@@ -3,7 +3,7 @@
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::fos_convert::{convert_fos, inspect_fos, ConvertOptions};
-use fnv_game::game::{Game, GameConfig};
+use fnv_game::game::GameConfig;
 use fnv_game::GameData;
 use fnv_save::fos::{Fos, PLAYER_BASE, PLAYER_REF, TYPE_ACHR};
 use fnv_save::{PluginEntry, SaveKind};
@@ -344,7 +344,7 @@ fn fos_convert_restores_power_armor_training_and_equips_worn_power_armor() {
 
     // Restore into a live Game, tick once, verify training persists and armor can re-equip.
     let world = World::restore(&f.forms, &f.refs, &converted.body.game.sim).expect("world restore");
-    let mut g = Game::restore(&f.data, world, GameConfig::default(), &converted.body.game)
+    let mut g = fnv_extender::restore(&f.data, world, GameConfig::default(), &converted.body.game)
         .expect("game restore");
     assert!(g.player.power_armor);
     assert!(g.world.power_armor_training());

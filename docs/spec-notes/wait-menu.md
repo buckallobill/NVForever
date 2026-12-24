@@ -313,14 +313,19 @@ what the original shows while sleeping is not in any source read]. A wait does n
 fade. The fade is the image-space pass's fade to a colour (`nvf_play::wait::SleepFade`,
 `imagespace.rs`), over any fade a script has on the screen.
 
+**An owned bed** refuses at the press, before any lying down, and its prompt is red
+[observed: `o50m_bed_prompt_9607`, 2026-12-23, #9607; crime-karma.md §3.8].
+
 **Activating a bed.** The beds' script (SCPT 0x000B5431, on nine bed base objects)
 [observed]: when the player activates the bed it sets a variable to 1 and runs the
 bed's default activation; in any menu, if the variable is 1 and `IsPCSleeping` is 1, it
 sets it to 2; in game mode, if the variable is above 0, it casts the Well Rested spell
 on the player when it is 2, and sets it back to 0. A frame of play between the
 activation and the menu would clear the variable, so in the original the menu must
-come up with the activation [hypothesis: the default activation of a bed opens the
-Sleep menu at once; no capture].
+come up with the activation, and it does: on a bed the player may use (0x00176ACE, given to
+PlayerFaction) the Sleep menu (menu mode 1012) was up at the second sample after the press,
+4 frames later, the player still standing, `GetSleeping` 0 [observed: `o50m_bed_prompt_9607`,
+save nvftest, 2026-12-23].
 
 NVForever, with Lie down in beds off (the default, #7423): the Sleep menu opens with the
 activation, the player standing, as a sleep in that bed (§9's owner refusal; the bed's
@@ -377,7 +382,7 @@ More from the sources, read 2026-10-11:
   attack each other" [documented: GECK wiki GetFactionCombatReaction].
 - Not found in any source read: the two distances' values; what "hostile" means to
   that check (in combat with the player, or would attack); the rule for an owned bed
-  (whose owner, whether the cell's owner counts); what "under water" is; what an alarm
+  (whether the cell's owner counts; the bed's own owner does, #9607); what "under water" is; what an alarm
   sounding is; whether each refusal applies to waiting, to sleeping or to both where the
   setting's name names only one.
 

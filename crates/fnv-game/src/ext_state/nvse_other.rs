@@ -12,14 +12,14 @@ pub struct OtherState {
     pub drivables: crate::drivables::DrivablesState,
     pub ccc: crate::ext_state::nvse_jip_ccc::CccState,
     /// Bounded SetMaxAniso request; last call wins until the renderer consumes it. Not saved.
-    pub(crate) texture_filter_level: Option<u16>,
+    pub texture_filter_level: Option<u16>,
     /// Reload/jam transitions captured at `Game::set_anim_state` for Code Mods 0.2 Phase 2B. Not saved.
-    pub(crate) codemod_reload_events: Vec<(FormId, FormId, bool)>,
+    pub codemod_reload_events: Vec<(FormId, FormId, bool)>,
     /// The immutable placed-door graph, built lazily; run-time lock state is read
     /// for every route. Not persisted or rebuilt on each minimap callback.
     pub objective_doors: Option<crate::quest_targets::DoorGraph>,
     /// The ways found through it, as long as they hold. Not saved.
-    pub(crate) objective_routes: crate::quest_targets::DoorRoutes,
+    pub objective_routes: crate::quest_targets::DoorRoutes,
     /// Last objective index returned by GetCurrentObjective (0 initially, retained after
     /// completion or ClearActiveQuest until another active quest has an open objective)
     /// [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30, w6d9p2_05_getcurrentobjective_details].
@@ -29,7 +29,7 @@ pub struct OtherState {
     pub plugin: String,
     /// Whether the currently executing unit is a runtime caller with no load-order plugin
     /// of its own (`crate::game::is_runtime_caller`).
-    pub(crate) runtime_caller: bool,
+    pub runtime_caller: bool,
     pub script: Option<FormId>,
     /// DisablePlayerControlsAlt's locks, by the plugin that set them [documented: "stored
     /// on a per-mod basis"], in the order of `Player::controls_disabled`.
@@ -56,14 +56,14 @@ pub struct OtherState {
     /// SetPlayerCurrentAmmoRounds, for the engine's combat to take.
     pub set_magazine: Option<u32>,
     /// The sold item's inventory reference while an `OnSell` handler runs (`Game::sold`).
-    pub(crate) sold_item: Option<FormId>,
+    pub sold_item: Option<FormId>,
     /// One-shot `EndVATScam` exit request for the engine (`Game::take_end_vats_cam_request`).
     pub end_vats_cam_requested: bool,
     /// AddPackageAt's, RemovePackageAt's and RemoveAllPackages' package lists, by actor
     /// base form (`Game::package_list`).
     pub package_lists: HashMap<FormId, Vec<FormId>>,
     /// SetFlagsLow/High's record flags.
-    pub(crate) flags: HashMap<FormId, u32>,
+    pub flags: HashMap<FormId, u32>,
     /// Explicit `SetPersistent` session overrides (separate from `flags` so unrelated
     /// `SetReferenceFlag` / `SetFlagsLow` writes do not clear persistent-group refs whose
     /// static record lacks bit `0x400`) [design]. Not saved, like `flags`: a load reads
@@ -84,7 +84,7 @@ pub struct OtherState {
     /// The keys of the session's cached actor-effect lists (`jip8.actor_effects`,
     /// `generic` code 6) by the source they resolve to (`Game::note_splo_key`), so that
     /// `Game::record_base_spell` visits the matching lists only.
-    pub(crate) splo_keys: crate::abilities::SploKeys,
+    pub splo_keys: crate::abilities::SploKeys,
     /// SetOwningFactionRequiredRank's ranks, by reference (over the record's XRNK), read
     /// through `Game::owner_rank` / `Game::ownership_in` and carried across same-run loads
     /// in `Game::Session`.
@@ -202,7 +202,7 @@ impl<'a> Game<'a> {
     /// place for every reader (`Game::package_def`). A change that leaves the definition
     /// as it is makes no copy: the copies live for the session (readers hold `&'a`), and a
     /// mod's main-loop script may call a setter with the same values every frame (#3150).
-    pub(crate) fn change_package(&mut self, p: FormId, change: impl FnOnce(&mut crate::package::PackageDef)) {
+    pub fn change_package(&mut self, p: FormId, change: impl FnOnce(&mut crate::package::PackageDef)) {
         let Some(def) = self.package_def(&p) else { return };
         let mut new = def.clone();
         change(&mut new);
@@ -213,7 +213,7 @@ impl<'a> Game<'a> {
         self.package_overrides.insert(p, leaked);
     }
 
-    pub(crate) fn clear_reference_flag_overrides(&mut self, reference: FormId) {
+    pub fn clear_reference_flag_overrides(&mut self, reference: FormId) {
         self.other.persistent_overrides.remove(&reference);
         self.other.flags.remove(&reference);
     }

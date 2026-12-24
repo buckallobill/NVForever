@@ -2,7 +2,7 @@
 
 The pause menu's settings page (`engine/nvf-play/src/pause.rs`) shows every registered
 setting (`engine/nvf-play/src/settings.rs`) and the controls of
-`engine/nvf-play/src/bindings.rs`. Since #1953 it shows them in eight tabs (seven until NVF Features, 2026-11-15) with headings,
+`engine/nvf-play/src/bindings.rs`. Since #1953 it shows them in nine tabs (seven until NVF Features, 2026-11-15; Co-op, 2026-12-23) with headings,
 from a table that only says where each row is drawn. This note is the page's model; the
 code's module notes say the same at their own level.
 
@@ -25,7 +25,11 @@ one is broken. Read §1–§4 for how the page works.
    category (heading) and its position. A row the table does not name falls to its group's
    tab with no heading (and a Tweaks row to the group Other); the layout tests list every
    row there is (`KNOWN`), so a new row fails them until it is placed.
-2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
+2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug.
+   Which one [design: owner 2026-12-23, #9746]: a row a player would change for looks, comfort
+   or speed stands on the tab of what it changes. A row that only makes the game look broken
+   when it is off (lip sync, head tracking) stands on Debug, which the launcher does not show.
+   What only a co-op game uses is on Co-op.
    [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
    It lists player-wide asset limits, Legacy glTF import and shader limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
@@ -35,7 +39,8 @@ one is broken. Read §1–§4 for how the page works.
    detail and distance). No Graphics row or preset touches a Display row.
 3. **NVF Features** holds only what the owner named (`NVF_FEATURES_KEYS`: Advanced Movement,
    Grass Fires, Quick Loot, Light Campfires: owner 2026-11-28, #4885; Poker tables and Pip-Boy glance:
-   owner 2026-11-27; Third-person body motion: owner 2026-12-07, #6536). A bigger gameplay
+   owner 2026-11-27, the glance's two sizes and NPC diagonal movement: owner 2026-12-23, #9746;
+   Third-person body motion: owner 2026-12-07, #6536). A bigger gameplay
    change is *offered* to the owner for that tab; never put a row there without the
    owner's word (`settings_layout::check` refuses another key).
 4. **Within a category**: the main switch first; a row that only matters with another right
@@ -113,7 +118,8 @@ from the INI once through `nvf_play::settings::setup_rows_only` and lets the fil
 never writes it. Its switches given on the command line win as in any measured run. Which
 rows it leaves out and why: `BENCHMARK_ABSENT` and docs/design/benchmark-mode.md, "Stored
 settings". A row added to the Graphics or Display tab is read by such a run unless it is
-added to that list; the test that keeps the list says which. The Frame rate counter rows are
+added to that list; the test that keeps the list says which. (One row of another tab is read
+too, Debug's Deferred present: `BENCHMARK_ELSEWHERE`.) The Frame rate counter rows are
 on it: every benchmark draws its own overlay, the frame rate row and graph, whatever they
 say [design: #5086] (benchmark-mode.md, "Overlay").
 
@@ -121,10 +127,12 @@ say [design: #5086] (benchmark-mode.md, "Overlay").
 
 **Since the menu overhaul (2026-11-15)** the table is `SECTIONS` (`crates/nvf-settings-layout`
 since 2026-11-16, shared with the launcher) and the
-tables below are its earlier state, kept for #1953's history. Eight tabs: **Gameplay,
-Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug**, each a run of categories
+tables below are its earlier state, kept for #1953's history. Nine tabs: **Gameplay,
+Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug**, each a run of categories
 in the owner's order (`dev` plan of 2026-11-15; `docs/settings-reference.md` lists every row
-in it). What a category is on the page:
+in it). What a category is on the page
+(the tidy-up of 2026-12-23, #9746, moved rows between tabs and made Co-op and Gameplay's Rules;
+it changed no key, default or saved value):
 
 - its heading takes a line and the keys can choose it ([`settings_view::RowId::Heading`]):
   Enter, A or a click open or close it, Left closes, Right opens; Page Up/Down go from
@@ -217,7 +225,7 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
-`child-world-door-handoff` switch follows `sneak-bounding-box` in Gameplay › Game (#4286).
+`child-world-door-handoff` switch (#4286) is on Debug since #9746.
 The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
@@ -238,7 +246,7 @@ after `resolution`: a list, so before the switch `borderless`), #3783's `occlusi
 `texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
 `texture-streaming` (right after `texture-size`; a switch, read at the next start, on by
 default since #8266; not a benchmark's), #3843's
-`localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
+`localized-dt-dr` (Gameplay › Rules since #9746), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
 `physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
 `rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
@@ -274,7 +282,7 @@ each other (a rebind swaps them, whatever the Duplicate Binds tweak says) [desig
 1. Each section takes the rows of its keys that are registered; a missing optional row
    (lip sync without lip data, the draw distances without `DrawDistances`, …) is left
    out, a section left with none is dropped.
-2. The eight standard tabs are always present, including empty tabs. Code Mods appears
+2. The nine standard tabs are always present, including empty tabs. Code Mods appears
    after Debug when packages are discovered.
 3. **A row the table does not name** keeps the group it registered with as its tab, with
    no heading, after the tab's named rows, in registry order. A group that is none of the
@@ -296,7 +304,7 @@ registrations nor `resolve_layout`'s interface change for it.
 ### Android mobile organization
 
 [design] Android uses the same dynamic settings page, adding **Mobile** after Controls.
-Desktop keeps its eight tabs and existing placements. This changes presentation only:
+Desktop keeps its nine tabs and existing placements. This changes presentation only:
 the settings retain their registration order, keys, callbacks, saved values and defaults.
 Missing optional rows and empty headings stay omitted. Search, Changed,
 keyboard/controller navigation and row identity use the existing page implementation.
@@ -679,7 +687,7 @@ pointer onto the middle of what was drawn for `search` or `search-field` (both t
 Wait menu's aid). The existing aids keep their grammar and their log lines. The new lines:
 
 ```text
-settings layout: tabs Gameplay, Display, Audio, Controls, Graphics, Tweaks, Debug
+settings layout: tabs Gameplay, Display, Audio, Controls, Graphics, Co-op, NVF Features, Tweaks, Debug
 settings layout: menu-pause -> Gameplay > Dialogue
 settings layout: 87 row(s) in 7 tab(s), 0 not in the table
 pause menu: tab Display; selected resolution
@@ -745,7 +753,7 @@ units wide and a two-line note at 16:9 may take three or four).
 
 [design: #5091] A row read once when the game starts (`settings::set_applies_at_start`;
 its note says "next start" or "restart") changes nothing in the running game. With the
-Gameplay › Menus row **Offer a restart after changes** on (`restart-prompt`, off by
+Display › Interface row **Offer a restart after changes** on (`restart-prompt`, off by
 default), leaving the page after changing such a row asks once, over the pause menu's
 column or the main menu, in a form over the menu (`FormOver`):
 

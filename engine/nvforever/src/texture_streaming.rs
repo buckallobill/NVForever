@@ -1481,8 +1481,10 @@ mod tests {
     /// its layers or where it is (no frustum test).
     #[test]
     fn the_primary_view_alone_sizes_as_before() {
-        let primary = perspective_view(Vec3::ZERO, RenderLayers::default());
-        let fov = 60f32.to_radians();
+        // Hidden from the compiler: it may work out one side's tangent itself and leave the
+        // other to run time, and the two differ in the last bit.
+        let fov = std::hint::black_box(60f32.to_radians());
+        let primary = View { lens: Lens::Perspective(fov), ..perspective_view(Vec3::ZERO, RenderLayers::default()) };
         let views = Views { primary: Some(primary), others: Vec::new() };
         for (centre, layers) in [(Vec3::new(0.0, 0.0, -2000.0), RenderLayers::default()), (Vec3::new(0.0, 0.0, 2000.0), RenderLayers::layer(9))] {
             let today = projected_px(50.0, centre.length(), fov, 1000.0);

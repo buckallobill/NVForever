@@ -38,6 +38,7 @@
 //! its own attack, as before. Its unarmed alert look (`creature_stance.rs`) gives way
 //! to the weapon's draw cycle.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use fnv_actor::{Appearance, Part};
 use fnv_sim::FormId;
@@ -317,8 +318,8 @@ fn follow_inventory(
         let Some(equipment) = puppet.map(|p| p.0.clone()).or_else(|| Equipment::of(&world, Some(&sim.world), rig.reference)) else { continue };
         let Equipment { ref worn, weapon, weapon_mods: mods } = equipment;
         let dressed = &mut *dressed;
-        let force_weapon = (reload_mask & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
-        let force_worn = (reload_mask & !fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_weapon = (reload_mask & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_worn = (reload_mask & !fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
         let same_worn = !force_worn && same_worn(&world.actors, worn, weapon, &dressed.worn, dressed.weapon);
         let same_weapon = !force_weapon && weapon == dressed.weapon && mods == dressed.weapon_mods;
         if same_worn && same_weapon {
@@ -484,7 +485,7 @@ fn arm_creatures(
         return;
     }
     for (entity, rig, mut player, dead, arms) in &mut actors {
-        let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
+        let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
         if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.skeleton.to_ascii_lowercase().contains("creatures") {
             continue;
         }
@@ -769,7 +770,7 @@ pub(crate) mod tests {
         let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let table = fnv_script::FunctionTable::load(&path).unwrap();
         let data = Box::leak(Box::new(fnv_game::GameData::build(empty.lo, empty.schema, table, &json, world.placed)));
-        fnv_game::game::Game::new(data, world, Default::default())
+        fnv_extender::new_game(data, world, Default::default())
     }
 
     pub(crate) struct TestFiles(std::path::PathBuf);

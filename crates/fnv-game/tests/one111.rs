@@ -1,14 +1,15 @@
-//! The 1111 NVSE plugin's functions (fnv_game::nvse_one111) through compiled scripts, on a
+//! The 1111 NVSE plugin's functions (fnv_extender::nvse_one111) through compiled scripts, on a
 //! synthetic plugin written for the test (no game data, made-up names):
 //! docs/spec-notes/ext-one111.md.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
-use fnv_game::nvse_one111::{DamageCalc, INT_MIN};
+use fnv_extender::nvse_one111::{DamageCalc, INT_MIN};
 use fnv_game::GameData;
 use fnv_script::vm::XVal;
 use fnv_script::FunctionTable;
@@ -103,7 +104,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig::default())
+    fnv_extender::new_game(&f.data, world, GameConfig::default())
 }
 
 fn query(g: &mut Game, body: &str) -> XVal {

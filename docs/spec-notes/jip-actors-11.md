@@ -5,7 +5,7 @@ breath, movement, velocity, leveled list, unarmed effect), base actor values of 
 form, kill XP, radiation at an NPC, falls, active and temporary effects and effect lists,
 the equipped items, armour DR and DT by condition and whether a hit got through, base
 faction ranks, ClearDeadActors, the hardcore stages' effects and the weapon condition
-penalty, in `crates/fnv-game/src/nvse_jip11.rs`. Sources: the GECK wiki export, each
+penalty, in `crates/fnv-extender/src/nvse_jip11.rs`. Sources: the GECK wiki export, each
 function's page [documented: the page named]. The probe set `jip11`
 (`tools/capture/jip_probes.py`, lab `L5.ext.jip11`) asked the original what the
 [hypothesis] values below leave open; its answers are in §6.

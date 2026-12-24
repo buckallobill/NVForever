@@ -9,6 +9,9 @@
 //! `[[test]]`; `every_test_file_is_built` fails until it is in one of them.
 
 mod common;
+mod coop_companion_downed_leader;
+#[path = "common/model_has_block.rs"]
+mod model_queries;
 mod coop_guest_hostile;
 mod far_fight_sneak;
 mod string_settings;
@@ -60,6 +63,7 @@ mod dialogue;
 mod coop_encounters;
 mod unaggressive_creatures_coop;
 mod coop_kills;
+mod coop_lent_perks_data;
 mod coop_perk_triggers;
 mod coop_talk_fight;
 mod difficulty;
@@ -213,6 +217,7 @@ mod unconscious;
 mod unlisted;
 mod use_weapon_arms;
 mod use_weapon_rounds;
+mod vendor_added_stock;
 mod vendor_services;
 mod voice_gate;
 mod w6d_jip_lutana_parity;
@@ -276,6 +281,8 @@ mod w6d_johnnyguitar_parity;
 
 // The co-op shared-progress test files.
 mod coop_companion_offers_data;
+mod coop_disguises;
+mod coop_disguises_data;
 mod coop_guest_doctor_data;
 mod coop_guest_panel_data;
 mod coop_guest_panel_travel;

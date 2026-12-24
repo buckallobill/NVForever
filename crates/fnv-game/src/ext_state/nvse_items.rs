@@ -6,7 +6,7 @@ use fnv_sim::FormId;
 
 impl Game<'_> {
     /// The ammo a weapon can load: its NAM0, an AMMO or a form list of them.
-    pub(crate) fn weapon_ammo(&self, weapon: FormId) -> Vec<FormId> {
+    pub fn weapon_ammo(&self, weapon: FormId) -> Vec<FormId> {
         let a = match crate::live_reads::record_value(self, weapon, "NAM0", "") {
             Some(XVal::Ref(r)) if r != 0 => FormId(r),
             _ => return Vec::new(),

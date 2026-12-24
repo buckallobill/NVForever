@@ -164,7 +164,7 @@ fn fixture() -> Fixture {
 fn native_mcm_runs_legacy_mod_with_zero_mcm_files() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
 
     // Open Native MCM — mounts virtual 19-child tree with zero XML files on disk.
@@ -227,7 +227,7 @@ fn eval(g: &mut Game<'_>, expr: &str) -> fnv_script::vm::XVal {
 #[test]
 fn vanilla_default_leaves_absent_mcm_unloaded() {
     let f = fixture();
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     g.new_game();
     g.menu = Some(menus::START);
     g.frames(2);
@@ -288,7 +288,7 @@ fn synthetic_shim_refuses_occupied_0xfe_slot_in_255_plugin_load_order() {
     let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
 
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
     g.new_game();
 
     assert!(synthetic_slot_occupied(&g));
@@ -309,7 +309,7 @@ fn synthetic_shim_refuses_occupied_0xfe_slot_in_255_plugin_load_order() {
 fn mcm_driver_snapshot_rejects_invalid_scale_bounds() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
     McmDriver::open(&mut g);
 
@@ -341,7 +341,7 @@ fn mcm_driver_snapshot_rejects_invalid_scale_bounds() {
 fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
     McmDriver::open(&mut g);
 
@@ -394,7 +394,7 @@ fn native_mcm_json_binds_auxvar_uitrait_and_ini() {
 fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
 
     let json = format!(
@@ -467,7 +467,7 @@ fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
 fn native_mcm_json_rejects_path_traversal_and_absolute_paths() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
 
     let tmp = std::env::temp_dir().join(format!("nvf-mcm-json-escape-{}", std::process::id()));
@@ -528,7 +528,7 @@ fn native_mcm_json_rejects_path_traversal_and_absolute_paths() {
 fn native_mcm_json_requirements_resolve_supported_dlls_and_reject_unknown() {
     let f = fixture();
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.new_game();
 
     assert!(requirements_met(
@@ -608,7 +608,7 @@ fn native_mcm_json_invokes_post_change_udf_callback() {
     let data = GameData::build(&lo, &schema, FunctionTable::load(&p).unwrap(), &j, &refs);
 
     let cfg = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
     g.new_game();
     McmDriver::open(&mut g);
     assert_eq!(g.ui_tree.get_float("StartMenu/MCM/_Value1"), Some(0.0));
@@ -699,7 +699,7 @@ fn real_mcm_xml_is_preserved_when_off_and_unloaded_when_on() {
 
     // native_mcm = false (default): external StartMenu/MCM stays intact and visible,
     // real MCM quest runs, and MCM Extender runner files are not suppressed.
-    let mut g_off = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut g_off = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     g_off.new_game();
     g_off.menu = Some(menus::START);
     ui_loading::load(&mut g_off, Box::new(external_mcm_ui_files()), paths());
@@ -719,7 +719,7 @@ fn real_mcm_xml_is_preserved_when_off_and_unloaded_when_on() {
     // hidden virtual 19-child StartMenu/MCM tree, real MCM quest and runner scripts are
     // suppressed, and the real plugin's FormID/index remain preserved.
     let cfg_on = GameConfig { native_mcm: true, ..GameConfig::default() };
-    let mut g_on = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg_on);
+    let mut g_on = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg_on);
     g_on.new_game();
     g_on.menu = Some(menus::START);
     ui_loading::load(&mut g_on, Box::new(external_mcm_ui_files()), paths());

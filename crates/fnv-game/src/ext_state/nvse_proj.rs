@@ -42,7 +42,7 @@ pub struct ProjState {
 }
 
 impl Game<'_> {
-    pub(crate) fn projectile_placed_by_script(&mut self, r: FormId, at: [f32; 3]) {
+    pub fn projectile_placed_by_script(&mut self, r: FormId, at: [f32; 3]) {
         if self.gaps.projs.shots.contains_key(&r) {
             self.gaps.projs.position_sets.insert(r, at);
         }
@@ -76,7 +76,7 @@ impl Game<'_> {
         Some(s)
     }
 
-    pub(crate) fn retire_projectile(&mut self, r: FormId) {
+    pub fn retire_projectile(&mut self, r: FormId) {
         self.gaps.projs.position_sets.remove(&r);
         // Its fuse goes with it (`crate::nvse_jip14`, #2018).
         self.other.jip14.fuses.remove(&r);

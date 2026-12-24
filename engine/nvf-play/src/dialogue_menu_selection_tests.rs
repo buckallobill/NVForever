@@ -4,6 +4,7 @@
 //! path, not tested here. The frame: `crate::dialogue::input` (Enter chooses the selected
 //! challenge, which fails), the hand-off `crate::dialogue::draw`, then this module's
 //! [`draw`], in one update.
+use fnv_extender::traits::*;
 use super::*;
 use crate::script::ScriptState;
 use crate::sim::SimState;

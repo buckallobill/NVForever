@@ -374,7 +374,7 @@ struct Sim<'a> {
 
 fn sim<'a>(f: &'a Fixture, actors: &[u32]) -> Sim<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
+    let game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.5, package_interval: Some(10.0), ..GameConfig::default() });
     let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
     for a in actors {
         ai.add(&game, FormId(*a)).unwrap();

@@ -517,7 +517,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             equipped: extra.equipped,
             quest: false, // below, once the inventory is no longer borrowed
             condition: at,
-            icon: it.as_ref().and_then(|i| i.icon.clone()),
+            icon: None, // below, as `quest`
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: extra.mods,
@@ -531,6 +531,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
     }
     for r in &mut rows {
         r.quest = world.is_quest_item(r.item);
+        r.icon = world.item_icon(r.item);
     }
     sort_rows(&mut rows);
     let value = rows.iter().map(|r| (r.value.unwrap_or(0) + r.mods_value) as i64 * r.count as i64).sum();
@@ -563,7 +564,7 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
             equipped: false,
             quest: world.is_quest_item(s.base),
             condition: at,
-            icon: it.as_ref().and_then(|i| i.icon.clone()),
+            icon: world.item_icon(s.base),
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: s.extra.mods,
@@ -832,7 +833,8 @@ pub struct Quantity {
     /// The row it is for.
     pub side: Side,
     pub row: usize,
-    /// Stable item identity when the list can reorder while the prompt is open (co-op barter).
+    /// Stable item identity: the list can be listed anew while the prompt is open (a co-op
+    /// barter, a script's RefreshItemsList, #9597).
     pub item: Option<FormId>,
     /// Stable row-units identity when multiple rows share `item` (condition/mods in co-op barter).
     pub units: Option<Units>,
@@ -893,7 +895,7 @@ pub struct Trade {
     /// sell them under, in row order.
     pub withheld: Vec<(FormId, &'static str)>,
     /// A script's price multipliers, buying and selling (SetBarterPriceMult,
-    /// `fnv_game::nvse_jip12`), in place of the rules'.
+    /// `fnv_extender::nvse_jip12`), in place of the rules'.
     pub mult_set: [Option<f32>; 2],
     /// Items hidden by `HideItemBarterEx` for this merchant (`1` hidden on vendor's side,
     /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
@@ -917,7 +919,7 @@ pub fn worth_with_vectors(vectors: &BTreeMap<FormId, Vec<(f64, f64)>>, prices: &
     let m = r
         .condition
         .filter(|_| r.kind == Some(ItemKind::Weapon))
-        .and_then(|c| vectors.get(&r.item).and_then(|v| fnv_game::nvse_one111::vector_scale(v, f64::from(c.clamp(0.0, 1.0)))));
+        .and_then(|c| vectors.get(&r.item).and_then(|v| fnv_extender::nvse_one111::vector_scale(v, f64::from(c.clamp(0.0, 1.0)))));
     match m {
         Some(m) => r.value.map(|v| v as f32 * m as f32 + r.mods_value as f32),
         None => r.worth(prices),
@@ -1281,6 +1283,40 @@ pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
         .collect()
 }
 
+/// The container that holds the goods of a merchant without a merchant container (#9777):
+/// in the merchant's cell, owned by it (its base or its reference) in the plugin and still,
+/// still where the plugin placed it, enabled, and of a base with the Respawns flag; the
+/// lowest FormID of several. The merchant trades from it as from a merchant container: it
+/// sells what is in it, pays from its caps and puts what it buys there [hypothesis: observer
+/// check 9777-vendor-without-merchant-container].
+///
+/// Two of the 97 speakers with a ShowBarterMenu line in FalloutNV.esm have no XMRC and own
+/// such a container: Contreras (`SupplyOfficerContrerasREF` 0x000E5517) with 0x000E5516, and
+/// Doctor Kemp (0x000F3BD5) with `DoctorKempStoreREF` 0x000F3BD6. Both containers have the
+/// vendors' container script and hold the vendors' caps; the five other masters have none
+/// [observed: a parse of the owner's plugins, 2026-12-23]. A merchant with a merchant
+/// container (Blake) never gets here, so its boxes stay theft-only (#6193).
+pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
+    let placed = world.placed;
+    let (cell, base) = match world.peek(merchant) {
+        Some(s) => (s.cell?, s.base),
+        None => placed.get(merchant).and_then(|p| Some((p.cell?, p.base)))?,
+    };
+    let owns = |o: Option<FormId>| o.is_some_and(|o| o == base || o == merchant);
+    placed
+        .by_cell
+        .get(&cell)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&r| {
+            let Some(p) = placed.get(r) else { return false };
+            let (item, here, owner) = world.peek(r).map_or((p.base, true, p.owner), |s| (s.base, s.cell == Some(cell) && !s.deleted(), s.extra.owner));
+            r != merchant && here && owns(p.owner) && owns(owner) && world.container_respawns(item) && world.is_enabled(r).unwrap_or(false)
+        })
+        .min()
+}
+
 /// The containers besides its stock whose goods a merchant sells (#6167): container
 /// references now in the merchant's cell, enabled and not deleted, the stock and the
 /// merchant themselves left out, that are
@@ -1387,7 +1423,7 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             equipped: false,
             quest: world.is_quest_item(item),
             condition: None,
-            icon: it.as_ref().and_then(|i| i.icon.clone()),
+            icon: world.item_icon(item),
             price: None,
             bartered: false,
             loaded: false,
@@ -2241,7 +2277,6 @@ impl MenuModel {
     /// are merged into `l.rows` and vanilla Keyring/Caravan Cards pre-folding is deferred to
     /// [`MenuModel::fold_ysi_categories`] so ySI's own Misc categories govern grouping.
     fn fold(&self, l: &mut Listing, world: &World<'_>) {
-        let forms = world.forms;
         if self.has_ysi_categories_for_tab(3) {
             if !self.cards.is_empty() {
                 for &card in &self.cards {
@@ -2258,7 +2293,7 @@ impl MenuModel {
                             equipped: false,
                             quest: false,
                             condition: None,
-                            icon: forms.item(card).and_then(|i| i.icon.clone()),
+                            icon: world.item_icon(card),
                             price: None,
                             bartered: false,
                             loaded: false,
@@ -2303,7 +2338,7 @@ impl MenuModel {
                                 equipped: false,
                                 quest: false,
                                 condition: None,
-                                icon: forms.item(card).and_then(|i| i.icon.clone()),
+                                icon: world.item_icon(card),
                                 price: None,
                                 bartered: false, loaded: false, dim: false,
                                 mods: 0,
@@ -2665,8 +2700,8 @@ impl MenuModel {
             cmd,
             side: self.focus,
             row: self.selected[self.focus as usize],
-            item: None,
-            units: None,
+            item: Some(r.item),
+            units: Some(r.units()),
             max,
             amount: max,
             label: None,
@@ -2675,12 +2710,23 @@ impl MenuModel {
 
     /// The live row a quantity prompt targets, preferring its stable unit/item identity when set.
     pub fn quantity_row(&self, q: &Quantity) -> Option<&Row> {
+        self.list(q.side).rows.get(self.quantity_index(q)?)
+    }
+
+    /// Where [`MenuModel::quantity_row`] stands in its list: its own place while the row there
+    /// is still the one asked for (a barter can list the same units twice, as stock and as
+    /// put up), else the first row that is.
+    fn quantity_index(&self, q: &Quantity) -> Option<usize> {
         let rows = &self.list(q.side).rows;
-        match (q.units, q.item) {
-            (Some(units), _) => rows.iter().find(|r| r.units() == units),
-            (None, Some(item)) => rows.iter().find(|r| r.item == item),
-            (None, None) => rows.get(q.row),
+        let is = |r: &Row| match (q.units, q.item) {
+            (Some(units), _) => r.units() == units,
+            (None, Some(item)) => r.item == item,
+            (None, None) => true,
+        };
+        if rows.get(q.row).is_some_and(is) {
+            return Some(q.row);
         }
+        rows.iter().position(is).filter(|_| q.units.is_some() || q.item.is_some())
     }
 
     /// The weapon units an inventory drop is about to commit, if any.
@@ -2692,7 +2738,7 @@ impl MenuModel {
             if cmd != Command::AmountOk || q.cmd != Command::Drop {
                 return None;
             }
-            (self.lists[q.side as usize].rows.get(q.row)?, q.amount)
+            (self.quantity_row(&q)?, q.amount)
         } else {
             if !matches!(cmd, Command::Drop | Command::DropSingle | Command::DropStack)
                 || self.asks_quantity(world, cmd).is_some()
@@ -2716,10 +2762,15 @@ impl MenuModel {
             Command::AmountOk => {
                 let q = *q;
                 self.quantity = None;
-                // The rows stand still while the prompt is open.
+                // The rows can have been listed anew under the prompt: the item it was opened
+                // for is what moves, as many as are left, or nothing (#9597).
+                let Some((row, left)) = self.quantity_index(&q).map(|i| (i, self.list(q.side).rows[i].count)) else {
+                    self.status = Some("Nothing selected".into());
+                    return Applied::default();
+                };
                 self.focus = q.side;
-                self.selected[q.side as usize] = q.row;
-                self.amount = Some(q.amount);
+                self.selected[q.side as usize] = row;
+                self.amount = Some(q.amount.min(left));
                 return self.apply_with_pickup_guard(world, q.cmd, allow_take);
             }
             _ => {}
@@ -3145,6 +3196,9 @@ mod ysi_categories_tests;
 #[cfg(test)]
 #[path = "model/rename_tests.rs"]
 mod rename_tests;
+#[cfg(test)]
+#[path = "model/icon_tests.rs"]
+mod icon_tests;
 /// [design, #2403] Synthetic list/quantity/confirmation states for detector regressions.
 #[cfg(feature = "report-test-support")]
 #[doc(hidden)]

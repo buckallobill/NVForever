@@ -7,8 +7,8 @@
 /// check that the 10000th output of a default-constructed one is 4123659995].
 #[derive(Debug, Clone)]
 pub struct Mt19937 {
-    pub(crate) state: Box<[u32; 624]>,
-    pub(crate) at: usize,
+    pub state: Box<[u32; 624]>,
+    pub at: usize,
 }
 
 /// One mod's seed: the seed and the generator at its place in the sequence.
@@ -50,7 +50,7 @@ impl Mt19937 {
 }
 
 impl Seeded {
-    pub(crate) fn new(seed: u32) -> Seeded {
+    pub fn new(seed: u32) -> Seeded {
         Seeded { seed, rng: Mt19937::new(seed) }
     }
 }

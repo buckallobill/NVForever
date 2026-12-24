@@ -212,6 +212,14 @@ list, a Vanilla UI Plus-style `_Has360Controller`) are written for the tests in 
 this note describes [design]. The table at the top of that file maps each test to its report
 and the pull request that fixed it.
 
+The same causes run in the game as the `mods-page-*` smoke scenarios
+(`tools/smoke/scenarios/23360-…` to `23470-…`), which need no mod in Data: their stand-ins for
+MCM, two mods and MCM Extender are `tools/smoke/fixtures/mods-page-home` (its README.md),
+plugins kept as text and built for the run [design]. `mods-page-unmodded` is their twin without
+a mod: the pause menu's own column drawn, no Mods entry (the log's `pause menu: the column
+draws …` line). `engine/nvf-play/src/pause/mods_page_smoke_fixture.rs` plays the same files and
+clicks headless.
+
 ## 7. Opt-in Native MCM mode [design]
 
 Following the maintainer decision on #8811 (2026-12-20), NVForever plans an opt-in **Native

@@ -1162,7 +1162,7 @@ fn mirror_dirty_gate_invalidates_tier1_on_same_root_modl_replacement() {
     let refs = Box::leak(Box::<fnv_sim::RefTable>::default());
     let mut game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
     game.scene.watch(FormId(R));
-    fnv_game::nvse::call(
+    fnv_extender::nvse::call(
         &mut game,
         &fnv_game::game::RunCtx::default(),
         "setmodelpath",
@@ -1210,7 +1210,7 @@ fn mirror_dirty_gate_invalidates_tier1_on_same_root_modl_replacement() {
     assert_eq!(counts(&app), (1, 0));
 
     // Frame 3: swap MODL path on the exact same root/components/transforms -> must NOT hit Tier 1.
-    fnv_game::nvse::call(
+    fnv_extender::nvse::call(
         &mut app.world_mut().resource_mut::<CacheTestGame>().0,
         &fnv_game::game::RunCtx::default(),
         "setmodelpath",

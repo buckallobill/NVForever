@@ -4,7 +4,7 @@ The climate, the wind, the moons and lightning, the image space modifiers on, th
 kept and found by grid, the light at a point, fast travel and the load order, the game
 settings as a map, purged references and internal markers, the barter menu's trade, the
 item menus' filters and lists, the recipe menu and AddRecipeCondition, the quantity and
-text input menus, and GetWheelDisabled, in `crates/fnv-game/src/nvse_jip12.rs`. Sources:
+text input menus, and GetWheelDisabled, in `crates/fnv-extender/src/nvse_jip12.rs`. Sources:
 the GECK wiki export, each function's page [documented: the page named]. The probe set
 `jip12` (`tools/capture/jip_probes.py`, lab `L5.ext.jip12`) asks the original what the
 [hypothesis] values below leave open.

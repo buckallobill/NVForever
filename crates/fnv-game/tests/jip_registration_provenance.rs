@@ -91,7 +91,7 @@ fn fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
     let src = MemSource::default().with("owned.xml", "<menu name=\"HUDMainMenu\"><rect name=\"Probe\"><_calls>0</_calls></rect></menu>");
     g.ui_tree.load_menu(&src, "owned.xml").unwrap(); g.ui_tree.update(); g
 }
@@ -99,7 +99,7 @@ fn query(g: &mut Game, body: &str) -> XVal {
     g.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), RunCtx::default()).unwrap_or_else(|e| panic!("{body}: {e}"))
 }
 fn compile(g: &mut Game, path: &str, force: bool) -> u32 {
-    let value = fnv_game::nvse::call(g, &RunCtx::default(), "compilescript", None, &[XVal::Str(path.into()), XVal::Num(if force { 1.0 } else { 0.0 })]).unwrap().unwrap();
+    let value = fnv_extender::nvse::call(g, &RunCtx::default(), "compilescript", None, &[XVal::Str(path.into()), XVal::Num(if force { 1.0 } else { 0.0 })]).unwrap().unwrap();
     match value { XVal::Ref(id) if id != 0 => id, _ => panic!("compile failed: {path}: {value:?}") }
 }
 fn run(g: &mut Game, id: u32) {

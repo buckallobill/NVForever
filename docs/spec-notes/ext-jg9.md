@@ -2,7 +2,7 @@
 
 Sounds played from a file's path, the scripted holotapes, terminal menu items added and
 removed, the audio markers, the player's and actors' moves, and the values scripts read
-from the engine, in `crates/fnv-game/src/nvse_jg9.rs`. Sources: the GECK wiki export
+from the engine, in `crates/fnv-extender/src/nvse_jg9.rs`. Sources: the GECK wiki export
 [documented: the page named, in our own words]; the data files [observed: fnvtool esm
 inventory, bsa list]. Not probed yet: probe set `jg9` (`tools/capture/jip_probes.py`)
 and lab scenario `L5.ext.jg9` are written, not run. Tests: `crates/fnv-game/tests/jg9.rs`;

@@ -6537,7 +6537,7 @@ is solved (ssgi.rs:119-130; rtgi_volume.rs:111-113), without that hook. Under Ph
 lighting the clip is never installed (lights.rs:267-270; `display_clip()` reads that,
 lights.rs:82-84), so a gate `physical_pbr() && !display_clip()` below reads as Physical
 lighting alone. Left out, not checked: Quality, the distance rows, Smooth terrain, the decal
-limit, occlusion culling, and the World and Animation rows.
+limit and occlusion culling.
 
 | Row key | Under Display lighting | Under Physical lighting | Source |
 |---|---|---|---|

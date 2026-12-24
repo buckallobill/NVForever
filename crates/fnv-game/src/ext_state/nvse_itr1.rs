@@ -20,17 +20,17 @@ pub struct ItrKept {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct KeyGesture {
-    pub(crate) pressed_at: f64,
-    pub(crate) down: bool,
-    pub(crate) tap_pending: bool,
-    pub(crate) next_hold_at: f64,
+pub struct KeyGesture {
+    pub pressed_at: f64,
+    pub down: bool,
+    pub tap_pending: bool,
+    pub next_hold_at: f64,
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct KeyGestures {
-    pub(crate) now: f64,
-    pub(crate) keys: BTreeMap<u16, KeyGesture>,
+pub struct KeyGestures {
+    pub now: f64,
+    pub keys: BTreeMap<u16, KeyGesture>,
 }
 
 /// The dialogue camera's settings (SetDialogueCamera…). Read by the engine's dialogue
@@ -87,14 +87,14 @@ pub struct RadioPlaying {
 pub struct ItrState {
     pub kept: ItrKept,
     /// Weapon slot callbacks suppress nested delivery.
-    pub(crate) dispatching_weapon_event: bool,
+    pub dispatching_weapon_event: bool,
     /// DisableCrouching's actors.
     pub no_crouch: BTreeSet<FormId>,
     /// ForceCrouch's crouch (true) or stand (false), over DisableCrouching.
     pub crouch: BTreeMap<FormId, bool>,
     /// SetOnContactWatch's references.
     pub contact_watch: BTreeSet<FormId>,
-    pub(crate) active_contacts: BTreeSet<crate::itr_contacts::Contact>,
+    pub active_contacts: BTreeSet<crate::itr_contacts::Contact>,
     /// SetAlertNS's alerts: the game time it ends, `None` for no timer.
     pub alerts: BTreeMap<FormId, Option<f64>>,
     /// SetAimZoomFirstPersonOnly; `None` never set (the INI's value: off, NVForever reads
@@ -105,11 +105,11 @@ pub struct ItrState {
     pub dialogue_camera: DialogueCamera,
     /// DisableKeyEx's mask groups by key: a key stays disabled while one is left.
     pub key_masks: BTreeMap<u16, BTreeSet<i64>>,
-    pub(crate) key_gestures: KeyGestures,
+    pub key_gestures: KeyGestures,
     /// SetEyeMesh's meshes by eyes form: left, right.
     pub eye_meshes: HashMap<FormId, (String, String)>,
     /// Last audible track sent to ITR listeners, independent of broadcast scripts.
-    pub(crate) radio_track_event: Option<(FormId, FormId, String, bool)>,
+    pub radio_track_event: Option<(FormId, FormId, String, bool)>,
     /// The injected radio queue (paths under Data\Sound\), at most 8, and its loop switch.
     pub radio_queue: VecDeque<String>,
     pub radio_loop: bool,
@@ -117,7 +117,7 @@ pub struct ItrState {
     pub radio_play_now: Option<String>,
     pub radio_skips: u32,
     pub radio_playing: Option<RadioPlaying>,
-    pub(crate) casino_bans: Vec<FormId>,
+    pub casino_bans: Vec<FormId>,
     pub tile_watches: Vec<TileWatch>,
     pub next_watch: u32,
     /// SetUIAlphaMap's textures (as the script names them) and SetUITexOffset's offsets
@@ -129,7 +129,7 @@ pub struct ItrState {
     pub tex_offsets: BTreeMap<TileId, (f64, f64)>,
     /// Monotonic counter bumped when `alpha_maps` or `tex_offsets` changes so the tile
     /// HUD cache can stay active even when mods attach texture transforms [design].
-    pub(crate) tile_tex_gen: u64,
+    pub tile_tex_gen: u64,
     /// SetWeaponEmissiveColor's red, green, blue and multiplier while it holds.
     pub emissive: Option<[f64; 4]>,
     /// The corner messages queued since the last frame for `ITR:OnCornerMessage`'s
@@ -164,19 +164,19 @@ impl Game<'_> {
 
     /// Crouching as ITR rules it: `Some(true/false)` ForceCrouch's word, `Some(false)`
     /// DisableCrouching, `None` the game's own rule ([`Game::sneaks`]).
-    pub(crate) fn itr_crouch(&self, actor: FormId) -> Option<bool> {
+    pub fn itr_crouch(&self, actor: FormId) -> Option<bool> {
         let s = &self.other.itr;
         s.crouch.get(&actor).copied().or_else(|| s.no_crouch.contains(&actor).then_some(false))
     }
 
     /// Whether SetAlertNS holds the actor alert.
-    pub(crate) fn itr_alert(&self, actor: FormId) -> bool {
+    pub fn itr_alert(&self, actor: FormId) -> bool {
         self.other.itr.alerts.contains_key(&actor)
     }
 
     /// A station's line starts or ends (`crate::radio`): what GetPlayingRadioTrack reads
     /// while the engine has said nothing else.
-    pub(crate) fn itr_radio_line(&mut self, station: FormId, info: FormId, begins: bool) {
+    pub fn itr_radio_line(&mut self, station: FormId, info: FormId, begins: bool) {
         let s = &mut self.other.itr;
         if begins {
             s.radio_playing = Some(RadioPlaying { track: Some(info), file: String::new(), station: Some(station) });

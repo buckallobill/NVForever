@@ -1038,7 +1038,7 @@ fn swing(
     let delay = times.hit.get(&id).copied().unwrap_or(DEFAULT_HIT);
     let dir = vec::normalize(vec::sub(tchest, x.eyes));
     sw.blows.push((delay, ActorStrike { attacker: me, target: w.target, weapon, creature_damage, point: tchest, dir, anim: None }));
-    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)] };
+    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)], turn: None };
     anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: None, swing: Some(pick) });
     s.stats.blows += 1;
     sw.strike_in = STRIKE_SECONDS / speed;

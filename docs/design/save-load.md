@@ -551,6 +551,7 @@ Log `pause menu: rename <name>?`, `pause menu: renamed <old> to <new>`, `pause m
 refused: <why> (<error>)`, `pause menu: rename cancelled`. Tests: `fnv-save`'s
 `a_renamed_save_lists_under_its_new_name_with_its_body_and_thumbnail` and the three after
 it (temporary folders), nvf-play's `the_load_page_renames_a_save_and_refuses_a_name_in_use`.
+A rename fires the extender's rename events (#9155; ext-events.md §2.2).
 Not seen in a game run yet: the prompt as drawn.
 
 ### 6.2 Import original game saves

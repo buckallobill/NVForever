@@ -1,6 +1,6 @@
 # JIP LN NVSE, batch 6 (2026-11-01, #1006)
 
-Destruction data, creature data and messages, in `crates/fnv-game/src/nvse_jip6.rs`.
+Destruction data, creature data and messages, in `crates/fnv-extender/src/nvse_jip6.rs`.
 Sources: the GECK wiki export, each function's page [documented: the page named]; the
 fields: xEdit's record definitions as the schema keeps them (`schemas/fnv/common.json`
 DEST/DSTD/DMDL, `gameplay.json` CREA and MESG). Not probed in the original: the extender

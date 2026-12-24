@@ -693,10 +693,10 @@ pub(crate) fn tick(
     if live.len() != m.live.len() {
         info!("mines: {} live mine(s) in the loaded cells", live.len());
     }
-    // Scripts' GetMineArmed (`fnv_game::nvse_gaps`): live mines not going off and not
+    // Scripts' GetMineArmed (`fnv_extender::nvse_gaps`): live mines not going off and not
     // the player's.
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-        // GetMineArmedEx (`fnv_game::nvse_jg6`): the player's live mines too.
+        // GetMineArmedEx (`fnv_extender::nvse_jg6`): the player's live mines too.
         rt.game.other.jg6.armed_mines_all = live.keys().filter(|id| !m.burning.contains_key(id)).copied().collect();
         rt.game.gaps.armed_mines = live
             .keys()

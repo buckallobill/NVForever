@@ -54,23 +54,23 @@ impl TraitState {
 
     /// Record a live change to an `IMGS` trait (`SetImageSpaceTrait`) or worldspace
     /// image-space assignment (`SetWorldspaceImagespace`).
-    pub(crate) fn note_image_space_change(&mut self) {
+    pub fn note_image_space_change(&mut self) {
         self.image_space_revision = self.image_space_revision.wrapping_add(1);
     }
 
     /// Record a live change to a weather fog trait (`15..=20`).
-    pub(crate) fn note_weather_fog_change(&mut self) {
+    pub fn note_weather_fog_change(&mut self) {
         self.weather_fog_revision = self.weather_fog_revision.wrapping_add(1);
     }
 
     /// Record a live change to a weather RGB colour (`SetWeatherRGBColor`), weather
     /// image-space adapter (`SetWeatherImageSpaceMod`), or weather transition override
     /// (`SetWeatherTransitionTimeOverride`).
-    pub(crate) fn note_weather_visual_change(&mut self) {
+    pub fn note_weather_visual_change(&mut self) {
         self.weather_visual_revision = self.weather_visual_revision.wrapping_add(1);
     }
 }
 
-pub(crate) const IMAD: u8 = 4;
+pub const IMAD: u8 = 4;
 
-pub(crate) static NEXT_TRAIT_STATE_ID: AtomicU64 = AtomicU64::new(1);
+pub static NEXT_TRAIT_STATE_ID: AtomicU64 = AtomicU64::new(1);

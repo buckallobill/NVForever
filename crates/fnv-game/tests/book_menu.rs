@@ -112,7 +112,7 @@ impl Fixture {
     }
 
     fn game(&self) -> Game<'_> {
-        let mut g = Game::new(
+        let mut g = fnv_extender::new_game(
             &self.data,
             World::new(&self.forms, &self.refs, Default::default()),
             GameConfig {
@@ -311,7 +311,7 @@ fn snapshot_and_restore_never_strand_book_menu_without_open_book() {
     assert_eq!(snap.menu, Some(menus::INVENTORY));
     assert_eq!(snap.menu_under, None);
 
-    let mut restored = Game::restore(
+    let mut restored = fnv_extender::restore(
         &f.data,
         World::new(&f.forms, &f.refs, Default::default()),
         GameConfig { strict: true, ..Default::default() },

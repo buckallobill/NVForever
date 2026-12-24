@@ -67,7 +67,7 @@ pub fn row_of(world: &World<'_>, item: u32, units: Units, count: u16) -> Row {
         equipped: false,
         quest: false,
         condition: units.at,
-        icon: it.as_ref().and_then(|i| i.icon.clone()),
+        icon: world.item_icon(id),
         price: None,
         bartered: false,
         loaded: false,

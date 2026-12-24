@@ -498,7 +498,7 @@ fn dump_units(units: &[ScriptUnit], table: &FunctionTable, plugin: Option<&str>,
 /// one frame, as nvf_capture runs one step per game loop (xnvse-capture.md §4); first a
 /// move to `start_cell` when given.
 pub(crate) fn query_input(job: &Value, start_cell: Option<&str>) -> anyhow::Result<(String, Value)> {
-    let (set, steps) = fnv_game::ext_probes::query_steps(job).map_err(anyhow::Error::msg)?;
+    let (set, steps) = fnv_extender::ext_probes::query_steps(job).map_err(anyhow::Error::msg)?;
     let mut actions = Vec::new();
     if let Some(cell) = start_cell {
         actions.push(json!({"op": "go_to_cell", "cell": cell}));
@@ -531,7 +531,7 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
     let refs = fnv_sim::RefTable::build(&order, &schema);
     let data = fnv_game::GameData::build(&order, &schema, table, &fjson, &refs);
     let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
-    let mut g = fnv_game::game::Game::new(&data, world, fnv_game::game::GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, world, fnv_game::game::GameConfig::default());
     let rows = |runs: Vec<SrRun>| -> Vec<Value> {
         runs.into_iter()
             .map(|r| match r.result {
@@ -574,9 +574,9 @@ fn script_runner(lo: &LoadOrderArgs, schema: &Path, functions: Option<PathBuf>, 
 
 /// fnv.ext.probes/1 from a run's query observations, as jip_probes.py's collector writes
 /// it from the game's capture: numbers as `%.6g`, errors listed apart
-/// (`fnv_game::ext_probes`, shared with the engine's query job).
+/// (`fnv_extender::ext_probes`, shared with the engine's query job).
 pub(crate) fn queries_doc(set: &str, trace: &Value) -> Value {
-    fnv_game::ext_probes::probes_doc(set, trace["observations"].as_array().into_iter().flatten(), "fnvtool ext queries")
+    fnv_extender::ext_probes::probes_doc(set, trace["observations"].as_array().into_iter().flatten(), "fnvtool ext queries")
 }
 
 /// Extender function names and aliases (lower case) → (catalogue name, origin). A word that
@@ -1168,7 +1168,7 @@ End
         let forms = fnv_sim::FormStore::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, table, &fjson, &refs);
         let world = fnv_sim::World::new(&forms, &refs, Default::default());
-        let mut game = fnv_game::Game::new(&data, world, Default::default());
+        let mut game = fnv_extender::new_game(&data, world, Default::default());
         game.run_source("ref r\nPrintC \"authored-print-witness\"\nr.Disable\n", Default::default()).unwrap();
         use fnv_game::trace::EventKind;
         assert!(game.events.iter().any(|e| matches!(&e.kind, EventKind::CallFailed { error, .. } if error.contains("empty reference"))), "{:?}", game.events);

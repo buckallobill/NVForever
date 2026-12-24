@@ -52,7 +52,7 @@ impl Game<'_> {
     }
 
     /// GetSoldItemInvRef: the item an `OnSell` handler is running for, else 0.
-    pub(crate) fn sold_item_inv_ref(&self) -> FormId {
+    pub fn sold_item_inv_ref(&self) -> FormId {
         self.other.sold_item.unwrap_or(FormId(0))
     }
 }

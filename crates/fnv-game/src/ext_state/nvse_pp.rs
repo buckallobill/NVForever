@@ -110,9 +110,9 @@ pub struct Instance {
 /// the new one starts).
 #[derive(Debug, Clone, Default)]
 pub struct PpSession {
-    pub(crate) handlers: Vec<InstanceHandler>,
-    pub(crate) mod_handlers: Vec<ModHandler>,
-    pub(crate) gone: Vec<(FormId, String)>,
+    pub handlers: Vec<InstanceHandler>,
+    pub mod_handlers: Vec<ModHandler>,
+    pub gone: Vec<(FormId, String)>,
 }
 
 /// The most distinct texts EvaluateString compiles in one game (`Game::evaluate_string`).
@@ -120,7 +120,7 @@ pub const EVALUATE_MAX: usize = 1_024;
 
 impl Game<'_> {
     /// An object's base form, through references and inventory references.
-    pub(crate) fn pp_base(&self, f: FormId) -> FormId {
+    pub fn pp_base(&self, f: FormId) -> FormId {
         crate::functions::base_of(self, f).unwrap_or(f)
     }
 }
@@ -128,7 +128,7 @@ impl Game<'_> {
 impl Game<'_> {
     /// The saved instances back after a load (`Game::restore`): each is a clone of its base
     /// form again, with its editor ID.
-    pub(crate) fn pp_restore_instances(&mut self, saved: &[(FormId, Instance)]) {
+    pub fn pp_restore_instances(&mut self, saved: &[(FormId, Instance)]) {
         for (id, i) in saved {
             self.clones.insert(*id, i.parent);
             self.clones_revision = crate::ext_state::nvse_data::next_revision();
@@ -142,7 +142,7 @@ impl Game<'_> {
 
     /// What lasts across a load ([`PpSession`]): handlers of function scripts (a lambda
     /// belongs to the old game [hypothesis, as the event handlers]).
-    pub(crate) fn pp_take_session(&mut self) -> PpSession {
+    pub fn pp_take_session(&mut self) -> PpSession {
         let script = |f: &XVal| self.session_function(f);
         PpSession {
             handlers: self.pp.handlers.iter().filter(|h| script(&h.func)).cloned().collect(),

@@ -1274,10 +1274,42 @@ fn a_missing_need_blocks_and_opens_the_card_a_source_lists() {
     press_on(&mut window, &mut browser, &home);
     let words = window.settle(&mut browser, &home);
     assert!(shows(&words, "Can't turn on top-mod"), "{words:?}");
-    assert!(shows(&words, "top-mod needs mod-000 (^1), which is not installed."));
+    assert!(shows(&words, "top-mod needs mod-000 (any 1.x release), which is not installed."));
     window.click(&mut browser, &home, "Open its card");
     assert!(browser.tab == Tab::Browse);
     assert_eq!(browser.selected.as_ref().map(|(_, id)| id.as_str()), Some("mod-000"));
+}
+
+/// The refusal puts the needed mod's version rule in words, and shows it as written only when it
+/// has no plain form (#8692).
+#[test]
+fn a_refusal_says_which_version_is_needed_in_words() {
+    let (_temp, home, mut browser, mut window) = switch_browser();
+    for (rule, installed, text) in [
+        ("^0.2", None, "top-mod needs dep-mod (any 0.2 release), which is not installed."),
+        ("*", None, "top-mod needs dep-mod, which is not installed."),
+        ("<0.3", None, "top-mod needs dep-mod (<0.3), which is not installed."),
+        ("^0.2", Some("0.3.0"), "top-mod needs dep-mod (any 0.2 release); version 0.3.0 is installed."),
+        (">=1.0", Some("0.9.0"), "top-mod needs dep-mod (1.0 or later); version 0.9.0 is installed."),
+        ("<0.3", Some("0.3.0"), "top-mod needs dep-mod (<0.3); version 0.3.0 is installed."),
+        ("*", Some("1.0.0-beta.1"), "top-mod needs dep-mod (any full release); version 1.0.0-beta.1 is installed."),
+    ] {
+        let dep = home.root.join("codemods/dep-mod");
+        let _ = std::fs::remove_dir_all(&dep);
+        if let Some(version) = installed {
+            hand_mod(&home, "dep-mod", &[], "");
+            let manifest = dep.join("codemod.toml");
+            let written = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(&manifest, written.replace("\"1.0.0\"", &format!("{version:?}"))).unwrap();
+        }
+        hand_mod(&home, "top-mod", &[], &format!("[load]\nrequires = [{{id = \"dep-mod\", version = \"{rule}\"}}]"));
+        browser.local = None;
+        browser.prompt = None;
+        window.settle(&mut browser, &home);
+        press_on(&mut window, &mut browser, &home);
+        let words = window.settle(&mut browser, &home);
+        assert!(shows(&words, text), "{text} in {words:?}");
+    }
 }
 
 #[test]

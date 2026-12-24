@@ -695,6 +695,9 @@ pub struct Character {
     /// Notes and holotapes the character carries in its Pip-Boy.
     #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
     pub notes: BTreeSet<FormId>,
+    /// `PlayerState::note_order`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub note_order: Vec<FormId>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub power_armor: bool,
     #[serde(skip_serializing_if = "crate::caravan::CaravanState::is_empty", default)]
@@ -730,6 +733,7 @@ impl Character {
             misc_stats: p.misc_stats.clone(),
             dead_count: p.dead_count.clone(),
             notes: p.notes.clone(),
+            note_order: p.note_order.clone(),
             power_armor: p.power_armor,
             caravan: p.caravan.clone(),
             character_id: p.character_id,
@@ -759,6 +763,7 @@ impl Character {
         p.misc_stats = self.misc_stats.clone();
         p.dead_count = self.dead_count.clone();
         p.notes = self.notes.clone();
+        p.note_order = self.note_order.clone();
         p.power_armor = self.power_armor;
         p.caravan = self.caravan.clone();
         p.character_id = self.character_id;
@@ -1103,6 +1108,12 @@ impl Game<'_> {
     /// ([`Game::coop_actors`]).
     pub fn is_coop_actor(&self, r: FormId) -> bool {
         self.coop_actors.contains_key(&r)
+    }
+
+    pub(crate) fn living_players(&self) -> impl Iterator<Item = FormId> + '_ {
+        std::iter::once(FormId::PLAYER_REF)
+            .chain(self.coop_actors.keys().copied().filter(move |&r| self.present(r)))
+            .filter(move |&r| !self.is_dead(r))
     }
 
     pub fn is_coop_player(&self, r: FormId) -> bool {

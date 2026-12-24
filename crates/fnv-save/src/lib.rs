@@ -2315,6 +2315,21 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// A perk a code mod registered and the player took (#6540): loaded with the mod
+    /// off, the rank and its place in the order go and the plugins' perks stay; loaded
+    /// with the form under another id, both follow it.
+    #[test]
+    fn a_taken_registered_perk_goes_with_its_mod_and_follows_its_form() {
+        let body = || serde_json::json!({"player": {"perks": {"0x00031DB4": 2, "0xFE7F8000": 1}, "perk_order": ["0xFE7F8000", "0x00031DB4"]}});
+        let mut off = body();
+        let report = rebind_runtime_forms_json(&mut off, &BTreeMap::new(), &std::collections::BTreeSet::from([0xFE7F_8000]));
+        assert_eq!(off, serde_json::json!({"player": {"perks": {"0x00031DB4": 2}, "perk_order": ["0x00031DB4"]}}));
+        assert_eq!((report.dropped_refs, report.dropped_items), (1, 1));
+        let mut moved = body();
+        rebind_runtime_forms_json(&mut moved, &BTreeMap::from([(0xFE7F_8000, 0xFE7F_8005)]), &std::collections::BTreeSet::new());
+        assert_eq!(moved, serde_json::json!({"player": {"perks": {"0x00031DB4": 2, "0xFE7F8005": 1}, "perk_order": ["0xFE7F8005", "0x00031DB4"]}}));
+    }
+
     #[test]
     fn rebind_runtime_forms_json_swap_and_chain_no_clobber() {
         let a = CODEMOD_RUNTIME_FORM_BASE;

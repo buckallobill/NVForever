@@ -6413,7 +6413,7 @@ SHOWOFF5_PROBES = (
 )
 
 # lutana1 (writes, session only, each change put back; #1009, PR #1776): Lutana batch 1
-# (docs/spec-notes/ext-lutana.md, crates/fnv-game/src/nvse_lutana.rs), the 92 functions on
+# (docs/spec-notes/ext-lutana.md, crates/fnv-extender/src/nvse_lutana.rs), the 92 functions on
 # main, run through the installed JIP LN. FalloutNV.esm forms [observed: fnvtool esm
 # inventory and decode; world refs]:
 # - CHAL: NVChallengeKillOne (Kill from a Form List, threshold 250, flags 2, interval 50,

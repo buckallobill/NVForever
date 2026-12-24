@@ -27,7 +27,7 @@ pub struct AnimPaths {
     /// (`PlayAnimationPath`) and frequency-scaled `GetAnimCurrentTime` deltas while
     /// `ScriptSequence::clock_offset` stays fixed for unscaled `lastTime`
     /// [observed: `w4e_08_knvse_legacy_anim_time`, #3803].
-    pub(crate) sequence_clocks: HashMap<(FormId, bool, String), SequenceClock>,
+    pub sequence_clocks: HashMap<(FormId, bool, String), SequenceClock>,
     /// Paused time and weight, retained with the session's existing sequence clocks.
     pub sequence_resume: HashMap<(FormId, bool, String), (f64, f32)>,
     pub next_sequence: u32,
@@ -48,7 +48,7 @@ pub struct ScriptSequence {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SequenceClock {
+pub struct SequenceClock {
     pub initialized: bool,
     pub current_time: f64,
     pub last_clock: f64,

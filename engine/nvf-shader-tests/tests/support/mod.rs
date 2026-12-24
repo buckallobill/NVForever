@@ -159,12 +159,17 @@ impl Compiler {
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
                 // A shader that enables ray queries (nvforever's RT effects) is validated as on
                 // a device that has them as well: the defaults (cube arrays among them, which
-                // the NIF point shadows use) with RAY_QUERY added; every other with the defaults.
-                let capabilities = if wgsl.contains("enable wgpu_ray_query") {
+                // the NIF point shadows use) with RAY_QUERY added. Bindless devices also
+                // support non-uniform texture and sampler indexing.
+                let mut capabilities = if wgsl.contains("enable wgpu_ray_query") {
                     naga::valid::Capabilities::default() | naga::valid::Capabilities::RAY_QUERY
                 } else {
                     naga::valid::Capabilities::default()
                 };
+                if wgsl.contains("binding_array<") || wgsl.contains("enable wgpu_binding_array") {
+                    capabilities |= naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+                }
                 let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
                     .validate(&module)
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
@@ -292,6 +297,10 @@ impl Compiler {
     }
 
     pub fn compile(&mut self, name: &str, extra: &[&'static str]) -> Arc<Compiled> {
+        self.compile_with_uvs(name, extra, true)
+    }
+
+    pub fn compile_with_uvs(&mut self, name: &str, extra: &[&'static str], uvs: bool) -> Arc<Compiled> {
         // Representative storage-buffer mesh view; constants are the renderer's
         // specialization inputs, not substitute shader declarations.
         let prepass =
@@ -310,6 +319,7 @@ impl Compiler {
             "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_6",
         ]
         .into_iter()
+        .filter(|name| uvs || !name.starts_with("VERTEX_UVS"))
         .map(Into::into)
         .collect();
         if prepass && !extra.contains(&"PREPASS_PIPELINE") {

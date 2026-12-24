@@ -278,7 +278,7 @@ fn lookup(play: &PlayWorld, rt: &Runtime, r: FormId, pose: Pose) -> Lookup {
     let Some(placed) = rt.game.world.placed.get(r) else { return Lookup::Shapes(Vec::new()) };
     let (pos, rot, scale) = pose;
     let rot = ref_rotation(rot);
-    // AddPrimitive's and SetPrimitiveBound's (`fnv_game::nvse_jip14`) before the record's.
+    // AddPrimitive's and SetPrimitiveBound's (`fnv_extender::nvse_jip14`) before the record's.
     if let Some((sphere, b)) = rt.game.script_primitive(r) {
         let kind = if sphere { TriggerKind::Sphere { radius: b[0].abs() } } else { TriggerKind::Box { half_extents: b.map(f32::abs) } };
         return Lookup::Shapes(vec![TriggerShape { pos, rot, scale, kind }]);
@@ -654,14 +654,17 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     }
     // Each trigger's OnTrigger is its script's run for this frame, once however many
     // actors are inside (`Game::trigger_frame`: GetSecondsPassed counts from it).
-    let running: BTreeSet<FormId> = ch.inside.iter().map(|&(t, _)| t).collect();
+    // Co-op: the player's runs wait while a conversation is open that the world runs on
+    // behind (`Game::trigger_waits_for_talk`, #6807).
+    let inside: Vec<(FormId, FormId)> = ch.inside.iter().copied().filter(|&(t, a)| a != FormId::PLAYER_REF || !g.trigger_waits_for_talk(t)).collect();
+    let running: BTreeSet<FormId> = inside.iter().map(|&(t, _)| t).collect();
     for &t in &running {
         g.trigger_frame(t);
     }
     // The runs for the second and later actors inside one trigger come 0 s after its
     // first (`Game::trigger_again`, issue #2455).
     let mut ran = BTreeSet::new();
-    for &(t, a) in &ch.inside {
+    for &(t, a) in &inside {
         if !ran.insert(t) {
             g.trigger_again(t);
         }

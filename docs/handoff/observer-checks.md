@@ -1427,7 +1427,9 @@ The numbers above stay put so links to them hold; each item here gives its own p
     `hud_container_*`, parts c, d and g retaken since, with shots.) With a long list on both
     sides at 1280 x 720: (a) does a selected row show a faint fill beside its lines, and how
     faint against NVForever's `_NVFHotrectFill`? (b) DAM and DPS on a weapon's card: do they
-    fade into each other at one place, how fast, and is DPS ever above DAM? (c) what does
+    fade into each other at one place, how fast, and is DPS ever above DAM? [Partly answered
+    2026-12-23, #9474, combat-rules.md §17: in turn at one place, one fading into the other.]
+    (c) what does
     `CNDArrows` (`repair_meter_pips.dds`) show at a weapon's and armour's condition, and does it
     move with it? (d) keys: do the arrow keys and W/S move a row, A the Take All only?
     (e) the wheel: does `_wheelmoved` move the list and not the selection, and by what? (f)
@@ -1964,7 +1966,7 @@ Fallout Behavior, Weapon Drawn, Continue During Combat).
     `"hNVSE"`; and for the plugins whose registered name no page gives (ITR, One111,
     ppNVSE, vheyes-nvse), the name each prints in `nvse.log` and its version. In the same
     run `IsDLLLoaded` with each plugin's file name without `.dll`, for
-    `fnv_game::nvse_plugins::DLLS`, which still lists only the five plugins of the first
+    `fnv_extender::nvse_plugins::DLLS`, which still lists only the five plugins of the first
     probe install.
 
 ## Added 2026-11-12 (created actors' editor location, issue #2278)
@@ -2094,6 +2096,10 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      leave a metal impact on the link? Then the same at the gate leaves (28, where a 9mm
      should stop) as a control. The same question for a utility room's ceiling grate
      (layer 3 at 183 units, e.g. utlrmwall01.nif), shot from below.
+     **For layer 26, answered 2026-12-24** (#9781, combat-rules.md "The world"): 9mm, 10mm and
+     laser shots pass a barbed wire body on Transparent Small, without the projectile flag.
+     So the gate leaves (28) may let a 9mm through too and are no control: shoot at a wall
+     or post on layer 1 for that.
 
 ## Added 2026-11-14 (the drinking idle, #2349)
 
@@ -2623,6 +2629,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      from the Mojave outside Freeside and inside the dam's visitor centre. Also: does
      the World Map draw a second marker at the Strip's gate while the player is on the
      Strip?
+     **Partly answered 2026-12-24** (#9772, pipboy.md): from Zion with VMQ01 active, the
+     World Map marks the target's own outdoor coordinates on the map shown, not the way
+     out, and the compass points at the door out. VMQ05 and the Strip were not tried.
 
 ## Added 2026-11-14 (allies of an actor given StartCombat, #2520)
 
@@ -2730,14 +2739,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
     Bleak Venom: note the prompt's words and buttons. Then hit a target and count the hits
     until the poison's effect stops coming (watch its Health or the Pip-Boy's weapon
     card). Try it with a pistol in hand too: refused (sPoisonNoWeaponMessage) or not?
-190. **Where does the grenade indicator stand?** (P3; `nvf_play::grenade_indicator`.) The menu
-    files give its picture (`template_explosive_indicator`, an arc with a point) and an
-    empty `Explosive_positioning_rect` the game's code moves [documented]. NVForever puts
-    it on the grenade upright while the grenade is in view, else on the view's edge
-    turned to point at it, for a grenade whose blast radius + 64 reaches the player
-    [hypothesis: all of it]. Throw a frag grenade near your feet, then one behind you, and
-    take a frame of each: where is the mark, is it turned, does it show for one landing
-    far off, and does it show for your own grenade?
+190. **How near does a grenade show its indicator, and does your own?** (P3;
+    `nvf_play::grenade_indicator`.) The place and the turn are settled by the owner's word
+    (2026-12-22, #9664; hud.md §15): the mark stays round the crosshair and turns so its
+    point faces the explosive. Left to answer: NVForever shows it for a grenade whose blast
+    radius + 64 reaches the player [hypothesis], and for the player's own once it is 0.5 s
+    out of the hand [design]. Have a frag grenade land near you, then others farther and
+    farther off, and take a frame of each: at what distance does the mark stop showing?
+    Then throw one of your own at your feet: does it show, and how soon after the throw?
 191. **What does the idle vanity camera do?** (P3; `nvf_play::vanity`.) The master sets
     `fVanityModeAutoDelay` to 120 [observed]; NVForever takes it as the seconds without
     input before the camera circles the player, turning 0.15 rad/s, ended by any input
@@ -3464,6 +3473,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design: `hitvol::sync_volumes`, #2535] The wider circle also stays when a
      fighter stops and its walking character is removed; standing attack blocks
      therefore retain both creatures' widths.
+
+     **More creatures, 2026-12-24** (#9452, combat-rules.md §10.2): eight creatures and a
+     super mutant with a sledge, three fights each, medians of 1.6 to 3.4 s between blows,
+     with uneven pauses for all of them.
 
      **Still open:** the original's extra pause after action 4 (3/14 attacks at once,
      others after 0.1–2.1 s) is not built; what chooses its duration? Against a player

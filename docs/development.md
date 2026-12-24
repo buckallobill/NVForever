@@ -327,6 +327,10 @@ crates/
   fnv-game      game rules: script instances, quests, conditions, events, functions, runner,
                 dialogue, detection, combat rules, crime and karma, aid, lockpicking,
                 hacking, followers
+  fnv-extender  the script extender functions (`nvse*`), over fnv-game: make games with its
+                `new_game` and `restore`, which install them. Its unit tests are built and
+                run with fnv-game's (`cargo test -p fnv-game --lib nvse_jip2`), its
+                integration tests are in crates/fnv-game/tests
   fnv-ai        AI packages carried out: destinations, navmesh travel, sandboxing, alert states
   fnv-nav       navmeshes: nav graph of a load order, paths, path following
   fnv-combat    weapons, ammo, projectiles, explosions, body parts, damage rules

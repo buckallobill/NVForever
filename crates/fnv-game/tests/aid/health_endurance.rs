@@ -165,7 +165,7 @@ fn b_control(extra: bool) {
     g.advance_effects(1.);
     let snapshot = g.snapshot();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut g = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
     let timer = |g: &Game, id| {
         g.effects
             .iter()

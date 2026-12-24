@@ -193,9 +193,10 @@ Not built, though the original has them:
   (`nvf_play::script` `script_move`, #9289) [hypothesis: the Dunwich Building's vision of
   the past under Tale of Two Wastelands moves the player twice a few thousand units within
   one cell, one second apart, under an image-space flash, which suggests no screen;
-  observer check 9289-same-cell-moveto]. A move to another cell or worldspace, and a far
-  move outdoors, stays a travel behind the loading screen [design]. Moves of a step or
-  less have their own rule (#8915).
+  observer check 9289-same-cell-moveto]. As on a travel, furniture holding the player lets
+  go and the target is checked for a floor like any arrival (#9791) [design]. A move to
+  another cell or worldspace, and a far move outdoors, stays a travel behind the loading
+  screen [design]. Moves of a step or less have their own rule (#8915).
 
 ## 5. Behind the main menu
 

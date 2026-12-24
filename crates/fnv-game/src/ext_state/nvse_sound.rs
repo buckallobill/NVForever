@@ -63,7 +63,7 @@ impl SoundState {
         self.record_engine_sound(sound, source, frame, seconds, true);
     }
 
-    pub(crate) fn record_engine_sound(&mut self, sound: FormId, source: FormId, frame: u64, seconds: f64, anim_key: bool) {
+    pub fn record_engine_sound(&mut self, sound: FormId, source: FormId, frame: u64, seconds: f64, anim_key: bool) {
         self.next_id = self.next_id.wrapping_add(1);
         let until = Some(self.clock + seconds);
         self.played.push(Played { id: self.next_id, sound, source: Some(source), frame, until, looping: false, anim_key, stopped: None });
@@ -90,11 +90,11 @@ impl SoundState {
     }
 
     /// Stop the playings eligible for StopSoundLooping and the path sound commands.
-    pub(crate) fn stop_stoppable(&mut self, sound: FormId, frame: u64) {
+    pub fn stop_stoppable(&mut self, sound: FormId, frame: u64) {
         self.stop_matching(sound, frame, false);
     }
 
-    pub(crate) fn stop_matching(&mut self, sound: FormId, frame: u64, include_anim_keys: bool) {
+    pub fn stop_matching(&mut self, sound: FormId, frame: u64, include_anim_keys: bool) {
         let mut any = false;
         for p in self.played.iter_mut().filter(|p| p.sound == sound && p.stopped.is_none() && (include_anim_keys || !p.anim_key)) {
             p.stopped = Some(frame);
@@ -116,7 +116,7 @@ impl SoundState {
     /// for, until its end, and in the frame StopSound stopped it [observed: sound1 on both
     /// machines, sound2a–d (twice) and sky-sound, IsSoundPlaying 0 in PlaySound's frame and
     /// the next and 1 from the one after; 1 in StopSound's frame, 0 from the next].
-    pub(crate) fn playing(&self, p: &Played, frame: u64) -> bool {
+    pub fn playing(&self, p: &Played, frame: u64) -> bool {
         p.frame + 1 < frame && p.stopped.is_none_or(|f| f == frame) && p.until.is_none_or(|u| self.clock < u)
     }
 
@@ -126,7 +126,7 @@ impl SoundState {
     }
 
     /// Whether StopSoundLooping sees a currently playing sound.
-    pub(crate) fn is_stoppable_playing(&self, sound: FormId, frame: u64) -> bool {
+    pub fn is_stoppable_playing(&self, sound: FormId, frame: u64) -> bool {
         self.played.iter().any(|p| p.sound == sound && !p.anim_key && self.playing(p, frame))
     }
 }

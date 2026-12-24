@@ -1192,17 +1192,25 @@ that is not committed].
 **What.** While the light in the air is drawn (and, but for the class "Always drawn", only then: from its gate's "on" line to its "off" line,
 `AirDraws`, so not at night without a moon, indoors, under water or at a strength of 0; hidden from the first frame the
 composite stops, `AirOpen`, gone half a second later) such a shape is drawn once more as its
-solid core: the same mesh with a copy of its material as a cut-out at 0.85
+solid core: the same mesh with a copy of its material as a cut-out at 0.88
 (`SOLID_CORE_CUT`), so its solid texels are in the depth prepass. The blended draw stays and is drawn
 over the core at its depth (the main pass's test is greater or equal; a hair model's layer relies on
 the same), so the soft edges are the blend's. The core's own edge is hard: under multisampling a soft
 one would widen the solid part.
 
-**Two cuts.** 0.85 where the texture is known to be mostly solid: of its top level's texels at 0.85 and
+**Two cuts.** 0.88 where the texture is known to be mostly solid: of its top level's texels at 0.88 and
 above, three quarters or more are at 250 of 255 or above, so the rest are the edges of what is solid. 0.98
 otherwise (`SOLID_CORE_CUT_THIN`): a texture with thin parts in that range too (an atlas with a pane), and
 BC7, whose alpha is not read here (no CPU decoder) [engineering choice; texture.rs `SolidTexels`]. A BC7
 replacement of the tank's texture may so show the line along its rim again.
+
+The first of them was 0.85 until #9783. The lamp post `keybridgelight01nv.nif` has its glass globe in the
+post's shape and texture: 86.9 % of the texels at 255, 12.9 % at 217 (0.851) [observed: decoded, #9783].
+At 0.85 the glass was in the core, so in depth, and the lit bulb inside it failed the depth test: a dark
+globe in its own glow while the light in the air was drawn [observed: player report R-RLMX5XGJ, for the
+look; the cause read from the code and the texture's numbers, not checked in a run]. At 0.88 the least
+texel in the core is 225: the glass is out, the tank's border texels (226 to 244) are in [engineering
+choice]. Glass of 0.88 and above in a mostly solid texture would still hide what is inside it.
 
 **Always drawn** (#4290). Where nine tenths of all the texels of the texture's top level are at 250 of 255 or
 above (`SolidTexels::Whole`; the tank's 96 %) and the shape has no environment map, the core is
@@ -1213,13 +1221,13 @@ Gomorrah lanterns (`spherelight.nif`, `moroccanlanternorange.nif`) and the antiq
 the lattice's dots apart, no far rim through the front, the saws' hubs shown [observed, by eye, 2026-11-25; the light and the ground differ]
 [design; a texture whose alpha cannot be read here (BC7) is not of it].
 
-**The colour is close, not the same.** Where the texture's alpha is between 0.85 and 1 the
-blend let up to 15 % of the background through; that part is now the core's colour (the first cut, 0.98,
+**The colour is close, not the same.** Where the texture's alpha is between 0.88 and 1 the
+blend let up to 12 % of the background through; that part is now the core's colour (the first cut, 0.98,
 left the border texels of the tank's texture out, 0.89 to 0.96, and the light behind drew a bright line
 along its rim [design: judged by eye in a play test, 2026-11-24]). And the core is not
 shaded exactly as the blend: ambient occlusion is compiled only into pipelines that write depth (vendored
 bevy_pbr mesh.rs, `NVF_AMBIENT_OCCLUSION`), so the core takes it and the blend does not. What shows of that
-is the same up to 15 %: the blended draw covers the rest.
+is the same up to 12 %: the blended draw covers the rest.
 
 **Which shapes.** By the file (once, at the material's build): blended SRC_ALPHA / INV_SRC_ALPHA, lit,
 the shader flag ZBuffer_Write set (BSShaderFlags2 bit 0 [documented: nif.xml]), a base texture, and
@@ -1230,7 +1238,7 @@ level read once per file on a background task and only while cores are wanted (a
 texture's shape is drawn opaque already, `blend_is_opaque`). That answer is the file's, not the
 shape's: BC7 counts as having solid texels (no CPU decoder), and one solid texel of a shared atlas
 qualifies a shape that never samples it. The cut decides per pixel: at 0.98 such a shape's thin parts
-stay out; at 0.85 a part between 0.85 and 0.98 would be in, which is why that cut asks for a mostly solid
+stay out; at 0.88 a part between 0.88 and 0.98 would be in, which is why that cut asks for a mostly solid
 texture ("Two cuts"). By the material as it stands now: still that blend, alpha 1, the
 texture it was built with, no alpha cut, holes, height map or other special draw. By the mesh: a placed
 reference's, not skinned, not morphing, under no material override, not under an actor's

@@ -3205,7 +3205,7 @@ the player report of #9134) [observed].
   a model list changed and the skeleton not keeps the record's skeleton, and the other
   way round. The animation folder is the skeleton's (animation.md §4), so the clips
   follow the skeleton [design: as GetSkeletonModel already reads the change,
-  `fnv_game::nvse_nx::skeleton_model`].
+  `fnv_extender::nvse_nx::skeleton_model`].
 - **Whose change counts**: the Model/Animation source's (§10.1 templates), the creature
   whose MODL and NIFZ are drawn. A change to a creature that takes its model from a
   template changes nothing drawn [hypothesis: the creature's own fields are hidden behind

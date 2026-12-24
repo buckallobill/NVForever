@@ -1,4 +1,4 @@
-//! NPC diagonal movement (Graphics › World and Animation, `npc-diagonal-movement`, off by
+//! NPC diagonal movement (NVF Features › Visual Only, `npc-diagonal-movement`, off by
 //! default: owner decision 2026-12-08, #6536) [design; every constant an engineering choice,
 //! to be judged by eye]. An actor's locomotion plays one walk or run clip of four ways
 //! (`fnv_actor::locomotion::choose`: forward within 45° of the travel, back beyond 135°,

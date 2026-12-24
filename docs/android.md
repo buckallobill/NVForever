@@ -405,7 +405,7 @@ pending. No current engine, native APK, phone or crash result is transferred.
 Main `5a941458`: 21 incoming commits in 42 paths. The root workspace retains
 Main's desktop launcher and Android's local Rapier patch/exclusion; the image
 guard retains both sets of explicit owned-icon paths. Shared settings retain
-Main's sound-cover row in Gameplay > World, with 178 fixed keys and the existing
+Main's sound-cover row in Gameplay > Rules, with 178 fixed keys and the existing
 68 Android overrides. This is Main's saved-on engine feature, not original-game
 parity or verified mod support. The scenario union retains all 1,564 Main records
 and Android startup options, for 1,565.

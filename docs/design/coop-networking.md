@@ -494,7 +494,7 @@ networking was ported onto that seam [design]:
   `Msg::Kicked` kind 40). Protocol version 140 (main's 139 + 1).
 - The game side is on main's Co-op screens (`engine/nvforever/src/coop/connect.rs`,
   `engine/nvf-play/src/lobby.rs`: Let In / Turn Away, Kick, Ban) and the settings rows of
-  the branch (Gameplay › Co-op, `coop/net_settings.rs`).
+  the branch (the Co-op tab, `coop/net_settings.rs`).
 - Not ported in #4901, then ported in §17: the lobby browser, a host's online code kept
   across a load's restart (`host_again`), the per-guest path and ping line, the join
   password, and the load order hash. Split screen's relay waits for split screen itself

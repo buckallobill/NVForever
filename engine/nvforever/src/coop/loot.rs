@@ -597,6 +597,21 @@ mod tests {
         assert_eq!(deltas_to(&out, 0), vec![(CAPS, -30)]);
     }
 
+    /// What a script added to a host's container whose base lacks the Respawns flag (#9609) is
+    /// in a guest's view of it, also after the cell's reset.
+    #[test]
+    fn a_guest_sees_what_a_script_added_to_the_hosts_container_after_a_cell_reset() {
+        let mut sim = host_world();
+        sim.world.remove_item(FormId(CAN), FormId(STIMPAK), 2).unwrap();
+        // As AddItemHealthPercent adds it (`fnv_game::functions`).
+        sim.world.add_item_extra(FormId(CAN), FormId(STIMPAK), 1, fnv_sim::inventory::Extra { condition: Some(0.75), ..Default::default() }).unwrap();
+        assert!(sim.world.reset_containers(FormId(CELL)).is_empty(), "no Respawns flag: spared");
+        let mut st = State::default();
+        let out = decide(&mut st, &mut sim, true, vec![(0, Loot::Open { reference: CAN })]);
+        let stock = out.iter().find_map(|(to, l)| match l { Loot::Stock { items, .. } if *to == 0 => Some(items.clone()), _ => None });
+        assert_eq!(stock, Some(vec![(CAPS, 100), (STIMPAK, 1)]));
+    }
+
     /// The setting crosses the wire: the host's row goes out with its other lobby rows
     /// (`Effect::Lobby`, as `games::sync_lobby_settings` and the replication send it), and the
     /// guest that hears it follows it, not its own row.

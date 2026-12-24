@@ -92,7 +92,7 @@ pub struct Pad {
     pub dead_zones: [Option<f32>; 2],
 }
 
-pub(crate) fn default_aux_timer_flags() -> u32 {
+pub fn default_aux_timer_flags() -> u32 {
     7
 }
 
@@ -142,7 +142,7 @@ pub fn is_persistent_aux_timer(name: &str) -> bool {
 
 impl Game<'_> {
     /// GetActorVelocity's followed actors move on (`Game::tick`).
-    pub(crate) fn track_velocity(&mut self) {
+    pub fn track_velocity(&mut self) {
         let dt = self.time - self.jip2.velocity_time;
         self.jip2.velocity_time = self.time;
         if self.jip2.velocity.is_empty() || dt <= 0.0 {
@@ -163,7 +163,7 @@ impl Game<'_> {
     /// [documented: GECK wiki `AuxTimerStart` / `Auxiliary Variables`; design: remaining
     /// countdown is evaluated against the live clock at snapshot time and expired timers
     /// (`left <= 0`) are omitted].
-    pub(crate) fn saved_aux_timers(&self) -> Vec<SavedAuxTimer> {
+    pub fn saved_aux_timers(&self) -> Vec<SavedAuxTimer> {
         let time_now = self.time;
         let frame_now = self.jip2.aux_timer_frames as f64;
         let mut out: Vec<SavedAuxTimer> = self
@@ -201,7 +201,7 @@ impl Game<'_> {
     /// Restore saved ShowOff aux timers from `GameSnapshot::aux_timers`, clearing any
     /// prior in-memory timers and re-anchoring each restored timer to `self.time` (seconds)
     /// or `self.jip2.aux_timer_frames` (frames) [design].
-    pub(crate) fn restore_aux_timers(&mut self, saved: &[SavedAuxTimer]) {
+    pub fn restore_aux_timers(&mut self, saved: &[SavedAuxTimer]) {
         self.jip2.timers.clear();
         self.showoff.countdowns.clear();
         self.showoff.timer_mods.clear();

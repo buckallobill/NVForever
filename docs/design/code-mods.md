@@ -884,8 +884,8 @@ another reload. The console lists time from the last completed script frame.
   stays inside: `^0.2` is "any 0.2 release", `^0.2.3` "0.2.3 or a later 0.2 release",
   `^0.0.3` "exactly 0.0.3", `>=0.2` "0.2 or later", `*` shows no version. A rule on a version
   above 0 names the whole major it allows (`^1.2` is "1.2 or a later 1.x release"). A rule with
-  no plain form (`<0.3`, a pre-release, several joined by commas) is shown as written; the
-  rule itself is the tooltip. `crates/nvf-launcher/src/codemods/version.rs` `in_words`.
+  no plain form (`<0.3`, a pre-release, several joined by commas) is shown as written; in
+  a mod's details the rule itself is the tooltip. `crates/nvf-launcher/src/codemods/version.rs` `in_words`.
 - **Deliberate `0.1` + `0.2` compatibility window [design].** The host accepts both
   `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"`, `runtime = "luau"`, and
   `runtime = "script-host"`.

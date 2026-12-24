@@ -1610,7 +1610,7 @@ mod tests {
         let forms = fnv_sim::FormStore::build(&lo, &schema);
         let refs = fnv_sim::RefTable::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
-        let game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
 
         let font = plain_font(LINE, CHAR);
         let faces = Faces {

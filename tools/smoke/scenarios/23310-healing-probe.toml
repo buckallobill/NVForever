@@ -16,7 +16,7 @@ expect = [
   { re = 'nvf heal food 8[1-5]\.\d pe 100\.0 en 70\.0 la 100\.0 ra 80\.0 lm 100\.0 rm 100\.0 br 100\.0', label = "food heals Health by the second, not the limbs" },
   { re = 'nvf heal water (8[6-9]|9\d)\.\d pe 100\.0 en 70\.0 la 100\.0 ra 80\.0 lm 100\.0 rm 100\.0 br 100\.0', label = "dirty water heals Health by the second, not the limbs" },
   { re = 'nvf heal stimpak 1[23]\d\.\d pe 100\.0 en 76\.5 la 100\.0 ra 86\.5 lm 100\.0 rm 100\.0 br 100\.0', label = "a Stimpak gives Health 39 at once and each limb a sixth" },
-  "wait menu: open as sleep (the player lies on a bed)",
+  "wait menu: open as sleep (the player activated a bed and stays standing)",
   { re = 'sleep: Health restored by \d+', label = "the first hour slept restores Health" },
   { text = "nvf heal slept 200.0 pe 100.0 en 100.0 la 100.0 ra 100.0 lm 100.0 rm 100.0 br 100.0", label = "the sleep mends every limb, crippled or not (#9002)" },
 ]

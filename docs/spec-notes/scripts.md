@@ -532,6 +532,9 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
     `if` as with the first. What the original does with a ` ,` token is not observed;
     that it is passed over, so the expression stops with two values left, is a
     [hypothesis].
+- The log names the expression a script stops at so, once (`script: <unit> stops at the
+  expression: …`, `EventKind::MalformedExpression`): operands and operators in their
+  compiled order, so a surplus argument stands after its call [design, #9619].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers

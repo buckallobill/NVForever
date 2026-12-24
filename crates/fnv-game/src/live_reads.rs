@@ -20,7 +20,7 @@ thread_local! {
 /// format!("{sub}/{path}")))`, which cost one `String` a lookup and up to two a [`record_value`]
 /// [observed: 2026-12-12, the script profiler, 244-plugin load order: GetEquippedObject
 /// (a lookup per worn item) 3.7–4.5 µs × 34–66 calls a frame, GetModelPath 3 µs × 49].
-fn field_override(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
+pub(crate) fn field_override(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     if g.field_overrides.is_empty() {
         return None;
     }
@@ -37,7 +37,7 @@ fn field_override(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal>
 
 /// A record field of `form`: a number, a form or a string (`GameData::record_field`),
 /// or what a setter put there this session.
-pub(crate) fn record_value(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
+pub fn record_value(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     use serde_json::Value as Json;
     if let Some(v) = field_override(g, form, sub, path) {
         return Some(v);
@@ -66,7 +66,7 @@ pub(crate) fn record_value(g: &Game, form: FormId, sub: &str, path: &str) -> Opt
 /// A record's number as the game reads it: a float32 field by its shortest decimal (1.3,
 /// not 1.29999995), so that `x * 1000` floors to 1300 [observed: gaps9, Floor of
 /// GetWeaponAnimAttackMult × 1000 on the machete (1.3 in the record) reads 1300].
-pub(crate) fn record_float(x: f64) -> f64 {
+pub fn record_float(x: f64) -> f64 {
     let f = x as f32;
     if x.fract() != 0.0 && f64::from(f) == x {
         format!("{f}").parse().unwrap_or(x)
@@ -75,7 +75,7 @@ pub(crate) fn record_float(x: f64) -> f64 {
     }
 }
 
-pub(crate) fn as_form(v: Option<&XVal>) -> Option<FormId> {
+pub fn as_form(v: Option<&XVal>) -> Option<FormId> {
     match v? {
         XVal::Ref(0) => None,
         XVal::Ref(r) => Some(FormId(*r)),
@@ -86,7 +86,7 @@ pub(crate) fn as_form(v: Option<&XVal>) -> Option<FormId> {
 
 /// GetName's name of a form (module notes at its arm): the base's full name, as set
 /// names change it; "<no name>" for a static without one; empty otherwise.
-pub(crate) fn shown_name(g: &Game, f: FormId) -> String {
+pub fn shown_name(g: &Game, f: FormId) -> String {
     let named = |x: FormId| g.renamed(x).map(str::to_string).or_else(|| g.data.full_names.get(&g.unclone(x)).cloned());
     let b = crate::functions::base_of(g, f).filter(|&b| b != f).unwrap_or(f);
     named(b).or_else(|| (g.data.sig(b) == Some(*b"STAT")).then(|| "<no name>".to_string())).unwrap_or_default()
@@ -127,7 +127,7 @@ pub fn casino<'a>(g: &'a Game, c: FormId) -> Option<&'a CasinoDef> {
 }
 
 /// The 3-D distance between two references in the same space.
-pub(crate) fn distance_between(g: &Game, a: FormId, b: FormId) -> Option<f64> {
+pub fn distance_between(g: &Game, a: FormId, b: FormId) -> Option<f64> {
     let at = |r: FormId| g.world.peek(r).map(|s| (s.cell, s.pos)).or_else(|| g.world.placed.get(r).map(|p| (p.cell, p.pos)));
     let ((c1, p1), (c2, p2)) = (at(a)?, at(b)?);
     let space = |c: Option<FormId>| c.map(|c| g.world.placed.world_of(c).unwrap_or(c));

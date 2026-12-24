@@ -1,6 +1,7 @@
 //! JIP LN NVSE batch 6 (#1006; docs/spec-notes/jip-records-6.md) on a synthetic plugin:
 //! destruction data, creature data and messages.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -110,7 +111,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 /// The value a query's last line sets.
@@ -398,7 +399,7 @@ fn destruction_health_reaches_damage_and_survives_same_run_session() {
     // 4a. Fresh-run restore (without Session transfer) resets session destruction edits to authored DEST.
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.checked_snapshot().unwrap()).unwrap()).unwrap();
     let fresh_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, fresh_world, GameConfig::default(), &snap).unwrap();
     assert_eq!(n(&mut fresh, "GetDestructionDataHealth TestBox"), 100.0);
     assert_eq!(n(&mut fresh, "GetDestructionDataTargetable TestBox"), 1.0);
     assert_eq!(n(&mut fresh, "GetDestructionDataHealth TestPlain"), 0.0);
@@ -409,7 +410,7 @@ fn destruction_health_reaches_damage_and_survives_same_run_session() {
     let world_session = g.world.take_session();
     let mut same_world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
     same_world.put_session(world_session);
-    let mut same_run = Game::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
+    let mut same_run = fnv_extender::restore(&f.data, same_world, GameConfig::default(), &snap).unwrap();
     same_run.put_session(session);
     assert_eq!(n(&mut same_run, "GetDestructionDataHealth TestBox"), 200.0);
     assert_eq!(n(&mut same_run, "GetDestructionDataTargetable TestBox"), 0.0);

@@ -75,7 +75,7 @@ impl Game<'_> {
     /// The events of the game's trace this batch hears (`Game::emit` calls it before the
     /// event is kept and fires what it returns after): failed quests and reputation
     /// changes.
-    pub(crate) fn jg8_from_event(&self, kind: &crate::trace::EventKind) -> Option<(Ev, Vec<XVal>, Vec<XVal>)> {
+    pub fn jg8_from_event(&self, kind: &crate::trace::EventKind) -> Option<(Ev, Vec<XVal>, Vec<XVal>)> {
         use crate::trace::EventKind as K;
         match *kind {
             K::QuestFailed { quest } if self.jg8_listening(Ev::FailQuest) => Some((Ev::FailQuest, vec![XVal::Ref(quest.0)], vec![XVal::Ref(quest.0)])),

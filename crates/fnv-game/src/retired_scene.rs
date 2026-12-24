@@ -172,7 +172,7 @@ impl Game<'_> {
     }
 
     /// Reserve past clone IDs without restoring the corresponding temporary forms.
-    pub(crate) fn next_clone_identity(&mut self, local: bool) -> Result<FormId, String> {
+    pub fn next_clone_identity(&mut self, local: bool) -> Result<FormId, String> {
         loop {
             let next = self.clone_seq.checked_add(1).filter(|n| *n <= MAX_SEQUENCE)
                 .ok_or("temporary clone identity space exhausted")?;

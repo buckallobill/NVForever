@@ -1,6 +1,6 @@
 # ShowOff events, explosion damage, aux timer stops and the jam animation
 
-Plain-language notes for `crates/fnv-game/src/nvse_showoff.rs`. Sources: the GECK wiki
+Plain-language notes for `crates/fnv-extender/src/nvse_showoff.rs`. Sources: the GECK wiki
 pages of each function [documented] and the showoff1 probe set run in the original game on
 2026-10-27 [observed] (`tools/capture/jip_probes.py`; goldens stay private). The pages of
 the ShowOff events themselves are not in the wiki dump, so their arguments come only from

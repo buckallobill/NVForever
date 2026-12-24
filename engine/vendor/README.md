@@ -1688,6 +1688,16 @@ wetness and rainfall as two packed UNORM16 values. Keep the matching
 original WebGL2 padding. Ordinary views and non-Faithful RTGI looks set
 `NVF_SURFACE_WEATHER` on the material fragment pipeline.
 
+[design] The shared CPU buffer also reserves 4,288 bytes after the 16-byte
+prefix for an optional weather grid. Keep two vec4s for parameters and
+origin, 256 packed uvec4 cells, eight vec4 impulses and two vec4 radius
+groups in that order. The uniform is 4,304 bytes in total even on dry
+frames. Dry frames update only the 16-byte prefix after allocation and
+after a one-time reset on deactivation. Only shaders with the weather
+definition read the additional data.
+The resource defaults to zero and a zero enable flag selects the original
+packed wetness path. The grid takes 16 rows of 16 cells in world XZ.
+
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
 macOS and iPadOS default to Metal; `WGPU_BACKEND` still overrides it. Only Apple targets enable
 wgpu's `vulkan-portability` so the shared `raw_vulkan_init` code compiles there. On Apple, the
@@ -2603,6 +2613,20 @@ keycode table instead (`NamedKey::Enter`, `NamedKey::Tab`), as it already did fo
 with no character (`DpadCenter`). Upstream gave `Key::Character("\n")`, which the
 console and other text fields drop as a control character, so Enter did not submit.
 Printable characters are unchanged.
+
+Third change (#9786, macOS mouse look), marked `NVForever pending pointer motion` in
+`src/platform_impl/macos/app_state.rs` (`drain_pointer_motion`, called in `cleared` before
+`RedrawRequested` and `AboutToWait`), with the `NSDate` feature of `objc2-foundation` in
+`Cargo.toml`: pointer motion AppKit already holds is handed over before the frame runs. A
+redraw asked for in the frame before wakes the run loop itself, and that wake-up can come
+round to the next frame before AppKit's events are served, so with frames slower than the
+mouse's reports a frame had no motion and the next twice as much [observed: 2026-12-23,
+Apple M1 Pro, macOS 27.3, about 41 fps, `NVF_PLAY_TEST_MOTION_TRACE`: of the frames between
+two that turned the same way, 34% sideways and 81% up and down had no motion; 1.4% and 0%
+with the change]. Only motion at the head of the queue is taken, so clicks and keys keep
+their order and a click's tracking loop never starts inside the run loop observer; nothing
+is taken outside the default run loop mode (a window dragged or resized, a menu open) [design].
+No other platform changes. Drop it when winit hands over pending events before a redraw.
 
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 

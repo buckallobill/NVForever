@@ -612,7 +612,7 @@ mod dialog_menu_latch_tests {
     const LATER: u32 = crate::game::COMPILED_BASE;
 
     #[test]
-    fn default_game_and_unrelated_ui_paths_do_not_latch_dialog_menu() {
+fn default_game_and_unrelated_ui_paths_do_not_latch_dialog_menu() {
         let (data, forms, refs) = fresh_game();
         let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         assert!(!g.dialog_menu_queried());
@@ -634,7 +634,7 @@ mod dialog_menu_latch_tests {
     }
 
     #[test]
-    fn dialog_menu_ui_paths_and_menu_1009_hooks_latch_dialog_menu_queried() {
+fn dialog_menu_ui_paths_and_menu_1009_hooks_latch_dialog_menu_queried() {
         let (data, forms, refs) = fresh_game();
 
         // GetUIString on DialogMenu path.

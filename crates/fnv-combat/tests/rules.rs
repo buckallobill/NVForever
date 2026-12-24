@@ -1494,7 +1494,8 @@ fn flame_fence_range() {
     let mut f = Projectile::spawn(&proj("Flame", &[], 1500.0, 0.0), None, [0.0, 0.0, 100.0], [1.0, 0.0, 0.0], Some(1), G, &t);
     let hits: Vec<Option<ActorId>> = fly(&mut f, &two, 2.0).iter().filter_map(|e| if let ProjEvent::Hit { actor, .. } = e { Some(*actor) } else { None }).collect();
     assert_eq!(hits, vec![Some(7), Some(8), None]);
-    // The fence stops a bullet unless it passes through small transparent objects.
+    // A gate leaf (Transparent Small Anim: a shot's ray passes the wire of Transparent Small,
+    // #9781) stops a bullet unless it passes through small transparent objects.
     let fence = Toy { actors: vec![(7, [1000.0, 0.0, 100.0], 30.0)], fence: true, wall: None };
     let mut stopped = Projectile::spawn(&proj("Missile", &["Hitscan"], 20000.0, 0.0), None, [0.0, 0.0, 100.0], [1.0, 0.0, 0.0], Some(1), G, &t);
     assert!(matches!(&stopped.step(&fence, 0.016)[..], [ProjEvent::Hit { actor: None, .. }]));

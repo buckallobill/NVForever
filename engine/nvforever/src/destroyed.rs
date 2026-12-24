@@ -15,6 +15,7 @@
 //! Log: `destroyed: <ref> drawn with <model> (destruction stage <n>)`, `… drawn intact
 //! again`; `damage stage: <ref> shape <name> shown/hidden at model stage <n>`.
 
+use fnv_extender::traits::*;
 use crate::world::{base_object_with_model, ref_affine, spawn_model, CellEntity, Streamer, WorldData};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -91,7 +92,7 @@ fn swap_models(
     *wait = LOOK_EVERY;
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     let mut want: HashMap<u32, String> = game.damaged_refs().filter_map(|r| game.destruction_model(r).map(|m| (r.0, m.to_string()))).collect();
-    // SetRefrModelPath's models (`fnv_game::nvse_jip14`), before a destruction stage's.
+    // SetRefrModelPath's models (`fnv_extender::nvse_jip14`), before a destruction stage's.
     for (r, m) in game.ref_models() {
         if let Some(m) = m {
             want.insert(r.0, m.clone());

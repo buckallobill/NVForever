@@ -792,6 +792,7 @@ impl Plugin for PipBoyPlugin {
         glance::setup(app);
         test_aid::setup(app);
         crate::save::add_save_hook(app, data::CUSTOM_MARKER_SAVE_HOOK);
+        crate::save::add_save_hook(app, data::QUEST_ORDER_SAVE_HOOK);
         crate::settings::add_setting(
             app,
             crate::settings::Setting {

@@ -58,7 +58,7 @@ fn source_actor_lists_reach_the_actual_model_resolver_across_session_and_save_tr
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalogue, &refs);
-    let new_game = || Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
+    let new_game = || fnv_extender::new_game(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
     let mut g = new_game();
     let mut actors = ActorForms::build(&lo, &schema);
     let mut sync = ActorListSync::default();
@@ -78,7 +78,7 @@ fn source_actor_lists_reach_the_actual_model_resolver_across_session_and_save_tr
 
     let saved = g.checked_snapshot().unwrap();
     let world = World::restore(&forms, &refs, &saved.sim).unwrap();
-    let restored = Game::restore(&data, world, g.cfg, &saved).unwrap();
+    let restored = fnv_extender::restore(&data, world, g.cfg, &saved).unwrap();
     sync.accept(&restored, &mut actors);
     for (list, added) in [(0x821, 0x802), (0x831, 0x812)] { assert_pick(&restored, &actors, list, 5, Some(added)); }
     // Reuse the same renderer and sync state when loading a game without additions.
@@ -198,7 +198,7 @@ fn editing_list_after_actor_is_drawn_keeps_body_name_and_stats_consistent() {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalogue, &refs);
-    let new_game = || Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
+    let new_game = || fnv_extender::new_game(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
     let replace_both = "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\nLeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n";
 
     // Ordering A: Game loads the cell first, then scripts edit the lists, then renderer resolves.
@@ -326,7 +326,7 @@ fn a_body_drawn_on_the_load_frame_feeds_no_previous_session_picks_back() {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&path).unwrap(), &catalogue, &refs);
-    let new_game = || Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
+    let new_game = || fnv_extender::new_game(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
     let replace_both = "LeveledListReplaceForm CritterPool AlphaCritter BetaCritter\nLeveledListReplaceForm CitizenPool AlphaCitizen BetaCitizen\n";
     let pick = |g: &Game<'_>, seed: u32, list: u32| g.pinned_actor_picks().get(&FormId(seed)).and_then(|p| p.get(&FormId(list)).copied());
 

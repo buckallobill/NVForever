@@ -11,8 +11,8 @@ pub struct KnvseState {
     /// When the game first knew each actor's animations (game seconds).
     pub clock_start: HashMap<FormId, f64>,
     /// Menu seconds owned by the player's first-person device animations (pipboy.md §2).
-    pub(crate) first_person_menu_seconds: f64,
-    pub(crate) first_person_menu_start: Option<f64>,
+    pub first_person_menu_seconds: f64,
+    pub first_person_menu_start: Option<f64>,
     /// SetGlobalAnimTime: (actor, first person) -> (the value, that view's clock at the set).
     pub global: HashMap<(FormId, bool), (f64, f64)>,
     /// SetAnimCurrentTime's offsets and SetAnimWeight's weights, by (actor, path).
@@ -33,7 +33,7 @@ pub struct KnvseState {
     /// SetAnimCurrentTime calls waiting for the next frame: (actor, path, time).
     pub pending_times: Vec<(FormId, String, f64)>,
     pub pending_sequence_times: Vec<(FormId, bool, String, f64)>,
-    pub(crate) pipboy_sequence: Option<PipBoySequence>,
+    pub pipboy_sequence: Option<PipBoySequence>,
 }
 
 /// What a sequence file's controller sequence says, as the engine read it
@@ -53,10 +53,10 @@ pub struct SequenceInfo {
 /// [design] The first-person arm's device clip is posed by the engine's Pip-Boy
 /// state machine. Keep its visible pose and a script seek on that same clip.
 #[derive(Debug)]
-pub(crate) struct PipBoySequence {
-    pub(crate) path: String,
-    pub(crate) time: f64,
-    pub(crate) seek: Option<f32>,
+pub struct PipBoySequence {
+    pub path: String,
+    pub time: f64,
+    pub seek: Option<f32>,
 }
 
 /// A sequence's text keys: time and text, in time order.
@@ -65,7 +65,7 @@ pub type TextKeys = Vec<(f64, String)>;
 impl Game<'_> {
     /// The device animates while its menu holds the world. Other actors/views keep
     /// game time; neither loading nor unrelated menus adds time here (pipboy.md §2).
-    pub(crate) fn advance_first_person_menu_clock(&mut self) {
+    pub fn advance_first_person_menu_clock(&mut self) {
         let dt = self.cfg.frame_seconds;
         if !self.loading && self.in_menu() && self.menu_open(crate::game::menus::PIPBOY) && dt.is_finite() && dt > 0.0 {
             self.knvse.first_person_menu_seconds += dt;

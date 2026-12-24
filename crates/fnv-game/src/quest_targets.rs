@@ -316,7 +316,7 @@ impl<'g> DoorWays<'g> {
 /// start from. The compass keeps its first doors by the same rule (nvf-play compass.rs
 /// `QuestDoorCache`).
 #[derive(Debug, Default)]
-pub(crate) struct DoorRoutes {
+pub struct DoorRoutes {
     of: Option<(u64, u64, Place)>,
     destroyed: HashSet<FormId>,
     ways: std::collections::HashMap<(Place, bool), Option<Vec<FormId>>>,
@@ -325,7 +325,7 @@ pub(crate) struct DoorRoutes {
 impl DoorRoutes {
     /// [`DoorGraph::path`] from `from` to `to`, searched for only when it is not known.
     /// `graph` must be the same one on every call.
-    pub(crate) fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
+    pub fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
         let now = Some((world.lock_serial(), world.presence_serial(), from));
         if self.of != now || self.destroyed != *destroyed {
             self.of = now;

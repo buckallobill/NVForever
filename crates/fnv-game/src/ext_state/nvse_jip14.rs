@@ -134,3 +134,11 @@ impl<'a> Game<'a> {
         }
     }
 }
+
+impl crate::game::Game<'_> {
+    /// A reference's primitive as the scripts left it, if they gave or changed one:
+    /// whether a sphere and its half extents.
+    pub fn script_primitive(&self, r: FormId) -> Option<(bool, [f32; 3])> {
+        self.other.jip14.primitives.get(&r).filter(|p| p.shape != 3).map(|p| (p.shape == 2, p.bounds))
+    }
+}

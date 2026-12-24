@@ -7,6 +7,7 @@
 //! in `bevy_pbr::lighting`) with the game's, and [`spawn_light`] sets intensities in
 //! display units.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::shader::Shader;
 use fnv_world::lighting::{light_data, light_flags, placed_light_radius, ref_xrds};
@@ -1906,7 +1907,7 @@ mod tests {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
             let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let data = Box::leak(Box::new(fnv_game::GameData::build(world.lo, world.schema, fnv_script::FunctionTable::load(&path).unwrap(), &json, sim.refs)));
-            let game = fnv_game::Game::new(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
+            let game = fnv_extender::new_game(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
             app.insert_resource(LightGame(game)).init_resource::<Time>();
         }
 

@@ -681,7 +681,7 @@ fn tell_game(mut s: ResMut<AnimSounds>, script: Option<ResMut<nvf_play::script::
     publish_sounds(&mut s, &mut rt.game.gaps.sounds, rt.game.frame);
 }
 
-fn publish_sounds(s: &mut AnimSounds, sounds: &mut fnv_game::nvse_sound::SoundState, frame: u64) {
+fn publish_sounds(s: &mut AnimSounds, sounds: &mut fnv_extender::nvse_sound::SoundState, frame: u64) {
     for (sound, source, anim_key) in s.told.drain(..).filter(|(_, src, _)| src.0 != 0) {
         if anim_key {
             sounds.engine_played_anim_key(sound, source, frame, TOLD_SECONDS);
@@ -1262,7 +1262,7 @@ mod tests {
         app.world_mut().run_system_once(keys(true)).unwrap();
         assert_eq!(played_by(&mut app), (vec![], (1..=4).map(|i| (FormId(i), None)).collect()), "the player's own");
 
-        let mut sounds = fnv_game::nvse_sound::SoundState::default();
+        let mut sounds = fnv_extender::nvse_sound::SoundState::default();
         publish_sounds(&mut app.world_mut().resource_mut::<AnimSounds>(), &mut sounds, 10);
         let published: Vec<_> = sounds.played.iter().map(|p| (p.sound, p.source, p.anim_key)).collect();
         assert_eq!(published, [FormId(7), FormId::PLAYER_REF].into_iter().flat_map(|source| {
@@ -1455,7 +1455,7 @@ mod tests {
         let refs = fnv_sim::RefTable::build(&order, &schema);
         let data = fnv_game::GameData::build(&order, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
         let world = fnv_sim::World::new(&forms, &refs, Default::default());
-        let mut game = fnv_game::Game::new(&data, world, Default::default());
+        let mut game = fnv_extender::new_game(&data, world, Default::default());
         let mut failed = HashSet::new();
 
         let clip = Arc::new(clip(&[(0.04, r#"ScriptLine: PrintC "special ScriptLine fired""#)]));

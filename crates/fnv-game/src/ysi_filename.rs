@@ -125,7 +125,7 @@ pub(crate) fn set_yui_config(g: &mut Game<'_>, cfg: Option<crate::yui_ini::YuiCo
 /// Resolves a form's certain JSON-configured ySI tag using the session's cached
 /// configuration snapshot (returns `None` when configuration is unavailable,
 /// unmatched, ambiguous, or blocked by an unsupported predicate).
-pub(crate) fn json_tag(g: &Game<'_>, form: FormId) -> Option<String> {
+pub fn json_tag(g: &Game<'_>, form: FormId) -> Option<String> {
     let book = g.ysi_filename.book.get_or_init(Book::load).as_ref().ok()?;
     let compiled = g
         .ysi_filename
@@ -136,7 +136,7 @@ pub(crate) fn json_tag(g: &Game<'_>, form: FormId) -> Option<String> {
 
 /// Resolves the certain winning JSON icon `filename` for a ySI sorting tag using
 /// the session's cached configuration snapshot.
-pub(crate) fn json_icon_filename(g: &Game<'_>, tag: &str) -> Option<String> {
+pub fn json_icon_filename(g: &Game<'_>, tag: &str) -> Option<String> {
     json_icon_spec(g, tag).map(|(filename, _)| filename)
 }
 
@@ -148,7 +148,7 @@ pub(crate) fn json_icon_spec(g: &Game<'_>, tag: &str) -> Option<(String, Option<
 }
 
 /// Whether a valid `menus/ySI/*.json` configuration book is loaded in this session.
-pub(crate) fn has_loaded_book(g: &Game<'_>) -> bool {
+pub fn has_loaded_book(g: &Game<'_>) -> bool {
     g.ysi_filename.book.get_or_init(Book::load).is_ok()
 }
 

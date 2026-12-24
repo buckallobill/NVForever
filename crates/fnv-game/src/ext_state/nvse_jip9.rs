@@ -107,7 +107,7 @@ impl Default for Jip9State {
 
 impl Jip9State {
     /// Retire cursor intent across an owner transition; no native success is implied.
-    pub(crate) fn invalidate_cursor_warp(&mut self) {
+    pub fn invalidate_cursor_warp(&mut self) {
         self.cursor_warp_receipt = None;
         self.cursor_warp_generation = self.cursor_warp_generation.wrapping_add(1);
     }
@@ -149,7 +149,7 @@ impl Game<'_> {
 
     /// A menu opened: the HUD cursor goes off [documented: ToggleHUDCursor, "switched off
     /// upon opening any game menu"].
-    pub(crate) fn hud_cursor_menu_opened(&mut self) {
+    pub fn hud_cursor_menu_opened(&mut self) {
         self.other.jip9.invalidate_cursor_warp();
         self.other.jip9.hud_cursor = false;
     }

@@ -112,6 +112,7 @@
 //! (`NVF_PLAY_SCRIPT_TRACE`) has the same as trace events, and a `talk_input` line for
 //! each thing the player or the aid did.
 
+use fnv_extender::traits::*;
 use crate::bindings::{Control, ControlInput};
 use crate::dialogue_menu::{ChoiceRow, DialogueMenu, MenuView, TAG_GAP};
 use crate::menu::ActiveMenu;
@@ -363,7 +364,7 @@ fn tag_of(g: &Game, c: &Challenge) -> String {
 
 fn tag_of_data(data: &GameData, c: &Challenge) -> String {
     if let Some(chance) = c.chance {
-        let name = if data.actor_value_infos.contains_key(&c.form) || data.perks.contains_key(&c.form) {
+        let name = if data.actor_value_infos.contains_key(&c.form) || data.is_perk(c.form) {
             challenge_name(data, c.form)
         } else {
             // Synthetic load orders without an AVSpeech AVIF record fall back to "Speech"
@@ -381,7 +382,7 @@ fn tag_of_data(data: &GameData, c: &Challenge) -> String {
 /// [observed: the tag read "[AVSpeech]", the AVIF's Editor ID, on Trudy's Powder Ganger
 /// check; owner's playtest list 7, item 10].
 pub(crate) fn challenge_name(data: &GameData, form: FormId) -> String {
-    let full = data.actor_value_infos.get(&form).map(|a| a.name.as_str()).or_else(|| data.perks.get(&form).map(|p| p.name.as_str()));
+    let full = data.actor_value_infos.get(&form).map(|a| a.name.as_str()).or_else(|| data.perk(form).map(|p| p.name.as_str()));
     match full {
         Some(n) if !n.is_empty() => n.to_string(),
         _ => data.name(form),
@@ -1531,7 +1532,7 @@ mod tests {
         // Full view_named path: percentage tag shown with short = false, hidden under no_skill_tags,
         // while a New Vegas check under threshold stays short = true.
         let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
-        let mut g = Game::new(&data, world, fnv_game::game::GameConfig::default());
+        let mut g = fnv_extender::new_game(&data, world, fnv_game::game::GameConfig::default());
         g.dialogue = Some(fnv_game::dialogue::Conversation {
             actor: FormId(0x10),
             through: None,

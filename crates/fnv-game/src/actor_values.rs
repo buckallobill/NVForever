@@ -169,7 +169,7 @@ const CREATURE_COMBAT_SKILLS: [u16; 6] = [BIG_GUNS, ENERGY_WEAPONS, EXPLOSIVES, 
 /// Actor base configuration flags (`ACBS/flags`, `u32` bitmask)
 /// [documented: GECK wiki GetActorBaseFlagsLow, GetActorBaseFlagsHigh, ActorHasBaseFlag;
 /// `schemas/fnv/gameplay.json` NPC_ and CREA ACBS].
-pub(crate) mod acbs {
+pub mod acbs {
     pub const FEMALE: u32 = 0; // NPC_ only (bit 0 on CREA is Biped)
     pub const ESSENTIAL: u32 = 1;
     pub const RESPAWN: u32 = 3;
@@ -224,7 +224,7 @@ impl<'a> Game<'a> {
     /// Resolve the target actor base for `Get/SetActorBaseFlagsLow/High`: a placed
     /// reference resolves through `LVLN`/`LVLC` carriers to its spawned `NPC_`/`CREA`
     /// base without following template links; a base form is returned as-is.
-    pub(crate) fn actor_flags_target(&self, form: FormId) -> FormId {
+    pub fn actor_flags_target(&self, form: FormId) -> FormId {
         let b = base_of(self, form).unwrap_or(form);
         if b != form {
             self.template_source(b, form, |_| false).map_or(b, |(id, _)| id)
@@ -235,7 +235,7 @@ impl<'a> Game<'a> {
 
     /// Current 32-bit `ACBS/flags` of actor base `b`: session override first, then raw
     /// decoded record field (`record_value`), then `ActorDef::authored_acbs_flags`.
-    pub(crate) fn actor_base_flags_raw(&self, b: FormId) -> u32 {
+    pub fn actor_base_flags_raw(&self, b: FormId) -> u32 {
         if let Some(flags) = self.acbs_flags_override(b) {
             return flags;
         }
@@ -247,7 +247,7 @@ impl<'a> Game<'a> {
 
     /// Write the low (`high == false`) or high (`high == true`) 16 bits of actor base
     /// `b`'s `ACBS/flags` for this session, keeping the other half intact.
-    pub(crate) fn set_actor_base_flags(&mut self, b: FormId, high: bool, half: u16) {
+    pub fn set_actor_base_flags(&mut self, b: FormId, high: bool, half: u16) {
         let cur = self.actor_base_flags_raw(b);
         let new = if high { (cur & 0xFFFF) | (u32::from(half) << 16) } else { (cur & !0xFFFF) | u32::from(half) };
         self.other.acbs_flags.insert(b, new);
@@ -267,12 +267,12 @@ impl<'a> Game<'a> {
     /// the base's template while `from_template` says the template supplies that group, a
     /// leveled list on the way standing for one of its entries
     /// ([`crate::GameData::template_source`]) [documented: xEdit template flags].
-    pub(crate) fn source_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
+    pub fn source_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
         self.template_source(base_of(self, r)?, r, from_template)
     }
 
     /// The actor definition supplying one group of `r`'s data.
-    pub(crate) fn def_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<&'a ActorDef> {
+    pub fn def_following(&self, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<&'a ActorDef> {
         self.source_following(r, from_template).map(|(_, d)| d)
     }
 
@@ -326,7 +326,7 @@ impl<'a> Game<'a> {
     /// actor base's along its Traits templates through NPC records, the record's own
     /// when the chain reaches a list [hypothesis, as GetRace].
     /// A class SetClass gave the actor's base wins over the records'.
-    pub(crate) fn traits_class(&self, f: FormId) -> Option<FormId> {
+    pub fn traits_class(&self, f: FormId) -> Option<FormId> {
         if let Some(c) = self.forms.classes.get(&base_of(self, f).unwrap_or(f)) {
             return Some(*c);
         }

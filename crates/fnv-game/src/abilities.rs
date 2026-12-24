@@ -34,7 +34,7 @@ use crate::game::Game;
 /// under itself and its template chain's end; clone keys apart, resolved on each use
 /// ([`Game::note_splo_key`]). Not saved, as the lists are not.
 #[derive(Debug, Default)]
-pub(crate) struct SploKeys {
+pub struct SploKeys {
     pub(crate) by_source: std::collections::HashMap<FormId, Vec<FormId>>,
     pub(crate) clones: Vec<FormId>,
 }
@@ -250,7 +250,7 @@ impl Game<'_> {
     /// Effect List" (its template chain's end), which no plugin form changes in a session.
     /// A clone's original can change (a clone deleted and its ID given to a new one), so a
     /// clone key is kept apart and resolved again on each call, as every key was before.
-    pub(crate) fn note_splo_key(&mut self, k: FormId) {
+    pub fn note_splo_key(&mut self, k: FormId) {
         if self.clones.contains_key(&k) {
             let clones = &mut self.other.splo_keys.clones;
             if !clones.contains(&k) {
@@ -288,7 +288,7 @@ impl Game<'_> {
     /// Effective base actor-effect list (`SPLO`) for `base` (following `template_spells`),
     /// merging authored record `SPLO` entries with saved `AddSpell` base additions
     /// (`FormChanges::base_spells`) without duplicates.
-    pub(crate) fn base_spell_list(&self, base: FormId) -> Vec<FormId> {
+    pub fn base_spell_list(&self, base: FormId) -> Vec<FormId> {
         let src = self.data.base_template_source(base, |d| d.template_spells);
         let mut out = self.data.actors.get(&src).map(|d| d.spells.clone()).unwrap_or_default();
         for s in self.added_base_spells(Some(base), Some(src)) {
@@ -614,7 +614,7 @@ impl Game<'_> {
     /// Snapshot `source`'s effective object effect (`EITM`) onto its `TempCloneForm`
     /// `clone` so pre-clone overrides carry over while post-clone edits on `source` stay
     /// isolated from `clone` (including clone-of-clone chains) [design].
-    pub(crate) fn snapshot_object_effect(&mut self, source: FormId, clone: FormId) {
+    pub fn snapshot_object_effect(&mut self, source: FormId, clone: FormId) {
         let orig = self.unclone(source);
         if !matches!(self.data.sig(orig).as_ref(), Some(b"ARMO" | b"WEAP" | b"EXPL")) {
             return;
@@ -627,7 +627,7 @@ impl Game<'_> {
     /// `TempCloneForm` clones) [documented: GECK wiki SetObjectEffect]. Refuses unsupported
     /// base types or mismatched enchantment kinds without mutating state. For `ARMO`, clears
     /// stale worn-dispel state on change and resyncs loaded actors' worn enchantments.
-    pub(crate) fn set_object_effect(&mut self, form: FormId, effect: Option<FormId>) -> bool {
+    pub fn set_object_effect(&mut self, form: FormId, effect: Option<FormId>) -> bool {
         let orig = self.unclone(form);
         let want = match self.data.sig(orig).as_ref() {
             Some(b"ARMO") => ENCHANTMENT_APPAREL,

@@ -3,7 +3,7 @@
 //! (`crate::pipboy::items::vector_value_mult`): ext-one111.md §3.1.
 use super::*;
 use crate::script::ScriptState;
-use fnv_game::nvse_one111::vector;
+use fnv_extender::nvse_one111::vector;
 
 const GUN: FormId = FormId(0x0000_7001);
 

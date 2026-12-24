@@ -2,7 +2,7 @@
 
 Actor base data, actor effects, ingestibles and base effects, weapon fields and mods,
 idles, body-part names and limb models, cells and water, in
-`crates/fnv-game/src/nvse_jip8.rs`. Sources: the GECK wiki export, each function's page
+`crates/fnv-extender/src/nvse_jip8.rs`. Sources: the GECK wiki export, each function's page
 [documented: the page named]; the fields: xEdit's record definitions as the schema keeps
 them (`schemas/fnv`); the probe set `jip8` (`tools/capture/jip_probes.py`, run in the
 original from the nvfairport save with JIP LN 57.30; lab `L5.ext.jip8`) [observed]: 263

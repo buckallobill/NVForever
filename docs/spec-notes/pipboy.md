@@ -446,7 +446,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   defines each, and its text there is the word of that place, 2026-11-08]. The English
   masters define none of them [observed: FalloutNV.esm and the add-ons], so an English
   install shows NVForever's own words; a plugin that defines one is drawn with its
-  text (`pipboy::labels`) [design].
+  text (`pipboy::labels`) [design]. An armour's class on the item card reads
+  `sArmorWeightLight`, `sArmorWeightMedium` or `sArmorWeightHeavy` the same way
+  [documented: the names, GECK wiki "Settings"; hypothesis: that the original's card reads
+  them, and that a localized install's plugin defines them], else NVForever's own word
+  from the language files (#3399) [design].
 - **The hints' words** (#1896, #1897). The ITEMS and DATA hints and the mod menu's read
   their settings the same way: `sInventoryRepair`, `sMaintainItem`, `sInventoryMod`,
   `sExit`, `sChallengeToggle` with the pages' own words beside them ("Repair",
@@ -454,8 +458,8 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   `sShowActiveNotes`, `sShowAllNotes`, `sNextChallenge`, `sInventoryEquip`,
   `sInventoryDrop`, `sInventoryHotKey`, `sTravel`, `sMakeActiveQuest`, `sPlayAudio`,
   `sStopAudio`, `sTune` with NVForever's labels in the game strings table
-  (`fnv_ui::strings`: "Place Marker", "Show Location", "Active Notes", "All Notes", "Next
-  Challenge", "Equip", "Drop", "Hotkey", "Travel", "Set Active", "Play", "Stop", "Tune
+  (`fnv_ui::strings`: "Place Marker", "Show Location", "Show Active Quest Notes", "Show All
+  Notes", "Next Challenge", "Equip", "Drop", "Hotkey", "Travel", "Set Active", "Play", "Stop", "Tune
   In"; `labels::built_in_label`) [documented: the setting names and the menus that use
   them, as that table cites them; design: the words]. "Use" (aid, books) and "Unequip"
   (what is worn) have no setting named and stay NVForever's own words [design].
@@ -1384,7 +1388,7 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   So with the **keyboard and mouse** [documented, the rules above, and observed for the
   maps]: Local Map and World Map "Place Marker" alone (bright: it asks about the custom
   marker, #1954, below); Radio no hint; Quests "Show Location X)" (with a quest); Misc the notes' filter
-  ("Active Notes X)", "All Notes X)", with a note; "Next Challenge X)" while the
+  ("Show Active Quest Notes X)", "Show All Notes X)", with a note; "Next Challenge X)" while the
   challenges show) and "Challenges R)". With a **controller**: Local Map "Place Marker
   X)"; World Map "Travel A)", "Place Marker X)"; Quests "Set Active A)", "Show Location
   X)" (none without a quest); Misc "Play A)" / "Stop A)" on an audio note, the notes'
@@ -1426,8 +1430,9 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     labels for them in the game strings table (`fnv_ui::strings`,
     `labels::built_in_label`): `sTravel` "Travel", `sMakeActiveQuest` "Set Active",
     `sPlayAudio` "Play", `sStopAudio` "Stop", `sTune` "Tune In", `sPlaceMarker` "Place
-    Marker", `sShowLocation` "Show Location", `sShowActiveNotes` "Active Notes",
-    `sShowAllNotes` "All Notes", `sNextChallenge` "Next Challenge". `sChallengeToggle` has
+    Marker", `sShowLocation` "Show Location", `sShowActiveNotes` "Show Active Quest Notes",
+    `sShowAllNotes` "Show All Notes" (both [observed: `o50j_menu_labels_8362`,
+    screen-strings-observed.md]), `sNextChallenge` "Next Challenge". `sChallengeToggle` has
     no label in that table and keeps NVForever's own "Challenges"
     (`labels::label`) [design]. The words on the original's screenshots that no data file
     holds are not copied (LEGAL.md).
@@ -1473,8 +1478,15 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   first seen together by FormID from the highest [hypothesis: fits the screenshot's
   order, the add-ons' quests (01…–04…) on top, "Back in the Saddle" (0010A214) before
   "They Went That-a-Way" (000842DD), the completed "Ain't That a Kick in the Head" last].
-  "Newest" is when NVForever first saw the quest listed (looked at four times a second;
-  not saved). Done quests are drawn at half strength [hypothesis: greyed on the
+  In the original four quests started one after another by console stood last
+  started first, above every older one, and stood the same after a save and a load
+  [observed: captures `o50i_notes_quests_9600`, shot `.155.quests`, and
+  `o50d_notes_loaded_9600`, shot `.037.quests_loaded`, 2026-12-23, #9600]; a quest
+  completed meanwhile left its place among the running ones [observed: `o50i`,
+  `.181.quests_done`]. "Newest" is when NVForever first saw the quest listed (looked at four
+  times a second); the order is saved as `quests_listed` in the engine's part, and a save
+  without it lists all its quests as first seen together [design]. Done quests are drawn at
+  half strength [hypothesis: greyed on the
   screenshot]. The active quest's square is filled; a click or Enter on a running quest
   makes it active [hypothesis: the PC's form of "Make Active Quest"]; until the player
   picks one, the newest running quest is active [design]. When the page comes up the
@@ -1501,7 +1513,23 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     the track above or below the marker a page, and the marker held follows the pointer
     [design]; a note's arrows step 20 a click [design].
   - "Show Location" shows the World Map [design: the quest's place is not centred].
-- **Misc**: the player's notes (AddNote; `NOTE` records) by name [hypothesis]; "(6 of 6)"
+- **Misc**: the player's notes (AddNote; `NOTE` records). **The original lists them by when
+  they were got, the newest first, and draws a read note grey in its place** [observed:
+  capture `o50i_notes_quests_9600`, save nvftest, 2026-12-23, #9600]: six notes added one
+  after another (NOTE 0x00164E1E, 0x00162B5B, 0x00163E50, 0x00162B5A, 0x0016665F and
+  0x00163E4F) stood in the reverse of that order above the older
+  courier's note (`.042.notes_unread`), and a seventh added later stood on top
+  (`.116.notes_late`). The pointer over a row shows the note's text and leaves the row
+  bright (`.045.hover2`); a click greys the row at once, under the pointer too, and puts
+  the filled square before it (`.051.click2`). A read note keeps its place, and its grey
+  after the Pip-Boy is closed and opened (`.091.notes_reopened`). After a save and a load
+  the order and the greyed rows are the same [observed: capture
+  `o50d_notes_loaded_9600`, `.028.notes_loaded`]. NVForever does the same: the order is
+  `PlayerState::note_order`, saved. Moving onto a note with the keys or the controller reads
+  it too, as neither has another way to pick a text note [hypothesis]; the square goes when
+  the page is left [design]. Notes got at an unknown time (a save from before #9600; an
+  imported one, as the order of the original save's list is not known; a code mod's) follow
+  the others by name [design]. "(6 of 6)"
   is part of the note's name [observed: `VMQ01CourierNote` FULL "Mojave Express Delivery
   Order (6 of 6)"]. A text note's text is `TNAM`, a NUL-ended string [observed; the schema
   does not read `TNAM` of `NOTE`]: font 1, broken at 400, in a window 17 left of the item
@@ -1639,7 +1667,8 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     measured]. Drawn over the markers and under the highlighted one [documented:
     depths 1, 7, 11].
   - Quest markers: the targets (`QSTA`) of the active quest's objectives shown and not done,
-    where they are now; a target indoors at the door outdoors into its interior
+    where they are now; a target indoors at the door outdoors into its interior, where
+    the compass marks that door (hud.md, #9314) [design]
     [hypothesis: the screenshots' quest marker for Sunny Smiles stands by the saloon's
     door]; the picture is the HUD compass's objective marker
     `glow_hud_compass_objective_marker.dds` [hypothesis: the shape on the screenshots],
@@ -1746,6 +1775,33 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     at each end, the file repeated along the line at its 64 × 16 shape at the line's
     height [hypothesis: the tiling; one line per target where there are several]; a
     target nearer than 4 has none (the capture's −2.1 wide line).
+  - **A target in another worldspace is on the map too, at its own coordinates** [observed:
+    capture `p50c_worldmap_other_world_9772`, save nvfgsout, 2026-12-24, #9772; places read
+    from the shots and compared with the records' positions]. The World Map takes every
+    point of the way as if it lay in the worldspace shown, and projects it with that
+    worldspace's numbers:
+    - In Zion (NVDLC02ZionCanyon) with VMQ01 active, the quest marker stands near the
+      picture's left edge, 0.92 to 0.94 of its height down. The door outdoors into the
+      target's interior (0x000E2888 in Primm), by its record's position, comes out at
+      height 0.937 by Zion's numbers. Across it comes out just off the picture, about 0.03
+      to 0.05 further left than the marker was drawn [not explained: the drawing's nudge
+      and the Pip-Boy's curved screen are not taken out]. No quest marker stands at the
+      door out of Zion (0x0100A66E), beside which the player stood; the compass does point
+      at that door.
+    - The dotted lines draw the whole way, a leg between each two doors. A walk is bright: in
+      Zion a line leaves the marker for where the Northern Passage's Mojave door
+      (0x00157AD4) would be by its record's position, far above the picture. The jump through the
+      doors is a faint line of smaller dots, from the door on one side to the door on the
+      other. In the Mojave with NVDLC02MQ01 active a bright line runs from the arrow
+      towards the Northern Passage, and the faint one from there to the coordinates of
+      Zion's door on the Mojave's picture. The slopes fit the doors' positions: 0.363
+      across for 1 down read against 0.356; the faint line, nearly upright and so read less
+      closely, 0.058 against 0.046.
+    - In the Divide the way back has several legs, with a round node at each door on the
+      picture; its quest marker was not in view.
+    - So the original's marker there shows no place the player can walk to; only the first
+      leg of the dotted line and the compass lead to the way out. NVForever draws neither the
+      marker nor a line for a target outside the map's family.
   - Not captured: whether the original keeps the marker in its saves (the capture's save
     was made before any marker existed) [hypothesis: it does]. NVForever saves it
     (`custom_map_marker` in the engine's part of a save, the worldspace or cell moved to
@@ -1955,7 +2011,7 @@ Quests where nothing is said:
 | An image note's picture | `_ItemType` 2; `MM_DataImage/filename` the note's `XNAM` | |
 | A Sound or Voice note | `_ItemType` 3; the rect's `_ItemStringInfo` the time left as the hand-built page writes it ("00:30:9 remaining"), `_AudioFileCompletion` the share played (0 to 1) | `user0` is not written: the A hint's words are the model's. |
 | No note or challenge | `MM_DataRect` `visible` 0, `_ItemType` 0 | The text and picture emptied while they do not show. |
-| The hints | X the notes' filter (Active Notes / All Notes) or Next Challenge (dim), Y Challenges, A Play or Stop with a controller | By what each does (`Slot::of`); Y's key is the hand-built page's (R, with a controller Y). |
+| The hints | X the notes' filter (Show Active Quest Notes / Show All Notes) or Next Challenge (dim), Y Challenges, A Play or Stop with a controller | By what each does (`Slot::of`); Y's key is the hand-built page's (R, with a controller Y). |
 
 **What the code writes on Radio** [design]: as on Quests where nothing is said:
 

@@ -123,7 +123,7 @@ fn sync_actor_picks(script: Option<Res<ScriptState>>, actor_world: Option<Res<Ac
 #[derive(Default)]
 struct ActorListSync {
     saved: std::collections::BTreeMap<fnv_sim::FormId, Vec<(u16, fnv_sim::FormId)>>,
-    session: HashMap<fnv_sim::FormId, fnv_game::nvse_leveled::LevList>,
+    session: HashMap<fnv_sim::FormId, fnv_extender::nvse_leveled::LevList>,
 }
 
 impl ActorListSync {

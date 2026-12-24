@@ -2,10 +2,12 @@
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -214,6 +216,26 @@ class Runs(unittest.TestCase):
             with redirect_stderr(err):
                 self.assertEqual(sj.main(["job", os.path.join(d, "missing.json")]), 1)
             self.assertIn("state_job:", err.getvalue())
+
+    def test_plan_prints_commands_that_read_the_state_as_it_did(self):
+        # Each printed state_job.py command, run as printed, resolves the state's Editor IDs:
+        # all of them carry the Data folder `plan` was given (#8767).
+        def planned(*args):
+            buf = io.StringIO()
+            with redirect_stdout(buf), mock.patch.object(cs, "edid_index", return_value=EDIDS):
+                self.assertEqual(sj.main(["plan", *args]), 0)
+            return [shlex.split(ln) for ln in buf.getvalue().splitlines() if "state_job.py" in ln]
+        with tempfile.TemporaryDirectory() as d:
+            state = os.path.join(d, "my state.json")
+            cs.write(STATE, state)
+            cmds = planned(state, "--data", "/games/New Vegas/Data")
+            self.assertEqual([c[2] for c in cmds], ["job", "ours", "compare"])
+            for c in cmds:
+                self.assertEqual(c[3], state)
+                self.assertEqual(c[c.index("--data") + 1], "/games/New Vegas/Data", c[2])
+            # A state of plain FormIDs needs none: only `ours` asks for the folder.
+            cs.write(Compare.STATE, state)
+            self.assertEqual({c[2]: "--data" in c for c in planned(state)}, {"job": False, "ours": True, "compare": False})
 
     def test_a_campaign_session_can_run_the_state_first(self):
         campaign = {"format": observe.CAMPAIGN_FORMAT, "name": "two", "defaults": {"track": ["0x00104C0C"]},

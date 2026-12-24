@@ -35,6 +35,7 @@
 
 pub mod draw;
 
+use fnv_extender::traits::*;
 use crate::bindings::{ControlInput, InputDevice};
 use crate::control::PlayerControl;
 use crate::hotkeys::{self, Hotkeys, Slot, Used, CONTROLS, SLOTS};

@@ -7,6 +7,7 @@
 //! [`Locomotion::turn`] from AI. A standing actor is turned on the spot by [`TurnTo`]
 //! (actors.md §8.9), which plays its turn clip; `--actor-turn-test` ([`TurnTest`]) tries it.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
@@ -1369,7 +1370,7 @@ pub fn spot_turn(heading: f32, target: f32, dt: f32) -> (f32, bool) {
     (d.clamp(-max, max), d.abs() <= max)
 }
 
-/// FaceObject and Turn (`fnv_game::nvse_jip13`): the actor turns on the spot to the
+/// FaceObject and Turn (`fnv_extender::nvse_jip13`): the actor turns on the spot to the
 /// heading, playing its turn clip.
 pub fn script_turns(mut commands: Commands, script: Option<ResMut<nvf_play::script::ScriptState>>, actors: Query<(Entity, &crate::limbs::ActorRig), With<Locomotion>>) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };

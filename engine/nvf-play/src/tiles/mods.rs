@@ -36,6 +36,7 @@
 //!   an empty list, and MCM stops at its "No MCM Mods" check [observed: MCM's script source].
 //!   The click waits for the list to have members, at most [`WAIT_FOR`] frames (a list no
 //!   mod fills still gets its click) [design].
+use fnv_extender::traits::*;
 use bevy::prelude::info;
 use fnv_game::game::menus;
 use fnv_ui::Ui;
@@ -697,7 +698,7 @@ mod tests {
         assert!(running_msg.contains("script_disabled=false"), "{running_msg}");
 
         // Disabling the MCM quest script via SetScriptDisabled flips script_disabled=true.
-        fnv_game::nvse::call(
+        fnv_extender::nvse::call(
             game,
             &Default::default(),
             "setscriptdisabled",

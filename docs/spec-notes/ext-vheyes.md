@@ -1,6 +1,6 @@
 # vheyes-nvse's functions (2026-11-01, #1016)
 
-The 21 vheyes-nvse functions, built in `crates/fnv-game/src/nvse_vheyes.rs`. Sources:
+The 21 vheyes-nvse functions, built in `crates/fnv-extender/src/nvse_vheyes.rs`. Sources:
 the GECK wiki export [documented: the page named]. vheyes-nvse is not installed in the
 probe game, so nothing here is `[observed]`.
 

@@ -357,7 +357,7 @@ impl Game<'_> {
         let data = self.data;
         let mut out = Vec::new();
         for (perk, rank) in self.held_perks(actor) {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else { continue };
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else { continue };
             out.extend(rank_abilities(def, rank.max(1)).into_iter().map(|s| (perk, s)));
         }
         out
@@ -389,7 +389,7 @@ impl Game<'_> {
         }
         let Some(spells) = self.extra.get(&actor).map(|x| &x.spells).filter(|s| !s.is_empty()) else { return false };
         let data = self.data;
-        self.player.teammate_perks.iter().filter_map(|p| data.perks.get(p)).any(|d| has_rank_ability(d, 1, |a| spells.contains(&a)))
+        self.player.teammate_perks.iter().filter_map(|p| data.perk(*p)).any(|d| has_rank_ability(d, 1, |a| spells.contains(&a)))
     }
 
     /// The player's perks' abilities follow the perks: an ability of a perk the player
@@ -527,7 +527,7 @@ impl Game<'_> {
         let mut candidates: Vec<(FormId, u8)> = Vec::new();
         let data = self.data;
         let has_point = |perk: FormId, rank: u8| -> bool {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else {
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else {
                 return false;
             };
             let max_r = rank.max(1);
@@ -574,7 +574,7 @@ impl Game<'_> {
             // A perk whose entries a script changed reads its session copy
             // (`crate::nvse_lu3`).
             let edited = self.lu3.perk_edits.get(&perk).cloned();
-            let Some(def) = edited.as_ref().or_else(|| data.perks.get(&perk)) else { continue };
+            let Some(def) = edited.as_ref().or_else(|| data.perk(perk)) else { continue };
             let max_r = rank.max(1);
             let at = |e: &&PerkEntry| matches!(&e.effect, PerkEffect::EntryPoint(ep) if ep.point == point) && e.rank < max_r;
             let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { continue };

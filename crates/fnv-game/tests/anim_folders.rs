@@ -5,6 +5,7 @@
 
 mod common;
 
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
@@ -161,7 +162,7 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     // Valid entries kept in file-name order without regard to case: everyone's, the
@@ -228,7 +229,7 @@ fn folders_read_ahead_are_the_folders_read_at_first_use() {
     files();
     let f = fixture();
     let read = |prefetch: bool| {
-        let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+        let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
         if prefetch {
             g.prefetch_anim_folders();
             g.prefetch_anim_folders(); // a second call while the read runs starts none
@@ -249,7 +250,7 @@ fn script_paths_take_folders_and_conditions() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let gun = |v: Vec<String>| v.into_iter().map(|p| p.replace(char::from(92), "/")).filter(|p| p.contains("Gun")).collect::<Vec<_>>();
@@ -277,7 +278,7 @@ fn a_folder_path_is_read_again_when_its_files_change() {
     std::fs::write(folder.join("one.kf"), "x").unwrap();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let kept = |g: &mut Game| {
@@ -303,7 +304,7 @@ fn weapon_paths_follow_the_weapon_in_hand() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let gun = |v: Vec<String>| v.into_iter().map(|p| p.replace(char::from(92), "/")).filter(|p| p.contains("Gun/_male")).collect::<Vec<_>>();
@@ -324,7 +325,7 @@ fn activate_anim_sequences_stay_until_taken_back() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     q(&mut g, "player.PlayAnimationPath \"AnimGroupOverride/Gun/_male/2hrAttack3.kf\"
 player.ActivateAnim \"AnimGroupOverride/Gun/_1stPerson/2hrAttack3.kf\"");
@@ -347,7 +348,7 @@ fn polled_folder_conditions_poll_only_polled_entries_and_keep_non_polled_on_15_f
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     q(&mut g, "player.AddItem TestGun 1\nplayer.EquipItem TestGun");
 
@@ -456,11 +457,11 @@ fn one_arg_has_keyword_is_limited_to_knvse_json_conditions() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     let order = g.anim_folders.entries.len();
-    g.anim_folders.entries.push(fnv_game::nvse_anim_folders::FolderEntry {
+    g.anim_folders.entries.push(fnv_extender::nvse_anim_folders::FolderEntry {
         forms: Vec::new(),
         plugins: Vec::new(),
         folder: "OneArgKw".into(),
@@ -503,7 +504,7 @@ fn weapon_mod_subfolders_follow_equipped_mod_flags_and_fallback() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -616,7 +617,7 @@ fn direct_kf_subfolders_resolve_and_isolate_nested_sets() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -673,7 +674,7 @@ fn chances_txt_pick_is_stable_across_unchanged_polls_and_leaves_game_rng_untouch
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -748,7 +749,7 @@ fn chances_txt_weighted_selection_distribution_and_zero_exclusion() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 
@@ -786,7 +787,7 @@ fn chances_txt_weighted_selection_distribution_and_zero_exclusion() {
     // Deterministic reproducibility: a fresh Game with the same seed draws the same sequence.
     let draw_sequence = || {
         let world = World::new(&f.forms, &f.refs, SimConfig::default());
-        let mut game = Game::new(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
+        let mut game = fnv_extender::new_game(&f.data, world, GameConfig { seed: 2026, ..GameConfig::default() });
         game.player_entered(Some(FormId(ROOM)));
         game.tick();
         q(&mut game, "player.AddItem ChancesGun 1\nplayer.AddItem VanillaGun 1");
@@ -826,7 +827,7 @@ fn vanilla_weapon_without_overrides_is_unchanged() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { seed: 77, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { seed: 77, ..GameConfig::default() });
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
 

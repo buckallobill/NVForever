@@ -118,7 +118,7 @@ pub fn script_winnings_level(g: &Game<'_>, casino: FormId) -> i32 {
 /// Source-name `SetCasinoWinningsLevel` (blackjack.md §4): a no-op on an untouched
 /// casino, and on a tracked casino sets net earnings to `level * max_winnings / 4`
 /// alongside the saved standing [observed: 2026-11-22 live probe, #3474].
-pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
+pub fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
     use fnv_script::vm::XVal;
     let casino = args.first().and_then(|v| v.value().ok()?.as_form()).map(FormId).ok_or("casino is not a form")?;
     let level = args.get(1).ok_or("winnings level is missing")?.num().map_err(|e| e.to_string())?;

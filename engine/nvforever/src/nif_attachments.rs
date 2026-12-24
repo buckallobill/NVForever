@@ -648,7 +648,7 @@ fn produce_game_with_cache(
                 commands.entity(entity).insert(crate::player_body::PlayerThirdLayer);
             }
         }
-        let is_overlay = fnv_game::nvse_jg_nif::is_camera_overlay_ref(fnv_sim::FormId(key.reference));
+        let is_overlay = fnv_extender::nvse_jg_nif::is_camera_overlay_ref(fnv_sim::FormId(key.reference));
         if is_overlay {
             for (object, &entity) in model.objects.iter().zip(&entities) {
                 if object.shape.is_some() {

@@ -584,7 +584,7 @@ fn the_crosshair_copy_has_an_alpha_to_read() {
 #[test]
 fn copies_exist_by_name_and_index_on_load_and_rebuild() {
     use fnv_esm::{LoadOrder, Plugin, Schema};
-    use fnv_game::{ui_loading, Game, GameConfig, GameData};
+    use fnv_game::{ui_loading, GameConfig, GameData};
     use fnv_script::FunctionTable;
     use fnv_sim::{FormStore, RefTable, SimConfig, World};
     let plugins = vec![Plugin::parse(&common::tes4(), "Empty.esm".into()).unwrap()];
@@ -595,7 +595,7 @@ fn copies_exist_by_name_and_index_on_load_and_rebuild() {
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &functions, &refs);
-    let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut game = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
     for _ in 0..2 {
         let files = copy_files(&[]);
         ui_loading::load(&mut game, Box::new(files), ["menus/hud.xml".into()]);
@@ -717,6 +717,29 @@ fn radiation_pointer_follows_the_paired_capture_range_only_while_shown() {
         ui.update();
         assert_eq!(ui.get_float("HUDMainMenu/RadiationMeter/radiation_pointer/x"), Some(x));
     }
+}
+
+/// #9765: a place the player has been to shows the filled triangle, one not found yet the
+/// template's own picture, also when a slot changes from one to the other.
+#[test]
+fn a_found_place_is_drawn_filled_on_the_compass() {
+    use ui_hud::{CompassMark, MarkKind};
+    let mut ui = copy_tree(&[]);
+    let mut input = texts();
+    let mark = |kind, heading| CompassMark { kind, heading, distance: 1.0 };
+    let shown = |ui: &Ui, i: usize| {
+        let tile = ui.find_tile(&format!("HUDMainMenu/HitPoints/compass_window/compass_icon_group:1/*:{i}")).unwrap();
+        ui.tile(tile).get("filename").map(|v| v.text().to_string()).unwrap_or_default()
+    };
+    input.frame.marks = vec![mark(MarkKind::Place, 100.0), mark(MarkKind::Found, 120.0)];
+    ui_hud::write(&mut ui, all_shown(), &input);
+    let hollow = shown(&ui, 0);
+    let filled = "Interface\\HUD\\glow_hud_compass_landmark_discovered.dds";
+    assert_ne!(hollow, filled);
+    assert_eq!(shown(&ui, 1), filled);
+    input.frame.marks = vec![mark(MarkKind::Found, 100.0), mark(MarkKind::Place, 120.0)];
+    ui_hud::write(&mut ui, all_shown(), &input);
+    assert_eq!((shown(&ui, 0), shown(&ui, 1)), (filled.to_string(), hollow));
 }
 
 #[test]

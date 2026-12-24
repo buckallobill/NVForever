@@ -9,6 +9,9 @@ use std::collections::HashSet;
 
 const W: Space = Space::World(0x3C);
 
+mod budget;
+mod detour;
+mod dear;
 mod reach;
 
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
@@ -854,15 +857,20 @@ fn a_door_that_opens_in_place_and_is_not_in_the_world_bars_nothing() {
 /// search once A* has expanded a while, instead of flooding to its 400,000 limit.
 #[test]
 fn an_unreachable_goal_is_proved_by_a_backwards_search() {
-    let far = 1_000_000.0_f32;
-    let g = graph(&[
-        (grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat), W),
-        (grid(2, [far, 0.0], 2, 1, 100.0, &[], flat), W),
-    ]);
+    // The island is in the floor's walkable area (another area is ruled out before any
+    // search, #9493): closed water, which the areas do not know of, cuts it off.
+    let mut floor = grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat);
+    let mut water = grid(2, [10_000.0, 0.0], 1, 1, 100.0, &[], flat);
+    let mut island = grid(3, [10_100.0, 0.0], 2, 1, 100.0, &[], flat);
+    seam(&mut floor, &mut water, link_kind::PORTAL);
+    seam(&mut water, &mut island, link_kind::PORTAL);
+    for t in &mut water.triangles {
+        t.flags |= tri_flags::WATER;
+    }
+    let g = graph(&[(floor, W), (water, W), (island, W)]);
     let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
-    let to = Place { space: W, pos: [far + 50.0, 50.0, 0.0] };
-    // Ledges route everything in one A* (the safe-drop route the slow searches use).
-    let p = PathParams { ledges: true, ..Default::default() };
+    let to = Place { space: W, pos: [10_250.0, 50.0, 0.0] };
+    let p = PathParams { water: false, ..Default::default() };
     match g.find_path(from, to, &p) {
         Err(PathError::Unreachable { expanded }) => {
             assert!(expanded >= 512, "A* ran before the check: {expanded}");
@@ -873,8 +881,7 @@ fn an_unreachable_goal_is_proved_by_a_backwards_search() {
 }
 
 /// #2870: the backwards search walks the edges A* walks, so a goal an open door reaches is
-/// still found: the existing door tests cover that path, and this one keeps the two spaces
-/// apart so the check itself runs.
+/// still found: the existing door tests cover that path; here the check is asked itself.
 #[test]
 fn a_goal_behind_a_closed_door_is_proved_unreachable() {
     let (a, b) = (Space::Interior(0xA), Space::Interior(0xB));
@@ -899,11 +906,9 @@ fn a_goal_behind_a_closed_door_is_proved_unreachable() {
     assert!(!g.cannot_reach_from_behind(s, t, &open, true, &[], 4_096), "an open door is a way in");
     let refused = PathParams { ledges: true, refused_doors: vec![0xD1, 0xD2], ..Default::default() };
     assert!(g.cannot_reach_from_behind(s, t, &refused, true, &[], 4_096), "a refused door is not");
-    // A* walks the start (20,000 triangles) until its first check, then proves it.
-    match g.find_path(from, to, &refused) {
-        Err(PathError::Unreachable { expanded }) => assert!((512..600).contains(&expanded), "{expanded}"),
-        other => panic!("a refused door: {other:?}"),
-    }
+    // The areas and doors settle it before A* walks any of the start's 20,000 triangles
+    // (it walked over 512 of them while ledges had one search over everything, #9493).
+    assert_eq!(g.find_path(from, to, &refused), Err(PathError::Unreachable { expanded: 0 }));
 }
 
 /// #2870: the backwards search walks one-way links too. A `LedgeDown` whose landing
@@ -945,16 +950,22 @@ fn a_second_edge_to_the_same_triangle_is_not_missed_from_behind() {
 /// search, so a search cut by `max_expanded` says so instead of reporting unreachable.
 #[test]
 fn a_search_budget_stops_before_the_large_backwards_check() {
-    let far = 1_000_000.0_f32;
-    let g = graph(&[
-        (grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat), W),
-        // Larger than the first check's 64-triangle cap, so only the 10,000-expansion check
-        // could decide it.
-        (grid(2, [far, 0.0], 20, 20, 100.0, &[], flat), W),
-    ]);
+    // One walkable area (another would be ruled out by the areas), cut in two by a strip
+    // of water closed to this actor.
+    let mut floor = grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat);
+    let mut water = grid(2, [10_000.0, 0.0], 1, 100, 100.0, &[], flat);
+    // Larger than the first check's 64-triangle cap, so only the 10,000-expansion check
+    // could decide it.
+    let mut beyond = grid(3, [10_100.0, 0.0], 20, 100, 100.0, &[], flat);
+    seam(&mut floor, &mut water, link_kind::PORTAL);
+    seam(&mut water, &mut beyond, link_kind::PORTAL);
+    for t in &mut water.triangles {
+        t.flags |= tri_flags::WATER;
+    }
+    let g = graph(&[(floor, W), (water, W), (beyond, W)]);
     let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
-    let to = Place { space: W, pos: [far + 50.0, 50.0, 0.0] };
-    let p = PathParams { ledges: true, max_expanded: 9_999, ..Default::default() };
+    let to = Place { space: W, pos: [12_050.0, 50.0, 0.0] };
+    let p = PathParams { water: false, max_expanded: 9_999, ..Default::default() };
     match g.find_path(from, to, &p) {
         Err(PathError::TooFar { .. }) => {}
         other => panic!("a budget below the second check: {other:?}"),

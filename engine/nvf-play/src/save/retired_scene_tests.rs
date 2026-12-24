@@ -85,7 +85,7 @@ fn deleted_scene_save_runs_callback_and_roundtrips_real_container_without_reviva
     let sim = world.resource::<SimState>();
     let runtime = world.resource::<ScriptState>().rt.as_ref().unwrap();
     let restored_world = fnv_sim::World::restore(sim.world.forms, sim.world.placed, &body.game.sim).unwrap();
-    let restored = fnv_game::Game::restore(runtime.game.data, restored_world, runtime.game.cfg, &body.game).unwrap();
+    let restored = fnv_extender::restore(runtime.game.data, restored_world, runtime.game.cfg, &body.game).unwrap();
     assert_eq!(restored.world.deleted_base(reference), Some(alias));
     assert!(restored.world.peek(reference).is_none());
     assert_eq!(restored.unclone(alias), alias, "load must not make the temporary base valid");

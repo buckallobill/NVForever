@@ -103,7 +103,7 @@ impl Game<'_> {
         };
     }
 
-    pub(crate) fn view(&mut self, r: FormId) -> Option<&PhysView> {
+    pub fn view(&mut self, r: FormId) -> Option<&PhysView> {
         // The first question about `r`: the engine's answerer, when one is lent, tells its
         // physics now, so the answer does not wait for the next frame (#7900).
         if self.other.jip13.watched.insert(r) && !self.other.jip13.views.contains_key(&r) {
@@ -116,14 +116,14 @@ impl Game<'_> {
 }
 
 /// The angles a reference keeps (radians) for the rotation it is drawn with.
-pub(crate) fn angles_of(m: &Mat) -> [f32; 3] {
+pub fn angles_of(m: &Mat) -> [f32; 3] {
     drawn_angles(m).map(f32::to_radians)
 }
 
 impl Game<'_> {
     /// Each frame (`Game::tick`): MoveToFadeDelay's moves come due, SynchronizePosition's
     /// references follow their nodes, the gravity of an interior left goes back.
-    pub(crate) fn jip13_tick(&mut self) {
+    pub fn jip13_tick(&mut self) {
         let now = self.time;
         let due: Vec<(FormId, FormId)> = self.other.jip13.fade_delays.iter().filter(|(t, _, _)| *t <= now).map(|&(_, r, m)| (r, m)).collect();
         self.other.jip13.fade_delays.retain(|(t, _, _)| *t > now);

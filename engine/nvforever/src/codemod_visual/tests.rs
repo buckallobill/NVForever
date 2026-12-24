@@ -522,7 +522,7 @@ fn mirror_publishes_base_pose_even_across_a_visual_override() {
         let world = app.world_mut();
         let mut script = world.resource_mut::<ScriptState>();
         let game = &mut script.rt.as_mut().unwrap().game;
-        fnv_game::nvse::call(
+        fnv_extender::nvse::call(
             game,
             &RunCtx::default(),
             "setnifblocktranslation",

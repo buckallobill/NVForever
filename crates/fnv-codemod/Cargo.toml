@@ -41,6 +41,7 @@ wasmtime-wasi.workspace = true
 test-support = []
 
 [dev-dependencies]
+fnv-extender = { path = "../fnv-extender" }
 fnv-esm = { path = "../fnv-esm" }
 proptest = "1"
 tempfile = "3"

@@ -39,6 +39,7 @@
 //!
 //! Log lines: `hotkeys: slot <n> holds <name> (<form>)`, `hotkeys: slot <n>: <outcome>`.
 
+use fnv_extender::traits::*;
 use crate::bindings::Control;
 use crate::save::SaveHook;
 use bevy::prelude::*;

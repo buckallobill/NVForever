@@ -228,7 +228,7 @@ mod ondeath_order_tests;
 pub fn scripted_check(c: &Combat, parts: &ActorParts, sim: &SimState, actor: FormId, location: i32, by: Option<FormId>, explode: Option<bool>) -> Option<Check> {
     let data = c.forms.body_parts.get(&parts.data_of(actor.0)?)?;
     let (part, fate) = dismember::scripted(data, location)?;
-    // DismemberLimb's choice (`fnv_game::nvse_jip14`): severed, or exploded.
+    // DismemberLimb's choice (`fnv_extender::nvse_jip14`): severed, or exploded.
     let fate = match explode {
         Some(true) => dismember::Fate::Explode,
         Some(false) => dismember::Fate::Sever,

@@ -964,7 +964,7 @@ impl Game<'_> {
     /// `GSDocMitchellHouse`, committed probe `w6t2p3_04_fire_god_melee`
     /// (`tools/capture/nvse/catalogs/wave6_t2_observed_matches.json`):
     /// `norm(so=1,jp=1)|god(so=1,jp=0)|melee(so=1,jp=1)`].
-    pub(crate) fn fire_weapon_jip_event(&mut self, actor: FormId, weapon: FormId, dedup_same_frame: bool) -> usize {
+    pub fn fire_weapon_jip_event(&mut self, actor: FormId, weapon: FormId, dedup_same_frame: bool) -> usize {
         let is_actor = actor == FormId::PLAYER_REF
             || matches!(
                 crate::functions::base_of(self, actor).and_then(|b| self.data.sig(b)).as_ref(),

@@ -26,6 +26,6 @@ impl Game<'_> {
     /// A perk's definition as the session has it: the copy a script changed, else the
     /// record's.
     pub fn perk_def(&self, perk: FormId) -> Option<&PerkDef> {
-        self.lu3.perk_edits.get(&perk).or_else(|| self.data.perks.get(&perk))
+        self.lu3.perk_edits.get(&perk).or_else(|| self.data.perk(perk))
     }
 }

@@ -205,13 +205,13 @@ pub struct LoopSound {
 #[derive(Component)]
 struct Looping(FormId);
 
-/// A sound a script played (`fnv_game::nvse_sound`), which StopSound stops.
+/// A sound a script played (`fnv_extender::nvse_sound`), which StopSound stops.
 #[derive(Component)]
 struct ScriptPlayed(FormId);
 
 /// Sounds scripts play, between the rules and this module: what to play (from
 /// `crate::world_sounds`; its id, the SOUN, its place), what StopSound stopped (the SOUN
-/// and the id of the last sound asked for before the stop, `fnv_game::nvse_sound`), and
+/// and the id of the last sound asked for before the stop, `fnv_extender::nvse_sound`), and
 /// the answer for each played sound, its seconds or `None` for one that loops until
 /// stopped.
 #[derive(Resource, Default)]
@@ -219,7 +219,7 @@ pub struct ScriptSounds {
     pub plays: Vec<(u32, FormId, Option<[f32; 3]>)>,
     pub stops: Vec<(FormId, u32)>,
     pub heard: Vec<(u32, Option<f32>)>,
-    /// Sounds made for files (`fnv_game::nvse_jg9`, PlaySoundFromPath and the like): the
+    /// Sounds made for files (`fnv_extender::nvse_jg9`, PlaySoundFromPath and the like): the
     /// id, the Data path and whether it goes round; played as SOUNs from then on.
     pub paths: Vec<(FormId, String, bool)>,
     /// Script sounds (request ids) that fade in, over seconds (PlaySoundFade, a fade time).
@@ -231,7 +231,7 @@ pub struct ScriptSounds {
     pub items_added: Vec<FormId>,
 }
 
-/// A script's sound fading in or out (`fnv_game::nvse_jg9`): seconds in all and so far,
+/// A script's sound fading in or out (`fnv_extender::nvse_jg9`): seconds in all and so far,
 /// and its full volume (read from its player the first frame it has one). One fading out
 /// is gone at its end.
 #[derive(Component, Debug)]

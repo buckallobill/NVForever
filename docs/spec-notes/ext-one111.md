@@ -1,7 +1,7 @@
 # The 1111 NVSE plugin's functions (2026-11-01, #1012)
 
 One111's 51 script functions as NVForever builds them, all on the game side
-(`crates/fnv-game/src/nvse_one111.rs`, reached from `nvse::call`). Sources: the GECK
+(`crates/fnv-extender/src/nvse_one111.rs`, reached from `nvse::call`). Sources: the GECK
 wiki export [documented: the page named], and the probe set `one111` of
 `tools/capture/jip_probes.py` run in the game with OneOneOneOne.dll installed
 (2026-11-01) [observed: one111, the probe id named]. Every change lasts for the session

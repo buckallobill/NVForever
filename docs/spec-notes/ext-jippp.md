@@ -1,6 +1,6 @@
 # JIP PP LN's functions (2026-11-01, #1019)
 
-The ten JIP PP LN functions, built in `crates/fnv-game/src/nvse_jippp.rs`. Sources: the
+The ten JIP PP LN functions, built in `crates/fnv-extender/src/nvse_jippp.rs`. Sources: the
 GECK wiki export [documented: the page named], and probe set `jipppln` of
 `tools/capture/jip_probes.py`, captured in the game (§3) [observed: jipppln, golden
 `jip/jipppln.json`, private]. Rows not tagged `observed` are the wiki's, or NVForever's

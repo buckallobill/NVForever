@@ -72,7 +72,7 @@ impl Game<'_> {
     /// Base faction rank override for the actor base `source` (the one supplying the
     /// factions) in `faction`: JIP's session-only `SetBaseFactionRank` first, then
     /// saved `SetFactionRank` (`FormChanges::base_faction_ranks`).
-    pub(crate) fn base_rank_override(&self, source: FormId, faction: FormId) -> Option<i8> {
+    pub fn base_rank_override(&self, source: FormId, faction: FormId) -> Option<i8> {
         self.other.jip11.base_ranks
             .get(&(source, faction))
             .or_else(|| self.forms.base_faction_ranks.get(&source).and_then(|m| m.get(&faction)))
@@ -81,7 +81,7 @@ impl Game<'_> {
 
     /// Base faction rank overrides for the actor base `source`: saved `SetFactionRank`
     /// entries merged with session-only `SetBaseFactionRank` (session wins on duplicates).
-    pub(crate) fn base_rank_overrides(&self, source: FormId) -> Vec<(FormId, i8)> {
+    pub fn base_rank_overrides(&self, source: FormId) -> Vec<(FormId, i8)> {
         let mut merged: BTreeMap<FormId, i8> = self.forms.base_faction_ranks.get(&source).cloned().unwrap_or_default();
         for (&(_, f), &r) in self.other.jip11.base_ranks.range((source, FormId(0))..=(source, FormId(u32::MAX))) {
             merged.insert(f, r);
@@ -90,14 +90,14 @@ impl Game<'_> {
     }
 
     /// A hardcore stage's effect: SetHardcoreStageEffect's, else the record's.
-    pub(crate) fn stage_spell(&self, stage: FormId, record: FormId) -> Option<FormId> {
+    pub fn stage_spell(&self, stage: FormId, record: FormId) -> Option<FormId> {
         self.other.jip11.stage_effects.get(&stage).copied().unwrap_or(Some(record))
     }
 }
 
 impl Game<'_> {
     /// The unarmed effect SetActorUnarmedEffect gave the actor base `source`, if any.
-    pub(crate) fn unarmed_override(&self, source: FormId) -> Option<FormId> {
+    pub fn unarmed_override(&self, source: FormId) -> Option<FormId> {
         self.other.jip11.unarmed.get(&source).copied()
     }
 }

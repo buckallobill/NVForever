@@ -19,7 +19,7 @@ impl Game<'_> {
     /// An encounter zone's record (ECZN DATA) with saved `SetZoneRespawns`
     /// (`World::zone_respawns_override`) and session `SetZoneMinLevel`,
     /// `SetZoneOwner`, and `SetZoneFlag` (`nvse_lutana`) changes.
-    pub(crate) fn zone(&self, z: FormId) -> Option<fnv_sim::forms::ZoneDef> {
+    pub fn zone(&self, z: FormId) -> Option<fnv_sim::forms::ZoneDef> {
         let mut d = self.world.effective_zone_def(z)?;
         if let Some(respawns) = self.world.zone_respawns_override(z) {
             d.never_resets = !respawns;

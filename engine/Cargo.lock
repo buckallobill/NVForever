@@ -3722,6 +3722,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv-extender"
+version = "0.10.1"
+dependencies = [
+ "fnv-esm",
+ "fnv-game",
+ "fnv-install",
+ "fnv-nav",
+ "fnv-script",
+ "fnv-sim",
+ "fnv-ui",
+ "fnv-util",
+ "fnv-vfs",
+ "fnv-world",
+ "jiff",
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "fnv-font"
 version = "0.10.1"
 dependencies = [
@@ -5887,6 +5909,7 @@ dependencies = [
  "fnv-combat",
  "fnv-dds",
  "fnv-esm",
+ "fnv-extender",
  "fnv-font",
  "fnv-game",
  "fnv-install",
@@ -6019,6 +6042,7 @@ dependencies = [
  "fnv-combat",
  "fnv-dds",
  "fnv-esm",
+ "fnv-extender",
  "fnv-font",
  "fnv-game",
  "fnv-install",

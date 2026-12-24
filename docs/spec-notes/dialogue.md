@@ -346,7 +346,9 @@ farewell is a chain of them: the greeting → the Pip-Boy line → one of two su
 Runtime: when a line with follow-ups ends, the first follow-up the actor can say is
 said next, without a choice by the player [owner statement 2026-10-10: follow-ups have
 no player response, as read here from Doc Mitchell's lines; not yet captured;
-hypothesis: the first sayable one when a line lists several].
+hypothesis: the first sayable one when a line lists several]. A line whose only follow-up cannot be
+said goes on to its choices [hypothesis: observer check 8211-follow-up-whose-conditions-fail;
+it decides whether Contreras rewards the peaceful end of his supplies quest, #8211].
 
 The 15 lines of FalloutNV.esm with both follow-ups and choices (§3) fall in two kinds
 [observed: `fnvtool dialogue lines --all`, 2026-10-31]. In 11 the follow-up is Say Once
@@ -1170,6 +1172,22 @@ and never ran].
   `enc3Scene == 1`) do not read the outcome [observed: `fnvtool esm decode`, Fallout3.esm].
   A script's conversation (StartConversation) goes on: a quest may wait on its lines' end
   scripts. Not checked against the original.
+- **A Dialogue package lasts for its whole talk with an actor** (#9508,
+  `fnv_game::package_talk`). While the talk goes on, the periodic package choice and a
+  duration that runs out change neither side's package; once it is over the package's goal
+  is met, its end script runs, and both choose as usual. A force greet that either side
+  would start meanwhile waits [hypothesis, from the data: TTW's `MQ06ElderTalktoLi`
+  (0x0605FD14) has the condition `MQ06.LiConv == 0`, each line of its own talk raises
+  `LiConv`, and its end script sets `DoctorLiRef.CitadelForceGreet`, the condition of
+  `MQ06LiForceGreetPlayer`. Ended on its condition, the package cut its own talk after two
+  of its lines (documented: the records, issue #9508)]. Observer check
+  9508-package-talk-outlasts-its-condition asks the original. Not held: a side that
+  fights, or that a script moved. What a script asks for outright (EvaluatePackage,
+  AddScriptPackage, ResetAI) is obeyed at once, as before [documented for EvaluatePackage:
+  GECK wiki; design: the others]. The hold is read from the lines being said, so whatever
+  cuts them (above, and **Cut**) ends it. A Say To line that leads on is the start of such
+  a talk: its package lasts until the talk is over [hypothesis; before, for its own line
+  only].
 
 ### 5.2 Actors who talk on their own (`fnv_ai::social`)
 

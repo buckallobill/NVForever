@@ -233,6 +233,7 @@ pub mod save;
 pub mod seamless;
 pub mod screen_splatter;
 pub mod script;
+pub mod script_error_log;
 pub mod script_input;
 pub mod script_switches;
 mod script_texture_filter;
@@ -657,6 +658,7 @@ impl Plugin for PlayPlugin {
             .add_message::<world_sounds::ImpactPicked>()
             .add_message::<ui_sounds::UiSound>()
             .add_systems(First, cjk_font::update)
+            .add_systems(PostUpdate, cjk_font::fallback_text.before(bevy::text::load_font_assets_into_font_collection))
             .add_systems(PostUpdate, interface::fallback_halo_follows_ink.before(bevy::ui::UiSystems::Layout))
             .init_resource::<furniture::PlayerSeat>()
             .add_plugins(furniture::register)

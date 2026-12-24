@@ -922,6 +922,19 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   weapon's Min Range is not used: it "tells combat AI they don't need to be closer than
   this value" [documented: GECK wiki Weapons], and the service rifle's 768 had the
   troopers backing away most of the fight (first run, 2026-10-16).
+  **Who stands instead** [design, #9221; `combat_tactics::stands_ground`]: a gunman that
+  would step back stands and fires when its target fights in close combat (melee, bare
+  hands or a creature's own attacks) and it is Foolhardy (Confidence 4), a robot (CREA
+  type 6), or a creature that runs no faster than a person walks (85.3 units/s,
+  `SLOW_RUN`). While it stands it takes no cover and no flank place either. It still
+  steps back from a gunman, and out of its own weapon's blast, where it could not fire.
+  A Foolhardy protectron had walked backwards at a crawl from a mutant with a bat until
+  it died, which looked like fleeing [observed: player report R-EB9TP39G's log]. The
+  original's rule is not known: observer check 9221-foolhardy-gunman-against-melee. Log:
+  `stands and fires at … , in melee … units away: no step back`; the battle summary
+  counts `stood instead`.
+  Accepted as built, Foolhardy people included (owner decision 2026-12-22, #9623): an exception to the
+  rule of 2026-10-16 that every gunman steps back.
   **Short-reach guns** [design, #2351; `combat_tactics::back_off_band`]: the step back
   must end no farther than where the gun stops closing in (§16), or it steps back past
   that and closes in again for ever: a bloatfly (Bloatfly1HP: Max Range 250, Min Range
@@ -945,7 +958,11 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   of sight [design: owner 2026-10-19, fighters "flicker between targets"], or when
   another is nearer than half its target's distance (`TARGET_COMMIT_NEARER`: without
   it NCR troopers kept firing at Fiends 2,000 units off while melee Fiends charged
-  them, took no cover and lost the battle). A target out
+  them, took no cover and lost the battle). A target undetected but in plain view (cloaked,
+  in the dark) counts as detected for the 5 s, and is fired at, while it was detected in
+  the last 10 s [design, #9213: alert.md §2]. A gunman that has not seen its target for 2 s
+  logs why (`holds fire: … is in plain view but undetected`, `is outside its field of
+  view`, `is behind something`). A target out
   of sight is remembered, and the fighter goes back to it when it shows again within
   the margin.
 - **Strafing** [design: owner 2026-10-16, troopers "look like they dont know if they want
@@ -1049,7 +1066,7 @@ mixes the forward or back clip with a side one). So a fighter facing its target 
 goes at an angle, to a flank place round its target or backing off past something, plays a
 clip whose feet step up to 45° off where it goes, and they slide sideways over the ground.
 
-**The row** (Graphics › World and Animation, `npc-diagonal-movement`; off by default,
+**The row** (NVF Features › Visual Only, `npc-diagonal-movement`; off by default,
 owner decision 2026-12-08, #6536; `engine/nvforever/src/npc_diagonal.rs`) [design]:
 
 - The lower body turns about the actor's up axis toward the travel, by the angle between
@@ -1614,6 +1631,12 @@ animation combos". The player's swings already follow the attack clips' `a:` tex
   from the weapon's own attack group. So the style's attack chance sets how long combos
   run: at FalloutNV.esm's default 55 % about one blow in two goes on [hypothesis: the
   original's rule for when an NPC chains is not documented].
+- **The original's pace** [observed: campaign `creature_blows`, 2026-12-24, #9452; table in
+  combat-rules.md §10.2]: against a player standing still, medians of 1.6 s (cazador,
+  deathclaw) to 3.4 s (mole rat) between a creature's blows, a sledgehammer mutant 2.2 s,
+  with pauses that vary from blow to blow. Ours is the 1.2 s timer or the clip, so the
+  mole rat, the rat, the gecko and the mutant land 1.7 to 2.7 times the blows a second. Whether
+  to follow the original is the owner's call (docs/owner-review.md; #6083, #7297).
 - **Variants**: each swing takes its `_a` or `_b` clip by a roll of its own (as the
   player's, `fnv_combat::melee::swing_stem`), on a random sequence of its own so other
   fights roll as before.

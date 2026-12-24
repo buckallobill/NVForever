@@ -6,7 +6,7 @@ use crate::script::ScriptState;
 use fnv_combat::damage::{self, Attacker, HitInput, HitPart, NoPerks, Target};
 use fnv_combat::data::WeaponStats;
 use fnv_combat::{CombatTuning, Rules};
-use fnv_game::nvse_one111::vector;
+use fnv_extender::nvse_one111::vector;
 use fnv_sim::FormId;
 
 const GUN: FormId = FormId(0x0000_6001);

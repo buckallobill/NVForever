@@ -123,6 +123,7 @@
 //! an earlier shot's (#7364) [design]; an explosion raises an Explosion event at its
 //! EXPL's level, owned by whoever set it off (none without a cause).
 
+use fnv_extender::traits::*;
 use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
@@ -1131,7 +1132,7 @@ fn measure(
         state.stats.pip_light_on += 1;
         state.stats.pip_light_most = state.stats.pip_light_most.max(light.first().copied().unwrap_or(0.0));
     }
-    // GetLightAmountAtPoint (`fnv_game::nvse_jip12`): this round's lights and base light,
+    // GetLightAmountAtPoint (`fnv_extender::nvse_jip12`): this round's lights and base light,
     // for a point measured as [`light_at`] measures an actor (in the sun outdoors while
     // it is up).
     {
@@ -1143,7 +1144,7 @@ fn measure(
             (if sun.is_some() { bytes(s.color_bytes(ColorType::Sunlight)) } else { shade }, shade)
         });
         let interior = s.and_then(|s| s.interior.as_ref()).map_or(0.5, |c| bytes(c.ambient.map(f32::from)));
-        rt.game.set_light_field(fnv_game::nvse_jip12::LightField { outdoors, interior, lights: lights.clone() });
+        rt.game.set_light_field(fnv_extender::nvse_jip12::LightField { outdoors, interior, lights: lights.clone() });
     }
 
     // Every detector against every target within reach.

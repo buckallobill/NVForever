@@ -58,7 +58,7 @@ pub struct State {
     pub pause_mode: u8,
     pub explosions: HashMap<FormId, LiveExplosion>,
     /// [`Game::take_removed_explosions`].
-    pub(crate) removed: Vec<FormId>,
+    pub removed: Vec<FormId>,
     /// SetForceDrawHitscanProjectiles: hitscan shots drawn as in VATS.
     pub force_draw_hitscan: bool,
     /// SetProjectileTracerChanceOverride: `Some(false)` never a tracer, `Some(true)` always
@@ -86,7 +86,7 @@ impl Game<'_> {
         Some(r)
     }
 
-    pub(crate) fn note_live_explosion(&mut self, r: FormId, base: FormId, source: Option<FormId>, radius: f32, placed: bool) {
+    pub fn note_live_explosion(&mut self, r: FormId, base: FormId, source: Option<FormId>, radius: f32, placed: bool) {
         let radius = self.explosion_radius_override(base).unwrap_or(radius);
         let until = self.time + self.cfg.frame_seconds;
         self.showoff.b5.explosions.insert(r, LiveExplosion { source, radius, until, placed });

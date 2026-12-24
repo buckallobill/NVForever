@@ -193,6 +193,15 @@ groups FalloutNV.esm's scripts play on which objects.
   the vault door control pod `CG04Vault101ControlPodScript` activates its linked
   `VaultGearDoor` (Open 25 s), whose script runs the default activation for anyone but
   the player]. Log: `activator: <ref> opens|closes (its Open|Close sequence)`.
+- **Enabled at run time** (issue #9139) [design]: a reference that starts disabled and
+  is enabled by a script (`nvf_play::script_draw`) gets the same rig as one drawn from
+  the start, by the same rule (`script_draw::rig_role`, nvforever `placed_rigs.rs`): an
+  activator with Open/Close or an idle the activator rig above, a door that opens in
+  place, a container or a terminal the door rig. Before, every script-drawn model with
+  Open/Close got the door rig, so a radio enabled by a script (the Arlington house radio
+  in a Tale of Two Wastelands load order, player report R-JSJZ2JH8) switched its station
+  on and off but never lit its dial [observed in a player's log: no Open or Close line
+  for it]. Log: `activator: 0x<ref> drawn at run time, rigged as render streaming's`.
 - Log: `activator: <ref> (<base>) on|off: plays Open (0.67 s) | plays its idle | holds
   its idle, lights dark, unlit shapes black | keeps its stored look`, and at exit `activator summary: N
   receivers drawn with an on/off look; switched on N times, off N times while drawn`.
@@ -587,8 +596,9 @@ controller type, with the models, bases and references whose sequences have one:
   the effect still applies at the activation [design, #2349] (idles.md §16).
 - Owned water (#5911): a drink from a water activator whose own owner is someone other
   than the player is a crime and its prompt is red; the player's own faction owning it
-  (the Kings' valve after paying Tapper) makes it free. Only a drink's prompt is red;
-  other owned activators are not marked. With the pace below, a hold of Activate counts
+  (the Kings' valve after paying Tapper) makes it free. Only a drink's prompt and an owned
+  bed's (#9607, crime-karma.md §3.8) are red; other owned activators are not marked. With
+  the pace below, a hold of Activate counts
   one crime, not one per sip [hypothesis]; a new press is a new hold. The rule, the
   observations and what is hypothesis are in crime-karma.md §3.8; observer check
   5911-owned-water-valve asks the original the open parts.

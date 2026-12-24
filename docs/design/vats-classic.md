@@ -425,6 +425,8 @@ box on the screen is drawn fainter than the others [observed: the owner's screen
 of the original's VATS, 2026-11-10] (`engine/nvforever/src/vats_highlight.rs`, whose
 notes are the full account).
 
+- Every part of the choice is lit, as the original does (a creature's legs of one side,
+  #9449; vats-mode.md §17.5, combat-data.md §1.5).
 - A part's triangles are those carried mostly by the bones of its chain, the bones the
   hit volumes use; a bone in no chain goes with the chain above it [design]. The weapon
   in the target's hand is a part too. [design, #2659] For mixed meshes, a triangle is

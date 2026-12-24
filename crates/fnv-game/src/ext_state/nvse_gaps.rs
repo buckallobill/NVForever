@@ -106,7 +106,7 @@ pub struct RadioSite {
 }
 
 impl GapsState {
-    pub(crate) fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
+    pub fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
         if mask == 0 {
             return;
         }
@@ -122,11 +122,11 @@ impl GapsState {
         *map.entry(actor).or_insert(0) |= mask;
     }
 
-    pub(crate) fn take_player_equipped_model_reload(&mut self) -> u32 {
+    pub fn take_player_equipped_model_reload(&mut self) -> u32 {
         self.equipped_model_reloads.remove(&FormId::PLAYER_REF).unwrap_or(0)
     }
 
-    pub(crate) fn take_npc_equipped_model_reloads(&mut self) -> BTreeMap<FormId, u32> {
+    pub fn take_npc_equipped_model_reloads(&mut self) -> BTreeMap<FormId, u32> {
         let player = self.equipped_model_reloads.remove(&FormId::PLAYER_REF);
         let npcs = std::mem::take(&mut self.equipped_model_reloads);
         if let Some(mask) = player {
@@ -138,10 +138,10 @@ impl GapsState {
 
 /// Bound on queued non-player `ReloadEquippedModels` requests when no renderer drains them
 /// [design].
-pub(crate) const EQUIP_RELOAD_QUEUE_LIMIT: usize = 1024;
+pub const EQUIP_RELOAD_QUEUE_LIMIT: usize = 1024;
 
 /// Run a snippet's lines on a reference, as the console runs a line; an error is logged.
-pub(crate) fn run_snippet(g: &mut Game, src: &str, on: FormId) {
+pub fn run_snippet(g: &mut Game, src: &str, on: FormId) {
     if let Err(e) = g.run_source(src, RunCtx { self_ref: Some(on), ..Default::default() }) {
         tracing::warn!("RunScriptSnippet: {e}");
     }
@@ -149,7 +149,7 @@ pub(crate) fn run_snippet(g: &mut Game, src: &str, on: FormId) {
 
 impl Game<'_> {
     /// RunScriptSnippet's snippets whose delay has passed run (`Game::tick`).
-    pub(crate) fn run_due_snippets(&mut self) {
+    pub fn run_due_snippets(&mut self) {
         self.gaps.angles_shown.clear();
         if self.gaps.snippets.is_empty() {
             return;

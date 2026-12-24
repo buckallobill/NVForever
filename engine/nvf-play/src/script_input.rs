@@ -5,6 +5,7 @@
 //! `bindings::ControlInput` leaves out, so the player's controls ignore them), and the
 //! keys scripts tapped are pressed for one frame.
 
+use fnv_extender::traits::*;
 use crate::bindings::{dik_key, Binding, Bindings, Control, ControlInput, GAME_CONTROLS, GAME_INI_CONTROLS};
 use bevy::prelude::*;
 use bevy::input::mouse::MouseWheel;
@@ -162,7 +163,7 @@ fn console_tab_stays_hidden_from_script_polling_and_handlers_until_release() {
         app.update();
         let mut state = app.world_mut().resource_mut::<ScriptState>();
         let game = &mut state.rt.as_mut().unwrap().game;
-        let value = fnv_game::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
+        let value = fnv_extender::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
         assert_eq!(value, XVal::Num(pressed));
         assert_eq!(game.ui_tree.get_float("HUDMainMenu/_Downs"), Some(downs));
     };
@@ -385,7 +386,7 @@ fn tell_magazine(mut combat: Option<ResMut<crate::combat::Combat>>, mut script: 
 /// The player's speed resources script_moves reads back for GetRunSpeed.
 type PlayerSpeeds<'w> = (Option<Res<'w, crate::player::MoveSpeeds>>, Option<Res<'w, crate::player::StatSpeed>>, Option<Res<'w, crate::player::PerkSpeed>>);
 
-/// What scripts ask of the player's and actors' moves (`fnv_game::nvse_jg9`: Jump,
+/// What scripts ask of the player's and actors' moves (`fnv_extender::nvse_jg9`: Jump,
 /// SetAutoMove, SetPlayerMovementFlags, SetVelEx), after the controls are read so this
 /// frame's moves carry them; and what those functions read back: the player's run speed,
 /// spread, grenade hold and view.
@@ -453,7 +454,7 @@ fn script_moves(
 /// not `SetActorVelocity`'s one-frame override (`PhysState::apply_script_velocity`): no
 /// documented source says SetVelEx holds for one frame only. Speeds are clamped to
 /// `fnv_phys::MAX_CHAR_SPEED` as SetVel's are [design]; non-finite ones never arrive
-/// (`fnv_game::nvse_jg9` drops them).
+/// (`fnv_extender::nvse_jg9` drops them).
 fn set_vel_ex(who: FormId, v: [f32; 3], phys: Option<&mut crate::phys::PhysState>, knocks: Option<&mut Messages<crate::combat::Knockback>>) -> String {
     let Some(p) = phys else { return "SetVelEx: no physics in this run".into() };
     let id = who.0;
@@ -513,7 +514,7 @@ mod set_vel_ex_tests {
 }
 
 /// The pad's buttons as the extender's controller functions number them
-/// (`fnv_game::nvse_jip2::Pad`).
+/// (`fnv_extender::nvse_jip2::Pad`).
 const PAD_BITS: [(GamepadButton, u32); 14] = [
     (GamepadButton::DPadUp, 0x1),
     (GamepadButton::DPadDown, 0x2),
@@ -769,7 +770,7 @@ mod kill_cam_state_tests {
     fn is_in_kill_cam(app: &mut App) -> XVal {
         let mut state = app.world_mut().resource_mut::<ScriptState>();
         let game = &mut state.rt.as_mut().unwrap().game;
-        fnv_game::nvse::call(game, &RunCtx::default(), "isinkillcam", None, &[])
+        fnv_extender::nvse::call(game, &RunCtx::default(), "isinkillcam", None, &[])
             .expect("IsInKillCam handler")
             .expect("IsInKillCam result")
     }
@@ -808,7 +809,7 @@ mod kill_cam_state_tests {
     fn is_in_air(app: &mut App, subject: Option<FormId>) -> XVal {
         let mut state = app.world_mut().resource_mut::<ScriptState>();
         let game = &mut state.rt.as_mut().unwrap().game;
-        fnv_game::nvse::call(game, &RunCtx::default(), "isinair", subject, &[])
+        fnv_extender::nvse::call(game, &RunCtx::default(), "isinair", subject, &[])
             .expect("IsInAir handler")
             .expect("IsInAir result")
     }
@@ -1027,7 +1028,7 @@ mod pad_trigger_event_tests {
     fn trigger_getter(app: &mut App, name: &str) -> f64 {
         let mut state = app.world_mut().resource_mut::<ScriptState>();
         let game = &mut state.rt.as_mut().unwrap().game;
-        match fnv_game::nvse::call(game, &RunCtx::default(), name, None, &[]).unwrap().unwrap() {
+        match fnv_extender::nvse::call(game, &RunCtx::default(), name, None, &[]).unwrap().unwrap() {
             XVal::Num(n) => n,
             v => panic!("{name}: {v:?}"),
         }

@@ -301,7 +301,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -2371,7 +2371,7 @@ fn a_planted_kill_counts_for_the_weapon_the_player_holds() {
 fn restore_plants<'a>(f: &'a Fixture, g: &Game) -> Game<'a> {
     let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    Game::restore(&f.data, world, g.cfg, &snap).unwrap()
+    fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap()
 }
 
 #[test]
@@ -2546,7 +2546,7 @@ fn live_units_follow_the_saved_plants() {
     let inv = snap.sim.refs.get_mut(&victim).unwrap().inventory.as_mut().unwrap();
     assert_eq!(inv.set_live_count(item, 0), 0);
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (2, 1, 1));
     h.time += 10.0;
     assert_eq!(h.tick_planted().len(), 1);
@@ -2556,7 +2556,7 @@ fn live_units_follow_the_saved_plants() {
     let mut snap = g.snapshot();
     snap.planted.clear();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (2, 0, 2));
     // A plant whose unit is not carried still loads, reserving nothing.
     let mut g = game(&f);
@@ -2582,7 +2582,7 @@ fn an_old_save_reserves_a_planted_grenade_its_victim_had_put_on() {
     assert!(inv.set_equipped(item));
     assert!(!serde_json::to_string(&*inv).unwrap().contains("live"), "the old format");
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert_eq!(units(&h, victim, item), (1, 1, 0));
     assert!(!h.world.peek(victim).unwrap().inventory.as_ref().unwrap().is_equipped(item), "taken off");
     h.time += 10.0;
@@ -2622,7 +2622,7 @@ fn an_old_save_has_no_live_plants_and_empty_plants_are_omitted() {
     assert!(value.as_object_mut().unwrap().remove("planted").is_some());
     let snap: fnv_game::game::GameSnapshot = serde_json::from_value(value).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert!(h.pickpocket.planted.is_empty());
     h.time += 10.0;
     assert!(h.tick_planted().is_empty());
@@ -3037,11 +3037,11 @@ fn set_combat_disabled_blocks_combat_entry_allows_being_attacked_and_resets_on_l
     let snap = g.snapshot();
     let session = g.take_session();
 
-    let mut fresh = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
     assert_eq!(eval_on(&mut fresh, bandit, "GetCombatDisabled"), 0.0);
     assert!(fresh.would_attack(bandit, player));
 
-    let mut same_run = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
+    let mut same_run = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig { strict: true, ..GameConfig::default() }, &snap).unwrap();
     same_run.put_session(session);
     assert_eq!(eval_on(&mut same_run, bandit, "GetCombatDisabled"), 0.0);
     assert!(same_run.would_attack(bandit, player));
@@ -3433,7 +3433,7 @@ fn start_combat_ignores_allies_and_friends_unless_frenzied() {
     assert_eq!(g.combat_target_of(ganger_a), Some(player));
 
     // Non-script caller: ITR2 ForceCombatTarget still forces combat against an Ally.
-    let res = fnv_game::nvse::call(
+    let res = fnv_extender::nvse::call(
         &mut g,
         &Default::default(),
         "forcecombattarget",

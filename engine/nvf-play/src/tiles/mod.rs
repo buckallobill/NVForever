@@ -628,7 +628,7 @@ pub(crate) fn settle_hud_for_test(world: &mut World, eager: bool) -> bool {
 /// frame with nothing changed writes nothing [design: the maintainer's review of #902].
 #[derive(Default)]
 struct MenusWritten {
-    message: Option<(menus::BoxShown, Option<usize>)>,
+    message: Option<(menus::BoxShown, (Option<usize>, usize))>,
     quantity: Option<(fnv_ui::TileId, menus::Amount)>,
     quantity_text_scale:Option<f32>,
     /// T15b: the Wait / Sleep menu.
@@ -727,15 +727,16 @@ impl MenuTiles<'_, '_> {
         let showing = game.front_box().map(|b| b.serial);
         let written = &mut *self.written;
         let ui = &mut game.ui_tree;
-        match (message, self.panel.as_ref().and_then(|p| p.view.as_ref().map(|v| (v, p.framed())))) {
+        match (message, self.panel.as_ref().and_then(|p| p.view.as_ref().map(|v| (v, (p.framed(), p.first))))) {
             (Some(menu), Some((view, selected))) => {
                 let now = menus::BoxShown { menu, showing, view: view.clone() };
                 let was = written.message.as_ref();
                 let another = menus::another_box(was.map(|(b, _)| b), &now);
+                let scrolled = !another && was.is_some_and(|(_, s)| s.1 != selected.1);
                 if another || was.is_some_and(|(_, s)| *s != selected) {
                     {
                         let size = fonts.menu_measure(&menus::fonts(ui, menu));
-                        menus::write_message(ui, view, selected, another, &size);
+                        menus::write_message(ui, view, selected.0, selected.1, another, &size);
                     }
                     // The fonts again: the rows are new and the tree was worked out, and a
                     // measure is kept, so a font not loaded yet would stay at 0 x 0.
@@ -743,6 +744,9 @@ impl MenuTiles<'_, '_> {
                     menus::write_text_sizes(ui, menu, &mut written.sizes[0], &size);
                     if another && menus::message_status(ui).yes() {
                         info!("{}", menus::describe_message(ui, view));
+                    }
+                    if scrolled && menus::message_status(ui).yes() {
+                        info!("tiles: {} shows its buttons from {} of {}", menus::MESSAGE_MENU, selected.1, view.buttons.len());
                     }
                     written.message = Some((now, selected));
                 } else {
@@ -1356,7 +1360,7 @@ mod tests {
             assert_eq!(game.ui_extra.measure.as_ref().unwrap()(9.0, "ab", 0.0), (12.0, 34.0, 1.0));
             let snapshot = game.snapshot();
             let world = fnv_sim::World::restore(game.world.forms, game.world.placed, &snapshot.sim).unwrap();
-            *game = fnv_game::Game::restore(game.data, world, game.cfg, &snapshot).unwrap();
+            *game = fnv_extender::restore(game.data, world, game.cfg, &snapshot).unwrap();
             assert!(game.ui_extra.measure.is_none());
         }
         // This is the same installation used before the restart/load script runners.
@@ -1379,7 +1383,7 @@ mod tests {
         }
         assert_eq!(written.fallbacks.len(), 1);
         written.warn_fallback(menus::QUANTITY_MENU, menus::Tiled::No("path missing".into()));
-        written.warn_fallback(menus::MESSAGE_MENU, menus::Tiled::No("button rows exceed LIST_MOST (420); scrolling is not built".into()));
+        written.warn_fallback(menus::MESSAGE_MENU, menus::Tiled::No("shown button rows exceed LIST_MOST (420)".into()));
         assert_eq!(written.fallbacks.len(), 3);
     }
 

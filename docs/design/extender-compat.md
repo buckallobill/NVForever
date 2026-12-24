@@ -132,7 +132,7 @@ Not clean-room issues, but rules all the same:
 | Piece | Crate | Notes |
 |---|---|---|
 | Compiler, extended syntax, new value types in the VM | `fnv-script` | §5.2, §5.3 |
-| xNVSE functions | `fnv-ext-nvse` (new) | registers into fnv-game's function table |
+| xNVSE functions | `fnv-extender` | fills fnv-game's table of extender calls (`ext_calls.rs`) |
 | JIP LN functions | `fnv-ext-jip` (new) | depends on fnv-ext-nvse's runtime types |
 | JohnnyGuitar functions | `fnv-ext-jg` (new) | same |
 | Event dispatch, co-save section | `fnv-game` | §5.4, §5.5 |
@@ -150,7 +150,7 @@ opcode keys come from the opcode table if one is available (§5.2). The same `Ki
 unchanged.
 
 As built, the extender functions are dispatched by name through the script VM,
-`Game::ext_call` and the ordered dispatchers of `fnv_game::nvse` (`NVSE_DISPATCHERS`, each
+`Game::ext_call` and the ordered dispatchers of `fnv_extender::nvse` (`NVSE_DISPATCHERS`, each
 named by its module). The checked-in registry
 `crates/fnv-game/data/extender_registry.tsv` (#7895) lists each reachable extender name
 and alias with its owner (a dispatcher, `call` or `script`). `nvse::call` uses the owner

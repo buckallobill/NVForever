@@ -101,6 +101,8 @@ pub enum Kind {
     CodemodUnreliable,
     /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
     ItemUse,
+    /// What an actor did (`crate::acts`): unreliable kind-32 lane in both directions.
+    Acts,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -143,6 +145,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Voice => Some(crate::voice::RATE),
         Kind::JoinDiag => r(64.0, 32.0),
         Kind::ItemUse => Some(crate::item_use::RATE),
+        Kind::Acts => Some(crate::acts::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -528,6 +531,8 @@ impl Guard {
                 Some(Ok(())) | None => Ok(None),
                 Some(Err(_)) => Err(Reason::Bounds),
             },
+            // Its own player's attacks only: the NPCs are the host's (`crate::acts::check`).
+            Msg::Acts(acts) => bounded(peer.is_none_or(|id| crate::acts::check(id, acts))),
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
             Msg::CodemodUnreliable { payload } => {
                 bounded(payload.len() <= crate::codemod_net::CODEMOD_UNREL_MAX)
@@ -1181,6 +1186,20 @@ mod tests {
         let stats = g.stats();
         assert_eq!(stats.dropped, vec![(Kind::State, Reason::Bounds, 1), (Kind::State, Reason::Rule("falling"), 1), (Kind::Item(4), Reason::Rule("short"), 1)]);
         assert_eq!(stats.bad, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn a_guests_acts_are_its_own_players_and_bounded_in_rate() {
+        use crate::acts::{Act, Attack, What, Who};
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let act = |who, count| Msg::Acts(vec![Act { who, count, what: What::Attack(Attack::default()) }]);
+        assert_eq!(check(&mut g, &mut act(Who::Player(1), 0), now), Verdict::Accept);
+        for who in [Who::Player(0), Who::Player(2), Who::Npc(1)] {
+            assert_eq!(check(&mut g, &mut act(who, 1), now), refused(Reason::Bounds), "{who:?}");
+        }
+        assert_eq!(g.bad(1), 3);
+        assert!((2..200).any(|n| check(&mut g, &mut act(Who::Player(1), n), now) == refused(Reason::Rate)));
     }
 
     #[test]

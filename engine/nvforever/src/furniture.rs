@@ -521,6 +521,18 @@ fn to_game(p: Vec3) -> Vec3 {
     Vec3::new(p.x, -p.z, p.y)
 }
 
+/// Where an actor at `local` under `parent` (the place's root) stands in game space now.
+///
+/// Not read from the actor's own `GlobalTransform`: that is last frame's until transforms
+/// are propagated, after this module has run. An actor put somewhere else in the frame it
+/// is told to sit (a co-op guest's, put where the host has it as it is first heard; one put
+/// at its package's place on arrival) then had last frame's place taken with this frame's
+/// transform, and the difference was kept as its parent's place: it was drawn as far off
+/// its seat as it had just been moved, while the game had it on the seat (#9599).
+fn game_place(parent: Option<&GlobalTransform>, local: Vec3) -> Vec3 {
+    to_game(parent.map_or(local, |p| p.transform_point(local)))
+}
+
 /// The compass heading a root transform faces.
 fn heading_of(t: &Transform) -> f32 {
     let f = t.rotation * Vec3::Y;
@@ -728,14 +740,14 @@ pub fn seat_orders(mut commands: Commands, mut f: ResMut<Furnishings>, nav: Opti
     }
 }
 
-/// The actor is off its furniture at once, without the getting-off clip: game time
-/// passed in the Wait menu and its package has it elsewhere (`residents.rs`), which is
-/// where its owner puts it.
+/// The actor is off its furniture at once, without the getting-off clip: a script moved it
+/// (MoveTo, #9249), or game time passed in the Wait menu and its package has it elsewhere
+/// (`residents.rs`), which is where its owner puts it.
 #[derive(Component)]
 pub struct LeaveNow;
 
 /// What [`drive_actors`] reads and writes of an actor about to begin a use.
-type Starting = (Entity, &'static ActorRig, &'static mut Transform, &'static GlobalTransform, &'static SitOn, Option<&'static SitRefused>);
+type Starting = (Entity, &'static ActorRig, &'static mut Transform, Option<&'static ChildOf>, &'static SitOn, Option<&'static SitRefused>);
 
 /// What [`drive_actors`] reads and writes of an actor on furniture.
 type Seated = (Entity, &'static ActorRig, &'static mut Transform, &'static mut OnFurniture, Option<&'static mut Locomotion>, Has<GetUp>, Has<LeaveNow>);
@@ -779,7 +791,7 @@ pub fn drive_actors(
     mut script: Option<ResMut<ScriptState>>,
     mut nav: Option<ResMut<NavState>>,
     (mut sim, mut residents): (Option<ResMut<SimState>>, Option<ResMut<crate::residents::Residents>>),
-    fallen: Query<(), Fallen>,
+    (fallen, parents): (Query<(), Fallen>, Query<&GlobalTransform>),
 ) {
     let dt = time.delta_secs().min(0.1);
     let place_actor = |script: &mut Option<ResMut<ScriptState>>, sim: &mut Option<ResMut<SimState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
@@ -810,14 +822,14 @@ pub fn drive_actors(
         tell_scripts(&mut script, user, None);
     }
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for (e, rig, mut t, global, sit, before) in &mut starting {
+    for (e, rig, mut t, child_of, sit, before) in &mut starting {
         // Dead or knocked out: no use begins, and the order goes, so that one given before
         // it fell does not seat it once it is up again (#7043).
         if fallen.contains(e) {
             commands.entity(e).remove::<(SitOn, GetUp)>();
             continue;
         }
-        let at = to_game(global.translation());
+        let at = game_place(child_of.and_then(|c| parents.get(c.parent()).ok()), t.translation);
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
@@ -927,7 +939,7 @@ pub fn drive_actors(
                 info!("furniture: {:08X} is off {:08X} at once (dead or knocked out)", on.who.reference, on.plan.furniture);
             } else {
                 f.stats.stood += 1;
-                info!("furniture: {:08X} is off {:08X} at once (hours passed in the wait menu)", on.who.reference, on.plan.furniture);
+                info!("furniture: {:08X} is off {:08X} at once (moved by a script, or hours passed)", on.who.reference, on.plan.furniture);
             }
             tell_scripts(&mut script, on.who.reference, None);
             commands.entity(e).remove::<(OnFurniture, SitOn, GetUp, LeaveNow, crate::dialogue_look::BodyHeld)>();
@@ -1621,6 +1633,67 @@ mod tests {
             assert_eq!(seen(&app), None);
             assert!(app.world().resource::<Furnishings>().users.is_empty());
             stands_at_spot(&app);
+        }
+
+        /// Put on its seat at once in the frame it was moved (a co-op guest's actor put where
+        /// the host has it, #9599): its `GlobalTransform` is still last frame's, 700 units
+        /// away, and it is drawn on the seat all the same, under a root that is not at the
+        /// game's origin too.
+        #[test]
+        fn an_actor_moved_in_the_frame_it_is_seated_is_drawn_on_its_seat() {
+            const CHAIR: FormId = FormId(0x405);
+            const CHAIR_BASE: FormId = FormId(0x406);
+            const MODEL: &str = "meshes/spot.nif";
+            let seat = [900.0, 300.0, 20.0];
+            for (origin, moved_to) in [(Vec3::ZERO, seat), (ORIGIN, seat), (Vec3::ZERO, [890.0, 310.0, 20.0])] {
+                let (mut app, _files) = crate::outfits::tests::asset_fixture();
+                let script = ScriptState::over_plugins(&[]);
+                let forms = script.rt.as_ref().unwrap().game.world.forms;
+                let mut refs = fnv_sim::RefTable::default();
+                let mut actor = crate::outfits::tests::placed_ref(ACTOR.0, *b"ACHR");
+                (actor.cell, actor.pos) = (Some(CELL), START);
+                refs.refs.insert(ACTOR, actor);
+                let mut chair = crate::outfits::tests::placed_ref(CHAIR.0, *b"REFR");
+                (chair.base, chair.cell, chair.pos) = (CHAIR_BASE, Some(CELL), seat);
+                refs.refs.insert(CHAIR, chair);
+                refs.cell_world.insert(CELL, WORLDSPACE);
+                let refs = Box::leak(Box::new(refs));
+                let mut world = fnv_sim::World::new(forms, refs, Default::default());
+                world.get(CHAIR).unwrap();
+                // A work spot: stepped onto, so no clip is needed.
+                let record = Furniture { id: CHAIR_BASE, edid: None, name: None, model: Some(MODEL.into()), marker_flags: None, has_script: false };
+                let marker = Marker { offset: [0.0; 3], orientation: 0, ref_1: 22, ref_2: 22 };
+                app.insert_resource(SimState { forms, refs, world })
+                    .insert_resource(script)
+                    .init_resource::<Time>()
+                    .insert_resource(crate::outfits::tests::empty_world_data())
+                    .insert_resource(Furnishings {
+                        bases: HashMap::from([(CHAIR_BASE.0, record)]), tree: UseIdles::default(), markers: HashMap::from([(MODEL.into(), Arc::new(vec![marker]))]),
+                        orders: Vec::new(), users: HashMap::new(), stats: Stats::default(), startup: Vec::new(),
+                    });
+                let rig = app.world_mut().run_system_once(|mut cache: ResMut<ActorParts>, mut models: ModelCtx| {
+                    let mut ctx = ActorCtx { cache: &mut cache, models: &mut models };
+                    let skel = ctx.skeleton(SKELETON).expect("authored furniture test skeleton");
+                    ActorRig { reference: ACTOR.0, base: 0x404, body: 0x404, skeleton: SKELETON.into(), skel, nodes: Vec::new(), base_scale: 1.0 }
+                }).unwrap();
+                // The place's root, as the game's: turned from game space to the engine's.
+                let turn = Quat::from_rotation_x(-FRAC_PI_2);
+                let root = Transform { translation: turn * origin, rotation: turn, ..default() };
+                let root_global = GlobalTransform::from(root);
+                let root = app.world_mut().spawn((root, root_global)).id();
+                let was = Transform::from_xyz(200.0, 250.0, 20.0);
+                let entity = app.world_mut().spawn((rig, was, root_global * was, ChildOf(root), SitOn { furniture: CHAIR.0, stay: None, at_once: true })).id();
+                // Moved this frame, its global transform not brought up to date yet.
+                app.world_mut().get_mut::<Transform>(entity).unwrap().translation = Vec3::from_array(moved_to) - origin;
+                app.world_mut().run_system_once(drive_actors).unwrap();
+                for frame in 0..3 {
+                    let drawn = root_global.transform_point(app.world().get::<Transform>(entity).unwrap().translation);
+                    let off = to_game(drawn).distance(Vec3::from_array(seat));
+                    assert!(off < 0.1, "drawn {off} units from its seat in frame {frame}, root at {origin}");
+                    app.world_mut().run_system_once(drive_actors).unwrap();
+                }
+                assert!(app.world().get::<OnFurniture>(entity).unwrap().on());
+            }
         }
 
         fn assert_pose(app: &App, entity: Entity, expected: Frame) {

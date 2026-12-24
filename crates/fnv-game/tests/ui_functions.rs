@@ -51,7 +51,7 @@ fn files() -> MemSource {
 
 pub(super) fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     let src = files();
     g.ui_tree.load_menu(&src, "menus\\hud.xml").unwrap();
     g.ui_tree.update();
@@ -597,8 +597,8 @@ End) 0 1053"#,
 
     // Game restore flushes session-only JohnnyGuitar handlers.
     let saved = g.snapshot();
-    let restored = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &saved).unwrap();
-    assert!(!restored.jg8_listening(fnv_game::nvse_jg8::Ev::KeyboardSelection));
+    let restored = fnv_extender::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &saved).unwrap();
+    assert!(!restored.jg8_listening(fnv_extender::nvse_jg8::Ev::KeyboardSelection));
 }
 
 #[test]

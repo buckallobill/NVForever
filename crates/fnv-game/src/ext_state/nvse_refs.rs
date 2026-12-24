@@ -4,7 +4,7 @@ use crate::game::Game;
 use fnv_sim::FormId;
 
 impl Game<'_> {
-    pub(crate) fn persistent(&self, r: FormId) -> bool {
+    pub fn persistent(&self, r: FormId) -> bool {
         if let Some(&on) = self.other.persistent_overrides.get(&r) {
             return on;
         }
@@ -18,7 +18,7 @@ impl Game<'_> {
 impl Game<'_> {
     /// The references now in `cell`, in FormID order: placed there or moved there. One
     /// picked up (deleted) only with `taken` [documented: GetFirstRef, IncludeTakenRefs].
-    pub(crate) fn refs_in_cell(&self, cell: FormId, taken: bool) -> Vec<FormId> {
+    pub fn refs_in_cell(&self, cell: FormId, taken: bool) -> Vec<FormId> {
         let mut out: Vec<FormId> = self.world.placed.by_cell.get(&cell).into_iter().flatten().copied().collect();
         self.world.changed_in_cell(cell, &mut out);
         out.sort();

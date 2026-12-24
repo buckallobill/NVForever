@@ -1140,7 +1140,7 @@ pub fn convert_fos_with_cosave(
                     continue;
                 }
                 match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
-                    Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
+                    Ok(pid) if data.is_perk(pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.perks.insert(pid, rank);
                         inc_ok("player_perks");
                     }
@@ -1154,7 +1154,7 @@ pub fn convert_fos_with_cosave(
                     continue;
                 }
                 match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
-                    Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
+                    Ok(pid) if data.is_perk(pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.teammate_perks.insert(pid);
                         inc_ok("player_teammate_perks");
                     }

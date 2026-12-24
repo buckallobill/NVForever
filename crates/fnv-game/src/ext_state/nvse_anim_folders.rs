@@ -9,47 +9,47 @@ use std::collections::{HashMap, HashSet};
 /// What the folders give.
 #[derive(Debug)]
 pub struct AnimFolders {
-    pub(crate) loaded: bool,
+    pub loaded: bool,
     /// The folders being read on a thread of their own ([`Game::prefetch_anim_folders`]),
     /// with the roots' revision they are read under: taken by the first use when the roots
     /// are still the same, else that use reads them again.
-    pub(crate) pending: Option<(u64, std::thread::JoinHandle<Vec<FolderEntry>>)>,
+    pub pending: Option<(u64, std::thread::JoinHandle<Vec<FolderEntry>>)>,
     pub entries: FolderEntries,
     /// Indices into `entries` of non-polled (`!poll_condition`) entries that matched each
     /// actor at the last full `REFRESH_FRAMES` (or `refresh_anim_folders_for`) evaluation,
     /// reused on intermediate frames so per-frame polling evaluates strictly
     /// `pollCondition: true` entries [design].
-    pub(crate) cached_non_polled: HashMap<FormId, Vec<usize>>,
+    pub cached_non_polled: HashMap<FormId, Vec<usize>>,
     /// The files each actor's entries give now, by (actor, first person), the lowest
     /// priority first (a later file of the same group wins, as with the engine's
     /// replacements).
     pub active: HashMap<(FormId, bool), Vec<String>>,
     /// Condition texts that failed, warned about once.
-    pub(crate) warned: HashSet<String>,
+    pub warned: HashSet<String>,
     /// Dedicated RNG for `chances.txt` weighted picks, kept separate from `Game::rng` so
     /// animation packs never shift unrelated gameplay/script rolls [design]. Not saved.
-    pub(crate) rng: ChaCha8Rng,
+    pub rng: ChaCha8Rng,
     /// Stable `chances.txt` picks per actor, retained until the actor's equipped weapon,
     /// weapon mods, or matching entry set changes [design]. Not saved.
-    pub(crate) picks: HashMap<FormId, CachedActorPicks>,
+    pub picks: HashMap<FormId, CachedActorPicks>,
     /// True strictly while evaluating a kNVSE `AnimGroupOverride` JSON condition so the
     /// `[design]` 1-arg `ref.HasKeyword "keyword"` compatibility form is scoped to kNVSE
     /// JSON conditions and never accepted in ordinary scripts (`nvse_jip2.rs`) [design].
-    pub(crate) evaluating_condition: bool,
+    pub evaluating_condition: bool,
 }
 
 /// The authored entries and their lazily built form index. Mutable access to
 /// the list invalidates the index before an entry or its forms can change [design].
 #[derive(Debug, Default)]
 pub struct FolderEntries {
-    pub(crate) entries: Vec<FolderEntry>,
-    pub(crate) index: Option<FolderIndex>,
+    pub entries: Vec<FolderEntry>,
+    pub index: Option<FolderIndex>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CachedActorPicks {
-    pub(crate) context: ActorPickContext,
-    pub(crate) chosen: HashMap<PoolKey, String>,
+pub struct CachedActorPicks {
+    pub context: ActorPickContext,
+    pub chosen: HashMap<PoolKey, String>,
 }
 
 /// One entry of a JSON file.
@@ -95,30 +95,30 @@ pub struct FolderEntry {
 
 /// Candidate entries in authored order [design].
 #[derive(Debug, Default)]
-pub(crate) struct FolderIndex {
-    pub(crate) global: Vec<usize>,
-    pub(crate) by_form: HashMap<FormId, Vec<usize>>,
-    pub(crate) by_plugin: HashMap<u32, Vec<usize>>,
+pub struct FolderIndex {
+    pub global: Vec<usize>,
+    pub by_form: HashMap<FormId, Vec<usize>>,
+    pub by_plugin: HashMap<u32, Vec<usize>>,
 }
 
 /// Context identifying an actor's current matching `AnimGroupOverride` state: equipped
 /// weapon, equipped weapon-mod mask, and sorted matching entry orders. While this stays
 /// unchanged across periodic polls, `chances.txt` picks remain stable [design].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ActorPickContext {
-    pub(crate) weapon: Option<FormId>,
-    pub(crate) weapon_mods: u8,
-    pub(crate) entry_orders: Vec<usize>,
+pub struct ActorPickContext {
+    pub weapon: Option<FormId>,
+    pub weapon_mods: u8,
+    pub entry_orders: Vec<usize>,
 }
 
 /// Identifies one `chances.txt` weighted pool within an actor's view:
 /// `(first_person, entry.order, mod_mask, pool_index)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PoolKey {
-    pub(crate) first: bool,
-    pub(crate) entry_order: usize,
-    pub(crate) mod_mask: u8,
-    pub(crate) pool_index: usize,
+pub struct PoolKey {
+    pub first: bool,
+    pub entry_order: usize,
+    pub mod_mask: u8,
+    pub pool_index: usize,
 }
 
 /// One weighted variant pool parsed from a directory's `chances.txt`: each `(path,
@@ -144,7 +144,7 @@ pub struct ModFilesBucket {
 }
 
 impl FolderEntry {
-    pub(crate) fn has_any_files(&self) -> bool {
+    pub fn has_any_files(&self) -> bool {
         !self.third.is_empty()
             || !self.first.is_empty()
             || !self.third_weighted.is_empty()
@@ -155,7 +155,7 @@ impl FolderEntry {
 }
 
 impl FolderIndex {
-    pub(crate) fn new(entries: &[FolderEntry]) -> Self {
+    pub fn new(entries: &[FolderEntry]) -> Self {
         let mut index = Self::default();
         for (i, entry) in entries.iter().enumerate() {
             if entry.forms.is_empty() && entry.plugins.is_empty() {
@@ -171,7 +171,7 @@ impl FolderIndex {
         index
     }
 
-    pub(crate) fn for_actor(&self, forms: &[FormId]) -> Vec<usize> {
+    pub fn for_actor(&self, forms: &[FormId]) -> Vec<usize> {
         let mut candidates = self.global.clone();
         for form in forms {
             if let Some(matches) = self.by_form.get(form) {
@@ -190,7 +190,7 @@ impl FolderIndex {
 }
 
 impl FolderEntries {
-    pub(crate) fn indexed(&mut self) -> (&[FolderEntry], &FolderIndex) {
+    pub fn indexed(&mut self) -> (&[FolderEntry], &FolderIndex) {
         let entries = self.entries.as_slice();
         let index = self.index.get_or_insert_with(|| FolderIndex::new(entries));
         (entries, index)
@@ -219,7 +219,7 @@ impl Default for AnimFolders {
 }
 
 impl AnimFolders {
-    pub(crate) fn with_seed(seed: u64) -> Self {
+    pub fn with_seed(seed: u64) -> Self {
         Self {
             loaded: false,
             pending: None,
@@ -236,9 +236,9 @@ impl AnimFolders {
 
 /// Domain-separated seed mix for `AnimFolders`'s dedicated `chances.txt` RNG so weighted
 /// animation picks never perturb `Game::rng` [design].
-pub(crate) const CHANCES_RNG_MIX: u64 = 0xA11F_01D5;
+pub const CHANCES_RNG_MIX: u64 = 0xA11F_01D5;
 
 /// The plugin a form comes from: its load-order index, the ID's top byte.
-pub(crate) fn plugin_of(form: FormId) -> u32 {
+pub fn plugin_of(form: FormId) -> u32 {
     form.0 >> 24
 }

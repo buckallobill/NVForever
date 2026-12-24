@@ -111,3 +111,39 @@ fn no_handler_no_dispatch() {
         assert!(!game.runtime_error_wanted());
     });
 }
+
+/// A surplus number after a function without parameters: the call and the number both stay
+/// as operands, and the script stops at the `if` on every run (docs/spec-notes/scripts.md
+/// §4.2). Each run's error is traced, and the expression once (#9619).
+#[test]
+fn a_malformed_expression_is_named_once_and_its_error_every_run() {
+    with_game(|game| {
+        let r = game.run_query(
+            r#"
+Begin Function {}
+    SetEventHandler "NvfTestFail" (begin function {}
+        PrintC "before"
+        if GetPlayerTeammateCount 5 == 5
+            PrintC "arm"
+        endif
+        PrintC "after"
+    end)
+End
+"#,
+            RunCtx::default(),
+        );
+        assert!(r.is_ok(), "{r:?}: {:?}", game.events);
+        for _ in 0..3 {
+            fail(game);
+        }
+        assert_eq!(prints(game), ["before"; 3]);
+        let errors = errors(game);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().all(|e| e == "malformed expression: 2 values left on the stack"), "{errors:?}");
+        let named: Vec<&str> = game.events.iter().filter_map(|e| match &e.kind {
+            EventKind::MalformedExpression { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(named, ["getplayerteammatecount() 5 5 =="]);
+    });
+}

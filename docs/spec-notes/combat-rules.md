@@ -88,6 +88,9 @@ For one projectile (or one swing) that hits [documented unless marked]:
      unseen) [owner statement 2026-10-25: "all unseen hits from a sneaking player are
      criticals"; hypothesis: the band is judged as the hit lands, and the sneak taken
      from when the shot left].
+   - So is one on a foe in Combat with the player that has turned its back, though it
+     still knows of the player for 10 s (design/alert.md §2, #9215) [owner statement
+     2026-10-25, as above; the original: observer check 9215-fighter-that-turns-its-back].
    - Explosions are not sneak attacks [hypothesis].
 5. **Body part.** × the part's damage multiplier [design: placed after the documented
    steps].
@@ -644,24 +647,52 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 - **The world.** Projectiles fly against the physics world (`PhysView`):
   - rays skip the player's capsule and the layers the character passes;
   - actor hit volumes (§7) report the actor;
-  - small-transparent colliders are the layers TRANSPARENT_SMALL and
-    TRANSPARENT_SMALL_ANIM.
+  - shots pass TRANSPARENT_SMALL (26) whatever the projectile: the wire of a barbed wire
+    wall, for the 9mm, 10mm and laser pistols [observed: capture `p50g_ncrcf_shots_9781`,
+    #9781]; other meshes of the layer (yuccas, chain-link fence ends) and thrown or slow
+    projectiles the same [hypothesis]. TRANSPARENT_SMALL_ANIM (28, gate leaves) stops a
+    projectile without the flag below [hypothesis].
   - **The plain Transparent layer (3) lets every shot through** (issue #2340): the
     original's Transparent is a layer where "nothing can pass through except
     projectiles", and Transparent Small is the same except that only projectiles with
     the Pass Through Small Transparent flag pass it [documented: GECK wiki "Collision
     layer", TRANSPARENT and TRANSPARENT SMALL]. So `layers::shot_ignores` holds
-    TRANSPARENT (characters still stop on it), and the small-transparent layers stay
-    under the projectile flag above. The same filter serves the aim ray, VATS mode's line
-    of fire and aim assist, so those pass layer 3 too. A melee swing's rays do not: the
+    TRANSPARENT (characters still stop on it), and TRANSPARENT_SMALL since #9781, where the
+    wiki's line does not hold; only the animated layer is left to the projectile flag. The
+    same filter serves the aim ray, VATS mode's line
+    of fire and aim assist, so those pass layers 3 and 26 too. A melee swing's rays do not: the
     exception is for projectiles, so the player's blows (the fan, the reach across the
     ground, VATS mode's straight blow and the look ahead for an impact) take
     `layers::melee_ignores`, the character's layers and invisible walls as before, and
-    stop on layer 3 (`PhysView::for_melee`). NPC blows land by reach and facing, with no
+    stop on layers 3 and 26 (`PhysView::for_melee`). NPC blows land by reach and facing, with no
     ray through the world, so they are unchanged. Blast cover lines already passed layer 3,
     and so does sight (`detection.rs` `see_through`; the same wiki line: actors see
     through it). Whether the original lets a 9mm through a layer-3 chain link is observer
     check 130 [hypothesis until then: the wiki holds for mesh bodies].
+  - **The original lets shots without the flag through a Transparent Small (26) body**
+    [observed: capture `p50g_ncrcf_shots_9781`, save nvfgsout, 2026-12-24, #9781]. The barbed
+    wire wall at NCRCF (`DLCPittSlaveWall01`, ref 0x000B9A2B) has its frame on layer 1 and
+    its wire on layer 26: five flat sheets, no gaps [documented: `fnvtool nif decode`]. A
+    brahmin with its AI off stood 145 units behind the wall, the player 170 in front, six
+    aimed shots a case (once or twice five were fired); damage, a shot being 16, 22 and 12:
+
+    | Weapon (projectile, none with the flag) | Between posts, two places | At a post | The same three with the wall disabled |
+    |---|---|---|---|
+    | 9mm Pistol (`9mmBulletProjectile`, hitscan) | 112, 112 | 16 | 96, 96, 96 |
+    | 10mm Pistol (`10mmBulletProjectile`, hitscan) | 132, 132 | 22 | 154, 132, 154 |
+    | Laser Pistol (`BeamLaserProjectile`, beam) | 120, 72 | 24 | 84, 84, 84 |
+
+    So the wire took no shot and the post nearly all (the rest is the spread). A ray cast by
+    script stops on the wire, so it does not tell where a shot goes. This goes against the
+    wiki's line on Transparent Small, and against NVForever, which stops all three at the
+    wire. Not tried: Transparent Small Anim (28), another mesh's layer 26 body, thrown and
+    slow projectiles, and what the flag does then.
+  - **The guard tower's rail stops shots in the original too** [observed: the same capture]:
+    from the top of `NVGuardTower01` (ref 0x000B995D) down between the rail's bars at a
+    brahmin in plain sight, at 37 and 48 degrees, 24 shots of the 9mm and the laser did no
+    damage; with the tower disabled and the player held in place, 23 did 72 to 112 a case.
+    Its one layer 1 body is a closed panel from the floor to the rail's top. NVForever has
+    the same body, so it matches.
   - **Reach of the change** [documented: `fnvtool collide objects` over the eleven mesh
     archives of the base game and its add-ons, `fnvtool world refs` over every worldspace
     and the interior cells of FalloutNV.esm with its nine add-on masters, 2026-11-14]:
@@ -1100,7 +1131,7 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 
 NPCs fighting with a melee weapon or their fists (`nvforever::npc_combat`, `Arm::Melee`).
 Creatures' power attacks are older and unchanged (the radscorpion's sting; npc_combat
-module notes).
+module notes); their pace and damage in the original: §10.2.
 
 - **Whether.** "If an actor decides to do an attack, the Melee Decision will also decide
   whether to do a Power Attack or a normal left or right attack" [documented: GECK wiki
@@ -1168,6 +1199,58 @@ module notes).
   CSSupermutantMelee 50 % (10/30/0/30/30); CSFeralGhoul 10 % (20/40/0/20/20); Legate
   Lanius 45 % by movement (bonuses 15 and 25); FollowersCombatStyleRanged,
   MysteriousStrangerCombat, CSSupermutantGun 70 % by movement.
+
+### 10.2 Creatures' blows on the player: pace and damage
+
+[observed: campaign `creature_blows`, 2026-12-24, Fallout: New Vegas 1.4.0.525, #9452,
+#9454] One creature at a time on the Searchlight Airport runway (save nvfairport) against
+the player, level 1, standing still with nothing worn or held, DT and DR 0, Normal
+difficulty; three fights of 60 s each, no build running on the machine. A blow is
+GetAnimAction entering 2; a hit is a fall of the player's Health. The NVForever columns are
+v0.10.2 (`5a3073b295`), the same bases, three fights of 45 s on flat ground near
+Goodsprings, read from its log [observed in NVForever, 2026-12-24].
+
+| Creature (base) | Gap between blows, median (range), s | Medians of the 3 fights | Usual hit | Damage/s | NVForever gap | NVForever damage/s |
+|---|---|---|---|---|---|---|
+| Mole rat (`VCrTier1MoleRatMed`) | 3.39 (2.37-8.96) | 3.37, 3.89, 3.34 | 30 | 7.7 | 1.20 (0.73-5.03) | 18.5 |
+| Giant rat (`VCrTier1GiantRatMed`) | 2.73 (1.63-7.48) | 2.95, 3.26, 2.09 | 15 | 5.0 | 1.22 (0.83-7.22) | 8.2 |
+| Gecko (`VCrTier2GeckoMed`) | 2.56 (2.03-5.31) | 2.59, 2.50, 2.55 | 30 | 11.8 | 0.68 (0.53-2.48) | 31.3 |
+| Fire gecko (`VCrTier4FireGeckoMed`) | 1.77 (0.54-7.43) | 1.75, 1.78, 1.77 | 65 | 38.8 | flame only, below | 19.9 |
+| Giant radscorpion (`VCrTier3GiantRadscorpionMed`) | 2.44 (1.64-8.77) | 2.38, 2.80, 2.46 | 60 | 24.9 | 1.53 (1.27-5.65) | 38.0 |
+| Cazador (`VCrTier4CazadorMed`) | 1.58 (0.88-6.29) | 1.86, 1.47, 1.56 | 50 | 33.2 | 1.00 (0.87-1.72) | 48.6 |
+| Night stalker (`VCrTier4NightStalkerMed`) | 2.00 (1.38-4.14) | 2.00, 2.00, 1.98 | 70 | 33.5 | 2.02 (1.33-6.50), two fights | 30.3 |
+| Deathclaw (`VCrTier4DeathClawMed`) | 1.63 (0.97-4.45) | 1.65, 1.64, 1.49 | 125 | 79.7 | 1.50 (0.97-1.52) | 107.9 |
+| Super mutant, super sledge (`CrSuperMutant3MeleeA`) | 2.24 (1.64-6.81) | 2.37, 2.24, 2.23 | 45.2 or 49.8 | 23.6 | 1.22 (1.20-1.22) | 47.6 |
+
+- **The pace is not steady.** Between blows comes a pause that varies from blow to blow, up
+  to several seconds, on top of the attack itself (action 2 and 3 together 0.34 s in the
+  median for the gecko, 0.94 for the radscorpion, 0.78 for the mutant). What chooses its
+  length was not found. In NVForever the mutant strikes like a clock, and the mole rat,
+  the giant rat, the gecko and the mutant land 1.7 to 2.7 times as many blows a second as in
+  the original; the night stalker's pace is the same, the deathclaw's nearly.
+- **Damage of a hit.** Every blow that was no critical did the same amount: for a creature
+  with its own attack, its CREA DATA Damage whole. NVForever does the same. The mutant's
+  varied from one spawned mutant to the next (45.2, 49.8; NVForever's did 55.3), never within a
+  fight [hypothesis: the condition of the weapon it is made with].
+- **Criticals.** 51 of the 1,010 hits (5 %) did more, and those 51 are the hits
+  GetHitExtendedFlag calls critical: twice the damage for a creature's own attack, the
+  35 more for the mutant's sledge. NVForever's figures are the same.
+- **No power attack bonus was seen.** No hit without the critical flag was above the usual
+  amount, also from the radscorpion and the deathclaw, whose styles have a power attack
+  chance [hypothesis: that some of these blows were power attacks; the samples do not
+  tell them apart]. It fits NVForever's creatures, whose power attacks add nothing.
+- **DT 10** (mole rat, gecko, radscorpion, mutant): 10 less on each hit, and a critical is
+  doubled first, then loses the 10 (50 for the mole rat). **Very Hard** (mole rat, gecko):
+  every hit twice as hard, criticals too. The pace was about as on Normal with no DT, the
+  mole rat's on Very Hard slower on few blows (4.91 s, 17 gaps).
+- **The fire gecko used its own attack only**: all 105 hits came with no weapon beyond the
+  bare-handed one, 65 a hit, most with the gecko 200 to 240 units away (centre to centre).
+  NVForever's fired `WeapNVFireGeckoFlame` instead in all three fights, bursts of 11.5 a
+  hit, and never struck. Why the original does not use the flame here is not known; a player
+  farther away was not tried.
+- **Seen once in NVForever:** one of its three night stalkers ran up and never struck in
+  45 s; the log's last distance for it is 144 units. Not looked into.
+- Not measured: a player who moves or fights back, several creatures at once, other levels.
 
 ## 11. Explosives and destructible objects (step C7)
 
@@ -2209,9 +2292,32 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     was not read]. The DPS column falls less than DAM (22 of 34 where the condition's
     share is 0.56): the card's DPS is `(DAM + Critical Chance % × critical damage ×
     critical multiplier) × shots a second`, as JohnnyGuitar's `GetCalculatedWeaponDPS`
-    reads (`fnv_game::nvse_gaps`), whose critical part does not fall with condition; a
+    reads (`fnv_extender::nvse_gaps`), whose critical part does not fall with condition; a
     rate of 2.94 a second and 2.19 a shot from criticals fit all four rows [hypothesis:
     fitted, the record's rate and the player's Critical Chance were not read].
+    **The original's card counts the player's damage perks** [observed: capture
+    `o50h_weapon_card_9474`, save nvftest, Guns 100, full condition, 2026-12-23, #9474].
+    Its box shows DAM and DPS in turn at one place, one fading into the other:
+
+    | Perks | .357 revolver | 9mm Pistol | 9mm Submachine Gun | Service Rifle |
+    |---|---|---|---|---|
+    | none | DAM 26, DPS 50 | DAM 16, DPS 55 | DAM 14, DPS 155 | DAM 18, DPS 83 |
+    | Grunt | DPS 50 | DPS 67 | DPS 194 | DAM 23 |
+    | Bloody Mess | DPS 52 | (fading) | DAM 15 | DAM 19 |
+    | Cowboy | DAM 33 | DAM 16 | DAM 14 | DAM 18 |
+    | Cowboy and Grunt | DAM 33 | DAM 20 | DAM 18 | DAM 23 |
+
+    So Calculate Weapon Damage entries with their weapon conditions count (Grunt on the
+    weapons of its list, not on the revolver; Cowboy on the revolver alone; each about a quarter
+    more on this card), in DAM and in DPS.
+    DPS rises by a little less for the pistol (55 to 67, 1.22), as it would with the
+    critical's share left as it is [hypothesis]. The card follows the
+    perk at once, with the Pip-Boy open. NVForever's card counts them by the shots' own rule
+    (`combat::card_perks`, which is `hit_perks` with no target; `pipboy::items::card_damage`):
+    in DAM, and in DPS but for the critical's share. An entry with a condition on the
+    target does not count, as a card has none to answer it [hypothesis]. The barter and
+    container cards show the same figures. The repair list's have a rule of their own, with
+    neither skill nor perks (repair.md), and so do the mod menu's and the weapon wheel's.
   - An NPC's weapons and armour start at the condition its leveled lists give them:
     the COED after an LVLO (the CondNV… lists, e.g. CondNVServiceRiflelLoot: a Service
     Rifle at 30 to 60 %) [documented: GECK wiki Container, "Health %"; observed: the

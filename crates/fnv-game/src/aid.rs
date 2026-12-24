@@ -458,20 +458,11 @@ impl Game<'_> {
         out
     }
 
-    /// An actor uses an ingestible (the caller has taken it from the inventory): its
-    /// effects apply with the item's potency, its usage monitor counts the use, and the
-    /// addiction roll is made. docs/spec-notes/aid-items.md §4–§5.
-    pub fn ingest(&mut self, actor: FormId, item: FormId) -> Ingested {
-        self.ingest_on(actor, item, None)
-    }
-
-    /// [`Game::ingest`] on one limb (its condition code, 25-30), as the Pip-Boy's CND
-    /// page uses a Stimpak on the limb chosen: a Value And Parts restore gives that limb
-    /// its whole amount and the other limbs nothing ([`PARTS_LIMB_SHARE`]).
-    pub fn ingest_on(&mut self, actor: FormId, item: FormId, limb: Option<u16>) -> Ingested {
-        // [documented: SetOnUseAidItemEventHandler] this = the actor, the item.
-        self.jip_event("useaiditem", Some(actor), vec![fnv_script::vm::XVal::Ref(item.0)]);
-        let def = self.ingestible_def(item).unwrap_or_default();
+    /// What `actor`'s skills and perks make of an ingestible: the item's potency from
+    /// Medicine or Survival, and the perks' duration, rads and health factors; with the
+    /// perks that took part, by entry point. For a use ([`Game::ingest_on`]) and for a
+    /// script's cast of the item ([`Game::cast_on_self`]).
+    pub(crate) fn ingest_mods(&mut self, actor: FormId, def: &IngestibleDef) -> (Mods, Vec<(FormId, u8)>) {
         let medicine = fa::actor_value_capped(self, actor, 37);
         let survival = fa::actor_value_capped(self, actor, 44);
         let potency = potency(def.flags, medicine, survival, |n| self.aid_setting(n));
@@ -496,7 +487,26 @@ impl Game<'_> {
         };
         let rads = perk(self, crate::perks::MODIFY_RADIATION_CONSUMED, 1.0);
         let health = perk(self, crate::perks::MODIFY_RECOVERED_HEALTH, 1.0);
-        let mods = Mods { potency, duration, rads, health, limb, ..Mods::default() };
+        (Mods { potency, duration, rads, health, ..Mods::default() }, perks)
+    }
+
+    /// An actor uses an ingestible (the caller has taken it from the inventory): its
+    /// effects apply with the item's potency, its usage monitor counts the use, and the
+    /// addiction roll is made. docs/spec-notes/aid-items.md §4–§5.
+    pub fn ingest(&mut self, actor: FormId, item: FormId) -> Ingested {
+        self.ingest_on(actor, item, None)
+    }
+
+    /// [`Game::ingest`] on one limb (its condition code, 25-30), as the Pip-Boy's CND
+    /// page uses a Stimpak on the limb chosen: a Value And Parts restore gives that limb
+    /// its whole amount and the other limbs nothing ([`PARTS_LIMB_SHARE`]).
+    pub fn ingest_on(&mut self, actor: FormId, item: FormId, limb: Option<u16>) -> Ingested {
+        // [documented: SetOnUseAidItemEventHandler] this = the actor, the item.
+        self.jip_event("useaiditem", Some(actor), vec![fnv_script::vm::XVal::Ref(item.0)]);
+        let def = self.ingestible_def(item).unwrap_or_default();
+        let (mods, mut perks) = self.ingest_mods(actor, &def);
+        let mods = Mods { limb, ..mods };
+        let potency = mods.potency;
         self.emit(EventKind::Ingested { actor, item, potency });
         // Effects whose conditions fail (a Stimpak's Hardcore effects outside Hardcore) are
         // listed inactive and changed nothing: not part of what the use did.
@@ -531,7 +541,9 @@ impl Game<'_> {
         // "Addiction Chance accounts for the Modify Addiction Chance Perk Entry Point"
         // [documented: GECK wiki Addiction Formula].
         if chance > 0.0 {
-            chance = perk(self, crate::perks::MODIFY_ADDICTION_CHANCE, chance).clamp(0.0, 1.0);
+            let (v, by) = self.entry_point(actor, crate::perks::MODIFY_ADDICTION_CHANCE, chance);
+            perks.extend(by.iter().map(|a| (a.perk, crate::perks::MODIFY_ADDICTION_CHANCE)));
+            chance = v.clamp(0.0, 1.0);
         }
         let mut addiction = None;
         if let Some(spell) = def.withdrawal.filter(|_| def.addiction_chance != 0.0) {

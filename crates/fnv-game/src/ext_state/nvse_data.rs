@@ -12,7 +12,7 @@ pub const CLONE_BASE: u32 = 0xFE00_0000;
 pub const CLONE_LOCAL: u32 = 0x00FE_0000;
 
 /// A new revision number, never handed out before in this process ([`Game::clones_revision`]).
-pub(crate) fn next_revision() -> u64 {
+pub fn next_revision() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -36,7 +36,7 @@ impl Game<'_> {
     /// edits carry onto `clone`, while post-clone edits to `source` remain isolated
     /// [observed: `w4g_02_tempcloneform_world_proj_csty`,
     /// `w4g_13_isidleplaying_and_idle_replace`].
-    pub(crate) fn snapshot_model_path(&mut self, source: FormId, clone: FormId) {
+    pub fn snapshot_model_path(&mut self, source: FormId, clone: FormId) {
         if let Some(val) = self.field_overrides.get(&(source, "MODL/".into())).cloned() {
             self.field_overrides.insert((clone, "MODL/".into()), val);
         }

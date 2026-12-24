@@ -145,7 +145,7 @@ fn indexed_removal_rejects_live_duration_on_authored_instant_effect() {
         .unwrap()[1]
         .duration = 0;
     let world = World::restore(&updated.forms, &updated.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(&updated.data, world, g.cfg, &snapshot).unwrap();
+    let mut restored = fnv_extender::restore(&updated.data, world, g.cfg, &snapshot).unwrap();
     assert_eq!(actor_value_temporary(&restored, r, ENDURANCE), 3.);
     select(&mut restored, r, ENDURANCE);
     check(
@@ -256,7 +256,7 @@ fn serialized_restore_preserves_pools_and_timers_but_cannot_prove_ingestion() {
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     let saved: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
-    let mut g = Game::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
     check(&mut g, r, (20., 140.), "restore");
     for id in &ids {
         let effect = g.effects.iter().find(|e| e.id == *id).unwrap();

@@ -434,6 +434,11 @@ def ours_launch(state, the_job, exe, data, save, out_dir, extra=()):
             "env": env, "timeout": OURS_TIMEOUT}
 
 
+def _shown(arg):
+    """An argument as a printed command line holds it: in quotes when it has a space."""
+    return f'"{arg}"' if " " in arg else arg
+
+
 # Real seconds for the job in NVForever: loading, a few hundred frames, the reads.
 OURS_TIMEOUT = 600
 
@@ -481,13 +486,16 @@ def main(argv=None, run=subprocess.run):
             j = job(state, edids)
             path = f"{j['name']}.steps.json"
             print(f"# {len(j['steps'])} steps, {len(j['forms'])} forms")
-            print(f"python tools/capture/state_job.py job {args.state} -o {path}" + (f' --data "{args.data}"' if args.data else ""))
+            # Every line that reads the state again resolves its Editor IDs again, so each
+            # gets the Data folder this command was given.
+            state_arg, data_arg = _shown(args.state), f' --data "{args.data}"' if args.data else ""
+            print(f"python tools/capture/state_job.py job {state_arg} -o {path}{data_arg}")
             print("# the original (it writes the save itself when the state names save_as):")
-            print(" ".join(f'"{a}"' if " " in a else a for a in ["python", "tools/capture/capture_run.py", *original_command(state, path, args.game)[2:]]))
+            print(" ".join(_shown(a) for a in ["python", "tools/capture/capture_run.py", *original_command(state, path, args.game)[2:]]))
             print("# NVForever, from the same base save:")
-            print(f"python tools/capture/state_job.py ours {args.state} --exe <nvforever> --data <Data> --save <Saves>/{state.get('base_save') or '<base save>'}.fos")
+            print(f"python tools/capture/state_job.py ours {state_arg} --exe <nvforever>{data_arg or ' --data <Data>'} --save <Saves>/{state.get('base_save') or '<base save>'}.fos")
             print("# then:")
-            print(f"python tools/capture/state_job.py compare {args.state} --original <capture out>/{j['name']}.<time>.jsonl --ours {j['name']}.ours.jsonl --text")
+            print(f"python tools/capture/state_job.py compare {state_arg} --original <capture out>/{j['name']}.<time>.jsonl --ours {j['name']}.ours.jsonl{data_arg} --text")
             return 0
         if args.cmd == "ours":
             import observe_ours

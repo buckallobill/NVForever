@@ -10,7 +10,7 @@
 //! ([`ease_angle`]), and the two rows of the settings page ([`register`]). The frame's
 //! work is `crate::vats_mode`'s, which asks here.
 //!
-//! Test aids: `NVF_PLAY_TEST_VATS_STYLE` (`classic` or `dead-eye`) and
+//! Test aids: `NVF_PLAY_TEST_VATS_STYLE` (`classic`, `dead-eye` or `realtime`) and
 //! `NVF_PLAY_TEST_VATS_SLOWDOWN` (0.5 to 1) set the two rows for an unattended run, which
 //! reads no INI (`crate::settings`); every VATS scenario pins its style with the first.
 
@@ -27,10 +27,14 @@ pub enum VatsStyle {
     Classic,
     /// NVForever's own slow-time mark and fire (docs/design/vats-mode.md).
     DeadEye,
+    /// Real-time V.A.T.S.: the world runs on and the player moves; the limb nearest the
+    /// crosshair is lit with its chance, and the rounds the trigger sends auto-aim at it
+    /// on that chance (docs/design/vats-mode.md §22) [design: the fork owner 2026-12-10].
+    RealTime,
 }
 
 impl VatsStyle {
-    pub const ALL: [VatsStyle; 2] = [VatsStyle::Classic, VatsStyle::DeadEye];
+    pub const ALL: [VatsStyle; 3] = [VatsStyle::Classic, VatsStyle::DeadEye, VatsStyle::RealTime];
 
     /// The style's name on the settings page and in NVForever.ini [design: NVForever's own
     /// words. The slow-time style's is not the name of the mechanic it is modelled on,
@@ -40,6 +44,7 @@ impl VatsStyle {
         match self {
             VatsStyle::Classic => "Classic",
             VatsStyle::DeadEye => "Mark and Fire",
+            VatsStyle::RealTime => "Real Time",
         }
     }
 
@@ -50,6 +55,7 @@ impl VatsStyle {
         match n.as_str() {
             "classic" => Some(VatsStyle::Classic),
             "markandfire" | "deadeye" => Some(VatsStyle::DeadEye),
+            "realtime" | "rtvats" => Some(VatsStyle::RealTime),
             _ => None,
         }
     }
@@ -267,7 +273,7 @@ fn from_env() -> (Option<VatsStyle>, Option<f32>) {
     let style = std::env::var("NVF_PLAY_TEST_VATS_STYLE").ok().and_then(|v| {
         let s = VatsStyle::by_name(&v);
         if s.is_none() {
-            warn!("vats: NVF_PLAY_TEST_VATS_STYLE={v}: not classic or dead-eye");
+            warn!("vats: NVF_PLAY_TEST_VATS_STYLE={v}: not classic, dead-eye or realtime");
         }
         s
     });
@@ -310,7 +316,7 @@ pub fn register(app: &mut App) {
             // (0000017D) and `HelpVATS2`, whose names are "V.A.T.S." and "V.A.T.S. --
             // Advanced" (`fnvtool esm inventory`); #1740, LEGAL.md]; "style" is ours.
             label: "V.A.T.S. style",
-            note: "What the V.A.T.S. key starts. Classic: the world stops and you pick body parts to hit. Mark and Fire: time runs very slowly while you mark targets.",
+            note: "What the V.A.T.S. key starts. Classic: the world stops while you pick body parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your attacks auto-aim at the lit part.",
             switches: "",
             get: |_| false,
             set: |_, _| {},

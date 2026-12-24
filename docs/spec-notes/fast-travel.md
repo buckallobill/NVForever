@@ -138,7 +138,7 @@ are tried in, are NVForever's reading [hypothesis unless marked]:
    but Has Fast Travel Always (Long Haul) lets the player travel").
 
 The script extenders' GetPCCanFastTravel makes the same checks but the marker's
-(`Game::can_fast_travel`, `crates/fnv-game/src/nvse_showoff5.rs`).
+(`Game::can_fast_travel`, `crates/fnv-extender/src/nvse_showoff5.rs`).
 
 Not built: the alarm refusal (`sNoFastTravelAlarm`: no alarm state is modelled) and the
 health refusal (`sFastTravelNoTravelHealthDamage`: what it checks is not known).

@@ -1,7 +1,7 @@
 # kNVSE's AnimGroupOverride folders (#1461)
 
 kNVSE replaces actors' and weapons' animations with files a mod puts in a folder, with no
-plugin and no script. NVForever reads the folders in `crates/fnv-game/src/nvse_anim_folders.rs`
+plugin and no script. NVForever reads the folders in `crates/fnv-extender/src/nvse_anim_folders.rs`
 and plays what they give through the override layer of the kNVSE functions
 (docs/design/knvse-anim.md §2).
 

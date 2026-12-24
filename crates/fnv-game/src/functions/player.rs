@@ -64,7 +64,7 @@ pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
     if r != FormId::PLAYER_REF {
-        let max = g.data.perks.get(&perk).map_or(1, |p| p.ranks.max(1));
+        let max = g.data.perk(perk).map_or(1, |p| p.ranks.max(1));
         let rank = g.extra.entry(r).or_default().perks.entry(perk).or_default();
         if *rank < max {
             *rank += 1;
@@ -85,9 +85,18 @@ pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return rank_value(1);
     }
     let before = g.player.perks.get(&perk).copied().unwrap_or(0);
+    // A replayed stage's perk this character got live and still has (`crate::coop_joint`).
+    let replayed = g.coop_source.filter(|_| g.coop_replaying);
+    if replayed.is_some_and(|s| !g.player.claims.replay_perk(s, perk, before)) {
+        return rank_value(before);
+    }
     crate::perks::gain_rank(g, perk);
     let after = g.player.perks.get(&perk).copied().unwrap_or(0);
     if after != before {
+        if let Some(s) = replayed {
+            g.player.claims.perk_replayed(s, perk, after);
+        }
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
@@ -121,6 +130,7 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {
         g.player.perk_order.retain(|&p| p != perk);
+        g.party_perk_changed(perk);
         if g.story_counts(ctx) {
             g.coop_story.record_perk(perk, before);
             tracing::info!("co-op story: {} took perk {} from the player", ctx.unit, g.data.name(perk));
@@ -265,7 +275,7 @@ pub fn get_level(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 /// `RemoveNote note`: the player no longer has it, carried or added.
 pub fn remove_note(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let note = a.form(0)?;
-    g.player.notes.remove(&note);
+    g.player.remove_note(note);
     let carried = g.world.item_count(FormId::PLAYER_REF, note).unwrap_or(0);
     if carried > 0 {
         let _ = g.world.remove_item(FormId::PLAYER_REF, note, carried);

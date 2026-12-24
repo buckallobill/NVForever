@@ -108,13 +108,14 @@ pub fn probe(
 }
 
 /// The landscape height at game (x, y) in worldspace `world` (FormID), whichever one is
-/// drawn here (a co-op host simulates actors in its guests' worldspaces too).
-pub(crate) fn land_height_in(data: &WorldData, world: u32, x: f32, y: f32) -> Option<f32> {
+/// drawn here (a co-op host simulates actors in its guests' worldspaces too). Asked for
+/// every such actor every frame, so the landscapes read are `kept` (#9598).
+pub(crate) fn land_height_in(kept: &fnv_world::land::HeightCache, data: &WorldData, world: u32, x: f32, y: f32) -> Option<f32> {
     let g = fnv_world::cell_of(x, y);
     let cell = data.index.worldspaces.get(&world).and_then(|w| w.grid.get(&g)).and_then(|c| data.index.cells.get(c))?;
-    let land = fnv_world::land::load_land(data.lo, data.schema, cell.land?, fnv_world::land::LandParts::HEIGHTS)?;
+    let heights = kept.heights(data.lo, data.schema, cell.land?)?;
     let (ox, oy) = (g.0 as f32 * fnv_world::CELL_SIZE, g.1 as f32 * fnv_world::CELL_SIZE);
-    Some(fnv_world::grass::height_at(land.heights.as_ref()?, x - ox, y - oy))
+    Some(fnv_world::grass::height_at(&heights, x - ox, y - oy))
 }
 
 /// How far below the land an undrawn actor's feet may be before they are put on it, game

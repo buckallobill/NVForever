@@ -13,23 +13,23 @@ pub struct JipppState {
     /// Base `WEAP` form whose `AttachModel` entries were last replayed onto `PLAYER_REF`,
     /// so swapping between two weapons that share an attachment NIF still tears down the
     /// previous weapon's instance (`mode = 2`) and spawns a fresh one (`mode = 3`) [design].
-    pub(crate) replayed_weapon: Option<FormId>,
+    pub replayed_weapon: Option<FormId>,
     /// Base-`WEAP` `AttachModel` `(target, model)` entries currently replayed onto
     /// `PLAYER_REF`'s drawn weapon hierarchy so unequipping or swapping detaches them
     /// cleanly [design].
-    pub(crate) replayed_weapon_attachments: Vec<(String, String)>,
+    pub replayed_weapon_attachments: Vec<(String, String)>,
     /// Each replayed attachment's model as `SceneMirror::attach_nodes_now` reads it (suffix,
     /// file key), kept beside [`JipppState::replayed_weapon_attachments`] so a frame in
     /// which nothing changed is told apart without allocating [design].
-    pub(crate) replayed_weapon_specs: Vec<Option<(String, String)>>,
+    pub replayed_weapon_specs: Vec<Option<(String, String)>>,
     /// How many forms [`JipppState::nodes`] had when all of them were last put in the
     /// mirror's watched set (`None`: not yet, or the lists were replaced). Forms are only
     /// ever added to the lists (`entry().or_default()`; a cleared list keeps its form) except
     /// when a session's lists replace them all ([`JipppState::lists_replaced`]), so a count
     /// that has not changed means no form is new [design].
-    pub(crate) watched_forms: Option<usize>,
+    pub watched_forms: Option<usize>,
     /// The drawn forms of a frame, kept to reuse the allocation.
-    pub(crate) drawn: Vec<FormId>,
+    pub drawn: Vec<FormId>,
     /// ClampToGround calls, for the engine (which knows the ground) to take.
     pub clamp: Vec<FormId>,
 }
@@ -49,7 +49,7 @@ pub struct RuntimeNode {
 
 /// A runtime node list's InsertNode entries as `(target, name, as_parent)`: `"Target|Name"`,
 /// `^Name` for a node between the target and its parent [documented: InsertNode].
-pub(crate) fn inserted_entries(list: &[RuntimeNode]) -> impl Iterator<Item = (&str, &str, bool)> + '_ {
+pub fn inserted_entries(list: &[RuntimeNode]) -> impl Iterator<Item = (&str, &str, bool)> + '_ {
     list.iter().filter(|n| !n.attached).filter_map(|n| {
         let (target, what) = n.spec.split_once('|')?;
         Some(match what.strip_prefix('^') {
@@ -63,7 +63,7 @@ pub(crate) fn inserted_entries(list: &[RuntimeNode]) -> impl Iterator<Item = (&s
 /// `(target, model)`, an empty or missing target being the weapon's root `"Weapon"`
 /// [hypothesis: base-WEAP AttachModel overrides apply to the equipped player weapon
 /// hierarchy, as `Game::sync_equipped_weapon_attachments` says].
-pub(crate) fn weapon_attachments(list: &[RuntimeNode]) -> impl Iterator<Item = (&str, &str)> + '_ {
+pub fn weapon_attachments(list: &[RuntimeNode]) -> impl Iterator<Item = (&str, &str)> + '_ {
     list.iter().filter(|n| n.attached).filter_map(|n| {
         let (raw_target, what) = match n.spec.split_once('|') {
             Some((t, w)) => (t.trim(), w.trim()),
@@ -95,7 +95,7 @@ impl Game<'_> {
     /// watched set never shrinks: the forms are put in it at the first frame after they
     /// gain a list, as the old per-frame pass over every list did, and not again
     /// ([`JipppState::watched_forms`]) [design].
-    pub(crate) fn insert_runtime_nodes(&mut self) {
+    pub fn insert_runtime_nodes(&mut self) {
         if self.jippp.nodes.is_empty() && self.jippp.replayed_weapon_attachments.is_empty() {
             return;
         }
@@ -136,13 +136,13 @@ impl Game<'_> {
     /// (`mode = 3`) on unequip or weapon swap [hypothesis: base-WEAP AttachModel overrides
     /// apply to the equipped player weapon hierarchy; design: emit mode 2/3 transitions
     /// keyed by `replayed_weapon` so shared-NIF weapon swaps refresh cleanly].
-    pub(crate) fn sync_equipped_weapon_attachments(&mut self) {
+    pub fn sync_equipped_weapon_attachments(&mut self) {
         let equipped_weapon = crate::functions::items::equipped_weapon(self, FormId::PLAYER_REF);
         self.sync_weapon_attachments_for(equipped_weapon);
     }
 
     /// The player's models the equipped weapon's attachments are replayed into.
-    pub(crate) fn weapon_views(&self) -> &'static [crate::nif_blocks::ModelView] {
+    pub fn weapon_views(&self) -> &'static [crate::nif_blocks::ModelView] {
         use crate::nif_blocks::ModelView;
         if self.scene.uses_separate_player_models() {
             &[ModelView::ThirdPerson, ModelView::FirstPerson]
@@ -155,7 +155,7 @@ impl Game<'_> {
     /// the same weapon, the same entries in the same order as last replayed, and every
     /// replayed model shown in each of the player's models already (or not showable yet,
     /// its file asked for). Allocates nothing [design].
-    pub(crate) fn weapon_attachments_settled(&self, equipped_weapon: Option<FormId>) -> bool {
+    pub fn weapon_attachments_settled(&self, equipped_weapon: Option<FormId>) -> bool {
         if equipped_weapon != self.jippp.replayed_weapon {
             return false;
         }
@@ -177,7 +177,7 @@ impl Game<'_> {
             .all(|((target, _), spec)| views.iter().all(|&v| self.scene.attach_settled(FormId::PLAYER_REF, v, target, spec.as_ref())))
     }
 
-    pub(crate) fn sync_weapon_attachments_for(&mut self, equipped_weapon: Option<FormId>) {
+    pub fn sync_weapon_attachments_for(&mut self, equipped_weapon: Option<FormId>) {
         if self.weapon_attachments_settled(equipped_weapon) {
             return;
         }
@@ -218,7 +218,7 @@ impl JipppState {
     /// Whether `f` has an `InsertNode` entry whose inserted block name matches
     /// `exact_name` case-sensitively [documented: ModelHasBlock includes nodes inserted
     /// into the model].
-    pub(crate) fn has_inserted_node(&self, f: FormId, exact_name: &str) -> bool {
+    pub fn has_inserted_node(&self, f: FormId, exact_name: &str) -> bool {
         self.nodes
             .get(&f)
             .is_some_and(|list| list.iter().any(|n| !n.attached && added_name(&n.spec) == Some(exact_name)))
@@ -226,13 +226,13 @@ impl JipppState {
 
     /// The lists were replaced as a whole (a session's, `Game::put_session`): every form
     /// is put in the mirror's watched set again at the next frame [design].
-    pub(crate) fn lists_replaced(&mut self) {
+    pub fn lists_replaced(&mut self) {
         self.watched_forms = None;
     }
 }
 
 /// The node a spec adds: the part after `|`, without InsertNode's `^` [documented:
 /// InsertNode].
-pub(crate) fn added_name(spec: &str) -> Option<&str> {
+pub fn added_name(spec: &str) -> Option<&str> {
     spec.split_once('|').map(|(_, n)| n.trim_start_matches('^'))
 }

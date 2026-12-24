@@ -248,14 +248,19 @@ fn turn_on_text(ui: &mut egui::Ui, local: &Local, plan: &TurnOn) {
 fn blocked_words(local: &Local, blocked: &Blocked) -> String {
     match blocked {
         Blocked::Missing { by, id, version } => format!(
-            "{} needs {id} ({version}), which is not installed.",
-            local.name(by)
-        ),
-        Blocked::Version { by, id, version, installed } => format!(
-            "{} needs {} {version}; version {installed} is installed.",
+            "{} needs {}, which is not installed.",
             local.name(by),
-            local.name(id)
+            version::needed_mod(id, version)
         ),
+        Blocked::Version { by, id, version, installed } => {
+            let name = local.name(id);
+            let needed = match version::in_words(version) {
+                // `*` refuses only a pre-release.
+                None if !version.trim().is_empty() => format!("{name} (any full release)"),
+                _ => version::needed_mod(name, version),
+            };
+            format!("{} needs {needed}; version {installed} is installed.", local.name(by))
+        }
         Blocked::Unusable { by, id, why } => format!(
             "{} needs {}, which is installed but cannot run: {why}",
             local.name(by),

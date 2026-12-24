@@ -9,7 +9,8 @@
 //!   values in FalloutNV.esm are the page's defaults, 1.55, -0.45, 0.45, 0.45].
 //! - `ShowBarterMenu <discount>` lowers what the merchant sells at and raises what it
 //!   buys at by that percentage [documented: GECK wiki ShowBarterMenu]; it applies after
-//!   the limits above [hypothesis: the order is not documented].
+//!   the limits above [hypothesis: the order is not documented; a player reports the
+//!   other order, #7355: observer check 7355-discount-vendor-prices].
 //! - A weapon's or armour's value falls with its condition: `fItemConditionValueBase + (1
 //!   − base) × fItemConditionValueMult × (condition percent / 10) ^
 //!   fItemConditionValueExp` [documented: GECK wiki "Item Condition And Value"; the

@@ -50,7 +50,7 @@ pub struct Jip7State {
     pub impact_flags: HashMap<FormId, u32>,
 }
 
-pub(crate) fn amef_type_code(label: &str) -> Option<u8> {
+pub fn amef_type_code(label: &str) -> Option<u8> {
     Some(match label.to_ascii_lowercase().as_str() {
         "damage mod" => 0,
         "dr mod" => 1,
@@ -62,7 +62,7 @@ pub(crate) fn amef_type_code(label: &str) -> Option<u8> {
     })
 }
 
-pub(crate) fn amef_op_code(label: &str) -> Option<u8> {
+pub fn amef_op_code(label: &str) -> Option<u8> {
     Some(match label.to_ascii_lowercase().as_str() {
         "add" => 0,
         "multiply" => 1,
@@ -73,11 +73,11 @@ pub(crate) fn amef_op_code(label: &str) -> Option<u8> {
 
 /// ARMO BMDT general flags: bit 3 Medium, bit 7 Heavy [the bits: xEdit ARMO]; neither
 /// is Light.
-pub(crate) const MEDIUM: u64 = 1 << 3;
+pub const MEDIUM: u64 = 1 << 3;
 
-pub(crate) const HEAVY: u64 = 1 << 7;
+pub const HEAVY: u64 = 1 << 7;
 
-pub(crate) fn sound_level_code(label: &str) -> u8 {
+pub fn sound_level_code(label: &str) -> u8 {
     match label.to_ascii_lowercase().as_str() {
         "normal" => 1,
         "silent" => 2,
@@ -198,7 +198,7 @@ impl Game<'_> {
 
     /// Session `SetExplosionTraitNumeric` radius override (`DATA/radius`) directly
     /// present for `explosion` (or its original when not a snapshotted clone), if any.
-    pub(crate) fn explosion_radius_override(&self, explosion: FormId) -> Option<f32> {
+    pub fn explosion_radius_override(&self, explosion: FormId) -> Option<f32> {
         let original = self.unclone(explosion);
         if self.data.sig(original) != Some(*b"EXPL") {
             return None;
@@ -327,7 +327,7 @@ pub const EXPL_FLAG_RADIUS_BS_UNITS: u32 = 1 << 0;
 
 pub const AMMO_FLAG_NON_PLAYABLE: u8 = 1 << 1;
 
-pub(crate) fn json_form(v: Option<&Json>) -> Option<FormId> {
+pub fn json_form(v: Option<&Json>) -> Option<FormId> {
     v.and_then(Json::as_str).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).filter(|&f| f != 0).map(FormId)
 }
 
@@ -435,4 +435,26 @@ pub struct AmmoTraits {
     pub full_name: Option<String>,
     pub short_name: Option<String>,
     pub abbrev: Option<String>,
+}
+
+/// AMMO DATA flag bits [documented: schemas/fnv/objects.json `AMMO.DATA.flags`].
+pub const AMMO_FLAG_IGNORES_NORMAL_WEAPON_RESISTANCE: u8 = 1 << 0;
+
+impl AmmoTraits {
+    /// Whether flag bit `bit` (0..8) is set in `DATA/flags`.
+    pub fn has_flag(&self, bit: u8) -> bool {
+        bit < 8 && (self.flags & (1u8 << bit)) != 0
+    }
+
+    pub fn ignores_normal_weapon_resistance(&self) -> bool {
+        self.flags & AMMO_FLAG_IGNORES_NORMAL_WEAPON_RESISTANCE != 0
+    }
+
+    pub fn non_playable(&self) -> bool {
+        self.flags & AMMO_FLAG_NON_PLAYABLE != 0
+    }
+
+    pub fn is_playable(&self) -> bool {
+        !self.non_playable()
+    }
 }

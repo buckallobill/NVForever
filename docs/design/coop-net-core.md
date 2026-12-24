@@ -74,7 +74,7 @@ ID), without allocating a slot. Full and banned remain separate outcomes.
 ## Off by default
 
 - The Co-op switch (`nvf_play::lobby::CoopSwitch`) is a row of the settings page, `coop`
-  (Gameplay, Co-op), so it is kept in the settings file; it is off in a new home.
+  (the Co-op tab), so it is kept in the settings file; it is off in a new home.
 - While it is off:
   - the main menu hides Join Lobby (it takes no room in the column);
   - the pause menu hides its Co-op entry;
