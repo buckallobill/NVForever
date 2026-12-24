@@ -110,7 +110,7 @@ pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, Stri
     if rest.is_empty() || !rest.len().is_multiple_of(3) {
         return None;
     }
-    let lines = rest.chunks_exact(3).map(|c| (format!("{})", if pad { c[2] } else { c[1] }), c[0].to_string()));
+    let lines = rest.as_chunks::<3>().0.iter().map(|c| (format!("{})", if pad { c[2] } else { c[1] }), c[0].to_string()));
     Some((verb.to_string(), lines.collect()))
 }
 
