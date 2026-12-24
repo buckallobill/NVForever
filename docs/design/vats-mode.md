@@ -1131,8 +1131,7 @@ ours (§1), so where they fit in it is [design]. What they do comes from the rec
 - **Counting**: each Stranger visit adds 1 to Mysterious Stranger Visits, so 15 visits
   complete "He Moves in Mysterious Ways" and give Friendly Help through its script. Miss
   Fortune's visits are not counted [observed: the statistic and the challenge name only
-  the Stranger; the fandom wiki's Friendly Help says "15 Mysterious Stranger or Miss
-  Fortune visits", which the records do not bear out].
+  the Stranger].
 - Not built: the helpers' own attack clips (the body stands while the shot leaves), the
   original's kill camera, a helper's line.
 

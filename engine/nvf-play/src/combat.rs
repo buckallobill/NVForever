@@ -3120,8 +3120,8 @@ fn reload_pace(c: Res<Combat>, pace: Option<ResMut<crate::player::ReloadPace>>) 
 }
 
 /// Scribe Counter's window: a blow begun this long (combat seconds) after the player's
-/// block stopped one is the counter [design: "quick counter-attack after Block", the
-/// fandom wiki; the original's window is not documented].
+/// block stopped one is the counter [design; the original's window is not known: observer
+/// check 9672-unarmed-perk-moves].
 pub const COUNTER_WINDOW: f32 = 1.0;
 
 /// An unarmed special move the player's perks give a power attack (perk-entry-points.md
@@ -3134,8 +3134,8 @@ struct SpecialMove {
     stem: &'static str,
     /// The DOBJ's effect for the direction, put on with the blow.
     spell: Option<FormId>,
-    /// Legion Assault knocks the target back [the fandom wiki, "Knock back opponents";
-    /// the DOBJ names no effect for it].
+    /// Legion Assault knocks the target back [hypothesis: observer check
+    /// 9672-unarmed-perk-moves; the DOBJ names no effect for it, observed].
     knock_back: bool,
     /// Khan Trick forces the target's hit reaction ([`ForcedHitReaction`]).
     forces_reaction: bool,
@@ -3389,9 +3389,9 @@ fn track_limbs(mut limbs: ResMut<PlayerLimbs>, mut script: Option<ResMut<ScriptS
 /// hit that cripples a limb, a later hit on a crippled limb, or any hit while the torso
 /// is crippled, by the rule NPCs stagger by (`damage::staggers`, with its cooldown after
 /// the last flinch ended) [observed: `HelpCrippling`, "Chest: Higher chance to be
-/// staggered", "These effects apply to you as well as to your enemies"; documented:
-/// Fallout wiki crippling text, owner chat 2026-10-18, for the player a crippled torso
-/// "throws off aim and interrupts attacks"; design: how]. The view is thrown off by up to
+/// staggered", "These effects apply to you as well as to your enemies"; hypothesis: that
+/// it throws the player's aim off and breaks off attacks, observer check
+/// 9672-crippled-limbs-beyond-the-help; design: how]. The view is thrown off by up to
 /// `flinch_kick_deg`, a swing under way is broken off, and for `flinch_time` no attack
 /// starts (the trigger counts as released).
 fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut player: ResMut<Player>, mut control: ResMut<PlayerControl>, mut anim: ResMut<WeaponAnim>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
@@ -3725,9 +3725,8 @@ fn death_drops(
 
 /// The view sways while the player aims with a crippled arm (crippled-limbs.md §3): a
 /// slow figure of eight of `arm_sway_deg` (one arm) or `arms_sway_deg` (both) at its
-/// widest, which the shots follow as they leave along the view [documented: Fallout wiki
-/// crippling text, owner chat 2026-10-18, "the first-person weapon sways, which shows
-/// most through scopes"; design: the shape and size]. The view comes back when the arms
+/// widest, which the shots follow as they leave along the view [hypothesis: that it sways,
+/// observer check 9672-crippled-limbs-beyond-the-help; design: the shape and size]. The view comes back when the arms
 /// heal or the player stops aiming.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn arm_sway(

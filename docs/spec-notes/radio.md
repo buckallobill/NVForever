@@ -144,6 +144,15 @@ conditions are run on.
   `JukeBoxCleanVault101` [observed]. The player cannot activate an unnamed activator and
   no script activates them, yet the Tops performers' broadcasts (§5) can only be heard
   through them: they start switched on [hypothesis].
+- **Saves** (#8284): a save keeps which receivers are switched on
+  (`GameSnapshot::radios_switched`) [design]. The start-on scripts switch theirs on once
+  and keep that they ran in a script variable, which a save has always kept, so without
+  the receivers' own state every radio, casino and Strip speaker of that kind fell silent
+  for good at the first load. A save from before that state (and a converted `.fos`)
+  does not say: a receiver whose script calls Activate in its OnLoad block and has a
+  variable set counts as switched on, any other as never switched; what the player
+  switched by hand is not known there [design]. Not mended in such saves: receivers whose
+  script switches them outside OnLoad (Dead Money's collar speakers, in GameMode).
 - In the Prospector Saloon both receivers play Mojave Music Radio: the jukebox
   `00107D73` (`JukeBoxDirtyNVCountry`, StartOn script) and the broken radio.
 

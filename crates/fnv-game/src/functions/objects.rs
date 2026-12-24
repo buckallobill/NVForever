@@ -307,12 +307,12 @@ pub fn get_destruction_stage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 
 /// What GetDestructionStage gives: the stage reached counted from 1 (DSTD index + 1), 0
 /// when damaged above every stage, −1 without destruction data or damage [documented −1:
-/// GECK wiki GetDestructionStage, "the current Damage Stage"; hypothesis for the counting,
+/// GECK wiki GetDestructionStage, "the current Damage Stage"; observed for the counting in
+/// the original game, 2026-12-24, #9844: a `Car01` reads 0, then 1 to 6 for its six stages;
 /// #3053: the masters' scripts compare it with values only a count from 1 reaches, Zeta's
 /// generator core (eight stages, index 0-7) disabling itself at 7, its Destroy stage, and
 /// testing 8; Point Lookout's Brain (seven stages) bursting at 7; DLC04DarMuckBubble (two
-/// stages) testing `>= 2`. The stage's own DSTD damage-stage field fits every case found too;
-/// observer check 247 tells them apart]. The rules' own stage numbers stay indices
+/// stages) testing `>= 2`. It is not the stage's own DSTD damage-stage field]. The rules' own stage numbers stay indices
 /// ([`destruction_stage`]), as OnDestructionStageChange's parameter is index + 1 already.
 pub fn script_destruction_stage(g: &Game, r: FormId) -> i32 {
     let Some(def) = g.ref_destruction(r) else { return -1 };

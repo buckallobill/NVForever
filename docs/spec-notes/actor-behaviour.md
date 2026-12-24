@@ -182,8 +182,7 @@ visual term, and the detector's skill minus the target's skill times a factor
   captures run15b_t1 and run15b_t2, 2026-11-15, §2.1a]. The page's formula instead
   writes the last term `IsCombatTarget * fSneakCombatMod`, and IsCombatTarget is 1
   for the detector's own combat targets [documented: GECK wiki IsCombatTarget].
-  The Fallout Wiki's Sneak (New Vegas) page also gives 0.8 against its own targets,
-  1.2 otherwise [documented: owner's saved copy, 2026-10-24]. The captures settle
+  The captures settle
   this disagreement in favour of the GECK setting description: 1.2 against its own
   targets, 0.8 against anyone else while in Combat [observed: §2.1a]. Lost remains
   1.2 [design: docs/design/detection.md §9; not State::Combat].
@@ -224,7 +223,7 @@ were fewer because line of sight came and went. This settles the direction in
 favour of the setting's description: fSneakCombatMod applies to a detector in
 Combat against actors outside its combat target list, giving 0.8 at defaults;
 its own targets retain 1 + fSneakAlertMod = 1.2. The wiki formula's IsCombatTarget
-reading and the Fallout Wiki's 0.8 / 1.2 table are reversed (§2.1).
+reading is reversed (§2.1).
 
 [observed: captures run15b_t1 and run15b_t2, 2026-11-15] `SetRestrained 1` on a
 combatant ended combat (IsInCombat 0 from the next sample), as `tcai` did.

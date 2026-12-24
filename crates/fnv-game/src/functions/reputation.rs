@@ -275,12 +275,11 @@ pub fn get_reputation_threshold(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Va
 
 /// Infamy for a crime someone saw, against every reputation the victim counts towards:
 /// 2 for a theft and 30 for a kill (`Kind::Murder`: any kill of its people, self-defence
-/// too) [documented: Fallout wiki "Reputation (Fallout: New
-/// Vegas)", "Negative reputation for all towns and factions": being caught stealing, −2
-/// each; killing people affiliated with a faction or town openly, −30 each (owner's copy
-/// in C:nv-privateallout fandom); hypothesis: "caught" and "openly" are the crime
-/// being seen, and the points are infamy added with [`change`], so up to the scale].
-/// Other crimes change no reputation [hypothesis: the page names only these two].
+/// too). The kill [observed: killing Kilborn beside the gate raised NCR infamy by 30,
+/// disguises.md]; the theft, that a crime must be seen, and that a kill in self-defence
+/// counts [hypothesis: observer check 9672-infamy-for-thefts-and-kills]. The points are
+/// added with [`change`], so up to the scale. Other crimes change no reputation
+/// [hypothesis: the same check].
 pub const THEFT_INFAMY: f64 = 2.0;
 pub const MURDER_INFAMY: f64 = 30.0;
 

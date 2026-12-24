@@ -276,8 +276,8 @@ pub fn challenge_tag(name: &str, needed: Option<f64>, have: Option<f64>) -> Stri
 
 /// The tag of a Fallout 3 style percentage speech challenge: "[Speech 75%]"
 /// [documented: GECK wiki Category:Dialogue "Speech Challenge" (percentage chance of
-/// success) and Fallout Wiki "Speech (Fallout 3)" (`[Speech 25%]`); hypothesis: rounding
-/// to the nearest whole percent and exact FNV/TTW label format not yet captured in-game].
+/// success); hypothesis: the label's form and the rounding to the nearest whole percent,
+/// observer check 9672-fallout-3-speech-challenges].
 pub fn speech_challenge_tag(name: &str, chance: f64) -> String {
     let pct = (chance.clamp(0.0, 1.0) * 100.0).round() as i64;
     format!("[{name} {pct}%]")

@@ -32,8 +32,9 @@ The doc comment of `fnv_game::detection` spells out every term. Two readings the
 leaves open:
 
 - A running target also counts as moving in the visual movement multiplier
-  (1 + 0.01 + 0.2) [documented since 2026-10-24: the Fallout Wiki's Sneak (New Vegas)
-  page gives 0.21 for running, §9].
+  (1 + 0.01 + 0.2) [hypothesis: the page's formula has both terms and does not say
+  whether they exclude each other; the difference, a hundredth of the visual term, is too
+  small for a capture to show].
 - The distance falloff is 0 at and beyond the reach, so only the base and the target's
   skill remain there: a target out of reach is hidden (−35 or lower).
 - The target's Sneak (TargetSkill) counts whenever it sneaks, seen or not, heard or not,
@@ -372,23 +373,19 @@ Silent (100 / 50 / 10), as a shot's.
 Checks: the `detection summary` line counts events by kind (impacts, projectiles,
 explosions) and the targets measured in shade. Smoke `detection-shade`, `detection-events-levels`.
 
-## 9. Audit against the Fallout Wiki's Sneak page (2026-10-24)
+## 9. Audit of the sneaking formulas (2026-10-24)
 
-The owner asked for the detection system, mainly sneaking, to be checked against the
-formulas of the Fallout Wiki's Sneak (Fallout: New Vegas) page (owner's saved copy,
-`C:nv-privateallout fandom`), taking nothing the game data or the GECK wiki
-contradicts. The page is a secondary source; its formulas are the GECK wiki's
-Category:Detection with the default settings filled in.
+The owner asked for the detection system, mainly sneaking, to be checked term by term. The
+page used beside the GECK wiki then was a fan wiki's, which is not a source (LEGAL.md,
+#9672); what stands here rests on the GECK wiki's Category:Detection, the game's records
+and the captures.
 
-**Agrees with what was built** (no change): the reach (2,500 inside, 5,000 outside);
-the falloff squared; `D = A·(Sound + Visual + DetectorSkill/2) − TargetSkill/2 − 35`
-(ours applies the falloff inside each term, the same sum); sound × 1.6 in sight and 0.16
-out of it (fSneakSoundsMult × fSneakSoundLosMult); movement sound `(12 + weight/2) ×
-1.5 running`; action sound 100 / 50 / 10 doubled; visual 0 out of sight or for an
-invisible or chameleon target (fSneakStealthboyMult 0); night eye × 3 with the cap at
-100; light × 1.4; visual movement 0 / 0.01 / 0.21 (the running reading of §2 was right);
-detector skill `10 + 8·Perception`; sleeping 0.8; the target skill with the level terms,
-the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0.
+**Agrees with the GECK wiki's formula** (no change) [documented: Category:Detection, with
+the settings of actor-behaviour.md §2.1]: the reach inside and outside; the falloff
+squared, applied inside each term; sound in sight and out of it; movement and action sound;
+no visual term out of sight or for an invisible or chameleon target; night eye with its
+cap; light; the detector skill; sleeping; the target skill with the level terms, the start
+bonus and the armour class penalty; the thresholds.
 
 **Changed:**
 
@@ -396,10 +393,8 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
   detector in Combat with someone other than the target, from the setting's description
   on the GECK wiki ("in active combat against someone else"). The same page's formula
   writes it `IsCombatTarget * fSneakCombatMod`, IsCombatTarget being 1 when the target
-  *is* one of the detector's combat targets, and the Fallout Wiki gives 0.8 for "In
-  Combat and trying to Detect a Current Combat Target" and 1.2 for anyone else, or for
-  an Alert or Lost detector [documented: both pages]. Two readings of the sources agree
-  against one, so a fighter now perceives its own foes at 1 + 0.2 − 0.4 = 0.8 and
+  *is* one of the detector's combat targets [documented: Category:Detection]. We followed
+  the formula, so a fighter then perceived its own foes at 1 + 0.2 − 0.4 = 0.8 and
   everyone else at 1.2; a Lost detector at 1.2 (its targets are on its list, but it is not
   in Combat). It makes a sneaking target easier to lose in a fight. A capture could settle
   it: GetDetected of a sneaking player by a fighter it is shooting against one it is not
@@ -409,8 +404,7 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
   check 200]. With the NPC roles swapped, its own combat target read 3-4 higher
   than out of combat at comparable distances; a bystander read 2-4 lower (fewer
   samples as sight came and went). This reverses the 2026-10-24 decision: the
-  GECK setting description was right, while the formula and Fallout Wiki table
-  had the direction reversed. A fighter now perceives its own targets at 1.2,
+  GECK setting description was right, while the formula has the direction reversed. A fighter now perceives its own targets at 1.2,
   others at 0.8; a Lost detector stays at 1.2 [design: only State::Combat applies
   fSneakCombatMod; no timer change]. The earlier decision above is kept as history.
 - **The Pip-Boy light gives the player away.** We left the light out of detection as
@@ -429,15 +423,14 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
 
 **Not taken: contradicted.**
 
-- "Movement Multiplier 0 … or has Silent Running": the GECK wiki says the Ignore Running
+- That Silent Running drops all movement sound: the GECK wiki says the Ignore Running
   During Detection entry point (Silent Running's) only drops fSneakRunningMult, so
   walking and running both make the walking sound. Built so since PR #672.
-- "Equipped Weight", all equipped items with the weapon in hand: the GECK wiki's
+- That every equipped item's weight counts, the weapon in hand too: the GECK wiki's
   fSneakBootWeightMult "multiplies the weight of worn body armor". We keep the torso
   armour's weight.
 
-**Not built, from the page's prose** (no number, or a feature of its own; none
-contradicted): touching or bumping into an actor while sneaking detects you at once;
+**Not built** [hypothesis: that the original has them; no source we use says so]: touching or bumping into an actor while sneaking detects you at once;
 dead bodies seen put an actor in Caution and draw it to them (in one capture a passer-by
 walking past a body did not react [observed: npc-behaviour-compare.md §15.4]; whether it
 perceived the body is not known); looking around counting

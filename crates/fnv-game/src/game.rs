@@ -3727,6 +3727,11 @@ pub struct GameSnapshot {
     /// SetNPCRadio: actor -> the station's reference it plays.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub npc_radios: BTreeMap<FormId, FormId>,
+    /// The placed receivers switched from the state they start in (`Game::radio_on`).
+    /// `None`: a save from before this was written (#8284), or one converted from the
+    /// original's; the restore works them out (`Game::restore_receivers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radios_switched: Option<BTreeSet<FormId>>,
     /// The weather the sky showed and whether it rained (`crate::weather::WeatherState`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_shown: Option<FormId>,
@@ -12053,6 +12058,7 @@ impl<'a> Game<'a> {
             pipboy_radio_on: self.radio.pipboy.on,
             pipboy_station: self.radio.pipboy.station,
             npc_radios: self.radio.npc_radios.clone(),
+            radios_switched: Some(self.switched_receivers()),
             weather_shown: self.weather.shown,
             raining: self.weather.raining,
             grudges: self.provocations.grudges.iter().map(|(k, v)| (*k, *v)).collect(),
@@ -12219,6 +12225,7 @@ impl<'a> Game<'a> {
         g.radio.pipboy.on = s.pipboy_radio_on;
         g.radio.pipboy.station = s.pipboy_station;
         g.radio.npc_radios = s.npc_radios.clone();
+        g.restore_receivers(s);
         g.weather.shown = s.weather_shown;
         g.weather.raining = s.raining;
         g.weather.clear_measurement();

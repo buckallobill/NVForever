@@ -1873,8 +1873,8 @@ fn perk_entry_points_change_the_hit() {
 }
 
 /// Reload speed from Agility: 0.5 + 0.1 × Agility times the clip's speed, so a reload
-/// takes 5/3 as long at Agility 1 and 2/3 as long at 10 [documented: Fallout Wiki,
-/// Agility (Fallout: New Vegas)]; a round-by-round reload's parts all scale.
+/// takes 5/3 as long at Agility 1 and 2/3 as long at 10 [hypothesis: observer check
+/// 9672-agility-weapon-handling-times]; a round-by-round reload's parts all scale.
 #[test]
 fn reload_time_follows_agility() {
     use fnv_combat::attack::reload_rate;
@@ -1909,8 +1909,8 @@ fn attack_rate_shortens_the_cycle_not_the_reload() {
 }
 
 /// Companion Nerve: a teammate's hits do 5 % more per point of the player's Charisma
-/// and its DT and DR go up by the same share [documented: Fallout Wiki, Charisma (Fallout:
-/// New Vegas), "+5% to their damage and armor"].
+/// and its DT and DR go up by the same share [hypothesis: observer check
+/// 9672-companion-nerve].
 #[test]
 fn companion_nerve_raises_damage_and_armour() {
     let w = gun(20);

@@ -79,9 +79,9 @@ pub const SLOWDOWN_CHOICES: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
 /// How far the world is slowed while the classic style's targets are chosen: the settings
 /// page's "V.A.T.S. time slowdown" (`vats-slowdown` in NVForever.ini), from
-/// [`SLOWDOWN_MIN`] to 1, a full stop, which is the original's and the default
-/// [documented: fallout.wiki "Fallout: New Vegas V.A.T.S.", the game is paused while
-/// targets are chosen; design: owner 2026-11-09, the range and the default].
+/// [`SLOWDOWN_MIN`] to 1, a full stop, which is the default [design: owner 2026-11-09, the
+/// range and the default] and the original's [hypothesis: observer check
+/// 9672-vats-playback-damage].
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct VatsSlowdown(pub f32);
 

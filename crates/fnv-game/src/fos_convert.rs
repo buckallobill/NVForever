@@ -2391,7 +2391,9 @@ pub fn convert_fos_with_cosave(
     }
 
     // Build validated GameSnapshot, SaveBody, SaveHeader, and optional PNG thumbnail.
-    let snapshot = g.checked_snapshot()?;
+    let mut snapshot = g.checked_snapshot()?;
+    // The conversion does not read which radios are on: the load works it out (#8284).
+    snapshot.radios_switched = None;
     let mut header = SaveHeader::new(opts.kind);
     header.plugins = opts.plugins.clone();
     header.play_seconds = if snapshot.time.is_finite() { snapshot.time } else { 0.0 };

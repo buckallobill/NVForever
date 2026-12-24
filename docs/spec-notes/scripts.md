@@ -1261,11 +1261,13 @@ Ownership lives in the reference's Layer 4 extra data; SetOwnership with no owne
 the player's base (0x7) [documented]. Destruction: the stage is the highest DSTD index
 whose health percent the remaining health (DEST health − damage) has fallen to, and
 GetDestructionStage gives it counted from 1 (index + 1), 0 when damaged above every stage,
-−1 without data or damage [documented −1: GECK wiki GetDestructionStage; the rest
-hypothesis; the count from 1 fits the masters' scripts, which compare it with values only
-it reaches: Zeta's generator core (eight stages) disables itself at 7, its Destroy stage,
-and tests 8; Point Lookout's Brain (seven stages) bursts at 7; DLC04DarMuckBubble (two
-stages) tests `>= 2` (#3053, observer check 247)]; a stage with the Destroy flag sets the
+−1 without data or damage [documented −1: GECK wiki GetDestructionStage; observed
+2026-12-24, original game, captures `p51a_car_burn_4798` and `p51b_car_after_blast_4798`
+(#9844): −1 on an untouched `Car01`, 0 once damaged above its first stage, then 1 to 6 for
+its six stages, whose damage-stage fields equal the index, so it is not that field that is
+read. The mantis egg 0x000EF40C read 2, then 3, and its script placed 12 nymphs, not 24:
+the block runs once per change, not once per stage passed]; a stage with the Destroy flag
+sets the
 destroyed state, one with Disable disables the reference, a stage change runs
 OnDestructionStageChange [hypothesis from the flag names]; a block with a parameter
 (`Begin OnDestructionStageChange 3`) runs only for the stage reached counted from 1 (DSTD

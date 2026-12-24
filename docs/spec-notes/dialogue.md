@@ -317,14 +317,14 @@ GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Ave
   [documented: GECK wiki Speech Formula (Fallout 3)] and reports `1.0` (`100%`) [hypothesis].
 - Choice display: the choice carries `Challenge::chance` even when `KNAM` is absent
   (resolving `AVSpeech` 0x000004BB when present, else `"Speech"` [design]) and `nvf-play`
-  shows `[Speech NN%]` [documented: GECK wiki Category:Dialogue "Speech Challenge" and
-  Fallout Wiki "Speech (Fallout 3)"; hypothesis: nearest-percent rounding and exact
-  FNV/TTW label format not yet captured in-game, §7 item 19].
+  shows `[Speech NN%]` [documented: GECK wiki Category:Dialogue "Speech Challenge", the
+  row shows a percentage chance, for Speech only; hypothesis: the label's form and nearest-percent rounding, §7 item 19,
+  observer check 9672-fallout-3-speech-challenges].
 - On pass: counts `Speech Successes`, awards `iXPRewardSpeechChallenge<class>` XP, and
   speaks the challenge line.
 - On failure: counts `Speech Failures` (no XP), marks the challenge line said without
   speaking it or running its result scripts (so a `Say Once` challenge cannot be retried
-  [documented: Fallout Wiki "Speech (Fallout 3)"; hypothesis: via the line's said state]),
+  [hypothesis: the same check]),
   and speaks the speaker's line of `SpeechChallengeFailure` (DIAL 0x000000FD) whose Link
   From names the challenge topic, falling back to an unlinked `SpeechChallengeFailure`
   line [documented: GECK wiki Topics Tab, SpeechChallengeFailure; observed: Fallout3.esm

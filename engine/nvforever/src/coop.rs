@@ -5878,7 +5878,9 @@ fn downed(
     // no other player up near enough to revive it.
     if let Some(d) = downed_players.as_deref_mut() {
         let me_down = rt.game.is_dead(FormId::PLAYER_REF);
-        let everyone = me_down && coop.peers.values().all(|p| p.down || p.lost);
+        // With no other player there is no co-op wipe: a host alone in its lobby does not
+        // go back to a shared save.
+        let everyone = nvf_play::coop_progress::everyone_down(me_down, coop.peers.values().map(|p| (p.down, p.lost)));
         let alone = me_down && coop.alone_down;
         if d.everyone != everyone || d.alone != alone {
             d.everyone = everyone;

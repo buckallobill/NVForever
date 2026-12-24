@@ -2361,8 +2361,7 @@ fn only_an_explosion_that_hurts_the_victims_kind_kills() {
 
 #[test]
 fn a_planted_explosive_does_not_go_live_on_an_essential_actor() {
-    // Fallout Wiki, Fallout 3 Pickpocket: a child just gets the explosive, no explosion;
-    // New Vegas and essential actors: hypothesis (observer-checks.md).
+    // [hypothesis: observer check 98] A child or an essential actor just gets the item.
     use fnv_game::pickpocket::NotLive;
     let essential = FormId(WATCHMAN_REF);
     let f = fixture();
@@ -2378,9 +2377,9 @@ fn a_planted_explosive_does_not_go_live_on_an_essential_actor() {
 
 #[test]
 fn a_planted_kill_is_seen_by_whoever_saw_the_player_while_it_was_live() {
-    // Fallout Wiki, New Vegas Pickpocket: staying hidden from the plant to the blast, no
-    // one turns hostile and no infamy is gained; the kill is judged with those who
-    // detected the player while it was live (pickpocket.md §5).
+    // [hypothesis: observer check 9672-planted-explosive-kill] The kill is judged with
+    // those who detected the player while it was live, so a player hidden from the plant
+    // to the blast turns no one hostile and gains no infamy (pickpocket.md §5).
     use fnv_game::crime::{Kind, Note as CrimeNote};
     let (victim, witness, player) = (FormId(LOAFER_REF), FormId(GANGER_A_REF), FormId::PLAYER_REF);
     let rules = fnv_game::pickpocket::Rules::default();
@@ -2416,8 +2415,8 @@ fn a_planted_kill_is_seen_by_whoever_saw_the_player_while_it_was_live() {
 
 #[test]
 fn a_planted_kill_counts_for_the_weapon_the_player_holds() {
-    // Fallout Wiki, New Vegas Pickpocket: the kill counts as one with the weapon type
-    // the player has equipped. Here the player holds nothing (fists, Unarmed), and the
+    // [hypothesis: observer check 9672-planted-explosive-kill] The kill counts for the
+    // weapon the player holds. Here the player holds nothing (fists, Unarmed), and the
     // victim's last hit by the player was with a gun: the fists get the kill.
     use fnv_game::challenges::{kind, ChallengeDef};
     const UNARMED: u32 = 45;

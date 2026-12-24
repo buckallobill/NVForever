@@ -19,6 +19,7 @@ mod creature_onactivate_tests;
 mod crosshair_bars_tests;
 mod crosshair_barricade_tests;
 mod crosshair_bed_item_tests;
+mod crosshair_hologram_tests;
 mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
 mod crosshair_water_tests;
@@ -54,6 +55,8 @@ const CHAIR_REF: u32 = 0x307;
 const LEVER_REF: u32 = 0x308;
 const LEVER_TRIGGER_REF: u32 = 0x309; // LEVER placed as a box primitive (a trigger)
 const BED_REF: u32 = 0x30A;
+const HOLOGRAM: u32 = 0x1F0; // a talking activator (TACT)
+const HOLOGRAM_REF: u32 = 0x3F0;
 const SETTLER_REF: u32 = 0x30B; // ACHR of SETTLER
 const NPC_REF: u32 = 0x30C; // a living NPC (ACHR of NPC)
 const ROBOT_REF: u32 = 0x30D; // ACRE of ROBOT
@@ -122,6 +125,7 @@ fn sim() -> SimState {
         base(CHAIR, Some("Chair"), BaseData::Furniture),
         base(LEVER, Some("Lever"), BaseData::Activator),
         base(BED, Some("Bed"), BaseData::Furniture),
+        BaseForm { sig: *b"TACT", ..base(HOLOGRAM, Some("Hologram"), BaseData::Activator) },
         BaseForm { sig: *b"NPC_", ..base(SETTLER, Some("Settler"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
         BaseForm { sig: *b"NPC_", ..base(NPC, Some("Rick Lancer"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
         BaseForm { sig: *b"CREA", ..base(ROBOT, Some("Robot"), BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })) },
@@ -154,7 +158,7 @@ fn sim() -> SimState {
     let box_trigger = PlacedRef { primitive: Some(fnv_sim::refs::Primitive { sphere: false, bounds: [30.0, 25.0, 31.0] }), ..placed(LEVER_TRIGGER_REF, LEVER, CELL_EXT) };
     refs.refs.insert(FormId(ROBOT_REF), PlacedRef { sig: *b"ACRE", ..placed(ROBOT_REF, ROBOT, CELL_EXT) });
     refs.refs.insert(FormId(NPC_REF), PlacedRef { sig: *b"ACHR", ..placed(NPC_REF, NPC, CELL_EXT) });
-    for r in [stim, safe, door, sealed, prompted, hidden, hidden_travel, hidden_prompted, box_trigger, placed(LEVER_REF, LEVER, CELL_EXT), placed(CHEST_REF, CHEST, CELL_EXT), placed(DOOR_DEST, DOOR, CELL_INT), placed(TRIGGER_REF, TRIGGER, CELL_EXT), placed(CHAIR_REF, CHAIR, CELL_EXT), placed(BED_REF, BED, CELL_EXT)] {
+    for r in [stim, safe, door, sealed, prompted, hidden, hidden_travel, hidden_prompted, box_trigger, placed(LEVER_REF, LEVER, CELL_EXT), placed(CHEST_REF, CHEST, CELL_EXT), placed(DOOR_DEST, DOOR, CELL_INT), placed(TRIGGER_REF, TRIGGER, CELL_EXT), placed(CHAIR_REF, CHAIR, CELL_EXT), placed(BED_REF, BED, CELL_EXT), placed(HOLOGRAM_REF, HOLOGRAM, CELL_EXT)] {
         refs.refs.insert(r.id, r);
     }
     let forms: &'static FormStore = Box::leak(Box::new(forms));

@@ -41,7 +41,8 @@
 //!   or to move, remove or keep the one placed. Both
 //!   maps show it (the game keeps it, `fnv_game::Game::custom_map_marker`, so scripts'
 //!   SetCustomMapMarker shows too, and it is saved), and the World Map draws dotted lines
-//!   from the player's arrow to it and to the active quest's targets.
+//!   from the player's arrow to it and to the active quest's targets; to one on another map
+//!   the whole way through the doors, its marker at the door out ([`way_out`], #9772).
 //! - Both maps pan while the left button is held on them and the pointer moves (the
 //!   pointer's own movement, not Bevy's drag: the map's nodes are drawn again as the
 //!   highlight box follows the pointer, which ended a drag at once).
@@ -298,6 +299,16 @@ const PATH_H: f32 = NODE / 3.0;
 /// One repeat of the line's picture along it: the file's 64 × 16 kept in shape at the
 /// line's height [hypothesis: the template tiles the file (`tile`) at the menu's scale].
 const PATH_TILE: f32 = PATH_H * 4.0;
+/// The jump through a door of the way to a quest target on another map: how strong its line
+/// is, and how large its dots are, against a walk's [observed: the original's is "a faint line
+/// of smaller dots", pipboy.md §5.3; design: the two numbers].
+pub(crate) const JUMP_ALPHA: f32 = 0.4;
+pub(crate) const JUMP_DOTS: f32 = 0.5;
+/// Where the quest marker of a target on another map stands: at the door out, the first of the
+/// way there on the map shown (`true`), or as the original has it at the target's own
+/// coordinates on that map, where nothing is (`false`) [design; observed: the original's,
+/// pipboy.md §5.3, #9772; docs/owner-review.md]. This is the only place that decides.
+const MARK_THE_DOOR_OUT: bool = true;
 const DOOR_ICON: &str = "interface\\icons\\local map\\icon_local_door.dds";
 /// The doors' pictures under the player's Exterior and Interior Door Icons tweak: the
 /// files Stewie's Tweaks names (its readme), drawn when the load order has them; without
@@ -506,6 +517,9 @@ pub struct DataState {
     /// The places joined by load doors, built once, for the ways to targets several doors
     /// away (`fnv_game::quest_targets::DoorGraph`, #2458).
     door_graph: Option<fnv_game::quest_targets::DoorGraph>,
+    /// The ways through it to the quest targets on other maps, kept while they hold
+    /// ([`way_out`]).
+    door_routes: fnv_game::quest_targets::DoorRoutes,
     /// Each marked target check's (quest, objective, place in its list) door on the maps
     /// last logged: the world map's door outdoors and the local map's first door of the
     /// way (`None`: the target itself, or no way).
@@ -761,6 +775,18 @@ pub(crate) struct MapShown {
     pub(crate) world: Option<WorldParts>,
 }
 
+/// The dotted way to a quest target in a worldspace with another map (#9772), in the shown
+/// picture's texture coordinates: from the arrow through `points`, each with how it is
+/// reached, a walk ([`LineTo::Quest`]) to a door or the target, or the jump through the door
+/// before it ([`LineTo::Jump`]). A place outside the map's family is where its raw coordinates
+/// fall on the map shown, as the original draws it [observed: pipboy.md §5.3].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QuestWay {
+    /// The target's reference (its interior's door outdoors for one indoors).
+    pub(crate) target: u32,
+    pub(crate) points: Vec<(LineTo, [f32; 2])>,
+}
+
 /// What the World Map shows, by what each part stands for and in the picture's texture
 /// coordinates (0..1), so the page drawn from the file writes them as the file's `_x`/`_y`
 /// [documented: map_menu.xml, the templates' `_x`/`_y` "in map texture coords"] and a pan or a
@@ -781,6 +807,9 @@ pub(crate) struct WorldParts {
     /// The dotted lines' far ends, from the arrow ([`waypoints`]): what each leads to, its
     /// target's reference (0 for the custom marker) and where. None on the Local Map.
     pub(crate) ends: Vec<(LineTo, u32, [f32; 2])>,
+    /// The dotted ways to the quest targets on other maps, from the arrow ([`QuestWay`]).
+    /// None on the Local Map.
+    pub(crate) ways: Vec<QuestWay>,
     /// The Local Map's outline picture, once made, and its size in texels: the picture its
     /// frame shows ([`outline`]); none on the World Map.
     pub(crate) outline: Option<(Handle<Image>, Vec2)>,
@@ -3582,17 +3611,40 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
     let mut quests = Vec::new();
     let mut targets = Vec::new();
     let mut target_uvs = Vec::new();
+    let mut ways: Vec<QuestWay> = Vec::new();
+    let mut away_marks: Vec<(u32, [f32; 2])> = Vec::new();
     let mut drawn_targets = quest_targets(st, game);
     if let Some(q) = st.shown_quest.filter(|&q| Some(q) != st.active_quest) {
         drawn_targets.extend(targets_of(st, game, q));
     }
     for t in drawn_targets.into_iter().filter(|t| t.interior.is_none() && t.world_map) {
-        let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else { continue };
+        let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else {
+            // On another map: the way there, and its marker (#9772).
+            if ways.iter().any(|w| w.target == t.form) {
+                continue;
+            }
+            if let Some((mark, way)) = way_out(st, game, &m, &t) {
+                // Two targets through one door out share its marker.
+                if !away_marks.contains(&mark) {
+                    away_marks.push(mark);
+                }
+                ways.push(way);
+            }
+            continue;
+        };
         let uv = projection.uv(t.pos[0], t.pos[1]);
         let at = on_map(uv);
         targets.push(at);
         target_uvs.push((t.form, uv));
         quests.push(quest_corner(at));
+    }
+    // After the targets on this map, whose lines' ends are read from `target_uvs` next.
+    let ends: Vec<_> = target_uvs.iter().map(|&(f, uv)| (LineTo::Quest, f, uv)).collect();
+    for (form, uv) in away_marks {
+        if !target_uvs.iter().any(|t| t.0 == form) {
+            target_uvs.push((form, uv));
+            quests.push(quest_corner(on_map(uv)));
+        }
     }
     let drawn: Vec<u32> = target_uvs.iter().map(|t| t.0).collect();
     if st.world_quests_logged.as_ref() != Some(&drawn) {
@@ -3628,10 +3680,12 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
     st.spot[WORLD] = spot.iter().all(|v| v.is_finite()).then(|| CustomMarker { space: world, pos: [spot[0], spot[1], player.map_or(0.0, |(p, _)| p[2])] });
     let arrow_uv = player.map(|(p, h)| (m.uv(p[0], p[1]), h));
     let arrow = arrow_uv.map(|(uv, _)| on_map(uv));
-    let (nodes, lines) = cached_waypoints(&mut st.waypoints_cache, arrow, custom.map(|c| c.1), &targets, mag);
+    let away: Vec<Vec<(LineTo, Vec2)>> = ways.iter().map(|w| w.points.iter().map(|&(to, uv)| (to, on_map(uv))).collect()).collect();
+    let (nodes, lines) = cached_waypoints(&mut st.waypoints_cache, arrow, custom.map(|c| c.1), &targets, &away, view.window.size(), mag);
     // The lines' far ends as [`waypoints`] makes them: with the arrow shown, the custom marker's
     // then each quest target's.
-    let ends = if arrow.is_some() { custom_uv.map(|uv| (LineTo::Marker, 0, uv)).into_iter().chain(target_uvs.iter().map(|&(f, uv)| (LineTo::Quest, f, uv))).collect() } else { Vec::new() };
+    let ends = if arrow.is_some() { custom_uv.map(|uv| (LineTo::Marker, 0, uv)).into_iter().chain(ends).collect() } else { Vec::new() };
+    let ways = if arrow.is_some() { ways } else { Vec::new() };
     let kinds: Vec<LineTo> = lines.iter().map(|l| l.0).collect();
     if st.lines_logged.as_ref() != Some(&(kinds.clone(), st.custom)) {
         for (to, pieces) in lines.iter() {
@@ -3695,6 +3749,7 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
             custom: custom_uv,
             arrow: arrow_uv,
             ends,
+            ways,
             outline: None,
             rows: None,
             want: st.cursor[WORLD].unwrap_or(view.mid()),
@@ -3715,7 +3770,8 @@ fn targets_ready(st: &DataState, game: &Game, q: u32) -> bool {
 
 /// Where on world map `m` Show Location puts quest `q` (#9044): its first target outdoors in a
 /// worldspace of the map's family, for a target indoors the door outdoors into it
-/// ([`targets_of`]); `None`, logged, leaves the map as it was.
+/// ([`targets_of`]); with none there, the marker of the first one on another map
+/// ([`way_out`]) [design, #9772]. `None`, logged, leaves the map as it was.
 fn show_target(st: &mut DataState, game: &Game, m: &WorldMap, q: u32) -> Option<[f32; 2]> {
     st.shown_quest = Some(q);
     let targets = targets_of(st, game, q);
@@ -3725,13 +3781,22 @@ fn show_target(st: &mut DataState, game: &Game, m: &WorldMap, q: u32) -> Option<
 /// The first of quest `q`'s `targets` outdoors on world map `m` (an interior's target is
 /// skipped for the door outdoors into it that follows it, [`targets_of`]).
 fn first_on_map(st: &mut DataState, game: &Game, m: &WorldMap, q: u32, targets: Vec<Target>) -> Option<[f32; 2]> {
-    for t in targets.into_iter().filter(|t| t.interior.is_none() && t.world_map) {
-        let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else { continue };
+    let outdoors = |t: &Target| t.interior.is_none() && t.world_map;
+    let mut elsewhere = Vec::new();
+    for t in targets.into_iter().filter(outdoors) {
+        let Some(projection) = map_for(st, game, t.world).filter(|p| p.root == m.root) else {
+            elsewhere.push(t);
+            continue;
+        };
         let uv = projection.uv(t.pos[0], t.pos[1]);
         if uv.iter().all(|v| v.is_finite()) {
             info!("pipboy data: Show Location centres the world map on quest {}'s target {}", FormId(q), FormId(t.form));
             return Some(uv);
         }
+    }
+    if let Some((form, uv)) = elsewhere.iter().find_map(|t| way_out(st, game, m, t)).map(|(mark, _)| mark) {
+        info!("pipboy data: Show Location centres the world map on {}, the marker of quest {}'s target on another map", FormId(form), FormId(q));
+        return Some(uv);
     }
     info!("pipboy data: Show Location: quest {} has no target on this world map; the map stays as it was", FormId(q));
     None
@@ -4161,6 +4226,7 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
         custom: custom_uv,
         arrow: Some((view.local_uv(feet[0], feet[1]), heading)),
         ends: Vec::new(),
+        ways: Vec::new(),
         outline: outline_texels,
         rows: st.tile_rows.then_some(rows),
         want: st.cursor[LOCAL].unwrap_or(view.mid()),
@@ -4187,33 +4253,48 @@ fn local_quest_corner(at: Vec2) -> Vec2 {
 /// shown, a line from it to the custom marker and one to each quest target shown, each
 /// with a node at both ends [observed: the original's World Map with a marker placed
 /// shows two chains from the arrow's place, one to the marker and one to the quest
-/// target; hypothesis: one line to each of several targets]. `mag`: the map's
-/// magnification.
-fn waypoints(arrow: Option<Vec2>, custom: Option<Vec2>, quests: &[Vec2], mag: f32) -> (Vec<Vec2>, Vec<(LineTo, Vec<Piece>)>) {
+/// target; hypothesis: one line to each of several targets]; and the ways `away` to the quest
+/// targets on other maps ([`QuestWay`]), a node at each point and a line between each two
+/// [observed: #9772], only their pieces that reach the map's window, `window` wide and high (a
+/// place on another map can lie many windows off) [design]. `mag`: the map's magnification.
+fn waypoints(arrow: Option<Vec2>, custom: Option<Vec2>, quests: &[Vec2], away: &[Vec<(LineTo, Vec2)>], window: Vec2, mag: f32) -> (Vec<Vec2>, Vec<(LineTo, Vec<Piece>)>) {
     let Some(from) = arrow else { return (Vec::new(), Vec::new()) };
     let ends: Vec<(LineTo, Vec2)> = custom.map(|c| (LineTo::Marker, c)).into_iter().chain(quests.iter().map(|&q| (LineTo::Quest, q))).collect();
-    if ends.is_empty() {
+    if ends.is_empty() && away.iter().all(Vec::is_empty) {
         return (Vec::new(), Vec::new());
     }
-    let nodes = std::iter::once(from).chain(ends.iter().map(|e| e.1)).collect();
-    let lines = ends.iter().map(|&(to, at)| (to, marker::dotted_line(from, at, mag, PATH_TILE))).collect();
+    let mut nodes: Vec<Vec2> = std::iter::once(from).chain(ends.iter().map(|e| e.1)).collect();
+    let mut lines: Vec<(LineTo, Vec<Piece>)> = ends.iter().map(|&(to, at)| (to, marker::dotted_line(from, at, mag, PATH_TILE))).collect();
+    let near = Rect::from_corners(Vec2::ZERO, window).inflate(PATH_TILE);
+    for way in away {
+        let mut before = from;
+        for &(to, at) in way {
+            let tile = if to == LineTo::Jump { PATH_TILE * JUMP_DOTS } else { PATH_TILE };
+            let mut pieces = marker::dotted_line(before, at, mag, tile);
+            pieces.retain(|p| near.contains(p.middle));
+            lines.push((to, pieces));
+            nodes.push(at);
+            before = at;
+        }
+    }
     (nodes, lines)
 }
 
 /// What the World Map's waypoints depend on: the arrow, the custom marker, the quest
-/// targets (window units) and the magnification.
-type WaypointKey = (Option<Vec2>, Option<Vec2>, Vec<Vec2>, f32);
+/// targets (window units), the ways to those on other maps, the window's size and the
+/// magnification.
+type WaypointKey = (Option<Vec2>, Option<Vec2>, Vec<Vec2>, Vec<Vec<(LineTo, Vec2)>>, Vec2, f32);
 /// The World Map's waypoint nodes and dotted lines ([`waypoints`]), shared so that a frame
 /// whose waypoints did not move copies no vectors.
 type Waypoints = (Arc<Vec<Vec2>>, Arc<Vec<(LineTo, Vec<Piece>)>>);
 
 /// [`waypoints`], worked out again only when what they depend on moved (the World Map is
 /// gathered every frame while it is open) [design].
-fn cached_waypoints(cache: &mut Option<(WaypointKey, Waypoints)>, arrow: Option<Vec2>, custom: Option<Vec2>, quests: &[Vec2], mag: f32) -> Waypoints {
-    let fresh = cache.as_ref().is_none_or(|(k, _)| k.0 != arrow || k.1 != custom || k.2 != quests || k.3 != mag);
+fn cached_waypoints(cache: &mut Option<(WaypointKey, Waypoints)>, arrow: Option<Vec2>, custom: Option<Vec2>, quests: &[Vec2], away: &[Vec<(LineTo, Vec2)>], window: Vec2, mag: f32) -> Waypoints {
+    let fresh = cache.as_ref().is_none_or(|(k, _)| k.0 != arrow || k.1 != custom || k.2 != quests || k.3 != away || k.4 != window || k.5 != mag);
     if fresh {
-        let (nodes, lines) = waypoints(arrow, custom, quests, mag);
-        *cache = Some(((arrow, custom, quests.to_vec(), mag), (Arc::new(nodes), Arc::new(lines))));
+        let (nodes, lines) = waypoints(arrow, custom, quests, away, window, mag);
+        *cache = Some(((arrow, custom, quests.to_vec(), away.to_vec(), window, mag), (Arc::new(nodes), Arc::new(lines))));
     }
     cache.as_ref().map(|c| c.1.clone()).unwrap_or_default()
 }
@@ -4246,6 +4327,86 @@ struct Target {
     /// Drawn on the World Map too (outdoors); `false` for the door of the player's place
     /// that starts the way to a target elsewhere, which only the Local Map shows.
     world_map: bool,
+    /// The place the target itself is in (the interior for its door outdoors) and whether its
+    /// marker ignores locks: where the way to it leads when it is on another map
+    /// ([`way_out`]); `None` for what is not drawn there.
+    to: Option<(QuestPlace, bool)>,
+}
+
+/// The way to quest target `t`, which is outdoors in a worldspace outside the family of the
+/// World Map `m`, on that map: its quest marker (the reference it stands for and where) and the
+/// dotted way (#9772, [`MARK_THE_DOOR_OUT`]); `None` when no way through doors leads there from
+/// the player's place, or none by a door on this map [design: the marker would have no door to
+/// stand at]. The doors are the ones the compass follows (`DoorGraph`).
+fn way_out(st: &mut DataState, game: &Game, m: &WorldMap, t: &Target) -> Option<((u32, [f32; 2]), QuestWay)> {
+    let (there, ignores_locks) = t.to?;
+    let sim = game.sim.as_ref()?;
+    let refs = sim.refs;
+    let here = game.location.as_deref().map(|l| match l.interior {
+        Some(c) => QuestPlace::Interior(FormId(c)),
+        None => QuestPlace::World(FormId(l.world)),
+    })?;
+    let destroyed = game.script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.destroyed_refs()).unwrap_or_default();
+    let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
+    let doors = st.door_routes.path(graph, &sim.world, &destroyed, here, there, ignores_locks)?.to_vec();
+    // Where the compass and the Local Map mark a door too (#9314).
+    let none = HashMap::new();
+    let bounds = game.script.as_ref().and_then(|s| s.rt.as_ref()).map_or(&none, |rt| &rt.game.data.object_bounds);
+    let place = |d: FormId| {
+        let (interior, world, pos) = door_place(sim, bounds, d)?;
+        Some(WayDoor { form: d.0, world: interior.is_none().then_some(world), pos })
+    };
+    let doors: Vec<(WayDoor, Option<WayDoor>)> = doors.iter().map(|&d| Some((place(d)?, refs.get(d)?.teleport.and_then(|to| place(to.door))))).collect::<Option<_>>()?;
+    // Each worldspace of the map's family by its own numbers, any other place by the map's.
+    let mut own: HashMap<u32, Option<WorldMap>> = HashMap::new();
+    for w in doors.iter().flat_map(|(a, b)| [a.world, b.as_ref().and_then(|b| b.world)]).flatten() {
+        if let Entry::Vacant(e) = own.entry(w) {
+            e.insert(map_for(st, game, w).filter(|p| p.root == m.root));
+        }
+    }
+    way_on_map(&doors, t, matches!(there, QuestPlace::World(_)), MARK_THE_DOOR_OUT, |w| own.get(&w).is_some_and(Option::is_some), |w, pos| {
+        w.and_then(|w| own.get(&w)).and_then(Option::as_ref).unwrap_or(m).uv(pos[0], pos[1])
+    })
+}
+
+/// A door of a way: its reference, the worldspace it stands in (`None` indoors) and where.
+#[derive(Clone, Copy)]
+struct WayDoor {
+    form: u32,
+    world: Option<u32>,
+    pos: [f32; 3],
+}
+
+/// [`way_out`]'s marker and dotted way from the way's `doors` (each with the one it leads to):
+/// it starts at the first door standing on the map shown (`on_map`; the arrow stands outdoors
+/// while the player is indoors, so the doors before it are not drawn [design]), goes from door
+/// to door, and ends at the target when it is `outdoors`, else at the last door that stands
+/// outdoors, which leads into its building. `uv` puts a place on the picture. The marker
+/// stands at that first door, or without `door_out` at the target's own coordinates.
+fn way_on_map(
+    doors: &[(WayDoor, Option<WayDoor>)],
+    t: &Target,
+    outdoors: bool,
+    door_out: bool,
+    on_map: impl Fn(u32) -> bool,
+    uv: impl Fn(Option<u32>, [f32; 3]) -> [f32; 2],
+) -> Option<((u32, [f32; 2]), QuestWay)> {
+    let first = doors.iter().position(|(d, _)| d.world.is_some_and(&on_map))?;
+    let last = if outdoors { doors.len() - 1 } else { doors.iter().rposition(|(d, _)| d.world.is_some())? };
+    let mut points = Vec::new();
+    for (i, (door, other)) in doors.iter().enumerate().take(last + 1).skip(first) {
+        points.push((LineTo::Quest, uv(door.world, door.pos)));
+        if let Some(other) = other.filter(|_| outdoors || i < last) {
+            points.push((LineTo::Jump, uv(other.world, other.pos)));
+        }
+    }
+    let own = uv(Some(t.world), t.pos);
+    if outdoors {
+        points.push((LineTo::Quest, own));
+    }
+    let door = &doors[first].0;
+    let mark = if door_out { (door.form, uv(door.world, door.pos)) } else { (t.form, own) };
+    Some((mark, QuestWay { target: t.form, points }))
 }
 
 /// How often the active quest's target conditions are evaluated, in seconds [hypothesis:
@@ -4370,6 +4531,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
                         pos: position,
                         form: q,
                         world_map: true,
+                        to: Some((QuestPlace::World(FormId(worldspace)), false)),
                     });
                 }
                 fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
@@ -4392,6 +4554,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
                                 pos,
                                 form: resolved,
                                 world_map: true,
+                                to: Some((QuestPlace::World(*w), false)),
                             }),
                             None => out.push(Target {
                                 interior: Some(cell.0),
@@ -4399,6 +4562,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
                                 pos,
                                 form: resolved,
                                 world_map: true,
+                                to: None,
                             }),
                         }
                     }
@@ -4425,21 +4589,22 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
         });
         let Some((cell, pos)) = at else { continue };
         let there = QuestPlace::of_cell(refs, cell);
+        let to = Some((there, c.ignores_locks));
         let mut outdoors = None;
         match refs.cell_world.get(&cell) {
-            Some(w) => out.push(Target { interior: None, world: w.0, pos, form: r.0, world_map: true }),
+            Some(w) => out.push(Target { interior: None, world: w.0, pos, form: r.0, world_map: true, to }),
             None => {
-                out.push(Target { interior: Some(cell.0), world: 0, pos, form: r.0, world_map: true });
+                out.push(Target { interior: Some(cell.0), world: 0, pos, form: r.0, world_map: true, to: None });
                 let direct = st.doors_into.entry(cell.0).or_insert_with(|| rt.game.doors_into(cell));
                 outdoors = fnv_game::quest_targets::outdoor_marker_door(&sim.world, &destroyed, graph, direct, cell, c.ignores_locks);
                 if let Some((d, (None, w, p))) = outdoors.and_then(|d| Some((d, door_at(d)?))) {
-                    out.push(Target { interior: None, world: w, pos: p, form: d.0, world_map: true });
+                    out.push(Target { interior: None, world: w, pos: p, form: d.0, world_map: true, to });
                 }
             }
         }
         let first = here.filter(|&h| h != there).and_then(|h| graph.first_door(&sim.world, &destroyed, h, there, c.ignores_locks));
         if let Some((d, (interior, w, p))) = first.filter(|&d| Some(d) != outdoors).and_then(|d| Some((d, door_at(d)?))) {
-            out.push(Target { interior, world: w, pos: p, form: d.0, world_map: false });
+            out.push(Target { interior, world: w, pos: p, form: d.0, world_map: false, to: None });
         }
         let key = (c.quest.0, c.objective, c.index);
         if st.target_doors_logged.get(&key) != Some(&(outdoors, first)) {
@@ -5212,8 +5377,10 @@ fn map(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MapShown) {
         }
         // The dotted lines under their nodes (depths -1 and 3 [documented]), the custom
         // marker over the quest markers (5 [observed: the original's MapMenu]).
-        for piece in m.lines.iter().flat_map(|l| &l.1) {
-            path_piece(p, c, piece);
+        for (to, pieces) in m.lines.iter() {
+            for piece in pieces {
+                path_piece(p, c, piece, *to == LineTo::Jump);
+            }
         }
         for n in m.nodes.iter() {
             c.image(p, NODE_FILE, at(n.x - NODE / 2.0, n.y - NODE / 2.0, NODE, NODE), c.bright());
@@ -5253,16 +5420,17 @@ fn map(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MapShown) {
 
 /// A piece of a dotted line ([`marker::dotted_line`]): the line's picture over its length,
 /// the last piece showing only its share of the file, turned along the line about its
-/// middle.
-fn path_piece(p: &mut ChildSpawnerCommands, c: &mut Ctx, piece: &Piece) {
+/// middle; the jump through a door (`jump`) is fainter, of smaller dots.
+fn path_piece(p: &mut ChildSpawnerCommands, c: &mut Ctx, piece: &Piece, jump: bool) {
+    let (h, color) = if jump { (PATH_H * JUMP_DOTS, c.bright().with_alpha(c.bright().alpha() * JUMP_ALPHA)) } else { (PATH_H, c.bright()) };
     let Some((image, rect)) = c.picture(PATH_FILE) else { return };
     let rect = match rect {
         Some(r) => Some(Rect::new(r.min.x, r.min.y, r.min.x + r.width() * piece.share, r.max.y)),
         None => c.picture_size(PATH_FILE).map(|s| Rect::new(0.0, 0.0, s.x * piece.share, s.y)),
     };
     p.spawn((
-        at(piece.middle.x - piece.len / 2.0, piece.middle.y - PATH_H / 2.0, piece.len, PATH_H),
-        ImageNode { rect, color: c.bright(), image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) },
+        at(piece.middle.x - piece.len / 2.0, piece.middle.y - h / 2.0, piece.len, h),
+        ImageNode { rect, color, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) },
         UiTransform::from_rotation(Rot2::radians(piece.angle)),
         Pickable::IGNORE,
     ));
@@ -7396,19 +7564,19 @@ mod tests {
     #[test]
     fn the_waypoints_are_worked_out_again_only_when_they_move() {
         let mut cache = None;
-        let a = cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], 1.0);
+        let a = cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], &[], Vec2::splat(500.0), 1.0);
         assert_eq!(a.1.len(), 1);
         // A stale cache entry stands in for the same inputs.
         if let Some((_, w)) = cache.as_mut() {
             w.0 = Arc::default();
         }
-        assert!(cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], 1.0).0.is_empty());
+        assert!(cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], &[], Vec2::splat(500.0), 1.0).0.is_empty());
         // Unmoved, the frame shares the cached vectors.
-        let b = cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], 1.0);
+        let b = cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], &[], Vec2::splat(500.0), 1.0);
         assert!(Arc::ptr_eq(&b.1, &cache.as_ref().unwrap().1 .1));
         // Zoomed, or the marker moved: worked out again.
-        assert_eq!(cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], 2.0).0.len(), 2);
-        assert_eq!(cached_waypoints(&mut cache, Some(Vec2::ZERO), None, &[Vec2::ONE * 50.0], 2.0).1[0].0, LineTo::Quest);
+        assert_eq!(cached_waypoints(&mut cache, Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[], &[], Vec2::splat(500.0), 2.0).0.len(), 2);
+        assert_eq!(cached_waypoints(&mut cache, Some(Vec2::ZERO), None, &[Vec2::ONE * 50.0], &[], Vec2::splat(500.0), 2.0).1[0].0, LineTo::Quest);
     }
 
     fn near(a: Vec2, b: Vec2) -> bool {
@@ -7591,13 +7759,155 @@ mod tests {
         world.insert_resource(Location { world: 1, interior: None });
         let mut state = SystemState::<Game>::new(&mut world);
         let game = state.get_mut(&mut world).unwrap();
-        let inside = Target { interior: Some(0x77), world: 0, pos: [10.0, 10.0, 0.0], form: 0x500, world_map: true };
-        let door = Target { interior: None, world: 1, pos: [-model::CELL, 2.0 * model::CELL, 0.0], form: 0x501, world_map: true };
+        let inside = Target { interior: Some(0x77), world: 0, pos: [10.0, 10.0, 0.0], form: 0x500, world_map: true, to: None };
+        let door = Target { interior: None, world: 1, pos: [-model::CELL, 2.0 * model::CELL, 0.0], form: 0x501, world_map: true, to: None };
         let to_door = Target { world_map: false, pos: [0.0, 0.0, 0.0], ..door };
         assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![inside, to_door, door]), Some(map.uv(-model::CELL, 2.0 * model::CELL)));
         assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![inside, to_door]), None);
         // A worldspace of another map family is not on this map.
         assert_eq!(first_on_map(&mut st, &game, &map, 0x9, vec![Target { world: 2, ..door }]), None);
+    }
+
+    /// #9772: made-up places of two maps. Worldspace 1 (map root 1) has door 0x10 into a
+    /// passage (an interior) whose door 0x12 leads out to worldspace 2 (map root 2).
+    fn two_maps() -> SimState {
+        use fnv_sim::refs::{PlacedRef, Teleport};
+        use fnv_sim::{FormStore, RefTable, SimConfig};
+        let door = |id: u32, cell: u32, to: u32, pos: [f32; 3]| PlacedRef {
+            cell: Some(FormId(cell)),
+            stored_in: Some(FormId(cell)),
+            pos,
+            teleport: Some(Teleport { door: FormId(to), pos: [0.0; 3], rot: [0.0; 3], no_alarm: false }),
+            ..crate::sim::placed_ref(id)
+        };
+        let mut table = RefTable::default();
+        table.cell_world.insert(FormId(0x20), FormId(1));
+        table.cell_world.insert(FormId(0x22), FormId(2));
+        for d in [
+            door(0x10, 0x20, 0x11, [2000.0, 9000.0, 0.0]),
+            door(0x11, 0x21, 0x10, [100.0, 200.0, 0.0]),
+            door(0x12, 0x21, 0x13, [300.0, 400.0, 0.0]),
+            door(0x13, 0x22, 0x12, [-3000.0, 8000.0, 0.0]),
+        ] {
+            table.refs.insert(d.id, d);
+        }
+        let forms: &'static FormStore = Box::leak(Box::default());
+        let refs: &'static RefTable = Box::leak(Box::new(table));
+        SimState { forms, refs, world: fnv_sim::World::new(forms, refs, SimConfig::default()) }
+    }
+
+    /// #9772: a quest target in a worldspace with another map is marked at the door out, and
+    /// the way there drawn whole at raw coordinates on the map shown: walks, and the jumps
+    /// through the doors. Show Location centres on that door. A target on this map has its
+    /// marker and line as before, and one no door leads to has neither.
+    #[test]
+    fn a_target_on_another_map_is_marked_at_the_door_out() {
+        use bevy::ecs::system::SystemState;
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase2c1::{ObjectiveState, ObjectiveTarget, Phase2c1Action, Phase2c1Command, Phase2c1Host, QuestSpec};
+        let bridge = crate::codemod_p2c1::Phase2c1Bridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "other-map", InstanceGeneration(1), TierKind::Gameplay);
+        let far = [1000.0, 7000.0, 0.0];
+        let mut actions = Vec::new();
+        for (n, key, world) in [(10, "here", 1), (11, "there", 2), (12, "no way", 3)] {
+            let spec = QuestSpec { quest_key: key.into(), title: key.into(), description: String::new(), priority: 50, active: false };
+            let target = ObjectiveTarget::WorldPos { worldspace: world, position: far };
+            actions.push(Phase2c1Action::Command(Phase2c1Command::RegisterQuest { owner: owner.clone(), token: HandleToken::new(n).unwrap(), spec }));
+            actions.push(Phase2c1Action::Command(Phase2c1Command::SetQuestObjective { owner: owner.clone(), quest_key: key.into(), obj_id: 1, text: key.into(), target, state: ObjectiveState::Active }));
+        }
+        bridge.apply_actions(&actions);
+        let form = |key: &str| bridge.quests_snapshot().into_iter().find(|q| q.quest_key == key).unwrap().form_id;
+        let (here, there, no_way) = (form("here"), form("there"), form("no way"));
+        let map = |root| WorldMap { root, transform: model::MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 3], se: [1, 2] };
+        let mut st = DataState { maps: (1..=3).map(|w| (w, Some(map(w)))).collect(), markers: Some(Vec::new()), ..DataState::default() };
+        let mut world = World::new();
+        world.insert_resource(Location { world: 1, interior: None });
+        world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0, 3.0 * model::CELL, 0.0], body_eye: None, body_view: None, placed: None });
+        world.insert_resource(bridge.clone());
+        world.insert_resource(two_maps());
+        let mut state = SystemState::<Game>::new(&mut world);
+        let game = state.get_mut(&mut world).unwrap();
+        let m = map(1);
+        let door = m.uv(2000.0, 9000.0);
+
+        st.active_quest = Some(there);
+        let shown = world_map(&mut st, &game, None, false);
+        let parts = shown.world.as_ref().unwrap();
+        assert_eq!(parts.quests, [(0x10, door)], "at the door out, not the target's coordinates");
+        assert_eq!(shown.quests, [quest_corner(parts.view.to_window(door))]);
+        assert!(parts.ends.is_empty());
+        let way = QuestWay {
+            target: there,
+            points: vec![
+                (LineTo::Quest, door),
+                (LineTo::Jump, m.uv(100.0, 200.0)),
+                (LineTo::Quest, m.uv(300.0, 400.0)),
+                (LineTo::Jump, m.uv(-3000.0, 8000.0)),
+                (LineTo::Quest, m.uv(far[0], far[1])),
+            ],
+        };
+        assert_eq!(parts.ways, [way]);
+        assert_eq!(shown.nodes.len(), 6, "the arrow and each point");
+        assert_eq!(shown.lines.iter().map(|l| l.0).collect::<Vec<_>>(), [LineTo::Quest, LineTo::Jump, LineTo::Quest, LineTo::Jump, LineTo::Quest]);
+        // Show Location goes to the marker.
+        assert_eq!(show_target(&mut st, &game, &m, there), Some(door));
+        st.shown_quest = None;
+
+        // On this map: as before.
+        st.active_quest = Some(here);
+        let shown = world_map(&mut st, &game, None, false);
+        let parts = shown.world.as_ref().unwrap();
+        let uv = m.uv(far[0], far[1]);
+        assert_eq!((&parts.quests, &parts.ends), (&vec![(here, uv)], &vec![(LineTo::Quest, here, uv)]));
+        assert!(parts.ways.is_empty());
+        assert_eq!((shown.nodes.len(), shown.lines.len()), (2, 1));
+
+        // No door leads there: nothing.
+        st.active_quest = Some(no_way);
+        let shown = world_map(&mut st, &game, None, false);
+        let parts = shown.world.as_ref().unwrap();
+        assert!(parts.quests.is_empty() && parts.ways.is_empty() && shown.lines.is_empty());
+        assert_eq!(show_target(&mut st, &game, &m, no_way), None);
+        assert!(local_map(&mut st, &game, None).world.unwrap().ways.is_empty(), "no way on the Local Map");
+    }
+
+    /// #9772: the way of a target indoors ends at the door outdoors into its building; the
+    /// player's own interior is left out of it (the arrow stands outdoors); and the
+    /// original's marker, at the target's own coordinates, is the one switch away.
+    #[test]
+    fn the_way_to_another_map_starts_outdoors_and_ends_at_the_targets_building() {
+        let at = |form: u32, world, x: f32| WayDoor { form, world, pos: [x, 0.0, 0.0] };
+        // Out of a room (1 to 2), over to worldspace 8 (3 to 4), into the target's house (5 to 6).
+        let doors = [
+            (at(1, None, 1.0), Some(at(2, Some(7), 2.0))),
+            (at(3, Some(7), 3.0), Some(at(4, Some(8), 4.0))),
+            (at(5, Some(8), 5.0), Some(at(6, None, 6.0))),
+        ];
+        let house = Target { interior: None, world: 8, pos: [5.0, 0.0, 0.0], form: 5, world_map: true, to: None };
+        let way = |t: &Target, outdoors, door_out| way_on_map(&doors, t, outdoors, door_out, |w| w == 7, |_, p| [p[0], 0.0]);
+        let xs = |w: &QuestWay| w.points.iter().map(|p| p.1[0]).collect::<Vec<_>>();
+        let (mark, w) = way(&house, false, true).unwrap();
+        assert_eq!((mark, xs(&w)), ((3, [3.0, 0.0]), vec![3.0, 4.0, 5.0]));
+        let (mark, same) = way(&house, false, false).unwrap();
+        assert_eq!((mark, same), ((5, [5.0, 0.0]), w));
+        // A target outdoors past the last door.
+        let outside = Target { pos: [9.0, 0.0, 0.0], form: 9, ..house };
+        let (_, w) = way(&outside, true, true).unwrap();
+        assert_eq!((xs(&w), w.points.last().unwrap().0), (vec![3.0, 4.0, 5.0, 6.0, 9.0], LineTo::Quest));
+        // No door of the way stands on this map.
+        assert!(way_on_map(&doors, &house, false, true, |_| false, |_, p| [p[0], 0.0]).is_none());
+    }
+
+    /// #9772: a way that runs far off the map's window makes only the pieces that reach it.
+    #[test]
+    fn a_way_far_off_the_window_makes_only_the_pieces_in_it() {
+        let away = [vec![(LineTo::Quest, Vec2::new(200.0, 50.0)), (LineTo::Jump, Vec2::new(1.0e5, 50.0))]];
+        let (nodes, lines) = waypoints(Some(Vec2::new(100.0, 50.0)), None, &[], &away, Vec2::new(500.0, 100.0), 1.0);
+        assert_eq!((nodes.len(), lines.len()), (3, 2));
+        assert!(!lines[1].1.is_empty() && lines[1].1.len() < 60, "{}", lines[1].1.len());
+        let small = PATH_TILE * JUMP_DOTS;
+        assert!(lines[1].1.iter().all(|p| (p.len - small).abs() < 1e-3), "smaller dots");
     }
 
     /// A marker indoors shows on that interior's Local Map only, never on the World Map.
@@ -7620,9 +7930,9 @@ mod tests {
 
     #[test]
     fn the_dotted_lines_lead_to_the_marker_and_the_quest_targets() {
-        assert_eq!(waypoints(None, Some(Vec2::ONE), &[], 1.0), (Vec::new(), Vec::new()));
-        assert_eq!(waypoints(Some(Vec2::ZERO), None, &[], 1.0), (Vec::new(), Vec::new()));
-        let (nodes, lines) = waypoints(Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[Vec2::new(0.0, 60.0)], 1.0);
+        assert_eq!(waypoints(None, Some(Vec2::ONE), &[], &[], Vec2::splat(500.0), 1.0), (Vec::new(), Vec::new()));
+        assert_eq!(waypoints(Some(Vec2::ZERO), None, &[], &[], Vec2::splat(500.0), 1.0), (Vec::new(), Vec::new()));
+        let (nodes, lines) = waypoints(Some(Vec2::ZERO), Some(Vec2::new(100.0, 0.0)), &[Vec2::new(0.0, 60.0)], &[], Vec2::splat(500.0), 1.0);
         assert_eq!(nodes, [Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(0.0, 60.0)]);
         assert_eq!(lines.iter().map(|l| l.0).collect::<Vec<_>>(), [LineTo::Marker, LineTo::Quest]);
         assert!(lines.iter().all(|l| !l.1.is_empty()));

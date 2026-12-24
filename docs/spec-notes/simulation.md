@@ -798,6 +798,17 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
     the floor [hypothesis]): any other box the ray enters before the first collision hit
     wins over it, nearer or not, so an item beside a body is taken rather than the body
     searched; with no such box the body is picked by its box as before (#3125) [design].
+    **A talking activator without collision is no target** (#9466): the box of a reference
+    whose base is a TACT and which has no collision body is left out [hypothesis: from the
+    data; the original not captured]. Dead Money's fountain hologram of Elijah 0x01013A5F
+    has a model without collision blocks; the add-on places an activator 0x01013C86 with a
+    collision-only model at the same spot, whose script activates the hologram, and a
+    trigger's script sets that activator destroyed when the talk is over [observed:
+    DeadMoney.esm, the models]. Picked by its drawn box, the hologram could still be spoken
+    to afterwards. In FalloutNV.esm, Fallout3.esm and their add-ons, the named TACTs with a
+    drawn model without collision are the two Elijah projectors and three of Mothership
+    Zeta's (`DLC05SteamSallyTACT`, `DLC05MZ3Viewscreen`, `DLC05FF01sallyBarkPoint`), all
+    five spoken through by scripts only [observed].
     **A bed yields to what lies in it**: when a box of a bed (furniture whose FURN marker
     flags include Sleep, bit 31; furniture.md §1) holds, along the ray, the whole stretch
     through another reference's precise box (not an actor's rough one) that the player

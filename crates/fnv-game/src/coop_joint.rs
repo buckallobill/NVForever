@@ -56,9 +56,9 @@ pub fn new_character_id() -> CharacterId {
 
 /// FalloutNV.esm's base-game main story. It is claimable like any other quest; a guest
 /// that wants it host only sits out its lines (docs/design/coop-quest-sync.md §2)
-/// [design]. Kept for the logs and tools. Read from the ESM's QUST records and the Fallout Wiki's main quests
-/// [observed: editor IDs in FalloutNV.esm; documented: wiki main-quest list, from memory,
-/// to recheck against an export]. Three use the side-quest prefix (VMS23,
+/// [design]. Kept for the logs and tools. The editor IDs are FalloutNV.esm's QUST records
+/// [observed]; which of them are the main story is [hypothesis: to check in the quests' own
+/// stages and links with `fnvtool esm decode`]. Three use the side-quest prefix (VMS23,
 /// VMS29, VMS35), so the list is explicit. Support quests of the main story (timers, end
 /// states, Yes Man's positioning) are in it too: host world only.
 pub const MAIN_STORY: &[&str] = &[

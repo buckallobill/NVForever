@@ -1135,8 +1135,8 @@ tile in the file holds it), the button's alternating names, the line of an empty
 settings `sKarmicTitle…`, `sStatsGeneral`, `sPCMenuHintR` or the pad's own names; NVForever's own
 "Reputation", the "(n)" of a rank; figures, and the "--" of §5.1.1. From the model and no data file,
 as on the hand-built page: the 43 statistics' names (`misc_stats::NAMES`) [documented: GECK wiki
-GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`) [documented:
-GECK wiki GetReputationThreshold, and the Fallout wiki's table], the alignment's words spelled from
+GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`)
+[design: NVForever's own words, #2982], the alignment's words spelled from
 the globals' Editor IDs (`model::karma_alignment`) [hypothesis], "(+)" and "(-)"
 (`model::modified_mark`, §5.1.1). They stay until the maintainer settles the words or a setting is
 found for them.
@@ -1812,8 +1812,22 @@ with `page=data` and `tab=5` in a negotiated session.
     - In the Divide the way back has several legs, with a round node at each door on the
       picture; its quest marker was not in view.
     - So the original's marker there shows no place the player can walk to; only the first
-      leg of the dotted line and the compass lead to the way out. NVForever draws neither the
-      marker nor a line for a target outside the map's family.
+      leg of the dotted line and the compass lead to the way out.
+    - **NVForever** (#9772) draws the dotted way as above, with every point outside the
+      map's family at its raw coordinates by the shown worldspace's numbers, but puts the
+      quest marker at the door out, the first door of the way that stands on the map shown
+      and the one the compass points at [design; owner-review.md; one switch,
+      `MARK_THE_DOOR_OUT` in `engine/nvf-play/src/pipboy/data.rs`]. The way is the
+      compass's (`fnv_game::quest_targets::DoorGraph`: the fewest doors, none locked unless
+      the target ignores locks). Doors inside an interior on the way count as points too, by
+      their coordinates there [hypothesis]. A target indoors ends its way at the door
+      outdoors into its building, where the original's marker was read. A door is placed as the
+      compass marks it (hud.md, #9314) [design]. While the player is
+      indoors the arrow stands outdoors, so the way starts at the first door outdoors
+      [design]. The faint line has 0.4 of a walk's strength and dots half as large [design:
+      the amounts]. No way there: no marker and no line [design]. Show Location centres on
+      the same marker when the quest has no target on this map [design]. Targets inside the
+      family, and the Local Map, are as before.
   - Not captured: whether the original keeps the marker in its saves (the capture's save
     was made before any marker existed) [hypothesis: it does]. NVForever saves it
     (`custom_map_marker` in the engine's part of a save, the worldspace or cell moved to

@@ -9,35 +9,41 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - FalloutNV.esm: `REPU` records (name, Pip-Boy picture `ICON`, scale `DATA`), `FACT WMI1`,
   the settings `sRepTitlePosTwoNegThreeDesc`, `sRepPositiveGain` … `sRepNegativeLoss`, the
   sounds `UIRepGood`, `UIRepBad`.
-- The Fallout wiki page "Reputation (Fallout: New Vegas)" (owner's copy,
-  `C:\fnv-private\fallout fandom`).
 - The owner's screenshots in `C:\fnv-private\Faction Reputation`: the boxes for
   Goodsprings at fame level 2 and the Powder Gangers at infamy level 3, and the Pip-Boy's
   General page in its reputation mode.
 
-## 2. What the records and the page say
+## 2. What the records and the captures say
 
 - **`AddReputationExact` negative delta & `RemoveReputationExact` clamps** [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8_32_reputation_add_remove_exact_clamps_and_pct`: `PROBE|w6d8_32_reputation_add_remove_exact_clamps_and_pct|step2=2.0 negAdd=-8.0 over=30.0 pctOver=1.0 under=0.0 pctF=2.0 pctI=1.0 th=5,0,0`; no DLL, PDB, or third-party source consulted]: on `RepNVPrimm` (scale `30.0`), `AddReputationExact` with `+200.0` clamps to the scale (`30.0`) and `RemoveReputationExact 500.0` clamps to `0.0`, while `AddReputationExact` with `-10.0` from `2.0` is unclamped below zero (`-8.0`).
 
 - [documented: xEdit wbDefinitionsFNV.pas FACT "Reputation"; observed:
   GoodspringsFaction 00104C6E has WMI1 RepNVGoodsprings 00104C22] A faction names the
   reputation its members count towards.
-- [documented: the wiki page] Fame and infamy each have four levels; together they give
-  one of sixteen titles, each with a one-line description. The levels
-  are at fractions of the reputation's scale (the page's per-faction numbers are 0.15,
-  0.5 and 1.0 × the `DATA` scale, rounded up, as captured in §9.3 a).
+- [observed: layer5-captures.md §9.3 a; the settings' names, §3 "The box"] Fame and infamy
+  each have four levels, at fixed fractions of the reputation's scale; together they give
+  one of sixteen titles, each with a one-line description.
 - [observed: `fnvtool esm inventory`] The load order holds one of the descriptions as a
   setting, `sRepTitlePosTwoNegThreeDesc` (fame level 2 with infamy level 3), in
   FalloutNV.esm; no title and no other description is a setting, in FalloutNV.esm or the
   DLC masters. The original's other words are built in, not in the data, and NVForever
   does not copy them (LEGAL.md, #2982).
-- [documented: the wiki page, "Negative reputation for all towns and factions"] Being
-  caught stealing costs 2 and killing a faction's or town's people openly 30; killing
-  from a hidden state with a silent weapon in one blow costs nothing.
+- **Amounts.** Killing Kilborn beside the gate raised NCR infamy by 30 [observed:
+  disguises.md]; a murder at Cottonwood Cove took Legion infamy from 0 to 60 [observed:
+  observer check 203, victim NVCCLegionary4REF]. The original may add the amount once for
+  each of the victim's factions that names the reputation [hypothesis: that victim's
+  factions are still to be read]; a person at the Cove can have two such factions
+  (NVCCAureliusREF: VCaesarsLegionFaction and VCaesarsLegionCCoveFaction) [observed:
+  FalloutNV.esm]. Ours adds it once per reputation. The GECK wiki's Reputation page says nothing on infamy for thefts
+  or kills.
+  A kill while undetected added none [observed: `w6d8p2_34` below, whose seen half was not
+  detected either, so it shows no difference]. That a seen theft gives 2, that being seen
+  decides, and that kills in self-defence count is [hypothesis: observer check
+  9672-infamy-for-thefts-and-kills].
 
 ## 3. What NVForever does
 
-- **Crimes** [hypothesis on the reading]: a theft someone saw adds 2 infamy, and any kill
+- **Crimes** [hypothesis but for the 30, §2]: a theft someone saw adds 2 infamy, and any kill
   of an actor while someone (the victim too) sees the player adds 30, to every
   reputation the victim counts towards (its factions' WMI1), each up to its scale
   (`fnv_game::functions::crime_infamy`, `Note::Infamy`). Self-defence counts: the

@@ -196,6 +196,8 @@ pub struct Piece {
 pub enum LineTo {
     Marker,
     Quest,
+    /// The other side of a door, on the way to a quest target on another map (#9772).
+    Jump,
 }
 
 impl LineTo {
@@ -203,6 +205,7 @@ impl LineTo {
         match self {
             LineTo::Marker => "custom marker",
             LineTo::Quest => "quest target",
+            LineTo::Jump => "the other side of a door",
         }
     }
 }

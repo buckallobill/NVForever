@@ -332,6 +332,15 @@ script), and whether that base's model has a sequence named like the group.
     idle included) until its cycle ends [documented flag meanings; that an object's idle
     counts as "the current animation" is a hypothesis]; a loop asked for again while it
     plays goes on [design];
+  - a group played once that is under way when a conversation through a talking activator
+    opens stands still until it closes (#9466) [design: the picture otherwise runs on in
+    a conversation, `--menu-pause living`, docs/design/dialogue.md §8; loops, idles and
+    face-to-face conversations keep that]. Dead Money's vault screen (0x010139C0) shows
+    Elijah only in the middle of its `Left`, then shuts, and the terminal's script
+    (0x0100DAD4) opens the talk through the intercom within that moment [observed: the
+    model's keys (`fnvtool nif decode`), the script decompiled]; the original pauses the game in such a
+    conversation, so the screen would stay open for all of it [hypothesis; the player's
+    report on #9466 says it does];
   - an object not drawn keeps the latest request and shows it when drawn: a group played
     once at its end, a loop from its start [design]; meanwhile it is reported not
     playing. An object a script enabled at run time (`nvf_play::script_draw` draws it a

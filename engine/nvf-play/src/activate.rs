@@ -465,7 +465,7 @@ struct TargetPicker<'a,'w,'s>{
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
-        let phys=self.phys.as_deref_mut();
+        let mut phys=self.phys.as_deref_mut();
         let sim=&mut *self.sim;
         let play=self.play;
         let visuals=self.visuals;
@@ -495,7 +495,7 @@ impl TargetPicker<'_,'_,'_>{
         };
         Some((id, distance))
     });
-    let hit = phys.and_then(|p| {
+    let hit = phys.as_deref_mut().and_then(|p| {
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
@@ -548,6 +548,11 @@ impl TargetPicker<'_,'_,'_>{
     // [design, #5771] While a seamless door holds a second place live only the current
     // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
     let place = here.map(|here| InPlace { here, sim: &*sim });
+    // A talking activator without collision is no target (#9466, simulation.md §5).
+    let intangible = |id: u32| {
+        let talks = sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| f.sig == *b"TACT");
+        talks && phys.as_deref().is_some_and(|p| !p.world.ref_has_body(id))
+    };
     let bounds = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
@@ -556,7 +561,8 @@ impl TargetPicker<'_,'_,'_>{
             return None;
         }
         let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
-        Some((r.0, entry, exit))
+        // Asked last: only of the few boxes the ray enters.
+        (!intangible(r.0)).then_some((r.0, entry, exit))
     });
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
     let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();

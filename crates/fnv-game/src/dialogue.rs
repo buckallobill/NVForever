@@ -1885,8 +1885,7 @@ impl<'a> Game<'a> {
             self.count_stat(crate::misc_stats::SPEECH_FAILURES, 1.0);
             // Mark the failed challenge line said without running its pass result scripts
             // so a Say Once challenge cannot be retried and a repeatable one darkens
-            // [documented: Fallout Wiki "Speech (Fallout 3)"; hypothesis: via the line's
-            // said state].
+            // [hypothesis: observer check 9672-fallout-3-speech-challenges].
             self.mark_said(actor, choice.info, true);
             if let Some((fail_topic, fail_info)) = self.select_speech_challenge_failure(actor, choice.topic) {
                 self.speak(actor, fail_topic, fail_info);

@@ -97,6 +97,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Terminals hacked / locked out | `terminals: Terminals` | not found | **yes: add** |
 | Script-forced weather | `weather: WeatherState` ("not saved yet") | global type 8 (§5.1) | **yes: add** |
 | Pip-Boy radio on/station, NPC radios | `radio: Radios` (`pipboy`, `npc_radios`) | global type 10 holds a song path (§6.3) [hypothesis] | **yes: add** those two fields |
+| Placed radios switched on | `radios_switched` (`Radios::switched_receivers`) | not found | have (#8284). A save without it: the receivers whose OnLoad script switched them on (docs/spec-notes/radio.md §4) [design] |
 | Long-lived provocations | `provocations.grudges/forgiven` | not found | **yes: add** (cheap) |
 | Package scan time | `package_scan_due` | none | rebuild (reset on load) |
 | Trespass warnings | `crimes.warnings/trespassing` | not found | drop |

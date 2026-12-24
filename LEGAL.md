@@ -167,9 +167,9 @@ NVForever follows a clean-room process, in the spirit of OpenMW.
   same sweep found three notes that cited game-setting names to the executable's strings,
   past the use described above; those citations were removed too.
 - Fan wikis (the Fallout Wiki on Fandom, fallout.wiki and the like) are not a source: their
-  formulas often have no stated origin. Facts that still cite one are being given a
-  source from the list above (the data, the G.E.C.K. wiki or a capture) or retagged
-  `[hypothesis]` (maintainer's decision, 2026-12-22, #9668).
+  formulas often have no stated origin. Facts that once cited one now have a source from
+  the list above (the data, the G.E.C.K. wiki or a capture) or are tagged `[hypothesis]`
+  until a capture answers them (maintainer's decision, 2026-12-22, #9668; #9672).
 
 **From notes to code**
 

@@ -63,10 +63,9 @@ impl Game<'_> {
     }
 
     /// Companion Nerve of `actor`: for a teammate, the share its damage and armour go up
-    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [documented:
-    /// Fallout Wiki, Fallout: New Vegas derived statistics, "(CHA × 5)%"; Charisma (Fallout:
-    /// New Vegas), "+5% to their damage and armor, up to a maximum of +50% at 10
-    /// Charisma"; no setting in the masters names it, observed]; 0 for anyone else. The
+    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [hypothesis:
+    /// observer check 9672-companion-nerve; no setting in the masters names it, observed];
+    /// 0 for anyone else. The
     /// player's current Charisma within 1 to 10 [hypothesis: current, not permanent, as
     /// the other derived statistics here, docs/spec-notes/actor-values.md §1].
     pub fn companion_nerve(&mut self, actor: FormId) -> f64 {

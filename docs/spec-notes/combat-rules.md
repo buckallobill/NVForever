@@ -75,8 +75,8 @@ For one projectile (or one swing) that hits [documented unless marked]:
 3. **Modifiers.** Ammo Damage Mod effects (add, multiply, subtract, in list order), then
    the "Calculate Weapon Damage" perk hook, then × (1 + Companion Nerve) when the
    attacker is one of the player's teammates: 0.05 per point of the player's Charisma
-   [documented: Fallout Wiki, Charisma (Fallout: New Vegas), "+5% to their damage and
-   armor"; hypothesis: the place in the order] (`Attacker::nerve`,
+   [hypothesis: the amount and the place in the order; observer check
+   9672-companion-nerve] (`Attacker::nerve`,
    `Game::companion_nerve`).
 4. **Sneak attacks.** × `fCombatDamageBonusSneakingMult` for guns,
    × `fCombatDamageBonusMeleeSneakingMult` for melee and unarmed.
@@ -122,8 +122,7 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - These four in this order are the original's [observed 2026-11-21:
      damage-armour.md §1, §2 and §4].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
-     perks [documented: as step 3, "armor"; hypothesis: that armour means both, and
-     the order] (`Target::nerve`). Its energy and fire resistances are not changed.
+     perks [hypothesis: as step 3; that it raises both, and the order] (`Target::nerve`). Its energy and fire resistances are not changed.
 8. **Child flag.** A target whose race has the Child flag takes nothing.
 
 Also in `damage.rs`:
@@ -211,14 +210,14 @@ each the identity by default. Reading PERK records is a later step.
     reload clips play at 0.5 + 0.1 × Agility (1 at Agility 5, 0.6 at 1, 1.5 at 10)
     times the "Reload Speed" entry point of the player's perks with the weapon's tab
     (Rapid Reload multiplies by 1.25), and the reload, or each part of a round-by-round
-    one, takes 1 ÷ that as long [documented: Fallout Wiki, Agility (Fallout: New Vegas):
-    the weapon's reload time ÷ ((0.5 + Agility × 0.1) × Rapid Reload); observed: Rapid
+    one, takes 1 ÷ that as long [hypothesis: Agility's part, observer check
+    9672-agility-weapon-handling-times; observed: Rapid
     Reload's entry, Multiply Value 1.25, as its description's "25% faster"]. Agility is
     the current value within 1 to 10 [hypothesis: current, as the other derived
     statistics]. The body sets the reload layer's rate (`WeaponAnim::reload_rate`), so
     the clip and the cycle end together. Logged `combat: reloads at x<rate> (Agility
-    <n>)` when the rate changes. The page also has Agility change draw and holster
-    times; not built (Equip Speed, perk-entry-points.md). NPCs reload at their clips'
+    <n>)` when the rate changes. Draws and
+    holsters take the same rate (docs/design/player-body.md). NPCs reload at their clips'
     own speed.
 - **Round by round** (`Timing::rounds`, `RoundReload`). Some reloads load one round at
   a time and can be stopped:
@@ -1334,12 +1333,31 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
   - the stages' explosions go off 40 units above the object [design] and can damage
     other objects.
 
-  [hypothesis, #4798] A destroyed object in a burning stage continues advancing
-  through the stage's timed self-damage. Additional hits from outside do not
-  advance it. A destruction-stage blast can damage other destructibles and
-  does not damage its emitter. Observer check
-  [4798-burning-vehicle-stage-damage](../handoff/observer-checks/4798-burning-vehicle-stage-damage.md)
-  covers the original-game timing and stage progression.
+  **Damage to a wreck** (#4798, #9844) [observed 2026-12-24, original game, base game's
+  data, a `Car01` (0x00014E78) placed alone on the airport runway: captures
+  `p51a_car_burn_4798`, `p51b_car_after_blast_4798`, `p51c_wreck_blast_4798`]:
+  - *Left alone*, from an opening `DamageObject` that set it burning (two runs, the same
+    to 0.1 s): the first blast after 7.7 s, the next stage 2.6 s later, the big blast that
+    destroys it 3.3 s after that. The wreck then burned for 211 s before its last stage,
+    which has no blast.
+  - *The first blast does not touch its own car.* The health went on falling at the
+    burning rate only, and the next stage came by burning. The same explosion placed on
+    an intact car by a script did damage it.
+  - *Before it is destroyed every kind of damage counts* on top of the fire. From the same
+    opening the big blast came after 4.5 s with small `DamageObject` calls and after 3.0 s
+    with four shots of a 9mm pistol (two runs each), against 13.6 s alone.
+  - *Once destroyed, weapon hits and explosions do nothing.* Six pistol hits in each of
+    two runs, six hits of an anti-materiel rifle and six explosions placed on it by a
+    script took no health beyond the fire's. The hits do run OnHit. After the rifle's six
+    the last stage came at the same moment as with no hit at all.
+  - *Once destroyed, `DamageObject` still counts*, in full: four calls brought the last
+    stage 9 s after the big blast instead of 211 s. The vertibird 0x000AC3AE did the same.
+    The GECK wiki says that the function works on an object "not already destroyed"
+    [documented: GECK wiki DamageObject]; the game does not keep to that.
+
+  Ours ignores all outside damage to a destroyed object (`Game::damage_object`): right for
+  hits and blasts, wrong for the script function. Not tried: a melee hit on a wreck, and
+  hits on a wrecked vertibird (the shots there missed; three explosions did nothing).
 
   [design] Numerical policy (`crates/fnv-game/src/combat.rs`,
   `destruction_damage_threshold` / `destruction_threshold_reached`;

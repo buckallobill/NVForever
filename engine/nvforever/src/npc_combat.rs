@@ -1228,9 +1228,7 @@ fn pick_people_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Oppone
 
 /// The power attacks a creature can make: with a crippled leg, none forward, the leap
 /// (a deathclaw's) [observed: FalloutNV.esm MESG `HelpCrippling`, "Legs: … Enemies cannot
-/// perform leaping or charging attacks"; documented: Fallout wiki crippling text, owner
-/// chat 2026-10-18, "leap attacks suffer (deathclaws, for example)"; hypothesis: the
-/// forward power attack is the leap].
+/// perform leaping or charging attacks"; hypothesis: the forward power attack is the leap].
 fn no_leaps(have: &[(Power, f32)], lame: bool) -> Vec<(Power, f32)> {
     have.iter().copied().filter(|(p, _)| !(lame && *p == Power::Forward)).collect()
 }
