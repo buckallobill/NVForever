@@ -3722,6 +3722,16 @@ name = "한국어"
 "{n} degrees" = "{n}도"
 "{n} unit" = "{n}단위"
 "{n} units" = "{n}단위"
+
+# [design; engine/nvf-play/src/roulette.rs, slots.rs] Co-op casino tables: what a guest reads at a shared table or machine, NVForever's own words.
+"That table is closed." = "해당 테이블은 운영이 종료되었습니다."
+"Someone else is using that machine." = "다른 플레이어가 해당 슬롯머신을 사용 중입니다."
+"Waiting for the next hand..." = "다음 판을 기다리는 중..."
+"Shared wheel" = "공용 룰렛"
+"{name} has {total} on the table" = "{name} 님이 총 {total} 베팅함"
+"{name} has no bets" = "{name} 님은 베팅하지 않음"
+"Waiting for other bets... ({names})" = "다른 플레이어의 베팅을 기다리는 중... ({names})"
+
 # Code mods: a mod vehicle's [E] prompt
 "Drive" = "운전"
 "Passenger Seat" = "조수석"

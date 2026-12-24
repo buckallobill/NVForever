@@ -135,3 +135,13 @@ Gomorrah's four and one of the Tops' three. They are picked by rule, not by Form
   engine opens poker at its casino instead; the crosshair names it "Poker Table" with
   "Play Poker", and nvforever `poker_view.rs` draws a poker table over its blackjack
   felt (its collision stays the blackjack table's).
+
+## 8. Poker in a co-op session
+
+[design: NVForever's own co-op addition.] In a co-op session the table is the host's: up to five
+players at the one table, the seats nobody takes played by the opponents of §2, every hand dealt
+and every opponent's choice made by the host's game and told to every game; each game plays the
+hand on its own copy of the table, turned so that its player is the bottom seat. A player walks
+up with its own buy-in (§3), sits at the next hand, and leaves with its own stack (a hand it is in
+is folded for it). Outside a session nothing here applies. Details, the messages and the host's
+checks: [coop-shared-tables](../spec-notes/coop-shared-tables.md) §11.
