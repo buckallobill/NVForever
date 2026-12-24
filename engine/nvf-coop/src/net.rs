@@ -133,6 +133,8 @@ pub const CHAT_FEATURE: u32 = features::CHAT;
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// Negotiated optional ash and goo pile records (`engine/nvf-coop/features/ash-piles.wire`).
 pub const ASH_PILES_FEATURE: u32 = features::ASH_PILES;
+/// Temporary scene placements with guest-local base identities.
+pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
