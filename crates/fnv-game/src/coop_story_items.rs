@@ -30,6 +30,11 @@
 //!   killer. Three bounty heads kill their owner so and move the quest in the same block
 //!   [observed: FalloutNV.esm, SCPT 0x000F81C1, 0x000F81C3 and 0x000F81C4, read the same way].
 //!
+//! `PlaceAtMe` is told apart in an expression too (`set rNew to SomeREF.PlaceAtMe ...`): it
+//! makes something each time it is asked. The add-ons' snow globes put their statue up so
+//! [observed: SCPT xx00FE81 of DeadMoney.esm, xx00EDF4 of HonestHearts.esm, xx00CDC7 of
+//! OldWorldBlues.esm and xx004686 of LonesomeRoad.esm, read the same way].
+//!
 //! Conditions and the script's own variables run in both. A guest's take runs the world's
 //! half here; the taker's half ran in the guest's own game. When the host's own player later
 //! takes its copy, that run is the taker's half alone. A stage it sets runs its result script
@@ -44,6 +49,14 @@
 //! own variables: the host's player gets its part, the story moves only if the world's
 //! guard is open. While they do not, and in a game no guest took such an item in, the host's
 //! take of a unit not counted runs the script whole.
+//!
+//! A script that takes its own item away (`RemoveMe`, `DropMe`) stops there, and its
+//! variables end with the last unit, so the next one starts afresh: the weapon schematics set
+//! a guard, remove themselves and improve the note with each further copy [observed:
+//! FalloutNV.esm, SCPT 0x000BAFF3 to 0x000BAFF9 and 0x000EFB3D, read the same way]. The world's half leaves
+//! the call out (the unit is the taker's) but does the same to the script
+//! ([`Game::story_item_leaves`]). The last unit is here: the host's player has none of the
+//! item, and the guest's take, if it was one, was of a single unit [design].
 //!
 //! **Once.** [`Game::coop_story_counted`] keeps, by where the item lay (the loose reference,
 //! or the container or body) and the item, how many units of the host's own copy have been
@@ -67,7 +80,13 @@
 //! (JIP's ScriptWait, mods only) does not go on for the world's half after the wait. A script
 //! that uses one function both as a statement and inside an expression gets no answer in the
 //! half that leaves the function out. The credit is by item, not by player or unit: a guest
-//! that leaves with a counted item leaves its credit behind.
+//! that leaves with a counted item leaves its credit behind. The host's take of a counted unit
+//! runs after the story moved, so a condition of the taker's half that asks the story (a quest
+//! variable, a note) sees it moved: a schematic then shows its message for an improvement.
+//! Where both halves run, the taker's comes first, whatever their order in the script. A gain of
+//! the same item by the host's player during the world's half (a stage's script gives it)
+//! writes its variables into that half's. `KillActor` with the player as killer counts as the
+//! host player's kill.
 
 use crate::functions;
 use crate::game::{event, Game, InstKey};
@@ -87,6 +106,10 @@ const STORY_CALLS: [u16; 10] = [0x117C, 0x117D, 0x1039, 0x11A2, 0x11A3, 0x11AD, 
 const SHOW_MAP: u16 = 0x1055;
 /// KillActor: its player argument is the killer (module notes).
 const KILL_ACTOR: u16 = 0x108B;
+/// PlaceAtMe: of a half in an expression too (module notes).
+const PLACE_AT_ME: u16 = 0x1025;
+/// RemoveMe and DropMe: the script's own item leaves its holder; always the taker's.
+const ITEM_LEAVES: [u16; 2] = [0x10A5, 0x10A6];
 
 /// Whether two sets of a script's variables read the same (one never written is 0).
 fn same_vars(a: &BTreeMap<u16, Value>, b: &BTreeMap<u16, Value>) -> bool {
@@ -106,6 +129,12 @@ pub(crate) struct StoryRun {
     /// The functions the block calls as statements; one it only asks in an expression is
     /// a question and answers in both halves.
     pub calls: BTreeSet<u16>,
+    /// The item whose script it is.
+    pub item: FormId,
+    /// The world's half: the units a guest just took (0: the host's player took them).
+    pub units: i32,
+    /// The world's half: the script took its item away ([`Game::story_item_leaves`]).
+    pub left: bool,
 }
 
 impl Game<'_> {
@@ -178,10 +207,11 @@ impl Game<'_> {
             self.set_story_counted(source, item, counted + n);
             (n, 0)
         };
-        let ran = new > 0 && self.run_item_story(item, script, calls);
-        // What guests hold counted now: these, and the marked units that left with them.
-        self.add_story_credit(item, back + if ran { new } else { 0 });
-        Some(ran)
+        let ran = if new > 0 { self.run_item_story(item, script, calls, count) } else { None };
+        // What guests hold counted now: these, but one the script took away again, and the
+        // marked units that left with them.
+        self.add_story_credit(item, back + ran.map_or(0, |left| new - i32::from(left)));
+        Some(ran.is_some())
     }
 
     /// The host: a guest took the player's drop `source` of `item`, which left this world. It
@@ -238,14 +268,14 @@ impl Game<'_> {
         }
         let (script, calls) = self.story_script(item)?;
         let unit = self.data.enabled_script(script)?.shared_key().clone();
-        Some((StoryRun { unit, depth: self.depth + 1, world: false, calls }, world))
+        Some((StoryRun { unit, depth: self.depth + 1, world: false, calls, item, units: 0, left: false }, world))
     }
 
     /// After the taker's half of `item`'s script ([`Game::story_split`]): the world's half,
     /// when `world`. Whether it ran.
     pub(crate) fn end_story_split(&mut self, item: FormId, world: bool) -> bool {
         if world {
-            return self.story_script(item).is_some_and(|(script, calls)| self.run_item_story(item, script, calls));
+            return self.story_script(item).is_some_and(|(script, calls)| self.run_item_story(item, script, calls, 0).is_some());
         }
         if let Some(vars) = self.coop_story_locals.get(&item).cloned() {
             self.keep_story_locals(item, vars);
@@ -297,14 +327,30 @@ impl Game<'_> {
         *n = n.saturating_add(known);
     }
 
-    /// Whether the statement call `opcode` on `on` with `args` belongs to the half that is not
+    /// The running half leaves out `opcode`: where the world's half leaves out the call that
+    /// takes the script's own item away, the script stops as at the call, and its variables end
+    /// with the last unit as [`crate::functions::items::remove_me`] ends them (module notes).
+    pub(crate) fn story_item_leaves(&mut self, opcode: u16) {
+        if !ITEM_LEAVES.contains(&opcode) {
+            return;
+        }
+        let Some(run) = self.coop_story_run.as_mut().filter(|r| r.world) else { return };
+        run.left = true;
+        let (item, others) = (run.item, run.units - 1);
+        if others <= 0 && self.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0) == 0 {
+            self.instances.remove(&InstKey::Item { holder: FormId::PLAYER_REF, item });
+        }
+        self.request_return();
+    }
+
+    /// Whether the call `opcode` on `on` with `args` belongs to the half that is not
     /// being run ([`StoryRun`]), and is left out. `unit` is the running script's key.
     pub(crate) fn story_leaves_out_call(&self, unit: &Arc<str>, opcode: u16, on: Option<Value>, args: &[ArgValue]) -> bool {
-        let Some(run) = self.coop_story_run.as_ref().filter(|r| r.depth == self.depth && r.calls.contains(&opcode) && r.unit == *unit) else { return false };
+        let Some(run) = self.coop_story_run.as_ref().filter(|r| r.depth == self.depth && (r.calls.contains(&opcode) || opcode == PLACE_AT_ME) && r.unit == *unit) else { return false };
         let player = |f: FormId| f == FormId::PLAYER_REF || f == FormId::PLAYER_BASE;
         // A reference only: a plain number can have the same value.
         let about_player = opcode != KILL_ACTOR && args.iter().any(|a| matches!(a, ArgValue::Value(Value::Ref(f)) if player(FormId(*f))));
-        let named = !about_player && on.and_then(Value::as_form).map(FormId).is_some_and(|f| !player(f));
+        let named = !about_player && !ITEM_LEAVES.contains(&opcode) && on.and_then(Value::as_form).map(FormId).is_some_and(|f| !player(f));
         (STORY_CALLS.contains(&opcode) || opcode == SHOW_MAP || named) != run.world
     }
 

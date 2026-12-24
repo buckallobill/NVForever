@@ -10895,20 +10895,21 @@ impl<'a> Game<'a> {
     /// Run the world's half of `item`'s `OnAdd` blocks (`crate::coop_story_items`): as the
     /// host player's item, with the script's own variables as that half has them
     /// ([`Game::story_locals`]), and handing out to the guests what the host's own pickup
-    /// would.
-    pub(crate) fn run_item_story(&mut self, item: FormId, script: FormId, calls: BTreeSet<u16>) -> bool {
+    /// would. `units`: how many a guest just took; 0 when the host's player did. `None`: no
+    /// block ran; else whether the script took its item away ([`Game::story_item_leaves`]).
+    pub(crate) fn run_item_story(&mut self, item: FormId, script: FormId, calls: BTreeSet<u16>, units: i32) -> Option<bool> {
         let data = self.data;
-        let Some(unit) = data.enabled_script(script) else { return false };
+        let unit = data.enabled_script(script)?;
         let player = FormId::PLAYER_REF;
         let key = InstKey::Item { holder: player, item };
         if self.script_blocked(key, script, event::ON_ADD) {
-            return false;
+            return None;
         }
         let opened = self.coop_rewards.on && self.open_coop_script(key, script);
         // The variables of the host player's own item are put back after the run.
         let vars = self.story_locals(item);
         let mine = self.instances.insert(key, Instance { script: Some(script), vars, ..Default::default() });
-        let outer = self.coop_story_run.replace(crate::coop_story_items::StoryRun { unit: unit.shared_key().clone(), depth: self.depth + 1, world: true, calls });
+        let outer = self.coop_story_run.replace(crate::coop_story_items::StoryRun { unit: unit.shared_key().clone(), depth: self.depth + 1, world: true, calls, item, units, left: false });
         let mut ran = false;
         for b in unit.program.blocks.iter().filter(|b| b.event == event::ON_ADD) {
             if !self.block_accepts(unit, key, b, Some(Value::Ref(player.0))) {
@@ -10919,7 +10920,7 @@ impl<'a> Game<'a> {
                 break;
             }
         }
-        self.coop_story_run = outer;
+        let run = std::mem::replace(&mut self.coop_story_run, outer);
         let vars = self.instances.remove(&key).map(|i| i.vars).unwrap_or_default();
         if let Some(mine) = mine {
             self.instances.insert(key, mine);
@@ -10928,7 +10929,7 @@ impl<'a> Game<'a> {
         if opened {
             self.coop_rewards.close_script();
         }
-        ran
+        ran.then(|| run.is_some_and(|r| r.left))
     }
 
     fn item_event_with(
@@ -13107,6 +13108,7 @@ impl Host for Exec<'_, '_> {
     fn call(&mut self, opcode: u16, on: Option<Value>, args: &[ArgValue]) -> Result<Value, String> {
         // The other half of an item's story (`crate::coop_story_items`).
         if self.game.story_leaves_out_call(self.unit.shared_key(), opcode, on, args) {
+            self.game.story_item_leaves(opcode);
             return Ok(Value::ZERO);
         }
         let _profiled = self.profile_opcode(opcode);

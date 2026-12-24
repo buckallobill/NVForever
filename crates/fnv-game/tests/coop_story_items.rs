@@ -5,7 +5,8 @@
 //! A tape files a note and counts a quest variable; a mixed item also brings a thing into the
 //! world, shows a message and gives the player caps, once by a variable of its own; a plain
 //! item only does the last two; a caller item moves a thing to the player and kills a guard in
-//! the player's name.
+//! the player's name; a once item guards itself, counts and removes itself; a globe puts a thing
+//! up, gives caps and removes itself.
 
 use crate::common;
 
@@ -28,6 +29,8 @@ const S_TAPE: u32 = 0x901;
 const S_MIXED: u32 = 0x902;
 const S_PLAIN: u32 = 0x903;
 const S_CALLER: u32 = 0x904;
+const S_ONCE: u32 = 0x905;
+const S_GLOBE: u32 = 0x906;
 const GUARD: u32 = 0x8;
 const TAPE: u32 = 0xA00;
 const MIXED: u32 = 0xA01;
@@ -35,6 +38,8 @@ const PLAIN: u32 = 0xA02;
 const CAP: u32 = 0xA03;
 const BOX: u32 = 0xA04;
 const CALLER: u32 = 0xA05;
+const ONCE: u32 = 0xA06;
+const GLOBE: u32 = 0xA07;
 const R_TAPE_A: u32 = 0xB00;
 const R_TAPE_B: u32 = 0xB01;
 const R_MIXED: u32 = 0xB02;
@@ -44,6 +49,8 @@ const R_BOX: u32 = 0xB05;
 const R_MIXED_B: u32 = 0xB06;
 const R_CALLER: u32 = 0xB07;
 const R_GUARD: u32 = 0xB08;
+const R_ONCE: [u32; 3] = [0xB09, 0xB0A, 0xB0B];
+const R_GLOBE: u32 = 0xB0C;
 
 /// A placed reference's "initially disabled" record flag.
 const INITIALLY_DISABLED: u32 = 0x800;
@@ -86,6 +93,16 @@ fn plugin_bytes() -> Vec<u8> {
             "TestCallerScript",
             "begin OnAdd player\nset TestQuest.nTaken to TestQuest.nTaken + 1\nTestPlainRef.MoveTo player\nTestGuardRef.KillActor player\nend\n",
         ),
+        source_script(
+            S_ONCE,
+            "TestOnceScript",
+            "short addonce\nbegin OnAdd player\nif addonce == 0\nset addonce to 1\nset TestQuest.nTaken to TestQuest.nTaken + 1\nRemoveMe\nset TestQuest.nTaken to TestQuest.nTaken + 100\nendif\nend\n",
+        ),
+        source_script(
+            S_GLOBE,
+            "TestGlobeScript",
+            "ref rMade\nbegin OnAdd player\nset TestQuest.nTaken to 1\nset rMade to TestBoxRef.PlaceAtMe TestBox 1\nrMade.SetPos X 50\nplayer.AddItem TestCap 5\nRemoveMe\nend\n",
+        ),
     ]
     .concat();
     let mut acbs = 0u32.to_le_bytes().to_vec();
@@ -112,7 +129,7 @@ fn plugin_bytes() -> Vec<u8> {
     );
     let message = record(b"MESG", 0, MESSAGE, &[sub(b"EDID", z("TestMessage")), sub(b"DESC", z("...")), sub(b"DNAM", 0u32.to_le_bytes().to_vec()), sub(b"TNAM", 4u32.to_le_bytes().to_vec())]);
     let note = record(b"NOTE", 0, NOTE, &[sub(b"EDID", z("TestNote")), sub(b"FULL", z("Test Note"))]);
-    let miscs = [misc(TAPE, "TestTape", Some(S_TAPE)), misc(MIXED, "TestMixed", Some(S_MIXED)), misc(PLAIN, "TestPlain", Some(S_PLAIN)), misc(CAP, "TestCap", None), misc(CALLER, "TestCaller", Some(S_CALLER))].concat();
+    let miscs = [misc(TAPE, "TestTape", Some(S_TAPE)), misc(MIXED, "TestMixed", Some(S_MIXED)), misc(PLAIN, "TestPlain", Some(S_PLAIN)), misc(CAP, "TestCap", None), misc(CALLER, "TestCaller", Some(S_CALLER)), misc(ONCE, "TestOnce", Some(S_ONCE)), misc(GLOBE, "TestGlobe", Some(S_GLOBE))].concat();
     let held = [TAPE.to_le_bytes(), 1i32.to_le_bytes()].concat();
     let cont = record(b"CONT", 0, BOX, &[sub(b"EDID", z("TestBox")), sub(b"CNTO", held), sub(b"DATA", [vec![0], 0f32.to_le_bytes().to_vec()].concat())]);
     let refs = [
@@ -124,6 +141,10 @@ fn plugin_bytes() -> Vec<u8> {
         placed(0, R_BOX, "TestBoxRef", BOX, 500.0),
         placed(0, R_MIXED_B, "TestMixedBRef", MIXED, 600.0),
         placed(0, R_CALLER, "TestCallerRef", CALLER, 700.0),
+        placed(0, R_ONCE[0], "TestOnceARef", ONCE, 900.0),
+        placed(0, R_ONCE[1], "TestOnceBRef", ONCE, 1000.0),
+        placed(0, R_ONCE[2], "TestOnceCRef", ONCE, 1100.0),
+        placed(0, R_GLOBE, "TestGlobeRef", GLOBE, 1200.0),
         placed_as(b"ACHR", 0, R_GUARD, "TestGuardRef", GUARD, 800.0),
     ]
     .concat();
@@ -388,6 +409,71 @@ fn a_script_that_guards_itself_counts_two_placed_items_once_in_any_order() {
     host_takes(&mut g, R_MIXED);
     assert_eq!((taken(&g), caps(&mut g)), (1.0, 5));
     assert!(g.coop_story_locals.is_empty(), "both read the same again");
+}
+
+/// What the quest counts after three copies of the once item are taken, by a guest where
+/// `guests` says so, with `held` more in the host player's inventory from before.
+fn once_counted(f: &Fixture, guests: [bool; 3], held: i32) -> f64 {
+    let mut g = game(f);
+    if held > 0 {
+        g.world.add_item(FormId::PLAYER_REF, FormId(ONCE), held).unwrap();
+    }
+    for (r, guest) in R_ONCE.into_iter().zip(guests) {
+        if guest {
+            guest_takes(&mut g, r, ONCE);
+        } else {
+            host_takes(&mut g, r);
+        }
+    }
+    assert!(held > 0 || g.coop_story_credit.is_empty(), "no guest holds one that removed itself");
+    taken(&g)
+}
+
+#[test]
+fn a_script_that_guards_and_removes_itself_counts_each_copy_as_in_single_player() {
+    let f = fixture();
+    let alone = once_counted(&f, [false; 3], 0);
+    assert_eq!(alone, 3.0, "each copy starts afresh, and nothing after the removal runs");
+    for mix in 1..8u8 {
+        let guests = [mix & 1 != 0, mix & 2 != 0, mix & 4 != 0];
+        assert_eq!(once_counted(&f, guests, 0), alone, "guests took {guests:?}");
+    }
+}
+
+#[test]
+fn a_guard_stays_set_while_the_host_still_has_one_of_the_item() {
+    let f = fixture();
+    let alone = once_counted(&f, [false; 3], 1);
+    assert_eq!(alone, 1.0, "the copy left keeps the variables");
+    for guests in [[true, false, false], [true, true, false], [false, true, true]] {
+        assert_eq!(once_counted(&f, guests, 1), alone, "guests took {guests:?}");
+    }
+}
+
+#[test]
+fn the_hosts_own_copy_of_a_counted_item_removes_itself_and_counts_nothing() {
+    let f = fixture();
+    let mut g = game(&f);
+    guest_takes(&mut g, R_ONCE[0], ONCE);
+    host_takes(&mut g, R_ONCE[0]);
+    assert_eq!(taken(&g), 1.0);
+    assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(ONCE)).unwrap(), 0);
+    // The next copy is new to both.
+    host_takes(&mut g, R_ONCE[1]);
+    assert_eq!(taken(&g), 2.0);
+}
+
+#[test]
+fn a_thing_the_script_puts_up_is_put_up_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    let made = |g: &Game| g.world.created().filter(|(_, s)| s.base == FormId(BOX)).map(|(_, s)| s.pos[0]).collect::<Vec<_>>();
+    assert_eq!(guest_takes(&mut g, R_GLOBE, GLOBE), Some(true));
+    assert_eq!(made(&g), vec![50.0], "made and moved to its place");
+    assert_eq!(caps(&mut g), 0);
+    host_takes(&mut g, R_GLOBE);
+    assert_eq!(made(&g), vec![50.0], "not a second one");
+    assert_eq!(caps(&mut g), 5, "the caps are the host's too");
 }
 
 #[test]

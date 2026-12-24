@@ -274,7 +274,9 @@ moves too, once for each item of the host's world, whoever takes it (issue #6105
   is the second part's too, except `KillActor`, where the player is only the killer.
 - **A script that guards itself.** Some scripts note in a variable of their own that they ran. The host
   keeps that variable for the world's part, starting from its own player's, so two placed copies count
-  once whoever takes them, as they do for one player. The host's player still gets its own part.
+  once whoever takes them, as they do for one player. The host's player still gets its own part. A script that also
+  removes its own item (the weapon schematics) starts afresh with the next copy, as for one player,
+  so each further copy improves the note whoever takes it.
 - **Once.** The host keeps how many of its own copy of the item were counted for guests, by where the
   item lay. A second guest's copy, a guest that comes back and takes its copy again, and a copy the
   host took first count nothing. The count is in the host's save (`coop-save.md` §5).
@@ -297,7 +299,10 @@ moves too, once for each item of the host's world, whoever takes it (issue #6105
   its `OnAdd` block (mods only) does not go on after the wait. A script that uses one function both as
   a statement and inside an expression gets no answer in the part that leaves it out. If shared loot is
   switched on while a guest's take is on its way, the guest keeps the item and a take from a container
-  is not counted.
+  is not counted. When the host takes a copy that was counted already, its part of the script sees the
+  story as moved, so a message can be the one for a further copy. If the world's part gives the host's
+  player the same item again, the two runs share the script's variables. A `KillActor` in the script
+  counts as the host player's kill.
 - **A save that is already stuck** is not repaired: the host's game cannot know what a guest took
   before. For the Hidden Valley patrols the host can enter `SetStage VMS55 30` in the console.
 
