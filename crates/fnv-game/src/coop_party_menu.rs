@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 
 /// `GetButtonPressed`'s opcode (`crate::functions`): an object whose script calls it reads
 /// the player's button.
-const GET_BUTTON_PRESSED: u16 = 0x101F;
+pub(crate) const GET_BUTTON_PRESSED: u16 = 0x101F;
 /// The owner a box the host sent carries on the guest's game: no local script reads its
 /// button ([`MessageBox::owner`]); [`Game::party_menu_tick`] sends it to the host.
 pub const HOST_BOX: &str = "party:host";
