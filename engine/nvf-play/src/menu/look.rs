@@ -106,6 +106,8 @@ const ITEM_ARROW_X: f32 = LEFT_X + 474.0;
 const ITEM_ARROW_Y: f32 = 170.0;
 /// The note under the container menu, centred, 800 down the screen and half its box.
 const NOTE_Y: f32 = 720.0;
+/// Its letters' middle.
+const NOTE_MIDDLE: f32 = 770.0;
 /// Every line is 2 thick [documented: menus\globals.xml, on a PC].
 const THICK: f32 = 2.0;
 /// The highlight box: a line at brightness 200 and a fill of 40 at half brightness.
@@ -532,6 +534,16 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>,
                 p.spawn((behind, BackgroundColor(shade)));
             }
         }
+        // A container rule's refusal is an answer, so it is to be read on bright ground too
+        // [design]: more of the same dark behind it, under the window's lines.
+        if let Some(refusal) = m.refusal.as_deref().filter(|r| note == Some(*r) && !r.is_empty()) {
+            let width = crate::pad::hint_width(&c.kit.body, refusal, c.glyphs) * c.kit.text_size;
+            let behind = refusal_backing(width, sharp);
+            let shade = Color::srgba(0.0, 0.0, 0.0, SHADE);
+            if sharp || c.image(p, "interface\\shared\\background\\solid_black.dds", behind.clone(), shade).is_none() {
+                p.spawn((behind, BackgroundColor(shade)));
+            }
+        }
         for side in [Side::Player, Side::Container] {
             half(p, &mut c, m, side);
         }
@@ -576,6 +588,13 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &MenuModel, note: Option<&str>,
             c.text(p, false, n, MAIN.x / 2.0, NOTE_Y + (31.0 + 20.0) / 2.0 + 20.0, Align::Centre, bright);
         }
     });
+}
+
+/// What is dark behind a refusal `width` wide: the picture's edges are soft, so it reaches further
+/// out than Sharp's box, which starts at the bottom bracket's line.
+fn refusal_backing(width: f32, sharp: bool) -> Node {
+    let (x, y) = if sharp { (20.0, NOTE_MIDDLE - BRACKET_Y) } else { (60.0, 50.0) };
+    at(MAIN.x / 2.0 - width / 2.0 - x, NOTE_MIDDLE - y, width + 2.0 * x, 2.0 * y)
 }
 
 /// [design: barter-menu.md section 9] Keep the model's own refusal note over the tiled
@@ -1254,6 +1273,34 @@ pub(super) fn spawn_quantity_reusing(root:&mut ChildSpawnerCommands,q:&Quantity,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// The window as the player gets it by default, drawn by [`spawn`] and not from the game's file.
+    #[test]
+    fn a_refusal_has_dark_behind_it_and_no_other_line_has() {
+        let dark = |status: Option<&str>, refusal: Option<&str>| {
+            let mut m = MenuModel::empty(Mode::Container(fnv_sim::FormId(1)), "Horse Gear".into());
+            (m.status, m.refusal) = (status.map(str::to_owned), refusal.map(str::to_owned));
+            let note = super::super::note(&m);
+            assert_eq!(note.as_deref(), refusal.or(status), "the line is shown");
+            let mut world = World::new();
+            world.init_resource::<Assets<Image>>();
+            let width = world
+                .run_system_once(move |mut commands: Commands, mut images: ResMut<Assets<Image>>| {
+                    let mut kit = Kit::load(None, &mut images, false);
+                    let glyphs = crate::pad::PadGlyphs::default();
+                    commands.spawn(Node::default()).with_children(|root| spawn(root, &m, note.as_deref(), None, &mut kit, None, &mut images, false, &glyphs));
+                    note.as_deref().map_or(0.0, |n| crate::pad::hint_width(&kit.body, n, &glyphs))
+                })
+                .expect("system");
+            let place = refusal_backing(width, vector_menu::on());
+            let mut boxes = world.query::<(&Node, &BackgroundColor)>();
+            boxes.iter(&world).filter(|(node, color)| **node == place && color.0 == Color::srgba(0.0, 0.0, 0.0, SHADE)).count()
+        };
+        assert_eq!(dark(None, Some("You can't put that on a horse.")), 1);
+        assert_eq!(dark(Some("Cannot do that."), None), 0);
+        assert_eq!(dark(None, None), 0);
+    }
 
     #[test]
     fn headings_and_the_caps_figure() {
