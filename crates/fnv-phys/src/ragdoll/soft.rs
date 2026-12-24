@@ -53,8 +53,9 @@ const DAMPED_BRAKE: f32 = 5.0e3;
 /// What hangs on a joint has at least the inertia of its mass this far from the axis, metres.
 const LEAST_ARM: f32 = 0.04;
 
-/// A body slower than this is not thrown, game units a second, and is not scattered again within this time, seconds.
-const SCATTER_FROM: f32 = 150.0;
+/// A body slower than this is only shoved over, not thrown, game units a second, and is not scattered again within this
+/// time, seconds. Turned over by a shove (PushActorAway's force 5: 212), people came down hunched on their knees and face.
+const SCATTER_FROM: f32 = 300.0;
 const SCATTER_AGAIN: f64 = 0.4;
 /// The turning over of a body blown off its feet, a share of its speed over its height, and the most of it, rad/s.
 const LAG: f32 = 0.35;
