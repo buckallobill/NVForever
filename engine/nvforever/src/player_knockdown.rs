@@ -148,7 +148,8 @@ struct Leave {
 }
 
 /// `share` of the way from `from` to `to`, going round the player's `eye` rather than through the body, and ending
-/// behind it: position and view turn the same way about.
+/// behind it: position and view turn the same way about. Between two places at the eye itself there is nothing to go
+/// round: straight over then, and the view the short way.
 fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transform {
     let wrap = |a: f32| a.sin().atan2(a.cos());
     let (a, b) = (from.translation - eye, to.translation - eye);
@@ -158,10 +159,15 @@ fn leave_view(eye: Vec3, from: Transform, to: Transform, share: f32) -> Transfor
         v.x.atan2(v.z)
     };
     let start = angle(a, back);
-    let turn = wrap(angle(b, back) - start);
+    let at_eye = a.xz().length().max(b.xz().length()) < LEAVE_NEAR;
+    let turn = if at_eye { 0.0 } else { wrap(angle(b, back) - start) };
     let at = start + turn * share;
     let reach = a.xz().length() * (1.0 - share) + b.xz().length() * share;
-    let translation = eye + Vec3::new(at.sin() * reach, a.y * (1.0 - share) + b.y * share, at.cos() * reach);
+    let translation = if at_eye {
+        from.translation.lerp(to.translation, share)
+    } else {
+        eye + Vec3::new(at.sin() * reach, a.y * (1.0 - share) + b.y * share, at.cos() * reach)
+    };
     let (yaw, pitch, roll) = from.rotation.to_euler(EulerRot::YXZ);
     let (to_yaw, to_pitch, to_roll) = to.rotation.to_euler(EulerRot::YXZ);
     // The view's turn that goes the same way round as the camera does.
@@ -1303,6 +1309,24 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)
+    }
+
+    #[test]
+    fn a_view_already_at_the_eye_is_given_back_without_a_spin() {
+        let eye = Vec3::new(10.0, 120.0, -30.0);
+        let ahead = |yaw: f32, by: f32| {
+            let rotation = Quat::from_rotation_y(yaw);
+            Transform { translation: eye + rotation * Vec3::NEG_Z * by, rotation, scale: Vec3::ONE }
+        };
+        let (from, to) = (ahead(0.2, 6.0), ahead(0.3, 0.0));
+        let mut last = from.rotation;
+        for i in 1..=20 {
+            let now = leave_view(eye, from, to, i as f32 / 20.0);
+            assert!(last.angle_between(now.rotation) < 0.02, "step {i}: {}", last.angle_between(now.rotation));
+            assert!(now.translation.distance(eye) <= 6.01);
+            last = now.rotation;
+        }
+        assert!(last.angle_between(to.rotation) < 0.001);
     }
 
     #[test]
