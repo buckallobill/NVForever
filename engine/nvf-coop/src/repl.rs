@@ -1351,6 +1351,27 @@ pub fn pose_hz(distance: f32, in_view: bool) -> f32 {
     }
 }
 
+/// The top rate (Hz) an actor's pose goes at ([`pose_hz`]'s nearest, in-view tier), and
+/// what an actor in a fight or close to the guest gets at any angle (#6393).
+pub const FIGHT_HZ: f32 = 20.0;
+/// How far out a fighting actor (aiming, or just attacked) is sent at [`FIGHT_HZ`]: 60 m
+/// at 70 units a metre [design].
+pub const FIGHT_REACH: f32 = 60.0 * 70.0;
+/// How close an actor is sent at [`FIGHT_HZ`] whatever it does or the way the guest
+/// looks: 10 m [design].
+pub const CLOSE_REACH: f32 = 10.0 * 70.0;
+
+/// [`pose_hz`] for an actor that may be in a fight (`fighting`: it aims or has just
+/// attacked). Its attacks land on a guest at once, so it is drawn about as far behind as
+/// they are, which needs its newest poses: [`FIGHT_HZ`] out to [`FIGHT_REACH`], and for
+/// any actor within [`CLOSE_REACH`] [design].
+pub fn pose_hz_for(distance: f32, in_view: bool, fighting: bool) -> f32 {
+    if distance <= CLOSE_REACH || (fighting && distance <= FIGHT_REACH) {
+        return FIGHT_HZ;
+    }
+    pose_hz(distance, in_view)
+}
+
 /// Whether `at` is in front of a player at `eye` looking along `yaw` (compass radians),
 /// within a generous 120 degree cone [design].
 pub fn in_view(eye: [f32; 3], yaw: f32, at: [f32; 3]) -> bool {
@@ -1929,6 +1950,24 @@ mod tests {
         assert!(nan.feet.iter().chain([&nan.heading, &nan.pitch]).all(|v| v.is_finite()));
         // The packet budget holds.
         const _: () = assert!(ACTORS_PER_PACKET * ACTOR_BYTES + 16 <= 1200);
+    }
+
+    /// A fighting actor is sent at the top rate out to 60 m, any actor within 10 m too,
+    /// behind the guest as well; the rest keep their rates (#6393).
+    #[test]
+    fn fighting_and_close_actors_go_at_the_top_rate() {
+        let m = 70.0;
+        // 30 m, behind the guest: 10 Hz, but 20 Hz once it fights.
+        assert_eq!(pose_hz_for(30.0 * m, false, false), 3.0);
+        assert_eq!(pose_hz_for(30.0 * m, false, true), FIGHT_HZ);
+        assert_eq!(pose_hz_for(50.0 * m, true, true), FIGHT_HZ);
+        // Past 60 m a fight changes nothing.
+        assert_eq!(pose_hz_for(61.0 * m, true, true), pose_hz(61.0 * m, true));
+        // Within 10 m, behind the guest and not fighting: still the top rate.
+        assert_eq!(pose_hz_for(9.0 * m, false, false), FIGHT_HZ);
+        assert_eq!(pose_hz_for(15.0 * m, false, false), 10.0);
+        // As before for a quiet actor in view.
+        assert_eq!(pose_hz_for(500.0, true, false), pose_hz(500.0, true));
     }
 
     #[test]
