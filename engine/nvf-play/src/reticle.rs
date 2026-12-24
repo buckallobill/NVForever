@@ -866,12 +866,16 @@ fn draw(
         Query<(&Drawn, &mut Visibility, &mut Node, &mut BackgroundColor, &mut Outline, Option<&Children>), (Without<Root>, Without<Cross>, Without<look::Ring>)>,
         look::Rings,
     ),
-    (texts, (roots, mut rebuild, mut seen), glance, arm, arm_seat, script): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild, Local<u32>), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::armwrestle::ArmScreen>>, Option<Res<crate::armwrestle_coop::ArmSeat>>, Option<Res<crate::script::ScriptState>>),
+    (texts, (roots, mut rebuild, mut seen), glance, arm, arm_seat, script, (held_by_mods, mod_queries)): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild, Local<u32>), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::armwrestle::ArmScreen>>, Option<Res<crate::armwrestle_coop::ArmSeat>>, Option<Res<crate::script::ScriptState>>, (Option<Res<crate::codemod_p2b::ControlConsumeState>>, Option<Res<crate::codemod_p2b::Phase2bBridge>>)),
 ) {
     // Record only what this drawing pass shows, including early hidden returns
     // [design: #2528, test_aid/activation_sweep.rs].
     if let Some(s) = sweep.as_deref_mut() {
         s.drawn = None;
+    }
+    // What a code mod is told (`hud_overlay.crosshair`): none, until this pass draws one.
+    if let Some(b) = &mod_queries {
+        b.set_crosshair_visible(false);
     }
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -1046,6 +1050,13 @@ fn draw(
     // The player's tweaks: no crosshair in first or in third person (the prompt stays)
     // [design: docs/design/tweaks.md].
     let view_hidden = reticle_hidden || tweaks.as_ref().is_some_and(|t| if third { t.hide_crosshair_third } else { t.hide_crosshair_first });
+    // Before what a mod itself keeps off, so it can put its own mark where the crosshair was.
+    if let Some(b) = &mod_queries {
+        let off_by_key = tweaks.as_ref().is_some_and(|t| t.crosshair_hidden);
+        b.set_crosshair_visible(!off_by_key && !view_hidden && !locks.movement && (aimed || plain != look::Shown::Hidden));
+    }
+    // A code mod keeps the crosshair off this frame; the prompt stays.
+    let view_hidden = view_hidden || held_by_mods.is_some_and(|m| m.holds_crosshair_off());
     for (d, mut v, mut node, mut fill, mut edge, children) in &mut bars {
         let on = look::apply(d.0, plain, &look, *spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
         v.set_if_neq(show(!view_hidden && !locks.movement && !aimed && on));

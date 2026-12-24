@@ -93,7 +93,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
-    item_looks, surface,
+    item_looks, surface, crosshair,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1318,6 +1318,13 @@ impl coop_players::Host for Data {
     fn friendly_fire_on(&mut self) -> Result<bool, types::Error> {
         self.v04_api("coop-players")?;
         Ok(self.phase4b_host()?.friendly_fire())
+    }
+}
+
+impl crosshair::Host for Data {
+    fn visible(&mut self) -> Result<bool, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
     }
 }
 

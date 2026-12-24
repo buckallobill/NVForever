@@ -392,6 +392,16 @@ impl Cycle {
         matches!(self.phase, Phase::Jammed { .. })
     }
 
+    /// A shot held back from outside the cycle: what was winding up does not leave and no
+    /// queued pull waits. Cooldowns and reloads run on. Call it before [`Self::step`] with
+    /// `trigger: false` while the hold lasts: a trigger still pulled after it is a fresh pull.
+    pub fn hold_back(&mut self) {
+        if matches!(self.phase, Phase::SpinUp { .. } | Phase::WindUp { .. }) {
+            self.phase = Phase::Ready;
+        }
+        self.queued = None;
+    }
+
     pub fn step(&mut self, t: &CombatTuning, i: Input) -> Vec<Event> {
         let mut out = Vec::new();
         let fresh = i.trigger && !self.held;

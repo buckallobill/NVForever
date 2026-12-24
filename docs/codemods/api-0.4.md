@@ -29,6 +29,7 @@ checks.
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
@@ -123,6 +124,28 @@ in one go that loses. Tab or the pad's B gives up. The player's movement, view
 and attack are held while it runs. It runs on the calling machine only, one at a
 time; poll `balance_state()` for `countdown`, `running`, `won` or `lost`, and
 call `balance_stop()` when done. See `examples/codemods/balance-ring`.
+
+## Holding the shot and the crosshair (`input.bind`, `crosshair`)
+
+For a mod whose player cannot always line a shot up: firing over the back of a mount or out of a
+vehicle's window, a two-handed act, a scripted moment. Both holds are names of
+`consume-control`, like `stance` and `ride`, so they last one frame and a mod that stops,
+reloads or fails lets go at once. Call them each frame.
+
+- `consume-control("gunfire")`, in Luau `input.hold_fire()`: no shot or throw starts, so no
+  ammo, sound or recoil, also for automatic weapons; what was winding up stays in. The
+  trigger itself stands: a button still held fires once the mod lets go (a semi-automatic
+  weapon its one shot). Melee and VATS mode's shots are not held. `consume-control("attack")`
+  is the other choice: it takes the pull away, and the player has to press again.
+- `consume-control("crosshair")`, in Luau `hud_overlay.hide_crosshair()`: the crosshair is off
+  for that frame and the prompt under it stays, so a mod can draw a mark of its own there
+  with `hud-overlay`.
+- `crosshair.visible()`, in Luau `hud_overlay.crosshair().visible` (`ui.overlay`): whether the
+  engine's crosshair shows, as last drawn. False in menus, down true iron sights or a scope,
+  and when the player has it off; a mod's own hold does not count. Draw a mark in the
+  crosshair's place only while it is true.
+
+See `examples/codemods/hold-fire`.
 
 ## Other players (`coop-players`, `net.sync`)
 

@@ -4897,7 +4897,7 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, consumed): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::codemod_p2b::ControlConsumeState>>),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -5118,7 +5118,15 @@ pub(crate) fn fire(
     // The player's tweak: no reload until the magazine is empty [design: docs/design/tweaks.md].
     let empty_only = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.reload_only_when_empty);
     let reload = (reload && !(empty_only && cycle.magazine > 0)) || vats_reload;
-    if c.self_ammo && control.trigger {
+    // A code mod holds the shot (`gunfire`): the cycle sees the trigger let go and what was
+    // winding up stays in; the trigger itself stands, so it fires on once the mod lets go.
+    // Not VATS mode's shots, nor a reload under way (a pull that came back would stop it).
+    let held_back = consumed.is_some_and(|m| m.holds_gunfire()) && c.vats_throw.is_none() && vats_shot.is_none() && !cycle.reloading();
+    if held_back {
+        cycle.hold_back();
+    }
+    let trigger = control.trigger && !held_back;
+    if c.self_ammo && trigger {
         if !c.grenade_held {
             (c.grenade_hold, c.grenade_held) = (0.0, true);
         }
@@ -5132,7 +5140,7 @@ pub(crate) fn fire(
     // The player's Hold and Release Throwables tweak: a throw wound up to its release waits
     // there while the trigger is held, and leaves when it is let go [design:
     // docs/design/tweaks.md]. Not VATS mode's throws.
-    let hold_throw = c.self_ammo && control.trigger && c.vats_throw.is_none() && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.hold_release_throws);
+    let hold_throw = c.self_ammo && trigger && c.vats_throw.is_none() && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.hold_release_throws);
     let held_left = match cycle.phase {
         fnv_combat::attack::Phase::WindUp { left } if hold_throw && left <= own_dt => Some(left),
         _ => None,
@@ -5154,7 +5162,7 @@ pub(crate) fn fire(
         vats_dismember = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
-    let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
+    let events = cycle.step(&c.tuning, Input { trigger: trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
     // VATS mode's throw that wound up leaves now, at its point; one that no longer winds
     // up (the weapon went) is forgotten. Either way the mode goes on.
     let fired_now = events.iter().any(|e| matches!(e, Event::Fired { .. }));
@@ -5356,7 +5364,7 @@ pub(crate) fn fire(
                 // wind-up (`throw_hold_share`); not VATS mode's throws, which aim at a
                 // mark at the full speed.
                 let hold = (c.self_ammo && vats_shot.is_none() && is_grenade(&c.forms, id))
-                    .then(|| throw_hold_share(c.grenade_hold, cycle.timing.fire_delay, control.trigger));
+                    .then(|| throw_hold_share(c.grenade_hold, cycle.timing.fire_delay, trigger));
                 let leaving = if let Some(point) = vats_shot.filter(|_| c.self_ammo) {
                     // VATS mode's throw: from the eye on the low arc that lands on the mark
                     // (vats-mode.md §16.3), at 45° when it is out of reach; at the speed the
