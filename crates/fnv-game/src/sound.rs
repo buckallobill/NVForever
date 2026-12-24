@@ -52,6 +52,11 @@ pub enum CoopEffect {
     Anim { on: FormId, group: u16, flag: i32 },
     /// A script reset a reference's animation state (`Reset3DState`).
     AnimReset(FormId),
+    /// A script played an effect shader on an actor in a critical stage (the disintegration
+    /// and goo shaders, `PlayMagicShaderVisuals`): `millis` 0 plays until stopped.
+    Shader { on: FormId, shader: FormId, millis: u32 },
+    /// The script stopped it (`StopMagicShaderVisuals`).
+    ShaderStop { on: FormId, shader: FormId },
 }
 
 impl Game<'_> {

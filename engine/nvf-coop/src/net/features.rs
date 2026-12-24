@@ -17,6 +17,10 @@ pub(super) const CHAT: u32 = 8124;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// A body's critical stage, its pile's source and its shaders (#6000: `repl::Value::Critical`,
+/// `Value::Pile`, `repl::Effect::Shader`, `ShaderStop`). A guest without it is never sent
+/// one: the body stays beside its pile there, as before.
+pub(super) const ASH_PILES: u32 = 6000;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -28,6 +32,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
+        ASH_PILES => Some("Ash and Goo Piles"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),

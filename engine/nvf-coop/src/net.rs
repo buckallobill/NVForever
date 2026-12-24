@@ -131,6 +131,8 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
+/// Negotiated optional ash and goo pile records (`engine/nvf-coop/features/ash-piles.wire`).
+pub const ASH_PILES_FEATURE: u32 = features::ASH_PILES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

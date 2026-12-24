@@ -116,3 +116,22 @@ FalloutNV.esm, read with `fnvtool esm decode`]:
 - The piles' looping sound (SNAM) on created activators.
 - The holes of the effect shaders (PR #540).
 - Critical effects on the player (§1).
+
+## 5. Co-op (#6000)
+
+[design] The host's world runs the death scripts; the guests are told what came of them,
+over the optional feature `ash-piles` (6000, revision 1). A game that does not know the
+records below would drop the whole item they are in, so the host sends them only to a
+guest that agreed on the feature. Any other guest plays on as before: the body stays
+beside its pile. The host resolves a guest's critical hit from its own weapon records and
+kill result (§1; `engine/nvf-play/src/combat.rs`, `remote_hits` and `apply_hit`).
+
+- Send the body's stage (§2) as component 14, including a return to zero. A guest
+  hides or restores the body at the same stage boundaries as a local script.
+- Send the pile's source (§3) as component 15. Use the host's reference numbers
+  for both ends, creating a missing dynamic body for a late join. Wait for both
+  references before linking them. Searching the pile opens the source body
+  through the usual loot path. Guests never run a second death effect to make it.
+- Relay shader play and stop on actors in a critical stage as effects 19 and 20.
+  Play carries milliseconds (zero means until stopped). These are live events.
+  Joining after the dissolve restores the final state without replaying it.

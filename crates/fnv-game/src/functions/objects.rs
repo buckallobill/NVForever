@@ -548,12 +548,7 @@ pub fn critical_stage_culls(stage: u16) -> bool {
 pub fn set_critical_stage(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let stage = a.code(0)?;
-    let e = g.extra.entry(r).or_default();
-    let was = critical_stage_culls(e.critical_stage);
-    e.critical_stage = stage;
-    if was != critical_stage_culls(stage) {
-        g.script_looks.critical_changed.push(r);
-    }
+    g.change_critical_stage(r, stage);
     none()
 }
 

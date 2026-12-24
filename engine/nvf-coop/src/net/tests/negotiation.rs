@@ -157,6 +157,25 @@ fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     assert!(!unpatched.supports_peer(0, CHAT_FEATURE));
 }
 
+/// An older guest joins and plays without the ash pile records; the host knows which of its
+/// guests can read them (#6000).
+#[test]
+fn ash_piles_are_agreed_on_with_each_guest_alone() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(ASH_PILES_FEATURE);
+    let now = Instant::now();
+    for s in [&mut new, &mut old, &mut host] {
+        s.tick(now);
+    }
+    new.tick(now);
+    old.tick(now);
+    let (new_id, old_id) = (new.id().unwrap(), old.id().expect("an older guest is let in"));
+    assert!(host.supports_peer(new_id, ASH_PILES_FEATURE) && new.supports_peer(0, ASH_PILES_FEATURE));
+    assert!(!host.supports_peer(old_id, ASH_PILES_FEATURE) && !old.supports_peer(0, ASH_PILES_FEATURE));
+}
+
 #[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {
