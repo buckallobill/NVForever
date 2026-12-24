@@ -75,11 +75,12 @@ Under the pause menu, and in photo mode outside co-op, a mod is held where it is
   meanwhile wait and come first, in order.
 - What the mod drew stays: poses, rigs, IK, particles, lights, props. Its sounds stand still
   and go on. A vehicle in the air hangs there and flies on.
-- A button still down goes on being pressed. One let go of meanwhile is up afterwards, with
-  neither `input.just_released` nor an `"input-action"` event, so nothing stays stuck and nothing
-  fires by itself. For something a release sets off (a throw, a shot), act on `just_released`;
-  if the button is up without it, put the action away. A press that began meanwhile, such as the
-  one that closed photo mode, counts only once the button was up again.
+- A button still down goes on being pressed. One let go of meanwhile is up afterwards: an
+  `"input-action"` event with `pressed = false` says so, so what the button held can end, but
+  `input.just_released` stays false, as nobody let go in play. For something letting go sets off
+  (a throw, a shot), act on `just_released`; if the button is up without it, put the action away.
+  A press that began meanwhile, such as the one that closed photo mode, counts only once the
+  button was up again.
 - In photo mode the photo camera has the view. Camera layers, FOV, roll and hidden bodies have no
   say until it closes, and are then back as they were. Do not clear them for it.
 

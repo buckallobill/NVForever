@@ -307,8 +307,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
     menu/focus loss or owner retirement. The pause menu and photo mode (outside co-op) hold the
     actions instead (`DynamicInputRegistry::hold`): no edge while held, and after it a button let
-    go of meanwhile is up without one [design: a queued release threw a swinging lasso as photo
-    mode opened; a button kept down until pressed again would leave a throttle on].
+    go of meanwhile is up with a `Released` event but no `just-released` [design: a queued
+    release threw a swinging lasso as photo mode opened; a mod that keeps a button by its events
+    would stay stuck without one].
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
     before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. Consuming `vats` every
     frame keeps V.A.T.S. shut by any key, pad button or touch button, and closes its target

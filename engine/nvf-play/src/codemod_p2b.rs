@@ -467,13 +467,15 @@ impl DynamicInputRegistry {
         let mut pending_events = Vec::new();
         for (key, action) in &mut self.actions {
             let down = active && sample_bind(action.active_bind);
-            // Back from a hold: a button still down goes on, one let go of meanwhile is up with
-            // no release told, and one that went down meanwhile (the press that closed the
-            // menu) is no press.
+            // Back from a hold: a button still down goes on. One let go of meanwhile is up: the
+            // event says so, for a mod that keeps the button by its events, and `just_released`
+            // does not, as nobody let go in play. One that went down meanwhile (the press that
+            // closed the menu) is no press.
             action.waits_up = down && (action.waits_up || back && !action.pressed);
             let now_pressed = down && !action.waits_up;
             action.just_pressed = now_pressed && !action.pressed;
-            action.just_released = !now_pressed && action.pressed && !back;
+            let up = !now_pressed && action.pressed;
+            action.just_released = up && !back;
             action.pressed = now_pressed;
             if action.just_pressed {
                 pending_events.push(DynamicInputEvent {
@@ -482,7 +484,7 @@ impl DynamicInputRegistry {
                     namespaced_id: key.clone(),
                     edge: InputEdge::Pressed,
                 });
-            } else if action.just_released {
+            } else if up {
                 pending_events.push(DynamicInputEvent {
                     owner: action.owner.clone(),
                     name: action.name.clone(),
@@ -4873,7 +4875,7 @@ mod tests {
     }
 
     #[test]
-    fn a_button_over_a_hold_goes_on_or_is_let_go_of_without_a_release() {
+    fn a_button_over_a_hold_goes_on_or_is_up_without_being_let_go_of_in_play() {
         let vanilla = Bindings::game_defaults();
         let mut reg = DynamicInputRegistry::new();
         for (name, key) in [("swing", KeyCode::KeyG), ("jump", KeyCode::KeyH), ("menu", KeyCode::KeyJ)] {
@@ -4899,11 +4901,12 @@ mod tests {
 
         // Back: G was let go of meanwhile, H is still down, J (it closed the menu) went down.
         frame(&mut reg, true, &[KeyCode::KeyH, KeyCode::KeyJ]);
-        assert_eq!(state(&reg, "swing"), (false, false, false), "up, and no release to act on");
+        assert_eq!(state(&reg, "swing"), (false, false, false), "up, and nobody let go in play");
         assert_eq!(state(&reg, "jump"), (true, false, false), "goes on");
         assert_eq!(state(&reg, "menu"), (false, false, false), "no press");
         assert_eq!(reg.axis(InputAxis::MoveY), 1.0);
-        assert!(reg.peek_events().is_empty());
+        let told: Vec<_> = reg.peek_events().iter().map(|e| (e.name.as_str(), e.edge)).collect();
+        assert_eq!(told, [("swing", InputEdge::Released)], "a mod that keeps it by its events hears it is up");
 
         frame(&mut reg, true, &[KeyCode::KeyJ]);
         assert_eq!(state(&reg, "jump"), (false, false, true), "a release in play is one");
