@@ -402,6 +402,23 @@ fn code_mod_stop_idle_ends_the_actors_idle() {
     assert_eq!(g.gaps.idle_stops, [actor]);
 }
 
+/// A code mod's IsAiming answers for this machine's own player, named or not; another actor is
+/// an error, not a "no".
+#[test]
+fn code_mod_is_aiming_answers_for_the_player() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    g.jip2.told.aiming = true;
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    ctx.on = None;
+    assert_eq!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    ctx.on = Some(FormId(0x7A01));
+    assert!(matches!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Err(_))));
+}
+
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
 /// and on a co-op guest (whose DisablePlayerControls does nothing).
 #[test]

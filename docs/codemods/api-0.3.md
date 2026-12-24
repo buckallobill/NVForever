@@ -266,6 +266,10 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   good; `{ 0 }` is `HolsterWeapon`. Read the outcome with `IsWeaponOut` once the draw has
   played. It needs `script.functions` and `game.write`, and raises a Luau error when refused
   or on a build without it: wrap it in `pcall`.
+- **Is the player aiming (`IsAiming`, Luau, through `script.call`):**
+  `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
+  gun out, whether aiming is set to hold or to toggle. It answers for the player only;
+  another actor is an error. On a co-op guest it answers for the guest.
 - **End an idle (`StopIdle`, Luau, through `script.call`):**
   `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
   package's or a script's) at the next frame. The game may start another right after: an
