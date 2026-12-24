@@ -2901,6 +2901,11 @@ const STUNT_HOLD: f32 = 0.3;
 const STUNT_LEAN: f32 = 0.75;
 /// [design] A pull back while steering is no wheelie: the bike leans less than this.
 const STUNT_STEER_LEAN: f32 = 12.0_f32.to_radians();
+/// [design] Above ~55 km/h the front comes up only on clear intent: the stick nearly all the way
+/// back and kept there.
+const STUNT_FAST_SPEED: f32 = 1100.0;
+const STUNT_FAST_LEAN: f32 = 0.9;
+const STUNT_FAST_HOLD: f32 = 0.7;
 /// Past this the held wheelie comes up slower, around the balance point.
 const WHEELIE_SLOW_ABOVE: f32 = 40.0_f32.to_radians();
 /// With the stick part way back a wheelie drifts this fast away from the balance point, radians a second.
@@ -3926,7 +3931,12 @@ impl Suspension {
         let handling = self.handling;
         let stunt = handling.lift > 0.0;
         let upright = input.lean.abs() < STUNT_STEER_LEAN;
-        let pulled = stunt && upright && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -STUNT_LEAN;
+        let (stunt_lean, stunt_hold) = if input.speed > STUNT_FAST_SPEED {
+            (STUNT_FAST_LEAN, STUNT_FAST_HOLD)
+        } else {
+            (STUNT_LEAN, STUNT_HOLD)
+        };
+        let pulled = stunt && upright && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -stunt_lean;
         self.stunt_held = if pulled { self.stunt_held + dt } else { 0.0 };
         let stoppie_from = if stunt { STOPPIE_LONG_SPEED } else { STOPPIE_MIN_SPEED };
         let stoppie_brake_force = if brake >= STOPPIE_HARD_BRAKE && input.speed > stoppie_from
@@ -3968,7 +3978,7 @@ impl Suspension {
         let lift_allowed = drive_force > 0.0
             && v < top
             && if stunt {
-                self.stunt_held >= STUNT_HOLD || (input.clutch_pop && weight_back)
+                self.stunt_held >= stunt_hold || (input.clutch_pop && weight_back)
             } else {
                 input.clutch_pop || (gas >= WHEELIE_HARD_THROTTLE && weight_back)
             };
@@ -12143,6 +12153,26 @@ mod tests {
         assert!(!s.is_wheelie(), "{}", s.rel_pitch());
         handled_ride(&mut s, &mut z, PitchInput { lean: 0.0, ..input }, 60);
         assert!(s.is_wheelie(), "upright, the same pull lifts");
+    }
+
+    #[test]
+    fn at_speed_the_front_comes_up_only_for_a_hard_and_long_pull() {
+        let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+        let mut z = 0.0;
+        let input = PitchInput {
+            gas: 1.0,
+            weight_shift: -0.8,
+            speed: 1500.0,
+            top_speed: 1960.0,
+            ..default()
+        };
+        handled_ride(&mut s, &mut z, input, 120);
+        assert!(!s.is_wheelie(), "a part pull lifted it: {}", s.rel_pitch());
+        let hard = PitchInput { weight_shift: -1.0, ..input };
+        handled_ride(&mut s, &mut z, hard, 30);
+        assert!(!s.is_wheelie(), "half a second was enough: {}", s.rel_pitch());
+        handled_ride(&mut s, &mut z, hard, 60);
+        assert!(s.is_wheelie(), "{}", s.rel_pitch());
     }
 
     /// The bike at `speed` u/s and `fps` over a flat road breaking down into a 20 degree descent:
