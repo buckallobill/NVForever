@@ -1,5 +1,5 @@
-//! Music and radio on one timeline in co-op (queue item 55, owner playtest 2026-11-06:
-//! "the radio and the music are not in sync between host and guest").
+//! Music and radio on one timeline in co-op (#5462). Without it each game picks its own
+//! songs, and host and guest hear different ones, or the same one at different points.
 //!
 //! - **The host's clock.** The host sends its real-time clock and a seed for the
 //!   session every [`CLOCK_EVERY`] seconds ([`game::AUDIO`], table 0, feature 5462); a
@@ -24,7 +24,7 @@
 //! - **Another player's Pip-Boy radio** is heard from that player's body, as a radio's
 //!   mono song file panned where they stand ([`pipboy_gain`]): full within
 //!   [`PIPBOY_NEAR`] units, falling to a faint -20 dB at [`PIPBOY_FAINT`] (about 15 m),
-//!   silent past [`PIPBOY_SILENT`] [design: owner, item 55]. It is not heard while this
+//!   silent past [`PIPBOY_SILENT`] [design, #5462]. It is not heard while this
 //!   player's own Pip-Boy plays the same station (one sound, not two). Its loudness
 //!   follows the radio volume as every radio sound does (`SoundCategory::Radio`). Each
 //!   player sends its Pip-Boy station when it changes and every [`HEARD_EVERY`] seconds.
@@ -165,7 +165,7 @@ impl Message {
 /// The most stations a guest says it hears at once [design: a radio each in view, with room].
 pub const HEARD_MAX: usize = 32;
 
-/// The most placed stations the host lists as enabled [design: the game has about forty].
+/// The most placed stations the host lists as enabled [design].
 pub const STATIONS_MAX: usize = 128;
 
 /// At most `max` of `list`, for a message that the other side refuses past that: a load
