@@ -322,7 +322,7 @@ mod tests {
         let mut rng = 77;
         {
             let (mut commands, mut materials, _) = params.get_mut(&mut world).unwrap();
-            pool.emit(&mut commands, &mut materials, (Handle::default(), Handle::default()), &spec, None, origin, &mut rng);
+            pool.emit(&mut commands, &mut materials, (Handle::default(), Handle::default()), (&spec, None), origin, &mut rng);
         }
         params.apply(&mut world);
 
