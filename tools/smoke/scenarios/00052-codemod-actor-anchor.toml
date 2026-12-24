@@ -1,0 +1,11 @@
+[[scenario]]
+name = "codemod-actor-anchor"
+source = "[design] General reference seats (docs/spec-notes/actor-anchors.md)."
+note = "Use a build with the refreshed embedded Luau host. The probe requests a nearby reference, patches the seat and waits for both committed transitions."
+areas = ["codemod", "actors"]
+paths = ["engine/nvf-play/src/codemod_p2d/attachments.rs", "crates/fnv-codemod/luau-host/src/attachments.rs", "tools/smoke/fixtures/actor-anchor/**"]
+env = { NVFOREVER_HOME = "codemod-anchor-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--codemod", "{repo}/tools/smoke/fixtures/actor-anchor"]
+run_seconds = 60
+order = [["codemod[anchor-probe]: anchor acquired", "codemod[anchor-probe]: anchor released"]]
+forbid = ["codemod[anchor-probe]: gameplay stopped", "codemod[anchor-probe]: init failed"]

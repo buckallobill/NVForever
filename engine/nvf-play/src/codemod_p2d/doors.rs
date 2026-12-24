@@ -1,0 +1,1946 @@
+//! Mounted XTEL activation. Never hold the bridge lock across a mod callback.
+use super::*;
+use crate::{
+    activate::{outcome::Action, pick as aim, Targeted},
+    bindings::{Control, ControlInput},
+    codemod_ride::{Bikes, DoorPlacement, DoorRide, RideToggle},
+    phys::PhysState,
+    player::Player,
+    sim::SimState,
+    space,
+    vehicle_hits::UNITS_PER_METRE as M,
+    Location, Travel,
+};
+use fnv_codemod::owned_handles::HandleKind;
+use fnv_codemod::phase2d::DoorEvent;
+
+#[derive(Clone, Copy, Debug)]
+enum Attachment {
+    Seat([f32; 3]),
+    Declared([f32; 3]),
+}
+impl Attachment {
+    fn world(self, p: [f32; 3], q: [f32; 4]) -> [f32; 3] {
+        let (Self::Seat(o) | Self::Declared(o)) = self;
+        transform_point(p, q, o)
+    }
+}
+#[derive(Clone)]
+struct Policy {
+    owner: OwnerScope,
+    enabled: bool,
+    reach: f32,
+    driver: Option<u32>,
+    riders: BTreeMap<u32, Attachment>,
+}
+#[derive(Clone)]
+struct Mount {
+    mesh: Option<Entity>,
+    owner: OwnerScope,
+    token: HandleToken,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    scale: f32,
+    half: Vec3,
+    clearance: f32,
+    phys: Option<u32>,
+    rig_ref: Option<u32>,
+    riders: BTreeMap<u32, Attachment>,
+    reach: f32,
+    persist_id: Option<String>,
+}
+#[derive(Clone)]
+struct Trip {
+    mount: Mount,
+    event: DoorEvent,
+    travel: Travel,
+    origin: u32,
+}
+type Projection = (u32, [f32; 3]);
+#[derive(Default)]
+pub(super) struct State {
+    ride: Option<DoorRide>,
+    dismount: bool,
+    policies: BTreeMap<HandleToken, Policy>,
+    any_enabled: bool,
+    colliders: BTreeMap<HandleToken, u32>,
+    bounds: BTreeMap<HandleToken, super::rig_box::RigBounds>,
+    pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
+    pending: Option<Trip>,
+    target: Option<(HandleToken, aim::Pick)>,
+    held: Option<(HandleToken, u32, f32)>,
+    tap: bool,
+    mounted: bool,
+    project: Option<Projection>,
+    intent: Option<(HandleToken, u32)>,
+    rig_intent: Option<u32>,
+    arrivals: Vec<(u32, crate::coop_vehicles::Msg)>,
+    outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
+    remote: Option<(HandleToken, u32, u8, u32)>,
+    follow: Option<Travel>,
+    replica: Option<(Mount, u32, [f32; 3], [f32; 4])>,
+    pub(super) here: Option<SavedObjectSpace>,
+    pub(super) worlds: BTreeMap<HandleToken, u32>,
+}
+impl State {
+    fn entry(&mut self, owner: OwnerScope, t: HandleToken) -> &mut Policy {
+        self.policies.entry(t).or_insert_with(|| Policy {
+            owner,
+            enabled: false,
+            reach: 4.,
+            driver: None,
+            riders: default(),
+        })
+    }
+    pub(super) fn configure(
+        &mut self,
+        owner: OwnerScope,
+        t: HandleToken,
+        enabled: bool,
+        reach: f32,
+    ) {
+        let p = self.entry(owner, t);
+        p.enabled = enabled;
+        p.reach = reach;
+        self.any_enabled = enabled || self.policies.values().any(|p| p.enabled);
+    }
+    pub(super) fn rider(
+        &mut self,
+        owner: OwnerScope,
+        t: HandleToken,
+        actor: u32,
+        offset: Option<[f32; 3]>,
+    ) {
+        let p = self.entry(owner, t);
+        if let Some(o) = offset {
+            if p.riders.len() < 64 || p.riders.contains_key(&actor) {
+                p.driver.get_or_insert(actor);
+                p.riders.insert(actor, Attachment::Declared(o));
+            }
+        } else {
+            p.riders.remove(&actor);
+            if p.driver == Some(actor) {
+                p.driver = None;
+            }
+        }
+    }
+    pub(super) fn local_rider(&self, t: HandleToken) -> bool {
+        self.policies
+            .get(&t)
+            .is_some_and(|p| p.enabled && p.riders.contains_key(&PLAYER_REF))
+    }
+    pub(super) fn policy(&self, t: HandleToken) -> (bool, f32) {
+        self.policies
+            .get(&t)
+            .map_or((false, 4.), |p| (p.enabled, p.reach))
+    }
+    pub(super) fn declared_hold(&self) -> Option<[f32; 3]> {
+        let trip = self.pending.as_ref()?;
+        if trip.event.phase != "placed" {
+            return None;
+        }
+        match trip.mount.riders.get(&PLAYER_REF)? {
+            Attachment::Declared(_) => Some(trip.event.seat_pos),
+            Attachment::Seat(_) => None,
+        }
+    }
+    pub(super) fn frozen(&self, t: HandleToken) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.mount.token == t)
+    }
+    pub(super) fn rider_frozen(&self, id: u32) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.mount.riders.contains_key(&id))
+    }
+    pub(super) fn remove(&mut self, t: HandleToken) {
+        if self.ride.is_some_and(|r| r.token == t) {
+            self.ride = None;
+        }
+        if self.policies.remove(&t).is_some_and(|p| p.enabled) {
+            self.any_enabled = self.policies.values().any(|p| p.enabled);
+        }
+        self.rigs.remove(&t);
+        self.colliders.remove(&t);
+        self.bounds.remove(&t);
+        self.worlds.remove(&t);
+        if self.frozen(t) {
+            self.pending = None;
+        }
+    }
+    pub(super) fn retire(&mut self, o: &OwnerScope) {
+        let keys: Vec<_> = self
+            .policies
+            .iter()
+            .filter_map(|(&t, p)| (&p.owner == o).then_some(t))
+            .collect();
+        for t in keys {
+            self.remove(t);
+        }
+    }
+    pub(super) fn renew(&mut self, old: HandleToken, new: HandleToken) {
+        if let Some(p) = self.policies.remove(&old) {
+            self.policies.insert(new, p);
+        }
+        self.rigs.remove(&old);
+        self.colliders.remove(&old);
+        self.bounds.remove(&old);
+    }
+    pub(super) fn blocks(&self, c: &Phase2dCommand) -> bool {
+        use Phase2dCommand::*;
+        match c {
+            SetControls { token, .. }
+            | ApplyForce { token, .. }
+            | ApplyTorque { token, .. }
+            | DismountActor { token, .. }
+            | ThrowActor { token, .. }
+            | MountActor { token, .. }
+            | HoldObject { token, .. }
+            | Rider { token, .. }
+            | DoorPolicy { token, .. }
+            | AiDriveTo { token, .. } => self.frozen(*token),
+            _ => false,
+        }
+    }
+}
+impl Phase2dState {
+    fn mount_for(&self, t: HandleToken, actor: u32) -> Option<Mount> {
+        let p = self.doors.policies.get(&t).filter(|p| p.enabled)?;
+        if let Some(ride) = self.doors.ride.filter(|r| r.token == t) {
+            // RideToggle owns the seat table. A pillion can follow, never request a trip.
+            if actor != PLAYER_REF {
+                return None;
+            }
+            let binding = self.bindings.get(&t);
+            if binding.is_some_and(|b| {
+                !b.loaded || b.owner != p.owner || !matches!(b.spec, ObjectSpec::Mesh(_))
+            }) {
+                return None;
+            }
+            let mut riders = BTreeMap::from([(PLAYER_REF, Attachment::Seat(ride.seat))]);
+            if let Some((id, offset)) = ride.passenger.filter(|(id, _)| *id != PLAYER_REF) {
+                riders.insert(id, Attachment::Declared(offset));
+            }
+            return Some(Mount {
+                mesh: Some(ride.root),
+                owner: p.owner.clone(),
+                token: t,
+                pos: ride.pos,
+                rot: ride.rot,
+                half: ride.half,
+                scale: 1.,
+                clearance: 0.,
+                phys: None,
+                rig_ref: ride.chassis,
+                riders,
+                reach: p.reach * M,
+                persist_id: binding.map(|b| b.object.persist_id.clone()),
+            });
+        }
+        let mut riders = p.riders.clone();
+        let (pos, rot, scale, half, phys, object) = if let Some(v) = self.vehicles.get(&t) {
+            if self.hidden(v) || v.owner != p.owner {
+                return None;
+            }
+            for (s, occ) in v.spec.seats.iter().zip(&v.seats) {
+                if let Some(a) = occ {
+                    riders.insert(*a, Attachment::Seat(s.local_pos));
+                }
+            }
+            (
+                v.last_state.pos,
+                v.last_state.rot,
+                1.,
+                Vec3::from_array(v.spec.half_extents),
+                Some(v.phys_id),
+                v.object.as_ref(),
+            )
+        } else {
+            let (pos, rot, scale, object) = if let Some(b) = self.bindings.get(&t) {
+                let ObjectSpec::Rig(r) = &b.spec else {
+                    return None;
+                };
+                if !b.loaded || b.owner != p.owner {
+                    return None;
+                }
+                (r.pos, r.rot, r.scale, Some(&b.object))
+            } else {
+                let &(pos, rot, scale) = self.doors.rigs.get(&t)?;
+                (pos, rot, scale, None)
+            };
+            // The same size as the rig's collider.
+            let mut half = super::rig_box::rig_box(rot, scale, self.doors.bounds.get(&t).copied()).footing();
+            for a in riders.values() {
+                if let Attachment::Declared(o) = a {
+                    half = half.max(Vec3::from_array(*o).abs());
+                }
+            }
+            (pos, rot, scale, half, None, object)
+        };
+        riders.contains_key(&actor).then(|| Mount {
+            mesh: None,
+            owner: p.owner.clone(),
+            token: t,
+            pos,
+            rot,
+            scale,
+            half,
+            clearance: self.vehicles.get(&t).map_or(0., |v| {
+                v.spec
+                    .wheels
+                    .iter()
+                    .map(|w| w.radius + w.travel - w.mount[2])
+                    .fold(half.z, f32::max)
+            }),
+            phys,
+            rig_ref: self.doors.colliders.get(&t).copied(),
+            riders,
+            reach: p.reach * M,
+            persist_id: object.map(|o| o.persist_id.clone()),
+        })
+    }
+}
+fn exterior(from: Option<FormId>, to: Option<FormId>, here: u32) -> Option<u32> {
+    (from?.0 == here).then_some(to?.0)
+}
+fn link(sim: &SimState, id: u32, here: u32) -> Option<(u32, u32, u32)> {
+    let door = sim.refs.get(FormId(id))?;
+    let tp = door.teleport?;
+    let src = door.cell?;
+    let dest = sim.refs.get(tp.door)?.cell?;
+    let w = exterior(sim.refs.world_of(src), sim.refs.world_of(dest), here)?;
+    Some((
+        sim.refs.exterior_cell_at(src, door.pos).unwrap_or(src).0,
+        sim.refs.exterior_cell_at(dest, tp.pos).unwrap_or(dest).0,
+        w,
+    ))
+}
+fn in_reach(pos: [f32; 3], rot: [f32; 4], half: Vec3, point: [f32; 3], reach: f32) -> bool {
+    let local = Quat::from_array(rot).inverse() * (Vec3::from_array(point) - Vec3::from_array(pos));
+    local.distance(local.clamp(-half, half)) <= reach
+}
+impl Mount {
+    fn kind(&self) -> HandleKind {
+        if self.mesh.is_some() {
+            HandleKind::MeshInstance
+        } else if self.phys.is_some() {
+            HandleKind::Vehicle
+        } else {
+            HandleKind::SkinnedRig
+        }
+    }
+
+    fn forward(&self, rot: [f32; 4]) -> Vec3 {
+        Quat::from_array(rot) * if self.mesh.is_some() { Vec3::X } else { Vec3::Y }
+    }
+
+    fn volume(&self) -> ([f32; 3], [f32; 4]) {
+        if self.phys.is_some() {
+            (self.pos, self.rot)
+        } else if self.mesh.is_some() {
+            (transform_point(self.pos, self.rot, [0., 0., self.half.z]), self.rot)
+        } else {
+            (
+                (Vec3::from_array(self.pos) + Vec3::Z * self.half.z).to_array(),
+                Quat::from_rotation_z(super::rig_box::yaw(self.rot)).to_array(),
+            )
+        }
+    }
+    fn reaches(&self, point: [f32; 3]) -> bool {
+        let (center, rot) = self.volume();
+        in_reach(center, rot, self.half, point, self.reach)
+    }
+    fn filter(&self, phys: &PhysState) -> fnv_phys::Filter {
+        let mut f = fnv_phys::Filter::default();
+        f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+        f.exclude.extend(self.phys.into_iter().chain(self.rig_ref).map(fnv_phys::Key::Ref));
+        if let Some(c) = &phys.player {
+            f.exclude.push(c.key());
+        }
+        for &a in self.riders.keys() {
+            f.exclude
+                .extend([fnv_phys::Key::Character(a), fnv_phys::Key::Actor(a)]);
+        }
+        f
+    }
+}
+
+struct DoorBounds {
+    id: u32,
+    entry: Option<f32>,
+    near: [f32; 3],
+}
+
+// Only exempt statics explicitly associated with this panel. Proximity
+// alone cannot distinguish a frame from a wall in front of the gate.
+fn gate_static(sim: &SimState, door: u32, hit: u32) -> bool {
+    let (Some(panel), Some(frame)) = (sim.refs.get(FormId(door)), sim.refs.get(FormId(hit))) else {
+        return false;
+    };
+    let related = |a: &fnv_sim::refs::PlacedRef, b: FormId| {
+        a.linked == Some(b)
+            || a.enable_parent.is_some_and(|p| p.reference == b)
+            || a.activate_parents.iter().any(|p| p.reference == b)
+    };
+    matches!(sim.forms.sig(frame.base), Some(sig) if sig == *b"STAT" || sig == *b"SCOL")
+        && (related(panel, frame.id) || related(frame, panel.id))
+}
+
+impl Mount {
+    fn clear_segment(&self, physics: &mut PhysState, sim: &SimState, b: &DoorBounds) -> bool {
+        // Mesh and rig roots sit on the ground. Start at the volume centre
+        // so a flat road under the mount doesn't occlude the entire gate.
+        let start = self.volume().0;
+        let delta = Vec3::from_array(b.near) - Vec3::from_array(start);
+        let mut filter = self.filter(physics);
+        filter.exclude.push(fnv_phys::Key::Ref(b.id));
+        physics.world.queries().ray_all(start, delta.to_array(), delta.length(), &filter)
+            .into_iter()
+            .all(|hit| matches!(hit.owner, fnv_phys::Owner::Ref { form_id, .. } if gate_static(sim, b.id, form_id)))
+    }
+
+    // Keep the aimed door even if a different panel is closer. Only the
+    // fallback uses heading, so the rider can still aim to either side.
+    fn pick_door(
+        &self,
+        eye: [f32; 3],
+        dir: [f32; 3],
+        hit: Option<aim::RayHit>,
+        bounds: impl Iterator<Item = DoorBounds>,
+        eligible: impl Fn(u32) -> bool,
+        mut clear: impl FnMut(&DoorBounds) -> bool,
+    ) -> Option<aim::Pick> {
+        let origin = Vec3::from_array(self.pos);
+        let forward = self.forward(self.rot).truncate().normalize_or_zero();
+        let cos_limit = 35_f32.to_radians().cos();
+        let eye = Vec3::from_array(eye);
+        let mut nearest: Option<(f32, aim::Pick)> = None;
+        let entries = bounds.filter_map(|b| {
+            let point = Vec3::from_array(b.near);
+            let delta = point - origin;
+            let flat = delta.truncate();
+            let d2 = delta.length_squared();
+            if flat.length_squared() > 0.
+                && forward.dot(flat) >= cos_limit * flat.length()
+                && self.reaches(b.near)
+                && nearest.is_none_or(|(best, p)| (d2, b.id) < (best, p.form_id))
+                && eligible(b.id)
+                && clear(&b)
+            {
+                nearest = Some((d2, aim::Pick {
+                    form_id: b.id,
+                    distance: eye.distance(point),
+                    source: aim::Source::Bounds,
+                }));
+            }
+            Some((b.id, b.entry?))
+        });
+        let range = eye.distance(origin) + self.half.length() + self.reach;
+        aim::choose(hit, entries, range, &eligible)
+            .filter(|p| self.reaches((eye + Vec3::from_array(dir) * p.distance).to_array()))
+            .or_else(|| nearest.map(|(_, p)| p))
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorPickWorld<'w> {
+    bridge: Option<Res<'w, Phase2dBridge>>,
+    ride: Option<Res<'w, RideToggle>>,
+    player: Option<Res<'w, Player>>,
+    phys: Option<ResMut<'w, PhysState>>,
+    sim: Option<Res<'w, SimState>>,
+    play: Option<Res<'w, crate::PlayWorld>>,
+    script: Option<Res<'w, crate::script::ScriptState>>,
+    loc: Option<Res<'w, Location>>,
+    control: Option<Res<'w, crate::control::PlayerControl>>,
+}
+
+pub(crate) fn pick(
+    world: DoorPickWorld,
+    bikes: Bikes,
+    visuals: crate::PickVisuals,
+    input: ControlInput,
+    time: Res<Time<Real>>,
+    state: Res<StateResource>,
+) {
+    let DoorPickWorld {
+        bridge,
+        ride,
+        player,
+        mut phys,
+        sim,
+        play,
+        script,
+        loc,
+        control,
+    } = world;
+    let Some(b) = bridge else { return };
+    let mut st = b.lock();
+    // Skip even the bike marker queries without an enabled policy. Let the
+    // normal cleanup run once on dismount or when a policy is withdrawn.
+    if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() {
+        return;
+    }
+    let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
+    st.doors.ride = mesh;
+    // Kinematic drive writes the ECS root directly, bypassing UpdateMeshInstance.
+    if let Some(r) = mesh.filter(|r| st.doors.policy(r.token).0 && !st.doors.frozen(r.token)) {
+        if let Some(binding) = st.bindings.get_mut(&r.token) {
+            if let ObjectSpec::Mesh(spec) = &mut binding.spec {
+                spec.transform.translation = r.pos;
+                spec.transform.rotation = r.rot;
+            }
+        }
+    }
+    if st
+        .doors
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.event.phase == "request")
+    {
+        st.doors.pending = None;
+    }
+    let mount = if let Some(r) = mesh {
+        st.mount_for(r.token, PLAYER_REF)
+    } else {
+        st.doors.policies.keys().find_map(|&t| st.mount_for(t, PLAYER_REF))
+    };
+    st.doors.mounted = mount.is_some();
+    st.doors.target = (|| {
+        let m = mount.as_ref()?;
+        let p = player.as_deref()?;
+        let physics = phys.as_deref_mut()?;
+        let here = loc.as_deref()?;
+        if here.interior.is_some()
+            || mesh.is_some_and(|r| !r.driver || st.coop_guest_mode)
+            || *state.get() != crate::PlayState::Playing
+            || st.doors.pending.is_some()
+        {
+            return None;
+        }
+        let crosshair = control.as_deref().and_then(|c| c.crosshair);
+        let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), p.eye(), p.look_dir());
+        let mut filter = m.filter(physics);
+        filter
+            .exclude_layers
+            .insert(fnv_phys::layers::INVISIBLE_WALL);
+        let sim = sim.as_deref()?;
+        let index = play.as_deref()?.index;
+        let rt = script.as_deref().and_then(|s| s.rt.as_ref());
+        let usable = |id: u32| {
+            let r = FormId(id);
+            !rt.is_some_and(|rt| {
+                rt.game.activation_refused(r) || rt.game.culled(r) || rt.game.player_interaction_disabled(r)
+            }) && crate::activate::describe(sim, index, id).is_some()
+        };
+        let linked = |id| {
+            link(sim, id, here.world).is_some()
+                && sim.base_of(id).and_then(|base| sim.forms.get(base))
+                    .is_some_and(|f| matches!(f.data, BaseData::Door(_)))
+        };
+        let radius = m.half.length() + m.reach;
+        let range = Vec3::from_array(eye).distance(Vec3::from_array(m.pos)) + radius;
+        let hit = physics.world.queries().ray(eye, dir, range, &filter);
+        let hit = hit.and_then(|h| {
+            let (first, behind) = crate::activate::activation_hits(physics, eye, dir, &filter, h);
+            // Boards across a doorway keep the door behind them, as on foot (#9056).
+            let (o, d) = (space::to_bevy(eye), space::to_bevy(dir));
+            let exit = first.form_id.and_then(|id| {
+                let boxes = visuals.iter().filter(|(r, _, _, visible)| r.0 == id && visible.get());
+                boxes
+                    .filter_map(|(_, aabb, gt, _)| {
+                        aim::ray_box_span(o, d, &gt.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents))
+                    })
+                    .map(|(_, exit)| exit)
+                    .reduce(f32::max)
+            });
+            aim::door_behind(Some(first), behind.filter(|b| b.form_id.is_some_and(linked)), exit, usable)
+        });
+        // Only scan streamed, visible boxes for a player on a policy-enabled
+        // mount. A wide gate's hinge can be far outside reach of its panel.
+        let origin = space::to_bevy(m.volume().0);
+        let bounds = visuals.iter().filter_map(|(r, aabb, gt, visible)| {
+            if !visible.get() {
+                return None;
+            }
+            let t = gt.affine();
+            let (c, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            let (center, size) = aim::bounding_sphere(&t, c, half);
+            if center.distance_squared(origin) > (radius + size + m.half.z).powi(2)
+                || sim.refs.get(FormId(r.0))?.teleport.is_none()
+            {
+                return None;
+            }
+            Some(DoorBounds {
+                id: r.0,
+                entry: aim::ray_box(space::to_bevy(eye), space::to_bevy(dir), &t, c, half),
+                near: space::to_game(aim::nearest_box_point(origin, &t, c, half)?),
+            })
+        });
+        let picked = m.pick_door(
+            eye, dir, hit, bounds,
+            |id| linked(id) && usable(id),
+            |b| m.clear_segment(physics, sim, b),
+        )?;
+        Some((m.token, picked))
+    })();
+    activate_mount(
+        &mut st,
+        mount,
+        input.just_pressed(Control::Activate),
+        input.pressed(Control::Activate),
+        time.delta_secs(),
+    );
+}
+
+fn activate_mount(
+    st: &mut Phase2dState,
+    mount: Option<Mount>,
+    pressed: bool,
+    down: bool,
+    dt: f32,
+) {
+    st.doors.dismount = false;
+    st.doors.tap = false;
+    let Some((t, aim::Pick { form_id: id, .. })) = st.doors.target else {
+        st.doors.held = None;
+        return;
+    };
+    if pressed {
+        st.doors.held = Some((t, id, 0.));
+    }
+    if let Some((old, door, secs)) = st.doors.held {
+        if old != t || door != id {
+            st.doors.held = None;
+        } else if !down {
+            st.doors.tap = secs < crate::activate::HOLD_ACTIVATE;
+            st.doors.held = None;
+        } else {
+            let elapsed = secs + dt;
+            if secs < crate::activate::HOLD_ACTIVATE && elapsed >= crate::activate::HOLD_ACTIVATE {
+                if let Some(m) =
+                    mount.filter(|m| matches!(m.riders.get(&PLAYER_REF), Some(Attachment::Seat(_))))
+                {
+                    if m.mesh.is_some() {
+                        st.doors.dismount = true;
+                    } else {
+                        st.apply_command(
+                            m.owner,
+                            Phase2dCommand::DismountActor {
+                                token: t,
+                                actor: PLAYER_REF,
+                            },
+                        );
+                    }
+                }
+            }
+            st.doors.held = Some((t, id, elapsed));
+        }
+    }
+}
+type StateResource = bevy::prelude::State<crate::PlayState>;
+
+fn notify(
+    script: Option<&mut crate::script::ScriptState>,
+    sim: &mut SimState,
+    trip: &Trip,
+    phase: &'static str,
+) -> bool {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else {
+        return true;
+    };
+    notify_runtime(rt, sim, trip, phase)
+}
+fn notify_runtime(
+    rt: &mut crate::script::Runtime,
+    sim: &mut SimState,
+    trip: &Trip,
+    phase: &'static str,
+) -> bool {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.clone()) else {
+        return true;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return true;
+    };
+    let mut event = trip.event.clone();
+    event.phase = phase;
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_door(&mut rt.game, &trip.mount.owner, &event)
+    })
+}
+impl Phase2dBridge {
+    pub fn bind_mount_collider(&self, t: HandleToken, id: u32) {
+        self.lock().doors.colliders.insert(t, id);
+    }
+    /// The extent of a spawned rig's model, which sizes its mount.
+    pub fn set_rig_bounds(&self, t: HandleToken, bounds: Option<super::rig_box::RigBounds>) {
+        let mut st = self.lock();
+        match bounds {
+            Some(b) => st.doors.bounds.insert(t, b),
+            None => st.doors.bounds.remove(&t),
+        };
+    }
+    pub fn project_door(
+        &self,
+        sim: &SimState,
+        project: impl FnOnce(u32, [f32; 3], f32) -> Option<[f32; 3]>,
+    ) {
+        let mut st = self.lock();
+        let door = st
+            .doors
+            .pending
+            .as_ref()
+            .map(|t| t.event.door)
+            .or_else(|| st.doors.remote.map(|r| r.3));
+        if st.doors.project.map(|p| p.0) == door {
+            return;
+        }
+        st.doors.project = door.and_then(|id| {
+            let tp = sim.refs.get(FormId(id))?.teleport?;
+            let w = sim.refs.world_of(sim.refs.teleport_cell(&tp)?)?;
+            Some((id, project(w.0, tp.pos, 20. * M)?))
+        });
+    }
+    pub fn door_prompt_active(&self) -> bool {
+        self.lock().doors.target.is_some()
+    }
+    pub fn ride_in_transit(&self) -> bool {
+        self.lock().doors.pending.as_ref().is_some_and(|t| t.mount.mesh.is_some())
+    }
+    pub(crate) fn ride_dismount(&self) -> bool {
+        self.lock().doors.dismount
+    }
+    pub fn reserve_activate(&self) -> bool {
+        let st = self.lock();
+        st.doors.pending.is_some() || st.doors.target.is_some()
+    }
+    pub(crate) fn door_target(
+        &self,
+        sim: &SimState,
+        play: &crate::PlayWorld,
+        new: &mut Option<Targeted>,
+    ) {
+        let st = self.lock();
+        if !st.doors.mounted {
+            return;
+        }
+        // Preserve the native prompt (including renamed destinations) when
+        // both picks agree. A custom action must not bypass request_door.
+        if let (Some((_, p)), Some(t)) = (st.doors.target, new.as_ref()) {
+            if t.form_id == p.form_id
+                && matches!(t.action, Action::Travel { .. } | Action::Unlock | Action::Locked { .. })
+            {
+                return;
+            }
+        }
+        *new = st.doors.target.and_then(|(_, aim::Pick { form_id, distance, source })| {
+            let (name, action) = crate::activate::describe(sim, play.index, form_id)?;
+            Some(Targeted {
+                form_id,
+                name,
+                action,
+                distance,
+                source,
+                crime: false,
+                empty: false,
+                through: None,
+            })
+        });
+    }
+    pub(crate) fn mounted_tap(&self) -> Option<bool> {
+        let st = self.lock();
+        st.doors.mounted.then_some(st.doors.tap)
+    }
+    pub(crate) fn request_door(
+        &self,
+        sim: &mut SimState,
+        script: Option<&mut crate::script::ScriptState>,
+        door: u32,
+        here: Location,
+    ) -> bool {
+        let Some((from_cell, to_cell, to_worldspace)) = link(sim, door, here.world) else {
+            return false;
+        };
+        if here.interior.is_some() {
+            return false;
+        }
+        let Some(tp) = sim.refs.get(FormId(door)).and_then(|d| d.teleport) else {
+            return false;
+        };
+        let travel = Travel {
+            world: Some(to_worldspace),
+            interior: None,
+            feet: tp.pos,
+            heading_deg: crate::activate::outcome::heading_deg(tp.rot),
+            pitch_deg: None,
+        };
+        let trip = {
+            let mut st = self.lock();
+            let Some((token, aim::Pick { form_id: id, .. })) = st.doors.target else {
+                return false;
+            };
+            if door != id || st.doors.pending.is_some() || st.coop_guest_mode {
+                return false;
+            }
+            let Some(mount) = st.mount_for(token, PLAYER_REF) else {
+                return false;
+            };
+            let event = DoorEvent {
+                token,
+                kind: mount.kind(),
+                persist_id: mount.persist_id.clone(),
+                door,
+                from_cell,
+                to_cell,
+                to_worldspace,
+                phase: "request",
+                pos: mount.pos,
+                rot: mount.rot,
+                seat_pos: mount.riders[&PLAYER_REF].world(mount.pos, mount.rot),
+            };
+            let trip = Trip {
+                mount,
+                event,
+                travel,
+                origin: here.world,
+            };
+            st.doors.pending = Some(trip.clone());
+            trip
+        };
+        if !notify(script, sim, &trip, "request") {
+            self.lock().doors.pending = None;
+            return false;
+        }
+        self.frozen(trip.mount.token)
+    }
+    pub(crate) fn confirm_door(
+        &self,
+        sim: &mut SimState,
+        rt: Option<&mut crate::script::Runtime>,
+        door: u32,
+        travel: Travel,
+        scripted: bool,
+    ) -> bool {
+        let trip = {
+            let mut st = self.lock();
+            let Some(trip) = st.doors.pending.as_mut() else {
+                return false;
+            };
+            if trip.event.phase != "request"
+                || trip.event.door != door
+                || travel.interior.is_some()
+                || travel.world != Some(trip.event.to_worldspace)
+            {
+                return false;
+            }
+            trip.travel = travel;
+            trip.event.phase = if scripted { "scripted" } else { "start" };
+            trip.clone()
+        };
+        if let Some(rt) = rt {
+            notify_runtime(rt, sim, &trip, "start");
+        }
+        self.frozen(trip.mount.token)
+    }
+    pub(crate) fn finish_door(
+        &self,
+        sim: &mut SimState,
+        script: Option<&mut crate::script::ScriptState>,
+    ) {
+        let trip = self.lock().doors.pending.clone();
+        if let Some(t) = trip.filter(|t| t.event.phase == "placed") {
+            notify(script, sim, &t, "done");
+            self.lock().doors.pending = None;
+        }
+    }
+}
+
+fn search(
+    marker: Vec3,
+    forward: Vec3,
+    mut clear: impl FnMut(Vec3) -> Option<Vec3>,
+    fallback: impl FnOnce() -> Option<Vec3>,
+) -> Option<Vec3> {
+    (0..=24)
+        .find_map(|i| clear(marker + forward * (i as f32 * 0.5 * M)))
+        .or_else(|| {
+            fallback()
+                .filter(|p| p.distance(marker) <= 20. * M)
+                .and_then(clear)
+        })
+}
+fn placement(
+    phys: &mut PhysState,
+    trip: &Trip,
+    project: Option<&Projection>,
+) -> Option<([f32; 3], [f32; 4])> {
+    let m = &trip.mount;
+    let marker = Vec3::from_array(trip.travel.feet);
+    let heading = -trip.travel.heading_deg.to_radians();
+    let q = Quat::from_rotation_z(if m.mesh.is_some() {
+        heading + std::f32::consts::FRAC_PI_2
+    } else {
+        heading
+    });
+    let f = m.filter(phys);
+    let half = m.half;
+    let shape = fnv_collide::Shape::Box {
+        half_extents: half.to_array(),
+    };
+    let bounds_rotation = q;
+    let rotation = Mat3::from_quat(bounds_rotation).transpose().to_cols_array();
+    let root = search(
+        marker,
+        m.forward(q.to_array()),
+        |p| {
+            if !phys.ready_at(p.to_array()) {
+                return None;
+            }
+            let queries = phys.world.queries_no_hitvol();
+            let mut floor = f32::NEG_INFINITY;
+            let mut low = f32::INFINITY;
+            for (x, y) in [(0., 0.), (-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
+                let ray = p + bounds_rotation * Vec3::new(x * half.x, y * half.y, 1.5 * M);
+                let h = queries.ray(ray.to_array(), [0., 0., -1.], 4. * M, &f)?;
+                if h.normal[2] < 0.72 {
+                    return None;
+                }
+                floor = floor.max(h.point[2]);
+                low = low.min(h.point[2]);
+            }
+            if floor - low > 0.65 * M {
+                return None;
+            }
+            let center = Vec3::new(p.x, p.y, floor + m.clearance.max(half.z) + 2.);
+            let at = fnv_collide::Iso {
+                translation: center.to_array(),
+                rotation,
+            };
+            if !queries.overlap(&shape, &at, &f).ok()?.is_empty() {
+                return None;
+            }
+            let root = if m.phys.is_some() {
+                center
+            } else {
+                center - Vec3::Z * half.z
+            };
+            for a in m.riders.values() {
+                let feet = Vec3::from_array(a.world(root.to_array(), q.to_array()));
+                let at = fnv_collide::Iso {
+                    translation: (feet + Vec3::Z * 48.).to_array(),
+                    rotation,
+                };
+                if !queries
+                    .overlap(
+                        &fnv_collide::Shape::Box {
+                            half_extents: [16., 16., 46.],
+                        },
+                        &at,
+                        &f,
+                    )
+                    .ok()?
+                    .is_empty()
+                {
+                    return None;
+                }
+            }
+            Some(root)
+        },
+        || {
+            project
+                .filter(|p| p.0 == trip.event.door)
+                .map(|p| Vec3::from_array(p.1))
+        },
+    )?;
+    Some((root.to_array(), q.to_array()))
+}
+fn move_record(object: Option<&mut SavedObject>, world: u32) {
+    if let Some(o) = object {
+        o.space = Some(SavedObjectSpace::Exterior(world));
+        o.held = false;
+    }
+}
+impl Phase2dState {
+    fn relocate(
+        &mut self,
+        phys: &mut PhysState,
+        m: &Mount,
+        world: u32,
+        pos: [f32; 3],
+        rot: [f32; 4],
+    ) -> bool {
+        let t = m.token;
+        if let Some(v) = self.vehicles.get_mut(&t) {
+            phys.world.remove_vehicle(v.phys_id);
+            v.spawned_in_phys = false;
+            v.last_state.pos = pos;
+            v.last_state.rot = rot;
+            v.last_state.speed_kmh = 0.;
+            v.last_state.linear_vel = [0.; 3];
+            v.last_state.angular_vel = [0.; 3];
+            v.pending_forces.clear();
+            v.pending_torques.clear();
+            v.controls = default();
+            v.remote_controls = None;
+            v.remote_pose_override = None;
+            move_record(v.object.as_mut(), world);
+        } else if m.mesh.is_some() {
+            if let Some(b) = self.bindings.get_mut(&t) {
+                let ObjectSpec::Mesh(spec) = &mut b.spec else { return false };
+                spec.transform.translation = pos;
+                spec.transform.rotation = rot;
+                move_record(Some(&mut b.object), world);
+            }
+        } else {
+            if !self
+                .backend
+                .as_ref()
+                .is_some_and(|b| b.move_rig(&m.owner, t, pos, rot, m.scale))
+            {
+                return false;
+            }
+            self.doors.rigs.insert(t, (pos, rot, m.scale));
+            if let Some(b) = self.bindings.get_mut(&t) {
+                if let ObjectSpec::Rig(r) = &mut b.spec {
+                    r.pos = pos;
+                    r.rot = rot;
+                }
+                move_record(Some(&mut b.object), world);
+            }
+        }
+        self.doors.worlds.insert(t, world);
+        true
+    }
+}
+impl Phase2dBridge {
+    pub(crate) fn place_door(
+        &self,
+        travel: Travel,
+        phys: &mut PhysState,
+        player: &mut Player,
+        sim: &mut SimState,
+        mut script: Option<&mut crate::script::ScriptState>,
+        rides: &mut DoorPlacement,
+    ) -> Option<Travel> {
+        let (mut trip, project) = {
+            let st = self.lock();
+            (st.doors.pending.clone()?, st.doors.project)
+        };
+        if trip.travel != travel {
+            self.lock().doors.pending = None;
+            return None;
+        }
+        let m = &trip.mount;
+        if trip.event.phase == "return" {
+            if let Some(s) = rides.seat.as_deref_mut() {
+                s.hold = Some(trip.event.seat_pos);
+                s.moved_away = false;
+                s.seated = true;
+                s.leave = false;
+            }
+            self.lock().doors.pending = None;
+            return None;
+        }
+        let replica = trip.event.phase == "replica";
+        let landing = if replica {
+            Some((trip.event.pos, trip.event.rot))
+        } else {
+            placement(phys, &trip, project.as_ref())
+        };
+        let result = landing.filter(|&(pos, rot)| {
+            if let Some(root) = m.mesh {
+                if !rides.place(root, pos, rot, player) {
+                    return false;
+                }
+            }
+            self.lock()
+                .relocate(phys, m, trip.event.to_worldspace, pos, rot)
+        });
+        let Some((pos, rot)) = result else {
+            warn!(
+                "no safe mounted landing for door {:08X}, returning to origin",
+                trip.event.door
+            );
+            let forward = m.forward(m.rot);
+            let back = Travel {
+                world: Some(trip.origin),
+                interior: None,
+                feet: trip.event.seat_pos,
+                heading_deg: forward.x.atan2(forward.y).to_degrees(),
+                pitch_deg: None,
+            };
+            let mut st = self.lock();
+            st.doors.pending = if m.mesh.is_some() {
+                trip.travel = back;
+                trip.event.phase = "return";
+                Some(trip)
+            } else {
+                None
+            };
+            return Some(back);
+        };
+        trip.event.pos = pos;
+        trip.event.rot = rot;
+        if !matches!(trip.event.phase, "scripted" | "replica") {
+            let cell = Some(FormId(trip.event.to_cell));
+            if let Ok(p) = sim.world.get(FormId::PLAYER_REF) {
+                p.pos = pos;
+                p.cell = cell;
+                p.rot[2] = travel.heading_deg.to_radians();
+            }
+            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                crate::script::with_world(rt, sim, |rt| {
+                    rt.game.complete_door_crossing(
+                        FormId(trip.event.door),
+                        cell,
+                        Some((Some(FormId(trip.event.from_cell)), trip.event.seat_pos)),
+                    );
+                });
+            }
+        }
+        trip.event.phase = "placed";
+        for (&actor, &a) in &m.riders {
+            let feet = if actor == PLAYER_REF && replica {
+                travel.feet
+            } else {
+                a.world(pos, rot)
+            };
+            phys.codemod_set_velocity(actor, [0.; 3]);
+            if actor == PLAYER_REF {
+                trip.event.seat_pos = feet;
+                place_dismounted_player(phys, player, feet);
+                player.heading = travel.heading_deg.to_radians();
+            } else if let Some(n) = phys.npcs.get_mut(&actor) {
+                phys.world.place_character(&mut n.ch, feet);
+            }
+            if let Ok(r) = sim.world.get(FormId(actor)) {
+                r.pos = feet;
+                r.cell = Some(FormId(trip.event.to_cell));
+            }
+        }
+        if let Some(s) = rides.seat.as_deref_mut()
+            .filter(|_| matches!(m.riders.get(&PLAYER_REF), Some(Attachment::Seat(_))))
+        {
+            s.hold = Some(trip.event.seat_pos);
+            s.seated = true;
+            s.leave = false;
+        }
+        {
+            let mut st = self.lock();
+            if !st.coop_guest_mode {
+                st.doors
+                    .replicate(m, trip.event.door, trip.event.to_worldspace, pos, rot);
+            }
+            st.doors.pending = Some(trip.clone());
+        }
+        notify(script, sim, &trip, "placed");
+        None
+    }
+}
+
+impl State {
+    fn replicate(&mut self, m: &Mount, door: u32, world: u32, pos: [f32; 3], rot: [f32; 4]) {
+        if m.phys.is_some() {
+            self.outgoing = Some((m.token, world, pos, rot));
+        }
+        self.arrivals.clear();
+        for (&actor, &a) in &m.riders {
+            if actor != PLAYER_REF && matches!(a, Attachment::Declared(_)) {
+                self.arrivals.push((
+                    actor,
+                    crate::coop_vehicles::Msg::RiderArrival {
+                        mod_id: m.owner.mod_id.to_string(),
+                        id: m.persist_id.clone().unwrap_or_default(),
+                        door,
+                        world,
+                        pos,
+                        rot,
+                        feet: a.world(pos, rot),
+                    },
+                ));
+            }
+        }
+    }
+}
+impl Phase2dBridge {
+    pub(crate) fn take_declared_arrivals(&self) -> Vec<(u32, crate::coop_vehicles::Msg)> {
+        std::mem::take(&mut self.lock().doors.arrivals)
+    }
+    pub(crate) fn take_rig_intent(&self) -> Option<u32> {
+        self.lock().doors.rig_intent.take()
+    }
+    pub(crate) fn queue_rig_door(&self, actor: u32, peer: u8, door: u32) {
+        let mut st = self.lock();
+        if st.coop_guest_mode || st.doors.remote.is_some() {
+            return;
+        }
+        let mut rigs =
+            st.doors.policies.iter().filter(|(t, p)| {
+                p.enabled && p.driver == Some(actor) && !st.vehicles.contains_key(t)
+            });
+        let Some((&token, _)) = rigs.next() else {
+            return;
+        };
+        if rigs.next().is_none() {
+            st.doors.remote = Some((token, actor, peer, door));
+        }
+    }
+    pub(crate) fn follow_declared(
+        &self,
+        mod_id: &str,
+        id: &str,
+        arrival: RiderArrival,
+    ) {
+        let RiderArrival { door, world, pos, rot, feet } = arrival;
+        let mut st = self.lock();
+        if !st.coop_guest_mode {
+            return;
+        }
+        let matches_arrival = |m: &Mount| {
+            m.owner.mod_id.as_ref() == mod_id && m.persist_id.as_deref().unwrap_or_default() == id
+        };
+        let local = if let Some(ride) = st.doors.ride {
+            // A delayed arrival must not pull a different ride through the door.
+            let Some(m) = st.mount_for(ride.token, PLAYER_REF).filter(matches_arrival) else {
+                return;
+            };
+            Some(m)
+        } else {
+            st.doors.policies.keys()
+                .filter_map(|&t| st.mount_for(t, PLAYER_REF))
+                .find(matches_arrival)
+        };
+        let forward = local.as_ref().map_or_else(
+            || Quat::from_array(rot) * Vec3::Y,
+            |m| m.forward(rot),
+        );
+        st.doors.replica = local.filter(|m| m.phys.is_none()).map(|m| (m, door, pos, rot));
+        st.doors.follow = Some(Travel {
+            world: Some(world),
+            interior: None,
+            feet,
+            heading_deg: forward.x.atan2(forward.y).to_degrees(),
+            pitch_deg: None,
+        });
+    }
+}
+fn valid_intent(
+    owner: crate::vehicle_custom::VehicleOwner,
+    peer: u8,
+    driver: bool,
+    exterior: bool,
+    near: bool,
+    locked: bool,
+) -> bool {
+    driver
+        && owner == crate::vehicle_custom::VehicleOwner::CoopPlayer(peer)
+        && exterior
+        && near
+        && !locked
+}
+impl Phase2dBridge {
+    pub(crate) fn guest_door(&self, door: u32, unlocked: bool) -> bool {
+        let mut st = self.lock();
+        if !st.coop_guest_mode {
+            return false;
+        }
+        if !unlocked {
+            return true;
+        }
+        if let Some((t, p)) = st.doors.target.filter(|(_, p)| p.form_id == door) {
+            let id = p.form_id;
+            if st.vehicles.contains_key(&t) {
+                st.doors.intent = Some((t, id));
+            } else {
+                st.doors.rig_intent = Some(id);
+            }
+        }
+        true
+    }
+    pub fn take_door_intent(&self) -> Option<(HandleToken, u32)> {
+        self.lock().doors.intent.take()
+    }
+    pub fn take_door_placement(&self) -> Option<(HandleToken, u32, [f32; 3], [f32; 4])> {
+        self.lock().doors.outgoing.take()
+    }
+    pub fn queue_driver_door(&self, t: HandleToken, actor: u32, peer: u8, door: u32) {
+        let mut st = self.lock();
+        if !st.coop_guest_mode && st.doors.remote.is_none() {
+            st.doors.remote = Some((t, actor, peer, door));
+        }
+    }
+    pub fn follow_vehicle_door(&self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4]) {
+        let mut st = self.lock();
+        if !st.coop_guest_mode {
+            return;
+        }
+        st.doors.worlds.insert(t, world);
+        let Some(v) = st.vehicles.get_mut(&t) else {
+            return;
+        };
+        v.remote_pose_override = Some((pos, rot, 0.));
+        v.last_state.pos = pos;
+        v.last_state.rot = rot;
+        let Some(i) = v.seats.iter().position(|a| *a == Some(PLAYER_REF)) else {
+            return;
+        };
+        let Some(s) = v.spec.seats.get(i) else { return };
+        let feet = transform_point(pos, rot, s.local_pos);
+        let forward = Quat::from_array(rot) * Vec3::Y;
+        st.doors.follow = Some(Travel {
+            world: Some(world),
+            interior: None,
+            feet,
+            heading_deg: forward.x.atan2(forward.y).to_degrees(),
+            pitch_deg: None,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RiderArrival {
+    pub(crate) door: u32,
+    pub(crate) world: u32,
+    pub(crate) pos: [f32; 3],
+    pub(crate) rot: [f32; 4],
+    pub(crate) feet: [f32; 3],
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DoorLoading<'w> {
+    loading: Option<ResMut<'w, crate::loading::Loading>>,
+    requests: Option<ResMut<'w, Messages<crate::loading::TravelRequest>>>,
+}
+
+pub(crate) fn remote_doors(
+    bridge: Option<Res<Phase2dBridge>>,
+    mut phys: Option<ResMut<PhysState>>,
+    mut sim: Option<ResMut<SimState>>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    play: Option<Res<crate::PlayWorld>>,
+    data: Option<Res<nvf_assets::GameData>>,
+    travel: DoorLoading,
+) {
+    let DoorLoading { mut loading, mut requests } = travel;
+    let (Some(b), Some(phys), Some(sim), Some(play), Some(screen), Some(messages)) = (
+        bridge.as_deref(),
+        phys.as_deref_mut(),
+        sim.as_deref_mut(),
+        play.as_deref(),
+        loading.as_deref_mut(),
+        requests.as_deref_mut(),
+    ) else {
+        return;
+    };
+    if screen.active() {
+        return;
+    }
+    let mut send = |travel| {
+        screen.black_next = true;
+        messages.write(crate::loading::TravelRequest(travel));
+    };
+    let here = phys.location();
+    let (trip, project, driver_actor) = {
+        let mut st = b.lock();
+        if st.coop_guest_mode {
+            if let Some(t) = st.doors.follow.take() {
+                if let Some((mount, door, pos, rot)) = st.doors.replica.take() {
+                    if let Some((from_cell, to_cell, to_worldspace)) = link(sim, door, here.world) {
+                        let event = DoorEvent {
+                            token: mount.token,
+                            kind: mount.kind(),
+                            persist_id: mount.persist_id.clone(),
+                            door,
+                            from_cell,
+                            to_cell,
+                            to_worldspace,
+                            phase: "replica",
+                            pos,
+                            rot,
+                            seat_pos: t.feet,
+                        };
+                        st.doors.pending = Some(Trip {
+                            mount,
+                            event,
+                            travel: t,
+                            origin: here.world,
+                        });
+                    }
+                }
+                send(t)
+            }
+            return;
+        }
+        let Some((token, actor, peer, door)) = st.doors.remote.take() else {
+            return;
+        };
+        if st.doors.pending.is_some() || here.interior.is_some() {
+            return;
+        }
+        let Some(mount) = st.mount_for(token, actor) else {
+            return;
+        };
+        let (owner, driver) = if let Some(v) = st.vehicles.get(&token) {
+            (
+                v.vehicle_owner,
+                v.seats.iter().zip(&v.spec.seats).any(|(a, s)| {
+                    *a == Some(actor) && s.role == fnv_codemod::phase2d::SeatRole::Driver
+                }),
+            )
+        } else {
+            // The host mod assigns a declared rig's driver. The peer cannot name an actor or a rig.
+            (
+                crate::vehicle_custom::VehicleOwner::CoopPlayer(peer),
+                st.doors
+                    .policies
+                    .get(&token)
+                    .is_some_and(|p| p.driver == Some(actor)),
+            )
+        };
+        let Some(d) = sim.refs.get(FormId(door)) else {
+            return;
+        };
+        let Some(tp) = d.teleport else { return };
+        let origin = st.doors.worlds.get(&token).copied().unwrap_or(here.world);
+        let dest = link(sim, door, origin);
+        let near = mount.reaches(d.pos);
+        let locked = !matches!(
+            crate::activate::describe(sim, play.index, door),
+            Some((_, Action::Travel { .. }))
+        );
+        if !valid_intent(owner, peer, driver, dest.is_some(), near, locked)
+            || !sim.present(door)
+            || !matches!(sim.world.is_enabled(FormId(door)), Ok(true))
+        {
+            return;
+        }
+        let Some((from_cell, to_cell, to_worldspace)) = dest else {
+            return;
+        };
+        let travel = Travel {
+            world: Some(to_worldspace),
+            interior: None,
+            feet: tp.pos,
+            heading_deg: crate::activate::outcome::heading_deg(tp.rot),
+            pitch_deg: None,
+        };
+        let event = DoorEvent {
+            token,
+            kind: mount.kind(),
+            persist_id: mount.persist_id.clone(),
+            door,
+            from_cell,
+            to_cell,
+            to_worldspace,
+            phase: "start",
+            pos: mount.pos,
+            rot: mount.rot,
+            seat_pos: mount.riders[&actor].world(mount.pos, mount.rot),
+        };
+        let trip = Trip {
+            mount,
+            event,
+            travel,
+            origin,
+        };
+        st.doors.pending = Some(trip.clone());
+        (trip, st.doors.project, actor)
+    };
+    if !notify(script.as_deref_mut(), sim, &trip, "request") {
+        b.lock().doors.pending = None;
+        return;
+    }
+    notify(script.as_deref_mut(), sim, &trip, "start");
+    if trip.mount.riders.contains_key(&PLAYER_REF) {
+        send(trip.travel);
+        return;
+    }
+    // An unmounted host never changes location. Resolve the landing in a separate physics world.
+    let mut destination = phys.staged_like(play, trip.travel.destination(here));
+    destination.load_arrival(
+        &crate::phys::LoadCtx {
+            d: play,
+            sim,
+            data: data.as_deref(),
+        },
+        trip.travel.feet,
+    );
+    let mut trip = trip;
+    if let Some((pos, rot)) = placement(&mut destination, &trip, project.as_ref()) {
+        let world = trip.event.to_worldspace;
+        if b.lock().relocate(phys, &trip.mount, world, pos, rot) {
+            trip.event.pos = pos;
+            trip.event.rot = rot;
+            for (&actor, &a) in &trip.mount.riders {
+                let feet = a.world(pos, rot);
+                if let Ok(r) = sim.world.get(FormId(actor)) {
+                    r.pos = feet;
+                    r.cell = Some(FormId(trip.event.to_cell));
+                }
+                if actor == driver_actor {
+                    trip.event.seat_pos = feet;
+                }
+            }
+            b.lock()
+                .doors
+                .replicate(&trip.mount, trip.event.door, world, pos, rot);
+            notify(script.as_deref_mut(), sim, &trip, "placed");
+            notify(script.as_deref_mut(), sim, &trip, "done");
+        }
+    }
+    b.lock().doors.pending = None;
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn mesh_ride(token: HandleToken) -> DoorRide {
+        DoorRide {
+            root: Entity::PLACEHOLDER,
+            token,
+            pos: [0.; 3],
+            rot: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array(),
+            half: Vec3::new(60., 20., 30.),
+            chassis: Some(77),
+            seat: [10., 0., 45.],
+            passenger: Some((99, [-20., 0., 42.])),
+            driver: true,
+        }
+    }
+
+    fn pick_mount(enabled: bool) -> Option<Mount> {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let mut st = bridge.lock();
+        st.doors.ride = Some(mesh_ride(token));
+        st.doors.configure(super::super::tests::owner("test"), token, enabled, 1.);
+        st.mount_for(token, PLAYER_REF)
+    }
+
+    fn panel(id: u32, x: f32, y: f32) -> DoorBounds {
+        DoorBounds { id, entry: None, near: [x, y, 30.] }
+    }
+
+    const EYE: [f32; 3] = [0., 0., 60.];
+    const LOOK: [f32; 3] = [0., 1., 0.];
+
+    pub(crate) fn mounted_target(id: u32) -> Phase2dBridge {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let mut st = bridge.lock();
+        st.doors.ride = Some(mesh_ride(token));
+        st.doors.configure(super::super::tests::owner("test"), token, true, 4.);
+        st.doors.mounted = true;
+        st.doors.target = Some((token, aim::Pick {
+            form_id: id,
+            distance: 100.,
+            source: aim::Source::Bounds,
+        }));
+        st.doors.tap = true;
+        drop(st);
+        bridge
+    }
+
+    #[test]
+    fn fallback_sees_through_linked_frame_but_not_a_wall_behind_it() {
+        use crate::activate::tests::{placed, scene};
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let mut forms = FormStore::default();
+        forms.sigs.insert(FormId(20), *b"STAT");
+        let mut refs = RefTable::default();
+        let mut door = placed(1, 10, 100);
+        door.linked = Some(FormId(2));
+        refs.refs.insert(door.id, door);
+        for id in [2, 3] {
+            refs.refs.insert(FormId(id), placed(id, 20, 100));
+        }
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(refs));
+        let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+        let mut m = pick_mount(true).unwrap();
+        m.rot = Quat::IDENTITY.to_array();
+        m.pos = [0., 0., 70.];
+        let pick = |boxes: &[(u32, f32)]| {
+            let mut app = scene(boxes);
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            let door = DoorBounds { id: 1, entry: None, near: [100., 0., 100.] };
+            m.pick_door([0., 0., 100.], LOOK, None, [door].into_iter(), |_| true,
+                |b| m.clear_segment(&mut phys, &sim, b))
+        };
+        assert!(pick(&[(77, 20.), (2, 45.), (1, 95.)]).is_some());
+        assert!(pick(&[(2, 45.), (3, 70.), (1, 95.)]).is_none());
+    }
+
+    #[test]
+    fn gate_frame_between_panels_still_targets_the_gate() {
+        let m = pick_mount(true).unwrap();
+        let frame = aim::RayHit { form_id: Some(1), distance: 90. };
+        let gate = panel(0x00116425, 14., 100.);
+        let picked = m.pick_door(EYE, LOOK, Some(frame), [gate].into_iter(), |id| id == 0x00116425, |_| true);
+        assert_eq!(picked.unwrap().form_id, 0x00116425);
+    }
+
+    #[test]
+    fn nearest_in_cone_wins_unless_a_door_is_aimed_at() {
+        let m = pick_mount(true).unwrap();
+        let panels = || [panel(1, 0., 120.), panel(2, 20., 80.), panel(3, 40., 40.)].into_iter();
+        let picked = m.pick_door(EYE, LOOK, None, panels(), |_| true, |_| true);
+        assert_eq!(picked.unwrap().form_id, 2);
+        let frame = aim::RayHit { form_id: Some(4), distance: 110. };
+        let door = aim::RayHit { form_id: Some(1), distance: 120. };
+        let hit = aim::door_behind(Some(frame), Some(door), None, |id| id != 4);
+        let picked = m.pick_door(EYE, LOOK, hit, panels(), |id| id != 4, |_| true);
+        assert_eq!(picked.unwrap().form_id, 1);
+    }
+
+    #[test]
+    fn fallback_ignores_doors_behind_or_beyond_mount_reach() {
+        let m = pick_mount(true).unwrap();
+        let panels = [panel(1, 0., -80.), panel(2, 0., 131.)];
+        assert!(m.pick_door(EYE, LOOK, None, panels.into_iter(), |_| true, |_| true).is_none());
+    }
+
+    #[test]
+    fn an_interior_link_cannot_win_by_ray_or_proximity() {
+        use crate::activate::tests::placed;
+        use fnv_sim::{refs::Teleport, FormStore, RefTable, SimConfig, World};
+
+        let mut refs = RefTable::default();
+        refs.cell_world.insert(FormId(10), FormId(100));
+        let mut source = placed(1, 20, 10);
+        source.teleport = Some(Teleport {
+            door: FormId(2),
+            pos: [0.; 3],
+            rot: [0.; 3],
+            no_alarm: false,
+        });
+        refs.refs.insert(source.id, source);
+        refs.refs.insert(FormId(2), placed(2, 20, 11));
+        let forms: &'static FormStore = Box::leak(Box::default());
+        let refs = Box::leak(Box::new(refs));
+        let sim = SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) };
+        let m = pick_mount(true).unwrap();
+        let mut door = panel(1, 0., 80.);
+        door.entry = Some(80.);
+        let picked = m.pick_door(EYE, LOOK, None, [door].into_iter(), |id| link(&sim, id, 100).is_some(), |_| true);
+        assert!(picked.is_none());
+    }
+
+    #[test]
+    fn disabled_policy_cannot_pick_a_nearby_gate() {
+        let picked = pick_mount(false).and_then(|m| {
+            m.pick_door(EYE, LOOK, None, [panel(1, 0., 80.)].into_iter(), |_| true, |_| true)
+        });
+        assert!(picked.is_none());
+    }
+
+    #[test]
+    fn mesh_requires_live_ride_and_policy_and_uses_oriented_reach() {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let owner = super::super::tests::owner("test");
+        let mut st = bridge.lock();
+        st.doors.ride = Some(mesh_ride(token));
+        assert!(st.mount_for(token, PLAYER_REF).is_none());
+        st.doors.configure(owner.clone(), token, true, 1.);
+        let m = st.mount_for(token, PLAYER_REF).unwrap();
+        assert_eq!(m.kind(), HandleKind::MeshInstance);
+        assert_eq!(m.token, token);
+        assert!(m.reaches([0., 129., 30.]));
+        assert!(!m.reaches([0., 131., 30.]));
+        assert!(!m.reaches([91., 0., 30.]));
+        assert!(m.filter(&PhysState::default()).exclude.contains(&fnv_phys::Key::Ref(77)));
+        let feet = m.riders[&PLAYER_REF].world(m.pos, m.rot);
+        assert!(Vec3::from_array(feet).distance(Vec3::new(0., 10., 45.)) < 0.001);
+        st.doors.configure(owner.clone(), token, false, 1.);
+        assert!(st.mount_for(token, PLAYER_REF).is_none());
+        st.doors.configure(owner, token, true, 1.);
+        st.doors.ride = None;
+        assert!(st.mount_for(token, PLAYER_REF).is_none());
+    }
+
+    #[test]
+    fn mesh_door_reserves_activate_for_tap_and_dismounts_once_on_hold() {
+        let bridge = mounted_target(42);
+        let token = HandleToken::new(7).unwrap();
+        let input = |pressed, down, dt| {
+            let mut st = bridge.lock();
+            let mount = st.mount_for(token, PLAYER_REF);
+            activate_mount(&mut st, mount, pressed, down, dt);
+        };
+        input(true, true, 0.01);
+        assert!(bridge.reserve_activate());
+        assert!(!bridge.ride_dismount());
+        input(false, false, 0.01);
+        assert_eq!(bridge.mounted_tap(), Some(true));
+        assert!(!bridge.ride_dismount());
+        input(true, true, 0.01);
+        input(false, true, crate::activate::HOLD_ACTIVATE);
+        assert!(bridge.reserve_activate());
+        assert!(bridge.ride_dismount());
+        input(false, true, 0.01);
+        assert!(!bridge.ride_dismount());
+        input(false, false, 0.01);
+        assert_eq!(bridge.mounted_tap(), Some(false));
+        bridge.lock().doors.target = None;
+        assert!(!bridge.reserve_activate());
+    }
+
+    #[test]
+    fn mesh_transfer_keeps_one_binding_and_sends_only_the_passenger_arrival() {
+        use crate::coop_vehicles::Msg;
+        use fnv_codemod::phase2a::{MeshInstanceSpec, MeshTransform};
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = SimState::new(play.lo, play.schema, play.index);
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let owner = super::super::tests::owner("test");
+        let pos = [100., 200., 300.];
+        let rot = Quat::IDENTITY.to_array();
+        {
+            let mut st = bridge.lock();
+            st.bind(
+                owner.clone(),
+                token,
+                "ride".into(),
+                Some("state".into()),
+                ObjectSpec::Mesh(MeshInstanceSpec {
+                    asset: "assets/ride.glb".into(),
+                    transform: MeshTransform { translation: [0.; 3], rotation: rot, scale: 70. },
+                    tint: None,
+                    visible: true,
+                }),
+            );
+            st.bindings.get_mut(&token).unwrap().loaded = true;
+            st.doors.configure(owner, token, true, 4.);
+            st.doors.ride = Some(mesh_ride(token));
+            assert!(st.mount_for(token, 99).is_none());
+            let m = st.mount_for(token, PLAYER_REF).unwrap();
+            assert!(st.relocate(&mut PhysState::default(), &m, 2, pos, rot));
+            st.doors.replicate(&m, 42, 2, pos, rot);
+        }
+        bridge.queue_rig_door(99, 1, 42);
+        assert!(bridge.lock().doors.remote.is_none());
+        assert!(bridge.take_door_placement().is_none());
+        let arrivals = bridge.take_declared_arrivals();
+        assert_eq!(arrivals.len(), 1);
+        assert_eq!(arrivals[0].0, 99);
+        assert!(arrivals[0].1.from_host());
+        let Msg::RiderArrival { feet, id, .. } = &arrivals[0].1 else { panic!() };
+        assert_eq!(*feet, [80., 200., 342.]);
+        assert_eq!(id, "ride");
+        let saved = bridge.build_save_section(&sim).unwrap();
+        assert_eq!(saved.vehicles.len(), 1);
+        let row = &saved.vehicles[0];
+        assert_eq!((row.pos, row.rot), (pos, rot));
+        let obj = row.object.as_ref().unwrap();
+        assert_eq!(obj.space, Some(SavedObjectSpace::Exterior(2)));
+        assert_eq!(obj.persist_id, "ride");
+        assert_eq!(obj.data.as_deref(), Some("state"));
+        let fnv_save::SavedObjectKind::Mesh { scale, .. } = &obj.kind else { panic!() };
+        assert_eq!(*scale, 70.);
+
+        bridge.set_coop_guest_mode(true);
+        bridge.lock().doors.ride = Some(DoorRide {
+            driver: false,
+            passenger: None,
+            seat: [-20., 0., 42.],
+            ..mesh_ride(token)
+        });
+        let arrival = RiderArrival { door: 42, world: 2, pos, rot, feet: *feet };
+        bridge.follow_declared("test", "other", arrival);
+        assert!(bridge.lock().doors.follow.is_none());
+        bridge.follow_declared("test", id, arrival);
+        let st = bridge.lock();
+        let follow = st.doors.follow.unwrap();
+        assert_eq!(follow.feet, *feet);
+        assert!((follow.heading_deg - 90.).abs() < 0.001);
+        assert_eq!(st.doors.replica.as_ref().unwrap().0.token, token);
+    }
+
+    #[test]
+    fn requires_two_exteriors_in_current_world() {
+        assert_eq!(exterior(Some(FormId(1)), Some(FormId(2)), 1), Some(2));
+        assert_eq!(exterior(Some(FormId(1)), None, 1), None);
+        assert_eq!(exterior(None, Some(FormId(2)), 1), None);
+        assert_eq!(exterior(Some(FormId(2)), Some(FormId(1)), 1), None);
+    }
+    #[test]
+    fn reach_starts_at_rotated_chassis() {
+        let q = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2).to_array();
+        let test = |p| in_reach([0.; 3], q, Vec3::new(20., 90., 30.), p, 4. * M);
+        assert!(test([369.9, 0., 0.]));
+        assert!(!test([371., 0., 0.]));
+        assert!(!test([0., 350., 0.]));
+    }
+    #[test]
+    fn forward_first_then_bounded_navmesh() {
+        let mut attempts = 0;
+        let p = search(
+            Vec3::ZERO,
+            Vec3::Y,
+            |p| {
+                attempts += 1;
+                (p.y >= 69.).then_some(p)
+            },
+            || None,
+        );
+        assert_eq!(p, Some(Vec3::Y * 70.));
+        assert_eq!(attempts, 3);
+        let mut attempts = 0;
+        let p = search(
+            Vec3::ZERO,
+            Vec3::Y,
+            |p| {
+                attempts += 1;
+                (p.x > 0.).then_some(p)
+            },
+            || Some(Vec3::X * 20. * M),
+        );
+        assert_eq!(p, Some(Vec3::X * 20. * M));
+        assert_eq!(attempts, 26);
+        assert_eq!(
+            search(
+                Vec3::ZERO,
+                Vec3::Y,
+                |p| (p.x > 0.).then_some(p),
+                || Some(Vec3::X * 21. * M)
+            ),
+            None
+        );
+    }
+    #[test]
+    fn declared_and_engine_seats_follow_heading() {
+        for seat in [
+            Attachment::Seat([0., 12., 32.]),
+            Attachment::Declared([0., 12., 32.]),
+        ] {
+            let q = Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2);
+            let p = seat.world([1., 2., 3.], q.to_array());
+            assert!(Vec3::from_array(p).distance(Vec3::new(13., 2., 35.)) < 0.001);
+        }
+    }
+    #[test]
+    fn relocation_keeps_seats_and_one_saved_record() {
+        use fnv_codemod::phase2d::{SeatRole, SeatSpec};
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = SimState::new(play.lo, play.schema, play.index);
+        let b = Phase2dBridge::new();
+        let t = HandleToken::new(5).unwrap();
+        let o = super::super::tests::owner("test");
+        let mut spec = super::super::tests::sample_spec(false);
+        spec.seats.push(SeatSpec {
+            role: SeatRole::Passenger,
+            local_pos: [20., 0., 25.],
+            exit_offset: [90., 0., 0.],
+        });
+        {
+            let mut st = b.lock();
+            st.apply_command(o.clone(), Phase2dCommand::DefineVehicle { spec });
+            st.apply_command(
+                o.clone(),
+                Phase2dCommand::SpawnPersistentVehicle {
+                    token: t,
+                    vehicle_key: "buggy".into(),
+                    pos: [0.; 3],
+                    rot: Quat::IDENTITY.to_array(),
+                    persist_id: "one".into(),
+                    data: Some("state".into()),
+                },
+            );
+            st.reconcile_objects(SavedObjectSpace::Exterior(1), |_| true);
+            st.doors.configure(o, t, true, 4.);
+        }
+        b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+        b.engine_mount_actor(t, 1, 99).unwrap();
+        let m = b.lock().mount_for(t, PLAYER_REF).unwrap();
+        assert!(b.lock().relocate(
+            &mut PhysState::default(),
+            &m,
+            2,
+            [22.; 3],
+            Quat::IDENTITY.to_array()
+        ));
+        assert_eq!(
+            b.lock().vehicles[&t].seats,
+            vec![Some(PLAYER_REF), Some(99)]
+        );
+        let saved = b.build_save_section(&sim).unwrap();
+        assert_eq!(saved.vehicles.len(), 1);
+        let row = &saved.vehicles[0];
+        let obj = row.object.as_ref().unwrap();
+        assert_eq!(obj.space, Some(SavedObjectSpace::Exterior(2)));
+        assert_eq!(obj.persist_id, "one");
+        assert_eq!(obj.data.as_deref(), Some("state"));
+        assert_eq!(row.pos, [22.; 3]);
+    }
+    #[test]
+    fn only_owner_driver_at_unlocked_exterior_can_request() {
+        use crate::vehicle_custom::VehicleOwner::CoopPlayer;
+        assert!(valid_intent(CoopPlayer(1), 1, true, true, true, false));
+        assert!(!valid_intent(CoopPlayer(2), 1, true, true, true, false));
+        for (driver, ext, near, locked) in [
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            assert!(!valid_intent(CoopPlayer(1), 1, driver, ext, near, locked));
+        }
+    }
+    #[test]
+    fn declared_rig_authority_and_wire_direction() {
+        use crate::coop_vehicles::Msg;
+        let mut state = State::default();
+        let t = HandleToken::new(3).unwrap();
+        let owner = super::super::tests::owner("test");
+        state.rider(owner.clone(), t, 54, Some([0.; 3]));
+        state.rider(owner.clone(), t, 55, Some([1.; 3]));
+        assert_eq!(state.policies[&t].driver, Some(54));
+        state.rider(owner, t, 54, None);
+        assert_eq!(state.policies[&t].driver, None);
+        let m = Msg::RiderArrival {
+            mod_id: "test".into(),
+            id: "one".into(),
+            door: 42,
+            world: 5,
+            pos: [1.; 3],
+            rot: Quat::IDENTITY.to_array(),
+            feet: [2.; 3],
+        };
+        assert!(m.from_host());
+        assert_eq!(Msg::decode(&m.encode()), Some(m));
+        assert!(!Msg::RigDoorIntent { door: 4 }.from_host());
+    }
+    #[test]
+    fn wire_rejects_truncated_and_invalid_placement() {
+        use crate::coop_vehicle_seats::Msg;
+        for msg in [
+            Msg::DoorIntent {
+                vehicle_id: 7,
+                door: 9,
+            },
+            Msg::DoorPlaced {
+                vehicle_id: 7,
+                world: 2,
+                pos: [5.; 3],
+                rot: Quat::IDENTITY.to_array(),
+            },
+        ] {
+            let mut blob = msg.encode();
+            assert_eq!(Msg::decode(&blob), Some(msg));
+            blob.pop();
+            assert_eq!(Msg::decode(&blob), None);
+        }
+        let blob = Msg::DoorPlaced {
+            vehicle_id: 1,
+            world: 2,
+            pos: [f32::NAN; 3],
+            rot: Quat::IDENTITY.to_array(),
+        }
+        .encode();
+        assert_eq!(Msg::decode(&blob), None);
+    }
+}

@@ -94,6 +94,11 @@ impl IdlePlay {
         IdlePlay { keys, t: 0.0, age: 0.0, passes: passes.map(|n| n.max(1)), out: None, hold: 0.0, clamp: false }
     }
 
+    /// A clip that something else played to its end: its last pose, fading out.
+    pub fn played_out(keys: IdleKeys) -> IdlePlay {
+        IdlePlay { t: keys.length, age: keys.blend_in, out: Some(0.0), ..IdlePlay::new(keys, Some(1)) }
+    }
+
     /// [design, #2685] Hold the final sample without fading; stop still releases it.
     pub fn clamped(mut self) -> Self {
         self.clamp = true;
@@ -201,6 +206,17 @@ mod tests {
 
     fn keys(list: &[(f32, &str)]) -> Vec<(f32, String)> {
         list.iter().map(|(t, s)| (*t, s.to_string())).collect()
+    }
+
+    #[test]
+    fn a_clip_played_out_elsewhere_only_fades() {
+        let mut p = IdlePlay::played_out(IdleKeys::read(0.0, 2.0, &[]));
+        assert!(p.ended() && !p.gone());
+        assert_eq!((p.time(), p.weight()), (2.0, 1.0), "its last pose, in full");
+        p.advance(DEFAULT_FADE / 2.0);
+        assert!((p.weight() - 0.5).abs() < 1e-5 && p.time() == 2.0);
+        p.advance(DEFAULT_FADE);
+        assert!(p.gone() && p.weight() == 0.0);
     }
 
     #[test]

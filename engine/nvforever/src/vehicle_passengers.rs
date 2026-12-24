@@ -1,0 +1,3894 @@
+//! Passengers in mod vehicles (`truck.glb`, `highwayman.glb`) and on the
+//! motorcycle's rear pillion seat (`moto.glb`), for companions and co-op players.
+//!
+//! - **Companions**: when a driver takes a vehicle, eligible human-sized followers walk
+//!   to the nearest free passenger seat, lerp into the seat over [`GET_IN_DURATION`] (0.6 s)
+//!   while playing the engine's chair sitting idle (`Furnishings::vehicle_sit_clip`), stay
+//!   locked to the chassis with zero lag and collision off, and exit at the door marker on
+//!   their side when the driver exits. Non-human followers (super mutants, nightkin, robots
+//!   like ED-E, dogs like Rex, oversized/undersized races) and overflow followers when no
+//!   seat is free sprint after the vehicle, catching up by teleporting behind it only when
+//!   more than [`CATCHUP_DISTANCE_M`] (60 m) behind and out of the player's view.
+//! - **Co-op players**: a guest pressing the enter key near a vehicle sends a reliable
+//!   request to the host. The host assigns car seats by row and distance and fills
+//!   the motorcycle driver seat before the pillion. Seat
+//!   assignments ride on `nvf_coop::net::PlayerState::vehicle_seats` so every client and
+//!   late joiner sees who sits where.
+
+pub(crate) mod grips;
+mod rig_collision;
+pub mod throws;
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use fnv_actor::resolve::HUMAN_SKELETON;
+use fnv_sim::FormId;
+use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
+use nvf_assets::anim_play::BoundClip;
+use nvf_assets::model::ModelCtx;
+use nvf_coop::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEATS};
+use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+use nvf_play::codemod_p2a::fnv_codemod::phase2d::{SeatRole, VehicleControls};
+use nvf_play::codemod_p2d::{
+    find_safe_dismount_spot, find_seat_exit_spot, place_dismounted_player, GuestSeatRequest, Phase2dBridge,
+};
+use nvf_play::codemod_ride::{
+    bike_frame_from_rotation, bike_rotation_from_frame, pillion_world_pos_bevy, wheel_pose, RideMesh, RidePose, RideToggle,
+    STAND_LYING_UP,
+};
+use nvf_play::codemod_p2b::CameraLayerState;
+use nvf_play::control::{LayerPlacement, PlayerControl};
+use nvf_play::PlayerCamera;
+use nvf_play::coop_tables::{game, Tables};
+use nvf_play::coop_vehicle_seats::{Msg as SeatWireMsg, PartsWire, VehicleParts, BARS_MOST, MAX_WHEELS};
+use nvf_play::codemod_p2d::vehicle_contact_aid as contact_aid;
+use nvf_play::furniture::PlayerSeat;
+use nvf_play::phys::PhysState;
+use nvf_play::player::Player;
+use nvf_play::script::ScriptState;
+use nvf_play::sim::SimState;
+use nvf_play::space;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+
+use crate::actors::ActorWorld;
+use crate::codemod_vehicles::{chassis_frame, seat_facing_name, seat_marker_name, CodemodVehiclesRenderState};
+use crate::dialogue_look::BodyHeld;
+use crate::furniture::Furnishings;
+use crate::limbs::{ActorRig, SKULL_SHARE};
+use crate::residents::{RemotePose, Residents};
+use crate::vehicle_lights::{vehicle_id_for, vehicle_label_from_asset, VehicleAssetName};
+
+pub(crate) mod motion;
+
+const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
+const UNITS_PER_M: f32 = 70.0;
+
+/// Get-in lerp duration from door/approach point into the seat, in seconds.
+pub const GET_IN_DURATION: f32 = 0.6;
+/// Distance threshold (metres) before a non-seated follower may catch-up teleport.
+pub const CATCHUP_DISTANCE_M: f32 = 60.0;
+/// Distance threshold in game units (`60 m * 70 u/m = 4200 u`).
+pub const CATCHUP_DISTANCE_U: f32 = CATCHUP_DISTANCE_M * UNITS_PER_M;
+/// How far behind the vehicle (game units) a catch-up teleport places a follower (`14 m`).
+pub const CATCHUP_BEHIND_U: f32 = 14.0 * UNITS_PER_M;
+/// Cosine of the half-angle used to judge whether a follower is outside the player's view (`60 deg`).
+pub const OUT_OF_VIEW_HALF_FOV_COS: f32 = 0.5;
+
+/// Acceptable human-sized skeleton height bounds in game units (~1.28 m .. ~2.21 m).
+pub const HUMAN_SKELETON_MIN_U: f32 = 90.0;
+pub const HUMAN_SKELETON_MAX_U: f32 = 155.0;
+/// Acceptable effective race * NPC * placement scale multiplier for human-sized seating.
+pub const HUMAN_SIZE_MIN: f32 = 0.80;
+pub const HUMAN_SIZE_MAX: f32 = 1.22;
+
+const APPROACH_WALK_SPEED: f32 = 175.0;
+const APPROACH_RUN_SPEED: f32 = 380.0;
+const FOLLOWER_SPRINT_SPEED: f32 = 430.0;
+const BOARD_REACH_U: f32 = 145.0;
+const FOLLOW_STOP_DIST_U: f32 = 240.0;
+const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
+const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
+
+struct ContactTrace {
+    id: u32,
+    other: u32,
+    stamp: u32,
+    closing: f32,
+    dv: f32,
+    next: usize,
+}
+
+fn trace_contacts(state: &mut VehiclePassengersState, world: &PassengerWorldParams,
+                  vehicles: &[LiveVehicleInfo], at: f64, side: &str) {
+    if !vehicles.is_empty() && contact_aid() && (at - state.last_trace_sample).abs() >= 0.04 {
+        state.last_trace_sample = at;
+        for v in vehicles.iter().filter(|v| v.seats.iter().any(|s| s.occupant.is_some())) {
+            info!("vehicle track {side}: t={at:.3} id={:08X} pos={:?} vel_u_s={:?} speed_kmh={:.2}",
+                v.vehicle_id, v.pos_game, v.velocity, v.speed_kmh);
+        }
+    }
+    if state.traces.is_empty() { return; }
+    let Some(bridge) = world.bridge2d.as_deref() else { return };
+    state.traces.retain_mut(|trace| {
+        let elapsed = at - f64::from(trace.stamp) * 0.001;
+        let offset = [0, 1, 3, 5][trace.next];
+        if elapsed < f64::from(offset) - 0.0005 { return true; }
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == trace.id) else { return false };
+        let LiveVehicleRef::Car(token) = v.kind else { return false };
+        if let Some((owner, slot, dents, severity)) = bridge.contact_diagnostics(token) {
+            let values = world.replication.as_deref().map(|r| r.object_state_fingerprints(&owner, &slot));
+            info!("vehicle contact {side}: stamp_ms={} id={:08X} other={:08X} net={} slot={slot} +{offset}s elapsed={elapsed:.3} pos={:?} rot={:?} vel_u_s={:?} closing_m_s={:.3} dv_m_s={:.3} dents={dents} severity={severity:.4} state={values:?}",
+                trace.stamp, trace.id, trace.other, bridge.seat_net(token), v.pos_game, v.rot_game, v.velocity, trace.closing, trace.dv);
+        }
+        trace.next += 1;
+        trace.next < 4
+    });
+}
+const DEFAULT_SIT_BIP01_Z: f32 = 36.0;
+
+// ---- Pure rules (unit-tested) ------------------------------------------------------------
+
+/// Anatomy facts used to decide whether an actor is human-sized and eligible for a seat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActorSeatAnatomy {
+    /// True when the actor's base is a `CREA` / `LVLC` creature record rather than an `NPC_`.
+    pub is_creature: bool,
+    /// Optional creature type string from `CREA DATA` (e.g. `"Robot"`, `"Animal"`).
+    pub creature_kind: Option<String>,
+    /// Normalized or raw skeleton path (e.g. `meshes\characters\_male\skeleton.nif`).
+    pub skeleton: String,
+    /// Measured bind-pose standing height of the skeleton in game units, if known.
+    pub skeleton_height_u: Option<f32>,
+    /// Race height multiplier from `RACE DATA` for the actor's sex (`~1.0` for humans).
+    pub race_height: f32,
+    /// NPC own height multiplier (`NAM6`) times placement/script scale (`~1.0` for standard adults).
+    pub actor_scale: f32,
+    /// True when the race carries the `Child` flag.
+    pub is_child: bool,
+    /// Optional race Editor ID (e.g. `Caucasian`, `Ghoul`, `SuperMutant`).
+    pub race_edid: Option<String>,
+}
+
+/// Classify whether an actor may sit in a vehicle seat or must follow on foot.
+///
+/// Rejects super mutants, nightkin, robots (e.g. ED-E), dogs/cyberdogs (e.g. Rex),
+/// non-human skeletons, out-of-range skeleton heights, child races, and oversized or
+/// undersized race scales. Accepts human-sized NPCs (including ghouls like Raul).
+pub fn classify_seat_eligibility(a: &ActorSeatAnatomy) -> Result<(), &'static str> {
+    let skel_lower = a.skeleton.replace('/', "\\").to_ascii_lowercase();
+    let race_lower = a
+        .race_edid
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind_lower = a
+        .creature_kind
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if a.is_creature {
+        if skel_lower.contains("nightkin") || race_lower.contains("nightkin") {
+            return Err("non-human creature (nightkin)");
+        }
+        if skel_lower.contains("supermutant")
+            || skel_lower.contains("behemoth")
+            || race_lower.contains("supermutant")
+        {
+            return Err("non-human creature (super mutant)");
+        }
+        if kind_lower.contains("robot")
+            || skel_lower.contains("eyebot")
+            || skel_lower.contains("robot")
+            || skel_lower.contains("securitron")
+            || skel_lower.contains("protectron")
+            || skel_lower.contains("handy")
+            || skel_lower.contains("gutsy")
+            || skel_lower.contains("sentrybot")
+        {
+            return Err("non-human creature (robot)");
+        }
+        if skel_lower.contains("dog") || skel_lower.contains("cyberdog") || skel_lower.contains("hound") {
+            return Err("non-human creature (dog)");
+        }
+        return Err("non-human creature");
+    }
+
+    if race_lower.contains("nightkin") {
+        return Err("non-human race (nightkin)");
+    }
+    if race_lower.contains("supermutant") || race_lower.contains("behemoth") {
+        return Err("non-human race (super mutant)");
+    }
+    if race_lower.contains("robot") || race_lower.contains("eyebot") || race_lower.contains("dog") {
+        return Err("non-human race");
+    }
+
+    let human_skel = HUMAN_SKELETON.to_ascii_lowercase();
+    let is_human_skeleton = skel_lower.is_empty()
+        || skel_lower == human_skel
+        || skel_lower.ends_with(r"characters\_male\skeleton.nif")
+        || skel_lower.ends_with(r"characters\_female\skeleton.nif");
+    if !is_human_skeleton {
+        if skel_lower.contains("supermutant") || skel_lower.contains("nightkin") {
+            return Err("non-human skeleton (super mutant)");
+        }
+        if skel_lower.contains("robot") || skel_lower.contains("eyebot") {
+            return Err("non-human skeleton (robot)");
+        }
+        return Err("non-human skeleton");
+    }
+
+    if a.is_child {
+        return Err("child race");
+    }
+
+    if let Some(h) = a.skeleton_height_u {
+        if !h.is_finite() || h < HUMAN_SKELETON_MIN_U || h > HUMAN_SKELETON_MAX_U {
+            return Err("skeleton height out of human range");
+        }
+    }
+
+    let effective_size = a.race_height * a.actor_scale;
+    if !effective_size.is_finite() || effective_size > HUMAN_SIZE_MAX {
+        return Err("oversized race");
+    }
+    if effective_size < HUMAN_SIZE_MIN {
+        return Err("undersized race");
+    }
+
+    Ok(())
+}
+
+/// Candidate seat passed to [`choose_nearest_free_seat`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatCandidate {
+    pub index: usize,
+    pub role: SeatRole,
+    pub world_pos: [f32; 3],
+    pub occupied: bool,
+}
+
+/// Choose the nearest free seat to `actor_pos`, front row first.
+///
+/// - When `allow_driver` is `false` (companions, or co-op guests on motorcycles), driver
+///   seats (`SeatRole::Driver`) are skipped.
+/// - When `allow_driver` is `true` (co-op guests on Phase 2D cars), all free seats are
+///   considered, so the driver seat is taken only if it is empty and nearest (or the only
+///   free seat).
+pub fn choose_nearest_free_seat(
+    seats: &[SeatCandidate],
+    actor_pos: [f32; 3],
+    allow_driver: bool,
+) -> Option<usize> {
+    rank_free_seats(seats, actor_pos, allow_driver, true)
+}
+
+fn rank_free_seats(
+    seats: &[SeatCandidate],
+    actor_pos: [f32; 3],
+    allow_driver: bool,
+    front_first: bool,
+) -> Option<usize> {
+    let mut best: Option<(usize, (bool, f32))> = None;
+    for s in seats {
+        if s.occupied {
+            continue;
+        }
+        if !allow_driver && matches!(s.role, SeatRole::Driver) {
+            continue;
+        }
+        let dx = s.world_pos[0] - actor_pos[0];
+        let dy = s.world_pos[1] - actor_pos[1];
+        let dz = s.world_pos[2] - actor_pos[2];
+        // The front row (the first two authored seats: driver and front passenger) fills
+        // before any back seat; distance only chooses within a row.
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let rank = (front_first && s.index >= 2, d2);
+        if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+            best = Some((s.index, rank));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Whether a guest's request point lies at a back seat, so the guest asked for the back row.
+/// A mod that wants the front row filled first asks for a front seat itself.
+fn asks_for_back_seat(seats: &[SeatCandidate], pos: [f32; 3]) -> bool {
+    let d2 = |s: &SeatCandidate| (0..3).map(|i| (s.world_pos[i] - pos[i]).powi(2)).sum::<f32>();
+    seats
+        .iter()
+        .min_by(|a, b| d2(a).total_cmp(&d2(b)))
+        .is_some_and(|s| s.index >= 2)
+}
+
+/// Action taken each tick for a non-seated follower chasing a vehicle on foot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FollowAction {
+    /// Keep sprinting toward the vehicle.
+    Sprint,
+    /// Catch-up teleport behind the vehicle (only when > 60 m behind and out of view).
+    CatchupTeleport { target_pos: [f32; 3] },
+}
+
+/// Return true when `target_pos` lies outside the camera's forward viewing cone defined by
+/// `half_fov_cos` (e.g. `cos(60°) = 0.5`).
+pub fn is_out_of_view(
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    target_pos: [f32; 3],
+    half_fov_cos: f32,
+) -> bool {
+    let to = Vec3::from_array(target_pos) - Vec3::from_array(cam_pos);
+    let len = to.length();
+    if len <= 1e-3 {
+        return false;
+    }
+    let fwd = Vec3::from_array(cam_fwd).normalize_or(Vec3::Y);
+    (to / len).dot(fwd) < half_fov_cos
+}
+
+/// Evaluate whether a non-seated follower should keep sprinting or catch-up teleport behind
+/// the vehicle. Teleports ONLY when more than 60 m (`4200` game units) away AND out of the
+/// player's view.
+pub fn evaluate_follow_on_foot(
+    follower_pos: [f32; 3],
+    vehicle_pos: [f32; 3],
+    vehicle_fwd: [f32; 3],
+    cam_pos: [f32; 3],
+    cam_fwd: [f32; 3],
+    half_fov_cos: f32,
+) -> FollowAction {
+    let dist = (Vec3::from_array(follower_pos) - Vec3::from_array(vehicle_pos)).length();
+    if dist > CATCHUP_DISTANCE_U && is_out_of_view(cam_pos, cam_fwd, follower_pos, half_fov_cos) {
+        let fwd_xy = Vec3::new(vehicle_fwd[0], vehicle_fwd[1], 0.0).normalize_or(Vec3::Y);
+        let behind = Vec3::from_array(vehicle_pos) - fwd_xy * CATCHUP_BEHIND_U;
+        FollowAction::CatchupTeleport {
+            target_pos: behind.to_array(),
+        }
+    } else {
+        FollowAction::Sprint
+    }
+}
+
+/// Smoothstep interpolation for the 0.6 s get-in lerp.
+pub fn smoothstep01(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Interpolate world position and orientation during the 0.6 s get-in transition.
+pub fn interpolate_get_in_pose(
+    start_pos: [f32; 3],
+    start_rot: Quat,
+    seat_pos: [f32; 3],
+    seat_rot: Quat,
+    elapsed: f32,
+) -> ([f32; 3], Quat) {
+    let k = smoothstep01(elapsed / GET_IN_DURATION);
+    let pos = Vec3::from_array(start_pos).lerp(Vec3::from_array(seat_pos), k);
+    let rot = start_rot.slerp(seat_rot, k);
+    (pos.to_array(), rot)
+}
+
+// ---- Sitting pose component (read by locomotion::drive) ----------------------------------
+
+/// Attached to an actor entity while getting into or seated inside a mod vehicle or on a
+/// motorcycle's pillion seat. Read by `locomotion::drive` to play the chair sitting idle.
+#[derive(Component, Clone)]
+pub struct VehicleSeatedPose {
+    pub clip: Option<Arc<BoundClip>>,
+    pub elapsed: f32,
+    /// Pelvis height (`Bip01.z`) of the sitting clip in game units so the actor's hips align
+    /// cleanly onto the seat marker.
+    pub bip01_z: f32,
+    marker: Vec3,
+    frame: Quat,
+    /// What the hands hold, at the wheel or the bars.
+    grips: Option<grips::SeatGrips>,
+}
+
+impl VehicleSeatedPose {
+    pub fn pose(&self) -> Option<(Arc<BoundClip>, f32)> {
+        let clip = self.clip.clone()?;
+        let len = clip.clip.length();
+        let phase = if len > 1e-4 {
+            (self.elapsed / len).fract()
+        } else {
+            0.0
+        };
+        Some((clip, phase))
+    }
+}
+
+// ---- Runtime state -----------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VehicleOccupant {
+    Player(u8),
+    Npc(u32),
+}
+
+impl VehicleOccupant {
+    pub fn to_wire(self) -> (u8, u32) {
+        match self {
+            VehicleOccupant::Player(peer) => (vehicle_occupant_kind::PLAYER, u32::from(peer)),
+            VehicleOccupant::Npc(fid) => (vehicle_occupant_kind::NPC, fid),
+        }
+    }
+
+    pub fn from_wire(kind: u8, id: u32) -> Option<Self> {
+        match kind {
+            vehicle_occupant_kind::PLAYER => u8::try_from(id).ok().map(VehicleOccupant::Player),
+            vehicle_occupant_kind::NPC if id != 0 => Some(VehicleOccupant::Npc(id)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompanionStage {
+    Approaching {
+        vehicle_id: u32,
+        seat_index: usize,
+        pos: [f32; 3],
+        heading: f32,
+    },
+    Entering {
+        vehicle_id: u32,
+        seat_index: usize,
+        elapsed: f32,
+        start_pos: [f32; 3],
+        start_rot: Quat,
+    },
+    Seated {
+        vehicle_id: u32,
+        seat_index: usize,
+    },
+    FollowOnFoot {
+        vehicle_id: u32,
+        pos: [f32; 3],
+        heading: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TrackedCompanion {
+    name: String,
+    stage: CompanionStage,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LiveVehicleRef {
+    Car(HandleToken),
+    Bike(Entity),
+}
+
+#[derive(Clone, Debug)]
+struct LiveSeatInfo {
+    index: usize,
+    role: SeatRole,
+    seat_world_game: [f32; 3],
+    door_world_game: [f32; 3],
+    exit_offset: [f32; 3],
+    occupant: Option<u32>,
+    /// The way a body in this seat faces, when its model says so ([`seat_facing_name`]).
+    facing: Option<Quat>,
+    /// The driver's, on a model with grips.
+    grips: Option<grips::SeatGrips>,
+}
+
+#[derive(Clone, Debug)]
+struct LiveVehicleInfo {
+    vehicle_id: u32,
+    label: String,
+    kind: LiveVehicleRef,
+    pos_game: [f32; 3],
+    rot_game: [f32; 4],
+    frame: Quat,
+    fwd_game: Vec3,
+    up_game: Vec3,
+    heading: f32,
+    speed_kmh: f32,
+    velocity: [f32; 3],
+    seats: Vec<LiveSeatInfo>,
+    motions: nvf_play::codemod_p2d::SeatMotions,
+    exits: nvf_play::codemod_p2d::SeatExits,
+    moves: nvf_play::codemod_p2d::SeatMoves,
+}
+
+/// Central resource tracking companion seating/following and co-op vehicle seat sync.
+#[derive(Resource, Default)]
+pub struct VehiclePassengersState {
+    /// Host only: each bike as last sent, so one that still moves with nobody on it (going onto
+    /// its stand, sliding after a crash) is sent as often as a ridden one.
+    sent_bikes: HashMap<u32, SentBike>,
+    /// Host only: each vehicle's steering and wheels as last sent, and heartbeats since all were.
+    sent_parts: HashMap<u32, PartsWire>,
+    parts_beat: u32,
+    /// Guest only: the steering and wheels the host sends.
+    parts: HashMap<u32, RemoteParts>,
+    motion: motion::Frame,
+    driver_slots: BTreeMap<u32, usize>,
+    coop_connected: bool,
+    coop_is_host: bool,
+    local_peer_id: u8,
+    /// Mapping `peer_id -> actor reference` (host stand-in FormID or guest puppet ref).
+    peer_refs: HashMap<u8, u32>,
+    /// Authoritative seat table `(vehicle_id, seat_index) -> occupant`.
+    /// On solo/host this is owned locally; on a guest this mirrors the host's snapshot.
+    seats: BTreeMap<(u32, usize), VehicleOccupant>,
+    /// Active companion state machines keyed by companion FormID (solo & host only).
+    companions: BTreeMap<u32, TrackedCompanion>,
+    /// Keep ejected followers on foot until their driver leaves.
+    ejected: BTreeMap<u32, u32>,
+    /// Reliable launch actions may arrive before the seat snapshot.
+    pending_launches: Vec<(nvf_play::coop_vehicle_seats::Launch, f32)>,
+    /// Current drawn car seat for the late third-person player correction.
+    pub(crate) player_car_seat: Option<(Vec3, Quat)>,
+    /// Previous local guest seat assignment `(vehicle_id, seat_index)` to detect dismount.
+    guest_local_seat: Option<(u32, usize)>,
+    /// Guest only: throws the host sent, for [`throws::throw_people`].
+    heard_throws: Vec<throws::Heard>,
+    /// Guest only: how the player sits now.
+    seated: Option<throws::Seated>,
+    /// Guest only: the vehicle the player was just thrown from, and how long the host's seat table
+    /// may still show them in it.
+    thrown_out: Option<(u32, f32)>,
+    /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
+    camera_seat: Option<([f32; 3], [f32; 3])>,
+    /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
+    logged_player_seats: BTreeMap<u8, (u32, usize, String)>,
+    /// Throttle timers for periodic pose broadcast and guest driving input.
+    pose_sync_accum: f32,
+    drive_input_accum: f32,
+    /// Guest only: the heading last frame of the bike the player sits behind.
+    pillion_heading: Option<f32>,
+    /// Actor FormIDs currently locked to a vehicle seat with sitting pose.
+    seated_entities: BTreeSet<u32>,
+    /// Guest only: smoothed pose history of host-driven vehicles, and the local clock it runs on.
+    replicas: HashMap<u32, crate::vehicle_replica::VehicleReplica>,
+    rig_sync: rig_collision::SyncState,
+    sent_attachments: BTreeMap<u32, Option<u8>>,
+    attachment_space: u32,
+    remote_attachments: BTreeMap<u32, (crate::vehicle_replica::VehicleReplica, f64, bool)>,
+    held_attachment: Option<([f32; 3], [f32; 4])>,
+    // Untimestamped rig and attachment samples use local arrival time. Vehicle
+    // timestamps can jump on first sync or rewind to present a contact.
+    attachment_clock: f64,
+    replica_clock: f64,
+    replica_log_accum: f32,
+    /// Guest only: the host's clock by its newest pose, run on between packets.
+    newest_pose: Option<f64>,
+    moving: BTreeSet<u32>,
+    traces: Vec<ContactTrace>,
+    last_trace_sample: f64,
+    contact_frame: Option<f64>,
+    idle_sync_accum: f32,
+}
+
+/// A bike's place and turn as last sent.
+#[derive(Clone, Copy)]
+struct SentBike {
+    pos: Vec3,
+    rot: Quat,
+}
+
+impl SentBike {
+    fn moved(&self, now: &Self) -> bool {
+        self.pos.distance(now.pos) > 0.1 || self.rot.angle_between(now.rot) > 0.002
+    }
+}
+
+/// One vehicle's steering and wheels as the host sent them, drawn on the same clock as its pose.
+#[derive(Default)]
+struct RemoteParts {
+    seen: VecDeque<(f64, VehicleParts)>,
+    /// How far each wheel has turned, radians, and the time it was turned to.
+    spin: [f32; MAX_WHEELS],
+    drawn: Option<f64>,
+    /// A bike's bars, front and rear wheel, and where they are at rest.
+    nodes: [Option<(Entity, Transform)>; 3],
+}
+
+impl RemoteParts {
+    const KEEP: usize = 10;
+    /// Wheels still turning when packets stop coming run on this long, then stop over `FADE`.
+    const RUN_ON: f64 = 0.1;
+    const FADE: f64 = 0.15;
+
+    /// As they are at host time `t`. Parts that stand still are not sent, so after a gap they
+    /// were as last known until just before this.
+    fn push(&mut self, t: f64, parts: VehicleParts) {
+        // The host's clock began again.
+        if self.seen.back().is_some_and(|&(last, _)| t < last - 1.0) {
+            self.seen.clear();
+        }
+        if let Some(&(last, was)) = self.seen.back() {
+            if t <= last {
+                return;
+            }
+            if t - last > 0.1 {
+                self.seen.push_back((t - f64::from(POSE_SYNC_INTERVAL), was));
+            }
+        }
+        self.seen.push_back((t, parts));
+        while self.seen.len() > Self::KEEP {
+            self.seen.pop_front();
+        }
+    }
+
+    /// What to draw at `now`, as far behind as the vehicle's pose is; the newest is held.
+    fn at(&self, now: f64) -> VehicleParts {
+        let t = now - crate::vehicle_replica::RENDER_DELAY;
+        let Some(i) = self.seen.iter().position(|&(at, _)| at > t) else {
+            let Some(&(last, mut parts)) = self.seen.back() else { return VehicleParts::default() };
+            let left = 1.0 - ((t - last - Self::RUN_ON) / Self::FADE).clamp(0.0, 1.0) as f32;
+            for wheel in &mut parts.wheels {
+                wheel.speed *= left;
+            }
+            return parts;
+        };
+        let (tb, mut parts) = self.seen[i];
+        let Some(&(ta, a)) = i.checked_sub(1).and_then(|i| self.seen.get(i)) else { return parts };
+        let u = ((t - ta) / (tb - ta).max(1e-6)) as f32;
+        parts.steer = a.steer + (parts.steer - a.steer) * u;
+        for (b, a) in parts.wheels.iter_mut().zip(&a.wheels) {
+            b.speed = a.speed + (b.speed - a.speed) * u;
+            b.travel = a.travel + (b.travel - a.travel) * u;
+            b.slip = a.slip + (b.slip - a.slip) * u;
+        }
+        parts
+    }
+
+    /// What to draw at `now`, with the wheels turned on to then.
+    fn turn_to(&mut self, now: f64) -> VehicleParts {
+        let parts = self.at(now);
+        let dt = (now - self.drawn.replace(now).unwrap_or(now)).clamp(0.0, 0.25) as f32;
+        for (spin, wheel) in self.spin.iter_mut().zip(&parts.wheels) {
+            *spin = (*spin + wheel.speed * dt) % std::f32::consts::TAU;
+        }
+        parts
+    }
+
+    /// A bike's bars and wheels as they are at rest, for when it is no longer drawn from here.
+    fn put_back(&self, transforms: &mut Query<&mut Transform>) {
+        for (node, rest) in self.nodes.into_iter().flatten() {
+            if let Ok(mut tf) = transforms.get_mut(node) {
+                *tf = rest;
+            }
+        }
+    }
+
+    /// Turn a bike's bars and wheels to `parts`. `nodes` are its bars, front and rear wheel.
+    fn draw_bike(&mut self, parts: &VehicleParts, nodes: [Option<Entity>; 3], scale: f32, transforms: &mut Query<&mut Transform>) {
+        for (i, (kept, node)) in self.nodes.iter_mut().zip(nodes).enumerate() {
+            if kept.map(|k| k.0) != node {
+                *kept = node.and_then(|node| Some((node, *transforms.get(node).ok()?)));
+            }
+            let Some((node, rest)) = *kept else { continue };
+            let Ok(mut tf) = transforms.get_mut(node) else { continue };
+            *tf = match i.checked_sub(1) {
+                None => Transform { rotation: rest.rotation * Quat::from_rotation_y(parts.steer * BARS_MOST), ..rest },
+                Some(wheel) => wheel_pose(rest, -self.spin[wheel], parts.wheels[wheel].travel, scale),
+            };
+        }
+    }
+}
+
+impl VehiclePassengersState {
+    fn note_contact(&mut self, id: u32, other: u32, stamp: u32, closing: f32, dv: f32) {
+        if self.traces.len() < 64 && !self.traces.iter().any(|t| t.id == id && t.other == other
+            && stamp.saturating_sub(t.stamp) < 500) {
+            self.traces.push(ContactTrace { id, other, stamp, closing, dv, next: 0 });
+        }
+    }
+
+    pub fn set_coop_role<const MODDED: bool>(&mut self, connected: bool, is_host: bool, local_peer_id: u8) {
+        let was_guest = self.coop_connected && !self.coop_is_host;
+        if self.coop_connected && (!connected || self.coop_is_host != is_host) {
+            self.remote_attachments.clear();
+            self.sent_attachments.clear();
+            self.rig_sync.reset();
+        }
+        self.coop_connected = connected;
+        self.coop_is_host = is_host;
+        self.local_peer_id = local_peer_id;
+        if was_guest && (!connected || is_host) {
+            self.replicas.clear();
+            self.newest_pose = None;
+            self.attachment_clock = 0.0;
+            self.replica_clock = 0.0;
+            self.contact_frame = None;
+            self.drive_input_accum = 0.0;
+        }
+        if !connected {
+            self.sent_bikes.clear();
+            self.sent_parts.clear();
+            self.traces.clear();
+            self.moving.clear();
+        }
+        if !connected || (MODDED && was_guest && is_host) {
+            self.peer_refs.clear();
+            self.pending_launches.clear();
+            if was_guest {
+                self.seats.clear();
+                if MODDED {
+                    self.replicas.clear();
+                } else {
+                    self.guest_local_seat = None;
+                }
+            }
+        }
+    }
+
+    pub fn set_peer_refs(&mut self, refs: HashMap<u8, u32>) {
+        self.peer_refs = refs;
+    }
+
+    /// Which seat of the vehicle `actor` has, by its name in this game.
+    fn seat_in(&self, vehicle_id: u32, actor: u32) -> Option<usize> {
+        self.seats.iter().find_map(|(&(vid, seat), occ)| {
+            let here = match *occ {
+                VehicleOccupant::Npc(id) => id == actor,
+                VehicleOccupant::Player(id) if id == self.local_peer_id => actor == PLAYER_REF,
+                VehicleOccupant::Player(id) => {
+                    actor == nvf_play::coop_downed::PUPPET_BASE + u32::from(id) || self.peer_refs.get(&id) == Some(&actor)
+                }
+            };
+            (vid == vehicle_id && here).then_some(seat)
+        })
+    }
+
+    /// The other player whose body `actor` is here.
+    fn peer_of(&self, actor: u32) -> Option<u8> {
+        self.seats.values().find_map(|occ| match *occ {
+            VehicleOccupant::Player(id) if id != self.local_peer_id => {
+                let puppet = nvf_play::coop_downed::PUPPET_BASE + u32::from(id);
+                (actor == puppet || self.peer_refs.get(&id) == Some(&actor)).then_some(id)
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn remote_driver(&self, vehicle_id: u32, peer: u8) -> bool {
+        self.coop_is_host
+            && peer != 0
+            && self.driver_slots.get(&vehicle_id).is_some_and(|&slot| {
+                self.seats.get(&(vehicle_id, slot)) == Some(&VehicleOccupant::Player(peer))
+            })
+    }
+
+    /// Build the bounded `VehicleSeatSync` slice carried on `PlayerState` by the host.
+    pub fn wire_seat_entries(&self) -> Vec<VehicleSeatSync> {
+        let mut out = Vec::with_capacity(self.seats.len().min(MAX_VEHICLE_SEATS));
+        for (&(vehicle_id, seat_index), &occ) in &self.seats {
+            if out.len() >= MAX_VEHICLE_SEATS || vehicle_id == 0 || seat_index > 7 {
+                break;
+            }
+            let (occupant_kind, occupant_id) = occ.to_wire();
+            let entry = VehicleSeatSync {
+                vehicle_id,
+                seat_index: seat_index as u8,
+                occupant_kind,
+                occupant_id,
+            };
+            if entry.is_valid() {
+                out.push(entry);
+            }
+        }
+        out
+    }
+
+    /// Replace the guest's mirrored seat table with the host's authoritative `PlayerState` snapshot.
+    pub fn guest_apply_host_seats(&mut self, entries: &[VehicleSeatSync]) {
+        if !self.coop_connected || self.coop_is_host {
+            return;
+        }
+        let mut next = BTreeMap::new();
+        for &e in entries {
+            if !e.is_valid() {
+                continue;
+            }
+            if let Some(occ) = VehicleOccupant::from_wire(e.occupant_kind, e.occupant_id) {
+                next.insert((e.vehicle_id, usize::from(e.seat_index)), occ);
+            }
+        }
+        self.seats = next;
+    }
+
+    /// Return the current seat table (for tests).
+    #[cfg(test)]
+    pub fn seat_assignments(&self) -> &BTreeMap<(u32, usize), VehicleOccupant> {
+        &self.seats
+    }
+}
+
+// ---- Geometry & anatomy helpers ----------------------------------------------------------
+
+fn door_marker_name(seat_idx: usize) -> &'static str {
+    match seat_idx {
+        0 | 2 => "door_l",
+        _ => "door_r",
+    }
+}
+
+fn marker_world_bevy(
+    root: Entity,
+    marker: Entity,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<Vec3> {
+    let local = point_in_root(root, marker, transforms, parents)?;
+    Some(transforms.get(root).ok()?.transform_point(local))
+}
+
+pub(crate) fn point_in_root(
+    root: Entity,
+    marker: Entity,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<Vec3> {
+    let mut local = Vec3::ZERO;
+    let mut cur = marker;
+    let mut hops = 0usize;
+    while cur != root {
+        let tf = transforms.get(cur).ok()?;
+        local = tf.transform_point(local);
+        cur = parents.get(cur).ok()?.parent();
+        hops += 1;
+        if hops > 32 {
+            return None;
+        }
+    }
+    Some(local)
+}
+
+/// How `node` is turned from `root`, by the transforms as they are now.
+fn turn_in_root(
+    root: Entity,
+    node: Entity,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Option<Quat> {
+    let mut turn = Quat::IDENTITY;
+    let mut cur = node;
+    for _ in 0..=32 {
+        if cur == root {
+            return Some(turn);
+        }
+        turn = transforms.get(cur).ok()?.rotation * turn;
+        cur = parents.get(cur).ok()?.parent();
+    }
+    None
+}
+
+fn rotate_vec3_by_quat(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let raw = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
+    let quat = if raw.length_squared() > 1e-8 {
+        raw.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    (quat * Vec3::from_array(v)).to_array()
+}
+
+fn transform_point_game(pos: [f32; 3], rot: [f32; 4], local: [f32; 3]) -> [f32; 3] {
+    let r = rotate_vec3_by_quat(rot, local);
+    [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
+}
+
+fn heading_from_fwd(fwd: Vec3) -> f32 {
+    if fwd.x.hypot(fwd.y) > 1e-4 {
+        fwd.x.atan2(fwd.y).rem_euclid(std::f32::consts::TAU)
+    } else {
+        0.0
+    }
+}
+
+fn measure_skeleton_height(rig: &ActorRig) -> Option<f32> {
+    if let Some(&head_idx) = rig.skel.by_name.get("Bip01 Head") {
+        if let Some(aff) = rig.skel.bind_world.get(head_idx) {
+            let z = aff.translation.z;
+            if z.is_finite() && z > 1.0 {
+                return Some(z * (1.0 + SKULL_SHARE));
+            }
+        }
+    }
+    let mut max_z = 0.0_f32;
+    for aff in &rig.skel.bind_world {
+        let z = aff.translation.z;
+        if z.is_finite() && z > max_z {
+            max_z = z;
+        }
+    }
+    (max_z > 1.0).then_some(max_z)
+}
+
+fn inspect_actor_anatomy(
+    actor_id: u32,
+    base_id: u32,
+    actor_world: Option<&ActorWorld>,
+    sim: Option<&SimState>,
+    rig: Option<&ActorRig>,
+) -> ActorSeatAnatomy {
+    let placed_scale = sim
+        .and_then(|s| s.script_scale(actor_id).or_else(|| s.world.peek(FormId(actor_id)).and_then(|r| r.scale)))
+        .unwrap_or(1.0)
+        .max(0.1);
+    let skel_height = rig.and_then(measure_skeleton_height);
+
+    if let Some(aw) = actor_world {
+        let bf = FormId(base_id);
+        let is_crea = aw.actors.creatures.contains_key(&bf)
+            || aw.actors.leveled_creatures.contains_key(&bf)
+            || aw.actors.sigs.get(&bf).is_some_and(|sig| sig == b"CREA" || sig == b"LVLC");
+        if is_crea {
+            let crea = aw.actors.creatures.get(&bf);
+            let skeleton = rig
+                .map(|r| r.skeleton.clone())
+                .or_else(|| crea.and_then(|c| c.skeleton.clone()))
+                .unwrap_or_default();
+            let base_scale = crea.and_then(|c| c.base_scale).unwrap_or(1.0) as f32;
+            return ActorSeatAnatomy {
+                is_creature: true,
+                creature_kind: crea.and_then(|c| c.kind.clone()),
+                skeleton,
+                skeleton_height_u: skel_height,
+                race_height: 1.0,
+                actor_scale: base_scale * placed_scale,
+                is_child: false,
+                race_edid: crea.and_then(|c| c.edid.clone()),
+            };
+        }
+        if let Some(npc) = aw.actors.npcs.get(&bf) {
+            let race = npc.race.and_then(|r| aw.actors.races.get(&r));
+            let race_height = race
+                .map(|r| r.height[usize::from(npc.female)] as f32)
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(1.0);
+            let npc_height = npc
+                .height
+                .map(|h| h as f32)
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(1.0);
+            let skeleton = rig
+                .map(|r| r.skeleton.clone())
+                .or_else(|| npc.skeleton.clone())
+                .unwrap_or_else(|| HUMAN_SKELETON.to_owned());
+            return ActorSeatAnatomy {
+                is_creature: false,
+                creature_kind: None,
+                skeleton,
+                skeleton_height_u: skel_height,
+                race_height,
+                actor_scale: npc_height * placed_scale,
+                is_child: race.is_some_and(|r| r.child),
+                race_edid: race.and_then(|r| r.edid.clone()),
+            };
+        }
+    }
+
+    // Fallback when ActorWorld lacks record metadata (e.g. dynamic or test actor).
+    let skeleton = rig
+        .map(|r| r.skeleton.clone())
+        .unwrap_or_else(|| HUMAN_SKELETON.to_owned());
+    let is_crea_skel = skeleton.replace('/', "\\").to_ascii_lowercase().contains("creatures\\");
+    ActorSeatAnatomy {
+        is_creature: is_crea_skel,
+        creature_kind: None,
+        skeleton,
+        skeleton_height_u: skel_height,
+        race_height: 1.0,
+        actor_scale: placed_scale,
+        is_child: false,
+        race_edid: None,
+    }
+}
+
+fn actor_display_name(
+    actor_id: u32,
+    script: Option<&ScriptState>,
+    actor_world: Option<&ActorWorld>,
+    sim: Option<&SimState>,
+) -> String {
+    if let Some(name) = script
+        .and_then(|s| s.rt.as_ref())
+        .map(|rt| rt.game.data.name(FormId(actor_id)))
+        .filter(|n| !n.is_empty() && !n.starts_with("0x"))
+    {
+        return name;
+    }
+    if let (Some(aw), Some(base)) = (
+        actor_world,
+        sim.and_then(|s| s.world.peek(FormId(actor_id)).map(|r| r.base)),
+    ) {
+        if let Some(name) = aw
+            .actors
+            .npcs
+            .get(&base)
+            .and_then(|n| n.name.as_deref().or(n.edid.as_deref()))
+        {
+            return name.to_owned();
+        }
+        if let Some(edid) = aw.actors.creatures.get(&base).and_then(|c| c.edid.as_deref()) {
+            return edid.to_owned();
+        }
+    }
+    format!("0x{actor_id:08X}")
+}
+
+fn snap_ground_z(phys: Option<&mut PhysState>, pos: [f32; 3]) -> f32 {
+    let Some(p) = phys else {
+        return pos[2];
+    };
+    if let Some(hit) = p.ground_below(pos, 180.0, 512.0) {
+        return hit.point[2];
+    }
+    p.terrain_z(pos[0], pos[1]).unwrap_or(pos[2])
+}
+
+fn active_followers_for_driver(
+    driver_ref: u32,
+    script: &mut Option<ResMut<ScriptState>>,
+    sim: &mut Option<ResMut<SimState>>,
+) -> Vec<u32> {
+    let (Some(rt), Some(sim)) = (
+        script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+        sim.as_deref_mut(),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    nvf_play::script::with_world(rt, sim, |rt| {
+        let driver = FormId(driver_ref);
+        let mut seen = BTreeSet::new();
+        if driver == FormId::PLAYER_REF {
+            for t in rt.game.teammates() {
+                if t != driver
+                    && rt.game.present(t)
+                    && !rt.game.coop_led(t)
+                    && !rt.game.told_to_wait(t)
+                    && !rt.game.is_dead(t)
+                    && rt.game.knockout(t).is_none()
+                    && seen.insert(t.0)
+                {
+                    out.push(t.0);
+                }
+            }
+        }
+        for f in rt.game.followers_of(driver) {
+            if f != driver
+                && f != FormId::PLAYER_REF
+                && !rt.game.is_coop_actor(f)
+                && rt.game.present(f)
+                && !rt.game.told_to_wait(f)
+                && !rt.game.is_dead(f)
+                && rt.game.knockout(f).is_none()
+                && (driver != FormId::PLAYER_REF || !rt.game.coop_led(f))
+                && seen.insert(f.0)
+            {
+                out.push(f.0);
+            }
+        }
+    });
+    out
+}
+
+fn step_toward_target(
+    from: [f32; 3],
+    target: [f32; 3],
+    speed: f32,
+    stop_dist: f32,
+    dt: f32,
+    phys: Option<&mut PhysState>,
+) -> ([f32; 3], f32, bool) {
+    let dx = target[0] - from[0];
+    let dy = target[1] - from[1];
+    let dist = dx.hypot(dy);
+    if dist <= stop_dist || dt <= 0.0 {
+        let heading = if dist > 1e-3 {
+            dx.atan2(dy).rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        return (from, heading, false);
+    }
+    let step = (speed * dt).min((dist - stop_dist).max(0.0));
+    let nx = from[0] + dx / dist * step;
+    let ny = from[1] + dy / dist * step;
+    let nz = snap_ground_z(phys, [nx, ny, from[2]]);
+    let heading = dx.atan2(dy).rem_euclid(std::f32::consts::TAU);
+    ([nx, ny, nz], heading, step > 0.5)
+}
+
+// ---- SystemParam bundles -----------------------------------------------------------------
+
+#[derive(SystemParam)]
+pub struct PassengerWorldParams<'w, 's> {
+    rig_location: Option<Res<'w, nvf_play::Location>>,
+    pub bridge2d: Option<Res<'w, Phase2dBridge>>,
+    pub replication: Option<Res<'w, nvf_play::codemod_p3a::Phase3aBridge>>,
+    pub vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
+    pub ride: Option<ResMut<'w, RideToggle>>,
+    pub ride_meshes: Query<'w, 's, (Entity, &'static RideMesh, Option<&'static VehicleAssetName>)>,
+    pub phys: Option<ResMut<'w, PhysState>>,
+    pub player: Option<ResMut<'w, Player>>,
+    pub player_seat: Option<ResMut<'w, PlayerSeat>>,
+    pub tables: Option<ResMut<'w, Tables>>,
+    pub custom: Option<Res<'w, nvf_play::vehicle_custom::VehicleCustomState>>,
+    pub handle_tokens: Query<'w, 's, &'static nvf_play::vehicle_custom::VehicleHandleToken>,
+}
+
+#[derive(SystemParam)]
+pub struct PassengerActorParams<'w> {
+    pub residents: Option<ResMut<'w, Residents>>,
+    pub actor_world: Option<Res<'w, ActorWorld>>,
+    pub sim: Option<ResMut<'w, SimState>>,
+    pub script: Option<ResMut<'w, ScriptState>>,
+    pub furnishings: Option<Res<'w, Furnishings>>,
+    pub parts: ResMut<'w, ActorParts>,
+    pub models: ModelCtx<'w>,
+    coop: Option<Res<'w, crate::coop::Coop>>,
+}
+
+#[derive(SystemParam)]
+pub struct PassengerQueryParams<'w, 's> {
+    pub commands: Commands<'w, 's>,
+    pub transforms: Query<'w, 's, &'static mut Transform>,
+    pub parents: Query<'w, 's, &'static ChildOf>,
+    pub rigs: Query<'w, 's, (Entity, &'static ActorRig, Option<&'static mut VehicleSeatedPose>)>,
+    pub cameras: Query<'w, 's, Entity, With<PlayerCamera>>,
+}
+
+// ---- Live vehicle collector --------------------------------------------------------------
+
+// Persistent IDs are case-sensitive. The asset-label helper folds ASCII case.
+pub(crate) fn mount_seat_id(key: &str) -> u32 {
+    key.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    }).max(1)
+}
+
+fn collect_live_vehicles(
+    world_p: &PassengerWorldParams,
+    transforms: &Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Vec<LiveVehicleInfo> {
+    let mut vehicles = Vec::new();
+    let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    if let (Some(bridge), Some(render)) = (world_p.bridge2d.as_deref(), world_p.vehicles2d.as_deref()) {
+        for snap in bridge.vehicles_snapshot() {
+            let label = vehicle_label_from_asset(&snap.asset, &snap.vehicle_key);
+            let vehicle_id = crate::vehicle_lights::car_id(bridge.seat_net(snap.token));
+
+            let rendered = render.get_rendered(snap.token);
+            // A guest can already have a newer network sample in the bridge. Use the
+            // drawn root for both the marker and local_pos fallback in this frame.
+            let drawn = rendered.as_ref().and_then(|rv| {
+                let tf = transforms.get(rv.root).ok()?;
+                Some((chassis_frame(tf.rotation, rv.model_rot), space::to_game(tf.translation)))
+            });
+            let (frame, origin) = drawn.unwrap_or_else(|| {
+                let raw = Quat::from_array(snap.rot);
+                let frame = if raw.length_squared() > 1e-8 { raw.normalize() } else { Quat::IDENTITY };
+                (frame, snap.pos)
+            });
+            let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
+            let up_game = (frame * Vec3::Z).normalize_or(Vec3::Z);
+            let heading = heading_from_fwd(fwd_game);
+
+            let mut seats = Vec::with_capacity(snap.seats.len());
+            for s in &snap.seats {
+                let seat_world_game = rendered
+                    .as_ref()
+                    .and_then(|rv| {
+                        let &(seat_e, _) = rv.parts.get(seat_marker_name(s.index)?)?;
+                        let bevy_p = marker_world_bevy(rv.root, seat_e, transforms, parents)?;
+                        Some(space::to_game(bevy_p))
+                    })
+                    .unwrap_or_else(|| transform_point_game(origin, frame.to_array(), s.local_pos));
+
+                let door_world_game = rendered
+                    .as_ref()
+                    .and_then(|rv| {
+                        let &(door_e, _) = rv.parts.get(door_marker_name(s.index))?;
+                        let bevy_p = marker_world_bevy(rv.root, door_e, transforms, parents)?;
+                        Some(space::to_game(bevy_p))
+                    })
+                    .unwrap_or_else(|| transform_point_game(origin, frame.to_array(), s.exit_offset));
+
+                let facing = rendered.as_ref().and_then(|rv| {
+                    let &(node, _) = rv.parts.get(seat_facing_name(s.index)?)?;
+                    let root = transforms.get(rv.root).ok()?.rotation;
+                    let turn = turn_in_root(rv.root, node, transforms, parents)?;
+                    Some(chassis_frame(root * turn, rv.model_rot))
+                });
+
+                let grips = rendered.as_ref().filter(|_| s.index == 0).and_then(|rv| {
+                    let hands = crate::codemod_vehicles::hands_from_seat(rv.hands, frame, facing.unwrap_or(frame));
+                    grips::SeatGrips::new(rv.root, ["grip_l", "grip_r"].map(|n| Some(rv.parts.get(n)?.0)), hands)
+                });
+
+                seats.push(LiveSeatInfo {
+                    facing,
+                    grips,
+                    index: s.index,
+                    role: s.role,
+                    seat_world_game,
+                    door_world_game,
+                    exit_offset: s.exit_offset,
+                    occupant: s.occupant,
+                });
+            }
+
+            vehicles.push(LiveVehicleInfo {
+                vehicle_id,
+                label,
+                kind: LiveVehicleRef::Car(snap.token),
+                pos_game: snap.pos,
+                rot_game: snap.rot,
+                frame,
+                fwd_game,
+                up_game,
+                heading,
+                speed_kmh: snap.speed_kmh,
+                velocity: snap.linear_vel,
+                seats,
+                motions: snap.seat_motions,
+                exits: snap.seat_exits,
+                moves: snap.seat_moves,
+            });
+        }
+    }
+
+    // Motorcycles (`RideMesh`).
+    let mounted_info = world_p.ride.as_deref().and_then(RideToggle::mounted_info);
+    let mut bikes: Vec<(Entity, &RideMesh, Option<&VehicleAssetName>)> =
+        world_p.ride_meshes.iter().collect();
+    bikes.sort_by_key(|(e, _, _)| *e);
+    for (root, mesh, asset_name) in bikes {
+        let Ok(root_tf) = transforms.get(root) else {
+            continue;
+        };
+        let label = vehicle_label_from_asset(
+            asset_name.map_or("moto.glb", |a| a.0.as_str()),
+            "moto",
+        );
+        let ord = {
+            let c = label_counts.entry(label.to_ascii_lowercase()).or_insert(0);
+            let cur = *c;
+            *c += 1;
+            cur
+        };
+        let vehicle_id = world_p.bridge2d.as_deref()
+            .and_then(|b| b.bound_ride_key(world_p.handle_tokens.get(root).ok()?.0))
+            .map_or_else(|| vehicle_id_for(&label, ord), |key| mount_seat_id(&key));
+
+        let frame = world_p.ride.as_deref().and_then(|r| r.rising_frame(root))
+            .unwrap_or_else(|| bike_frame_from_rotation(root_tf.rotation));
+        let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
+        let up_game = (frame * Vec3::Z).normalize_or(Vec3::Z);
+        let right_game = (frame * Vec3::X).normalize_or(Vec3::X);
+        let heading = heading_from_fwd(fwd_game);
+        let pos_game = space::to_game(root_tf.translation);
+        let rot_game = frame.to_array();
+
+        let rider_bevy = marker_world_bevy(root, mesh.rider, transforms, parents)
+            .unwrap_or(root_tf.translation + Vec3::Y * 45.0);
+        let seat_rear_bevy = mesh
+            .seat_rear
+            .and_then(|e| marker_world_bevy(root, e, transforms, parents));
+        let pillion_bevy = pillion_world_pos_bevy(root_tf, rider_bevy, seat_rear_bevy);
+
+        let rider_game = space::to_game(rider_bevy);
+        let pillion_game = space::to_game(pillion_bevy);
+
+        let is_mounted_here = mounted_info.is_some_and(|(mr, _, _, _)| mr == root);
+        let speed_kmh = mounted_info
+            .filter(|(mr, _, _, _)| *mr == root)
+            .map(|(_, _, _, spd)| (spd.abs() / UNITS_PER_M) * 3.6)
+            .or_else(|| world_p.ride.as_deref()?.remote_speed_kmh(root))
+            .unwrap_or(0.0);
+        let pillion_occ = world_p.ride.as_deref().and_then(|r| r.pillion(root));
+
+        let side_door_l = (Vec3::from_array(pos_game) - right_game * 95.0 + up_game * 16.0).to_array();
+        let side_door_r = (Vec3::from_array(pos_game) + right_game * 95.0 + up_game * 16.0).to_array();
+
+        vehicles.push(LiveVehicleInfo {
+            vehicle_id,
+            label,
+            kind: LiveVehicleRef::Bike(root),
+            pos_game,
+            rot_game,
+            frame,
+            fwd_game,
+            up_game,
+            heading,
+            speed_kmh,
+            velocity: (fwd_game * mounted_info.filter(|(r, _, _, _)| *r == root)
+                .map(|(_, _, _, speed)| speed)
+                .or_else(|| world_p.ride.as_deref()?.remote_forward_speed(root))
+                .unwrap_or(0.0)).to_array(),
+            seats: vec![
+                LiveSeatInfo {
+                    facing: None,
+                    grips: grips::SeatGrips::new(root, [mesh.grip_l, mesh.grip_r], Default::default()),
+                    index: 0,
+                    role: SeatRole::Driver,
+                    seat_world_game: rider_game,
+                    door_world_game: side_door_l,
+                    exit_offset: [-95.0, 0.0, 24.0],
+                    occupant: is_mounted_here.then_some(PLAYER_REF)
+                        .or_else(|| world_p.ride.as_deref()?.remote_driver(root)),
+                },
+                LiveSeatInfo {
+                    facing: None,
+                    grips: None,
+                    index: 1,
+                    role: SeatRole::Passenger,
+                    seat_world_game: pillion_game,
+                    door_world_game: side_door_r,
+                    exit_offset: [95.0, 0.0, 24.0],
+                    occupant: pillion_occ,
+                },
+            ],
+            motions: world_p.bridge2d.as_deref()
+                .and_then(|b| Some(b.ride_motions(world_p.handle_tokens.get(root).ok()?.0)))
+                .unwrap_or_default(),
+            exits: Default::default(),
+            moves: Default::default(),
+        });
+    }
+
+    vehicles
+}
+
+// ---- Main update system ------------------------------------------------------------------
+
+/// Where seat `(vehicle_id, seat_index)` is, game space.
+fn seat_point(seat: Option<(u32, usize)>, vehicles: &[LiveVehicleInfo]) -> Option<[f32; 3]> {
+    let (id, index) = seat?;
+    let v = vehicles.iter().find(|v| v.vehicle_id == id)?;
+    Some(v.seats.get(index)?.seat_world_game)
+}
+
+/// Draw a mod's camera with the seat a co-op guest rides in ([`LayerPlacement::follow_seat`]).
+pub fn follow_guest_seat(
+    state: Res<VehiclePassengersState>,
+    layers: Option<Res<CameraLayerState>>,
+    placed: Option<ResMut<LayerPlacement>>,
+    control: Option<ResMut<PlayerControl>>,
+    player: Option<Res<Player>>,
+    mut cameras: Query<&mut Transform, With<PlayerCamera>>,
+) {
+    // Solo, on the host and on foot the camera is not touched, not even marked changed.
+    let Some(seat) = state.camera_seat else { return };
+    let (Some(layers), Some(mut placed), Some(mut control), Some(player)) = (layers, placed, control, player) else { return };
+    if let Ok(mut camera) = cameras.single_mut() {
+        placed.follow_seat(&mut camera, &mut control, &player, &layers, seat);
+    }
+}
+
+/// Drive companion boarding/following, co-op vehicle seating & remote driver input,
+/// sitting idle pose attachment, and zero-lag same-frame transform locking.
+pub fn drive_passengers(
+    time: Res<Time>,
+    mut state: ResMut<VehiclePassengersState>,
+    mut world_p: PassengerWorldParams,
+    mut actor_p: PassengerActorParams,
+    mut q: PassengerQueryParams,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    let is_guest = state.coop_connected && !state.coop_is_host;
+    let is_host = state.coop_connected && state.coop_is_host;
+
+    if let Some(bridge) = world_p.bridge2d.as_deref() {
+        if is_guest && bridge.colliders_active() {
+            if let Some(phys) = world_p.phys.as_deref_mut() {
+                phys.world.sync_rig_colliders([]);
+            }
+        }
+        bridge.set_coop_guest_mode(is_guest);
+        if !is_guest && state.guest_local_seat.take().is_some() {
+            if let Some(ride) = world_p.ride.as_deref_mut() {
+                ride.set_local_pillion(None, None);
+            }
+            if let Some(seat) = world_p.player_seat.as_deref_mut() {
+                seat.hold = None;
+                seat.seated = false;
+            }
+        }
+    }
+    if !is_guest {
+        // No host turns the bars and wheels any more.
+        for (_, parts) in state.parts.drain() {
+            parts.put_back(&mut q.transforms);
+        }
+    }
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        if !is_guest && ride.local_pillion_root().is_some() {
+            if let Some(ps) = world_p.player_seat.as_deref_mut() {
+                ps.hold = None;
+                ps.seated = false;
+            }
+        }
+        ride.set_coop_guest(is_guest);
+        if !is_guest { ride.set_stand_up_elsewhere([]); }
+        if !is_host { ride.clear_remote_drivers(); }
+    }
+
+    if !is_guest && state.rig_sync.needs_sync() {
+        state.rig_sync.apply_remote(&mut world_p, 0.);
+    }
+    let mut vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
+    let boarded = state.guest_local_seat;
+    let seen = seat_point(boarded, &vehicles);
+
+    // 1. Handle co-op network messages (`game::VEHICLE_SEATS`).
+    if is_host {
+        // A guest may have boarded before the host created its actor. Replace
+        // the temporary puppet ID so damage and seat lookup use the same ref.
+        for v in &mut vehicles {
+            for seat in &mut v.seats {
+                let Some(VehicleOccupant::Player(peer)) = state.seats.get(&(v.vehicle_id, seat.index)) else { continue };
+                if *peer == 0 { continue; }
+                let puppet = nvf_play::coop_downed::PUPPET_BASE + u32::from(*peer);
+                let Some(&actor) = state.peer_refs.get(peer) else { continue };
+                if seat.occupant != Some(puppet) || actor == puppet { continue; }
+                match v.kind {
+                    LiveVehicleRef::Car(tok) => {
+                        if let Some(b) = world_p.bridge2d.as_deref() {
+                            b.replace_seat_actor(tok, seat.index, puppet, actor);
+                        }
+                    }
+                    LiveVehicleRef::Bike(root) => {
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if seat.index == 0 {
+                                ride.update_driver_actor(root, actor);
+                            } else {
+                                ride.set_pillion(root, Some(actor));
+                            }
+                        }
+                    }
+                }
+                seat.occupant = Some(actor);
+            }
+        }
+        handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
+    } else if is_guest {
+        handle_guest_coop_sync(&mut state, &mut world_p, (&mut q.transforms, &q.parents), &mut vehicles, dt);
+        if state.rig_sync.needs_sync() {
+            let now = state.attachment_clock;
+            state.rig_sync.apply_remote(&mut world_p, now);
+        }
+        state.pending_launches.retain_mut(|(_, ttl)| {
+            *ttl -= dt;
+            *ttl > 0.0
+        });
+        if state.guest_local_seat.is_none() {
+            if let Some(phys) = world_p.phys.as_deref_mut().filter(|p| p.player.is_some()) {
+                for (motion, _) in state.pending_launches.drain(..) {
+                    if let Some(v) = motion.velocity {
+                        phys.codemod_set_velocity(PLAYER_REF, v);
+                    }
+                    if let Some(v) = motion.impulse {
+                        phys.codemod_add_impulse(PLAYER_REF, v);
+                    }
+                    if let (Some(enabled), Some(sim), Some(rt)) = (
+                        motion.ragdoll, actor_p.sim.as_deref(),
+                        actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+                    ) {
+                        let _ = phys.codemod_set_ragdoll(sim, &mut rt.game, FormId::PLAYER_REF, enabled);
+                    }
+                }
+            }
+        }
+    }
+
+    // Reliable actions and pose snapshots can arrive in either order. Consume
+    // exactly once, including when the replica has already started falling.
+    if let Some(tables) = world_p.tables.as_deref_mut() {
+        let rt = actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut());
+        let mut game = rt.map(|rt| &mut rt.game);
+        tables.replica_shoves.retain(|&actor, (velocity, ttl)| {
+            *ttl -= dt;
+            if let Some(k) = game.as_deref_mut()
+                .and_then(|g| g.extra.get_mut(&FormId(actor)))
+                .and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying())
+            {
+                k.shove = Some(*velocity);
+                return false;
+            }
+            state.coop_connected && *ttl > 0.0
+        });
+    }
+
+    // Re-collect if guest applied remote vehicle poses or mounts mutated seat occupancy.
+    if is_host || is_guest {
+        vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
+    }
+    state.camera_seat = seen
+        .zip(seat_point(boarded, &vehicles))
+        .filter(|_| is_guest && state.guest_local_seat == boarded);
+
+    // 2. Solo & host: track player driver seats and run companion boarding + follow-on-foot.
+    if !is_guest {
+        release_mesh_passengers(&mut state, &mut world_p, &mut actor_p, &mut vehicles);
+        sync_local_player_seat_logs(&mut state, &vehicles);
+        drive_companions(&mut state, &mut world_p, &mut actor_p, &q, &vehicles, dt);
+        vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
+        rebuild_authoritative_seat_table(&mut state, &vehicles);
+    }
+
+    // 3. Lock all seated NPCs and remote co-op puppets to their exact same-frame chassis
+    //    seat transform and maintain their furniture chair sitting idle pose.
+    let now = time.elapsed_secs();
+    apply_seated_actor_poses(&mut state, &mut world_p, &mut actor_p, &mut q, &vehicles, dt, now);
+    state.motion.collect(&vehicles, world_p.vehicles2d.as_deref());
+}
+
+fn handle_host_coop_messages(
+    state: &mut VehiclePassengersState,
+    world_p: &mut PassengerWorldParams,
+    actor_p: &mut PassengerActorParams,
+    vehicles: &mut [LiveVehicleInfo],
+    dt: f32,
+) {
+    // Drop any seated guest that disconnected from the lobby.
+    if let Some(tables) = world_p.tables.as_deref() {
+        let departed_entries: Vec<(u32, usize, u8)> = state
+            .seats
+            .iter()
+            .filter_map(|(&(vid, sidx), occ)| match *occ {
+                VehicleOccupant::Player(pid) if pid != 0 && !tables.names.contains_key(&pid) => {
+                    Some((vid, sidx, pid))
+                }
+                _ => None,
+            })
+            .collect();
+        for (vid, sidx, pid) in departed_entries {
+            state.seats.remove(&(vid, sidx));
+            if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) {
+                let actor_ref = v.seats.get(sidx).and_then(|seat| seat.occupant)
+                    .or_else(|| state.peer_refs.get(&pid).copied())
+                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid));
+                match v.kind {
+                    LiveVehicleRef::Car(tok) => {
+                        if let Some(bridge) = world_p.bridge2d.as_deref() {
+                            bridge.engine_dismount_actor(tok, actor_ref);
+                            if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
+                                bridge.clear_remote_driver_controls(tok);
+                            }
+                        }
+                    }
+                    LiveVehicleRef::Bike(root) => {
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if sidx == 0 { ride.release_driver(root); }
+                            if ride.pillion(root) == Some(actor_ref) {
+                                ride.set_pillion(root, None);
+                            }
+                        }
+                    }
+                }
+            }
+            info!("vehicle seat: Player {} left", pid + 1);
+        }
+    }
+
+    let actions = world_p
+        .tables
+        .as_deref_mut()
+        .map(|t| t.take_actions(game::VEHICLE_SEATS))
+        .unwrap_or_default();
+
+    for (from_peer, _table, blob) in actions {
+        let Some(msg) = SeatWireMsg::decode(&blob) else {
+            continue;
+        };
+        let guest_name = world_p
+            .tables
+            .as_deref()
+            .map(|t| t.name(from_peer))
+            .unwrap_or_else(|| format!("Player {}", from_peer + 1));
+        let guest_actor = state.peer_refs.get(&from_peer).copied()
+            .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(from_peer));
+
+        match msg {
+            SeatWireMsg::CancelMotion { peer, vehicle, slot } => {
+                if from_peer != 0 && peer == from_peer && state.peer_refs.contains_key(&peer) {
+                    state.motion.cancel.insert(peer, (vehicle, slot));
+                }
+            }
+            SeatWireMsg::Enter { vehicle_id, pos } => {
+                // If already seated somewhere, ignore duplicate enter until they leave.
+                if state
+                    .seats
+                    .values()
+                    .any(|&occ| occ == VehicleOccupant::Player(from_peer))
+                {
+                    continue;
+                }
+                let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) else {
+                    continue;
+                };
+                let allow_driver = true;
+                let candidates: Vec<SeatCandidate> = v
+                    .seats
+                    .iter()
+                    .map(|s| SeatCandidate {
+                        index: s.index,
+                        role: s.role,
+                        world_pos: s.seat_world_game,
+                        occupied: s.occupant.is_some()
+                            || state.seats.contains_key(&(vehicle_id, s.index)),
+                    })
+                    .collect();
+                let tracked = matches!(v.kind, LiveVehicleRef::Car(tok)
+                    if world_p.bridge2d.as_deref().is_some_and(|b| b.tracked_crew(tok)));
+                let chosen = if matches!(v.kind, LiveVehicleRef::Bike(_)) && !candidates[0].occupied {
+                    Some(0)
+                } else {
+                    let front_first = !tracked && !asks_for_back_seat(&candidates, pos);
+                    rank_free_seats(&candidates, pos, allow_driver, front_first)
+                };
+                let Some(chosen) = chosen else {
+                    info!(
+                        "vehicle seat: {} follows on foot (no free seat)",
+                        guest_name
+                    );
+                    continue;
+                };
+                let ok = match v.kind {
+                    LiveVehicleRef::Car(tok) => world_p
+                        .bridge2d
+                        .as_deref()
+                        .is_some_and(|b| b.engine_mount_actor(tok, chosen, guest_actor).is_ok()),
+                    LiveVehicleRef::Bike(root) => {
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if chosen == 0 {
+                                ride.reserve_driver(root, guest_actor)
+                            } else {
+                                ride.set_pillion(root, Some(guest_actor));
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if ok {
+                    if let LiveVehicleRef::Car(tok) = v.kind {
+                        if let Some(bridge) = world_p.bridge2d.as_deref() {
+                            bridge.bind_remote_rider(tok, from_peer, guest_actor);
+                        }
+                    }
+                    if let Some(seat) = v.seats.get_mut(chosen) {
+                        seat.occupant = Some(guest_actor);
+                    }
+                    state
+                        .seats
+                        .insert((vehicle_id, chosen), VehicleOccupant::Player(from_peer));
+                    info!(
+                        "vehicle seat: {} took seat {} of {}",
+                        guest_name, chosen, v.label
+                    );
+                    let owner = match v.kind {
+                        LiveVehicleRef::Car(tok) => world_p
+                            .bridge2d
+                            .as_deref()
+                            .map(|b| b.vehicle_owner(tok))
+                            .unwrap_or(nvf_play::vehicle_custom::VehicleOwner::None),
+                        LiveVehicleRef::Bike(root) => world_p
+                            .custom
+                            .as_deref()
+                            .and_then(|cs| {
+                                world_p
+                                    .handle_tokens
+                                    .get(root)
+                                    .ok()
+                                    .and_then(|t| cs.get_by_token(t.0))
+                                    .or_else(|| cs.get_by_key("moto-bike"))
+                                    .map(|r| r.owner)
+                            })
+                            .unwrap_or(nvf_play::vehicle_custom::VehicleOwner::None),
+                    };
+                    if let nvf_play::vehicle_custom::StealDecision::Steal { victim } =
+                        nvf_play::vehicle_custom::decide_vehicle_entry(
+                            owner,
+                            Some(from_peer),
+                            true,
+                        )
+                    {
+                        let witnesses = if let (Some(rt), Some(sim)) = (
+                            actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+                            actor_p.sim.as_deref_mut(),
+                        ) {
+                            nvf_play::script::with_world(rt, sim, |rt| {
+                                rt.game.player_stole_from_owner(FormId(victim), &v.label)
+                            })
+                        } else {
+                            0
+                        };
+                        info!(
+                            "vehicle: steal vehicle={} guest={} owner=0x{:08X} witnesses={}",
+                            v.label, guest_name, victim, witnesses
+                        );
+                    }
+                }
+            }
+            SeatWireMsg::Throw { vehicle_id, velocity, spin, .. } => {
+                let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
+                let held = v.seats.iter().find(|s| {
+                    state.seats.get(&(vehicle_id, s.index)) == Some(&VehicleOccupant::Player(from_peer))
+                });
+                if let (Some(held), LiveVehicleRef::Car(token), Some(bridge)) = (held, v.kind, world_p.bridge2d.as_deref()) {
+                    let actor = held.occupant.unwrap_or(guest_actor);
+                    bridge.ask_throw(nvf_play::codemod_p2d::Throw { token, actor, velocity, spin });
+                }
+            }
+            SeatWireMsg::Leave { vehicle_id } => {
+                let held: Vec<usize> = state
+                    .seats
+                    .iter()
+                    .filter_map(|(&(vid, sidx), &occ)| {
+                        (vid == vehicle_id && occ == VehicleOccupant::Player(from_peer))
+                            .then_some(sidx)
+                    })
+                    .collect();
+                for sidx in held {
+                    state.seats.remove(&(vehicle_id, sidx));
+                    if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
+                        if let Some(seat) = v.seats.get_mut(sidx) {
+                            seat.occupant = None;
+                        }
+                        match v.kind {
+                            LiveVehicleRef::Car(tok) => {
+                                if let Some(bridge) = world_p.bridge2d.as_deref() {
+                                    bridge.engine_dismount_actor(tok, guest_actor);
+                                    if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
+                                        bridge.clear_remote_driver_controls(tok);
+                                    }
+                                }
+                            }
+                            LiveVehicleRef::Bike(root) => {
+                                if let Some(ride) = world_p.ride.as_deref_mut() {
+                                    if sidx == 0 { ride.release_driver(root); }
+                                    if ride.pillion(root) == Some(guest_actor) {
+                                        ride.set_pillion(root, None);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    info!("vehicle seat: {} left", guest_name);
+                }
+            }
+            SeatWireMsg::DriveInput {
+                vehicle_id,
+                throttle,
+                steer,
+                brake,
+                handbrake,
+            } => {
+                // Only the assigned driver can control this vehicle.
+                if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) {
+                    if v.seats.iter().any(|s| s.role == SeatRole::Driver
+                        && state.seats.get(&(vehicle_id, s.index)) == Some(&VehicleOccupant::Player(from_peer))) {
+                        if let LiveVehicleRef::Bike(root) = v.kind {
+                            if let Some(ride) = world_p.ride.as_deref_mut() {
+                                ride.drive_remote(root, throttle, steer, brake, handbrake);
+                            }
+                        }
+                        if let LiveVehicleRef::Car(tok) = v.kind {
+                            if let Some(bridge) = world_p.bridge2d.as_deref() {
+                                bridge.set_remote_driver_controls(
+                                    tok,
+                                    VehicleControls {
+                                        throttle,
+                                        steer,
+                                        brake,
+                                        handbrake,
+                                        ..VehicleControls::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            SeatWireMsg::DoorIntent {vehicle_id,door} => {
+                if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
+                    if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
+                        if v.seats.iter().enumerate().any(|(i,s)|s.role==SeatRole::Driver && state.seats.get(&(vehicle_id,i))==Some(&VehicleOccupant::Player(from_peer))) {
+                            bridge.queue_driver_door(tok,guest_actor,from_peer,door);
+                        }
+                    }
+                }
+            }
+            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::Parts { .. } | SeatWireMsg::RiderWeight { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } | SeatWireMsg::Shove { .. } => {}
+        }
+    }
+
+    if let Some((token,world,pos,rot))=world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_door_placement) {
+        if let (Some(v),Some(tables))=(vehicles.iter().find(|v|matches!(v.kind,LiveVehicleRef::Car(t) if t==token)),world_p.tables.as_deref_mut()) {
+            tables.send(game::EVERYONE,game::VEHICLE_SEATS,SeatWireMsg::DoorPlaced{vehicle_id:v.vehicle_id,world,pos,rot}.encode());
+        }
+    }
+    // Periodically broadcast host-authoritative vehicle poses for occupied or moving vehicles.
+    state.pose_sync_accum += dt;
+    state.replica_clock += f64::from(dt);
+    let stamp_ms = (state.replica_clock * 1000.0).round() as u32;
+    let due = state.pose_sync_accum >= POSE_SYNC_INTERVAL;
+    if due { state.pose_sync_accum %= POSE_SYNC_INTERVAL; }
+    state.idle_sync_accum += dt;
+    let heartbeat = due && state.idle_sync_accum >= 0.25;
+    if heartbeat {
+        state.idle_sync_accum %= 0.25;
+        state.parts_beat = (state.parts_beat + 1) % 8;
+    }
+    // Every two seconds all are sent, for a player who came late.
+    let all_parts = heartbeat && state.parts_beat == 0;
+    // Send rig snapshots and removals even when there are no cars or bikes.
+    if due {
+        if let Some(tables) = world_p.tables.as_deref_mut() {
+            let bridge = world_p.bridge2d.as_deref();
+            if state.rig_sync.has_sent() || bridge.is_some_and(Phase2dBridge::colliders_active) {
+                state.rig_sync.set_space(world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world)));
+                state.rig_sync.send(bridge, tables, &state.peer_refs);
+            }
+            let active = bridge.filter(|b| b.attachments_active());
+            if active.is_some() || !state.sent_attachments.is_empty() {
+                let space = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
+                let mut previous = std::mem::take(&mut state.sent_attachments);
+                if let Some(bridge) = active {
+                    for pose in bridge.attachment_poses() {
+                        let actor = pose.actor;
+                        let peer = if actor == PLAYER_REF { Some(0) } else {
+                            state.peer_refs.iter().find_map(|(&pid, &id)| (id == actor).then_some(pid))
+                        };
+                        previous.remove(&actor);
+                        state.sent_attachments.insert(actor, peer);
+                        let msg = SeatWireMsg::Attachment { space, actor, peer, pos: pose.pos, rot: pose.rot, sit: pose.sit, active: true };
+                        tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+                    }
+                }
+                for (actor, peer) in previous {
+                    let msg = SeatWireMsg::Attachment { space, actor, peer, pos: [0.; 3], rot: Quat::IDENTITY.to_array(), sit: false, active: false };
+                    tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+                }
+            }
+        }
+    }
+    if !vehicles.is_empty() {
+        state.moving.retain(|id| vehicles.iter().any(|v| v.vehicle_id == *id));
+        state.sent_bikes.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+        state.sent_parts.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+        if let Some(tables) = world_p.tables.as_deref_mut() {
+            for v in vehicles.iter() {
+                let occupied = v.seats.iter().any(|s| s.occupant.is_some())
+                    || state.seats.keys().any(|&(vid, _)| vid == v.vehicle_id);
+                let contact = match v.kind {
+                    LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref()
+                        .and_then(|b| b.take_chassis_contact(token))
+                        .map(|(net, closing, dv)| (crate::vehicle_lights::car_id(net), closing, dv)),
+                    LiveVehicleRef::Bike(_) => None,
+                };
+                if !due && contact.is_none() { continue; }
+                let moving = v.speed_kmh > 0.5;
+                let settling = !moving && state.moving.remove(&v.vehicle_id);
+                if moving { state.moving.insert(v.vehicle_id); }
+                let bike = match v.kind {
+                    LiveVehicleRef::Bike(_) => Some(SentBike {
+                        pos: Vec3::from_array(v.pos_game),
+                        rot: Quat::from_array(v.rot_game),
+                    }),
+                    LiveVehicleRef::Car(_) => None,
+                };
+                let shifted = bike.zip(state.sent_bikes.get(&v.vehicle_id)).is_some_and(|(now, sent)| sent.moved(&now));
+                if (heartbeat && bike.is_some()) || occupied || moving || settling || shifted || contact.is_some() {
+                    if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
+                        state.note_contact(v.vehicle_id, other, stamp_ms, closing, dv);
+                    }
+                    state.replica_log_accum += POSE_SYNC_INTERVAL;
+                    if state.replica_log_accum >= 1.0 && v.speed_kmh > 0.5 {
+                        state.replica_log_accum = 0.0;
+                        info!(
+                            "vehicle sync host: id={:08X} pos=[{:.0},{:.0},{:.0}]",
+                            v.vehicle_id, v.pos_game[0], v.pos_game[1], v.pos_game[2]
+                        );
+                    }
+                    let blob = SeatWireMsg::VehiclePose {
+                        vehicle_id: v.vehicle_id,
+                        pos: v.pos_game,
+                        rot: v.rot_game,
+                        speed_kmh: v.speed_kmh,
+                        stamp_ms, velocity: v.velocity, contact,
+                    }
+                    .encode();
+                    tables.send(game::EVERYONE, game::VEHICLE_SEATS, blob);
+                    if let Some(bike) = bike {
+                        state.sent_bikes.insert(v.vehicle_id, bike);
+                    }
+                }
+                let parts = match v.kind {
+                    LiveVehicleRef::Bike(root) => world_p.ride.as_deref().map(|r| r.parts(root)),
+                    LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref().and_then(|b| b.vehicle_parts(token)),
+                };
+                if let Some(parts) = parts.filter(|_| due) {
+                    let shifted = state.sent_parts.get(&v.vehicle_id).is_none_or(|sent| sent.shifted(&parts));
+                    if all_parts || parts.turning() || shifted {
+                        let msg = SeatWireMsg::Parts { vehicle_id: v.vehicle_id, stamp_ms, parts };
+                        tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+                        state.sent_parts.insert(v.vehicle_id, parts);
+                    }
+                }
+            }
+        }
+    }
+    trace_contacts(state, world_p, vehicles, f64::from(stamp_ms) * 0.001, "host");
+}
+
+/// A point that rode a bike drawn at `from` (place and frame, game space), on it at `to`.
+fn carried(point: [f32; 3], from: (Vec3, Quat), to: (Vec3, Quat)) -> [f32; 3] {
+    (to.0 + to.1 * from.1.inverse() * (Vec3::from_array(point) - from.0)).to_array()
+}
+
+/// Whether a bike's side stand is up on a guest: somebody drives it, or it lies on the ground by
+/// the host's pose (`up` is its up axis, game space).
+fn stand_up(driven: bool, up: Vec3) -> bool {
+    driven || up.z < STAND_LYING_UP
+}
+
+/// Draw another game's bike at its replicated pose: the whole turn, lean included, as its
+/// seats and riders are placed.
+fn draw_remote_bike(root: &mut Transform, pos: [f32; 3], frame: Quat) {
+    root.translation = space::to_bevy(pos);
+    if frame.length_squared() > 1e-8 {
+        root.rotation = bike_rotation_from_frame(frame.normalize());
+    }
+}
+
+fn handle_guest_coop_sync(
+    state: &mut VehiclePassengersState,
+    world_p: &mut PassengerWorldParams,
+    (transforms, parents): (&mut Query<&mut Transform>, &Query<&ChildOf>),
+    vehicles: &mut [LiveVehicleInfo],
+    dt: f32,
+) {
+    // 1. Apply host-authoritative vehicle poses from `game::VEHICLE_SEATS`.
+    let actions = world_p
+        .tables
+        .as_deref_mut()
+        .map(|t| t.take_actions(game::VEHICLE_SEATS))
+        .unwrap_or_default();
+    state.attachment_clock += f64::from(dt);
+    let now = state.attachment_clock;
+    let here = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
+    if state.attachment_space != here {
+        state.attachment_space = here;
+        state.remote_attachments.clear();
+        // Travel already placed the player. Never search for a landing in the old space.
+        if let Some((pos, _)) = state.held_attachment.take() {
+            if let Some(ps) = world_p.player_seat.as_deref_mut() {
+                ps.attached = false;
+                if ps.on.is_none() && ps.hold == Some(pos) {
+                    ps.hold = None;
+                    ps.seated = false;
+                }
+            }
+        }
+    }
+    // The bridge still contains the pose rendered this frame. Sample it before advancing.
+    let drawn_at = state.replica_clock - crate::vehicle_replica::RENDER_DELAY;
+    trace_contacts(state, world_p, vehicles, drawn_at, "guest");
+    let mut latest: Option<f64> = None;
+    for (from, _table, blob) in actions {
+        if from != 0 {
+            continue;
+        }
+        if blob.first() == Some(&rig_collision::TAG) {
+            state.rig_sync.set_space(world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world)));
+            state.rig_sync.receive(&blob, now, state.local_peer_id, &state.peer_refs);
+            continue;
+        }
+        let Some(message) = SeatWireMsg::decode(&blob) else { continue };
+        if let SeatWireMsg::CancelMotion { peer, vehicle, slot } = message {
+            state.motion.cancel.insert(peer, (vehicle, slot));
+            continue;
+        }
+        if let SeatWireMsg::Attachment { space, actor, peer, pos, rot, sit, active } = message {
+            if space != here { continue; }
+            let id = match peer {
+                Some(pid) if pid == state.local_peer_id => PLAYER_REF,
+                Some(pid) => state.peer_refs.get(&pid).copied()
+                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid)),
+                None if actor != PLAYER_REF => actor,
+                None => continue,
+            };
+            if !active { state.remote_attachments.remove(&id); }
+            else if state.remote_attachments.len() < 128 || state.remote_attachments.contains_key(&id) {
+                let entry = state.remote_attachments.entry(id).or_default();
+                entry.0.push(now, pos, rot, 0.);
+                entry.1 = now;
+                entry.2 = sit;
+            }
+            continue;
+        }
+        if let SeatWireMsg::Launch { peer, motion } = message {
+            if peer == state.local_peer_id {
+                if state.pending_launches.len() < 32 {
+                    state.pending_launches.push((motion, 2.0));
+                }
+            } else if let (Some(v), Some(t)) = (motion.shove(), world_p.tables.as_deref_mut()) {
+                let actor = nvf_play::coop_downed::PUPPET_BASE + u32::from(peer);
+                t.replica_shoves.insert(actor, (v, 2.0));
+            }
+            continue;
+        }
+        if let SeatWireMsg::Shove { actor, velocity } = message {
+            if let Some(t) = world_p.tables.as_deref_mut() {
+                let id = if actor == PLAYER_REF { nvf_play::coop_downed::PUPPET_BASE } else { actor };
+                t.replica_shoves.insert(id, (velocity, 2.0));
+            }
+            continue;
+        }
+        if let SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out } = message {
+            let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id);
+            if let Some(LiveVehicleRef::Car(token)) = car.map(|v| v.kind).filter(|_| state.heard_throws.len() < 32) {
+                let actor = match peer {
+                    nvf_play::coop_vehicle_seats::NO_PEER => actor,
+                    id if id == state.local_peer_id => PLAYER_REF,
+                    id => nvf_play::coop_downed::PUPPET_BASE + u32::from(id),
+                };
+                let seat = state.seat_in(vehicle_id, actor);
+                state.heard_throws.push(throws::Heard { token, vehicle_id, actor, velocity, spin, out, seat });
+            }
+            continue;
+        }
+        if let SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot } = message {
+            if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
+                if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
+                    state.replicas.remove(&vehicle_id);
+                    bridge.follow_vehicle_door(tok,world,pos,rot);
+                }
+            }
+            continue;
+        }
+        if let SeatWireMsg::Parts { vehicle_id, stamp_ms, parts } = message {
+            state.parts.entry(vehicle_id).or_default().push(f64::from(stamp_ms) * 0.001, parts.open());
+            continue;
+        }
+        let SeatWireMsg::VehiclePose {
+            vehicle_id,
+            pos,
+            rot,
+            speed_kmh,
+            stamp_ms, velocity, contact,
+        } = message else {
+            continue;
+        };
+        if let Some(bridge) = world_p.bridge2d.as_deref() {
+            bridge.receive_mount_position(|key| mount_seat_id(key) == vehicle_id, pos);
+        }
+        let t = f64::from(stamp_ms) * 0.001;
+        latest = Some(latest.map_or(t, |last| last.max(t)));
+        if contact.is_some() && (state.newest_pose.is_none() || t > drawn_at) && state.contact_frame.is_none() {
+            state.contact_frame = Some(t);
+        }
+        if let Some((other, closing, dv)) = contact.filter(|_| contact_aid()) {
+            state.note_contact(vehicle_id, other, stamp_ms, closing, dv);
+        }
+        state.replicas.entry(vehicle_id).or_default().push_host(t, pos, rot, speed_kmh, velocity);
+    }
+    // All cars share one source clock. Reliable bursts retain their original spacing.
+    state.replica_clock =
+        crate::vehicle_replica::advance_clock(state.replica_clock, &mut state.newest_pose, latest, f64::from(dt));
+    // Present the actual contact sample once for the entire scene, even between draw ticks.
+    if let Some(t) = state.contact_frame {
+        let anchor = t + crate::vehicle_replica::RENDER_DELAY;
+        if state.replica_clock >= anchor {
+            state.replica_clock = anchor;
+            state.contact_frame = None;
+        }
+    }
+    if !state.remote_attachments.is_empty() {
+        state.remote_attachments.retain(|_, (_, at, _)| now - *at < 1.0);
+    }
+    let now = state.replica_clock;
+    // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
+    // RiderArrival moves the local passenger with the root. Discard source-side samples
+    // throughout the crossing, including any delayed packets received behind black.
+    if world_p.bridge2d.as_deref().is_some_and(Phase2dBridge::ride_in_transit) {
+        if let Some((id, _)) = state.guest_local_seat {
+            state.replicas.remove(&id);
+        }
+    }
+    state.replicas.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+    state.parts.retain(|id, parts| {
+        let there = vehicles.iter().any(|v| v.vehicle_id == *id);
+        if !there {
+            parts.put_back(transforms);
+        }
+        there
+    });
+    state.replica_log_accum += dt;
+    let log_now = state.replica_log_accum >= 1.0;
+    if log_now {
+        state.replica_log_accum = 0.0;
+    }
+    for (&vehicle_id, replica) in &state.replicas {
+        let Some(sample) = replica.sample(now) else {
+            continue;
+        };
+        let pos = sample.pos.to_array();
+        let rot = sample.rot.to_array();
+        let speed_kmh = sample.speed_kmh;
+        if log_now && speed_kmh > 0.5 {
+            info!(
+                "vehicle sync guest: id={vehicle_id:08X} pos=[{:.0},{:.0},{:.0}] mode={}",
+                pos[0],
+                pos[1],
+                pos[2],
+                if sample.extrapolating { "extrap" } else { "interp" }
+            );
+        }
+        if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
+            if matches!(v.kind, LiveVehicleRef::Bike(_)) {
+                let frame = Quat::from_array(rot);
+                let drawn = (Vec3::from_array(v.pos_game), v.frame);
+                for seat in &mut v.seats {
+                    seat.seat_world_game = carried(seat.seat_world_game, drawn, (sample.pos, frame));
+                }
+                v.frame = frame;
+                v.velocity = replica.velocity_at(now);
+                v.fwd_game = frame * Vec3::Y;
+                v.up_game = frame * Vec3::Z;
+                v.heading = heading_from_fwd(v.fwd_game);
+            }
+            v.pos_game = pos;
+            v.rot_game = rot;
+            v.speed_kmh = speed_kmh;
+            match v.kind {
+                LiveVehicleRef::Car(tok) => {
+                    if let Some(bridge) = world_p.bridge2d.as_deref() {
+                        bridge.set_remote_vehicle_pose(tok, pos, rot, speed_kmh);
+                        bridge.set_remote_velocity(tok, replica.velocity_at(now));
+                    }
+                }
+                LiveVehicleRef::Bike(root) => {
+                    if let Ok(mut tf) = transforms.get_mut(root) {
+                        draw_remote_bike(&mut tf, pos, sample.rot);
+                    }
+                }
+            }
+        }
+    }
+    // Their steering and wheels, on the poses just drawn.
+    for (vehicle_id, remote) in &mut state.parts {
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == *vehicle_id) else { continue };
+        let parts = remote.turn_to(now);
+        match v.kind {
+            LiveVehicleRef::Car(token) => {
+                if let Some(bridge) = world_p.bridge2d.as_deref() {
+                    bridge.set_remote_parts(token, &parts, &remote.spin);
+                }
+            }
+            LiveVehicleRef::Bike(root) => {
+                let Ok((_, mesh, _)) = world_p.ride_meshes.get(root) else { continue };
+                let scale = transforms.get(root).map_or(1.0, |tf| tf.scale.y);
+                remote.draw_bike(&parts, [mesh.steer, mesh.wheel_f, mesh.wheel_r], scale, transforms);
+            }
+        }
+    }
+
+    if let Some((token,door))=world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_door_intent) {
+        if let (Some(v),Some(tables))=(vehicles.iter().find(|v|matches!(v.kind,LiveVehicleRef::Car(t) if t==token)),world_p.tables.as_deref_mut()) {
+            tables.send(0,game::VEHICLE_SEATS,SeatWireMsg::DoorIntent{vehicle_id:v.vehicle_id,door}.encode());
+        }
+    }
+    // 2. Forward guest local Enter / Leave requests (cars via Phase2dBridge, bikes via RideToggle).
+    let player_feet = world_p
+        .player
+        .as_deref()
+        .map(|p| p.feet)
+        .unwrap_or([0.0; 3]);
+    let car_reqs = world_p
+        .bridge2d
+        .as_deref()
+        .map(Phase2dBridge::take_guest_seat_requests)
+        .unwrap_or_default();
+    for req in car_reqs {
+        match req {
+            GuestSeatRequest::Enter { token, preferred_seat } => {
+                if let Some(v) = vehicles
+                    .iter()
+                    .find(|v| matches!(v.kind, LiveVehicleRef::Car(t) if t == token))
+                {
+                    if let Some(tables) = world_p.tables.as_deref_mut() {
+                        let blob = SeatWireMsg::Enter {
+                            vehicle_id: v.vehicle_id,
+                            // Rank the requested marker first within its row.
+                            pos: v.seats.get(preferred_seat as usize)
+                                .map_or(player_feet, |seat| seat.seat_world_game),
+                        }
+                        .encode();
+                        tables.send(0, game::VEHICLE_SEATS, blob);
+                    }
+                }
+            }
+            GuestSeatRequest::Leave { token } => {
+                if let Some(v) = vehicles
+                    .iter()
+                    .find(|v| matches!(v.kind, LiveVehicleRef::Car(t) if t == token))
+                {
+                    if let Some(tables) = world_p.tables.as_deref_mut() {
+                        let blob = SeatWireMsg::Leave {
+                            vehicle_id: v.vehicle_id,
+                        }
+                        .encode();
+                        tables.send(0, game::VEHICLE_SEATS, blob);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(bike_root) = world_p
+        .ride
+        .as_deref_mut()
+        .and_then(RideToggle::take_guest_bike_toggle)
+    {
+        if let Some(v) = vehicles
+            .iter()
+            .find(|v| matches!(v.kind, LiveVehicleRef::Bike(r) if r == bike_root))
+        {
+            let leaving = state
+                .guest_local_seat
+                .is_some_and(|(vid, _)| vid == v.vehicle_id);
+            if let Some(tables) = world_p.tables.as_deref_mut() {
+                let blob = if leaving {
+                    SeatWireMsg::Leave {
+                        vehicle_id: v.vehicle_id,
+                    }
+                    .encode()
+                } else {
+                    SeatWireMsg::Enter {
+                        vehicle_id: v.vehicle_id,
+                        pos: player_feet,
+                    }
+                    .encode()
+                };
+                tables.send(0, game::VEHICLE_SEATS, blob);
+            }
+        }
+    }
+
+    // 3. Mirror host's authoritative seat table onto local vehicles (cars & bikes) so
+    //    `validate_mount`, collision exclusion, and impact filtering match the host.
+    let my_peer = state.local_peer_id;
+    if let Some((from, _)) = state.thrown_out {
+        state.seats.retain(|&(vid, _), occ| vid != from || *occ != VehicleOccupant::Player(my_peer));
+    }
+    let host_assigned = state.seats.iter().find_map(|(&(vid, sidx), &occ)| {
+        (occ == VehicleOccupant::Player(my_peer)).then_some((vid, sidx))
+    });
+
+    if host_assigned != state.guest_local_seat {
+        state.drive_input_accum = DRIVE_INPUT_INTERVAL;
+    }
+    for v in vehicles.iter() {
+        let mut seat_actors: Vec<Option<u32>> = vec![None; v.seats.len()];
+        for (sidx, slot) in seat_actors.iter_mut().enumerate() {
+            if let Some(&occ) = state.seats.get(&(v.vehicle_id, sidx)) {
+                *slot = Some(match occ {
+                    VehicleOccupant::Npc(fid) => fid,
+                    VehicleOccupant::Player(pid) if pid == my_peer => PLAYER_REF,
+                    VehicleOccupant::Player(pid) => state
+                        .peer_refs
+                        .get(&pid)
+                        .copied()
+                        .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid)),
+                });
+            }
+        }
+        match v.kind {
+            LiveVehicleRef::Car(tok) => {
+                if let Some(bridge) = world_p.bridge2d.as_deref() {
+                    bridge.sync_remote_seats(tok, &seat_actors);
+                }
+            }
+            LiveVehicleRef::Bike(root) => {
+                if let Some(ride) = world_p.ride.as_deref_mut() {
+                    let pillion = seat_actors.get(1).copied().flatten();
+                    ride.set_pillion(root, pillion);
+                }
+            }
+        }
+    }
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        ride.set_stand_up_elsewhere(vehicles.iter().filter_map(|v| match v.kind {
+            LiveVehicleRef::Bike(root) if stand_up(state.seats.contains_key(&(v.vehicle_id, 0)), v.up_game) => Some(root),
+            _ => None,
+        }));
+    }
+
+    if let Some(ride) = world_p.ride.as_deref_mut() {
+        ride.set_guest_driver_speed(None);
+    }
+    if let Some((vid, sidx)) = host_assigned {
+        if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) {
+            if state.guest_local_seat != Some((vid, sidx)) {
+                info!(
+                    "vehicle seat: Player {} took seat {} of {}",
+                    my_peer + 1,
+                    sidx,
+                    v.label
+                );
+            }
+            match v.kind {
+                LiveVehicleRef::Car(tok) => {
+                    if let Some(ride) = world_p.ride.as_deref_mut() {
+                        ride.set_local_pillion(None, None);
+                    }
+                    if v.seats.get(sidx).is_some_and(|s| s.role == SeatRole::Driver) {
+                        state.drive_input_accum += dt;
+                        if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
+                            if let Some((_, ctrls)) = world_p.bridge2d.as_deref()
+                                .and_then(Phase2dBridge::take_guest_driver_controls)
+                                .filter(|(ctok, _)| *ctok == tok)
+                            {
+                                state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
+                                if let Some(tables) = world_p.tables.as_deref_mut() {
+                                    let blob = SeatWireMsg::DriveInput {
+                                        vehicle_id: vid,
+                                        throttle: ctrls.throttle,
+                                        steer: ctrls.steer,
+                                        brake: ctrls.brake,
+                                        handbrake: ctrls.handbrake,
+                                    }
+                                    .encode();
+                                    tables.send(0, game::VEHICLE_SEATS, blob);
+                                }
+                            }
+                        }
+                    }
+                }
+                LiveVehicleRef::Bike(root) => {
+                    if sidx == 0 {
+                        state.drive_input_accum += dt;
+                        if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
+                            state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
+                            if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
+                                let (throttle, steer, brake, handbrake) = ride.bike_input();
+                                tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::DriveInput {
+                                    vehicle_id: vid, throttle, steer, brake, handbrake,
+                                }.encode());
+                            }
+                        }
+                    }
+                    if let Some(seat_info) = v.seats.get(sidx) {
+                        let rider_pos = Vec3::from_array(seat_info.seat_world_game);
+                        let pose = RidePose {
+                            bike_origin: Vec3::from_array(v.pos_game),
+                            rider: rider_pos,
+                            eye: rider_pos + v.up_game * 49.0,
+                            heading: v.heading,
+                            bike_frame: v.frame,
+                            ..Default::default()
+                        };
+                        // The driver holds the bars and stands on the pegs, on the bike as drawn now.
+                        let pose = match (world_p.ride_meshes.get(root), transforms.get(root)) {
+                            (Ok((_, mesh, _)), Ok(drawn)) if sidx == 0 => {
+                                let at = |node: Option<Entity>| {
+                                    marker_world_bevy(root, node?, transforms, parents)
+                                        .map(|p| Vec3::from_array(space::to_game(p)))
+                                };
+                                let held = world_p.ride.as_deref().map_or((0.0, 0.0), |r| {
+                                    let (gas, _, brake, _) = r.bike_input();
+                                    (gas, brake)
+                                });
+                                let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
+                                RidePose {
+                                    grips: [mesh.grip_l, mesh.grip_r].map(at),
+                                    pegs: [mesh.peg_l, mesh.peg_r].map(at),
+                                    ..pose.at_the_bars(drawn.rotation, speed, held, now as f32)
+                                }
+                            }
+                            _ => pose,
+                        };
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            let pose = if sidx == 0 {
+                                let speed = v.speed_kmh / 3.6 * UNITS_PER_M;
+                                ride.rest_on_foot(world_p.phys.as_deref_mut(), root, pose, speed, dt)
+                            } else {
+                                pose
+                            };
+                            ride.set_local_pillion(Some(root), Some(pose));
+                            ride.set_pillion_driver(state.seats.get(&(vid, 0)).map(|&occupant| match occupant {
+                                VehicleOccupant::Npc(fid) => fid,
+                                VehicleOccupant::Player(pid) => state
+                                    .peer_refs
+                                    .get(&pid)
+                                    .copied()
+                                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid)),
+                            }));
+                            let forward = Vec3::from_array(v.velocity).dot(v.fwd_game);
+                            ride.set_guest_driver_speed((sidx == 0).then_some(v.speed_kmh.copysign(forward)));
+                        }
+                        if let Some(ps) = world_p.player_seat.as_deref_mut() {
+                            ps.hold = Some(seat_info.seat_world_game);
+                            ps.seated = true;
+                            // A guest passenger is in the air with its car; the host's wheels
+                            // are in the car's copy here.
+                            ps.aloft = match v.kind {
+                                LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref().is_some_and(|b| b.vehicle_aloft(token)),
+                                LiveVehicleRef::Bike(_) => false,
+                            };
+                            ps.speed = Vec3::from_array(v.velocity).length();
+                            ps.leave = false;
+                        }
+                        if let Some(p) = world_p.player.as_deref_mut() {
+                            p.feet = seat_info.seat_world_game;
+                            // Behind, the look is the rider's own to aim round with, and turns
+                            // with the bike.
+                            let last = state.pillion_heading.replace(v.heading);
+                            p.heading = match last.filter(|_| sidx != 0 && state.guest_local_seat == Some((vid, sidx))) {
+                                Some(was) => (p.heading + v.heading - was).rem_euclid(std::f32::consts::TAU),
+                                None => v.heading,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some((prev_vid, prev_sidx)) = state.guest_local_seat {
+        info!("vehicle seat: Player {} left", my_peer + 1);
+        // Clear the local pose even if the ride streamed out before its empty seat arrived.
+        if let Some(ride) = world_p.ride.as_deref_mut() {
+            ride.set_local_pillion(None, None);
+        }
+        if let Some(ps) = world_p.player_seat.as_deref_mut() {
+            ps.hold = None;
+            ps.seated = false;
+        }
+        if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == prev_vid) {
+            let exit = v
+                .seats
+                .get(prev_sidx)
+                .map(|s| s.exit_offset)
+                .unwrap_or([95.0, 0.0, 24.0]);
+            if let (Some(phys), Some(player)) =
+                (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut())
+            {
+                let exits = v.exits.get(&(prev_sidx as u8)).map(|e| e.as_slice());
+                let spot = find_seat_exit_spot(phys, v.pos_game, v.rot_game, exit, exits);
+                place_dismounted_player(phys, player, spot);
+            }
+        }
+    }
+    state.guest_local_seat = host_assigned;
+}
+
+fn sync_local_player_seat_logs(
+    state: &mut VehiclePassengersState,
+    vehicles: &[LiveVehicleInfo],
+) {
+    let mut current: Option<(u32, usize, String)> = None;
+    for v in vehicles {
+        for s in &v.seats {
+            if s.occupant == Some(PLAYER_REF) {
+                current = Some((v.vehicle_id, s.index, v.label.clone()));
+                break;
+            }
+        }
+    }
+    let prev = state.logged_player_seats.get(&0).cloned();
+    if prev != current {
+        if prev.is_some() && current.is_none() {
+            info!("vehicle seat: Player left");
+        }
+        if let Some((_, sidx, ref label)) = current {
+            info!("vehicle seat: Player took seat {} of {}", sidx, label);
+        }
+        match current {
+            Some(entry) => {
+                state.logged_player_seats.insert(0, entry);
+            }
+            None => {
+                state.logged_player_seats.remove(&0);
+            }
+        }
+    }
+}
+
+fn drive_companions(
+    state: &mut VehiclePassengersState,
+    world_p: &mut PassengerWorldParams,
+    actor_p: &mut PassengerActorParams,
+    q: &PassengerQueryParams,
+    vehicles: &[LiveVehicleInfo],
+    dt: f32,
+) {
+    // Active camera pose in game space for the out-of-view catch-up teleport check.
+    let (cam_pos_game, cam_fwd_game) = q
+        .cameras
+        .iter()
+        .next()
+        .and_then(|e| q.transforms.get(e).ok())
+        .map(|tf| {
+            (
+                space::to_game(tf.translation),
+                space::to_game(tf.rotation * Vec3::NEG_Z),
+            )
+        })
+        .unwrap_or_else(|| {
+            let p = world_p.player.as_deref();
+            let pos = p.map_or([0.0; 3], |pl| pl.feet);
+            let h = p.map_or(0.0, |pl| pl.heading);
+            (pos, [h.sin(), h.cos(), 0.0])
+        });
+
+    // Map each active driven vehicle -> its driver FormID (host player or co-op guest stand-in).
+    let mut driven_vehicles: Vec<(&LiveVehicleInfo, u32)> = Vec::new();
+    for v in vehicles {
+        if let Some(driver_ref) = v.seats.first().and_then(|s| s.occupant) {
+            driven_vehicles.push((v, driver_ref));
+        }
+    }
+
+    // Collect every follower that should ride in or follow one of the currently driven vehicles.
+    let mut desired_followers: BTreeMap<u32, u32> = BTreeMap::new(); // companion_id -> vehicle_id
+    for &(v, driver_ref) in &driven_vehicles {
+        for follower_id in active_followers_for_driver(driver_ref, &mut actor_p.script, &mut actor_p.sim) {
+            desired_followers.entry(follower_id).or_insert(v.vehicle_id);
+        }
+    }
+
+    state.ejected.retain(|cid, vid| desired_followers.get(cid) == Some(&*vid));
+    desired_followers.retain(|cid, _| !state.ejected.contains_key(cid));
+
+    // Release companions whose driver exited, who stopped following, or whose vehicle disappeared.
+    let to_release: Vec<u32> = state
+        .companions
+        .iter()
+        .filter(|(&cid, tracked)| {
+            let cur_vid = match tracked.stage {
+                CompanionStage::Approaching { vehicle_id, .. }
+                | CompanionStage::Entering { vehicle_id, .. }
+                | CompanionStage::Seated { vehicle_id, .. }
+                | CompanionStage::FollowOnFoot { vehicle_id, .. } => vehicle_id,
+            };
+            desired_followers.get(&cid) != Some(&cur_vid)
+                || !vehicles.iter().any(|v| v.vehicle_id == cur_vid)
+        })
+        .map(|(&cid, _)| cid)
+        .collect();
+
+    for cid in to_release {
+        let Some(tracked) = state.companions.remove(&cid) else {
+            continue;
+        };
+        let was_seated_or_entering = matches!(
+            tracked.stage,
+            CompanionStage::Entering { .. } | CompanionStage::Seated { .. }
+        );
+        let (vid, sidx_opt) = match tracked.stage {
+            CompanionStage::Approaching { vehicle_id, seat_index, .. }
+            | CompanionStage::Entering { vehicle_id, seat_index, .. }
+            | CompanionStage::Seated { vehicle_id, seat_index } => (vehicle_id, Some(seat_index)),
+            CompanionStage::FollowOnFoot { vehicle_id, .. } => (vehicle_id, None),
+        };
+
+        let mut exit_spot: Option<([f32; 3], f32)> = None;
+        if let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) {
+            if let Some(sidx) = sidx_opt {
+                match v.kind {
+                    LiveVehicleRef::Car(tok) => {
+                        if let Some(bridge) = world_p.bridge2d.as_deref() {
+                            bridge.engine_dismount_actor(tok, cid);
+                        }
+                    }
+                    LiveVehicleRef::Bike(root) => {
+                        if let Some(ride) = world_p.ride.as_deref_mut() {
+                            if ride.pillion(root) == Some(cid) {
+                                ride.set_pillion(root, None);
+                            }
+                        }
+                    }
+                }
+                if was_seated_or_entering {
+                    let exit_offset = v
+                        .seats
+                        .get(sidx)
+                        .map(|s| s.exit_offset)
+                        .unwrap_or([90.0, 0.0, 24.0]);
+                    let raw_door = v
+                        .seats
+                        .get(sidx)
+                        .map(|s| s.door_world_game)
+                        .unwrap_or(v.pos_game);
+                    let spot = if let Some(phys) = world_p.phys.as_deref_mut() {
+                        let exits = v.exits.get(&(sidx as u8)).map(|e| e.as_slice());
+                        let safe = find_seat_exit_spot(phys, v.pos_game, v.rot_game, exit_offset, exits);
+                        // Prefer door marker's horizontal position if safe spot fell back cleanly.
+                        let _ = raw_door;
+                        safe
+                    } else {
+                        raw_door
+                    };
+                    exit_spot = Some((spot, v.heading));
+                }
+            }
+        }
+
+        if let Some(res) = actor_p.residents.as_deref_mut() {
+            res.release_pose(cid);
+            if let Some((spot, heading)) = exit_spot {
+                res.put_walker(FormId(cid), spot, heading);
+            }
+        }
+        if let (Some(sim), Some((spot, heading))) = (actor_p.sim.as_deref_mut(), exit_spot) {
+            if let Ok(r) = sim.world.get(FormId(cid)) {
+                r.pos = spot;
+                r.rot = [0.0, 0.0, heading];
+            }
+        }
+        if was_seated_or_entering {
+            info!("vehicle seat: {} left", tracked.name);
+        }
+    }
+
+    // Track already reserved seats (occupied or currently being approached/entered by another companion).
+    let mut reserved_seats: BTreeSet<(u32, usize)> = BTreeSet::new();
+    for v in vehicles {
+        for s in &v.seats {
+            if s.occupant.is_some() {
+                reserved_seats.insert((v.vehicle_id, s.index));
+            }
+        }
+    }
+    for tracked in state.companions.values() {
+        match tracked.stage {
+            CompanionStage::Approaching { vehicle_id, seat_index, .. }
+            | CompanionStage::Entering { vehicle_id, seat_index, .. }
+            | CompanionStage::Seated { vehicle_id, seat_index } => {
+                reserved_seats.insert((vehicle_id, seat_index));
+            }
+            CompanionStage::FollowOnFoot { .. } => {}
+        }
+    }
+
+    // Register newly active followers for driven vehicles.
+    for (&cid, &vid) in &desired_followers {
+        if state.companions.contains_key(&cid) {
+            continue;
+        }
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
+            continue;
+        };
+        let pos = actor_p
+            .residents
+            .as_deref()
+            .and_then(|r| r.walker_of(cid).map(|(_, feet, _)| feet))
+            .or_else(|| actor_p.sim.as_deref().and_then(|s| s.world.peek(FormId(cid)).map(|r| r.pos)))
+            .unwrap_or(v.pos_game);
+        let heading = actor_p
+            .residents
+            .as_deref()
+            .and_then(|r| r.walker_of(cid).map(|(_, _, h)| h))
+            .unwrap_or(v.heading);
+        let base_id = actor_p
+            .sim
+            .as_deref()
+            .and_then(|s| s.world.peek(FormId(cid)).map(|r| r.base.0))
+            .unwrap_or(0);
+        let rig = q.rigs.iter().find(|(_, r, _)| r.reference == cid).map(|(_, r, _)| r);
+        let name = actor_display_name(cid, actor_p.script.as_deref(), actor_p.actor_world.as_deref(), actor_p.sim.as_deref());
+        let anatomy = inspect_actor_anatomy(cid, base_id, actor_p.actor_world.as_deref(), actor_p.sim.as_deref(), rig);
+
+        match classify_seat_eligibility(&anatomy) {
+            Ok(()) => {
+                let candidates: Vec<SeatCandidate> = v
+                    .seats
+                    .iter()
+                    .map(|s| SeatCandidate {
+                        index: s.index,
+                        role: s.role,
+                        world_pos: s.seat_world_game,
+                        occupied: reserved_seats.contains(&(vid, s.index)),
+                    })
+                    .collect();
+                if let Some(seat_index) = choose_nearest_free_seat(&candidates, pos, false) {
+                    reserved_seats.insert((vid, seat_index));
+                    state.companions.insert(
+                        cid,
+                        TrackedCompanion {
+                            name,
+                            stage: CompanionStage::Approaching {
+                                vehicle_id: vid,
+                                seat_index,
+                                pos,
+                                heading,
+                            },
+                        },
+                    );
+                } else {
+                    info!("vehicle seat: {} follows on foot (no free seat)", name);
+                    state.companions.insert(
+                        cid,
+                        TrackedCompanion {
+                            name,
+                            stage: CompanionStage::FollowOnFoot {
+                                vehicle_id: vid,
+                                pos,
+                                heading,
+                            },
+                        },
+                    );
+                }
+            }
+            Err(reason) => {
+                info!("vehicle seat: {} follows on foot ({})", name, reason);
+                state.companions.insert(
+                    cid,
+                    TrackedCompanion {
+                        name,
+                        stage: CompanionStage::FollowOnFoot {
+                            vehicle_id: vid,
+                            pos,
+                            heading,
+                        },
+                    },
+                );
+            }
+        }
+    }
+
+    // Advance each tracked companion's state machine.
+    let cids: Vec<u32> = state.companions.keys().copied().collect();
+    for cid in cids {
+        let Some(tracked) = state.companions.get_mut(&cid) else {
+            continue;
+        };
+        match &mut tracked.stage {
+            CompanionStage::Approaching {
+                vehicle_id,
+                seat_index,
+                pos,
+                heading,
+            } => {
+                let vid = *vehicle_id;
+                let sidx = *seat_index;
+                let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
+                    continue;
+                };
+                let Some(seat_info) = v.seats.get(sidx) else {
+                    continue;
+                };
+                let target = seat_info.door_world_game;
+                let dist_to_door = (Vec3::from_array(*pos) - Vec3::from_array(target)).length();
+                let dist_to_seat =
+                    (Vec3::from_array(*pos) - Vec3::from_array(seat_info.seat_world_game)).length();
+
+                // Catch up if the driver sped far away out of view before boarding completed.
+                if let FollowAction::CatchupTeleport { target_pos } = evaluate_follow_on_foot(
+                    *pos,
+                    v.pos_game,
+                    v.fwd_game.to_array(),
+                    cam_pos_game,
+                    cam_fwd_game,
+                    OUT_OF_VIEW_HALF_FOV_COS,
+                ) {
+                    let gz = snap_ground_z(world_p.phys.as_deref_mut(), target_pos);
+                    *pos = [target_pos[0], target_pos[1], gz];
+                }
+
+                if dist_to_door <= BOARD_REACH_U || dist_to_seat <= BOARD_REACH_U {
+                    // Mount in vehicle physics/state now so collision turns off and seat is locked.
+                    let mounted = match v.kind {
+                        LiveVehicleRef::Car(tok) => world_p
+                            .bridge2d
+                            .as_deref()
+                            .is_some_and(|b| b.engine_mount_actor(tok, sidx, cid).is_ok()),
+                        LiveVehicleRef::Bike(root) => {
+                            if let Some(ride) = world_p.ride.as_deref_mut() {
+                                ride.set_pillion(root, Some(cid));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if mounted {
+                        if let Some(p) = world_p.phys.as_deref_mut() {
+                            p.remove_npc(cid);
+                        }
+                        let start_pos = *pos;
+                        let start_rot = Quat::from_rotation_z(-*heading);
+                        info!(
+                            "vehicle seat: {} took seat {} of {}",
+                            tracked.name, sidx, v.label
+                        );
+                        tracked.stage = CompanionStage::Entering {
+                            vehicle_id: vid,
+                            seat_index: sidx,
+                            elapsed: 0.0,
+                            start_pos,
+                            start_rot,
+                        };
+                    }
+                } else {
+                    let speed = if v.speed_kmh > 4.0 || dist_to_door > 250.0 {
+                        APPROACH_RUN_SPEED
+                    } else {
+                        APPROACH_WALK_SPEED
+                    };
+                    let (next_pos, next_heading, moving) = step_toward_target(
+                        *pos,
+                        target,
+                        speed,
+                        20.0,
+                        dt,
+                        world_p.phys.as_deref_mut(),
+                    );
+                    *pos = next_pos;
+                    *heading = next_heading;
+                    if let Some(res) = actor_p.residents.as_deref_mut() {
+                        res.hold_pose(
+                            cid,
+                            RemotePose {
+                                feet: next_pos,
+                                heading: next_heading,
+                                moving,
+                                furniture: None,
+                                space: 0,
+                                in_air: false,
+                            },
+                        );
+                    }
+                    if let Some(sim) = actor_p.sim.as_deref_mut() {
+                        if let Ok(r) = sim.world.get(FormId(cid)) {
+                            r.pos = next_pos;
+                            r.rot = [0.0, 0.0, next_heading];
+                        }
+                    }
+                }
+            }
+            CompanionStage::Entering {
+                vehicle_id,
+                seat_index,
+                elapsed,
+                ..
+            } => {
+                *elapsed += dt;
+                if let Some(p) = world_p.phys.as_deref_mut() {
+                    p.remove_npc(cid);
+                }
+                if *elapsed >= GET_IN_DURATION {
+                    let (vid, sidx) = (*vehicle_id, *seat_index);
+                    tracked.stage = CompanionStage::Seated {
+                        vehicle_id: vid,
+                        seat_index: sidx,
+                    };
+                }
+            }
+            CompanionStage::Seated { .. } => {
+                if let Some(p) = world_p.phys.as_deref_mut() {
+                    p.remove_npc(cid);
+                }
+            }
+            CompanionStage::FollowOnFoot {
+                vehicle_id,
+                pos,
+                heading,
+                ..
+            } => {
+                let vid = *vehicle_id;
+                let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
+                    continue;
+                };
+                match evaluate_follow_on_foot(
+                    *pos,
+                    v.pos_game,
+                    v.fwd_game.to_array(),
+                    cam_pos_game,
+                    cam_fwd_game,
+                    OUT_OF_VIEW_HALF_FOV_COS,
+                ) {
+                    FollowAction::CatchupTeleport { target_pos } => {
+                        let gz = snap_ground_z(world_p.phys.as_deref_mut(), target_pos);
+                        *pos = [target_pos[0], target_pos[1], gz];
+                        *heading = v.heading;
+                        if let Some(p) = world_p.phys.as_deref_mut() {
+                            p.remove_npc(cid);
+                        }
+                    }
+                    FollowAction::Sprint => {
+                        // Aim slightly behind the vehicle so non-seated followers don't clip the bumper.
+                        let chase_target =
+                            (Vec3::from_array(v.pos_game) - v.fwd_game * 180.0).to_array();
+                        let (next_pos, next_heading, moving) = step_toward_target(
+                            *pos,
+                            chase_target,
+                            FOLLOWER_SPRINT_SPEED,
+                            FOLLOW_STOP_DIST_U,
+                            dt,
+                            world_p.phys.as_deref_mut(),
+                        );
+                        *pos = next_pos;
+                        *heading = next_heading;
+                        if let Some(res) = actor_p.residents.as_deref_mut() {
+                            res.hold_pose(
+                                cid,
+                                RemotePose {
+                                    feet: next_pos,
+                                    heading: next_heading,
+                                    moving,
+                                    furniture: None,
+                                    space: 0,
+                                    in_air: false,
+                                },
+                            );
+                        }
+                        if let Some(sim) = actor_p.sim.as_deref_mut() {
+                            if let Ok(r) = sim.world.get(FormId(cid)) {
+                                r.pos = next_pos;
+                                r.rot = [0.0, 0.0, next_heading];
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Some(res) = actor_p.residents.as_deref_mut() {
+                    res.hold_pose(
+                        cid,
+                        RemotePose {
+                            feet: *pos,
+                            heading: *heading,
+                            moving: true,
+                            furniture: None,
+                            space: 0,
+                            in_air: false,
+                        },
+                    );
+                }
+                if let Some(sim) = actor_p.sim.as_deref_mut() {
+                    if let Ok(r) = sim.world.get(FormId(cid)) {
+                        r.pos = *pos;
+                        r.rot = [0.0, 0.0, *heading];
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn release_mesh_passengers(
+    state: &mut VehiclePassengersState,
+    world: &mut PassengerWorldParams,
+    actors: &mut PassengerActorParams,
+    vehicles: &mut [LiveVehicleInfo],
+) {
+    let (Some(bridge), Some(ride)) = (world.bridge2d.as_deref(), world.ride.as_deref_mut()) else { return };
+    for v in vehicles {
+        let LiveVehicleRef::Bike(root) = v.kind else { continue };
+        if let (Some(actor), Some(generation), Ok(token)) = (
+            ride.remote_driver(root), ride.remote_generation(root), world.handle_tokens.get(root),
+        ) {
+            if bridge.mesh_exit_requested(actor, token.0, generation) {
+                ride.release_driver(root);
+                state.seats.remove(&(v.vehicle_id, 0));
+                if let Some(seat) = v.seats.first_mut() {
+                    seat.occupant = None;
+                }
+                bridge.confirm_mesh_exit(actor, generation);
+            }
+        }
+        let (Some(actor), Some(generation), Ok(token)) = (
+            ride.pillion(root), ride.passenger_generation(root), world.handle_tokens.get(root),
+        ) else { continue };
+        if !bridge.mesh_exit_requested(actor, token.0, generation) {
+            continue;
+        }
+        let Some(seat) = v.seats.get_mut(1) else { continue };
+        let key = (v.vehicle_id, seat.index);
+        if !matches!(state.seats.get(&key), Some(VehicleOccupant::Player(_))) {
+            // Seated NPCs have no character controller. Restore it before publishing
+            // the unmount so next tick's physics writes have a live target.
+            let Some(phys) = world.phys.as_deref_mut() else { continue };
+            let spot = find_safe_dismount_spot(phys, v.pos_game, v.rot_game, seat.exit_offset);
+            if !phys.npcs.contains_key(&actor) && !phys.add_npc_in_air(actor, spot) {
+                continue;
+            }
+            state.companions.remove(&actor);
+            state.ejected.insert(actor, v.vehicle_id);
+            if let Some(res) = actors.residents.as_deref_mut() {
+                res.release_pose(actor);
+                res.put_walker(FormId(actor), spot, v.heading);
+            }
+            if let Some(sim) = actors.sim.as_deref_mut() {
+                if let Ok(r) = sim.world.get(FormId(actor)) {
+                    r.pos = spot;
+                }
+            }
+        }
+        ride.set_pillion(root, None);
+        seat.occupant = None;
+        state.seats.remove(&key);
+        bridge.confirm_mesh_exit(actor, generation);
+    }
+}
+
+fn rebuild_authoritative_seat_table(
+    state: &mut VehiclePassengersState,
+    vehicles: &[LiveVehicleInfo],
+) {
+    let mut table: BTreeMap<(u32, usize), VehicleOccupant> = BTreeMap::new();
+    state.driver_slots.clear();
+    for v in vehicles {
+        if let Some(driver) = v.seats.iter().find(|s| s.role == SeatRole::Driver) {
+            state.driver_slots.insert(v.vehicle_id, driver.index);
+        }
+        for s in &v.seats {
+            let Some(occ_ref) = s.occupant else {
+                continue;
+            };
+            let occ = if occ_ref == PLAYER_REF {
+                VehicleOccupant::Player(0)
+            } else if let Some((&pid, _)) = state.peer_refs.iter().find(|(_, &r)| r == occ_ref) {
+                VehicleOccupant::Player(pid)
+            } else {
+                VehicleOccupant::Npc(occ_ref)
+            };
+            table.insert((v.vehicle_id, s.index), occ);
+        }
+    }
+    // Preserve any active co-op player assignments whose stand-in reference was still syncing.
+    for (&key, &occ) in &state.seats {
+        if state.coop_connected && matches!(occ, VehicleOccupant::Player(pid) if pid != 0)
+            && vehicles.iter().any(|v| v.vehicle_id == key.0)
+        {
+            let puppet = match occ {
+                VehicleOccupant::Player(pid) => nvf_play::coop_downed::PUPPET_BASE + u32::from(pid),
+                VehicleOccupant::Npc(_) => continue,
+            };
+            if table.get(&key) == Some(&VehicleOccupant::Npc(puppet)) {
+                table.insert(key, occ);
+            } else {
+                table.entry(key).or_insert(occ);
+            }
+        }
+    }
+    state.seats = table;
+}
+
+fn apply_seated_actor_poses(
+    state: &mut VehiclePassengersState,
+    world_p: &mut PassengerWorldParams,
+    actor_p: &mut PassengerActorParams,
+    q: &mut PassengerQueryParams,
+    vehicles: &[LiveVehicleInfo],
+    dt: f32,
+    now: f32,
+) {
+    // Build `actor_ref -> (target_seat_pos_game, target_rot_game, heading)` for
+    // every seated or entering actor (companions AND remote co-op players).
+    let mut targets: HashMap<u32, ([f32; 3], Quat, f32, bool)> = HashMap::new();
+    let mut held: HashMap<u32, grips::SeatGrips> = HashMap::new();
+
+    state.player_car_seat = None;
+    for (&(vid, sidx), &occ) in &state.seats {
+        let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vid) else {
+            continue;
+        };
+        let Some(seat_info) = v.seats.get(sidx) else {
+            continue;
+        };
+        let facing = seat_info.facing.unwrap_or(v.frame);
+        let heading = seat_info.facing.map_or(v.heading, |f| heading_from_fwd(f * Vec3::Y));
+        let actor_ref = match occ {
+            VehicleOccupant::Npc(fid) => fid,
+            VehicleOccupant::Player(pid) => {
+                if pid == state.local_peer_id {
+                    if matches!(v.kind, LiveVehicleRef::Car(_)) {
+                        state.player_car_seat = Some((Vec3::from_array(seat_info.seat_world_game), facing));
+                    }
+                    continue;
+                }
+                state
+                    .peer_refs
+                    .get(&pid)
+                    .copied()
+                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(pid))
+            }
+        };
+
+        let (pos, rot) = match state.companions.get(&actor_ref).map(|c| &c.stage) {
+            Some(CompanionStage::Entering {
+                elapsed,
+                start_pos,
+                start_rot,
+                ..
+            }) => interpolate_get_in_pose(
+                *start_pos,
+                *start_rot,
+                seat_info.seat_world_game,
+                facing,
+                *elapsed,
+            ),
+            _ => (seat_info.seat_world_game, facing),
+        };
+        // Direct mod mounts also need the marker and heading, even without companion AI.
+        if matches!(occ, VehicleOccupant::Npc(_)) {
+            if let Some(sim) = actor_p.sim.as_deref_mut() {
+                if let Ok(r) = sim.world.get(FormId(actor_ref)) {
+                    r.pos = pos;
+                    r.rot = [0.0, 0.0, heading];
+                }
+            }
+        }
+        targets.insert(actor_ref, (pos, rot, heading, true));
+        if let Some(grips) = seat_info.grips {
+            held.insert(actor_ref, grips);
+        }
+    }
+
+    let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
+    if local.is_some() || !state.remote_attachments.is_empty() || state.held_attachment.is_some() {
+        let guest = state.coop_connected && !state.coop_is_host;
+        let poses = if guest {
+            state.remote_attachments.iter().filter_map(|(&actor, (history, _, sit))| {
+                let sample = history.sample(state.attachment_clock)?;
+                Some(nvf_play::codemod_p2d::AttachmentPose {
+                    actor, pos: sample.pos.to_array(), rot: sample.rot.to_array(), sit: *sit,
+                })
+            }).collect()
+        } else {
+            local.map(Phase2dBridge::attachment_poses).unwrap_or_default()
+        };
+        let previous = state.held_attachment.take();
+        for pose in poses {
+            let rot = Quat::from_array(pose.rot);
+            let forward = rot * Vec3::Y;
+            let heading = forward.x.atan2(forward.y);
+            if pose.actor == PLAYER_REF {
+                if guest {
+                    state.held_attachment = Some((pose.pos, pose.rot));
+                    if let Some(ps) = world_p.player_seat.as_deref_mut() {
+                        ps.attached = true;
+                        ps.hold = Some(pose.pos);
+                        ps.seated = true;
+                        (ps.aloft, ps.speed) = (false, 0.0);
+                        ps.leave = false;
+                    }
+                    if let Some(p) = world_p.player.as_deref_mut() {
+                        p.feet = pose.pos;
+                        p.heading = heading;
+                    }
+                }
+                continue;
+            }
+            targets.insert(pose.actor, (pose.pos, rot, heading, pose.sit));
+        }
+        if previous.is_some() && state.held_attachment.is_none() {
+            if let Some(ps) = world_p.player_seat.as_deref_mut() { ps.attached = false; }
+        }
+        if let Some((pos, rot)) = previous.filter(|_| state.held_attachment.is_none() && state.guest_local_seat.is_none()) {
+            if let Some(ps) = world_p.player_seat.as_deref_mut().filter(|s| s.on.is_none() && s.hold == Some(pos)) {
+                ps.hold = None;
+                ps.seated = false;
+                if let (Some(phys), Some(player)) = (world_p.phys.as_deref_mut(), world_p.player.as_deref_mut()) {
+                    let spot = find_safe_dismount_spot(phys, pos, rot, [-90., 0., 24.]);
+                    place_dismounted_player(phys, player, spot);
+                }
+            }
+        }
+    }
+
+    // Keep physics collision OFF for every seated actor (companions + remote co-op puppets)
+    // and hold companion AI at its seat.
+    for (&actor_ref, &(pos, _, heading, _)) in &targets {
+        if let Some(phys) = world_p.phys.as_deref_mut() {
+            phys.remove_npc(actor_ref);
+        }
+        if state.companions.contains_key(&actor_ref) {
+            if let Some(res) = actor_p.residents.as_deref_mut() {
+                res.hold_pose(
+                    actor_ref,
+                    RemotePose {
+                        feet: pos,
+                        heading,
+                        moving: false,
+                        furniture: None,
+                        space: 0,
+                        in_air: false,
+                    },
+                );
+            }
+        }
+    }
+
+    // The players `rider_pose::apply_rider_poses` lays a pose on later this frame.
+    let posed: Vec<u32> = actor_p
+        .coop
+        .as_deref()
+        .filter(|c| c.pose_linked())
+        .map(|c| c.riding_poses(now).map(|(id, ..)| c.puppet_reference(*id)).collect())
+        .unwrap_or_default();
+
+    // Play the chair idle and retain the drawn seat for the post-animation lock.
+    let mut ctx = ActorCtx {
+        cache: &mut actor_p.parts,
+        models: &mut actor_p.models,
+    };
+    let mut active_now = BTreeSet::new();
+
+    for (entity, rig, existing_pose) in &mut q.rigs {
+        if let Some(&(seat_pos, seat_rot, _, sit)) = targets.get(&rig.reference) {
+            if !sit {
+                // The mod's pose claim owns the joints. Only lock the actor root.
+                if existing_pose.is_some() {
+                    q.commands.entity(entity).remove::<(VehicleSeatedPose, BodyHeld)>();
+                }
+                if let Ok(mut tf) = q.transforms.get_mut(entity) {
+                    lock_attached_root(&mut tf, seat_pos, seat_rot, posed.contains(&rig.reference));
+                }
+                continue;
+            }
+            active_now.insert(rig.reference);
+            let marker = Vec3::from_array(seat_pos);
+            if let Some(mut pose) = existing_pose {
+                pose.elapsed += dt;
+                pose.marker = marker;
+                pose.frame = seat_rot;
+                pose.grips = held.get(&rig.reference).copied();
+            } else {
+                let female = actor_p
+                    .actor_world
+                    .as_deref()
+                    .and_then(|w| w.actors.npcs.get(&FormId(rig.base)))
+                    .is_some_and(|n| n.female);
+                let (bound, z) = actor_p
+                    .furnishings
+                    .as_deref()
+                    .and_then(|f| f.vehicle_sit_clip(&mut ctx, rig.base, female))
+                    .map(|(clip, z)| (Some(Arc::new(bind_clip(&rig.skel, clip))), z))
+                    .unwrap_or((None, DEFAULT_SIT_BIP01_Z));
+                q.commands.entity(entity).insert((
+                    VehicleSeatedPose {
+                        clip: bound,
+                        elapsed: 0.0,
+                        bip01_z: z,
+                        marker,
+                        frame: seat_rot,
+                        grips: held.get(&rig.reference).copied(),
+                    },
+                    BodyHeld,
+                ));
+            }
+        } else if existing_pose.is_some() {
+            q.commands
+                .entity(entity)
+                .remove::<(VehicleSeatedPose, BodyHeld)>();
+        }
+    }
+
+    state.seated_entities = active_now;
+}
+
+/// Sample the actual pelvis after locomotion has written this frame's chair idle.
+/// The marker and frame came from the current drawn chassis, before transform propagation.
+pub fn lock_seated_rigs(
+    rigs: Query<(Entity, &ActorRig, &VehicleSeatedPose)>,
+    parents: Query<&ChildOf>,
+    mut transforms: Query<&mut Transform>,
+) {
+    for (entity, rig, pose) in &rigs {
+        let hip = rig.skel.by_name.get("Bip01 Pelvis")
+            .and_then(|&index| rig.nodes.get(index))
+            .and_then(|&bone| point_in_root(entity, bone, &transforms, &parents))
+            .unwrap_or(Vec3::Z * pose.bip01_z);
+        if let Ok(mut root) = transforms.get_mut(entity) {
+            align_seated_root(&mut root, hip, pose.marker, pose.frame);
+        }
+    }
+}
+
+/// The root of an actor a mod attached to a seat, its joints left to the mod. A pose another
+/// player's game sent is relative to the heading it sent, which the root has already: it turns
+/// the body onto the seat itself, and with the root turned to the seat too it turned twice.
+fn lock_attached_root(root: &mut Transform, pos: [f32; 3], rot: Quat, posed: bool) {
+    root.translation = Vec3::from_array(pos);
+    if !posed {
+        root.rotation = rot;
+    }
+}
+
+fn align_seated_root(root: &mut Transform, hip: Vec3, marker: Vec3, frame: Quat) {
+    root.rotation = frame;
+    root.translation = crate::player_body::ride::seated_pelvis(marker, frame)
+        - frame * (root.scale * hip);
+}
+
+// ---- Unit Tests --------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nvf_coop::net::{Place, PlayerState};
+
+    fn human_anatomy() -> ActorSeatAnatomy {
+        ActorSeatAnatomy {
+            is_creature: false,
+            creature_kind: None,
+            skeleton: HUMAN_SKELETON.to_owned(),
+            skeleton_height_u: Some(128.0),
+            race_height: 1.0,
+            actor_scale: 1.0,
+            is_child: false,
+            race_edid: Some("Caucasian".into()),
+        }
+    }
+
+    #[test]
+    fn player_and_npc_hips_match_on_a_moving_banked_seat() {
+        let mut root = Transform::from_scale(Vec3::splat(1.08));
+        for step in [0.0, 1.0] {
+            let marker = Vec3::new(10.0 + step * 75.0, -20.0, 30.0 + step * 5.0);
+            let frame = Quat::from_rotation_z(0.7 * step) * Quat::from_rotation_x(0.25 * step);
+            let hip = Vec3::new(2.0, -4.0, 36.0 + step);
+            align_seated_root(&mut root, hip, marker, frame);
+            let player = crate::player_body::ride::seat_target(RidePose {
+                rider: marker, bike_frame: frame, ..default()
+            });
+            let npc = root.transform_point(hip);
+            assert!(npc.distance(player) < 0.01 * UNITS_PER_M);
+            assert!(((npc - marker).dot(frame * Vec3::Z) / UNITS_PER_M - 0.12).abs() < 0.01);
+            assert!((root.rotation * Vec3::Y).distance(frame * Vec3::Y) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_guests_stand_follows_the_seat_and_the_hosts_pose() {
+        assert!(!stand_up(false, Vec3::Z), "parked");
+        assert!(!stand_up(false, Quat::from_rotation_y(0.157) * Vec3::Z), "leaning on it");
+        assert!(stand_up(true, Vec3::Z), "driven");
+        assert!(stand_up(false, Quat::from_rotation_y(1.4) * Vec3::Z), "lying there");
+    }
+
+    #[test]
+    fn a_remote_bike_leans_as_sent_and_its_seat_stays_under_the_guests_eye() {
+        // As the bike's own game turns its root: yaw, pitch, then lean.
+        let turn = |yaw: f32, pitch: f32, lean: f32| {
+            Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+        };
+        let sent = |root: Quat| bike_frame_from_rotation(root).to_array();
+        // Two packets either side of north, one with its quaternion's sign turned over.
+        let mut replica = crate::vehicle_replica::VehicleReplica::default();
+        replica.push(0.0, [0.0, 0.0, 10.0], sent(turn(1.4, 0.1, -0.2)), 30.0);
+        let next = sent(turn(1.6, 0.1, 0.6)).map(|c| -c);
+        replica.push(0.1, [0.0, 30.0, 10.0], next, 30.0);
+        let sample = replica.sample(0.05 + crate::vehicle_replica::RENDER_DELAY).unwrap();
+
+        let seat = Vec3::new(-20.0, 55.0, 0.0);
+        let mut drawn = Transform::from_xyz(0.0, 10.0, 0.0).with_rotation(turn(1.0, 0.0, 0.0));
+        let on = |root: &Transform| space::to_game(root.transform_point(seat));
+        let before = (Vec3::from_array(space::to_game(drawn.translation)), bike_frame_from_rotation(drawn.rotation));
+        let carried_to = carried(on(&drawn), before, (sample.pos, sample.rot));
+        draw_remote_bike(&mut drawn, sample.pos.to_array(), sample.rot);
+
+        // Halfway, the short way round.
+        assert!(drawn.rotation.angle_between(turn(1.5, 0.1, 0.2)) < 0.03, "{:?}", drawn.rotation);
+        // The whole frame comes back, lean included.
+        let back = bike_frame_from_rotation(drawn.rotation);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((back * axis).distance(sample.rot * axis) < 1e-4);
+        }
+        // Within 1 cm of the seat the guest's eye is set over (0.7 game units).
+        let off = Vec3::from_array(carried_to).distance(Vec3::from_array(on(&drawn)));
+        assert!(off < 0.7, "{off}");
+    }
+
+    #[test]
+    fn a_friend_sees_the_riders_lean_in_turns_and_while_getting_off() {
+        // Left and right through turns for 3 s, then got off in a lean: onto the stand in 0.6 s.
+        let turns = |t: f64| 0.6 * (t * 3.0).sin() as f32;
+        let ridden = |t: f64| {
+            if t < 3.0 {
+                return turns(t);
+            }
+            let k = (((t - 3.0) / 0.6) as f32).min(1.0);
+            turns(3.0) + (9.0_f32.to_radians() - turns(3.0)) * k * k * (3.0 - 2.0 * k)
+        };
+        let root = |lean: f32| {
+            Quat::from_rotation_y(0.7) * Quat::from_rotation_z(0.1) * Quat::from_rotation_x(-lean)
+        };
+        let delay = crate::vehicle_replica::RENDER_DELAY;
+        let mut replica = crate::vehicle_replica::VehicleReplica::default();
+        let mut sent = 0_u32;
+        // The friend draws at 144 frames a second what came at the host's rate, a packet's time late.
+        for frame in 0..600 {
+            let now = f64::from(frame) / 144.0;
+            while f64::from(sent) * f64::from(POSE_SYNC_INTERVAL) <= now {
+                let t = f64::from(sent) * f64::from(POSE_SYNC_INTERVAL);
+                let blob = SeatWireMsg::VehiclePose {
+                    vehicle_id: 7, pos: [0.0, 0.0, 10.0], rot: bike_frame_from_rotation(root(ridden(t))).to_array(),
+                    speed_kmh: 0.0, stamp_ms: (t * 1000.0).round() as u32, velocity: [0.0; 3], contact: None,
+                }
+                .encode();
+                let Some(SeatWireMsg::VehiclePose { pos, rot, speed_kmh, stamp_ms, velocity, .. }) = SeatWireMsg::decode(&blob) else {
+                    panic!("the pose did not come back");
+                };
+                replica.push_host(f64::from(stamp_ms) * 0.001, pos, rot, speed_kmh, velocity);
+                sent += 1;
+            }
+            if now < delay + 0.1 {
+                continue;
+            }
+            let sample = replica.sample(now).unwrap();
+            let mut drawn = Transform::default();
+            draw_remote_bike(&mut drawn, sample.pos.to_array(), sample.rot);
+            let seen = -drawn.rotation.to_euler(EulerRot::YZX).2;
+            let rider = ridden(now - delay);
+            assert!((seen - rider).abs() < 0.01, "at {now:.3}: seen {seen}, the rider's {rider}");
+        }
+    }
+
+    #[test]
+    fn remote_steering_and_wheels_go_between_packets_without_a_jump() {
+        use nvf_play::coop_vehicle_seats::WheelMotion;
+        let delay = crate::vehicle_replica::RENDER_DELAY;
+        let step = f64::from(POSE_SYNC_INTERVAL);
+        let parts = |steer: f32| VehicleParts {
+            steer,
+            count: 2,
+            wheels: [WheelMotion { speed: steer * 100.0, travel: steer * 10.0, ..default() }; MAX_WHEELS],
+        };
+        let near = |seen: VehicleParts, steer: f32| {
+            let wheel = seen.wheels[1];
+            assert!((seen.steer - steer).abs() < 1e-4 && (wheel.travel - steer * 10.0).abs() < 1e-3
+                && (wheel.speed - steer * 100.0).abs() < 1e-2, "{seen:?}, wanted {steer}");
+        };
+        let mut remote = RemoteParts::default();
+        assert_eq!(remote.at(1.0), VehicleParts::default(), "still before any came");
+        // The first after a long straight: they turn over one packet, not over the whole gap.
+        remote.push(5.0, parts(0.0));
+        remote.push(9.0, parts(0.2));
+        near(remote.at(9.0 - step + delay), 0.0);
+        near(remote.at(9.0 - step * 0.5 + delay), 0.1);
+        remote.push(9.0 + step, parts(0.4));
+        near(remote.at(9.0 + step * 0.5 + delay), 0.3);
+        // Late packets: all held, the wheels run on a little and then stop.
+        near(remote.at(9.0 + step + delay + 0.05), 0.4);
+        let late = remote.at(12.0);
+        assert!(late.steer == 0.4 && late.wheels[0].speed == 0.0 && late.wheels[0].travel == 4.0, "{late:?}");
+        // Old or doubled ones: ignored. A host clock begun again: taken.
+        remote.push(9.0, parts(-0.4));
+        assert_eq!(remote.at(12.0).steer, 0.4);
+        remote.push(2.0, parts(0.1));
+        assert_eq!(remote.at(12.0).steer, 0.1);
+    }
+
+    #[test]
+    fn a_remote_wheel_turns_as_far_as_the_hosts_at_any_frame_rate() {
+        use nvf_play::coop_vehicle_seats::WheelMotion;
+        // 60 mph on a bike's wheel is about 80 radians a second: over a third of a turn a packet.
+        let wheel = WheelMotion { speed: 80.0, ..default() };
+        for fps in [30.0, 60.0, 144.0] {
+            let mut remote = RemoteParts::default();
+            let mut turned = 0.0;
+            let mut last = 0.0_f32;
+            let mut sent = 0;
+            for frame in 0..=(fps as usize * 2) {
+                let now = frame as f64 / fps;
+                while f64::from(sent) * f64::from(POSE_SYNC_INTERVAL) <= now {
+                    remote.push(f64::from(sent) * f64::from(POSE_SYNC_INTERVAL), VehicleParts { steer: 0.0, count: 1, wheels: [wheel; MAX_WHEELS] });
+                    sent += 1;
+                }
+                remote.turn_to(now);
+                turned += (remote.spin[0] - last).rem_euclid(std::f32::consts::TAU);
+                last = remote.spin[0];
+            }
+            assert!((turned - 160.0).abs() < 0.1, "{fps}: {turned}");
+        }
+    }
+
+    #[test]
+    fn a_bike_is_sent_often_while_it_leans_with_nobody_on_it() {
+        let at = |lean: f32| SentBike { pos: Vec3::ZERO, rot: Quat::from_rotation_y(lean) };
+        assert!(!at(0.1).moved(&at(0.1)));
+        assert!(at(0.1).moved(&at(0.11)));
+    }
+
+    #[test]
+    fn a_posed_rider_faces_along_the_seat_whatever_heading_it_sent() {
+        use crate::rider_pose::{locals_to_lay, pose_to_send};
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let rest = [
+            ("Bip01", Transform { translation: Vec3::new(0.0, 0.657, 67.771), rotation: quarter, scale: Vec3::ONE }),
+            ("Bip01 NonAccum", Transform::IDENTITY),
+            ("Bip01 Pelvis", Transform::IDENTITY),
+        ];
+        let pelvis = |root: Transform, pose: &[Transform]| pose.iter().fold(root, |at, bone| at.mul_transform(*bone));
+        let seat = [40.0, -20.0, 110.0];
+        let along = Quat::from_rotation_z(-(15.0_f32.to_radians()));
+        for (heading, frame) in [
+            (105.0_f32, along),
+            (15.0, along),
+            (105.0, along * Quat::from_rotation_x(0.2)),
+        ] {
+            let sent_root = Quat::from_rotation_z(-heading.to_radians());
+            // The rider's own game: the pose turns the body from the heading onto the seat.
+            let mut own = rest.map(|(_, t)| t);
+            let back = quarter.inverse();
+            own[1] = Transform {
+                translation: back * -rest[0].1.translation,
+                rotation: back * sent_root.inverse() * frame * quarter,
+                scale: Vec3::ONE,
+            };
+            let writes = rest.iter().zip(own).map(|((name, _), t)| (*name, t));
+            let pose = pose_to_send(writes, |name| rest.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)).unwrap();
+            // The other screen: the root stands at the sent heading before it is locked.
+            let mut drawn = rest.map(|(_, t)| t);
+            let body = rest.iter().enumerate().map(|(i, (name, t))| (i as u32, *name, *t));
+            for (bone, local) in locals_to_lay(&pose, body, |_| None) {
+                drawn[bone as usize] = local;
+            }
+            let mut root = Transform::from_rotation(sent_root);
+            lock_attached_root(&mut root, seat, frame, true);
+            let got = pelvis(root, &drawn);
+            assert!(got.rotation.angle_between(frame * quarter) < 0.01, "heading {heading}: turned from the seat");
+            assert!(got.translation.distance(Vec3::from_array(seat)) < 0.2, "heading {heading}: {:?}", got.translation);
+            // Without a pose the root alone faces along the seat, as before.
+            let mut root = Transform::from_rotation(sent_root);
+            lock_attached_root(&mut root, seat, frame, false);
+            assert_eq!((root.translation, root.rotation), (Vec3::from_array(seat), frame));
+        }
+    }
+
+    #[test]
+    fn tracked_crew_can_choose_the_rear_before_a_commander_boards() {
+        let seats = [
+            SeatCandidate { index: 1, role: SeatRole::Gunner, world_pos: [0.; 3], occupied: false },
+            SeatCandidate { index: 2, role: SeatRole::Passenger, world_pos: [0., -90., 0.], occupied: false },
+        ];
+        assert_eq!(rank_free_seats(&seats, [0., -100., 0.], true, false), Some(2));
+        assert_eq!(choose_nearest_free_seat(&seats, [0., -100., 0.], true), Some(1));
+    }
+
+    #[test]
+    fn a_guest_asking_for_a_back_seat_gets_it_while_the_front_is_free() {
+        let seat = |index, y, occupied| SeatCandidate {
+            index,
+            role: if index == 0 { SeatRole::Driver } else { SeatRole::Passenger },
+            world_pos: [if index % 2 == 0 { -36.0 } else { 36.0 }, y, 100.0],
+            occupied,
+        };
+        let mut seats = vec![seat(0, 68.0, true), seat(1, 50.0, false), seat(2, -168.0, false), seat(3, -168.0, false)];
+        let choose = |seats: &[SeatCandidate], pos| {
+            rank_free_seats(seats, pos, true, !asks_for_back_seat(seats, pos))
+        };
+        assert_eq!(choose(&seats, [-36.0, -168.0, 100.0]), Some(2));
+        assert_eq!(choose(&seats, [36.0, 50.0, 100.0]), Some(1));
+        // A taken driver seat still leads to the front passenger seat, not the back.
+        assert_eq!(choose(&seats, [-36.0, 68.0, 100.0]), Some(1));
+        seats[2].occupied = true;
+        assert_eq!(choose(&seats, [-36.0, -168.0, 100.0]), Some(3));
+    }
+
+    #[test]
+    fn seat_choice_fills_the_front_row_first_then_the_nearest_back_seat() {
+        let seats = vec![
+            SeatCandidate {
+                index: 0,
+                role: SeatRole::Driver,
+                world_pos: [-35.0, 20.0, 60.0],
+                occupied: false,
+            },
+            SeatCandidate {
+                index: 1,
+                role: SeatRole::Passenger,
+                world_pos: [35.0, 20.0, 60.0],
+                occupied: false,
+            },
+            SeatCandidate {
+                index: 2,
+                role: SeatRole::Passenger,
+                world_pos: [-35.0, -35.0, 50.0],
+                occupied: false,
+            },
+            SeatCandidate {
+                index: 3,
+                role: SeatRole::Passenger,
+                world_pos: [35.0, -35.0, 50.0],
+                occupied: false,
+            },
+        ];
+
+        // Companion standing near the left-rear door still takes the free front passenger seat (1):
+        // the front row fills first.
+        assert_eq!(
+            choose_nearest_free_seat(&seats, [-110.0, -40.0, 0.0], false),
+            Some(1)
+        );
+        // Companion standing near right-front door takes front-passenger (1).
+        assert_eq!(
+            choose_nearest_free_seat(&seats, [110.0, 30.0, 0.0], false),
+            Some(1)
+        );
+        // Co-op guest standing near driver door takes empty driver seat (0).
+        assert_eq!(
+            choose_nearest_free_seat(&seats, [-110.0, 25.0, 0.0], true),
+            Some(0)
+        );
+
+        // Once the driver seat (0) is occupied, a co-op guest near the driver door takes the
+        // front passenger seat (1), not a back seat.
+        let mut occupied_driver = seats.clone();
+        occupied_driver[0].occupied = true;
+        assert_eq!(
+            choose_nearest_free_seat(&occupied_driver, [-110.0, 25.0, 0.0], true),
+            Some(1)
+        );
+        // With the front row full, the nearest back seat is taken.
+        let mut front_full = occupied_driver.clone();
+        front_full[1].occupied = true;
+        assert_eq!(
+            choose_nearest_free_seat(&front_full, [-110.0, -40.0, 0.0], true),
+            Some(2)
+        );
+
+        // When every seat is occupied, nobody gets a seat.
+        let all_full: Vec<SeatCandidate> = seats
+            .iter()
+            .map(|s| SeatCandidate { occupied: true, ..*s })
+            .collect();
+        assert_eq!(choose_nearest_free_seat(&all_full, [0.0, 0.0, 0.0], true), None);
+        assert_eq!(choose_nearest_free_seat(&all_full, [0.0, 0.0, 0.0], false), None);
+    }
+
+    #[test]
+    fn non_human_rule_accepts_human_sized_npcs_and_rejects_mutants_robots_dogs_and_outliers() {
+        // Human companion (Boone / Veronica / Cass / Arcade) and Ghoul companion (Raul).
+        assert!(classify_seat_eligibility(&human_anatomy()).is_ok());
+        let raul = ActorSeatAnatomy {
+            race_edid: Some("Ghoul".into()),
+            race_height: 0.98,
+            ..human_anatomy()
+        };
+        assert!(classify_seat_eligibility(&raul).is_ok());
+
+        // Super Mutant / Nightkin (Lily): CREA + supermutant skeleton.
+        let lily = ActorSeatAnatomy {
+            is_creature: true,
+            creature_kind: Some("Super Mutant".into()),
+            skeleton: r"meshes\creatures\supermutant\skeleton.nif".into(),
+            skeleton_height_u: Some(185.0),
+            race_height: 1.0,
+            actor_scale: 1.25,
+            is_child: false,
+            race_edid: Some("Nightkin".into()),
+        };
+        let err_lily = classify_seat_eligibility(&lily).unwrap_err();
+        assert!(err_lily.contains("nightkin") || err_lily.contains("super mutant"), "{err_lily}");
+
+        // Robot companion (ED-E): CREA + eyebot skeleton.
+        let ede = ActorSeatAnatomy {
+            is_creature: true,
+            creature_kind: Some("Robot".into()),
+            skeleton: r"meshes\creatures\eyebot\skeleton.nif".into(),
+            skeleton_height_u: Some(72.0),
+            race_height: 1.0,
+            actor_scale: 1.0,
+            is_child: false,
+            race_edid: Some("Eyebot".into()),
+        };
+        assert!(classify_seat_eligibility(&ede).unwrap_err().contains("robot"));
+
+        // Cyberdog companion (Rex): CREA + dog skeleton.
+        let rex = ActorSeatAnatomy {
+            is_creature: true,
+            creature_kind: Some("Animal".into()),
+            skeleton: r"meshes\creatures\dog\skeleton.nif".into(),
+            skeleton_height_u: Some(58.0),
+            race_height: 1.0,
+            actor_scale: 1.0,
+            is_child: false,
+            race_edid: Some("Cyberdog".into()),
+        };
+        assert!(classify_seat_eligibility(&rex).unwrap_err().contains("dog"));
+
+        // Modded oversized NPC race or out-of-range skeleton height.
+        let giant_npc = ActorSeatAnatomy {
+            race_height: 1.35,
+            ..human_anatomy()
+        };
+        assert_eq!(classify_seat_eligibility(&giant_npc), Err("oversized race"));
+
+        let tall_skel = ActorSeatAnatomy {
+            skeleton_height_u: Some(190.0),
+            ..human_anatomy()
+        };
+        assert_eq!(
+            classify_seat_eligibility(&tall_skel),
+            Err("skeleton height out of human range")
+        );
+
+        let child_npc = ActorSeatAnatomy {
+            is_child: true,
+            race_height: 0.78,
+            ..human_anatomy()
+        };
+        assert_eq!(classify_seat_eligibility(&child_npc), Err("child race"));
+    }
+
+    #[test]
+    fn follow_on_foot_teleports_only_when_over_60m_behind_and_out_of_view() {
+        let veh_pos = [0.0, 5000.0, 0.0];
+        let veh_fwd = [0.0, 1.0, 0.0];
+        let cam_pos = [0.0, 4700.0, 150.0];
+        let cam_fwd = [0.0, 1.0, 0.0]; // looking north (+Y)
+
+        // 50 m behind (< 60 m), out of view -> sprint (no teleport).
+        let at_50m = [0.0, 5000.0 - 50.0 * UNITS_PER_M, 0.0];
+        assert_eq!(
+            evaluate_follow_on_foot(at_50m, veh_pos, veh_fwd, cam_pos, cam_fwd, OUT_OF_VIEW_HALF_FOV_COS),
+            FollowAction::Sprint
+        );
+
+        // 75 m ahead (> 60 m), IN view (camera looking directly at follower) -> sprint (no teleport!).
+        let ahead_75m = [0.0, 5000.0 + 75.0 * UNITS_PER_M, 0.0];
+        assert_eq!(
+            evaluate_follow_on_foot(ahead_75m, veh_pos, veh_fwd, cam_pos, cam_fwd, OUT_OF_VIEW_HALF_FOV_COS),
+            FollowAction::Sprint
+        );
+
+        // 75 m behind (> 60 m), camera turned backward looking directly at follower -> sprint (still in view!).
+        let behind_75m = [0.0, 5000.0 - 75.0 * UNITS_PER_M, 0.0];
+        assert_eq!(
+            evaluate_follow_on_foot(behind_75m, veh_pos, veh_fwd, cam_pos, [0.0, -1.0, 0.0], OUT_OF_VIEW_HALF_FOV_COS),
+            FollowAction::Sprint
+        );
+
+        // 75 m behind (> 60 m) AND out of view (camera looking forward) -> catch-up teleport behind vehicle!
+        let act = evaluate_follow_on_foot(
+            behind_75m,
+            veh_pos,
+            veh_fwd,
+            cam_pos,
+            cam_fwd,
+            OUT_OF_VIEW_HALF_FOV_COS,
+        );
+        match act {
+            FollowAction::CatchupTeleport { target_pos } => {
+                assert!((target_pos[0] - 0.0).abs() < 1e-3);
+                assert!((target_pos[1] - (5000.0 - CATCHUP_BEHIND_U)).abs() < 1e-3);
+            }
+            FollowAction::Sprint => panic!("expected catch-up teleport when > 60 m behind and out of view"),
+        }
+    }
+
+    #[test]
+    fn bike_pillion_fallback_places_seat_028m_behind_and_004m_lower() {
+        let root_tf = Transform::from_translation(Vec3::new(100.0, 0.0, 200.0))
+            .with_scale(Vec3::splat(UNITS_PER_M));
+        let rider_bevy = Vec3::new(100.0, 45.0, 200.0);
+
+        // Missing seat_rear -> 0.28 m behind (-X in bike local) and 0.04 m lower (-Y in bike local).
+        let fallback = pillion_world_pos_bevy(&root_tf, rider_bevy, None);
+        assert!((fallback.x - (100.0 - 0.28 * UNITS_PER_M)).abs() < 1e-3);
+        assert!((fallback.y - (45.0 - 0.04 * UNITS_PER_M)).abs() < 1e-3);
+        assert!((fallback.z - 200.0).abs() < 1e-3);
+
+        // Explicit seat_rear marker wins over fallback.
+        let explicit = Vec3::new(80.0, 42.0, 200.0);
+        assert_eq!(pillion_world_pos_bevy(&root_tf, rider_bevy, Some(explicit)), explicit);
+    }
+
+    #[test]
+    fn only_the_confirmed_remote_driver_can_report_lamps() {
+        let mut host = VehiclePassengersState::default();
+        host.set_coop_role::<true>(true, true, 0);
+        host.driver_slots.insert(7, 1);
+        host.seats.insert((7, 0), VehicleOccupant::Player(3));
+        host.seats.insert((7, 1), VehicleOccupant::Player(2));
+        assert!(host.remote_driver(7, 2));
+        assert!(!host.remote_driver(7, 3));
+        assert!(!host.remote_driver(8, 2));
+        assert!(!host.remote_driver(7, 0));
+        host.set_coop_role::<true>(true, false, 2);
+        assert!(!host.remote_driver(7, 2));
+        host.set_coop_role::<true>(true, true, 0);
+        assert!(host.seats.is_empty());
+    }
+
+    #[test]
+    fn coop_seat_state_round_trips_from_host_to_late_joiner() {
+        let mut host = VehiclePassengersState::default();
+        host.set_coop_role::<true>(true, true, 0);
+        let truck_id = vehicle_id_for("truck", 0);
+        let moto_id = vehicle_id_for("moto", 0);
+        host.seats.insert((truck_id, 0), VehicleOccupant::Player(0));
+        host.seats.insert((truck_id, 1), VehicleOccupant::Npc(0x0010_C1DB));
+        host.seats.insert((truck_id, 2), VehicleOccupant::Player(1));
+        host.seats.insert((moto_id, 1), VehicleOccupant::Player(2));
+
+        let wire = host.wire_seat_entries();
+        assert_eq!(wire.len(), 4);
+
+        let mut ps = PlayerState::at(Place::Exterior(0x000D_A726), [10.0, 20.0, 30.0], 1.2);
+        ps.set_vehicle_seats(&wire);
+        // The wire round trip of PlayerState is nvf-coop's own test; here the state as sent.
+        let decoded = ps;
+
+        // Late joiner starts empty and receives the exact host seat state on its first host packet.
+        let mut late_joiner = VehiclePassengersState::default();
+        late_joiner.set_coop_role::<true>(true, false, 3);
+        late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
+        assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
+    }
+
+    #[test]
+    fn a_seated_body_is_drawn_on_its_seat_on_the_other_screen() {
+        use crate::rider_pose::{locals_to_lay, pose_to_send};
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        // skeleton.nif: the body's offset is on Bip01; pelvis and spine are siblings.
+        let rest: Vec<(&str, Transform)> = (0..25u8).map(|i| {
+            let name = nvf_coop::net::pose_bone_name(i).unwrap();
+            (name, match name {
+                "Bip01" => Transform { translation: Vec3::new(0.0, 0.657, 67.771), rotation: quarter, scale: Vec3::ONE },
+                "Bip01 Spine" => Transform::from_xyz(1.608, 0.0, 6.193),
+                _ => Transform::IDENTITY,
+            })
+        }).collect();
+        let at = |pose: &[Transform], name: &str| {
+            let get = |n: &str| pose[rest.iter().position(|(m, _)| *m == n).unwrap()];
+            get("Bip01").mul_transform(get("Bip01 NonAccum")).mul_transform(get(name))
+        };
+        // The other screen's animation: Bip01 held at identity, the body on NonAccum.
+        let animated = |z: f32| -> Vec<Transform> {
+            rest.iter().map(|(n, t)| match *n {
+                "Bip01" => Transform::IDENTITY,
+                "Bip01 NonAccum" => Transform { translation: Vec3::new(0.0, -0.296, z), rotation: quarter, scale: Vec3::ONE },
+                _ => *t,
+            }).collect()
+        };
+        // (mount, posed by a mod, seat, frame)
+        for (mount, posed, seat, frame) in [
+            ("horse", true, Vec3::new(0.0, 6.0, 1.0), Quat::IDENTITY),
+            ("bike", false, Vec3::new(40.0, -20.0, 55.0), Quat::from_rotation_x(0.2)),
+            ("car", false, Vec3::new(-30.0, 10.0, 35.0), Quat::from_rotation_z(0.7)),
+            ("tank", false, Vec3::new(0.0, 70.0, 120.0), Quat::from_rotation_z(-2.0) * Quat::from_rotation_y(0.1)),
+        ] {
+            let (pelvis, spine, want) = if posed {
+                let mut sent: Vec<Transform> = rest.iter().map(|(_, t)| *t).collect();
+                let up = rest.iter().find(|(n, _)| *n == "Bip01").unwrap().1;
+                let carrier = rest.iter().position(|(n, _)| *n == "Bip01 NonAccum").unwrap();
+                sent[carrier].translation = up.rotation.inverse() * (seat - up.translation);
+                let pose = pose_to_send(
+                    rest.iter().zip(&sent).map(|((n, _), t)| (*n, *t)),
+                    |n| rest.iter().find(|(m, _)| *m == n).map(|(_, t)| *t),
+                ).unwrap();
+                let mut drawn = animated(66.33);
+                let current = drawn.clone();
+                for (i, t) in locals_to_lay(&pose, rest.iter().enumerate().map(|(i, (n, t))| (i as u32, *n, *t)), |i| Some(current[i as usize])) {
+                    drawn[i as usize] = t;
+                }
+                let (got, host) = (at(&drawn, "Bip01 Pelvis"), at(&sent, "Bip01 Pelvis"));
+                assert!(got.rotation.angle_between(host.rotation) < 0.01, "{mount}: turned from the seat");
+                (got.translation, at(&drawn, "Bip01 Spine").translation, seat)
+            } else {
+                let body = animated(36.0);
+                let (hip, back) = (at(&body, "Bip01 Pelvis").translation, at(&body, "Bip01 Spine").translation);
+                let mut root = Transform::IDENTITY;
+                align_seated_root(&mut root, hip, seat, frame);
+                (root.transform_point(hip), root.transform_point(back), crate::player_body::ride::seated_pelvis(seat, frame))
+            };
+            assert!(pelvis.distance(want) < 0.2, "{mount}: pelvis {pelvis:?}, seat {want:?}");
+            let spine_want = want + frame * (quarter * Vec3::new(1.608, 0.0, 6.193));
+            assert!(spine.distance(spine_want) < 0.2, "{mount}: spine {spine:?}, wanted {spine_want:?}");
+        }
+    }
+}

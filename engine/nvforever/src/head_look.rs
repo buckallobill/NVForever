@@ -521,6 +521,7 @@ pub(crate) fn track(
     mut seen: Local<Vec<Seen>>,
     bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
     mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
+    riders: Option<Res<crate::rider_pose::RiderPuppets>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
@@ -548,7 +549,9 @@ pub(crate) fn track(
 
     // Heads a code mod poses are the mod's to turn (codemod_motion.rs): it is
     // told where they look instead.
-    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 Head");
+    let mut modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 Head");
+    // Stand-ins of players a mod poses (riding, driving) take their heads from the pose.
+    if let Some(riders) = riders { modded.extend(riders.heads.iter().copied()); }
     if let Some(f) = frame.as_deref_mut() {
         f.npc_looks.clear();
     }
