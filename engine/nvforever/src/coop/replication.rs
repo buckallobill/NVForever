@@ -4239,7 +4239,7 @@ mod tests {
         }
         world
             .run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
-                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None, None), 1.0);
             })
             .unwrap();
     }
