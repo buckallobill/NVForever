@@ -92,6 +92,8 @@ struct Inner {
     balances: HashMap<u32, RigBalance>,
     /// Actors whose rig takes no command this frame, and why.
     rig_owned: HashMap<u32, RigRefusal>,
+    /// The refusals logged already: each once per actor.
+    rig_refused: HashSet<(u32, RigRefusal)>,
     /// Each mod's share of the motion budget the last frame (`motion-load`).
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
@@ -509,9 +511,13 @@ impl Phase4aHost for Phase4aBridge {
     }
 
     fn rig_refusal(&self, actor: u32) -> Option<RigRefusal> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         let owned = inner.rig_owned.get(&actor).copied();
-        owned.or_else(|| (!inner.layouts.contains_key(&actor)).then_some(RigRefusal::NotBuilt))
+        let why = owned.or_else(|| (!inner.layouts.contains_key(&actor)).then_some(RigRefusal::NotBuilt))?;
+        if inner.rig_refused.insert((actor, why)) {
+            info!("codemod rig: a command for actor {actor:08X} is refused: {why} (told once)");
+        }
+        Some(why)
     }
 
     fn rig_body_states(&self, actor: u32) -> Option<Vec<RigBodyState>> {
@@ -2963,6 +2969,9 @@ mod tests {
         assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::Talking));
         bridge.set_rig_owned(HashMap::new());
         assert_eq!(bridge.rig_refusal(7), None, "the talk is over");
+        bridge.set_rig_owned(HashMap::from([(7, RigRefusal::Talking)]));
+        assert_eq!(bridge.rig_refusal(7), Some(RigRefusal::Talking), "an error every time");
+        assert_eq!(bridge.lock().rig_refused.len(), 2, "each reason logged once");
     }
 
     #[test]

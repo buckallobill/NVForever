@@ -209,7 +209,7 @@ impl RigCommand {
 
 /// Why the engine takes no rig command for an actor now: told to the mod as the
 /// command's error, never dropped without a word (design §6.5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RigRefusal {
     /// No rig is built for it (not yet, or its skeleton has no ragdoll).
     NotBuilt,
