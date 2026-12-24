@@ -282,7 +282,7 @@ impl LiveVehicle {
     }
 
     /// Put its place and trunk aside: from now on it stands for a vehicle of the host's.
-    fn set_aside(&mut self) {
+    pub(super) fn set_aside(&mut self) {
         self.coop.own = Some(Own {
             pos: self.last_state.pos,
             rot: self.last_state.rot,
@@ -405,7 +405,7 @@ impl Phase2dState {
 
     /// A guest's: every vehicle of the host's has one here that stands for it, a mod's handle
     /// before one of our own making.
-    fn bind(&mut self) {
+    pub(super) fn bind(&mut self) {
         let known = |st: &Self, r: &Remote| st.defs.get(&(r.mod_id.clone(), r.key.clone())).is_some_and(|d| fingerprint(d) == r.spec);
         let stale: Vec<HandleToken> = self
             .vehicles
