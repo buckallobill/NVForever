@@ -643,7 +643,7 @@ impl Plugin for CoopChatPlugin {
             .init_resource::<HostSide>()
             .init_resource::<crate::coop_tables::Tables>()
             // Before anything reads this frame's keys: what the line takes is not the game's.
-            .add_systems(PreUpdate, type_line.after(bevy::input::InputSystems).before(crate::pause::CaptureText).before(crate::pad::menu_keys))
+            .add_systems(PreUpdate, type_line.after(bevy::input::InputSystems).after(crate::test_aid::real_presses).before(crate::pause::CaptureText).before(crate::pad::menu_keys))
             .add_systems(Update, (chat_aid, net, draw_line).chain().in_set(crate::PlaySet::Ui));
     }
 }
