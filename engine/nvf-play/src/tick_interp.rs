@@ -13,8 +13,9 @@
 
 use std::collections::VecDeque;
 
-/// Samples kept per track: the pair being blended, and one spare for extrapolation.
-const KEPT: usize = 3;
+/// Samples kept per track: the pair being blended, one spare for the pace past the newest, and one
+/// for a rig drawn two steps late between its writes.
+const KEPT: usize = 4;
 /// Writes waiting for their stamp that one commit may hold (a mod writing in a loop).
 const MAX_PENDING: usize = 16;
 /// Steps without a write after which the next one is drawn as it is, not blended from the

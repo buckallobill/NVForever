@@ -4112,6 +4112,16 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn the_example_rope_has_the_joints_its_mod_writes() {
+        let glb = include_bytes!("../../../examples/codemods/held-rope/assets/rope.glb");
+        let parsed = parse_gltf_bytes(glb, true, "assets", None, &|_, _| Err("external file forbidden".into())).unwrap();
+        assert_eq!(parsed.skins.len(), 1);
+        let rings: Vec<_> = parsed.roots[0].children.iter().map(|n| (n.name.clone().unwrap(), n.transform)).collect();
+        let expected: Vec<_> = (0..12).map(|i| (format!("Ring{i}"), Transform::IDENTITY)).collect();
+        assert_eq!(rings, expected);
+    }
+
     pub(crate) fn build_minimal_glb(emissive: [f32; 3]) -> Vec<u8> {
         let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
         let indices: [u16; 3] = [0, 1, 2];

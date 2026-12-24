@@ -35,8 +35,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3e::{
-    IkLimb, IkSolver, IkSubject, RagdollBoneGroup, MAX_ACTIVE_CLIPS_PER_RIG,
+    IkLimb, IkSolver, IkSubject, RagdollBoneGroup, RigDrawing, MAX_ACTIVE_CLIPS_PER_RIG,
 };
+
+mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
 const RAGDOLL_MAX_SUBSTEP: f32 = 1.0 / 120.0;
@@ -98,6 +100,14 @@ impl Plugin for CodemodAnimIkPlugin {
             .add_systems(
                 PostUpdate,
                 apply_anim_ik_actor_overrides.in_set(BoneOverrideSystems::Visual),
+            )
+            // Where every bone is drawn is settled only once the transforms are propagated.
+            .add_systems(
+                PostUpdate,
+                ties::hold_tied_joints
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                    .run_if(|runtime: Res<AnimIkRuntime>| !runtime.ties.is_empty()),
             );
     }
 }
@@ -217,8 +227,38 @@ fn draw_joint(track: &TickTrack<JointSample>, time: f64) -> Option<JointSample> 
     Some(if f > 1.0 && quick { a.blend(c, 1.0 + 0.5 * (f - 1.0)) } else { value })
 }
 
+/// How many steps behind the frame's own time a rig drawn between its writes has to be for the
+/// newest write to be there. A mod that hears of a frame's steps in the next frame is behind by
+/// the steps of one frame, a mod told at once by none.
+#[derive(Default)]
+struct WriteLag {
+    steps: u64,
+    seen: Option<u64>,
+    early: u32,
+}
+
+/// Frames in a row with the write there sooner before the rig is drawn nearer again: at uneven
+/// frame times the steps of a frame change all the time, and following each change would shake [design].
+const EARLY_FRAMES: u32 = 30;
+
+impl WriteLag {
+    fn note(&mut self, now: u64, answered: u64) {
+        // A frame without a step says nothing: its writes answer the newest step in any case.
+        if self.seen.replace(now) == Some(now) {
+            return;
+        }
+        let steps = now.saturating_sub(answered).min(MAX_EXTRAPOLATE_TICKS as u64);
+        self.early = if steps < self.steps { self.early + 1 } else { 0 };
+        if steps > self.steps || self.early >= EARLY_FRAMES {
+            (self.steps, self.early) = (steps, 0);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RigTracks {
+    drawing: RigDrawing,
+    lag: WriteLag,
     root: TickTrack<PoseSample>,
     last_root: Option<PoseSample>,
     joints: BTreeMap<usize, TickTrack<JointSample>>,
@@ -246,14 +286,24 @@ impl RigTracks {
         }
     }
 
+    /// A track as this rig is drawn ([`RigDrawing`]): `ahead` past the newest write, or between the
+    /// last two; none draws the newest write.
+    fn draw<T: Blend>(&self, track: Option<&TickTrack<T>>, clock: Option<TickClock>, ahead: impl FnOnce(&TickTrack<T>, f64) -> Option<T>) -> Option<T> {
+        let (track, time) = (track?, clock?.render_time());
+        match self.drawing {
+            RigDrawing::Ahead => ahead(track, time),
+            RigDrawing::Between => track.sample(time - self.lag.steps as f64, 0.0),
+            RigDrawing::Written => None,
+        }
+    }
+
     fn joint(&self, node: usize, latest: RigJointOverride, clock: Option<TickClock>) -> JointSample {
-        clock.and_then(|c| draw_joint(self.joints.get(&node)?, c.render_time()))
-            .unwrap_or_else(|| latest.into())
+        self.draw(self.joints.get(&node), clock, draw_joint).unwrap_or_else(|| latest.into())
     }
 }
 
 fn drawn_root(rig: &LiveSkinnedRig, clock: Option<TickClock>) -> Transform {
-    clock.and_then(|c| rig.tracks.root.sample(c.render_time(), MAX_EXTRAPOLATE_TICKS))
+    rig.tracks.draw(Some(&rig.tracks.root), clock, |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
         .map_or(rig.root_transform, |p| p.0)
 }
 
@@ -507,6 +557,8 @@ const RIG_VATS_REF_BASE: u32 = 0x7EA0_0000;
 pub struct AnimIkRuntime {
     pub rigs: BTreeMap<(OwnerScope, HandleToken), LiveSkinnedRig>,
     pub(crate) chains: BTreeMap<(OwnerScope, HandleToken), BTreeMap<String, crate::cloth::chains::Chain>>,
+    /// The joints each rig has at actors' bones, by the joint's node.
+    ties: BTreeMap<(OwnerScope, HandleToken), BTreeMap<usize, ties::Tie>>,
     pub springs: HashMap<(u32, RagdollBoneGroup), ActiveRagdollSpring>,
     pub tracked_actors: HashSet<Entity>,
     pub active_override_mods: HashSet<String>,
@@ -1096,6 +1148,7 @@ fn drain_anim_ik_ops(
                         live.vats_ref_id = Some(ref_id);
                         let key = (owner, token);
                         runtime.chains.remove(&key);
+                        runtime.ties.remove(&key);
                         let bounds = live.bounds;
                         if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); m.set_rig_bounds(token,bounds); }
                         if let Some(prev) = runtime.rigs.insert(key, live) {
@@ -1179,6 +1232,12 @@ fn drain_anim_ik_ops(
                     crate::cloth::chains::change(&mut runtime, key, id, change);
                 }
             }
+            Phase3eEngineOp::SetRigDrawing { owner, token, drawing } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    rig.tracks.drawing = drawing;
+                }
+            }
+            Phase3eEngineOp::TieRigJoint { owner, token, joint, tie } => ties::change(&mut runtime, (owner, token), &joint, tie),
             Phase3eEngineOp::SetRigJointOverride {
                 owner,
                 token,
@@ -1210,6 +1269,7 @@ fn drain_anim_ik_ops(
             Phase3eEngineOp::DestroySkinnedRig { owner, token } => {
                 let key = (owner, token);
                 runtime.chains.remove(&key);
+                runtime.ties.remove(&key);
                 if let Some(rig) = runtime.rigs.remove(&key) {
                     commands.entity(rig.root).try_despawn();
                     if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
@@ -1257,6 +1317,7 @@ fn drain_anim_ik_ops(
                     .collect();
                 for key in to_remove {
                     runtime.chains.remove(&key);
+                    runtime.ties.remove(&key);
                     if let Some(rig) = runtime.rigs.remove(&key) {
                         commands.entity(rig.root).try_despawn();
                         if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
@@ -1277,6 +1338,7 @@ fn drain_anim_ik_ops(
         let now = phys.world.steps();
         let answered = hooks.as_deref().map_or(now, |q| q.write_tick(now));
         for rig in runtime.rigs.values_mut() {
+            rig.tracks.lag.note(now, answered);
             rig.tracks.commit(answered);
         }
     }
@@ -1333,8 +1395,8 @@ fn apply_ik_to_rig(
         .map(|&idx| compute_rig_node_world(rig, root, local_poses, idx))
         .collect();
     let orig_pos: Vec<Vec3> = world_tfs.iter().map(|t| t.translation).collect();
-    let sample = clock
-        .and_then(|c| draw_ik(rig.tracks.ik.get(&layer.layer)?, c.render_time()))
+    let sample = rig.tracks
+        .draw(rig.tracks.ik.get(&layer.layer), clock, draw_ik)
         .unwrap_or_else(|| IkSample {
             target: layer.spec.target_pos.into(),
             pole: layer.spec.pole_vec.map(Vec3::from_array),

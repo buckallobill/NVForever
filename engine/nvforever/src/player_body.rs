@@ -2320,6 +2320,14 @@ impl PlayerBody {
     pub fn first_person_root(&self) -> Option<Entity> {
         self.body.as_ref()?.first.as_ref().map(|f| f.root)
     }
+
+    /// A bone of the arms rig by its name, as [`Self::first_person_root`].
+    pub(crate) fn first_person_bone(&self, name: &str) -> Option<Entity> {
+        let a = &self.body.as_ref()?.first.as_ref()?.animator;
+        let bone = a.skel.names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+        a.nodes.get(bone).copied()
+    }
+
     /// A tried-and-missing native raise clip cannot support direct manipulation.
     /// Unknown still uses the ordinary rig.clip load/female-to-male fallback.
     #[cfg(any(target_os = "android", test))]
@@ -2393,6 +2401,13 @@ impl PlayerBody {
                 first_addons: Vec::new(),
             }),
             ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_first_person_bones_for_test(&mut self, skel: PreparedSkeleton, nodes: Vec<Entity>) {
+        if let Some(first) = self.body.as_mut().and_then(|b| b.first.as_mut()) {
+            first.animator = Animator::new(Arc::new(skel), nodes, None);
         }
     }
 

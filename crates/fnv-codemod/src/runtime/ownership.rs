@@ -2157,6 +2157,8 @@ impl ScopeState {
                     | Phase3eCommand::SetRigJointOverride { .. }
                     | Phase3eCommand::ClearRigJointOverride { .. }
                     | Phase3eCommand::RigChain { .. }
+                    | Phase3eCommand::SetRigDrawing { .. }
+                    | Phase3eCommand::TieRigJoint { .. }
                     | Phase3eCommand::DestroySkinnedRig { .. }
                     | Phase3eCommand::ImpulseActiveRagdoll { .. } => {}
                 }

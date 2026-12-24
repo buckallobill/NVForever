@@ -1084,7 +1084,7 @@ interface surface {
 
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
 interface rig-chains {
-    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/types@0.1.0.{vec3, quat, error};
     use nvforever:api/anim-ik@0.3.0.{owned-handle};
 
     record rig-chain-spec {
@@ -1104,6 +1104,38 @@ interface rig-chains {
     set-rig-chain: func(handle: owned-handle, spec: rig-chain-spec) -> result<_, error>;
     drive-rig-chain: func(handle: owned-handle, id: string, drive: rig-chain-drive) -> result<_, error>;
     clear-rig-chain: func(handle: owned-handle, id: string) -> result<_, error>;
+
+    /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
+    enum rig-drawing {
+        /// Between the writes, and on along the last movement for at most two steps while
+        /// the next write is not there yet. How every rig is drawn unless told otherwise.
+        ahead,
+        /// Between the last two writes, never past the newest: up to two steps later.
+        between,
+        /// At the newest write.
+        written,
+    }
+    set-rig-drawing: func(handle: owned-handle, drawing: rig-drawing) -> result<_, error>;
+
+    /// Holds a joint at a bone of a living actor, both as drawn in that very frame.
+    record joint-tie {
+        actor: u32,
+        bone: string,
+        /// The player's own arms (true) or whole body (false). None: whichever is in view.
+        first-person: option<bool>,
+        /// Game units on the bone's own axes, as actor-bone gives them.
+        pos: vec3,
+        /// From the joint's axes to the bone's. None: the joint keeps its own turn.
+        rot: option<quat>,
+        /// The joints that give way, nearest first, at most 64. The first takes nearly all
+        /// of the tied joint's shift, the last one none of it.
+        follow: list<string>,
+        /// 0 (as written) to 1 (at the bone).
+        weight: f32,
+    }
+    /// A joint has one tie; a new one replaces it.
+    tie-rig-joint: func(handle: owned-handle, joint: string, tie: joint-tie) -> result<_, error>;
+    untie-rig-joint: func(handle: owned-handle, joint: string) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.

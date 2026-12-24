@@ -1545,6 +1545,16 @@ declare surface: {
     mirror: (handle: OwnedHandle | AnimIkOwnedHandle, persist_id: string?) -> (boolean?, HostError?),
 }
 
+export type RigJointTie = {
+    actor: FormId,
+    bone: string,
+    first_person: boolean?, -- the player's own arms or whole body; nil: whichever is in view
+    pos: Vec3?, -- on the bone's own axes
+    rot: Quat?, -- from the joint's axes to the bone's; nil: the joint keeps its own turn
+    follow: {string}?, -- nearest first, at most 64; the last one stays where it is
+    weight: number?, -- 0 to 1, 1 if left out
+}
+
 declare anim_ik: {
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
@@ -1561,6 +1571,12 @@ declare anim_ik: {
     set_rig_chain: (rig: AnimIkOwnedHandle, spec: {id: string, bones: {string}, stiffness: number, damping: number, drag: number, gravity: number, wind_scale: number}) -> (boolean?, HostError?),
     drive_rig_chain: (rig: AnimIkOwnedHandle, id: string, drive: {accel: Vec3?, wind_scale: number?, agitation: number?}) -> (boolean?, HostError?),
     clear_rig_chain: (rig: AnimIkOwnedHandle, id: string) -> (boolean?, HostError?),
+    -- Where the rig is drawn between your writes. "ahead" (the default) goes on along the last movement
+    -- while the next write is not there yet, "between" never passes the newest, "written" is the newest.
+    set_rig_drawing: (rig: AnimIkOwnedHandle, drawing: "ahead" | "between" | "written") -> (boolean?, HostError?),
+    -- Holds a joint at a living actor's bone, as drawn in that frame. The joints in `follow` give way.
+    tie_rig_joint: (rig: AnimIkOwnedHandle, joint: string, tie: RigJointTie) -> (boolean?, HostError?),
+    untie_rig_joint: (rig: AnimIkOwnedHandle, joint: string) -> (boolean?, HostError?),
     destroy_skinned_rig: (handle: AnimIkOwnedHandle) -> (boolean?, HostError?),
     -- Last propagated actor bone in game space. Poll to renew the sample.
     actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),

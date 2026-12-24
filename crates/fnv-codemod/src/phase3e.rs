@@ -121,6 +121,58 @@ impl ChainRegistry {
     }
 }
 
+/// Followers one tied joint may name [design].
+pub const MAX_TIE_FOLLOWERS: usize = 64;
+
+/// Where a rig is drawn between the mod's writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigDrawing {
+    /// Between the writes, and on along the last movement until the next one is there.
+    #[default]
+    Ahead,
+    /// Between the last two writes, never past the newest.
+    Between,
+    /// At the newest write.
+    Written,
+}
+
+/// A rig joint held at an actor's bone as the bone is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointTie {
+    pub actor: u32,
+    pub bone: String,
+    /// The player's own arms (true) or whole body (false); none: whichever is in view.
+    pub first_person: Option<bool>,
+    /// Where the joint is, on the bone's own axes.
+    pub pos: [f32; 3],
+    /// From the joint's axes to the bone's; none leaves the joint's turn alone.
+    pub rot: Option<[f32; 4]>,
+    /// The joints that give way, nearest first.
+    pub follow: Vec<String>,
+    pub weight: f32,
+}
+
+impl JointTie {
+    /// The tie of `joint`, with its names and numbers checked.
+    pub fn checked(mut self, joint: &str) -> Result<Self, String> {
+        self.bone = validate_name("bone", &self.bone)?;
+        crate::phase2a::validate_vec3(self.pos, "pos")?;
+        self.rot = self.rot.map(|q| validate_quat("rot", q)).transpose()?;
+        self.weight = validate_unit_weight("tie weight", self.weight)?;
+        if self.follow.len() > MAX_TIE_FOLLOWERS {
+            return Err(format!("at most {MAX_TIE_FOLLOWERS} joints can follow a tied one"));
+        }
+        let mut seen = std::collections::BTreeSet::from([joint.to_ascii_lowercase()]);
+        for name in &mut self.follow {
+            *name = validate_name("follow", name)?;
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!("{name:?} is named twice in a tie"));
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// Procedural IK solver algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IkSolver {
@@ -219,6 +271,9 @@ pub enum Phase3eCommand {
         joint_name: String,
     },
     RigChain { token: HandleToken, id: String, change: ChainChange },
+    SetRigDrawing { token: HandleToken, drawing: RigDrawing },
+    /// None lets the joint go.
+    TieRigJoint { token: HandleToken, joint: String, tie: Option<JointTie> },
     DestroySkinnedRig {
         token: HandleToken,
     },

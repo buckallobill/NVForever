@@ -908,6 +908,61 @@ fn install_rig_chains(lua: &Lua, aik: &Table) -> Result<()> {
             Err(e) => multi_err(lua, e),
         }
     })?)?;
+    aik.set("set_rig_drawing", lua.create_function(|lua, (handle, drawing): (Value, String)| {
+        let drawing = match drawing.as_str() {
+            "ahead" => rig_chains::RigDrawing::Ahead,
+            "between" => rig_chains::RigDrawing::Between,
+            "written" => rig_chains::RigDrawing::Written,
+            _ => return Err(Error::runtime("drawing must be \"ahead\", \"between\" or \"written\"")),
+        };
+        match rig_chains::set_rig_drawing(extract_anim_ik_handle(&handle)?, drawing) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("tie_rig_joint", lua.create_function(|lua, (handle, joint, t): (Value, String, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let tie = rig_chains::JointTie {
+            actor: checked_u32(&t.get::<Value>("actor")?, "actor")?,
+            bone: t.get("bone")?,
+            first_person: match t.get::<Value>("first_person")? {
+                Value::Nil => None,
+                Value::Boolean(own) => Some(own),
+                _ => return Err(Error::runtime("first_person must be true, false or nil")),
+            },
+            pos: match t.get::<Value>("pos")? {
+                Value::Nil => Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+                v => parse_vec3(&v, "pos")?,
+            },
+            rot: match t.get::<Value>("rot")? {
+                Value::Nil => None,
+                v => {
+                    let q = parse_quat(&v, "rot")?;
+                    Some(nvforever_codemod::types::Quat { x: q.x, y: q.y, z: q.z, w: q.w })
+                }
+            },
+            follow: match t.get::<Value>("follow")? {
+                Value::Nil => Vec::new(),
+                // One more than allowed, so the host still refuses a longer list.
+                Value::Table(list) => list.sequence_values::<String>().take(65).collect::<Result<Vec<_>>>()?,
+                _ => return Err(Error::runtime("follow must be a list of joint names")),
+            },
+            weight: match t.get::<Value>("weight")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "weight")?,
+            },
+        };
+        match rig_chains::tie_rig_joint(h, &joint, &tie) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("untie_rig_joint", lua.create_function(|lua, (handle, joint): (Value, String)| {
+        match rig_chains::untie_rig_joint(extract_anim_ik_handle(&handle)?, &joint) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
 
     Ok(())
 }

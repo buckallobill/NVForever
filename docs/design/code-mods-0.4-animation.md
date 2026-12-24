@@ -1272,3 +1272,25 @@ runtime and Luau host require API 0.4 or newer. Luau extends `anim_ik` with `set
 and [cloth scheduling](cloth-physics.md#code-mod-chains). The engine derives
 motion from the posed anchor even for kinematically moved rigs. This needs
 neither an actor nor a motion-tier physics body.
+
+## Rigs drawn between writes, and joints held at a bone
+
+[design] `rig-chains@0.4.0` also has `set-rig-drawing`, `tie-rig-joint` and
+`untie-rig-joint` ([use](../codemods/api-0.4.md#rigs-drawn-between-writes-and-joints-held-at-a-bone)).
+They extend the rig that is there: `anim-ik@0.3.0` is frozen, and the other ways to
+join things do not fit. `attach-prop-to-bone` hangs a whole mesh from a bone, seats
+put an actor on a rig, and an IK target is a point the mod writes, so it is as late
+as the joint is.
+
+- **Drawing.** `"ahead"` is the draw that was there (`tick_interp.rs`), unchanged.
+  `"between"` reads the same samples later by the steps the mod's writes are behind the
+  draw clock: 0 when it is told of a step at once, otherwise the steps of one frame, at
+  most 2. The delay grows at once and shrinks after 30 frames without need
+  [design: following each uneven frame would shake].
+- **Ties** run in `PostUpdate` after `TransformSystems::Propagate` and before the boxes
+  are computed (`codemod_anim_ik/ties.rs`). Only there is every bone final: actors' poses,
+  the arms carried with an attached camera, seated riders and ragdolls each end in their
+  own system before it. The rig's nodes and what hangs from them get their transforms
+  written again; the next frame starts from the mod's pose.
+- **Checked** by unit tests at 7, 16 and 33 ms frames with a shape that jumps and a hand
+  that moves under a scaled, turning lens. Not yet checked in the game.

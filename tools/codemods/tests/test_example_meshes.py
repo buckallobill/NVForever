@@ -22,7 +22,7 @@ class ExampleMeshes(unittest.TestCase):
                 subprocess.run([sys.executable, str(GENERATOR), "--output-root", out], check=True)
             a, b = Path(first), Path(second)
             outputs = sorted(a.rglob("*.glb"))
-            self.assertEqual(len(outputs), 5)
+            self.assertEqual(len(outputs), 6)
             for path in outputs:
                 data = path.read_bytes()
                 self.assertEqual(hashlib.sha256(data).digest(), hashlib.sha256((b / path.relative_to(a)).read_bytes()).digest())
@@ -33,7 +33,7 @@ class ExampleMeshes(unittest.TestCase):
                 document = json.loads(data[20:20 + size])
                 if path.name in {"bounty_kiosk.glb", "camp_beacon.glb", "mojave_buggy.glb"}:
                     self.assertEqual(document["images"][0]["mimeType"], "image/png")
-                elif path.name in {"automaton.glb", "cyberware_core.glb"}:
+                elif path.name in {"automaton.glb", "cyberware_core.glb", "rope.glb"}:
                     self.assertNotIn("images", document)
                     self.assertNotIn("textures", document)
                 nodes = {node["name"]: node for node in document["nodes"]}
@@ -92,6 +92,15 @@ class ExampleMeshes(unittest.TestCase):
             self.assertIn("POSITION", prim["attributes"])
             self.assertIn("NORMAL", prim["attributes"])
             self.assertNotIn("JOINTS_0", prim["attributes"])
+
+    def test_rope_matches_checked_in_asset(self):
+        root = Path(__file__).resolve().parents[3]
+        data = meshes.make_rope()
+        self.assertEqual(data, (root / "examples/codemods/held-rope/assets/rope.glb").read_bytes())
+        size = int.from_bytes(data[12:16], "little")
+        document = json.loads(data[20:20 + size])
+        joints = [document["nodes"][j] for j in document["skins"][0]["joints"]]
+        self.assertEqual(joints, [{"name": f"Ring{i}"} for i in range(12)])
 
 
 if __name__ == "__main__":

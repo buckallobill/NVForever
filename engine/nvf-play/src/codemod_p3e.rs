@@ -15,8 +15,8 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3e::{
-    ActiveRagdollSpec, ChainChange, ChainRegistry, IkTargetSpec, Phase3eAction, Phase3eCommand, Phase3eHost, RagdollBoneGroup,
-    SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
+    ActiveRagdollSpec, ChainChange, ChainRegistry, IkTargetSpec, JointTie, Phase3eAction, Phase3eCommand, Phase3eHost,
+    RagdollBoneGroup, RigDrawing, SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
 use std::collections::BTreeMap;
@@ -66,6 +66,8 @@ pub enum Phase3eEngineOp {
         joint_name: String,
     },
     RigChain { owner: OwnerScope, token: HandleToken, id: String, change: fnv_codemod::phase3e::ChainChange },
+    SetRigDrawing { owner: OwnerScope, token: HandleToken, drawing: RigDrawing },
+    TieRigJoint { owner: OwnerScope, token: HandleToken, joint: String, tie: Option<JointTie> },
     DestroySkinnedRig {
         owner: OwnerScope,
         token: HandleToken,
@@ -382,6 +384,16 @@ impl Phase3eHost for Phase3eBridge {
                                 owner: owner.clone(), token: *token, id: id.clone(), change: change.clone(),
                             });
                         }
+                    }
+                    Phase3eCommand::SetRigDrawing { token, drawing } => {
+                        inner.engine_ops.push(Phase3eEngineOp::SetRigDrawing {
+                            owner: owner.clone(), token: *token, drawing: *drawing,
+                        });
+                    }
+                    Phase3eCommand::TieRigJoint { token, joint, tie } => {
+                        inner.engine_ops.push(Phase3eEngineOp::TieRigJoint {
+                            owner: owner.clone(), token: *token, joint: joint.clone(), tie: tie.clone(),
+                        });
                     }
                     Phase3eCommand::DestroySkinnedRig { token } => {
                         inner.remove_rig(owner, *token);

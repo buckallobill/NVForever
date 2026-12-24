@@ -2321,6 +2321,23 @@ impl Data {
         state.record_phase3e_command(&owner, phase3e::Phase3eCommand::RigChain { token, id, change });
         Ok(())
     }
+
+    fn rig_drawing_change(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        command: impl FnOnce(HandleToken) -> Result<phase3e::Phase3eCommand, String>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("rig-chains", "anim.rig")?;
+        let token = super::v03::parse_rig_handle(handle)?;
+        let command = command(token).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::SkinnedRig)
+            .map_err(handle_error)?;
+        state.record_phase3e_command(&owner, command);
+        Ok(())
+    }
 }
 
 impl rig_chains::Host for Data {
@@ -2360,6 +2377,52 @@ impl rig_chains::Host for Data {
         id: String,
     ) -> Result<(), types::Error> {
         self.rig_chain_change(handle, id, phase3e::ChainChange::Clear)
+    }
+
+    fn set_rig_drawing(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        drawing: rig_chains::RigDrawing,
+    ) -> Result<(), types::Error> {
+        let drawing = match drawing {
+            rig_chains::RigDrawing::Ahead => phase3e::RigDrawing::Ahead,
+            rig_chains::RigDrawing::Between => phase3e::RigDrawing::Between,
+            rig_chains::RigDrawing::Written => phase3e::RigDrawing::Written,
+        };
+        self.rig_drawing_change(handle, |token| Ok(phase3e::Phase3eCommand::SetRigDrawing { token, drawing }))
+    }
+
+    fn tie_rig_joint(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        joint: String,
+        tie: rig_chains::JointTie,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let joint = phase3e::validate_name("joint", &joint)?;
+            let tie = phase3e::JointTie {
+                actor: tie.actor,
+                bone: tie.bone,
+                first_person: tie.first_person,
+                pos: from_vec3(tie.pos),
+                rot: tie.rot.map(from_quat),
+                follow: tie.follow,
+                weight: tie.weight,
+            }
+            .checked(&joint)?;
+            Ok(phase3e::Phase3eCommand::TieRigJoint { token, joint, tie: Some(tie) })
+        })
+    }
+
+    fn untie_rig_joint(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        joint: String,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let joint = phase3e::validate_name("joint", &joint)?;
+            Ok(phase3e::Phase3eCommand::TieRigJoint { token, joint, tie: None })
+        })
     }
 }
 

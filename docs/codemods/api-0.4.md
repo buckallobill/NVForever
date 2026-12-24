@@ -279,3 +279,65 @@ for the next step wins. After that step, acceleration and agitation return to ze
 and wind scale returns to the declaration value. Invalid paths, ranges, excess
 chains and drives for missing IDs return `nil, error`. Cloth settings control
 whether these cosmetic offsets are applied.
+
+## Rigs drawn between writes, and joints held at a bone
+
+A mod writes its rig once a movement step; the screen draws more often than that,
+or less. `rig-chains@0.4.0` has two options for what happens in between, both for
+any rig from `anim_ik.spawn_skinned_rig`, under `anim.rig`. Neither changes what
+the mod, the physics or other players read.
+
+**`anim_ik.set_rig_drawing(rig, drawing)`** is for the rig's place, its joints and
+the IK targets on it:
+
+| `drawing` | Between two writes | While the next write is not there yet |
+|---|---|---|
+| `"ahead"` (the default) | blended | goes on along the last movement, for at most two steps |
+| `"between"` | blended | stays at the newest write, never past it |
+| `"written"` | the newest write | the newest write |
+
+Leave `"ahead"` for whatever keeps moving as it did: a vehicle, a mount. Take
+`"between"` for a rig that may change its shape at any step, such as a rope: going
+on from a sudden change draws a shape the mod never wrote. It costs time instead.
+A mod that hears of a frame's steps in the next frame is drawn that many steps
+later, at most two, so beside an `"ahead"` rig it trails a little.
+
+**`anim_ik.tie_rig_joint(rig, joint, tie)`** holds a joint at the bone of a living
+actor. The bone is taken as this very frame draws it, with animation, IK, the view's
+swing and the first-person arms' own field of view in it. A bone from
+`anim_ik.actor_bone` is a frame old by the time a rig written to it is drawn.
+
+```luau
+assert(anim_ik.set_rig_drawing(rope, "between"))
+assert(anim_ik.tie_rig_joint(rope, "Ring0", {
+    actor = 0x14, bone = "Bip01 R Hand",
+    pos = {x = 6, y = 1.9, z = -3.2},      -- on the hand's own axes, in game units
+    follow = {"Ring1", "Ring2", "Ring3"},  -- nearest first
+}))
+-- When the hand lets go
+assert(anim_ik.untie_rig_joint(rope, "Ring0"))
+```
+
+- `first_person`: for the player, `true` is their own arms and `false` the whole
+  body. Left out, it is whichever of the two is in view. Other actors have one body.
+- `rot`: turns the joint with the bone, as the rotation from the joint's axes to the
+  bone's. Left out, the joint keeps the turn the mod wrote.
+- `weight`: 0 as written, 1 (the default) at the bone. Raise it over a few steps to
+  bring a joint to a hand without a jump.
+- A joint has one tie. A new one replaces it; destroying the rig drops them all. A
+  tie to an actor or a bone that is not there leaves the joint as written.
+
+**How the rest moves along.** The tied joint is shifted from where it was written to
+the bone. Each joint in `follow` gets a share of that shift: `1 - way / length`, where
+`way` is the distance to it along the listed joints and `length` the distance to the
+last one. So the first gets nearly all of it and the **last one listed none**: it is
+where the untouched part begins. No gap between two neighbours grows by more than
+`shift / length` of itself, so list enough joints for the shifts you expect: 15 units
+over a list 150 units long stretch it by a tenth. A joint that hangs from a tied or
+following one in the skeleton and is not listed goes along with it whole. Followers
+keep their own turn. A joint two ties list gets both shares, so a rope can be held at
+both ends. At most 64 joints follow one tie.
+
+Keep writing the rig as before: the tie only closes what is left between the last
+write and the frame. The arms are drawn over the world, so a rope behind the hand
+does not cover it. See the [held rope example](../../examples/codemods/held-rope/main.luau).

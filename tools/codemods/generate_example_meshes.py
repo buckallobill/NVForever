@@ -526,6 +526,61 @@ def make_cyberware():
     glb.extend(bin_buf)
     return bytes(glb)
 
+# --- Rope of joints that all hang from the root (held-rope). ---
+def make_rope(rings=12, sides=8, gap=18.0, radius=0.8):
+    positions, normals, joints, indices = [], [], [], []
+    for ring in range(rings):
+        for side in range(sides):
+            turn = 2 * math.pi * side / sides
+            y, z = round(math.cos(turn), 6), round(math.sin(turn), 6)
+            positions.append((ring * gap, y * radius, z * radius))
+            normals.append((0.0, y, z))
+            joints.append((ring, 0, 0, 0))
+    for ring in range(rings - 1):
+        for side in range(sides):
+            a, b = ring * sides + side, ring * sides + (side + 1) % sides
+            indices.extend((a, b, a + sides, b, b + sides, a + sides))
+    binary, views, accessors = bytearray(), [], []
+
+    def add(data, component, kind, count, target=None, **more):
+        view = {'buffer': 0, 'byteOffset': len(binary), 'byteLength': len(data)}
+        if target is not None:
+            view['target'] = target
+        binary.extend(data)
+        binary.extend(b'\0' * (-len(binary) % 4))
+        views.append(view)
+        accessors.append({'bufferView': len(views) - 1, 'componentType': component, 'count': count, 'type': kind, **more})
+        return len(accessors) - 1
+
+    count = len(positions)
+    attributes = {
+        'POSITION': add(b''.join(struct.pack('<3f', *p) for p in positions), 5126, 'VEC3', count, 34962,
+                        min=[min(p[i] for p in positions) for i in range(3)], max=[max(p[i] for p in positions) for i in range(3)]),
+        'NORMAL': add(b''.join(struct.pack('<3f', *n) for n in normals), 5126, 'VEC3', count, 34962),
+        'JOINTS_0': add(b''.join(struct.pack('<4B', *j) for j in joints), 5121, 'VEC4', count, 34962),
+        'WEIGHTS_0': add(struct.pack('<4f', 1, 0, 0, 0) * count, 5126, 'VEC4', count, 34962),
+    }
+    order = add(struct.pack(f'<{len(indices)}H', *indices), 5123, 'SCALAR', len(indices), 34963)
+    # Each joint rests at the root, so an offset is a place: the bind pose undoes its ring's.
+    binds = b''.join(struct.pack('<16f', 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -ring * gap, 0, 0, 1) for ring in range(rings))
+    bind = add(binds, 5126, 'MAT4', rings)
+    doc = {
+        'asset': {'version': '2.0', 'generator': 'NVForever original primitive examples'}, 'scene': 0,
+        'scenes': [{'nodes': [0, rings + 1]}],
+        'nodes': [{'name': 'Rope', 'children': list(range(1, rings + 1))}] + [{'name': f'Ring{i}'} for i in range(rings)]
+        + [{'name': 'RopeMesh', 'mesh': 0, 'skin': 0}],
+        'meshes': [{'primitives': [{'attributes': attributes, 'indices': order, 'material': 0}]}],
+        'skins': [{'joints': list(range(1, rings + 1)), 'inverseBindMatrices': bind}],
+        'materials': [{'name': 'Hemp', 'doubleSided': True, 'pbrMetallicRoughness': {
+            'baseColorFactor': [0.42, 0.31, 0.17, 1.0], 'metallicFactor': 0.0, 'roughnessFactor': 0.95}}],
+        'buffers': [{'byteLength': len(binary)}], 'bufferViews': views, 'accessors': accessors,
+    }
+    text = json.dumps(doc, sort_keys=True, separators=(',', ':')).encode('ascii')
+    text += b' ' * (-len(text) % 4)
+    return (struct.pack('<4sII', b'glTF', 2, 28 + len(text) + len(binary)) + struct.pack('<I4s', len(text), b'JSON') + text
+            + struct.pack('<I4s', len(binary), b'BIN\0') + bytes(binary))
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--output-root',type=Path,required=True);args=parser.parse_args()
     assets={
@@ -537,6 +592,7 @@ def main():
     special = {
       'automaton-rig-showcase/assets/automaton.glb': make_automaton(),
       'cyberware-loadout-ui/assets/cyberware_core.glb': make_cyberware(),
+      'held-rope/assets/rope.glb': make_rope(),
     }
     for relative, data in special.items():
         path=args.output_root/relative;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(data)

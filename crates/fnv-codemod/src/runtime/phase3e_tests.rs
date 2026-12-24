@@ -305,6 +305,9 @@ function on_init()
     assert(anim_ik.set_rig_chain == nil)
     assert(anim_ik.drive_rig_chain == nil)
     assert(anim_ik.clear_rig_chain == nil)
+    assert(anim_ik.set_rig_drawing == nil)
+    assert(anim_ik.tie_rig_joint == nil)
+    assert(anim_ik.untie_rig_joint == nil)
     assert(cloth == nil)
 end
 "#),
@@ -457,6 +460,61 @@ end
 "#));
     let (_, rec, _) = run_pkg(tmp.path(), pkg);
     assert_eq!(rec.commands().iter().filter(|c| matches!(c, Phase3eCommand::RigChain { .. })).count(), 3);
+}
+
+#[test]
+fn a_rigs_drawing_and_ties_reach_the_engine_as_asked() {
+    use crate::phase3e::{JointTie, RigDrawing};
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "ties", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    assert(anim_ik.set_rig_drawing(r, "between"))
+    assert(not pcall(function() return anim_ik.set_rig_drawing(r, "behind") end))
+    assert(anim_ik.tie_rig_joint(r, "Pin", {actor=0x14, bone="Bip01 R Hand"}))
+    assert(anim_ik.tie_rig_joint(r, "Pin", {
+        actor=0x14, bone="Bip01 R Hand", first_person=true, pos={x=1,y=2,z=3},
+        rot={x=0,y=0,z=0,w=2}, follow={"Mid","Tip"}, weight=0.5,
+    }))
+    -- Named twice, itself, too heavy, no bone: each refused.
+    local function refused(t) local ok, err = anim_ik.tie_rig_joint(r, "Pin", t) assert(ok == nil and err ~= nil) end
+    refused({actor=0x14, bone="Hand", follow={"Tip","tip"}})
+    refused({actor=0x14, bone="Hand", follow={"Pin"}})
+    refused({actor=0x14, bone="Hand", weight=1.5})
+    refused({actor=0x14, bone=""})
+    local many = {}
+    for i = 1, 65 do many[i] = "R" .. i end
+    refused({actor=0x14, bone="Hand", follow=many})
+    assert(anim_ik.untie_rig_joint(r, "Pin"))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let Some(Phase3eCommand::SpawnSkinnedRig { token, .. }) = commands.first() else { panic!("{commands:?}") };
+    let (token, joint) = (*token, "Pin".to_string());
+    let plain = JointTie {
+        actor: 0x14, bone: "Bip01 R Hand".into(), first_person: None, pos: [0.0; 3], rot: None, follow: Vec::new(), weight: 1.0,
+    };
+    let full = JointTie {
+        first_person: Some(true), pos: [1.0, 2.0, 3.0], rot: Some([0.0, 0.0, 0.0, 1.0]),
+        follow: vec!["Mid".into(), "Tip".into()], weight: 0.5, ..plain.clone()
+    };
+    assert_eq!(commands[1..], [
+        Phase3eCommand::SetRigDrawing { token, drawing: RigDrawing::Between },
+        Phase3eCommand::TieRigJoint { token, joint: joint.clone(), tie: Some(plain) },
+        Phase3eCommand::TieRigJoint { token, joint: joint.clone(), tie: Some(full) },
+        Phase3eCommand::TieRigJoint { token, joint, tie: None },
+    ]);
+}
+
+#[test]
+fn the_held_rope_example_loads() {
+    let tmp = tempdir().unwrap();
+    let source = include_str!("../../../../examples/codemods/held-rope/main.luau");
+    let pkg = write_p5_package(tmp.path(), "held-rope", "0.4", r#""events", "input.bind", "anim.rig""#, GuestKind::Luau, Some(source));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert!(rec.commands().is_empty(), "nothing is spawned before the key is pressed");
 }
 
 #[test]
