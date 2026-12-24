@@ -82,7 +82,14 @@ original has no voice chat, and nothing here is read from it.
   expected loss, complexity 5. A frame is about 40 to 100 bytes, always under the lane's 512. [design]
 - **Talk modes** (`talk.rs`): **Push to Talk** sends while the control "Voice: Push to Talk" is held;
   it starts bound to B: its natural key V is the original's V.A.T.S. key and a control never
-  shares its key, and B is free in the original's layout [design]; the player rebinds it under Controls. When an existing settings file with no Push to Talk line already uses B for another control, it starts unbound, so the microphone never opens on a key used for something else [design]. **Open Mic** sends while the level is over
+  shares its key, and B is free in the original's layout [design]. On a controller,
+  every rebindable input is already in use by default (docs/design/controller.md §2),
+  so Push to Talk starts unbound. Use Controls to assign a press, hold, double tap
+  or combo. Voice transmits while the resolver recognizes the binding and its
+  physical inputs remain down [design]. Split screen's second player uses its own
+  bindings and relayed controller in its own game. An existing settings file with
+  B assigned to another control and no Push to Talk line leaves Push to Talk
+  unbound [design]. **Open Mic** sends while the level is over
   the threshold (default 20% of the meter) and for 10 more frames (200 ms) after. Mic Volume
   multiplies the sound before both the meter and the gate: 50% is the device as it is, 100% twice
   that. [design]

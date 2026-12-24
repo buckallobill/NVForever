@@ -76,12 +76,12 @@ impl Default for Timing {
 /// beside a later combo [design, §2a]. Movement and the stick's
 /// directions, attack, aim and block, run, sprint, grab, Activate (held, it grabs), Ready
 /// Item (held, it holsters), Toggle POV (held, it circles the camera), the hotkeys (held,
-/// the wheel), and the Hold to … tweaks' Jump, Rest and Crouch/Sneak.
+/// the wheel), Push to Talk, and the Hold to … tweaks' Jump, Rest and Crouch/Sneak.
 pub fn held_nature(c: Control) -> bool {
     use Control::*;
     matches!(
         c,
-        Forward | Back | SlideLeft | SlideRight | Use | Block | Run | Sprint | Grab | Activate | ReadyItem | TogglePov | Hotkey1 | AmmoSwap | Hotkey3 | Hotkey4 | Hotkey5 | Hotkey6 | Hotkey7 | Hotkey8 | NoCollision | RepeatActivate | Jump | Rest | CrouchSneak | OrbitCamera | WeaponWheel | ActivateGrab
+        Forward | Back | SlideLeft | SlideRight | Use | Block | Run | Sprint | Grab | Activate | ReadyItem | TogglePov | Hotkey1 | AmmoSwap | Hotkey3 | Hotkey4 | Hotkey5 | Hotkey6 | Hotkey7 | Hotkey8 | NoCollision | RepeatActivate | Jump | Rest | CrouchSneak | OrbitCamera | WeaponWheel | ActivateGrab | VoicePushToTalk
     )
 }
 
