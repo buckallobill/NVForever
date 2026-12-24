@@ -148,6 +148,8 @@ struct Shared {
     /// This game's local ports (IPv4, IPv6).
     ports: (Option<u16>, Option<u16>),
     banned: Vec<[u8; 32]>,
+    /// Keys kicked without a ban, each refused until its time ([`KICK_HOLD`]).
+    kicked: Vec<([u8; 32], Instant)>,
     events: Vec<OnlineEvent>,
     join_error: Option<crate::join_error::JoinError>,
     asks: Vec<Ask>,
@@ -192,6 +194,10 @@ impl Resume {
         Some(Self { host, host_key, v4: Some(v4).filter(|p| *p != 0), v6: Some(v6).filter(|p| *p != 0) })
     }
 }
+
+/// How long a kicked player is refused: as long as a game that was starting again for a
+/// load can take to come back [design].
+pub const KICK_HOLD: Duration = Duration::from_secs(60);
 
 /// Bounds what the game has not read yet.
 const EVENTS_MAX: usize = 256;
@@ -283,9 +289,18 @@ impl Admission for KeyAdmission {
         let s = lock(&self.shared);
         match s.keys.get(&from) {
             Some(k) if s.banned.contains(k) => Admit::Banned,
+            Some(k) if token_of(k) == token && s.kicked.iter().any(|(c, until)| c == k && Instant::now() < *until) => Admit::Kicked,
             Some(k) if token_of(k) == token => Admit::Yes,
             _ => Admit::No,
         }
+    }
+
+    fn kicked(&mut self, at: SocketAddr) {
+        let mut s = lock(&self.shared);
+        let Some(key) = s.keys.get(&at).copied() else { return };
+        let now = Instant::now();
+        s.kicked.retain(|(k, until)| *k != key && now < *until);
+        s.kicked.push((key, now + KICK_HOLD));
     }
 
     fn ban(&mut self, at: SocketAddr) -> bool {
@@ -447,7 +462,12 @@ impl Inner {
         for a in asks {
             let Some(o) = self.online.as_mut() else { continue };
             match a {
-                Ask::Admit(peer, yes) => o.admit(peer, yes),
+                Ask::Admit(peer, yes) => {
+                    // Let in again by the host: an earlier kick no longer holds.
+                    if let Some(key) = o.admit(peer, yes) {
+                        lock(&self.shared).kicked.retain(|(k, _)| *k != key);
+                    }
+                }
                 Ask::Ban(key) => o.ban(key),
                 Ask::Listing { public, title, place, friendly_fire } => o.set_listing(public, &title, &place, friendly_fire),
             }
@@ -1026,6 +1046,43 @@ mod tests {
         let mut third = guest_session(at, &other, token_of(&other.public()));
         let (_, ge) = run(&mut host, &mut third, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
         assert!(ge.iter().any(|e| matches!(e, Event::Welcomed(_))), "{ge:?}");
+    }
+
+    /// A kick while the guest's game was starting again for a load: the old run never
+    /// hears it, and the new run's way straight back is refused.
+    #[test]
+    fn a_kick_holds_over_the_way_back_for_a_while() {
+        let (stack, ctl) = Stack::host(Sockets::host(0, Scope::Loopback).unwrap(), Identity::generate(), None);
+        let at = stack.local_addr().unwrap();
+        let admission = stack.admission();
+        let mut host = Session::host_on(Box::new(stack), Box::new(admission));
+        let me = Identity::generate();
+        let mut guest = guest_session(at, &me, token_of(&me.public()));
+        run(&mut host, &mut guest, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
+        drop(guest);
+        assert!(host.kick(1, false));
+
+        let mut again = guest_session(at, &me, token_of(&me.public()));
+        let (he, ge) = run(&mut host, &mut again, |e| e.iter().any(|e| matches!(e, Event::Kicked { .. })));
+        assert!(ge.contains(&Event::Kicked { banned: false }), "{ge:?}");
+        assert!(!he.iter().any(|e| matches!(e, Event::Joined { .. })), "{he:?}");
+
+        // The time is up: a new join is let in.
+        for k in &mut lock(&ctl.0).kicked {
+            k.1 = Instant::now();
+        }
+        let mut later = guest_session(at, &me, token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut later, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
+        assert!(ge.iter().any(|e| matches!(e, Event::Welcomed(_))), "{ge:?}");
+
+        // A ban still outlasts it.
+        assert!(host.kick(1, true));
+        for k in &mut lock(&ctl.0).kicked {
+            k.1 = Instant::now();
+        }
+        let mut banned = guest_session(at, &me, token_of(&me.public()));
+        let (_, ge) = run(&mut host, &mut banned, |e| e.iter().any(|e| matches!(e, Event::Kicked { .. })));
+        assert!(ge.contains(&Event::Kicked { banned: true }), "{ge:?}");
     }
 
     #[test]

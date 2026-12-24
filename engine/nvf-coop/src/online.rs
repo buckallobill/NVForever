@@ -949,10 +949,13 @@ impl Online {
     }
 
     /// The host's answer to player `peer` asking to join.
-    pub fn admit(&mut self, peer: PeerNo, yes: bool) {
+    /// Returns the key of the player let in.
+    pub fn admit(&mut self, peer: PeerNo, yes: bool) -> Option<[u8; 32]> {
+        let mut let_in = None;
         if let Side::Host { client: Some(c), peers, asking, .. } = &mut self.side {
-            let Some(a) = asking.remove(&peer) else { return };
+            let a = asking.remove(&peer)?;
             if yes {
+                let_in = Some(a.key);
                 c.accept(peer);
                 let remotes = hosted_pair(&mut self.events, self.my_key, Some(a.key), hosted::Side::Host, a.candidates);
                 peers.insert(peer, Peer { key: a.key, remotes, agent: None });
@@ -964,6 +967,7 @@ impl Online {
             self.events.push(OnlineEvent::JoinAskOver(peer));
         }
         self.flush();
+        let_in
     }
 
     /// Asks the host has not answered in [`ASK_FOR`]: turned away.
