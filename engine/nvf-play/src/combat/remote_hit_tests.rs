@@ -434,3 +434,138 @@ fn a_guests_kill_by_a_relayed_hit_is_credited_with_its_xp() {
         assert_eq!(g.player.xp - before.get(), fnv_game::coop_kills::share_of(full.get()), "the host's share");
     });
 }
+
+/// A thrown weapon and the explosion it sets off (forms of this test's own numbers).
+const GRENADE: FormId = FormId(0xb60);
+const GRENADE_PROJ: FormId = FormId(0xb61);
+const BLAST: FormId = FormId(0xb62);
+const BODY: FormId = FormId(0xb63);
+
+/// [`app`] with [`GRENADE`], whose [`BLAST`] has the knockdown flags `flags`.
+fn blast_app(flags: &[&str]) -> App {
+    let mut a = app();
+    let mut combat = a.world_mut().resource_mut::<Combat>();
+    let f = &mut combat.forms;
+    f.projectiles.insert(GRENADE_PROJ, ProjectileStats { flags: vec!["Explosion".into()], explosion: Some(BLAST), ..Default::default() });
+    f.weapons.insert(GRENADE, WeaponStats { projectile: Some(GRENADE_PROJ), projectile_count: 1, limb_dmg_mult: 1.0, ..Default::default() });
+    f.explosions.insert(BLAST, ExplosionStats { flags: flags.iter().map(|f| f.to_string()).collect(), ..Default::default() });
+    a
+}
+
+/// A blast's hit of `weapon` on `TARGET` for 10 from another game, pushing along `dir`.
+fn send_blast(a: &mut App, from_guest: bool, weapon: Option<FormId>, dir: Option<V3>) {
+    let more = HitMore { blast: Some(BLAST), hit_pos: dir.map(|_| [0.0; 3]), hit_dir: dir, ..HitMore::default() };
+    let hit = RelayedHit { target: TARGET, dealt: 10.0, weapon, location: -1, critical: false, power: false, limb: None, more };
+    a.world_mut().write_message(RemoteHit { from_guest, by: SHOOTER, hit });
+    a.update();
+}
+
+/// The velocity `TARGET`'s knockdown throws it with; None when it stands.
+fn thrown(a: &mut App) -> Option<V3> {
+    let game = &mut a.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game;
+    game.knockout(TARGET)?;
+    game.take_shove(TARGET)
+}
+
+#[test]
+fn a_guests_blast_knocks_its_target_down_the_way_it_pushed() {
+    let mut a = blast_app(&["Knock Down - Always"]);
+    // The grenade lay beyond the target: it is thrown back towards the guest.
+    send_blast(&mut a, true, Some(GRENADE), Some([0.0, -1.0, 0.0]));
+    let v = thrown(&mut a).expect("knocked down");
+    assert_eq!((v[0], v[1]), (0.0, -BLAST_KNOCKDOWN_SPEED), "{v:?}");
+    assert!(v[2] > 0.0, "and lifted: {v:?}");
+    assert_eq!(a.world().resource::<CombatStats>().knockdowns, 1);
+    assert!(a.world().resource::<CombatStats>().relay_push.is_none(), "nothing is left for the next hit");
+    // A blast's place is not the hit's: no shove on a body part, nothing for the scripts.
+    assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+}
+
+#[test]
+fn a_guests_blast_that_tells_no_way_throws_its_target_away_from_the_guest() {
+    let mut a = blast_app(&["Knock Down - Always"]);
+    send_blast(&mut a, true, Some(GRENADE), None);
+    // The shooter stands at y -100, the target at y 80.
+    let v = thrown(&mut a).expect("knocked down");
+    assert!(v[0].abs() < 1e-3 && (v[1] - BLAST_KNOCKDOWN_SPEED).abs() < 1e-3, "{v:?}");
+}
+
+#[test]
+fn a_blast_knocks_down_only_by_this_games_record_and_a_weapon_that_has_it() {
+    let mut plain = blast_app(&[]);
+    send_blast(&mut plain, true, Some(GRENADE), None);
+    assert!(thrown(&mut plain).is_none(), "an explosion without a knockdown flag");
+    let mut gun = blast_app(&["Knock Down - Always"]);
+    send_blast(&mut gun, true, Some(GUN), None);
+    assert!(thrown(&mut gun).is_none(), "a guest's weapon that cannot set it off");
+    let mut trap = blast_app(&["Knock Down - Always"]);
+    send_blast(&mut trap, false, None, None);
+    assert!(thrown(&mut trap).is_some(), "the host's own blast without a weapon (a trap's)");
+}
+
+#[test]
+fn a_guests_blast_hurts_the_legs_and_the_torso() {
+    let mut a = blast_app(&[]);
+    let part = |value: &str| BodyPart { actor_value: Some(value.into()), ..BodyPart::default() };
+    let parts = vec![part("EnduranceCondition"), part("LeftMobilityCondition"), part("RightMobilityCondition"), part("PerceptionCondition")];
+    a.world_mut().resource_mut::<Combat>().forms.body_parts.insert(BODY, fnv_combat::data::BodyPartData { edid: None, model: None, ragdoll: None, parts });
+    let mut posed = ActorParts::default();
+    posed.by_ref.insert(TARGET.0, crate::hitvol::PosedParts { data: BODY, segments: Vec::new(), weapon: None });
+    a.insert_resource(posed);
+    let condition = |a: &mut App, value: &str| {
+        let XVal::Num(v) = query(a, &format!("ref t\nlet t := StringToRef \"00000B46\"\nSetFunctionValue (t.GetAV {value})")) else { panic!("{value}") };
+        v
+    };
+    let limbs = ["LeftMobilityCondition", "RightMobilityCondition", "EnduranceCondition"];
+    let before = limbs.map(|l| condition(&mut a, l));
+    let head = condition(&mut a, "PerceptionCondition");
+    send_blast(&mut a, true, Some(GRENADE), None);
+    for (l, was) in limbs.into_iter().zip(before) {
+        let now = condition(&mut a, l);
+        assert!(now < was, "{l}: {was} -> {now}");
+    }
+    assert_eq!(condition(&mut a, "PerceptionCondition"), head, "a blast leaves the head");
+}
+
+#[test]
+fn a_blasts_hit_goes_to_the_other_game_with_its_centre_and_push() {
+    let mut a = app();
+    let (at, dir) = ([5.0, 6.0, 7.0], [1.0, 0.0, 0.0]);
+    let mut stats = CombatStats { relay: Some(Vec::new()), relay_push: Some((at, dir)), ..CombatStats::default() };
+    let mut feedback = HitFeedback::default();
+    let mut sim = a.world_mut().resource_mut::<SimState>();
+    let blast = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(GRENADE), location: -1, explosion: true, blast: Some(BLAST), ..HitInfo::default() };
+    for info in [blast, HitInfo { explosion: false, blast: None, ..blast }] {
+        assert!(hit_actor_inner(None, &mut sim, TARGET, 10.0, info, &mut stats, &mut feedback, None, &[], false, None, &[], false, true, None).is_none(), "the host's to apply");
+    }
+    let sent: Vec<_> = stats.relay.unwrap().iter().map(|h| (h.more.blast, h.more.hit_pos, h.more.hit_dir)).collect();
+    assert_eq!(sent, [(Some(BLAST), Some(at), Some(dir)), (None, None, None)], "only a blast's hit takes it");
+}
+
+#[test]
+fn a_blast_goes_on_to_another_guest_only_with_a_weapon_that_has_it() {
+    let forwarded = |weapon: FormId| {
+        let mut a = blast_app(&["Knock Down - Always"]);
+        a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, "Guest".into());
+        send_blast(&mut a, true, Some(weapon), Some([1.0, 0.0, 0.0]));
+        let hits = &a.world().resource::<CombatStats>().coop_hits;
+        assert_eq!(hits.len(), 1);
+        hits[0].1
+    };
+    let gun = forwarded(GUN);
+    assert_eq!((gun.more.blast, gun.more.hit_pos, gun.more.hit_dir), (None, None, None), "refused here, so not passed on as this host's word");
+    assert_eq!((gun.dealt, gun.weapon), (10.0, Some(GUN)), "its damage goes on");
+    let grenade = forwarded(GRENADE);
+    assert_eq!((grenade.more.blast, grenade.more.hit_dir), (Some(BLAST), Some([1.0, 0.0, 0.0])));
+}
+
+#[test]
+fn a_refused_blast_still_lands_on_this_worlds_actor_with_its_damage_alone() {
+    let mut a = blast_app(&["Knock Down - Always"]);
+    send_blast(&mut a, true, Some(FLAMER), Some([1.0, 0.0, 0.0]));
+    let XVal::Num(health) = query(&mut a, "ref t\nlet t := StringToRef \"00000B46\"\nSetFunctionValue (t.GetAV Health)") else { panic!("health") };
+    assert!(health < 1000.0, "the hit took health: {health}");
+    assert_eq!(applied(&a), 0, "not the weapon's own object effect");
+    assert!(thrown(&mut a).is_none());
+    assert!(a.world_mut().resource_mut::<Messages<ActorPush>>().drain().next().is_none());
+}

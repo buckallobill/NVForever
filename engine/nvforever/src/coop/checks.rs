@@ -239,7 +239,11 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 /// `s` is what the host's game knows of an object struck. A blast on an object is no shot
 /// of its weapon: it goes off away from the player (a thrown grenade, a charge), so the
 /// player's reach is the area-wide cap; the object is within the explosion's own radius of
-/// where the hit says it went off, and takes no more than the explosion deals. A gas cloud's
+/// where the hit says it went off, and takes no more than the explosion deals. A blast on an
+/// actor that says where it went off is bounded the same way (its knockdown and limb damage
+/// follow from it), with an actor's size and lag ([`HIT_POINT_REACH`]) for an object's; one
+/// that does not say is held to its weapon, which must be in the guest's hand then
+/// (`nvf_coop::world::check_hit`) [design]. A gas cloud's
 /// hit is on a thing with destruction stages (`nvf_coop::world::check_hit` has the rest).
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     let t = w.thing(h.target).ok_or(why::HIT_TARGET)?;
@@ -259,13 +263,16 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     if t.space != g.space {
         return Err(why::HIT_SPACE);
     }
-    if object && h.blast != 0 {
+    // On an actor only a blast that says where it went off: one that does not is an older
+    // game's, and has its weapon's reach and damage below, as before.
+    if h.blast != 0 && (object || h.at.is_some()) {
         if dist(g.feet, t.pos) > HIT_RANGE_MAX + SLACK {
             return Err(why::HIT_RANGE);
         }
         // Neither a blast this world does not know nor one that does not say where it was.
         let (Some(b), Some(at)) = (s.blast, h.at) else { return Err(why::HIT_BLAST) };
-        if dist(at.point, t.pos) > b.radius.max(0.0) * RADIUS_BONUS + BLAST_TARGET_SIZE {
+        let size = if object { BLAST_TARGET_SIZE } else { HIT_POINT_REACH };
+        if dist(at.point, t.pos) > b.radius.max(0.0) * RADIUS_BONUS + size {
             return Err(why::HIT_BLAST);
         }
         return if h.dealt > b.damage.max(0.0) * DAMAGE_BONUS { Err(why::HIT_DEALT) } else { Ok(()) };
@@ -762,6 +769,30 @@ mod tests {
         // An actor hit as an object, a static as an actor.
         assert_eq!(hit(&w, &guest(), &HitView { location: HitView::OBJECT, ..shot(NPC, PISTOL, 30.0) }), Err(why::HIT_KIND));
         assert_eq!(hit(&w, &guest(), &shot(ROCK, PISTOL, 30.0)), Err(why::HIT_KIND));
+    }
+
+    /// #6463: a guest's blast on an actor knocks it down here, so it is held to its
+    /// explosion as one on an object is.
+    #[test]
+    fn a_blast_on_an_actor_is_bounded_by_its_explosion() {
+        const GRENADE: u32 = 0x0001_540D;
+        let w = world(); // NPC stands at 1000 on x, the guest at 0
+        let known = Struck { destructible: false, blast: Some(BlastOf { damage: 100.0, radius: 400.0 }) };
+        let from = |x: f32| Some(nvf_coop::net::HitAt { point: [x, 0.0, 0.0], dir: [1.0, 0.0, 0.0] });
+        // The knife in hand by now neither reaches it nor deals this.
+        let blast = |dealt: f32, x: f32| HitView { location: HitView::NO_PART, blast: GRENADE, at: from(x), ..shot(NPC, KNIFE, dealt) };
+        let target = w.thing(NPC).unwrap().pos[0];
+        assert_eq!(super::hit(&w, &guest(), &blast(100.0, target), &known), Ok(()));
+        // A perk's wider and stronger blast passes, with room (Splash Damage, Demolition Expert).
+        assert_eq!(super::hit(&w, &guest(), &blast(100.0 * 1.6, target + 400.0 * 1.25), &known), Ok(()));
+        let reach = 400.0 * RADIUS_BONUS + HIT_POINT_REACH;
+        assert_eq!(super::hit(&w, &guest(), &blast(1.0, target + reach - 1.0), &known), Ok(()));
+        assert_eq!(super::hit(&w, &guest(), &blast(1.0, target + reach + 1.0), &known), Err(why::HIT_BLAST));
+        assert_eq!(super::hit(&w, &guest(), &blast(100.0 * DAMAGE_BONUS + 1.0, target), &known), Err(why::HIT_DEALT));
+        assert_eq!(super::hit(&w, &guest(), &blast(1.0, target), &Struck::default()), Err(why::HIT_BLAST), "an explosion this world does not have");
+        // An older game's says no place: its weapon's own bounds stand.
+        assert_eq!(super::hit(&w, &guest(), &HitView { at: None, ..blast(1.0, target) }, &known), Err(why::HIT_RANGE));
+        assert_eq!(super::hit(&w, &guest(), &HitView { at: None, weapon: PISTOL, ..blast(30.0, target) }, &known), Ok(()));
     }
 
     /// #5574: a car is a static the physics may not move, and a blast reaches it from

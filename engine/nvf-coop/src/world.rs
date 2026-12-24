@@ -17,7 +17,9 @@
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
 //!   switch (a shot fired before it may land after it). A blast's hit may name any weapon:
 //!   a charge goes off long after it left the hand, with its detonator there instead, and a
-//!   fuse can outlast the switch; what the blast deals is the game side's to bound. A guest
+//!   fuse can outlast the switch; what the blast deals is the game side's to bound, by where
+//!   it went off. One on an actor that does not say where (a game from before #6463) is held
+//!   to the weapon in hand as a shot is. A guest
 //!   with no accepted state has no hits. A gas cloud's hit ([`hit_flag::GAS`]) is on an
 //!   object, deals nothing itself and names no limb; [`hit_flag::SPARK`] goes only with it.
 //!   What a hit names beyond its damage must be what it says: `ammo` 0 or an
@@ -203,7 +205,9 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
         }
     }
     let Some(last) = ctx.last else { return rule(why::NO_STATE) };
-    if hit.blast == 0 && !holds(&last, hit.weapon, ctx.now) {
+    // A blast on an object without its place goes on: the game side refuses it.
+    let bounded_by_blast = hit.blast != 0 && (hit.at.is_some() || hit.location == HitView::OBJECT);
+    if !bounded_by_blast && !holds(&last, hit.weapon, ctx.now) {
         return rule(why::HIT_WEAPON_HELD);
     }
     if hit.at.is_some_and(|at| distance(at.point, last.feet) > BLAST_REACH) {
@@ -666,8 +670,12 @@ mod tests {
     fn a_blast_may_come_long_after_its_weapon_left_the_hand() {
         let now = Instant::now();
         let c = ctx(Kind::Hit, Some(last(KNIFE, now)), now, Some(&Forms));
-        let blast = HitView { blast: 0x0001_540D, ..hit() };
+        let at = Some(crate::net::HitAt { point: last(KNIFE, now).feet, dir: [1.0, 0.0, 0.0] });
+        let blast = HitView { blast: 0x0001_540D, at, ..hit() };
         assert_eq!(check_hit(&c, &blast), Verdict::Accept);
+        // #6463: it says where it went off, for the game side's bound, or it is of the hand.
+        assert_eq!(check_hit(&c, &HitView { at: None, ..blast }), refused(why::HIT_WEAPON_HELD));
+        assert_eq!(check_hit(&c, &HitView { at: None, weapon: KNIFE, ..blast }), Verdict::Accept);
         assert_eq!(check_hit(&c, &HitView { location: HitView::OBJECT, limb: None, ..blast }), Verdict::Accept);
         assert_eq!(check_hit(&c, &hit()), refused(why::HIT_WEAPON_HELD), "a shot is of the hand");
         assert_eq!(check_hit(&c, &HitView { weapon: BAD, ..blast }), refused(why::HIT_WEAPON_FORM));
