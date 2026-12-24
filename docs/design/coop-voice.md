@@ -92,9 +92,15 @@ original has no voice chat, and nothing here is read from it.
   unbound [design]. **Open Mic** sends while the level is over
   the threshold (default 20% of the meter) and for 10 more frames (200 ms) after. Mic Volume
   multiplies the sound before both the meter and the gate: 50% is the device as it is, 100% twice
-  that. [design]
-- **Jitter buffer** (`jitter.rs`), one per remote player: it holds 3 frames (60 ms) before it starts
-  and plays one frame a 20 ms tick. A frame that arrives after its tick is late and dropped; a
+  that; past 80% of full scale it is bent smoothly towards full scale (`talk::soft_clip`) instead
+  of clipped flat. Frames go out one frame late with their edges shaped (`talk::GateEdges`,
+  #7470): when the gate opens, the frame before it goes first, faded in over its length (so the
+  start of a word is not cut); when it closes, the frame that closed it goes last, faded out. A
+  gate that reopens at once fades its first frame in over 5 ms. Changing input devices clears
+  the held frame and the gate's hang time. [design]
+- **Jitter buffer** (`jitter.rs`), one per remote player: it holds 4 frames (80 ms) before it starts
+  and can start with fewer after 80 ms without another packet, so a short Push to Talk press
+  can play on its own. A frame that arrives after its 20 ms tick is dropped; a
   missing frame is rebuilt from the next frame's in-band redundancy when that is held (Opus FEC),
   else concealed by the decoder (PLC), at most 4 in a row, then the speech is over. More than 8
   frames held (160 ms behind) skips the oldest to catch up. A frame 32 or more ahead of the next
@@ -102,14 +108,32 @@ original has no voice chat, and nothing here is read from it.
   and wrap. [design]
 - **Playback** (`stream.rs`, `mod.rs`): a speaker who is talking, in the same place as the listener and
   within the range, gets a sound at their head: `sfx::Panned` over an endless 48 kHz stream that
-  plays what the tick decoded. So it goes through `audio_out` like any world sound: panned for the
+  plays what the tick decoded. The game thread normally refills the ring to 40 ms,
+  counting samples the device has taken but has yet to play. The audio thread smooths the wave
+  (#7470): it takes the ring in blocks of 20 ms (a lock about every 15 ms), so the game thread filling it never puts a zero in; it
+  starts once 40 ms are queued, checking the sample count without locking while waiting and ramping
+  in over 5 ms; and it ramps out over the last 5 ms it holds
+  when nothing follows, then waits for 40 ms again. The ring's 40 ms come out of the jitter
+  buffer's 80. During playback a game frame of at least 35 ms can reach the release ramp.
+  It raises that speaker's refill target to 100 ms so the next 50–75 ms frame has room.
+  Whole 20 ms packets can take the ring just under 120 ms. Each five seconds of shorter
+  frames lowers the target by 20 ms until it reaches 40 ms. The ring drains at normal
+  speed while refills wait. Extra packets stay in the jitter buffer until needed.
+  Only packets already in hand can fill the extra space. Below 40 ms, a missing packet
+  costs a real tick and cancels older whole ticks, so a hitch spends at most one loss
+  tick. An empty ring can take up to five ready packets immediately. Otherwise at most
+  one ready packet per update can be taken early. Retiring the sound resets the target.
+  The voice goes through `audio_out` like any world sound: panned for the
   listener (`sfx::pan_gains`, the second listener of split screen too), through the room's reverb
   (`reverb::for_voice`, the listener's environment at the voice send; the sound starts again when
   the room changes), in the Voice volume category, not slowed by slow motion. Its loudness is the
   distance falloff (full within 10% of the range, then a squared line to nothing at the range)
   times Voice Volume; a muted player is not played and its frames are not kept. The head is the
   puppet's head bone when known, else the feet and 125 units. A player in another cell or
-  worldspace is not heard. A sound ends 1 s after its speaker stops or goes out of range.
+  worldspace is not heard. A sound retires when its speaker becomes inaudible, leaves, the room
+  changes, or it has been unwanted for 1 s. Its replacement gets a fresh line so the old decoder
+  can finish its fade independently. Packets that precede the first pose are kept for up to 1 s
+  after the last arrival.
   The speaker's sound is a `sfx::SoundAt` at their head, so it goes through Sound occlusion
   (`occlusion::occlude`, #6028) like any placed sound: with the switch on (off by default), a wall,
   floor or closed door between the head and the nearer listener (the second one of split screen
