@@ -124,6 +124,10 @@ const SHORT_HOP_ROLL_DAMPING: f32 = 6.0;
 /// follows it instead of hopping off every terrain facet edge going downhill.
 const SNAP_MAX_DV: f32 = 120.0;
 const SNAP_MAX_GAP: f32 = 12.0;
+/// [design] A mod that soaks up rough ground (`rough_absorption`) also keeps the wheels on a road
+/// that falls away, however sharply it breaks downward: only a bike climbing faster than this
+/// (units a second, ~5 m/s) takes off at the top. A real edge is a wider gap than the snap.
+const STICK_RISE: f32 = 350.0;
 // [owner-feel 12-17] Was 25/20 deg: "it is a game, there should be a bit of forgiveness".
 const AIR_LAND_MAX_PITCH: f32 = 40.0_f32.to_radians();
 const AIR_LAND_MAX_LEAN: f32 = 30.0_f32.to_radians();
@@ -2895,6 +2899,8 @@ impl Slide {
 /// How long the stick is held back at full throttle before a wheel lifts, and how far back that is.
 const STUNT_HOLD: f32 = 0.3;
 const STUNT_LEAN: f32 = 0.75;
+/// [design] A pull back while steering is no wheelie: the bike leans less than this.
+const STUNT_STEER_LEAN: f32 = 12.0_f32.to_radians();
 /// Past this the held wheelie comes up slower, around the balance point.
 const WHEELIE_SLOW_ABOVE: f32 = 40.0_f32.to_radians();
 /// With the stick part way back a wheelie drifts this fast away from the balance point, radians a second.
@@ -3919,7 +3925,8 @@ impl Suspension {
         };
         let handling = self.handling;
         let stunt = handling.lift > 0.0;
-        let pulled = stunt && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -STUNT_LEAN;
+        let upright = input.lean.abs() < STUNT_STEER_LEAN;
+        let pulled = stunt && upright && !self.airborne() && gas >= WHEELIE_HARD_THROTTLE && shift <= -STUNT_LEAN;
         self.stunt_held = if pulled { self.stunt_held + dt } else { 0.0 };
         let stoppie_from = if stunt { STOPPIE_LONG_SPEED } else { STOPPIE_MIN_SPEED };
         let stoppie_brake_force = if brake >= STOPPIE_HARD_BRAKE && input.speed > stoppie_from
@@ -4218,11 +4225,11 @@ impl Suspension {
                 let reach = 1.0 + self.feel.rough_absorption;
                 let grade = (f - r).atan2(span);
                 let road_vz_now = input.speed * grade.tan();
+                let follows = self.feel.rough_absorption > 0.0 && self.vz <= STICK_RISE;
                 if gap > 0.0
                     && gap <= SNAP_MAX_GAP * reach
                     && grade.abs() <= MAX_GRADE_ANGLE
-                    && self.vz - road_vz_now <= SNAP_MAX_DV * reach
-                    && self.vz <= road_vz_now + SNAP_MAX_DV * reach
+                    && (follows || self.vz - road_vz_now <= SNAP_MAX_DV * reach)
                 {
                     *z -= gap + 0.01;
                     self.vz = self.vz.min(road_vz_now);
@@ -12118,6 +12125,54 @@ mod tests {
             thrown |= out.flip.is_some();
         }
         thrown
+    }
+
+    #[test]
+    fn a_stick_pulled_back_while_steering_lifts_no_wheel() {
+        let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
+        let mut z = 0.0;
+        let input = PitchInput {
+            gas: 1.0,
+            weight_shift: -1.0,
+            speed: 200.0,
+            top_speed: MAX_SPEED,
+            lean: 20_f32.to_radians(),
+            ..default()
+        };
+        handled_ride(&mut s, &mut z, input, 90);
+        assert!(!s.is_wheelie(), "{}", s.rel_pitch());
+        handled_ride(&mut s, &mut z, PitchInput { lean: 0.0, ..input }, 60);
+        assert!(s.is_wheelie(), "upright, the same pull lifts");
+    }
+
+    /// The bike at `speed` u/s and `fps` over a flat road breaking down into a 20 degree descent:
+    /// how often it left the road.
+    fn left_the_road(rough: f32, speed: f32, fps: f32) -> u32 {
+        let mut s = Suspension { wheelbase_m: 1.512, comp: SAG, ..default() };
+        s.feel.rough_absorption = rough;
+        let (mut x, mut z, dt) = (-200.0_f32, 0.0_f32, 1.0 / fps);
+        let road_h = |px: f32| -px.max(0.0) * 20_f32.to_radians().tan();
+        let (mut left, mut down) = (0, true);
+        while x < 1500.0 {
+            x += speed * s.grade.cos() * dt;
+            let dx = s.half_wheelbase_u() * s.pitch.cos();
+            let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
+            let input = PitchInput { speed, top_speed: 1960.0, ..default() };
+            s.step_with_pitch(&mut z, road, input, 686.0, dt);
+            if down && s.airborne() {
+                left += 1;
+            }
+            down = !s.airborne();
+        }
+        left
+    }
+
+    #[test]
+    fn a_road_breaking_downhill_keeps_the_wheels_of_a_bike_that_soaks_up_rough_ground() {
+        for fps in [30.0_f32, 60.0, 144.0] {
+            assert_eq!(left_the_road(0.7, 1244.0, fps), 0, "at {fps} fps");
+            assert!(left_the_road(0.0, 1244.0, fps) > 0, "unasked, as before, at {fps} fps");
+        }
     }
 
     #[test]
