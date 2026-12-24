@@ -1387,6 +1387,12 @@ fn probe(phys: &PhysState, ragdolls: &mut Ragdolls, c: &Corpse, id: u32, how: &'
 /// transform under its parent.
 pub(crate) fn write_bones(rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState>], globals: &Query<&GlobalTransform>, transforms: &mut Query<&mut Transform>) {
     let Ok(root) = globals.get(rig.nodes[0]).map(|g| g.affine()) else { return };
+    write_bones_under(root, rig, c, bodies, transforms);
+}
+
+/// [`write_bones`] under a skeleton's root that stands at `root` in the world. A living actor's
+/// root turns and moves in the frame its bones are written; the propagated one is a frame old.
+pub(crate) fn write_bones_under(root: Affine3A, rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState>], transforms: &mut Query<&mut Transform>) {
     let scale = root.matrix3.x_axis.length();
     let n = rig.nodes.len().min(rig.skel.parents.len());
     let mut global: Vec<Affine3A> = Vec::with_capacity(n);
@@ -1566,13 +1572,13 @@ pub(crate) mod tests {
         })
     }
 
-    const KILLED: u32 = 0x2347;
+    pub(crate) const KILLED: u32 = 0x2347;
 
     /// An actor just killed running (`Dying` with no clip: its ragdoll is to take the pose;
     /// its root upright at the origin) on a loaded cell. Its ragdoll is one sphere on its
     /// pelvis: of radius -1 when `empty` (it converts to no body: a build of no bodies),
     /// else 8. `death`: its clips have a death pose; `refused`: the failing-build aid names it.
-    fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
+    pub(crate) fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
         use fnv_collide::ragdoll::RagdollBody;
         use fnv_collide::{CollisionObject, Motion, Shape};
         let mut world = World::new();
@@ -1617,7 +1623,7 @@ pub(crate) mod tests {
         (world, e)
     }
 
-    fn run_start(world: &mut World) {
+    pub(crate) fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
     }
