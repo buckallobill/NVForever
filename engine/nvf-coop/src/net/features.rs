@@ -20,6 +20,7 @@ pub(super) const CHAT: u32 = 8124;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const WEAPON_CHECK: u32 = 5189;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// A body's critical stage, its pile's source and its shaders (#6000: `repl::Value::Critical`,
@@ -66,6 +67,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         REWARD_EARLY => Some("Early Quest Rewards"),
         RADIO_SYNC => Some("Radio Sync"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        WEAPON_CHECK => Some("Casino Weapon Check"),
         _ => None,
     }
 }

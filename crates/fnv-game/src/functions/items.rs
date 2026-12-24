@@ -198,7 +198,8 @@ fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
         return false;
     }
     if g.coop_checked.contains_key(&from) {
-        g.coop_check_out(from);
+        let n = g.coop_check_out(from);
+        tracing::info!("co-op: the door script out gives this player's own back from the checkpoint {from}: {n} item(s)");
         return true;
     }
     ctx.self_ref.and_then(|r| g.ref_script(r)).is_some_and(|s| g.coop_services().checkpoints.contains(&s))
@@ -217,14 +218,9 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
             if to == FormId::PLAYER_REF && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
-            // Co-op: the player's whole gear put away (Dead Money's bunker trap, SCPT
-            // 0x0100C59E `player.RemoveAllItems` into 0x0100EFCC): every guest
-            // hands over its own the same, and gets it back when the container gives the
-            // host's back (above) [design: the script names the player only; each player].
-            if from == FormId::PLAYER_REF && to != FormId::PLAYER_REF && !g.coop_guest && g.coop_effects.is_some() {
-                g.coop_checkpoints.push((to, -1, None, false));
-                g.coop_checkpoint_holds.insert(to);
-            }
+            // Dead Money's whole-gear strip (the bunker trap's script, `player.RemoveAllItems`
+            // into a container found by scanning the data) is not a weapon check: it makes no party and no
+            // guest hand-over (`fnv_game::coop::is_typed_weapon_check`); the guests' gear is their own story's.
             let moved = g.world.transfer_all_owned(from, to, keep_owner).map_err(|e| e.to_string())?;
             for &(item, count) in &moved {
                 g.emit(EventKind::ItemAdded { to, item, count, silent });

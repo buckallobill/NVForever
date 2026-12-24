@@ -2403,6 +2403,8 @@ name = "한국어"
 "Leave Lobby" = "로비 나가기"
 "Players ({n} of {max}):" = "플레이어 ({n}/{max}):"
 "No answer from the host: check the code, and that their lobby is open." = "호스트가 응답하지 않습니다: 코드가 맞는지, 로비가 열려 있는지 확인하세요."
+# [design; engine/nvforever/src/coop/checkpoint.rs] The message shown to a guest whose weapons a casino's check holds.
+"Your weapons are held until you leave." = "무기는 떠날 때까지 보관됩니다."
 "Emotes" = "감정 표현"
 "Emotes: yours alone, kept in your settings." = "감정 표현은 자신의 설정에만 저장됩니다."
 "Custom difficulty, from the host's Settings (Gameplay): {dealt_label} {dealt}, {taken_label} {taken}, {xp_label} {xp}." = "사용자 지정 난이도, 호스트의 설정(게임플레이)에서: {dealt_label} {dealt}, {taken_label} {taken}, {xp_label} {xp}."

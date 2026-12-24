@@ -782,6 +782,7 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Shader { on: 1, shader: 2, millis: 0 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::ShaderStop { on: 1, shader: 2 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::DoorCheck { container: 1, cell: 2 }]), Verdict::Drop(Reason::HostOnly), "a guest cannot disarm another at a door");
         // What a host's script shows or plays for one player alone is the host's to send.
         assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));

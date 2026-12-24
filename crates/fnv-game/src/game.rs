@@ -2794,6 +2794,8 @@ pub struct Game<'a> {
     pub(crate) coop_scene_clones: BTreeMap<FormId, FormId>,
     pub(crate) coop_scene_refs: BTreeMap<FormId, crate::ext_state::nvse_data::GuestScene>,
     pub coop_scene_partition: bool,
+    /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
+    pub coop_skip_weapon_checks: bool,
     pub coop_no_friendly_fire: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,
@@ -2965,7 +2967,8 @@ pub struct Game<'a> {
     /// given back). Taken by the engine each frame.
     pub coop_checkpoints: Vec<(FormId, i32, Option<FormId>, bool)>,
     /// The host's: the containers a checkpoint put the player's items in, until they are
-    /// given back.
+    /// given back. Not kept in a save: a loaded one's is read from the container
+    /// (`Game::coop_host_checked`).
     pub coop_checkpoint_holds: BTreeSet<FormId>,
     /// A guest's: what each checkpoint holds of this player's, by container, until the
     /// host gets its own back (design: guests kept their guns in the
@@ -4662,6 +4665,7 @@ impl<'a> Game<'a> {
             coop_scene_clones: BTreeMap::new(),
             coop_scene_refs: BTreeMap::new(),
             coop_scene_partition: false,
+            coop_skip_weapon_checks: false,
             coop_no_friendly_fire: false,
             coop_hit_companions: Default::default(),
             coop_disarms: BTreeSet::new(),
