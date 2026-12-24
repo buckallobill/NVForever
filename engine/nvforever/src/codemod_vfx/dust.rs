@@ -298,6 +298,8 @@ mod tests {
         );
         let mut world = World::new();
         world.init_resource::<Assets<CodemodPbrMaterial>>();
+        // The renderer's plugins do this in the game.
+        world.register_required_components::<Mesh3d, Visibility>();
         let spec = ParticleEmitterSpec {
             anchor: VfxAnchor::World([0.0; 3]),
             velocity: [30.0, -12.0, 40.0],
