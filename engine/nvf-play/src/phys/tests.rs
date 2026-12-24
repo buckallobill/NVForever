@@ -1148,6 +1148,26 @@ fn a_place_near_loaded_collision_only_is_refused_and_a_character_goes_exactly_wh
     assert_eq!(p.npc_spot(7, [at[0] + 5.0, at[1], at[2]]), Err(NpcSpotRefused::NoRoom));
 }
 
+/// The ground a body gets up on is the terrain it lies on, not a character that stands
+/// there (its own, left where it fell, among them); its feet stand the contact shell above.
+#[test]
+fn the_ground_to_get_up_on_leaves_characters_out() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(fake_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let start = centre(0, 0);
+    p.stream(&ctx, start, CELLS_PER_FRAME);
+    let at = [start[0] + 200.0, start[1] + 200.0];
+    let ground = p.terrain_z(at[0], at[1]).expect("terrain");
+    let lying = [at[0], at[1], ground + 17.0];
+    let bare = p.standing_ground(lying, 100.0).expect("the terrain");
+    assert!((bare.bare - ground).abs() < 0.5 && (bare.drawn - bare.bare).abs() < 0.01, "{bare:?} on {ground}");
+    assert!((bare.feet - bare.bare - fnv_phys::TERRAIN_SHELL).abs() < 0.01, "{bare:?}");
+    assert!(p.add_npc(7, [at[0], at[1], ground + 1.0]));
+    let with_character = p.standing_ground(lying, 100.0).expect("the terrain under the character");
+    assert!((with_character.bare - bare.bare).abs() < 0.01, "{with_character:?} against {bare:?}");
+}
+
 /// #5397: adding an actor read the drawn ground under it with a ray after the character had
 /// joined the world, and that ray rebuilt the whole broad and narrow phase for a ground it
 /// leaves characters out of. The ray now comes first, and the body sits where it did.
