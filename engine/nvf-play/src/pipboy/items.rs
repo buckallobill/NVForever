@@ -1090,7 +1090,7 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, first: usize, 
 /// Where the scroll bar's line starts and how much of the track it takes, when the rows
 /// from `first`, `fit` of them, are not all of `len`.
 pub fn scroll_part(first: usize, fit: usize, len: usize) -> Option<(f32, f32)> {
-    (len > 0 && (first > 0 || first + fit < len)).then(|| (first as f32 / len as f32, fit as f32 / len as f32))
+    (len > 0 && (first > 0 || first + fit < len)).then_some((first as f32 / len as f32, fit as f32 / len as f32))
 }
 
 #[cfg(test)]

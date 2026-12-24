@@ -775,7 +775,7 @@ impl<'a> Gen<'a> {
             }
             ParamEnc::Axis => {
                 let c = t.text.chars().next().unwrap_or('X').to_ascii_uppercase();
-                if !matches!(c, 'X' | 'Y' | 'Z') || t.text.len() != 1 {
+                if !matches!(c, 'X'..='Z') || t.text.len() != 1 {
                     self.diag("bad_axis", true, t.text.clone());
                 }
                 b.push(c as u8);

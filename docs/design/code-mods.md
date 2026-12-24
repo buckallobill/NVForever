@@ -732,8 +732,8 @@ its own, hung under the rig's `Weapon` bone; its clips move its nodes by name (`
 player rig's skeleton carries them too, the way worn parts' extra bones are carried:
 `bone-names` lists them after the skeleton's own bones and any worn part's, `bone` finds
 them by name (a name the skeleton already has still means the skeleton's bone), and
-`parent` leads from the model's top node to an unnamed holder bone (the model root's own
-transform, #4721) and from there to `Weapon`, so `world-transform` and `local-transform`
+`parent` leads from the model's top node to an unnamed holder bone (it stands for the
+model's root, whose own transform is left out, #9461) and from there to `Weapon`, so `world-transform` and `local-transform`
 read them like any bone. The model's unnamed nodes are there too, to keep the chain
 whole, but are found only through `parent`. `set-local-override` and `clear-override`
 work on them as on any bone: the clips still write the node each frame and the override

@@ -1644,7 +1644,7 @@ impl PhysWorld {
         let wedged_now = if !two_phase && horizontal[0].hypot(horizontal[1]) >= WEDGE_MIN_SPEED {
             let wall = |n: Vector| {
                 let l = n.x.hypot(n.y);
-                (n.z < walkable && n.z > -walkable && l > 1e-3).then(|| [n.x / l, n.y / l])
+                (n.z < walkable && n.z > -walkable && l > 1e-3).then_some([n.x / l, n.y / l])
             };
             let rest = c.feet[2] - c.gap;
             {

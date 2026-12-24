@@ -5589,7 +5589,7 @@ mod tests {
             let mut actual_misses = Vec::new();
             let ground = |misses: &mut Vec<_>, x: f32, y: f32| {
                 misses.push([x.to_bits(), y.to_bits()]);
-                (interior.is_none() && y >= 0.0).then(|| -(misses.len() as f32))
+                (interior.is_none() && y >= 0.0).then_some(-(misses.len() as f32))
             };
             let bits = |o: &Outline| o.heights.iter().map(|height| height.map(f32::to_bits)).collect::<Vec<_>>();
             for count in [0, 31, 129, usize::MAX, 7] {

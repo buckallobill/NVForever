@@ -2770,6 +2770,9 @@ pub struct Game<'a> {
     /// actor ([`Game::coop_actors`]), as that player's game told it (`crate::coop`, the
     /// trigger notes). Only forms that are perks of the load order. Not saved.
     pub coop_player_perks: BTreeMap<FormId, BTreeSet<FormId>>,
+    /// A co-op host's: the weapon each other player's actor has in hand, as its player last
+    /// told it (none: bare hands). Its inventory in this world does not hold it. Not saved.
+    pub coop_weapons: BTreeMap<FormId, FormId>,
     /// A co-op host's: the player a trigger's script run is on behalf of, while it runs
     /// (another player's actor that walked into a perk trigger or a trigger that only sets
     /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
@@ -4753,6 +4756,7 @@ impl<'a> Game<'a> {
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
             coop_player_perks: BTreeMap::new(),
+            coop_weapons: BTreeMap::new(),
             coop_acting: None,
             coop_notices: Vec::new(),
             coop_player_vars: BTreeMap::new(),

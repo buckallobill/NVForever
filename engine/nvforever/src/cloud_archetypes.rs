@@ -1987,7 +1987,7 @@ pub fn upper_layer_presence(weathers: &[Option<crate::cloud_shadows::WeatherCove
         sum += w * (s / (1.0 - m + s).max(0.05)).clamp(0.0, 1.0);
         total += w;
     }
-    (total > 1e-6).then(|| sum / total)
+    (total > 1e-6).then_some(sum / total)
 }
 
 /// The high layer's own drift, world units per second of the cloud clock [design: slow, and across

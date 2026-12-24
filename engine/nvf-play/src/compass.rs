@@ -1215,7 +1215,7 @@ pub(crate) mod tests {
         assert!(marks(&behind, 0.0, [0.0, 0.0], &none).is_empty());
         assert_eq!(c[1].1, a[1].1);
         // The quest target behind the player is held at the band's left end (T12e).
-        assert!(c.iter().any(|m| *m == (Mark::Quest, -COMPASS_VISIBLE)));
+        assert!(c.contains(&(Mark::Quest, -COMPASS_VISIBLE)));
         // A mark's node keeps the fraction.
         assert_eq!(mark_left(Mark::Place, 0.25, false, false), COMPASS_HEADING + 0.25 - 2.0);
     }

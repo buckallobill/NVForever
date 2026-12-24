@@ -1417,6 +1417,15 @@ fn dps(c: &Combat, arm: &Arm) -> f32 {
     }
 }
 
+/// [`dps`] of `who` fighting with `arm`, bare hands by what they do and not by the Fists
+/// weapon alone (`Game::bare_hands_dps`, #9893).
+fn arm_dps(c: &Combat, g: &mut fnv_game::game::Game, who: FormId, arm: &Arm) -> f64 {
+    match arm {
+        Arm::Melee(w) if w.is_none() || *w == c.fists_id() => g.bare_hands_dps(who),
+        _ => f64::from(dps(c, arm)),
+    }
+}
+
 /// The player's attack, for the threat ratio of those fighting the player: the weapon in
 /// use, a gun or a blow.
 fn player_arm(c: &Combat) -> Arm {
@@ -2173,7 +2182,10 @@ pub(crate) fn fight(
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
             let fatigue = g.fatigue_share(me);
             // Its health counts its armour (`Game::combat_strength`, #5542).
-            let mine = g.combat_strength(me, dps(c, &arm) as f64);
+            let mine = {
+                let rated = arm_dps(c, g, me, &arm);
+                g.combat_strength(me, rated)
+            };
             g.awareness.tactics.strengths.insert(me, mine);
             // What its target fights with: close combat or a gun (§14).
             let tarm = if target == FormId::PLAYER_REF { player_arm(c) } else { f.fighters.get(&target.0).map(|x| x.arm.clone()).unwrap_or_else(|| arm_of(c, g, weapons.get(&target.0).copied(), target, 1.0, false, rigs.get(&target.0).map(|r| r.skeleton.as_str()))) };
@@ -2183,7 +2195,8 @@ pub(crate) fn fight(
             // well as a placed ACHR (#5541).
             let person = g.is_human_npc(me);
             if !f.fighters.contains_key(&target.0) || target == FormId::PLAYER_REF {
-                let theirs = g.combat_strength(target, dps(c, &tarm) as f64);
+                let rated = arm_dps(c, g, target, &tarm);
+                let theirs = g.combat_strength(target, rated);
                 g.awareness.tactics.strengths.insert(target, theirs);
             }
             battle.side_of(g, id);

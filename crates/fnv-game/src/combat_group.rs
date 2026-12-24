@@ -19,7 +19,8 @@
 //! - **Alarms** [documented: Confidence, Alarms]: an actor that starts fighting sends an
 //!   alarm to summon help unless its foe is a minimal threat: group threat ratio at or
 //!   above (confidence threshold + 0.5) × the alarm confidence multiplier (the wiki's
-//!   example, 3; no game setting of FalloutNV.esm names it [observed]).
+//!   example, 3; no game setting of FalloutNV.esm names it [observed]). Both sides count
+//!   as they are when the fight begins ([`Game::strength_now`], #9893).
 //! - **Searches** [documented: Combat Search]: the group searches together, splitting the
 //!   area; after iCombatTargetLostRemoveSearchCount complete searches (FalloutNV.esm: 2
 //!   [observed]) it drops what it searched for.
@@ -511,6 +512,27 @@ impl Game<'_> {
         (group_threat_ratio(&mine, &theirs), me.and_then(|me| personal_threat_ratio(me, &mine, &theirs)))
     }
 
+    /// The group threat ratio that decides whether `actor`, who begins to fight, calls for
+    /// help: both sides rated as they are now ([`Game::strength_now`]). [`Tactics::strengths`]
+    /// has only those already in a fight, and the player as in the last one (#9893). A living
+    /// foe that comes out at nothing (no damage known for its attack) is one we cannot rate,
+    /// not a minimal threat: left out, and `None` with no other [design].
+    ///
+    /// `None` too, so a call, with a bare-handed player among the foes [observed: capture job
+    /// p53G, 2026-12-24, #9892, combat-groups.md §1: a player with no weapon had the
+    /// attacker's comrade called in 3 of 3 trials, as one with a pistol had; that it is done
+    /// by not rating such a player: design]. By its damage it would be the weakest foe of all.
+    fn alarm_ratio(&mut self, actor: FormId) -> Option<f64> {
+        let group = self.combat_group(actor);
+        let foes: BTreeSet<FormId> = group.iter().flat_map(|m| self.foes_of(*m)).filter(|f| !self.is_dead(*f)).collect();
+        if foes.iter().any(|&f| (f == FormId::PLAYER_REF || self.is_coop_player(f)) && self.weapon_now(f).is_none()) {
+            return None;
+        }
+        let mine: Vec<Strength> = group.into_iter().map(|m| self.strength_now(m)).collect();
+        let theirs: Vec<Strength> = foes.into_iter().map(|f| self.strength_now(f)).filter(|s| s.health * s.dps > 0.0).collect();
+        group_threat_ratio(&mine, &theirs)
+    }
+
     /// A flee check of `actor` with this fight's confidence `modifier` (module notes;
     /// `crate::combat_style::flees` applies the modifier). Frenzied actors (Aggression 3,
     /// docs/spec-notes/factions.md §4) never flee on the threat ratios [documented:
@@ -798,7 +820,7 @@ impl Game<'_> {
             }
             // Fighting: an alarm only when the foe is more than a minimal threat.
             if combat {
-                let (ratio, _) = self.threat_ratios(c.actor);
+                let ratio = self.alarm_ratio(c.actor);
                 let threshold = self.confidence_threshold(c.actor);
                 let ac = alarm_confidence(threshold, s.alarm_confidence_mult);
                 if let Some(r) = ratio.filter(|r| *r >= ac) {
@@ -869,14 +891,13 @@ impl Game<'_> {
                         self.provocations.grudges.insert((receiver, x), Grudge { why: Why::Assist { victim: c.actor }, since: now });
                     }
                 }
-                // One hostile already, with a view of a sneaking player, joins a moment later, if the sender
-                // still fights then (`crate::joining`, #9443).
-                if hostile && self.call_waits(receiver, c.actor, foe, about, at) {
-                    continue;
+                // One hostile already joins a fight with a player a moment later, if the sender
+                // still fights then (`crate::joining`, #9443, #9882).
+                if !(hostile && self.call_waits(receiver, c.actor, foe, about, at)) {
+                    let t = self.awareness.timers.unwrap_or_default();
+                    let now = self.time;
+                    self.awareness.actors.entry(receiver).or_default().alarm(about, at, 0.0, Cause::Ally, now, &t);
                 }
-                let t = self.awareness.timers.unwrap_or_default();
-                let now = self.time;
-                self.awareness.actors.entry(receiver).or_default().alarm(about, at, 0.0, Cause::Ally, now, &t);
                 self.awareness.tactics.notes.push(GroupNote::Alarm { sender: c.actor, receiver, about, combat });
                 alarmed += 1;
             }

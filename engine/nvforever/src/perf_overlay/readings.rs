@@ -164,7 +164,7 @@ impl Frames {
         let slowest_ms = self.recent.iter().copied().fold(self.worst_ms, f32::max);
         let generated = self.generated.zip(self.generated_from).map_or(0, |(now, from)| now.saturating_sub(from));
         let fps = self.count as f32 / self.secs;
-        let shown_fps = (generated > 0).then(|| fps + generated as f32 / self.secs);
+        let shown_fps = (generated > 0).then_some(fps + generated as f32 / self.secs);
         let r = FrameReading { fps, mean_ms: self.sum_ms / self.count as f32, worst_ms: self.worst_ms, low_ms, slowest_ms, shown_fps };
         (self.count, self.sum_ms, self.worst_ms, self.secs) = (0, 0.0, 0.0, 0.0);
         // The next window's first frame time runs from this frame.
@@ -240,7 +240,7 @@ pub fn low_of(ms: impl Iterator<Item = f32>, scratch: &mut Vec<f32>) -> Option<f
 /// read 6 % on 16 cores (issue #1868)]. None without time between them.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn cores_busy(cpu_before: f64, cpu_now: f64, wall: f64) -> Option<f32> {
-    (wall > 0.0 && cpu_now >= cpu_before).then(|| ((cpu_now - cpu_before) / wall) as f32)
+    (wall > 0.0 && cpu_now >= cpu_before).then_some(((cpu_now - cpu_before) / wall) as f32)
 }
 
 /// Every reading of a showing; `None` where it was not read (yet, or at all).

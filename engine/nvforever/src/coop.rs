@@ -3902,6 +3902,7 @@ fn stand_ins(
             let _ = sim.world.set_deleted(r, true);
             rt.game.coop_actors.remove(&r);
             rt.game.coop_standing.worn.remove(&r);
+            rt.game.coop_weapons.remove(&r);
             rt.game.coop_player_perks.remove(&r);
             rt.game.coop_player_vars.retain(|(_, p), _| *p != r);
             rt.game.coop_trigger_spent.retain(|(_, p)| *p != r);
@@ -4046,6 +4047,11 @@ fn stand_ins(
         if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
             rt.game.coop_standing.worn.insert(r, worn);
         }
+        // What it fights with, for the alarms its enemies raise (`Game::strength_now`).
+        match newest.weapon {
+            0 => rt.game.coop_weapons.remove(&r),
+            w => rt.game.coop_weapons.insert(r, FormId(w)),
+        };
     }
 }
 

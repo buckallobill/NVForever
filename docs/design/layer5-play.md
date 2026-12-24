@@ -146,8 +146,9 @@ CollisionMarker references only), so the test is geometric, once per frame. Roun
 follows docs/spec-notes/level-design.md §11.2 T1–T3:
 
 - **Who** [documented, T1]: any actor, not only the player: the player and every
-  present, living NPC and creature (ACHR, ACRE) of the loaded cells (and actors a script
-  moved there), at the simulation's position (placed NPCs have no AI movement yet, so
+  present, living NPC and creature (ACHR, ACRE) standing in the loaded cells now, wherever
+  it was placed and whether or not it has a script of its own (#9861,
+  docs/spec-notes/trigger-occupancy.md §4), at the simulation's position (placed NPCs have no AI movement yet, so
   they stand where they were placed). The subject and the action reference are the
   actor; the runtime matches a block parameter (`Begin OnTriggerEnter player`, as both
   opening triggers have) against the subject, so such a block runs only for the

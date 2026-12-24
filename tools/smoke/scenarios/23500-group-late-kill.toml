@@ -8,7 +8,7 @@ env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST
 args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 34
 expect = [
-  { re = 'alert: .*FF00000[0-2] \S+ → Combat: detects the player', count = 3, until = 'test aid: the player killed', label = "all three fight the player before the kill" },
+  { re = 'alert: .*FF00000[0-2] \S+ → Combat: (detects|saw an ally fight) the player', count = 3, until = 'test aid: the player killed', label = "all three fight the player before the kill" },
   { re = 'the first to fight, (?P<n>[\d.]+) s after its fight began', range = [4, 5], label = "the first one is killed" },
 ]
 forbid = [

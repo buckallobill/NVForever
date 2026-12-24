@@ -494,7 +494,7 @@ fn script_arg(
         }
         (ParamEnc::Axis, XVal::Str(axis))
             if axis.len() == 1
-                && matches!(axis.as_bytes()[0].to_ascii_uppercase(), b'X' | b'Y' | b'Z') =>
+                && matches!(axis.as_bytes()[0].to_ascii_uppercase(), b'X'..=b'Z') =>
         {
             Ok(ArgValue::Axis(char::from(
                 axis.as_bytes()[0].to_ascii_uppercase(),

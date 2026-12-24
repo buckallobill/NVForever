@@ -791,7 +791,15 @@ hide, crouching down when they stop, to hide from their enemies".
 After each round of measurements (`detection.rs`), an actor that **started fighting**
 (→ Combat) alarms its comrades near it, unless its group outmatches the foe: group threat
 ratio at or above (confidence threshold + 0.5) × the alarm confidence multiplier (the
-wiki's example, 3: no game setting of FalloutNV.esm names it) [documented]. An actor that
+wiki's example, 3: no game setting of FalloutNV.esm names it) [documented]. Both sides are
+rated as they are at that moment, the weapon in hand and the health now, a co-op guest by
+the weapon its game reports (`Game::strength_now`, #9893); until then the player counted as
+in the last fight, and in a first fight not at all, so that one always called. Bare hands
+are rated by the damage they do, the Fists weapon's with the actor's Unarmed Damage
+[hypothesis: not measured], but a **player with no weapon in hand never stops the call**
+[observed: capture job p53G, 2026-12-24, #9892, 3 of 3 trials, as with a pistol,
+combat-groups.md §1; not rating such a player: design]; a foe whose damage is not known is left
+out, and with no other the comrades are called [design]. An actor that
 **noticed** a hostile (Normal → Alert) alarms them too [design: the owner's "alerting
 their friends when they sense an enemy presence"]. Who hears it: the actors measured in
 that round (drawn, near the player) and the other actors of the loaded cells, within
