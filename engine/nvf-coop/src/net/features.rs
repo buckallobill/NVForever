@@ -24,10 +24,6 @@ pub(super) const WEAPON_CHECK: u32 = 5189;
 pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
-/// A body's critical stage, its pile's source and its shaders (#6000: `repl::Value::Critical`,
-/// `Value::Pile`, `repl::Effect::Shader`, `ShaderStop`). A guest without it is never sent
-/// one: the body stays beside its pile there, as before.
-pub(super) const ASH_PILES: u32 = 6000;
 /// The destruction stages of the host's cars and other destructibles (#5574:
 /// `repl::Value::Destruction`), with a guest's blast and gas hits on them (`hit_flag::GAS`).
 /// A guest without it damages its own copies, as before.
@@ -43,7 +39,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
-        ASH_PILES => Some("Ash and Goo Piles"),
+        6000 => Some("Ash and Goo Piles"),
         5213 => Some("Casino Tables"),
         5218 => Some("Listen to Conversation"),
         DESTRUCTION => Some("Destruction Stages"),

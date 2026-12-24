@@ -263,7 +263,7 @@ fn a_guest_follows_the_hosts_critical_stage_and_pile_link() {
     assert!(!guest.culled(RAIDER_REF));
     assert!(guest.script_looks.shaders.is_empty(), "an indefinite dissolve must not hide the resurrected actor");
     assert!(guest.world.peek(pile).unwrap().deleted());
-    assert!(matches!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Refused(_)));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Wait, "no link to a pile that is gone");
     assert_eq!(guest.extra[&RAIDER_REF].ash_pile, None);
     assert!(!guest.follow_critical_stage(RAIDER_REF, 0), "none again changes nothing");
 }
@@ -302,6 +302,58 @@ fn a_pile_link_across_id_spaces_names_only_its_own_body() {
     at(&mut guest, later, ASH);
     assert_eq!(guest.follow_ash_pile(later, FormId(0xFF00_0999)), PileLink::Wait);
     assert_eq!(guest.ash_pile_source(later), None);
+}
+
+/// The host loaded a save from before the kill: its stream starts again and says nothing of
+/// the stage or the pile, so the guest puts both back first. When the host still has them
+/// (a lost link), they come again and hold as before.
+#[test]
+fn a_stream_started_again_puts_the_hosts_stages_and_piles_back() {
+    use fnv_game::ash_piles::PileLink;
+    const OWN: FormId = FormId(0xFF80_0000);
+    let (pile, bare_pile, own_pile) = (FormId(0xFF00_0040), FormId(0xFF00_0041), FormId(0xFF80_0001));
+    let f = fixture();
+    let mut guest = game(&f);
+    for (id, base) in [(pile, ASH), (bare_pile, GOO), (own_pile, ASH)] {
+        guest.world.place_as(id, FormId(base), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    }
+    assert!(guest.follow_critical_stage(RAIDER_REF, 4));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    // A pile of an actor in no stage, and one of this game's own.
+    guest.extra.entry(bare_pile).or_default().ash_pile_source = Some(P);
+    guest.extra.entry(P).or_default().ash_pile = Some(bare_pile);
+    guest.extra.entry(own_pile).or_default().ash_pile_source = Some(FormId(0x999));
+    assert!(guest.script_looks.play(RAIDER_REF, FormId(0x850), None, |_| None));
+
+    let changed = guest.put_back_critical_marks(OWN);
+    assert_eq!(changed, vec![RAIDER_REF, pile, bare_pile]);
+    assert!(!guest.culled(RAIDER_REF), "the living enemy is seen again");
+    assert!(guest.script_looks.shaders.is_empty());
+    for gone in [pile, bare_pile] {
+        assert!(guest.world.peek(gone).unwrap().deleted());
+        assert_eq!(guest.ash_pile_source(gone), None);
+    }
+    assert_eq!((guest.extra[&RAIDER_REF].ash_pile, guest.extra[&P].ash_pile), (None, None));
+    assert!(!guest.world.peek(own_pile).unwrap().deleted() && guest.ash_pile_source(own_pile).is_some());
+    assert!(guest.put_back_critical_marks(OWN).is_empty(), "once");
+
+    // The host still has both: the link can come before the word that the pile is there.
+    assert!(guest.follow_critical_stage(RAIDER_REF, 4));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Wait);
+    guest.world.set_deleted(pile, false).unwrap();
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    assert!(guest.culled(RAIDER_REF));
+    assert_eq!(guest.ash_pile_source(pile), Some(RAIDER_REF));
+}
+
+/// A shader heard for an actor whose stage was over before it got here stops all the same.
+#[test]
+fn a_stage_that_is_over_stops_its_shaders_though_it_never_got_here() {
+    let f = fixture();
+    let mut guest = game(&f);
+    assert!(guest.script_looks.play(RAIDER_REF, FormId(0x850), None, |_| None));
+    assert!(!guest.follow_critical_stage(RAIDER_REF, 0));
+    assert!(guest.script_looks.shaders.is_empty());
 }
 
 #[test]

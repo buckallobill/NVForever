@@ -49,7 +49,7 @@ pub struct CriticalMark {
 pub enum PileLink {
     /// Linked (true), or already so (false).
     Linked(bool),
-    /// The pile or its source is not in this world yet.
+    /// The pile or its source is not in this world yet, or the pile is still deleted here.
     Wait,
     /// Not a pile link this world can hold; never asked again.
     Refused(&'static str),
@@ -158,16 +158,43 @@ impl Game<'_> {
     /// stage is kept as a script's SetCriticalStage keeps it, so the ends cull the body
     /// here too (`Game::culled`) and `script_looks.critical_changed` names it for the
     /// engine to hide or draw again. Back to none (the host resurrected the actor) takes
-    /// its pile link away as `ResurrectActor` does. Whether it changed anything.
+    /// its pile link away as `ResurrectActor` does, and stops the stage's shaders even when
+    /// the stage itself never got here. Whether the stage changed.
     pub fn follow_critical_stage(&mut self, actor: FormId, stage: u16) -> bool {
+        if stage == 0 {
+            self.script_looks.stop_all(actor);
+        }
         if !self.change_critical_stage(actor, stage) {
             return false;
         }
         if stage == 0 {
             self.remove_ash_pile(actor);
-            self.script_looks.stop_all(actor);
         }
         true
+    }
+
+    /// Co-op guest: the host's stream starts again, and it tells only what holds in its
+    /// world now, not what no longer does (it loaded a save from before a kill). So every
+    /// critical stage and pile here goes first: the bodies are drawn, their shaders stop and
+    /// their piles are taken away, until the host tells them again. This game's own save may
+    /// have brought some of them; the world shown is the host's all the same. References
+    /// numbered from `own` up are this game's own and stay. The references changed.
+    pub fn put_back_critical_marks(&mut self, own: FormId) -> Vec<FormId> {
+        let marks: Vec<CriticalMark> = self.critical_marks().into_iter().filter(|m| m.reference < own).collect();
+        for m in &marks {
+            if m.stage != 0 {
+                self.follow_critical_stage(m.reference, 0);
+            }
+            // A pile whose actor was in no stage.
+            if self.ash_pile_source(m.reference).is_some() {
+                if let Some(e) = m.source.and_then(|s| self.extra.get_mut(&s)).filter(|e| e.ash_pile == Some(m.reference)) {
+                    e.ash_pile = None;
+                }
+                self.extra.entry(m.reference).or_default().ash_pile_source = None;
+                let _ = self.world.set_deleted(m.reference, true);
+            }
+        }
+        marks.into_iter().map(|m| m.reference).collect()
     }
 
     /// Co-op guest: the host says `pile` is the ash or goo pile of `source`. Both must be
@@ -181,8 +208,10 @@ impl Game<'_> {
             return PileLink::Refused("a pile is a created reference other than its source");
         }
         let Some(state) = self.world.peek(pile) else { return PileLink::Wait };
+        // Taken away here ([`Game::put_back_critical_marks`]) and not brought back yet: the
+        // host's word that it is there comes with its place, on another item.
         if state.deleted() {
-            return PileLink::Refused("the pile has already been removed");
+            return PileLink::Wait;
         }
         let base = state.base;
         if self.world.peek(source).is_none() && self.world.placed.get(source).is_none() {

@@ -224,9 +224,8 @@ pub enum Value {
     /// The critical stage the host's scripts put an actor in (SetCriticalStage: 0 none,
     /// 1 goo start, 2 goo end, 3 disintegrate start, 4 disintegrate end). The ends cull
     /// the body (`fnv_game::Game::culled`), so every game must hold it, not only the
-    /// host's: a body the host turned to ash stood on a guest's screen otherwise. Sent, as
-    /// [`Value::Pile`] is, only to a guest that agreed on `net::ASH_PILES_FEATURE`: an older
-    /// one would drop the whole item.
+    /// host's: a body the host turned to ash stood on a guest's screen otherwise. This
+    /// and [`Value::Pile`] are the required feature 6000 (`features/ash-piles.wire`).
     Critical { stage: u16 },
     /// On an ash or goo pile: the actor it came from, by the host's number (a placed
     /// actor's own, or a dynamic one made under the host's number on a guest). Searching
@@ -1085,8 +1084,8 @@ pub enum Effect {
     /// each guest takes it off and throws the same gore.
     Dismember { actor: u32, data: u32, part: u16, location: i32, exploded: bool, point: [f32; 3], dir: [f32; 3] },
     /// An effect shader a script played on `on` (the disintegration and goo shaders of an
-    /// actor in a critical stage) for `millis` ms (0: until stopped); every guest that agreed
-    /// on `net::ASH_PILES_FEATURE` plays it, and only those are sent it.
+    /// actor in a critical stage) for `millis` ms (0: until stopped); sent to
+    /// the guests that were sent the stage (feature 6000).
     Shader { on: u32, shader: u32, millis: u32 },
     /// The script stopped it.
     ShaderStop { on: u32, shader: u32 },

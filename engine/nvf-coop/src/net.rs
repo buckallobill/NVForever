@@ -131,8 +131,6 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
-/// Negotiated optional ash and goo pile records (`engine/nvf-coop/features/ash-piles.wire`).
-pub const ASH_PILES_FEATURE: u32 = features::ASH_PILES;
 /// Temporary scene placements with guest-local base identities.
 pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 /// The guest and host agreed to casino weapon checks.
