@@ -6,7 +6,7 @@
 //! everything a guest shows (the replacement model, the model's damage nodes, the collision)
 //! depends on the stage alone. The guest keeps the least damage that makes that stage, so
 //! every reader of the stage answers as in the host's game.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fnv_sim::FormId;
 
@@ -62,13 +62,20 @@ impl Game<'_> {
         script_destruction_stage(self, r) != was
     }
 
-    /// A co-op guest forgets every stage its own game holds: the host tells the ones of its
-    /// world (again). Returns the objects that were not whole.
-    pub fn forget_destruction_stages(&mut self) -> Vec<FormId> {
-        let held: Vec<FormId> = self.destruction_stages().into_keys().collect();
+    /// A co-op guest forgets every stage and every destroyed reference its own game holds
+    /// (its own save's, or an earlier save's of the host): the host tells the ones of its
+    /// world, all of the destroyed ones wherever they are, so one it does not tell is not
+    /// destroyed there. A gas cloud left destroyed here could never be set alight again.
+    /// Returns the references that were not whole.
+    pub fn forget_destruction(&mut self) -> Vec<FormId> {
+        let mut held: BTreeSet<FormId> = self.destruction_stages().into_keys().collect();
         for &r in &held {
             self.follow_destruction_stage(r, -1, false);
         }
-        held
+        for r in self.destroyed_refs() {
+            self.follow_host_destroyed(r, false);
+            held.insert(r);
+        }
+        held.into_iter().collect()
     }
 }

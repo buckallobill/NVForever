@@ -236,10 +236,14 @@ fn a_guest_holds_the_hosts_stage_and_never_makes_its_own() {
     assert_eq!((now[0].0, now[0].1.debris.clone()), (wreck, vec![(debris, 3)]));
     assert!(now[0].1.explosions.is_empty());
 
-    // A stage the records do not have is left alone; a host that starts again tells all.
+    // A stage the records do not have is left alone; a host that starts again tells all,
+    // the destroyed flag too.
     assert!(!guest.follow_destruction_stage(wreck, 9, true));
-    assert_eq!(guest.forget_destruction_stages(), vec![wreck]);
-    assert!(guest.destruction_stages().is_empty());
+    let door = FormId(0x0013_3881);
+    assert!(guest.follow_host_destroyed(wreck, true) && guest.follow_host_destroyed(door, true));
+    assert_eq!(guest.forget_destruction(), vec![wreck, door]);
+    assert!(guest.destruction_stages().is_empty() && guest.destroyed_refs().is_empty());
+    assert!(guest.forget_destruction().is_empty());
 }
 
 /// Out of co-op nothing changes: the flag is off and the object is damaged here.

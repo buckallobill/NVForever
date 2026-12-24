@@ -43,6 +43,13 @@ pub const MELEE_LUNGE: f32 = 300.0;
 /// raise it [design: generous, the guard's own bound `nvf_coop::world::HIT_DEALT_MAX`
 /// still caps it].
 pub const DAMAGE_BONUS: f32 = 12.0;
+/// How much farther than its record's radius an explosion may reach [design: Splash Damage
+/// and mods' perks like it widen a player's blasts; the guest's perks are not looked up].
+pub const RADIUS_BONUS: f32 = 1.5;
+/// How far an object's place may be from the part of it a blast reached (units) [design: a
+/// blast reaches a thing by its collision, or a cloud by its volume; a bus, a lorry or a
+/// room of gas goes far past its own origin].
+pub const BLAST_TARGET_SIZE: f32 = 1_024.0;
 /// What an unarmed hit may deal at most [design: about a strong character's power
 /// attack with the unarmed perks, times a sneak critical].
 pub const UNARMED_DEALT_MAX: f32 = 400.0;
@@ -89,6 +96,7 @@ pub mod why {
     pub const HIT_DEALT: &str = "hit dealt more than its weapon can";
     pub const HIT_KIND: &str = "hit on a thing that takes no hits";
     pub const HIT_AMMO: &str = "hit with ammo its weapon does not load";
+    pub const HIT_BLAST: &str = "hit out of its blast's radius";
     pub const UNLOCK_TARGET: &str = "unlock of nothing loaded";
     pub const UNLOCK_KIND: &str = "unlock of a thing with no lock";
     pub const UNLOCK_KEY: &str = "unlock of a lock only its key opens";
@@ -180,9 +188,16 @@ pub struct Struck {
     /// It has destruction stages (a car, a barrel, a gas cloud): it takes hits whatever kind
     /// of record it is.
     pub destructible: bool,
-    /// The damage of the explosion whose blast the hit is, by the host's own record; `None`
-    /// for a hit that is no blast's, or names an explosion this world does not have.
-    pub blast: Option<f32>,
+    /// The explosion whose blast the hit is, by the host's own record; `None` for a hit that
+    /// is no blast's, or names an explosion this world does not have.
+    pub blast: Option<BlastOf>,
+}
+
+/// An explosion's numbers, as far as a hit's bounds go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlastOf {
+    pub damage: f32,
+    pub radius: f32,
 }
 
 /// The view of the host's world the checks need.
@@ -222,8 +237,10 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 /// own records, and never for a pair no game could fire.
 ///
 /// `s` is what the host's game knows of an object struck. A blast on an object is no shot
-/// of its weapon: it goes off away from the player (a thrown grenade, a charge), so its
-/// reach is the area-wide cap, and it deals no more than its explosion does.
+/// of its weapon: it goes off away from the player (a thrown grenade, a charge), so the
+/// player's reach is the area-wide cap; the object is within the explosion's own radius of
+/// where the hit says it went off, and takes no more than the explosion deals. A gas cloud's
+/// hit is on a thing with destruction stages (`nvf_coop::world::check_hit` has the rest).
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     let t = w.thing(h.target).ok_or(why::HIT_TARGET)?;
     let object = h.location == HitView::OBJECT;
@@ -236,6 +253,9 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
         (true, _) => {}
         (false, _) => return Err(why::HIT_KIND),
     }
+    if h.flags & nvf_coop::net::hit_flag::GAS != 0 && !s.destructible {
+        return Err(why::HIT_KIND);
+    }
     if t.space != g.space {
         return Err(why::HIT_SPACE);
     }
@@ -243,8 +263,12 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
         if dist(g.feet, t.pos) > HIT_RANGE_MAX + SLACK {
             return Err(why::HIT_RANGE);
         }
-        // A blast this world does not know deals nothing here.
-        return if h.dealt > s.blast.map_or(0.0, |d| d.max(0.0) * DAMAGE_BONUS) { Err(why::HIT_DEALT) } else { Ok(()) };
+        // Neither a blast this world does not know nor one that does not say where it was.
+        let (Some(b), Some(at)) = (s.blast, h.at) else { return Err(why::HIT_BLAST) };
+        if dist(at.point, t.pos) > b.radius.max(0.0) * RADIUS_BONUS + BLAST_TARGET_SIZE {
+            return Err(why::HIT_BLAST);
+        }
+        return if h.dealt > b.damage.max(0.0) * DAMAGE_BONUS { Err(why::HIT_DEALT) } else { Ok(()) };
     }
     let weapon = (h.weapon != 0).then(|| w.weapon(h.weapon)).flatten();
     let reach = match weapon {
@@ -748,11 +772,17 @@ mod tests {
         const CAR: u32 = 0x301;
         let mut w = world();
         w.things.insert(CAR, thing(ThingKind::Other, [5000.0, 0.0, 0.0]));
-        let car = Struck { destructible: true, blast: Some(300.0) };
-        let blast = |dealt: f32| HitView { location: HitView::OBJECT, blast: NUKE, ..shot(CAR, KNIFE, dealt) };
+        let car = Struck { destructible: true, blast: Some(BlastOf { damage: 300.0, radius: 1_200.0 }) };
+        let from = |x: f32| Some(nvf_coop::net::HitAt { point: [x, 0.0, 0.0], dir: [0.0, 0.0, 1.0] });
+        let blast = |dealt: f32| HitView { location: HitView::OBJECT, blast: NUKE, at: from(4_000.0), ..shot(CAR, KNIFE, dealt) };
         assert_eq!(super::hit(&w, &guest(), &blast(300.0), &car), Ok(()));
         assert_eq!(super::hit(&w, &guest(), &blast(300.0 * DAMAGE_BONUS + 1.0), &car), Err(why::HIT_DEALT));
-        assert_eq!(super::hit(&w, &guest(), &blast(1.0), &Struck { blast: None, ..car }), Err(why::HIT_DEALT), "an explosion this world does not have");
+        assert_eq!(super::hit(&w, &guest(), &blast(1.0), &Struck { blast: None, ..car }), Err(why::HIT_BLAST), "an explosion this world does not have");
+        // Only what its explosion reaches, from where it went off.
+        let reach = 1_200.0 * RADIUS_BONUS + BLAST_TARGET_SIZE;
+        assert_eq!(super::hit(&w, &guest(), &HitView { at: from(5_000.0 - reach + 1.0), ..blast(1.0) }, &car), Ok(()));
+        assert_eq!(super::hit(&w, &guest(), &HitView { at: from(5_000.0 - reach - 1.0), ..blast(1.0) }, &car), Err(why::HIT_BLAST));
+        assert_eq!(super::hit(&w, &guest(), &HitView { at: None, ..blast(1.0) }, &car), Err(why::HIT_BLAST), "it says where");
         assert_eq!(super::hit(&w, &guest(), &blast(300.0), &Struck { destructible: false, ..car }), Err(why::HIT_KIND), "scenery takes none");
         // Without the blast the weapon's own reach stands.
         assert_eq!(super::hit(&w, &guest(), &HitView { blast: 0, ..blast(5.0) }, &car), Err(why::HIT_RANGE));
@@ -760,6 +790,10 @@ mod tests {
         assert_eq!(super::hit(&w, &guest(), &blast(300.0), &car), Err(why::HIT_RANGE));
         w.things.insert(CAR, Thing { space: SPACE + 1, ..thing(ThingKind::Other, [50.0, 0.0, 0.0]) });
         assert_eq!(super::hit(&w, &guest(), &blast(300.0), &car), Err(why::HIT_SPACE));
+        // Gas is a thing with destruction stages; a door is none.
+        let gas = HitView { flags: nvf_coop::net::hit_flag::GAS, dealt: 0.0, location: HitView::OBJECT, ..shot(DOOR, PISTOL, 0.0) };
+        assert_eq!(super::hit(&w, &guest(), &gas, &Struck::default()), Err(why::HIT_KIND));
+        assert_eq!(super::hit(&w, &guest(), &gas, &Struck { destructible: true, blast: None }), Ok(()));
         // A gun on a car in its reach.
         w.things.insert(CAR, thing(ThingKind::Other, [500.0, 0.0, 0.0]));
         assert_eq!(super::hit(&w, &guest(), &HitView { location: HitView::OBJECT, ..shot(CAR, PISTOL, 30.0) }, &Struck { destructible: true, blast: None }), Ok(()));

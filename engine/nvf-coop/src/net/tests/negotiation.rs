@@ -353,23 +353,28 @@ fn terminal_choices_are_optional_and_need_both_sides() {
     }
 }
 
-/// An older guest joins and plays without the destruction stages; each side knows whether
-/// the other has them (#5574).
+/// Who damages the host's cars must be the same for the whole lobby (#5574): a build
+/// without the destruction stages, or with another revision, is refused on either side.
 #[test]
-fn destruction_stages_are_agreed_on_with_each_guest_alone() {
-    let hub = Hub::new();
-    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
-    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
-    old.offer.without_feature(DESTRUCTION_FEATURE);
-    let now = Instant::now();
-    for s in [&mut new, &mut old, &mut host] {
-        s.tick(now);
+fn a_lobby_without_the_destruction_stages_admits_no_mixed_pair() {
+    for (missing_on_host, other_revision) in [(false, false), (true, false), (false, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if other_revision {
+            guest.offer.bump_revision(5574);
+        } else {
+            let older = if missing_on_host { &mut host.offer } else { &mut guest.offer };
+            older.without_feature(5574);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(5574))]);
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty());
     }
-    new.tick(now);
-    old.tick(now);
-    let (new_id, old_id) = (new.id().unwrap(), old.id().expect("an older guest is let in"));
-    assert!(host.supports_peer(new_id, DESTRUCTION_FEATURE) && new.supports_peer(0, DESTRUCTION_FEATURE));
-    assert!(!host.supports_peer(old_id, DESTRUCTION_FEATURE) && !old.supports_peer(0, DESTRUCTION_FEATURE));
 }
 
 #[test]

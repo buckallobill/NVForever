@@ -241,8 +241,7 @@ pub enum Value {
     /// whole, 0 damaged above every stage, else the stage's DSTD index + 1). A guest draws
     /// the stage's model and takes its collision; it runs no block and sets off no
     /// explosion for it. `fresh`: the host's object reached it just now, so its debris
-    /// flies; not set for a guest that comes by afterwards. Sent only to a guest that
-    /// agreed on `net::DESTRUCTION_FEATURE`: an older one would drop the whole item.
+    /// flies; not set for a guest that comes by afterwards. Required feature 5574.
     Destruction { stage: i16, fresh: bool },
     /// An actor's health in the host's world, for the enemy health bar and the rest that
     /// reads it on a guest (the host owns it): its current and full Health, the DT and DR
@@ -1331,6 +1330,15 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
 #[derive(Default)]
 pub struct Shadow {
     held: HashMap<(u32, u8), Value>,
+    /// What the guest was last told of the components only the host's list ends
+    /// ([`comp::DESTROYED`], [`comp::DESTRUCTION`]) and that must go again: the guest may
+    /// hold it still, and one no longer so must be told as over.
+    owed: HashMap<(u32, u8), Value>,
+}
+
+/// Whether a value of `comp` holds on the guest until the host says it is over.
+fn ends_by_word(comp: u8) -> bool {
+    matches!(comp, comp::DESTROYED | comp::DESTRUCTION)
 }
 
 impl Shadow {
@@ -1340,6 +1348,7 @@ impl Shadow {
         if self.held.get(&key) == Some(value) {
             return false;
         }
+        self.owed.remove(&key);
         self.held.insert(key, value.clone());
         true
     }
@@ -1347,7 +1356,28 @@ impl Shadow {
     /// The guest no longer has `reference` as sent (a digest said otherwise): every
     /// component goes again.
     pub fn forget(&mut self, reference: u32) {
-        self.held.retain(|(r, _), _| *r != reference);
+        self.owe(|r| r == reference);
+    }
+
+    /// Everything goes again (the syncing screen's ask): as [`Shadow::forget`] for each
+    /// reference. The stream goes on, so the guest keeps what it was told
+    /// ([`Shadow::told`]); one whose stream starts again gets a new shadow.
+    pub fn forget_all(&mut self) {
+        self.owe(|_| true);
+    }
+
+    fn owe(&mut self, which: impl Fn(u32) -> bool) {
+        for (key, value) in self.held.extract_if(|(r, _), _| which(*r)) {
+            if ends_by_word(key.1) {
+                self.owed.insert(key, value);
+            }
+        }
+    }
+
+    /// The references the guest was told a value of component `comp` for, those that must
+    /// go again among them.
+    pub fn told(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
+        self.held.iter().chain(&self.owed).filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
     }
 
     /// The references the guest holds a value of component `comp` for, as sent.
@@ -1360,13 +1390,9 @@ impl Shadow {
         self.held.iter().filter(move |((r, _), _)| *r == reference).map(|(_, v)| v)
     }
 
-    /// The references the guest holds a value of component `comp` for, as sent.
-    pub fn holding(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
-        self.held.iter().filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
-    }
-
     pub fn clear(&mut self) {
         self.held.clear();
+        self.owed.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -1762,6 +1788,30 @@ mod tests {
         assert!(s.take(1, &Value::Open(false)));
         s.clear();
         assert!(s.is_empty());
+    }
+
+    /// #5574: what a guest was told as destroyed goes again after a resend, and stays known
+    /// as told until then: one whole again meanwhile must be told as whole.
+    #[test]
+    fn a_forgotten_shadow_still_knows_what_only_the_host_can_end() {
+        let gone = Value::Destroyed(true);
+        let stage = Value::Destruction { stage: 3, fresh: false };
+        for all in [false, true] {
+            let mut s = Shadow::default();
+            assert!(s.take(1, &gone) && s.take(1, &stage) && s.take(1, &Value::Open(true)) && s.take(2, &gone));
+            if all { s.forget_all() } else { s.forget(1) }
+            assert_eq!(s.of(1).count(), 0, "every component goes again");
+            assert_eq!(s.told(comp::DESTRUCTION).collect::<Vec<_>>(), [(1, &stage)]);
+            assert_eq!(s.told(comp::DESTROYED).count(), 2);
+            assert_eq!(s.told(comp::OPEN).count(), 0);
+            // Told once more, it is no longer owed.
+            assert!(s.take(1, &Value::Destroyed(false)) && s.take(1, &stage));
+            assert!(s.told(comp::DESTROYED).any(|(r, v)| r == 1 && *v == Value::Destroyed(false)));
+            assert_eq!(s.told(comp::DESTRUCTION).count(), 1);
+            assert!(!s.take(1, &stage));
+            s.clear();
+            assert_eq!(s.told(comp::DESTROYED).count(), 0, "a new stream: the guest starts from nothing");
+        }
     }
 
     #[test]

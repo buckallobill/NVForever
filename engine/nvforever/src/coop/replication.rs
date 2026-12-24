@@ -68,12 +68,12 @@
 //!   play session on 2026-12-06]. Every destroyed reference goes to every guest whatever
 //!   its place ([`destroyed_changes`]), so a guest that joins, or comes back, has them all;
 //!   one the host makes whole again goes as not destroyed.
-//! - **Destruction stages are the host's [design]** (#5574, optional feature
-//!   `net::DESTRUCTION_FEATURE`). A guest's own hits on cars, barrels and gas clouds go to the
+//! - **Destruction stages are the host's [design]** (#5574, required feature 5574). A guest's own hits on cars, barrels and gas clouds go to the
 //!   host, whose world alone damages them; the stage each has reached goes to the guests near
 //!   it ([`Value::Destruction`], [`stage_changes`]), and a guest draws it ([`follow_stages`]).
-//!   The stage's own blast goes with it ([`blasts_out`]). A guest without the feature damages
-//!   its own copies, as before.
+//!   The stage's own blast goes with it ([`blasts_out`]). What the guest's own game had damaged
+//!   or destroyed is forgotten when it starts to follow, and when the host's stream starts
+//!   again (it loaded another save): the host tells all of its own.
 //! - **Perf.** Every [`PERF_EVERY`] a `replication perf:` line on each side.
 //!
 //! Solo: every system returns at once without a lobby (R1).
@@ -382,8 +382,6 @@ pub(super) struct Repl {
     /// A guest's: stages the host sent, with whether each is fresh, until their references
     /// are here ([`follow_stages`]).
     destruction_in: BTreeMap<u32, (i16, bool)>,
-    /// A guest's: its own stages are forgotten and the host's hold.
-    stages_held: bool,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
     /// The host's: impacts to send on, with the guest each came from (None: this game's
@@ -894,7 +892,7 @@ fn shared_destroyed(world: &fnv_sim::World, refs: impl IntoIterator<Item = FormI
 /// of it too when the guest gets there.
 fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Change> {
     let mut changes = Vec::new();
-    let restored: Vec<u32> = shadow.holding(comp::DESTROYED).filter(|(r, v)| **v == Value::Destroyed(true) && !destroyed.contains(r)).map(|(r, _)| r).collect();
+    let restored: Vec<u32> = shadow.told(comp::DESTROYED).filter(|(r, v)| **v == Value::Destroyed(true) && !destroyed.contains(r)).map(|(r, _)| r).collect();
     for reference in restored {
         let value = Value::Destroyed(false);
         if shadow.take(reference, &value) {
@@ -922,7 +920,7 @@ fn fresh_stages(was: Option<&BTreeMap<u32, i16>>, now: Option<&BTreeMap<u32, i16
 /// wherever that is. A stage in `fresh` goes as one that happened just now; the shadow keeps
 /// the stage alone, so a stage the guest holds never goes twice.
 fn stage_changes(shadow: &mut Shadow, stages: &BTreeMap<u32, i16>, fresh: &BTreeSet<u32>, near: impl Fn(FormId) -> bool) -> Vec<Change> {
-    let whole: Vec<u32> = shadow.holding(comp::DESTRUCTION).map(|(rf, _)| rf).filter(|rf| !stages.contains_key(rf)).collect();
+    let whole: Vec<u32> = shadow.told(comp::DESTRUCTION).map(|(rf, _)| rf).filter(|rf| !stages.contains_key(rf)).collect();
     let now = stages.iter().filter(|(rf, _)| near(FormId(**rf))).map(|(rf, stage)| (*rf, *stage));
     let mut changes = Vec::new();
     for (reference, stage) in whole.into_iter().map(|rf| (rf, -1)).chain(now) {
@@ -934,21 +932,14 @@ fn stage_changes(shadow: &mut Shadow, stages: &BTreeMap<u32, i16>, fresh: &BTree
 }
 
 /// A guest: the host's destruction stages heard, taken into this game as far as their
-/// references are here (one the host made comes by its own `Exists`); the rest wait. The
-/// stages this game held of its own go first, when the host's take over. A number of this
-/// game's own created range is not the host's.
+/// references are here (one the host made comes by its own `Exists`); the rest wait. A game
+/// that does not follow yet (this one just joined, or was loaded since) starts here
+/// ([`take_over_destruction`]). A number of this game's own created range is not the host's.
 fn follow_stages(r: &mut Repl, sim: &mut nvf_play::sim::SimState, script: Option<&mut nvf_play::script::ScriptState>) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
     if !rt.game.coop_host_destruction {
-        r.stages_held = false;
-        return;
-    }
-    if !r.stages_held {
-        r.stages_held = true;
-        let own = nvf_play::script::with_world(rt, sim, |rt| rt.game.forget_destruction_stages());
-        if !own.is_empty() {
-            info!("replication: {} destructible(s) this game had damaged are whole until the host says otherwise", own.len());
-        }
+        info!("co-op: destruction stages are the host's");
+        take_over_destruction(rt, sim);
     }
     for (reference, (stage, fresh)) in std::mem::take(&mut r.destruction_in) {
         if reference >= GUEST_CREATED {
@@ -959,6 +950,25 @@ fn follow_stages(r: &mut Repl, sim: &mut nvf_play::sim::SimState, script: Option
         } else if nvf_play::script::with_world(rt, sim, |rt| rt.game.follow_destruction_stage(FormId(reference), i32::from(stage), fresh)) {
             info!("replication: {reference:#010X} is at destruction stage {stage} as in the host's world{}", if fresh { "" } else { " (reached before)" });
         }
+    }
+}
+
+/// This game's destructibles follow the host's from here on, starting from nothing damaged
+/// and nothing destroyed: the host tells all that is, in its world.
+fn take_over_destruction(rt: &mut nvf_play::script::Runtime, sim: &mut nvf_play::sim::SimState) {
+    rt.game.coop_host_destruction = true;
+    let own = nvf_play::script::with_world(rt, sim, |rt| rt.game.forget_destruction());
+    if !own.is_empty() {
+        info!("replication: {} reference(s) this game had damaged or destroyed are whole until the host says otherwise", own.len());
+    }
+}
+
+/// The host's stream started again on a guest (a new game of the host's, another save of
+/// its): what it said of its destruction is over, and it says all of it again behind this.
+fn destruction_restarts(r: &mut Repl, sim: &mut nvf_play::sim::SimState, script: Option<&mut nvf_play::script::ScriptState>) {
+    r.destruction_in.clear();
+    if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
+        take_over_destruction(rt, sim);
     }
 }
 
@@ -1753,7 +1763,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                                 continue;
                             }
                             info!("replication: player {} asks to be synced ({serial}): its whole area goes again", id + 1);
-                            r.shadows.remove(&id);
+                            // Its stream goes on: what it was told as destroyed it holds.
+                            if let Some(shadow) = r.shadows.get_mut(&id) {
+                                shadow.forget_all();
+                            }
                             r.scenes.remove(&id);
                             r.sent_at.remove(&id);
                             r.poses.remove(&id);
@@ -1771,16 +1784,12 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     }
     // The explosions of this game and of the guests, to the other guests in sight of them.
     for OwnBlast { from, by, emitter, blast: b } in std::mem::take(&mut r.blasts) {
-        // A destructible's stage blast goes off where the destructible is, and only to the
-        // guests that set off none of their own (module notes).
+        // A destructible's stage blast goes off where the destructible is.
         let at = match emitter {
             Some(e) => place_of_ref(&sim.world, e),
             None => blast_place(from, by, r.host_was.map(|(p, _)| p), &guests),
         };
-        let mut to = blast_audience(&b, from, at, &guests);
-        if emitter.is_some() {
-            to.retain(|&id| link.supports_peer(id, nvf_coop::net::DESTRUCTION_FEATURE));
-        }
+        let to = blast_audience(&b, from, at, &guests);
         if to.is_empty() {
             continue;
         }
@@ -1832,9 +1841,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let marks = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| rt.game.critical_marks());
     note_attacks(&mut r.attack_seen, &r.host_npcs, now);
     // How far the host's destructibles are destroyed, and which stages are new since the last
-    // tick, when a guest is told them.
-    let told = guests.iter().any(|g| link.supports_peer(g.0, nvf_coop::net::DESTRUCTION_FEATURE));
-    let stages: Option<BTreeMap<u32, i16>> = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| told).map(|rt| {
+    // tick, while there is a guest to tell.
+    let stages: Option<BTreeMap<u32, i16>> = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| !guests.is_empty()).map(|rt| {
         let now = nvf_play::script::with_world(rt, sim, |rt| rt.game.destruction_stages());
         now.into_iter().filter_map(|(rf, stage)| Some((rf.0, i16::try_from(stage).ok()?))).collect()
     });
@@ -1887,7 +1895,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             let held = r.stages_held.entry(id).or_default();
             changes.extend(critical_changes(&sim.world, shadow, held, marks, |rf| in_area(&sim.world, rf, place, feet)));
         }
-        if let Some(stages) = r.stages_was.as_ref().filter(|_| link.supports_peer(id, nvf_coop::net::DESTRUCTION_FEATURE)) {
+        if let Some(stages) = &r.stages_was {
             changes.extend(stage_changes(shadow, stages, &fresh_stages, |rf| in_area(&sim.world, rf, place, feet)));
         }
         // Life and Anim each tick, Look on a sweep or on entry.
@@ -2191,9 +2199,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
                 r.early_acts.clear();
-                // Its destruction stages are told again; one it no longer has is not.
-                r.destruction_in.clear();
-                r.stages_held = false;
+                // Before what it says next, in this same inbox.
+                destruction_restarts(r, sim, script.as_deref_mut());
                 // Its NPCs' attack counts may start again with it.
                 for t in coop.npcs.values_mut() {
                     t.acts = acts::CopyActs::default();
@@ -6803,6 +6810,61 @@ mod tests {
         assert_eq!(stage_changes(&mut here, &BTreeMap::new(), &BTreeSet::new(), far), tell(-1, false));
         assert!(stage_changes(&mut here, &BTreeMap::new(), &BTreeSet::new(), near).is_empty());
         assert!(stage_changes(&mut Shadow::default(), &BTreeMap::new(), &BTreeSet::new(), near).is_empty());
+    }
+
+    /// #5574: a car made whole again just as the guest asks to be synced, or as a digest has
+    /// it sent again, is still told as whole, near or not; so is the destroyed flag.
+    #[test]
+    fn whole_again_is_told_after_a_sync_or_a_resend() {
+        const CAR: u32 = 0x0010_2233;
+        let far = |_: FormId| false;
+        for sync in [false, true] {
+            let mut shadow = Shadow::default();
+            assert_eq!(stage_changes(&mut shadow, &BTreeMap::from([(CAR, 5)]), &BTreeSet::new(), |_| true).len(), 1);
+            assert_eq!(destroyed_changes(&mut shadow, &BTreeSet::from([CAR])).len(), 1);
+            if sync { shadow.forget_all() } else { shadow.forget(CAR) }
+            assert_eq!(stage_changes(&mut shadow, &BTreeMap::new(), &BTreeSet::new(), far), [Change { reference: CAR, value: Value::Destruction { stage: -1, fresh: false } }]);
+            assert_eq!(destroyed_changes(&mut shadow, &BTreeSet::new()), [Change { reference: CAR, value: Value::Destroyed(false) }]);
+            // Still a wreck, it goes again as it is.
+            let mut wreck = Shadow::default();
+            let _ = (stage_changes(&mut wreck, &BTreeMap::from([(CAR, 5)]), &BTreeSet::new(), |_| true), destroyed_changes(&mut wreck, &BTreeSet::from([CAR])));
+            if sync { wreck.forget_all() } else { wreck.forget(CAR) }
+            assert_eq!(stage_changes(&mut wreck, &BTreeMap::from([(CAR, 5)]), &BTreeSet::new(), |_| true), [Change { reference: CAR, value: Value::Destruction { stage: 5, fresh: false } }]);
+            assert_eq!(destroyed_changes(&mut wreck, &BTreeSet::from([CAR])), [Change { reference: CAR, value: Value::Destroyed(true) }]);
+        }
+    }
+
+    /// #5574: a guest that starts to follow, and one whose host loads an earlier save, holds
+    /// nothing destroyed but what the host says from there on: a gas cloud its own game had
+    /// burnt can be set alight again. The host never says it is whole (its new shadow holds
+    /// nothing of it).
+    #[test]
+    fn a_guest_forgets_what_was_destroyed_when_the_hosts_stream_starts_again() {
+        const CLOUD: FormId = FormId(0x000F_0908);
+        const DOOR: FormId = FormId(0x0013_3881);
+        assert!(destroyed_changes(&mut Shadow::default(), &BTreeSet::new()).is_empty());
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &script.rt.as_ref().unwrap().game;
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut r = Repl::default();
+        let game = |s: &mut nvf_play::script::ScriptState| s.rt.as_mut().unwrap().game.destroyed_refs();
+        // Destroyed in the guest's own save, before it joined.
+        script.rt.as_mut().unwrap().game.follow_host_destroyed(CLOUD, true);
+        follow_stages(&mut r, &mut sim, Some(&mut script));
+        assert!(script.rt.as_ref().unwrap().game.coop_host_destruction);
+        assert!(game(&mut script).is_empty());
+        // Told by the host, it stays, until the host starts again from another save.
+        script.rt.as_mut().unwrap().game.follow_host_destroyed(CLOUD, true);
+        follow_stages(&mut r, &mut sim, Some(&mut script));
+        assert_eq!(game(&mut script), HashSet::from([CLOUD]));
+        r.destruction_in.insert(CLOUD.0, (2, false));
+        destruction_restarts(&mut r, &mut sim, Some(&mut script));
+        assert!(game(&mut script).is_empty() && r.destruction_in.is_empty());
+        // What it says behind that holds.
+        script.rt.as_mut().unwrap().game.follow_host_destroyed(DOOR, true);
+        follow_stages(&mut r, &mut sim, Some(&mut script));
+        assert_eq!(game(&mut script), HashSet::from([DOOR]));
     }
 
     /// A guest tells the host its perks when they change, when the stream starts again

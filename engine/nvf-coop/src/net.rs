@@ -65,7 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::acts::{self, Act, Receiver as ActsReceiver, Who};
-use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict, HIT_SEND};
 use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::reward_early::{self, Receiver as RewardEarlyReceiver, RewardEarly};
@@ -138,8 +138,6 @@ pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
 /// Negotiated: a guest tells the host which terminal item it chose
 /// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
-/// Negotiated optional destruction stages (`engine/nvf-coop/features/destruction-stages.wire`).
-pub const DESTRUCTION_FEATURE: u32 = features::DESTRUCTION;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -335,6 +333,9 @@ pub const HITS_KEPT: usize = 64;
 /// back-to-back copies went down together; the hit's last copy comes within two tenths of a
 /// second, and [`HITS_KEPT`] ids cover the hits sent in that time many times over].
 pub const HIT_COPY_GAP: Duration = Duration::from_millis(40);
+/// A guest's hits that may wait for their turn ([`Session::send_hit`]) [design: some eight
+/// seconds of them, more than a blast reaches; past that the newest is dropped].
+pub const HITS_WAITING: usize = 256;
 /// The copies of one unlock, door or revive ([`COPIES`]) go in one burst: another the
 /// same within this long is one of them [design].
 pub const COPY_WINDOW: Duration = Duration::from_secs(1);
@@ -455,8 +456,8 @@ pub mod hit_flag {
     /// A sneak attack (its damage is in the hit's own).
     pub const SNEAK: u8 = 1;
     /// The hit is on a gas cloud ([`super::HitView::OBJECT`]): a shot through it, or a blast
-    /// that reached it (`blast`). Set, as [`SPARK`] is, only towards a host that agreed on
-    /// [`super::DESTRUCTION_FEATURE`]; an older one does not parse the hit.
+    /// that reached it (`blast`). Its scripts deal the damage, the hit none (required feature
+    /// 5574; [`crate::world::check_hit`]).
     pub const GAS: u8 = 2;
     /// The gas is set alight: a blast, or a gun fired inside the cloud.
     pub const SPARK: u8 = 4;
@@ -1097,6 +1098,23 @@ struct HitCopies {
     due: Option<Instant>,
 }
 
+impl WorldWire {
+    /// Drop what is still to send of this game's hits: who they were for is not there.
+    fn forget_hits(&mut self) {
+        self.hit_copies.clear();
+        self.hits_waiting.clear();
+    }
+
+    /// Whether one more hit may go now (counted as gone when it may).
+    fn hit_may_go(&mut self) -> bool {
+        let goes = self.hits_spent + 1.0 <= HIT_SEND.burst;
+        if goes {
+            self.hits_spent += 1.0;
+        }
+        goes
+    }
+}
+
 /// What the host sends of its world, and what a guest heard of it (module notes).
 #[derive(Default)]
 struct WorldWire {
@@ -1112,6 +1130,13 @@ struct WorldWire {
     heard_hits: VecDeque<u16>,
     /// Hits whose later copies are still to go ([`HIT_COPY_GAP`]).
     hit_copies: Vec<HitCopies>,
+    /// A guest's hits that wait for their turn ([`crate::guard::HIT_SEND`]), at most
+    /// [`HITS_WAITING`].
+    hits_waiting: VecDeque<Msg>,
+    /// How much of the burst of [`crate::guard::HIT_SEND`] this guest has used, in hits, and
+    /// when that was last counted down.
+    hits_spent: f32,
+    hits_counted: Option<Instant>,
     /// The host's unlocks, doors and revives lately (guest only).
     heard_copies: Copies,
     /// The host's game clock now, and when it was last sent.
@@ -1282,7 +1307,7 @@ impl Session {
         self.item_use_in.clear();
         self.reward_early_in.clear();
         self.acts_in.clear();
-        self.world.hit_copies.clear();
+        self.world.forget_hits();
         *candidates = vec![to];
         *host = Some(to);
         *asked = true;
@@ -1526,6 +1551,10 @@ impl Session {
     /// A guest's hit on the host's world, for the host to apply ([`COPIES`] times, the first
     /// at once and the others [`HIT_COPY_GAP`] apart on later ticks; nothing before the host
     /// answered, nor from the host).
+    ///
+    /// A guest damages no object of the host's world itself, so a hit the host's guard
+    /// drops is lost for good. A blast is a hit on each thing it reaches: those past what
+    /// the guard takes at once ([`HIT_SEND`]) wait here and go in order in the next ticks.
     pub fn send_hit(&mut self, hit: HitView) {
         let Role::Guest { host: Some(host), id: Some(_), .. } = &self.role else { return };
         if self.host_agreement.is_none() {
@@ -1534,7 +1563,27 @@ impl Session {
         let host = *host;
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by: 0, hit };
-        self.send_hit_copies(msg, host);
+        if self.world.hits_waiting.is_empty() && self.world.hit_may_go() {
+            self.send_hit_copies(msg, host);
+        } else if self.world.hits_waiting.len() < HITS_WAITING {
+            self.world.hits_waiting.push_back(msg);
+        }
+    }
+
+    /// A guest's waiting hits whose turn it is ([`Session::send_hit`]).
+    fn send_waiting_hits(&mut self, now: Instant) {
+        let since = self.world.hits_counted.replace(now).map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32());
+        self.world.hits_spent = (self.world.hits_spent - since * HIT_SEND.per_sec).max(0.0);
+        let Role::Guest { host: Some(host), host_lost: false, gone: false, .. } = &self.role else { return };
+        let host = *host;
+        if self.host_agreement.is_none() {
+            return;
+        }
+        while !self.world.hits_waiting.is_empty() && self.world.hit_may_go() {
+            if let Some(msg) = self.world.hits_waiting.pop_front() {
+                self.send_hit_copies(msg, host);
+            }
+        }
     }
 
     /// The first copy of a hit now, the rest queued for [`Session::tick`].
@@ -1865,9 +1914,10 @@ impl Session {
         self.receive(now);
         self.check_peers(now);
         self.send_due_hit_copies(now);
+        self.send_waiting_hits(now);
         if let Role::Guest { candidates, host, token, lobby, name, id, last_heard, last_hello, host_lost, asked, gone, .. } = &mut self.role {
             if *gone {
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 return;
             }
             let silent = now.saturating_duration_since(*last_heard);
@@ -1882,13 +1932,13 @@ impl Session {
                 self.item_use_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 self.events.push(Event::HostLost);
             }
             if silent >= GRACE {
                 self.pending_welcome = None;
                 *gone = true;
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 self.events.push(Event::HostGone);
                 return;
             }
@@ -2684,7 +2734,7 @@ impl Session {
                 self.item_use_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
                 }
@@ -2712,7 +2762,7 @@ impl Session {
                 self.host_agreement = None;
                 self.item_use_in.clear();
                 self.acts_in.clear();
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 if id.is_some() {
                     *host_lost = true;
                     self.push_event(Event::HostRestarting);
@@ -2779,7 +2829,7 @@ impl Session {
                 self.item_use_in.clear();
                 self.reward_early_in.clear();
                 self.acts_in.clear();
-                self.world.hit_copies.clear();
+                self.world.forget_hits();
                 *asked = true;
                 *last_hello = None;
             }
@@ -3073,7 +3123,7 @@ impl Session {
         };
         self.pending_welcome = None;
         self.host_agreement = None;
-        self.world.hit_copies.clear();
+        self.world.forget_hits();
         *id = None;
         *gone = true;
         for p in std::mem::take(&mut self.peers) {
@@ -5126,6 +5176,43 @@ mod tests {
             heard += host.take_events().iter().filter(|e| matches!(e, Event::Hit { .. })).count();
         }
         assert_eq!(heard, 30);
+    }
+
+    /// #5574: a guest's blast on more objects than the host's guard takes at once: the rest
+    /// go in the next seconds, and the host takes each once, in order. Nothing waits for a
+    /// host that is lost.
+    #[test]
+    fn a_blast_on_many_objects_reaches_the_host_whole() {
+        const N: u32 = 100;
+        let (h, g) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut clock = Instant::now();
+        run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]));
+        for i in 0..N {
+            a.send_hit(hit(0x00AB_C100 + i));
+        }
+        assert_eq!(a.world.hit_copies.len(), HIT_SEND.burst as usize, "the burst at once");
+        let mut heard = Vec::new();
+        for _ in 0..300 {
+            clock += Duration::from_millis(10);
+            a.tick(clock);
+            host.tick(clock);
+            heard.extend(host.take_events().into_iter().filter_map(|e| match e {
+                Event::Hit { hit, .. } => Some(hit.target),
+                _ => None,
+            }));
+        }
+        assert_eq!(heard, (0..N).map(|i| 0x00AB_C100 + i).collect::<Vec<_>>());
+        // What the host sent last is read, so the silence below starts here.
+        a.tick(clock);
+        for i in 0..N {
+            a.send_hit(hit(i + 1));
+        }
+        assert!(!a.world.hits_waiting.is_empty());
+        clock += LOST_AFTER + Duration::from_secs(1);
+        a.tick(clock);
+        assert!(a.world.hits_waiting.is_empty());
     }
 
     /// A revive's reviver is its sender, whatever the message names, and its perks keep

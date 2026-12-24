@@ -146,11 +146,25 @@ self-damage) is in `combat-rules.md` (step C7); this note is about the model.
   explosion, or `hit_flag::GAS` and `SPARK`). The host's checks take a blast's reach and
   damage from its own explosion record, not from the weapon. One hit per object reaches a
   car whose collision the host has not loaded, which a blast replayed there would not.
+  The hit says where the blast went off: the host refuses an object farther from there than
+  the explosion's radius (half as much again for perks, and 1024 units for the object's own
+  size). A blast may come long after its weapon left the hand (a charge and its detonator, a
+  long fuse), so its hit is not refused for the weapon in hand.
+- [design] A guest's hits past 40 at once, or 30 a second, wait and go in order
+  (`nvf_coop::guard::HIT_SEND`), and the host takes half as many again: a blast on a whole
+  row of cars arrives whole, where the host dropped what was over 40.
 - [design] A stage's own explosion goes to those guests as any blast does, for show and
-  sound; its damage is dealt in the host's world, as the guest's whose hit set it off.
-- [design] Optional feature 5574 (`engine/nvf-coop/features/destruction-stages.wire`). With
-  a player whose build lacks it, both games go on as before: that guest damages its own
-  copies, and is sent no stage and no stage blast.
+  sound; its damage is dealt in the host's world, as the guest's whose hit set it off or set
+  it burning (combat-rules.md §11).
+- [design] A guest that starts to follow, and one whose host's stream starts again (the host
+  loaded another save), first forgets every stage and every destroyed reference of its own
+  (`Game::forget_destruction`): the host tells all it has destroyed wherever it is, so one it
+  does not tell is not destroyed. A gas cloud left destroyed could not be set alight again.
+  After a sync or a resend the host still knows what it had told (`Shadow::told`), so an
+  object whole again meanwhile is told as whole.
+- [design] Required feature 5574 (`engine/nvf-coop/features/destruction-stages.wire`): who
+  damages the lobby's objects must be the same for every player, so a build without it is not
+  let in (docs/design/coop-net-core.md).
 - Known limits: with the host far away, a stage blast in the host's world reaches only what
   the host has collision for, so a row of cars does not chain there; a guest's blast pushes
   loose objects in its own game alone; a wreck's loose parts fall separately in each game.

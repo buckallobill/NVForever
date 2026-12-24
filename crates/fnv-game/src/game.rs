@@ -2802,10 +2802,10 @@ pub struct Game<'a> {
     /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
     pub coop_skip_weapon_checks: bool,
     pub coop_no_friendly_fire: bool,
-    /// A co-op guest's, in a lobby whose host sends its destruction stages: the host's world
+    /// A co-op guest's (required feature 5574): the host's world
     /// alone damages destructibles and burns them down ([`Game::damage_object`],
     /// [`Game::destruction_tick`]); this game follows ([`Game::follow_destruction_stage`]).
-    /// Off outside co-op, for a host, and with a host that does not send them. Not saved.
+    /// Off outside co-op and for a host. Not saved.
     pub coop_host_destruction: bool,
     /// The host's roster, for hit presentation on a guest.
     pub coop_hit_companions: std::collections::BTreeSet<FormId>,

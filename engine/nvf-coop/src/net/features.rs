@@ -24,10 +24,6 @@ pub(super) const WEAPON_CHECK: u32 = 5189;
 pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
-/// The destruction stages of the host's cars and other destructibles (#5574:
-/// `repl::Value::Destruction`), with a guest's blast and gas hits on them (`hit_flag::GAS`).
-/// A guest without it damages its own copies, as before.
-pub(super) const DESTRUCTION: u32 = 5574;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -42,7 +38,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         6000 => Some("Ash and Goo Piles"),
         5213 => Some("Casino Tables"),
         5218 => Some("Listen to Conversation"),
-        DESTRUCTION => Some("Destruction Stages"),
+        5574 => Some("Destruction Stages"),
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
