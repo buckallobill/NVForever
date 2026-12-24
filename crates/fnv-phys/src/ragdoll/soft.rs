@@ -195,7 +195,7 @@ fn brake(room: f32, zone: f32) -> f32 {
 fn range_brake(at: f32, rate: f32, lo: f32, hi: f32, soft: f32) -> f32 {
     let zone = ((hi - lo) * soft).min(SOFT_WIDEST);
     // A broken file's limits (the wrong way round, not numbers) brake nothing.
-    if !(zone > 0.0 && at.is_finite()) {
+    if !(lo < hi && zone > 0.0 && at.is_finite()) {
         0.0
     } else if rate > 0.0 {
         brake(hi - at, zone)
