@@ -3,12 +3,13 @@
 //! it); docs/spec-notes/ragdoll.md §9 [design]. Nobody else is ever touched: their ragdolls are the original's.
 //!
 //! - **Soft stops.** A joint slows as it nears a limit instead of meeting it at full speed. The brake is the motor that
-//!   already holds the joint's friction (`super::joint`), turned up with the joint's own speed while it moves towards the
-//!   stop. The motor's target is no turning at all, so the solver only ever takes speed away with it: no energy is added
-//!   and the limits themselves stay where the skeleton has them.
+//!   already holds the joint's friction (`super::joint`), turned up while the joint moves towards the stop by what the
+//!   stretch it covers in the step takes off it, so every frame rate brakes alike. The motor's target is no turning at
+//!   all, so the solver only ever takes speed away with it: no energy is added and the limits themselves stay where the
+//!   skeleton has them.
 //! - **A pull to a relaxed pose.** A pair of turns, on a limb and on what it hangs from, at most a share of what the
-//!   limb's own weight turns it with: gravity wins, and the pull decides only what gravity leaves open. It fades out as
-//!   the body comes to rest.
+//!   limb's own weight turns it with: gravity wins, and the pull decides only what gravity leaves open. Never more in a
+//!   step than brings the two to the speed it wants, and it fades out as the body comes to rest.
 //! - **Scattered limbs.** A body thrown by a blast turns over with its feet behind, and each arm and leg swings its own
 //!   way. The push as a whole is not changed, and no movement energy is added, so nobody flies further for it.
 
@@ -33,15 +34,19 @@ const SOFT_WIDEST: f32 = 0.5;
 /// The turn from which a limb is pulled in full, radians, and the turning speed at which the pull lets go, rad/s.
 const PULL_FULL: f32 = 0.6;
 const PULL_SPEED: f32 = 4.0;
+/// The share of the way to that speed the pull takes two bodies in one step: a pelvis is pulled by three joints at once,
+/// and in full they would throw it past where each wants it, a little further every step.
+const PULL_STEP: f32 = 0.5;
 /// Every part slower than this (game units a second, radians a second) is a body coming to rest: the pull waits a
 /// little, then fades.
 const QUIET_SPEED: f32 = 15.0;
 const QUIET_SPIN: f32 = 1.0;
 const QUIET_WAIT: f32 = 0.25;
 const QUIET_FADE: f32 = 0.75;
-/// The most a damped joint's brake is raised for what hangs on it beyond its own two bodies.
-const WHOLE_LIMB: f32 = 30.0;
-/// A part has at least the inertia of its mass this far from the joint's axis, metres.
+/// The stiffness of a damped joint's motor while it brakes: stiff, and told from a friction motor's
+/// ([`super::JOINT_FRICTION_STIFFNESS`]), so that the joint is given its damping back.
+const DAMPED_BRAKE: f32 = 5.0e3;
+/// What hangs on a joint has at least the inertia of its mass this far from the axis, metres.
 const LEAST_ARM: f32 = 0.04;
 
 /// A body slower than this is not thrown, game units a second, and is not scattered again within this time, seconds.
@@ -153,13 +158,24 @@ struct Side {
     /// Every part's mass and arm from the joint's point, summed as `m r²` and, for an axis, less `m (r·axis)²`.
     round: f32,
     along: [f32; 6],
+    /// Every part's inertia about its own middle, summed (the columns, world).
+    own: [Vector; 3],
+}
+
+/// A part's inertia about its own middle, by columns in world axes.
+fn own_inertia(b: &RigidBody) -> [Vector; 3] {
+    let (turned, own) = (b.position().rotation, b.mass_properties().local_mprops.reconstruct_inertia_matrix());
+    [Vector::X, Vector::Y, Vector::Z].map(|axis| turned * (own * (turned.inverse() * axis)))
 }
 
 impl Side {
-    fn add(&mut self, mass: f32, arm: Vector) {
+    fn add(&mut self, mass: f32, arm: Vector, own: &[Vector; 3]) {
         self.mass += mass;
         self.middle += arm * mass;
-        self.round += mass * (arm.length_squared() + LEAST_ARM * LEAST_ARM);
+        self.round += mass * arm.length_squared();
+        for (sum, column) in self.own.iter_mut().zip(own) {
+            *sum += *column;
+        }
         for (sum, v) in self.along.iter_mut().zip([arm.x * arm.x, arm.y * arm.y, arm.z * arm.z, arm.x * arm.y, arm.y * arm.z, arm.z * arm.x]) {
             *sum += mass * v;
         }
@@ -169,7 +185,8 @@ impl Side {
     fn about(&self, axis: Vector) -> f32 {
         let [xx, yy, zz, xy, yz, zx] = self.along;
         let along = xx * axis.x * axis.x + yy * axis.y * axis.y + zz * axis.z * axis.z + 2.0 * (xy * axis.x * axis.y + yz * axis.y * axis.z + zx * axis.z * axis.x);
-        (self.round - along).max(self.mass * LEAST_ARM * LEAST_ARM)
+        let own = axis.dot(self.own[0] * axis.x + self.own[1] * axis.y + self.own[2] * axis.z);
+        (self.round - along + own).max(self.mass * LEAST_ARM * LEAST_ARM)
     }
 }
 
@@ -182,28 +199,38 @@ fn between(a: f32, b: f32) -> f32 {
     }
 }
 
-/// The brake `room` short of a stop whose soft part is `zone` wide, per second: none outside it.
-fn brake(room: f32, zone: f32) -> f32 {
-    if zone <= 0.0 || room >= zone {
-        return 0.0;
-    }
-    let near = (1.0 - room / zone).clamp(0.0, 1.0);
-    BRAKE * near * near
+/// What the soft part takes off a joint's speed from its edge to `room` short of the stop, rad/s, when it is `zone` wide.
+fn taken(room: f32, zone: f32) -> f32 {
+    BRAKE * zone / 3.0 * (1.0 - room / zone).clamp(0.0, 1.0).powi(3)
 }
 
-/// The brake for an angle `at` moving at `rate` between the stops `lo` and `hi`, `soft` of the range soft at each.
-fn range_brake(at: f32, rate: f32, lo: f32, hi: f32, soft: f32) -> f32 {
-    let zone = ((hi - lo) * soft).min(SOFT_WIDEST);
-    // A broken file's limits (the wrong way round, not numbers) brake nothing.
-    if !(lo < hi && zone > 0.0 && at.is_finite()) {
-        0.0
-    } else if rate > 0.0 {
-        brake(hi - at, zone)
-    } else if rate < 0.0 {
-        brake(at - lo, zone)
-    } else {
-        0.0
+/// The speed a joint loses in a step of `dt` that starts `room` short of a stop, moving at it with `speed`: what the soft
+/// part takes over the stretch it then covers. None outside the soft part, `zone` wide, and none past the stop.
+fn brake(room: f32, speed: f32, zone: f32, dt: f32) -> f32 {
+    if !(zone > 0.0 && room > 0.0 && speed > 0.0 && room - speed * dt < zone) {
+        return 0.0;
     }
+    // The faster it leaves the step the more it has lost on the way: the two meet at one speed.
+    let (mut left, mut most) = (0.0, speed);
+    for _ in 0..16 {
+        let mid = (left + most) * 0.5;
+        if mid + taken(room - mid * dt, zone) - taken(room, zone) > speed {
+            most = mid;
+        } else {
+            left = mid;
+        }
+    }
+    speed - most
+}
+
+/// The [`brake`] for an angle `at` moving at `rate` between the stops `lo` and `hi`, `soft` of the range soft at each.
+fn range_brake(at: f32, rate: f32, (lo, hi): (f32, f32), soft: f32, dt: f32) -> f32 {
+    // A broken file's limits (the wrong way round, not numbers) brake nothing.
+    if lo >= hi || lo.is_nan() || hi.is_nan() {
+        return 0.0;
+    }
+    let room = if rate > 0.0 { hi - at } else { at - lo };
+    brake(room, rate.abs(), ((hi - lo) * soft).min(SOFT_WIDEST), dt)
 }
 
 /// A number from 0 to 1, always the same for the same three.
@@ -272,12 +299,13 @@ fn relaxed_turn(r: &RagdollBodies, j: &RagdollJoint, s: f32, axes: Option<(Vecto
     }
 }
 
-/// One axis of a joint as this step wants it: the brake (per second), the inertia it holds (what hangs on the joint), how
-/// fast that turns, and the inertia of the joint's two bodies alone, which the solver measures a damped motor by.
+/// One axis of a joint as this step wants it: the speed the brake takes off it (rad/s), the inertia it holds (what hangs on
+/// the joint), how fast that turns, and the inertia of the joint's two bodies alone, which the solver measures a damped
+/// motor by.
 #[derive(Debug, Clone, Copy)]
 struct Brake {
     axis: JointAxis,
-    rate: f32,
+    lost: f32,
     inertia: f32,
     speed: f32,
     pair: f32,
@@ -285,7 +313,7 @@ struct Brake {
 
 impl Brake {
     const fn off(axis: JointAxis) -> Self {
-        Brake { axis, rate: 0.0, inertia: 0.0, speed: 0.0, pair: 0.0 }
+        Brake { axis, lost: 0.0, inertia: 0.0, speed: 0.0, pair: 0.0 }
     }
 
     const NONE: [Brake; 3] = [Brake::off(JointAxis::AngX), Brake::off(JointAxis::AngY), Brake::off(JointAxis::AngZ)];
@@ -367,19 +395,20 @@ impl PhysWorld {
 
     /// Set a joint's motors: its friction, and what the brake adds to it. The joint is touched only where that changes.
     fn set_brakes(&mut self, b: &Braked) {
+        let dt = self.w.integration_parameters.dt;
         let Some(joint) = self.w.impulse_joints.get(b.joint) else { return };
         // A living rig's limp joint has damping in place of friction, whatever the skeleton stores.
         let mut set = [None; 3];
-        for (set, &Brake { axis, rate, inertia, speed, pair }) in set.iter_mut().zip(&b.axes) {
+        for (set, &Brake { axis, lost, inertia, speed, pair }) in set.iter_mut().zip(&b.axes) {
             let Some(m) = joint.data.motor(axis) else { continue };
             let damped = m.damping < super::JOINT_FRICTION_STIFFNESS || b.friction <= 0.0;
-            let (damping, most) = if damped && rate <= 0.0 {
+            let brake = if lost > 0.0 && dt > 0.0 { inertia * lost / dt } else { 0.0 };
+            let (damping, most) = if damped && brake <= 0.0 {
                 (JOINT_DAMPING, f32::MAX)
             } else if damped {
-                let whole = if pair > 0.0 { (inertia / pair).clamp(1.0, WHOLE_LIMB) } else { 1.0 };
-                (JOINT_DAMPING + rate * whole, f32::MAX)
+                (DAMPED_BRAKE, brake + JOINT_DAMPING * pair * speed)
             } else {
-                (super::JOINT_FRICTION_STIFFNESS, b.friction + inertia * rate * speed)
+                (super::JOINT_FRICTION_STIFFNESS, b.friction + brake)
             };
             if m.damping != damping || m.max_force != most {
                 *set = Some((axis, damping, most));
@@ -428,6 +457,7 @@ impl PhysWorld {
             let axes = (pull > 0.0 && !feel.relaxed.is_empty()).then(|| person_axes(&r.data, s)).flatten().filter(|(_, up)| up.z > UPRIGHT);
             // The setting's own angles are a person's, a mod's are for whom it named.
             let relaxed: &[RelaxedJoint] = if own.is_some() || axes.is_some() { &feel.relaxed } else { &[] };
+            let inertias: Vec<[Vector; 3]> = (0..r.bodies.len()).map(|i| body(i).map_or([Vector::ZERO; 3], |(_, b)| own_inertia(b))).collect();
             for (ji, j) in r.data.joints.iter().enumerate() {
                 if r.cut.contains(&ji) || r.powered.contains(&j.a) {
                     continue;
@@ -440,19 +470,21 @@ impl PhysWorld {
                 let anchor = turned.0 * (vec3(j.pivot_a) * s) + a.position().translation;
                 let side = |from: usize| {
                     let mut out = Side::default();
-                    for (_, b) in side_of(r, ji, from).into_iter().filter_map(body) {
-                        out.add(b.mass(), b.center_of_mass() - anchor);
+                    for i in side_of(r, ji, from) {
+                        if let (Some((_, b)), Some(inertia)) = (body(i), inertias.get(i)) {
+                            out.add(b.mass(), b.center_of_mass() - anchor, inertia);
+                        }
                     }
                     out
                 };
                 let (own, rest) = (side(j.a), side(j.b));
                 let spin = a.angvel() - b.angvel();
+                let pair = |axis: Vector| {
+                    let give = |b: &RigidBody| axis.dot(b.mass_properties().effective_world_inv_inertia * axis);
+                    1.0 / (give(a) + give(b)).max(1e-9)
+                };
                 if feel.soft > 0.0 {
-                    let pair = |axis: Vector| {
-                        let give = |b: &RigidBody| axis.dot(b.mass_properties().effective_world_inv_inertia * axis);
-                        1.0 / (give(a) + give(b)).max(1e-9)
-                    };
-                    let axes = joint_brakes(j, turned, spin, feel.soft, (&own, &rest), &pair);
+                    let axes = joint_brakes(j, turned, spin, (feel.soft, dt), (&own, &rest), &pair);
                     brakes.push(Braked { joint, friction: joint_friction(j.max_friction, 7.0 * s), axes });
                 }
                 let light = if own.mass <= rest.mass { &own } else { &rest };
@@ -464,10 +496,11 @@ impl PhysWorld {
                 let Some(turn) = relaxed_turn(r, j, s, axes, relaxed, limb, turned) else { continue };
                 let Some(way) = turn.try_normalize() else { continue };
                 // Towards its place, less the faster it already goes there; against it when it turns away.
-                let share = ((turn.length() / PULL_FULL).min(1.0) - spin.dot(way) / PULL_SPEED).clamp(-1.0, 1.0);
-                let torque = way * (share * pull * weight);
-                if torque.is_finite() {
-                    turns.push((ha, hb, torque * dt));
+                let short = PULL_SPEED * (turn.length() / PULL_FULL).min(1.0) - spin.dot(way);
+                let most = pull * weight * dt;
+                let push = way * (short * pair(way) * PULL_STEP).clamp(-most, most);
+                if push.is_finite() {
+                    turns.push((ha, hb, push));
                 }
             }
         }
@@ -575,15 +608,15 @@ impl PhysWorld {
 }
 
 /// The brakes of joint `j` this step, per angular axis. `sides`: what hangs on it either way; `pair`: the inertia of its
-/// two bodies alone about an axis.
-fn joint_brakes(j: &RagdollJoint, turned: (Rotation, Rotation), spin: Vector, soft: f32, (own, rest): (&Side, &Side), pair: &dyn Fn(Vector) -> f32) -> [Brake; 3] {
+/// two bodies alone about an axis; `dt`: the step.
+fn joint_brakes(j: &RagdollJoint, turned: (Rotation, Rotation), spin: Vector, (soft, dt): (f32, f32), (own, rest): (&Side, &Side), pair: &dyn Fn(Vector) -> f32) -> [Brake; 3] {
     let mut out = Brake::NONE;
     match j.kind {
         JointKind::Hinge { perp_a, axis_b, perp_b, limits: Some([lo, hi]), .. } => {
             let (a1, axis, b1) = (turned.0 * vec3(perp_a), (turned.1 * vec3(axis_b)).normalize_or_zero(), turned.1 * vec3(perp_b));
             let at = a1.dot(axis.cross(b1)).atan2(a1.dot(b1));
             let rate = spin.dot(axis);
-            out[0] = Brake { axis: JointAxis::AngX, rate: range_brake(at, rate, lo, hi, soft), inertia: between(own.about(axis), rest.about(axis)), speed: rate.abs(), pair: pair(axis) };
+            out[0] = Brake { axis: JointAxis::AngX, lost: range_brake(at, rate, (lo, hi), soft, dt), inertia: between(own.about(axis), rest.about(axis)), speed: rate.abs(), pair: pair(axis) };
         }
         JointKind::Ragdoll { twist_a, plane_a, twist_b, plane_b, cone_max, plane_min, plane_max, twist_min, twist_max } => {
             let (ta, pa) = ((turned.0 * vec3(twist_a)).normalize_or_zero(), turned.0 * vec3(plane_a));
@@ -592,24 +625,24 @@ fn joint_brakes(j: &RagdollJoint, turned: (Rotation, Rotation), spin: Vector, so
             let back = Rotation::from_rotation_arc(ta, tb) * pa;
             let twist = back.dot(tb.cross(pb)).atan2(back.dot(pb));
             let rate = spin.dot(ta);
-            out[0] = Brake { axis: JointAxis::AngX, rate: range_brake(twist, rate, twist_min, twist_max, soft), inertia: between(own.about(ta), rest.about(ta)), speed: rate.abs(), pair: pair(ta) };
+            out[0] = Brake { axis: JointAxis::AngX, lost: range_brake(twist, rate, (twist_min, twist_max), soft, dt), inertia: between(own.about(ta), rest.about(ta)), speed: rate.abs(), pair: pair(ta) };
             // How the limb's axis moves: its angle to the cone's middle, and its lean to the plane axis.
             let way = spin.cross(ta);
             let (c, p) = (ta.dot(tb).clamp(-1.0, 1.0), ta.dot(pb).clamp(-1.0, 1.0));
             let cone_rate = -way.dot(tb) / (1.0 - c * c).sqrt().max(1e-3);
-            let cone = if cone_rate > 0.0 { brake(cone_max - c.acos(), (cone_max * soft).min(SOFT_WIDEST)) } else { 0.0 };
-            let lean = range_brake(p.asin(), way.dot(pb), plane_min, plane_max, soft);
-            let rate = cone.max(lean);
+            let cone = brake(cone_max - c.acos(), cone_rate, (cone_max * soft).min(SOFT_WIDEST), dt);
+            let lean = range_brake(p.asin(), way.dot(pb) / (1.0 - p * p).sqrt().max(1e-3), (plane_min, plane_max), soft, dt);
+            let lost = cone.max(lean);
             let swing = spin - ta * spin.dot(ta);
             if let Some(axis) = swing.try_normalize() {
-                let swung = Brake { axis: JointAxis::AngY, rate, inertia: between(own.about(axis), rest.about(axis)), speed: swing.length(), pair: pair(axis) };
+                let swung = Brake { axis: JointAxis::AngY, lost, inertia: between(own.about(axis), rest.about(axis)), speed: swing.length(), pair: pair(axis) };
                 out[1] = swung;
                 out[2] = Brake { axis: JointAxis::AngZ, ..swung };
             }
         }
         _ => {}
     }
-    if out.iter().all(|b| (b.rate * b.inertia * b.speed * b.pair).is_finite()) {
+    if out.iter().all(|b| (b.lost * b.inertia * b.speed * b.pair).is_finite()) {
         out
     } else {
         Brake::NONE
@@ -641,12 +674,37 @@ mod tests {
 
     #[test]
     fn a_brake_is_nothing_away_from_a_stop_and_only_works_towards_it() {
-        assert_eq!(range_brake(0.0, 5.0, -1.0, 1.0, 0.25), 0.0, "the middle");
-        assert_eq!(range_brake(0.9, -5.0, -1.0, 1.0, 0.25), 0.0, "leaving the stop");
-        assert!(range_brake(0.9, 5.0, -1.0, 1.0, 0.25) > range_brake(0.7, 5.0, -1.0, 1.0, 0.25));
-        assert_eq!(range_brake(1.2, 5.0, -1.0, 1.0, 0.25), BRAKE, "past it");
-        for (lo, hi) in [(1.0, -1.0), (f32::NAN, 1.0), (0.0, f32::NAN)] {
-            assert_eq!(range_brake(0.5, 5.0, lo, hi, 0.25), 0.0, "broken limits {lo} {hi}");
+        let at = |angle: f32, rate: f32| range_brake(angle, rate, (-1.0, 1.0), 0.25, 1.0 / 60.0);
+        assert_eq!(at(0.0, 5.0), 0.0, "the middle");
+        assert_eq!(at(0.9, -5.0), 0.0, "leaving the stop");
+        assert!(at(0.9, 5.0) > at(0.6, 5.0) && at(0.6, 5.0) > 0.0);
+        assert!(at(-0.9, -5.0) > 0.0, "the other stop");
+        assert_eq!(at(1.2, 5.0), 0.0, "past it the limit alone holds");
+        for speed in [0.1, 1.0, 5.0, 50.0, 5000.0] {
+            assert!((0.0..=speed).contains(&at(0.9, speed)), "never more than it has: {speed}");
+        }
+        for limits in [(1.0, -1.0), (f32::NAN, 1.0), (0.0, f32::NAN)] {
+            assert_eq!(range_brake(0.5, 5.0, limits, 0.25, 1.0 / 60.0), 0.0, "broken limits {limits:?}");
+        }
+        assert_eq!(range_brake(f32::NAN, 5.0, (-1.0, 1.0), 0.25, 1.0 / 60.0), 0.0);
+        assert_eq!(range_brake(0.9, f32::NAN, (-1.0, 1.0), 0.25, 1.0 / 60.0), 0.0);
+    }
+
+    /// Reading the brake once a step let a joint through half the soft part before it was felt, at 60 steps a second.
+    #[test]
+    fn a_soft_part_takes_as_much_at_every_frame_rate() {
+        let through = |hz: f32| {
+            let (mut room, mut speed) = (0.6f32, 7.0f32);
+            while room > 0.05 {
+                speed -= brake(room, speed, 0.42, 1.0 / hz);
+                room -= speed / hz;
+            }
+            speed
+        };
+        let fine = through(2000.0);
+        assert!(fine < 3.5, "{fine}");
+        for hz in [143.0, 60.0, 30.0] {
+            assert!((through(hz) - fine).abs() < 1.0, "{hz} Hz: {} against {fine}", through(hz));
         }
     }
 
@@ -676,8 +734,9 @@ mod tests {
     #[test]
     fn a_sides_inertia_is_measured_from_the_axis() {
         let mut s = Side::default();
-        s.add(2.0, Vector::new(0.5, 0.0, 0.0));
-        assert!((s.about(Vector::Z) - 2.0 * (0.25 + LEAST_ARM * LEAST_ARM)).abs() < 1e-5);
+        s.add(2.0, Vector::new(0.5, 0.0, 0.0), &[Vector::ZERO, Vector::ZERO, Vector::Z * 0.1]);
+        assert!((s.about(Vector::Z) - 0.6).abs() < 1e-5, "its arm's and its own");
+        assert!((s.about(Vector::Y) - 0.5).abs() < 1e-5);
         assert!((s.about(Vector::X) - 2.0 * LEAST_ARM * LEAST_ARM).abs() < 1e-5, "along the limb");
     }
 }
