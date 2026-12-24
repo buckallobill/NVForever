@@ -972,6 +972,7 @@ authors = ["Test"]
 license = "MIT"
 description = "Item facts test"
 permissions = ["game.read"]
+function-prefix = "Item_"
 "#,
         )
         .unwrap();
