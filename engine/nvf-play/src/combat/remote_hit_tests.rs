@@ -134,6 +134,25 @@ fn a_hit_with_a_weapon_without_an_object_effect_applies_none() {
     assert_eq!(applied(&a), 0);
 }
 
+/// A guest's blast that kills throws the body as the host's own does, by the host's record
+/// of the explosion, and only with Experimental ragdolls on.
+#[test]
+fn a_guests_blast_throws_whom_it_kills_with_the_setting_on() {
+    let expl = FormId(0x7F1);
+    for (on, dealt, thrown) in [(true, 5000.0, true), (true, 10.0, false), (false, 5000.0, false)] {
+        let mut a = app();
+        a.world_mut().resource_mut::<Combat>().forms.explosions.insert(expl, ExplosionStats { radius: 400.0, ..Default::default() });
+        a.world_mut().resource_mut::<PhysState>().world.set_limp_feel_of_all(on.then(fnv_phys::LimpFeel::natural));
+        let to = ref_pos(a.world().resource::<SimState>(), TARGET).expect("placed");
+        let more = HitMore { blast: Some(expl), hit_pos: Some([to[0] - 100.0, to[1], to[2]]), hit_dir: Some([1.0, 0.0, 0.0]), ..HitMore::default() };
+        let hit = RelayedHit { target: TARGET, dealt, weapon: Some(GUN), location: -1, critical: false, power: false, limb: None, more };
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        let blown = a.world().resource::<HitFeedback>().blown.get(&TARGET.0).copied();
+        assert_eq!(blown, thrown.then(|| blast_throw([1.0, 0.0, 0.0], 100.0, 400.0)), "on {on}, {dealt} dealt");
+    }
+}
+
 #[test]
 fn a_poison_the_hitter_used_goes_on_a_melee_hit_only() {
     let more = HitMore { poison: Some(POISON), ..HitMore::default() };
