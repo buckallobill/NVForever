@@ -4234,8 +4234,14 @@ impl Suspension {
         } else {
             input.speed * self.grade.tan()
         };
-        for _ in 0..steps {
-            let comp = self.compression(road, *z, up);
+        // The rays read the road where the step ends. Climbing, it was lower when the step began:
+        // held there, the springs push against road the bike has not reached, and after a hop on
+        // a steep road it never settles again. So the road comes up under the wheels in the step.
+        // Not on one wheel: a wheelie's feel was tuned on the road held still.
+        let climb = if self.pitch_mode == PitchMode::Grounded { road_vz.max(0.0) } else { 0.0 };
+        for step in 0..steps {
+            let below = climb * (steps - step) as f32 * h;
+            let comp = self.compression(road.map(|r| r.map(|r| r - below)), *z, up);
             // [owner-feel 12-17] Heavier fall with both wheels off the ground, so jumps land
             // instead of floating.
             let mut accel = if comp == [0.0; 2] {
@@ -4254,6 +4260,7 @@ impl Suspension {
             }
             self.vz += accel * h;
             *z += self.vz * h;
+            let floor = floor - (below - climb * h);
             if *z < floor {
                 *z = floor;
                 self.vz = self.vz.max(road_vz);
@@ -9251,6 +9258,29 @@ mod tests {
                 for i in 0..2 {
                     assert!((s.comp[i] - SAG[i]).abs() < 0.01);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bike_settles_back_on_a_steep_climb_after_a_hop() {
+        let slope = 29_f32.to_radians().tan();
+        let (speed, dt) = (1400.0_f32, 1.0 / 60.0);
+        let mut s = Suspension { comp: SAG, ..default() };
+        s.feel.rough_absorption = 0.7;
+        let (mut x, mut z) = (0.0_f32, 0.0_f32);
+        for step in 0..600 {
+            x += speed * dt;
+            let dx = s.half_wheelbase_u() * s.pitch.cos();
+            let road = [Some((x + dx) * slope), Some((x - dx) * slope)];
+            let input = PitchInput { speed, top_speed: 1960.0, ..default() };
+            if step == 200 {
+                z += 60.0;
+            }
+            s.step_with_pitch(&mut z, road, input, 686.0, dt);
+            if step >= 400 {
+                assert!(!s.airborne(), "{step}");
+                assert!((z - x * slope).abs() < 2.0, "{step}: {}", z - x * slope);
             }
         }
     }
