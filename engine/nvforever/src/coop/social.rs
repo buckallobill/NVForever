@@ -349,8 +349,9 @@ impl GameRule for Talk {
 }
 
 /// A guest's party-mode request (`nvf_play::coop_party`): table 0, a message that parses, one
-/// the guest sends (its items and its three requests; the host's answers are never a guest's),
-/// and an opened actor a placed one. The reach, who else is talking and the choice are the host's
+/// the guest sends (its items, its character, what its listeners lend it within
+/// [`lent_in_bounds`], and its requests; the host's answers are never a guest's), and an opened
+/// actor a placed one. The reach, who else is talking and the choice are the host's
 /// game's to check (`fnv_game::coop_party`).
 struct Party;
 
@@ -374,7 +375,8 @@ impl GameRule for Party {
             }
             Some(Msg::Terminal { reference: 0, .. } | Msg::Terminal { menu: 0, .. }) => Verdict::Drop(Reason::Bounds),
             Some(Msg::Terminal { .. }) => Verdict::Accept,
-            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. } | Msg::Refresh { .. }) => Verdict::Accept,
+            Some(Msg::Listeners { lent, .. }) if !lent_in_bounds(&lent) => Verdict::Drop(Reason::Bounds),
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. } | Msg::Listeners { .. }) => Verdict::Accept,
             Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
@@ -492,9 +494,11 @@ impl GameRule for Skip {
     }
 }
 
-/// The most a listener's skills and attributes may stand at [design: skills stop at 100,
-/// with room for what raises them].
-const LENT_MAX: f32 = 255.0;
+/// Whether what listeners lend a speaker is what a game sends: each skill and S.P.E.C.I.A.L.
+/// attribute at most once, a number within `fnv_game::coop_listen::LENT_MAX`.
+fn lent_in_bounds(values: &[(u16, f32)]) -> bool {
+    values.iter().enumerate().all(|(i, &(code, v))| fnv_game::coop_listen::lendable(code, v) && !values[..i].iter().any(|&(c, _)| c == code))
+}
 
 /// Listen to Conversation's messages (`nvf_play::coop_listen`) [design]:
 /// - readable and exactly as the game writes them (a longer list, a longer tag or an extra
@@ -504,8 +508,7 @@ const LENT_MAX: f32 = 255.0;
 ///   only while the sender has told the host it talks, about that actor, with a line or
 ///   choices, not both, and votes by players and for choices the view lists;
 /// - a vote names both its topic and its line, or neither (taken back);
-/// - a join lends each skill and S.P.E.C.I.A.L. attribute at most once, each finite and
-///   within [`LENT_MAX`].
+/// - a join's values are [`lent_in_bounds`].
 struct Listen(Talking);
 
 impl GameRule for Listen {
@@ -527,14 +530,7 @@ impl GameRule for Listen {
             }
         }
         let in_bounds = match &m {
-            ListenMsg::Join { values } => {
-                let mut seen = Vec::new();
-                values.iter().all(|&(code, v)| {
-                    let fresh = !seen.contains(&code);
-                    seen.push(code);
-                    fresh && fnv_game::coop_listen::lent(code) && v.is_finite() && (0.0..=LENT_MAX).contains(&v)
-                })
-            }
+            ListenMsg::Join { values } => lent_in_bounds(values),
             ListenMsg::View(v) => {
                 self.0.actor(from) == Some(v.actor)
                     && (v.line.is_none() || v.choices.is_empty())
@@ -626,6 +622,14 @@ fn restarts_to_tell(restarts: &std::collections::BTreeMap<u8, u8>, new: &[u8], r
         .filter(|g| *g != 0)
         .flat_map(|g| restarts.iter().filter(move |(id, _)| **id != g && (new.contains(id) || reset.contains(&g))).map(move |(&id, &run)| (g, id, run)))
         .collect()
+/// The optional co-op feature an action of game `g` belongs to: it goes only to, and is taken
+/// only from, a game that agreed to it.
+fn feature_of(g: u8) -> Option<u32> {
+    match g {
+        game::CHAT => Some(nvf_coop::net::CHAT_FEATURE),
+        game::LISTEN => Some(nvf_coop::net::LISTEN_FEATURE),
+        _ => None,
+    }
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
@@ -660,15 +664,19 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.radio_sync = radio_sync;
     }
     let chat = on && link.supports_peer(0, nvf_coop::net::CHAT_FEATURE);
-    let mut chat_peers: Vec<u8> = if host && chat {
-        std::iter::once(0)
-            .chain(coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::CHAT_FEATURE)))
-            .collect()
-    } else {
-        Vec::new()
+    let listen = on && link.supports_peer(0, nvf_coop::net::LISTEN_FEATURE);
+    // The host: itself and the guests that agreed to a feature it has.
+    let agreed = |has: bool, feature: u32| -> Vec<u8> {
+        if !host || !has {
+            return Vec::new();
+        }
+        let mut ids: Vec<u8> = std::iter::once(0).chain(coop.peers.keys().copied().filter(|&id| link.supports_peer(id, feature))).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     };
-    chat_peers.sort_unstable();
-    chat_peers.dedup();
+    let chat_peers = agreed(chat, nvf_coop::net::CHAT_FEATURE);
+    let listen_peers = agreed(listen, nvf_coop::net::LISTEN_FEATURE);
     let terminals = on && !host && link.supports_peer(0, nvf_coop::net::TERMINAL_CHOICE_FEATURE);
     if tables.terminals != terminals {
         tables.terminals = terminals;
@@ -685,6 +693,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             });
         }
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
+    }
+    if tables.listen != listen || tables.listen_peers != listen_peers {
+        (tables.listen, tables.listen_peers) = (listen, listen_peers);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
@@ -738,13 +749,22 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
                 coop.social_open.invited(nonce, from, table as u8);
             }
         }
-        if g == game::CHAT && !chat {
+        if (g == game::CHAT && !chat) || (g == game::LISTEN && !listen) {
             continue;
         }
         let Some(item) = (Action { game: g, from, table, blob }).encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
+        // Listen to Conversation's messages go to the guests that agreed to it.
+        if host && g == game::LISTEN {
+            for &guest in tables.listen_peers.iter().filter(|&&p| p != 0) {
+                if !link.send_reliable(Some(guest), item.clone()) {
+                    warn!("co-op actions: player {}'s stream refused an action of game {g} (full)", guest + 1);
+                }
+            }
+            continue;
+        }
         // A party-mode answer is for the one guest it names (its items are its own), and so
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
         let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
@@ -757,18 +777,17 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
-        if a.game == game::CHAT {
-            let sender = if host { id } else { 0 };
-            if !link.supports_peer(sender, nvf_coop::net::CHAT_FEATURE) {
-                continue;
-            }
+        let feature = feature_of(a.game);
+        let sender = if host { id } else { 0 };
+        if feature.is_some_and(|f| !link.supports_peer(sender, f)) {
+            continue;
         }
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
             // A guest's party-mode request and chat parts are the host's alone to take.
             if let Some(item) = a.encode().filter(|_| relays_to_guests(&a)) {
-                for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
+                for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0 && feature.is_none_or(|f| link.supports_peer(g, f))) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
                     }
@@ -1652,6 +1671,26 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_tells_what_its_listeners_lend_within_bounds() {
+        use nvf_play::coop_party::Msg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let skill = fnv_game::actor_values::SPEECH;
+        let tell = |from: u8, table: u32, lent: Vec<(u16, f32)>| check(&acts, from, game::PARTY, table, Msg::Listeners { seq: 1, refresh: true, lent }.encode(), now);
+        assert_eq!(tell(1, 0, vec![(skill, 80.0), (skill + 1, 255.0)]), Verdict::Accept);
+        assert_eq!(tell(1, 0, vec![]), Verdict::Accept, "nobody listens any more");
+        assert_eq!(tell(1, 1, vec![]), Verdict::Drop(Reason::Rule("party: not for the host")));
+        for (lent, why) in [
+            (vec![(skill, 80.0), (skill, 81.0)], "a skill twice"),
+            (vec![(0, 80.0)], "not a skill"),
+            (vec![(skill, -1.0)], "below none"),
+            (vec![(skill, 256.0)], "past the cap"),
+        ] {
+            assert_eq!(tell(2, 0, lent), Verdict::Drop(Reason::Bounds), "{why}");
+        }
+    }
+
+    #[test]
     fn party_menu_messages_check_sender_table_bounds_and_host_only() {
         use fnv_game::coop_party::Refusal;
         use fnv_game::coop_party_menu::MenuReply;
@@ -1726,6 +1765,7 @@ mod tests {
         let secret = || Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap());
         // Host with unnegotiated peer 1: host tables.chat is true, chat_peers has only [0],
         // unsolicited inbound CHAT from peer 1 is dropped and outbound CHAT to peer 1 is skipped.
+        // Listen to Conversation is gated the same way.
         let host_session = nvf_coop::net::Session::host_on(Box::new(NullTransport), secret());
         let mut app = App::new();
         app.insert_resource(Coop::new("Host".into()));
@@ -1733,6 +1773,8 @@ mod tests {
         let bad_blob = split("unsolicited", Kind::Public, NO_ONE, NO_ONE, 1).remove(0);
         let item = Action { game: game::CHAT, from: ANYONE, table: game::EVERYONE, blob: bad_blob.clone() }.encode().unwrap();
         app.world_mut().resource_mut::<Coop>().actions_in.push((1, item));
+        let leave = Action { game: game::LISTEN, from: ANYONE, table: 0, blob: ListenMsg::Leave.encode() }.encode().unwrap();
+        app.world_mut().resource_mut::<Coop>().actions_in.push((1, leave.clone()));
         app.init_resource::<Tables>();
         app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::CHAT, bad_blob));
         app.add_systems(Update, pump);
@@ -1740,7 +1782,9 @@ mod tests {
         let tables = app.world().resource::<Tables>();
         assert!(tables.chat);
         assert_eq!(tables.chat_peers, vec![0]);
-        assert!(tables.actions_in.is_empty(), "unsolicited CHAT from unnegotiated peer 1 dropped");
+        assert!(tables.listen);
+        assert_eq!(tables.listen_peers, vec![0]);
+        assert!(tables.actions_in.is_empty(), "unsolicited CHAT and LISTEN from unnegotiated peer 1 dropped");
 
         // Unnegotiated guest (no Welcome agreement yet): tables.chat is false, CHAT actions skipped.
         let guest_session = nvf_coop::net::Session::join_on(
@@ -1754,11 +1798,14 @@ mod tests {
         let mut g_app = App::new();
         g_app.insert_resource(Coop::new("Guest".into()));
         g_app.world_mut().resource_mut::<Coop>().link = Some(nvf_coop::net::Link::new(guest_session).unwrap());
+        g_app.world_mut().resource_mut::<Coop>().actions_in.push((0, leave));
         g_app.init_resource::<Tables>();
         g_app.add_systems(Update, pump);
         g_app.update();
-        assert!(!g_app.world().resource::<Tables>().chat);
-        assert!(!g_app.world().resource::<Tables>().terminals, "no terminal choices to a host that has not agreed");
-        assert!(g_app.world().resource::<Tables>().chat_peers.is_empty());
+        let tables = g_app.world().resource::<Tables>();
+        assert!(!tables.terminals, "no terminal choices to a host that has not agreed");
+        assert!(!tables.chat && !tables.listen);
+        assert!(tables.chat_peers.is_empty() && tables.listen_peers.is_empty());
+        assert!(tables.actions_in.is_empty());
     }
 }

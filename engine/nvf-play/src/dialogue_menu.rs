@@ -182,8 +182,8 @@ pub struct ChoiceRow {
     pub votes: Vec<Vote>,
 }
 
-/// A listener's vote on a choice: their name and the head they chose for the maps
-/// (`crate::coop_heads`, an icon's path under `textures\`).
+/// A listener's vote on a choice: their name and the head drawn over it, an icon's path under
+/// `textures\` (the plain Vault Boy picture for every voter, `crate::coop_listen`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Vote {
     pub name: String,

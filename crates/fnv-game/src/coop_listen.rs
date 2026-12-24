@@ -26,10 +26,19 @@ use std::collections::BTreeMap;
 const ACTOR_VALUE_OPCODES: [u16; 3] = [0x100E, 0x1115, 0x11EF];
 
 /// Whether an actor value is one the listeners lend: a skill or a S.P.E.C.I.A.L.
-/// attribute [design: skills; attributes too, since the masters' checks
-/// include Intelligence and Strength lines].
+/// attribute [design: both, so a listener helps with either kind of check].
 pub fn lent(code: u16) -> bool {
     crate::actor_values::SKILLS.contains(&code) || crate::actor_values::SPECIALS.contains(&code)
+}
+
+/// The most a lent value may stand at [design: skills stop at 100, with room for what raises
+/// them].
+pub const LENT_MAX: f32 = 255.0;
+
+/// Whether another player's game may lend `v` for actor value `code`: a skill or attribute
+/// ([`lent`]), a number from 0 to [`LENT_MAX`].
+pub fn lendable(code: u16, v: f32) -> bool {
+    lent(code) && (0.0..=LENT_MAX).contains(&v)
 }
 
 /// The boost from every listener's values: for each lent actor value, the highest any
@@ -88,7 +97,7 @@ impl Game<'_> {
     pub fn refresh_listen_choices(&mut self) -> bool {
         // A guest's conversation in Party mode is the host's to build
         // (`crate::coop_party`): it is asked again, and is told the boost beside this
-        // player's own values (`Game::party_my_traits`).
+        // player's own values (`Game::party_my_listeners`).
         if self.party.guest.is_some() {
             return self.party_ask_refresh();
         }
@@ -166,5 +175,9 @@ mod tests {
         let boost = combine([&b]);
         assert!(boost.is_empty());
         assert_eq!(boosted(100.0, HEALTH, &values(&[(HEALTH, 500.0)])), 100.0);
+        assert!(lendable(SPEECH, 0.0) && lendable(SPEECH, LENT_MAX) && lendable(INTELLIGENCE, 9.0));
+        for (code, v) in [(HEALTH, 50.0), (SPEECH, -1.0), (SPEECH, LENT_MAX + 1.0), (SPEECH, f32::NAN), (SPEECH, f32::INFINITY)] {
+            assert!(!lendable(code, v), "{code} at {v}");
+        }
     }
 }

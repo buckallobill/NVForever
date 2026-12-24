@@ -39,8 +39,7 @@
 //!   screen comes. A forgets a listener not heard for [`STALE`] seconds or gone from the
 //!   session, and its skills with it.
 //!
-//! The messages ride the co-op wire's table actions ([`game::LISTEN`]; no protocol
-//! change): [`Msg::Join`], [`Msg::Leave`] and [`Msg::Vote`] to the speaker (table: its id),
+//! The messages ride the co-op wire's table actions ([`game::LISTEN`]): [`Msg::Join`], [`Msg::Leave`] and [`Msg::Vote`] to the speaker (table: its id),
 //! [`Msg::View`] and [`Msg::End`] from it (table: its own id). Every game hears every
 //! action; each takes only its own.
 //!
@@ -50,6 +49,11 @@
 //!   [`Msg::End`] and tells the others it is closed ([`Msg::Open`] every [`OPEN_EVERY`]
 //!   seconds while off, once when it turns on), so their prompt on it stays "Wait for"
 //!   ([`gate`]) [design].
+//! - **Games without it.** Listen to Conversation is an optional co-op feature
+//!   (`nvf_coop::net::LISTEN_FEATURE`): nothing of it goes to or is taken from a game that did
+//!   not agree to it. The host tells the others which players have no listening (a
+//!   [`Msg::Open`] under that player's id, every [`OPEN_EVERY`] seconds), so the prompts on
+//!   them are the ones there were before ([`Listen::has_listening`]) [design].
 //!
 //! Log lines start `co-op listen:`.
 //!
@@ -92,9 +96,8 @@ pub const OPEN_EVERY: f32 = 1.0;
 /// view; the framing is the face's, whatever the eye's distance].
 pub const EYE_FORWARD: f32 = 16.0;
 /// The most choices a view carries (a list longer than this is cut) and the most votes.
-/// [engineering choice: 16 choices of at most 50 bytes each, plus the header and the votes,
-/// come to about 840 bytes, under the wire's 1100 for one action; dialogue lists in the
-/// masters are far shorter]
+/// [design: 16 choices of at most 50 bytes each, plus the header and the votes, come to about
+/// 840 bytes, under the wire's 1100 for one action]
 pub const MOST_CHOICES: usize = 16;
 pub const MOST_VOTES: usize = 8;
 /// The longest tag sent, bytes (a tag such as "[Speech 100/100]" is 16).
@@ -147,7 +150,8 @@ pub enum Msg {
     /// The conversation is over.
     End,
     /// Whether this player's conversations are open to listeners (its row "Listen to
-    /// Conversations").
+    /// Conversations"). From the host under a guest's id: that player's game has no listening
+    /// ([`Listen::has_listening`]).
     Open { open: bool },
 }
 
@@ -345,6 +349,12 @@ pub struct Listen {
     open_sent: Option<(bool, f32)>,
     /// The players whose switch is off, and when that was last heard.
     closed: BTreeMap<u8, f32>,
+    /// The players whose game has no listening, and when the host last said so.
+    without: BTreeMap<u8, f32>,
+    /// The host's game has none: nobody can be listened to.
+    no_link: bool,
+    /// The host: when it last told the others who has none.
+    without_sent: Option<f32>,
 }
 
 impl Listen {
@@ -384,11 +394,58 @@ impl Listen {
         }
     }
 
-    /// Whether this player may listen to `speaker` now: its own switch is on and the
-    /// speaker's was not heard off within [`STALE`] seconds.
+    /// Whether this player may listen to `speaker` now: its own switch is on, the speaker's
+    /// was not heard off within [`STALE`] seconds and its game has listening.
     pub fn may_listen(&self, speaker: u8, now: f32) -> bool {
-        !self.off && !self.closed.get(&speaker).is_some_and(|&at| now - at <= STALE)
+        !self.off && self.has_listening(speaker, now) && !fresh(&self.closed, speaker, now)
     }
+
+    /// Whether `player`'s game has Listen to Conversation, as far as this one knows: the host's
+    /// has it, and the host did not say within [`STALE`] seconds that this player's has not.
+    pub fn has_listening(&self, player: u8, now: f32) -> bool {
+        !self.no_link && !fresh(&self.without, player, now)
+    }
+
+    /// Takes a [`Msg::Open`] from player `from` under player `table`'s id: a player's own
+    /// switch, or the host's word on a guest without listening.
+    fn heard_open(&mut self, from: u8, table: u32, open: bool, now: f32) {
+        let list = if u32::from(from) == table {
+            &mut self.closed
+        } else if from == 0 {
+            &mut self.without
+        } else {
+            return;
+        };
+        let Ok(player) = u8::try_from(table) else { return };
+        if open {
+            list.remove(&player);
+        } else {
+            list.insert(player, now);
+        }
+    }
+
+    /// The link's side of a frame, before the messages: whether the host has listening, and,
+    /// on the host, the players without it, told to the others every [`OPEN_EVERY`] seconds.
+    fn follow_link(&mut self, tables: &mut Tables, now: f32) {
+        self.no_link = !tables.listen;
+        if !tables.host {
+            return;
+        }
+        let without: Vec<u8> = tables.names.keys().copied().filter(|p| Some(*p) != tables.me && !tables.listen_peers.contains(p)).collect();
+        self.without = without.iter().map(|&p| (p, now)).collect();
+        if without.is_empty() || self.without_sent.is_some_and(|at| now - at < OPEN_EVERY) {
+            return;
+        }
+        self.without_sent = Some(now);
+        for p in without {
+            tables.send(u32::from(p), game::LISTEN, Msg::Open { open: false }.encode());
+        }
+    }
+}
+
+/// Whether `player` is in `list` with a word heard within [`STALE`] seconds.
+fn fresh(list: &BTreeMap<u8, f32>, player: u8, now: f32) -> bool {
+    list.get(&player).is_some_and(|&at| now - at <= STALE)
 }
 
 /// Whether a switch that is `open` goes to the others now: on a change, and every
@@ -522,12 +579,16 @@ fn speak(real: Res<Time<Real>>, mut tables: Option<ResMut<Tables>>, mut script: 
         st.votes.clear();
         st.sent = None;
         st.closed.clear();
+        st.without.clear();
+        st.no_link = false;
+        st.without_sent = None;
         st.open_sent = None;
         if let Some(rt) = script.rt.as_mut().filter(|rt| !rt.game.coop_listen_boost.is_empty()) {
             rt.game.coop_listen_boost.clear();
         }
         return;
     };
+    st.follow_link(tables, now);
     let Some(rt) = script.rt.as_mut() else { return };
     let me = tables.me;
     let mut theirs = Vec::new();
@@ -564,14 +625,8 @@ fn speak(real: Res<Time<Real>>, mut tables: Option<ResMut<Tables>>, mut script: 
             },
             // From a speaker this player may listen to: for [`listen`].
             Msg::View(_) | Msg::End => theirs.push((from, table, m)),
-            // Another player's switch.
-            Msg::Open { open } if Some(from) != me => {
-                if open {
-                    st.closed.remove(&from);
-                } else {
-                    st.closed.insert(from, now);
-                }
-            }
+            // Another player's switch, or the host's word on a player without listening.
+            Msg::Open { open } if Some(from) != me => st.heard_open(from, table, open, now),
             _ => {}
         }
     }
@@ -872,8 +927,7 @@ fn row_of(g: &fnv_game::Game, c: &RemoteChoice) -> ChoiceRow {
     ChoiceRow { label, darkened: c.flags & flag::DARKENED != 0, short: c.flags & flag::SHORT != 0, votes: Vec::new() }
 }
 
-/// The head every voter shows: the plain Vault Boy of the game's message icons [design: a
-/// player's own choice of head comes with the map heads, not with this].
+/// The head every voter shows: the plain Vault Boy of the game's message icons [design].
 const VOTE_HEAD: &str = r"interface\icons\message icons\glow_message_vaultboy_neutral.dds";
 
 /// A voter's head and name.
@@ -1147,6 +1201,50 @@ mod tests {
         assert!(st.may_listen(3, 11.0));
         st.off = true;
         assert!(!st.may_listen(3, 11.0), "this player's own switch off");
+    }
+
+    fn tables(me: u8, host: bool, listen: bool, listen_peers: &[u8]) -> Tables {
+        let names = [(0, "Host".to_string()), (1, "One".into()), (2, "Two".into())].into();
+        Tables { on: true, me: Some(me), host, names, listen, listen_peers: listen_peers.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_host_tells_the_others_who_has_no_listening() {
+        // Player 2's game has none.
+        let (mut host, mut t) = (Listen::default(), tables(0, true, true, &[0, 1]));
+        host.follow_link(&mut t, 0.0);
+        assert!(host.has_listening(1, 0.0) && !host.has_listening(2, 0.0) && !host.may_listen(2, 0.0));
+        assert_eq!(t.actions_out, vec![(2, game::LISTEN, Msg::Open { open: false }.encode())]);
+        host.follow_link(&mut t, 0.5);
+        assert_eq!(t.actions_out.len(), 1, "not every frame");
+        host.follow_link(&mut t, OPEN_EVERY);
+        assert_eq!(t.actions_out.len(), 2);
+        // Guest 1 hears it: no listening to player 2, the others as before.
+        let mut one = Listen::default();
+        one.follow_link(&mut tables(1, false, true, &[]), 0.0);
+        assert!(one.may_listen(0, 0.0) && one.may_listen(2, 0.0));
+        one.heard_open(0, 2, false, 1.0);
+        assert!(!one.has_listening(2, 1.5) && !one.may_listen(2, 1.5) && one.may_listen(0, 1.5));
+        assert!(one.has_listening(2, 1.0 + STALE + 0.1), "the player left and another took the place");
+        // The host's own switch is another matter, and a guest speaks for itself only.
+        one.heard_open(0, 0, false, 5.0);
+        assert!(one.has_listening(0, 5.0) && !one.may_listen(0, 5.0));
+        one.heard_open(3, 2, false, 5.0);
+        one.heard_open(0, u32::MAX, false, 5.0);
+        assert!(one.may_listen(2, 5.0));
+        // Player 2 comes back with a game that has it.
+        t.listen_peers.push(2);
+        host.follow_link(&mut t, 2.0);
+        assert!(host.may_listen(2, 2.0));
+    }
+
+    #[test]
+    fn under_a_host_without_listening_nobody_is_listened_to() {
+        let mut st = Listen::default();
+        let mut t = tables(1, false, false, &[]);
+        st.follow_link(&mut t, 0.0);
+        assert!(!st.has_listening(0, 0.0) && !st.may_listen(0, 0.0) && !st.may_listen(2, 0.0));
+        assert!(t.actions_out.is_empty());
     }
 
     fn choice(topic: u32, info: u32, tag: &str) -> RemoteChoice {

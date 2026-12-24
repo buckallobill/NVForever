@@ -911,11 +911,10 @@ fn what_a_guest_tells_of_itself_is_kept_within_the_games_ranges() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 100.0);
     // Speech past 100, a number that is not one, a code that is not told, a perk the data lacks.
-    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])], listen_boost: vec![(SPEECH as u16, 80.0), (36, f32::NAN), (23, 100.0), (32, 900.0)] });
+    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 900.0), (36, f32::NAN), (16, 5000.0), (23, -9999.0), (5, 0.0)], perks: vec![(FormId(0xDEAD), 1)], reps: vec![(FormId(0xDEAD), [5.0, 5.0])] });
     let t = &host.party.traits[&1];
     assert_eq!(t.stats.get(&(SPEECH as u16)), Some(&100.0));
     assert_eq!(t.stats.get(&23), Some(&-1000.0), "karma is kept within its range");
-    assert_eq!(t.listen_boost, [(SPEECH as u16, 80.0)].into_iter().collect(), "only a skill or attribute a player can have is lent");
     assert_eq!(t.stats.get(&5), Some(&1.0), "S.P.E.C.I.A.L. is at least 1");
     assert!(!t.stats.contains_key(&36) && !t.stats.contains_key(&16));
     assert!(t.perks.is_empty() && t.reps.is_empty(), "a perk or reputation the data lacks is left out");
@@ -1703,6 +1702,25 @@ fn check_guest_goodbye_trade(f: &Fixture) {
 // ---- Listen to Conversation in Party mode (#5218) -------------------------------------
 
 #[test]
+fn what_a_guests_listeners_lend_is_kept_within_range_and_only_until_it_tells_of_itself_again() {
+    let f = fixture();
+    let (mut host, _) = host_with_guest(&f, 100.0);
+    let lent = [(SPEECH as u16, 80.0), (36, f32::NAN), (23, 100.0), (32, 900.0)];
+    // No word of the guest's own character yet: nothing to lend to.
+    host.party_set_listeners(1, &lent);
+    assert!(!host.party.traits.contains_key(&1));
+    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 20.0)], ..Default::default() });
+    assert!(host.party.traits[&1].listen_boost.is_empty());
+    host.party_set_listeners(1, &lent);
+    let t = &host.party.traits[&1];
+    assert_eq!(t.listen_boost, [(SPEECH as u16, 80.0)].into_iter().collect(), "only a skill or attribute a player can have is lent");
+    assert_eq!(t.stats.get(&(SPEECH as u16)), Some(&20.0), "the guest's own value stays its own");
+    // A game without the feature never sends the second message.
+    host.party_set_traits(1, &Told { stats: vec![(SPEECH as u16, 20.0)], ..Default::default() });
+    assert!(host.party.traits[&1].listen_boost.is_empty());
+}
+
+#[test]
 fn the_hosts_listeners_lend_to_its_own_talk_and_not_to_a_guests() {
     let f = fixture();
     let (mut host, guest) = host_with_guest(&f, 100.0);
@@ -1738,9 +1756,11 @@ fn a_guest_asks_for_its_choices_again_when_its_listeners_change() {
     assert_eq!(guest.party.out, vec![Request::Refresh]);
     let told = guest.party_my_traits();
     assert!(told.stats.iter().any(|&(c, v)| c == SPEECH as u16 && v < 80.0), "a result script reads the guest's own Speech: {:?}", told.stats);
-    assert_eq!(told.listen_boost, vec![(SPEECH as u16, 80.0)], "the listener's Speech is told apart");
+    let lent = guest.party_my_listeners();
+    assert_eq!(lent, vec![(SPEECH as u16, 80.0)], "the listener's Speech is told apart");
     // The host builds the same line's choices again with it: nothing is said again.
     host.party_set_traits(1, &told);
+    host.party_set_listeners(1, &lent);
     let r = host.party_refresh(1, Some(stand_in), &items(&[]));
     assert!(r.lines.is_empty(), "no line is said again: {:?}", r.lines);
     assert!(choices(&r).contains(&FormId(I_SPEECH)), "the boosted Speech passes in the guest's cell");

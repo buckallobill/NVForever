@@ -748,7 +748,7 @@ fn start(s: &mut Social, with: u8, kind: Kind, nonce: u16, inviter: bool, mates:
 }
 
 /// The social state and combat `target` reads.
-type TargetState<'w> = (ResMut<'w, Social>, Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::extra_games::ExtraGames>>, Option<Res<'w, crate::coop_talk::TalkGuard>>);
+type TargetState<'w> = (ResMut<'w, Social>, Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::extra_games::ExtraGames>>, Option<Res<'w, crate::coop_talk::TalkGuard>>, Option<Res<'w, crate::coop_listen::Listen>>);
 
 /// Whether `t` is the world's targeting of another player's stand-in as a person (Talk or
 /// Interact), which the social layer takes over or drops. Not the Revive a downed player's
@@ -791,7 +791,7 @@ pub(crate) fn target(
     control: Res<crate::control::PlayerControl>,
     mates: Res<SocialMates>,
     mut found: ResMut<crate::activate::Target>,
-    (mut social, combat, script, extra, talk): TargetState,
+    (mut social, combat, script, extra, talk, listen): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
 ) {
@@ -846,8 +846,9 @@ pub(crate) fn target(
         return;
     }
     // A player in a conversation: "Listen to Conversation" in the wheel's place (none of
-    // its games could be answered meanwhile) (`crate::coop_listen`).
-    let talking = talk.as_deref().and_then(|t| t.talk_of(m.id)).is_some();
+    // its games could be answered meanwhile) (`crate::coop_listen`). The wheel as before on a
+    // player whose game has no listening.
+    let talking = talk.as_deref().and_then(|t| t.talk_of(m.id)).is_some() && listen.is_some_and(|l| l.has_listening(m.id, real.elapsed_secs()));
     let action = if talking { crate::activate::outcome::Action::Listen { player: m.id } } else { crate::activate::outcome::Action::Player };
     let t = crate::activate::Targeted { form_id: m.reference, name: m.name.clone(), action, distance: d, source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None };
     if found.0.as_ref() != Some(&t) {

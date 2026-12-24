@@ -2,7 +2,7 @@
 name = "coop-listen-lobby-rows"
 source = "Listen to Conversation's rows on the Lobby menu's Social tab [design, #5218]: each player's own switch \"Listen to Conversations\" (the host's too, not greyed for it) and the host's \"Listeners' skills count in conversations\", kept in coop-lobby.ini (engine/nvf-play/src/coop_listen.rs, lobby_settings.rs; docs/design/coop-listen-conversation.md)"
 areas = ["coop", "menus"]
-paths = ["engine/nvf-play/src/coop_listen.rs", "engine/nvf-play/src/lobby_settings.rs", "engine/nvf-play/src/lobby.rs", "tools/smoke/fixtures/coop-listen-home/"]
+paths = ["crates/fnv-game/src/coop_listen.rs", "engine/nvf-play/src/coop_listen.rs", "engine/nvf-play/src/lobby_settings.rs", "engine/nvf-play/src/lobby.rs", "tools/smoke/fixtures/coop-listen-home/"]
 note = "A hosted co-op session (UDP port 27983, the matchmaking service in the game, no guest): the Lobby menu opened (aid: lobby) on its Social tab (aid: tab=), the host's own listen switch turned off and its skills rule turned off (aid: setting=, as a press on the menu sets a row). Both reach the listening module the next frame. The menu is shot at the end. The run has its own home (tools/smoke/fixtures/coop-listen-home, empty and not kept); a rerun there reads what the last run kept, so delete the folder's contents first."
 env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/coop-listen-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27983", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:lobby,13:tab=social,14:setting=listen=0,15:setting=listen-skills=0,17:shot=lobby_listen.png" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]

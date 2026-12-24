@@ -24,9 +24,9 @@ the host to a guest. Nothing in the host's world changes hands: the listener onl
 conversation runs in the host's world, and the guest's game shows it (`Game::party_reply`
 puts the lines and choices in its `Game::dialogue`). The guest's game is still the one its
 listeners join and the one that sends them the view; the host only builds the list. The
-listeners' skills reach the host beside the guest's own values, told before each request
-(`Told::listen_boost`; the host's lines' checks read them, a result script reads the guest's
-own values), and when a listener comes or goes the
+listeners' skills reach the host in a message of their own, after the guest's own values and
+before each request (`Game::party_set_listeners`; the host's lines' checks read them, a result
+script reads the guest's own values), and when a listener comes or goes the
 guest asks for its list again (`Request::Refresh`, `Game::party_refresh`), which the host
 builds from the same line with the new values, saying nothing and running no script. The
 choices stay on screen and can be picked meanwhile; a refresh the host was too busy for or
@@ -34,10 +34,32 @@ did not answer is asked again. The
 host's own listeners lend to the host's own conversation only: a guest's run on the host
 sets the host's boost and offered line aside (`Game::party_swap`).
 
-**On the wire** the game is the required co-op feature 5218, revision 2 (nvf-coop
-`features/coop-listen.wire`, #7719): a host and a guest join only when both declare it, so
-every player in a session can listen and be listened to, and every host reads a guest's
-`Refresh`.
+**On the wire** the game is the optional co-op feature 5218, revision 3 (nvf-coop
+`features/coop-listen.wire`, #7719; revisions 1 and 2 were test builds of this feature and are
+not used again). A build without it joins, and nothing of it goes to or is taken from such a
+build:
+
+- `LISTEN` messages (§3) are sent, relayed and read only between games that agreed to the
+  feature (`Tables::listen` on each side, `Tables::listen_peers` on the host).
+- The guest's `Stats` message in Party mode is the one it was before. What the listeners lend
+  goes in party message 10, `Listeners`, only to a host with the feature, and the host takes it
+  only from a guest with it:
+
+  | Bytes | Field |
+  |---|---|
+  | 1 | the message's number, 10 |
+  | 4 | the request's sequence |
+  | 1 | 1: this is the request to build the list again; 0: the request follows |
+  | 1 | how many values, at most 40 |
+  | 6 each | actor value (2), its number (4, a finite float) |
+
+  Numbers are little-endian and nothing follows the last value. A `Stats` message says nobody
+  listens, and a `Listeners` message after it says who lends what, so a guest that sends none
+  has no listeners.
+- A player whose game lacks the feature is no listener and is not listened to [design]. The
+  host tells the others of it (`Open { open: false }` under that player's id, every second), so
+  the prompts of §2 stay as in the "Before" column on that player and its NPC. Under a host
+  without the feature that goes for every player.
 
 ## 2. Activation
 
@@ -60,6 +82,7 @@ anyway. No new control: it is the interact control that prompt already uses.
 | `View { actor, through, list, line, choices, votes }` | speaker → listeners | speaker's id | on change, and every 0.5 s |
 | `End` | speaker → listeners | speaker's id | conversation over, or its switch turned off |
 | `Open { open }` | every player → all | own id | its switch: every 1 s while off, once when back on |
+| `Open { open: false }` | host → all | that player's id | a player whose game lacks the feature: every 1 s |
 
 The host's rule on the listeners' skills is a Lobby row (§8): it reaches the guests with
 the host's other rows (`Effect::Lobby`), not as a message of this game.
@@ -79,8 +102,8 @@ speaker's (view, end) is under the sender's own id, and a view only while the se
 the host it talks to that actor, with a line or choices (not both) and votes by real players
 for choices it lists; a vote names both its topic and its line, or neither; a join lends
 each skill and S.P.E.C.I.A.L. value once, finite, 0 to 255; an `Open` is under the sender's
-own id. A guest's `Refresh` (game `PARTY`) is checked with its other party requests
-(`Party`). Tests in the same file.
+own id. A guest's `Listeners` (game `PARTY`, §1) has the same bounds on its values and is
+checked with its other party requests (`Party`). Tests in the same file.
 
 ### Each player's switch
 
@@ -130,8 +153,8 @@ activation is off (`coop_listen::holds_input`).
 ## 6. Votes and heads
 
 `ChoiceRow::votes` (`dialogue_menu.rs`). Each vote is drawn at the right end of its row: the
-voter's map head (`coop_heads`, the one they chose on the Pip-Boy map, sent with the look)
-at 34 units, with the name under it in font 3. Several voters stand side by side, leftward.
+plain Vault Boy head (the same picture for every voter), three quarters of the row high and at
+least 34 units, with the name under it in font 3. Several voters stand side by side, leftward.
 Every screen showing the list shows the heads: the speaker's, and every listener's own
 copy. Only the speaker's choice is made. The listener's cursor is its own and is never sent.
 
@@ -153,8 +176,7 @@ copy. Only the speaker's choice is made. The listener's cursor is its own and is
 ## 8. Open
 
 - The look of the heads (size, where on the row, font 3 for the name) is NVForever's own;
-  the original has nothing like it. Every voter shows the plain Vault Boy head; a player's own
-  head choice comes with the map heads.
+  the original has nothing like it. Every voter shows the same plain Vault Boy head.
 - The NPC's spoken line reaches the listener through the existing remote speech (within
   hearing range). The menu shows the text wherever the listener stands.
 - Script-edited prompts (`TopicInfoSetPrompt`) are read from the listener's own data, so

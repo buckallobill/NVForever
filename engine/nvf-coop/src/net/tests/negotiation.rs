@@ -204,10 +204,10 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
         let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
         let mut guest = guest(&hub, 2);
         if !host_chat {
-            host.offer.without_feature(features::CHAT);
+            host.offer.without(features::CHAT);
         }
         if !guest_chat {
-            guest.offer.without_feature(features::CHAT);
+            guest.offer.without(features::CHAT);
         }
         if rev_mismatch {
             guest.offer.bump_revision(features::CHAT);
@@ -238,6 +238,29 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
     }
 }
 
+/// A build with Listen to Conversation and one without it play together, whichever hosts, and
+/// a lobby with both kinds tells them apart (#5218).
+#[test]
+fn a_game_without_listen_to_conversation_joins_and_goes_without_it() {
+    for host_has in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+        old.offer.without(features::LISTEN);
+        if !host_has {
+            host.offer.without(features::LISTEN);
+        }
+        let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+        run(&mut [&mut host, &mut new, &mut old], &mut Instant::now(), Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        let [new_id, old_id] = [&new, &old].map(|g| g.id().expect("let in"));
+        assert_eq!(host.supports_peer(0, LISTEN_FEATURE), host_has);
+        assert_eq!(host.supports_peer(new_id, LISTEN_FEATURE), host_has);
+        assert_eq!(new.supports_peer(0, LISTEN_FEATURE), host_has);
+        assert!(!host.supports_peer(old_id, LISTEN_FEATURE));
+        assert!(!old.supports_peer(0, LISTEN_FEATURE));
+    }
+}
+
 /// A power attack of the host's NPC reaches the guest that agreed to the lane and not the one
 /// that did not; both hear the pose that counts it. A guest's own swing goes through the host
 /// to the others, and never back to it.
@@ -247,7 +270,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
     let (mut new, mut old, mut other) = (guest(&hub, 2), guest(&hub, 3), guest(&hub, 4));
-    old.offer.without_feature(features::ACTS);
+    old.offer.without(features::ACTS);
     let mut clock = Instant::now();
     let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
     run(&mut [&mut host, &mut new, &mut old, &mut other], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
@@ -296,7 +319,7 @@ fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
     let mut patched = guest(&hub, 2);
     let mut unpatched = guest(&hub, 3);
-    unpatched.offer.without_feature(features::CHAT);
+    unpatched.offer.without(features::CHAT);
     let now = Instant::now();
     patched.tick(now);
     unpatched.tick(now);
@@ -602,11 +625,11 @@ fn friendly_fire_effects_negotiates_required_and_rejects_unpatched_or_legacy_pee
         let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
         let mut guest = guest(&hub, 2);
         if host_missing {
-            host.offer.without_feature(FRIENDLY_FIRE_EFFECTS);
+            host.offer.without(FRIENDLY_FIRE_EFFECTS);
         } else if rev_mismatch {
             guest.offer.bump_revision(FRIENDLY_FIRE_EFFECTS);
         } else {
-            guest.offer.without_feature(FRIENDLY_FIRE_EFFECTS);
+            guest.offer.without(FRIENDLY_FIRE_EFFECTS);
         }
         let now = Instant::now();
         guest.tick(now);
@@ -1054,11 +1077,11 @@ fn quest_log_gaps_negotiates_required_and_rejects_unpatched_or_legacy_peers() {
         let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
         let mut guest = guest(&hub, 2);
         if host_missing {
-            host.offer.without_feature(QUEST_LOG_GAPS);
+            host.offer.without(QUEST_LOG_GAPS);
         } else if rev_mismatch {
             guest.offer.bump_revision(QUEST_LOG_GAPS);
         } else {
-            guest.offer.without_feature(QUEST_LOG_GAPS);
+            guest.offer.without(QUEST_LOG_GAPS);
         }
         let now = Instant::now();
         guest.tick(now);
@@ -1122,11 +1145,11 @@ fn party_guest_menu_negotiates_required_and_rejects_unpatched_or_legacy_peers() 
         let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
         let mut guest_bad = guest(&hub, 2);
         if host_missing {
-            host.offer.without_feature(features::PARTY_GUEST_MENU);
+            host.offer.without(features::PARTY_GUEST_MENU);
         } else if rev_mismatch {
             guest_bad.offer.bump_revision(features::PARTY_GUEST_MENU);
         } else {
-            guest_bad.offer.without_feature(features::PARTY_GUEST_MENU);
+            guest_bad.offer.without(features::PARTY_GUEST_MENU);
         }
         let now = Instant::now();
         guest_bad.tick(now);

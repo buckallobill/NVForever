@@ -286,8 +286,6 @@ pub struct Traits {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Told {
     pub stats: Vec<(u16, f32)>,
-    /// The highest value of each skill and attribute among the guest's listeners.
-    pub listen_boost: Vec<(u16, f32)>,
     pub perks: Vec<(FormId, u8)>,
     /// Reputation, infamy, fame.
     pub reps: Vec<(FormId, [f32; 2])>,
@@ -937,7 +935,8 @@ impl Game<'_> {
     /// (S.P.E.C.I.A.L. 1-10, skills 0-100, karma within iKarmaMin and iKarmaMax, else -1000 to
     /// 1000) for the codes of
     /// [`trait_codes`], and perks the game's data knows, at a rank it allows. Anything else is
-    /// left out.
+    /// left out. Nobody listens to the guest until it says so after this
+    /// ([`Game::party_set_listeners`]).
     pub fn party_set_traits(&mut self, guest: u8, told: &Told) {
         let (stats, perks) = (&told.stats, &told.perks);
         use crate::actor_values::{KARMA, SKILLS, SPECIALS};
@@ -961,11 +960,6 @@ impl Game<'_> {
             };
             t.stats.insert(code, v);
         }
-        for &(code, v) in &told.listen_boost {
-            if crate::coop_listen::lent(code) && (0.0..=255.0).contains(&v) {
-                t.listen_boost.insert(code, f64::from(v));
-            }
-        }
         for &(perk, rank) in perks.iter().take(PERKS_MAX) {
             if let Some(def) = self.data.perks.get(&perk) {
                 if (1..=def.ranks.max(1)).contains(&rank) {
@@ -984,15 +978,20 @@ impl Game<'_> {
         self.party.traits.insert(guest, t);
     }
 
+    /// Take what guest `guest` says its listeners lend it (`crate::coop_listen`), beside its own
+    /// character ([`Game::party_set_traits`], told just before; nothing without it): each a skill
+    /// or attribute within [`crate::coop_listen::LENT_MAX`]. Anything else is left out.
+    pub fn party_set_listeners(&mut self, guest: u8, lent: &[(u16, f32)]) {
+        let Some(t) = self.party.traits.get_mut(&guest) else { return };
+        t.listen_boost = lent.iter().filter(|&&(code, v)| crate::coop_listen::lendable(code, v)).map(|&(code, v)| (code, f64::from(v))).collect();
+    }
+
     /// A guest: what this game's player is, for [`Game::party_set_traits`] on the host.
     pub fn party_my_traits(&mut self) -> Told {
         let stats = trait_codes()
             .into_iter()
             .filter_map(|c| crate::functions::actor::actor_value(self, FormId::PLAYER_REF, c).ok().map(|v| (c, v as f32)))
             .collect();
-        // While players listen in, their higher skills and S.P.E.C.I.A.L. are told apart from
-        // this player's own: the host builds this game's choices (`crate::coop_listen`).
-        let listen_boost = self.coop_listen_boost.iter().map(|(&c, &v)| (c, v as f32)).collect();
         let perks = self.player.perks.iter().take(PERKS_MAX).map(|(p, r)| (*p, *r)).collect();
         let held: Vec<FormId> = self.player.reputation.keys().chain(self.player.reputation_hidden.keys()).copied().collect::<std::collections::BTreeSet<_>>().into_iter().take(REPS_MAX).collect();
         let reps = held
@@ -1002,7 +1001,14 @@ impl Game<'_> {
                 (r, [i as f32, f as f32])
             })
             .collect();
-        Told { stats, listen_boost, perks, reps }
+        Told { stats, perks, reps }
+    }
+
+    /// A guest: what the players listening to it lend it, for [`Game::party_set_listeners`] on
+    /// the host, which builds this game's choices. Told apart from this player's own values;
+    /// empty with nobody listening.
+    pub fn party_my_listeners(&self) -> Vec<(u16, f32)> {
+        self.coop_listen_boost.iter().map(|(&c, &v)| (c, v as f32)).collect()
     }
 
     /// Where guest `guest` is: the pose the host heard of it (`party.spots`), else where its actor

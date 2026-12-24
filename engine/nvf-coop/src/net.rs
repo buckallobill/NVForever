@@ -138,6 +138,8 @@ pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
 /// Negotiated: a guest tells the host which terminal item it chose
 /// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
+/// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
+pub const LISTEN_FEATURE: u32 = features::LISTEN;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
