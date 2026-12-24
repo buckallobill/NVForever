@@ -446,6 +446,63 @@ impl GameRule for Skip {
     }
 }
 
+/// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
+/// only to the host (table 0): Enter, Leave, DriveInput, a door or a cut-short door animation
+/// of their own; the vehicles' poses and parts are host-only, and the reserved RiderWeight is
+/// refused until a host uses it.
+struct VehicleSeats;
+
+impl GameRule for VehicleSeats {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_vehicle_seats::Msg as V;
+        if table != 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match V::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
+            Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
+                | V::CancelMotion { .. } | V::Throw { .. }) => Verdict::Accept,
+            Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
+                | V::Parts { .. } | V::RiderWeight { .. }) => Verdict::Drop(Reason::HostOnly),
+        }
+    }
+}
+
+/// A guest's request about the host's shared vehicles (`nvf_play::coop_vehicles`): only to
+/// the host (table 0), and only a guest's kinds (trunk open, close, take, store,
+/// acknowledgement, repair); the vehicles, dents, trunk contents and grants are the host's.
+struct VehicleShare;
+
+impl GameRule for VehicleShare {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        if table != 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match nvf_play::coop_vehicles::Msg::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("vehicle share: unreadable")),
+            Some(m) if m.from_host() => Verdict::Drop(Reason::HostOnly),
+            Some(_) => Verdict::Accept,
+        }
+    }
+}
+
+/// A guest's wipe of one of the host's objects, or its question for an object's state
+/// (`nvf_play::coop_surfaces`): only to the host (table 0).
+struct Surfaces;
+
+impl GameRule for Surfaces {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        if table != 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match nvf_play::surface::share::Msg::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("surfaces: unreadable")),
+            Some(m) if m.from_host() => Verdict::Drop(Reason::HostOnly),
+            Some(_) => Verdict::Accept,
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -492,6 +549,13 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: a message is one part, or up to 45 for the longest; the host's game keeps the
     // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
+    // [design: guest enter/leave requests plus continuous driving controls at ~20-30 Hz.]
+    a.register(game::VEHICLE_SEATS, Rate { burst: 48.0, per_sec: 36.0 }, Box::new(VehicleSeats));
+    // [design: a trunk move is one request per item kind moved and its acknowledgement; a
+    // "take all" or "store all" of a full trunk is a burst of up to a hundred or more.]
+    a.register(game::VEHICLES, Rate { burst: 320.0, per_sec: 80.0 }, Box::new(VehicleShare));
+    // [design: a guest sends at most two wipes and a question each 0.2 s.]
+    a.register(game::SURFACES, Rate { burst: 40.0, per_sec: 20.0 }, Box::new(Surfaces));
     a
 }
 
@@ -557,7 +621,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         };
         // A party-mode answer is for the one guest it names (its items are its own), and so
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        // So is the host's answer about a shared vehicle's trunk (`nvf_play::coop_vehicles`);
+        // its table [`game::EVERYONE`] goes to all.
+        let to = (host && (g == game::PARTY || g == game::CHAT || g == game::VEHICLES || g == game::SURFACES)).then(|| u8::try_from(table).ok()).flatten();
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -576,8 +642,11 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            // A guest's party-mode request and chat parts are the host's alone to take.
-            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY && a.game != game::CHAT) {
+            // A guest's party-mode request, chat parts, vehicle seat and shared-vehicle requests are the host's alone to take.
+            if let Some(item) = a
+                .encode()
+                .filter(|_| a.game != game::PARTY && a.game != game::CHAT && a.game != game::VEHICLE_SEATS && a.game != game::VEHICLES && a.game != game::SURFACES)
+            {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
@@ -622,6 +691,19 @@ mod tests {
         assert_eq!(check(&acts, 2, game::SKIP, game::EVERYONE, offer, now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
         assert_eq!(check(&acts, 2, game::SKIP, 0, SkipMsg::Skip { scene: 3, film: true }.encode(), now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
         assert_eq!(check(&acts, 2, game::SKIP, 0, vec![2, 1], now), Verdict::Drop(Reason::Rule("skip: unreadable")));
+    }
+
+    #[test]
+    fn a_guest_asks_only_the_host_about_surfaces() {
+        use nvf_play::surface::share::Msg as S;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let wipe = |amount| S::Wipe { net: 1, spot: None, layers: vec!["dust".into()], amount }.encode();
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, S::Want { net: 1 }.encode(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, wipe(0.5), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, wipe(f32::NAN), now), Verdict::Drop(Reason::Rule("surfaces: unreadable")));
+        assert_eq!(check(&acts, 1, game::SURFACES, 2, wipe(0.5), now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::SURFACES, 0, S::Gone { net: 1 }.encode(), now), Verdict::Drop(Reason::HostOnly));
     }
 
     const NO_SUCH: Verdict = Verdict::Drop(Reason::Rule("social: no such duel or trade"));
@@ -1260,7 +1342,7 @@ mod tests {
         let state = |id, phase| {
             let mut state = PlayerState::at(Place::Exterior(0xDA726), [0.0; 3], 0.0);
             state.emote = EmoteState { id, phase, ..EmoteState::default() };
-            nvf_coop::net::Msg::State { id: 1, seq: 1, state }
+            nvf_coop::net::Msg::State { id: 1, seq: 1, state: Box::new(state) }
         };
         let ctx = Ctx { from_id: Some(1), kind: nvf_coop::guard::Kind::State, now: Instant::now(), last: None, forms: None };
         let n = nvf_play::emotes::CATALOG.len() as u8;
@@ -1372,5 +1454,92 @@ mod tests {
         g_app.update();
         assert!(!g_app.world().resource::<Tables>().chat);
         assert!(g_app.world().resource::<Tables>().chat_peers.is_empty());
+    }
+
+    #[test]
+    fn vehicle_seats_rule_accepts_guest_input_and_rejects_host_only_poses() {
+        use nvf_play::coop_vehicle_seats::Msg as SeatMsg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let enter = SeatMsg::Enter {
+            vehicle_id: 0x1234_5678,
+            pos: [100.0, -200.0, 50.0],
+        }
+        .encode();
+        let leave = SeatMsg::Leave {
+            vehicle_id: 0x1234_5678,
+        }
+        .encode();
+        let throw = SeatMsg::Throw {
+            vehicle_id: 0x1234_5678,
+            peer: 1,
+            actor: 0x14,
+            velocity: [-170.0, 1800.0, 80.0],
+            spin: [0.0; 3],
+            out: [0.0; 2],
+        }
+        .encode();
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, throw, now), Verdict::Accept);
+        let drive = SeatMsg::DriveInput {
+            vehicle_id: 0x1234_5678,
+            throttle: 0.75,
+            steer: -0.25,
+            brake: 0.0,
+            handbrake: false,
+        }
+        .encode();
+        let pose = SeatMsg::VehiclePose {
+            vehicle_id: 0x1234_5678,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 45.0,
+            stamp_ms: 0, velocity: [0.0; 3], contact: None,
+        }
+        .encode();
+
+        let attachment = SeatMsg::Attachment {
+            space: 0,
+            actor: 20, peer: Some(0), pos: [0.; 3], rot: [0., 0., 0., 1.],
+            sit: false, active: true,
+        };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, attachment.encode(), now),
+            Verdict::Drop(Reason::HostOnly),
+        );
+        let launch = SeatMsg::Launch {
+            peer: 2,
+            motion: nvf_play::coop_vehicle_seats::Launch { ragdoll: Some(true), ..Default::default() },
+        };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, launch.encode(), now),
+            Verdict::Drop(Reason::HostOnly),
+        );
+        let parts = SeatMsg::Parts { vehicle_id: 0x1234_5678, stamp_ms: 0, parts: Default::default() };
+        let weight = SeatMsg::RiderWeight { vehicle_id: 0x1234_5678, shift: 40 };
+        for refused in [parts, weight] {
+            assert_eq!(
+                check_forms(&acts, 1, game::VEHICLE_SEATS, 0, refused.encode(), now),
+                Verdict::Drop(Reason::HostOnly),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, enter.clone(), now), Verdict::Accept);
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive, now + Duration::from_secs(1)), Verdict::Accept);
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave, now + Duration::from_secs(2)), Verdict::Accept);
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 99, enter, now + Duration::from_secs(3)),
+            Verdict::Drop(Reason::Bounds),
+            "guest vehicle seat messages must target table 0 (the host)"
+        );
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, pose, now + Duration::from_secs(4)),
+            Verdict::Drop(Reason::HostOnly),
+            "guests must not forge host-authoritative vehicle poses"
+        );
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, vec![0xFF], now + Duration::from_secs(5)),
+            Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
+            "malformed seat wire blob is rejected"
+        );
     }
 }

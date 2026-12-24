@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_PAINTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -636,8 +636,10 @@ fn bounded(ok: bool) -> Result<Option<LastState>, Reason> {
     }
 }
 
-/// All [`PlayerState::more`] bits defined by this protocol revision.
-const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING | more_flag::BLOCKING;
+/// All [`PlayerState::more`] bits defined by this protocol revision: every one, so no `more` is
+/// out of bounds; a bit added later needs a check here again.
+#[cfg(test)]
+const KNOWN_MORE: u8 = crate::net::more_flag::SWIMMING | crate::net::more_flag::COMBAT | crate::net::more_flag::NO_TRAVEL | crate::net::more_flag::IN_MENU | crate::net::more_flag::MELTDOWN | crate::net::more_flag::LOADING | crate::net::more_flag::BLOCKING | crate::net::more_flag::RIDING;
 
 /// Finite, within the world, the angles wrapped, the worn list within its bound.
 fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
@@ -649,7 +651,7 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         return Err(Reason::Bounds);
     }
     // The small enumerations and bit sets stay within what the protocol defines.
-    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !KNOWN_MORE != 0 {
+    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) {
         return Err(Reason::Bounds);
     }
     if s.has(flag::LIGHT) {
@@ -666,6 +668,30 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
     } else {
         // Not sent while the light is off: whatever a sender put there reads as the default.
         s.light = LightLook::default();
+    }
+    if s.vehicle_lights_len as usize > MAX_VEHICLE_LIGHTS {
+        return Err(Reason::Bounds);
+    }
+    for vl in s.vehicle_lights() {
+        if vl.vehicle_id == 0 || vl.mask & !vehicle_light_mask::KNOWN != 0 {
+            return Err(Reason::Bounds);
+        }
+    }
+    if s.vehicle_seats_len as usize > MAX_VEHICLE_SEATS {
+        return Err(Reason::Bounds);
+    }
+    for vs in s.vehicle_seats() {
+        if !vs.is_valid() {
+            return Err(Reason::Bounds);
+        }
+    }
+    if s.vehicle_paints_len as usize > MAX_VEHICLE_PAINTS {
+        return Err(Reason::Bounds);
+    }
+    for vp in s.vehicle_paints() {
+        if !vp.is_valid() {
+            return Err(Reason::Bounds);
+        }
     }
     s.yaw = s.yaw.rem_euclid(TAU);
     // rem_euclid can round up to TAU itself.
@@ -707,6 +733,7 @@ fn frame_fits(frame: &Frame) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::more_flag;
     use crate::net::EmoteState;
 
     fn addr(n: u8) -> SocketAddr {
@@ -718,7 +745,7 @@ mod tests {
     }
 
     fn state(s: PlayerState) -> Msg {
-        Msg::State { id: 1, seq: 1, state: s }
+        Msg::State { id: 1, seq: 1, state: Box::new(s) }
     }
 
     /// Guest 1's message, from its address.
@@ -867,6 +894,72 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_light_bounds_accept_valid_and_reject_invalid() {
+        use crate::net::VehicleLightSync;
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_lights(&[VehicleLightSync {
+            vehicle_id: 42,
+            mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
+        }]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        let mut bad_mask = at(0.0, 0.0);
+        bad_mask.vehicle_lights[0] = VehicleLightSync { vehicle_id: 42, mask: 0x80 };
+        bad_mask.vehicle_lights_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_mask), now), refused(Reason::Bounds));
+
+        let mut bad_id = at(0.0, 0.0);
+        bad_id.vehicle_lights[0] = VehicleLightSync { vehicle_id: 0, mask: vehicle_light_mask::TAIL };
+        bad_id.vehicle_lights_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_id), now), refused(Reason::Bounds));
+    }
+
+    #[test]
+    fn vehicle_seat_bounds_accept_valid_and_reject_invalid() {
+        use crate::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEAT_INDEX};
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_seats(&[
+            VehicleSeatSync {
+                vehicle_id: 99,
+                seat_index: 0,
+                occupant_kind: vehicle_occupant_kind::PLAYER,
+                occupant_id: 1,
+            },
+            VehicleSeatSync {
+                vehicle_id: 99,
+                seat_index: 1,
+                occupant_kind: vehicle_occupant_kind::NPC,
+                occupant_id: 0x0010_C1DB,
+            },
+        ]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        let mut bad_seat = at(0.0, 0.0);
+        bad_seat.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 99,
+            seat_index: MAX_VEHICLE_SEAT_INDEX + 1,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 1,
+        };
+        bad_seat.vehicle_seats_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_seat), now), refused(Reason::Bounds));
+
+        let mut bad_npc = at(0.0, 0.0);
+        bad_npc.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 99,
+            seat_index: 1,
+            occupant_kind: vehicle_occupant_kind::NPC,
+            occupant_id: 0,
+        };
+        bad_npc.vehicle_seats_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_npc), now), refused(Reason::Bounds));
+    }
+
+    #[test]
     fn a_state_outside_the_world_is_dropped() {
         let now = Instant::now();
         let mut g = Guard::default();
@@ -887,32 +980,23 @@ mod tests {
             PlayerState { emote: EmoteState { phase: emote::ONCE + 1, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: -1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: EMOTE_T_MAX + 1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
-            PlayerState { more: 0x80, ..at(0.0, 0.0) },
         ];
         for s in bad {
             assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "{s:?}");
         }
-        // Reject every unassigned `more` bit dynamically (stays parallel-safe when LOADING 0x20 lands
-        // alongside BLOCKING 0x40, while 0x80 remains unassigned).
-        assert_ne!(KNOWN_MORE & more_flag::BLOCKING, 0);
-        assert_ne!(KNOWN_MORE & more_flag::LOADING, 0);
-        assert_eq!(KNOWN_MORE & 0x80, 0);
-        for bit in (0u8..8).map(|i| 1u8 << i).filter(|&b| b & KNOWN_MORE == 0) {
-            let s = PlayerState { more: bit, ..at(0.0, 0.0) };
-            assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "unknown more bit {bit:#04x}");
-        }
+        assert_eq!(KNOWN_MORE, 0xFF, "every more bit is assigned");
         let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: KNOWN_MORE, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
     }
 
     #[test]
-    fn loading_more_flag_is_accepted_and_unknown_high_bit_is_dropped() {
+    fn loading_and_riding_more_flags_are_accepted() {
         let now = Instant::now();
         let mut g = Guard::default();
         let all_known = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING;
         assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::LOADING, ..at(0.0, 0.0) }), now), Verdict::Accept);
         assert_eq!(check(&mut g, &mut state(PlayerState { more: all_known, ..at(0.0, 0.0) }), now), Verdict::Accept);
-        assert_eq!(check(&mut g, &mut state(PlayerState { more: 0x80, ..at(0.0, 0.0) }), now), refused(Reason::Bounds));
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::RIDING, ..at(0.0, 0.0) }), now), Verdict::Accept);
     }
 
     #[test]
@@ -981,12 +1065,12 @@ mod tests {
     }
 
     #[test]
-    fn a_states_meltdown_bit_is_known_and_unknown_more_bits_are_not() {
+    fn a_states_meltdown_and_riding_bits_are_known() {
         let mut s = PlayerState::at(Place::Exterior(0xA001), [0.0, 0.0, 100.0], 0.5);
         s.more = more_flag::MELTDOWN | more_flag::SWIMMING;
         assert!(state_bounds(&mut s).is_ok());
-        s.more = 0x80;
-        assert_eq!(state_bounds(&mut s), Err(Reason::Bounds));
+        s.more = more_flag::RIDING;
+        assert!(state_bounds(&mut s).is_ok(), "the riding bit is known");
     }
 
     /// A revive's answer is one this build knows (#7747).
@@ -1227,5 +1311,47 @@ mod tests {
             }
         }
         assert!(limited, "item-use rate bucket must bound floods");
+    }
+
+    #[test]
+    fn guard_validates_vehicle_paints_bounds() {
+        use crate::net::{VehiclePaintSync, MAX_VEHICLE_PAINTS};
+        let mut g = Guard::default();
+        let now = Instant::now();
+
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_paints(&[VehiclePaintSync {
+            vehicle_id: 42,
+            rgb: [164, 53, 47],
+            stage: 3,
+        }]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        // Zero vehicle_id rejected.
+        let mut bad_id = at(0.0, 0.0);
+        bad_id.vehicle_paints[0] = VehiclePaintSync {
+            vehicle_id: 0,
+            rgb: [10, 20, 30],
+            stage: 1,
+        };
+        bad_id.vehicle_paints_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_id), now), refused(Reason::Bounds));
+
+        // Out-of-range wear stage (0 or 5) rejected.
+        for bad_stage in [0u8, 5u8] {
+            let mut bad = at(0.0, 0.0);
+            bad.vehicle_paints[0] = VehiclePaintSync {
+                vehicle_id: 42,
+                rgb: [10, 20, 30],
+                stage: bad_stage,
+            };
+            bad.vehicle_paints_len = 1;
+            assert_eq!(check(&mut g, &mut state(bad), now), refused(Reason::Bounds));
+        }
+
+        // Oversized length rejected.
+        let mut bad_len = at(0.0, 0.0);
+        bad_len.vehicle_paints_len = (MAX_VEHICLE_PAINTS as u8) + 1;
+        assert_eq!(check(&mut g, &mut state(bad_len), now), refused(Reason::Bounds));
     }
 }

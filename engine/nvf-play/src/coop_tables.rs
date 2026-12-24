@@ -61,6 +61,17 @@ pub mod game {
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
+    /// Co-op vehicle seat enter/leave requests, guest driver controls, and host-authoritative
+    /// vehicle pose updates (`crate::coop_vehicle_seats`; table 0 to the host, [`EVERYONE`]
+    /// from the host).
+    pub const VEHICLE_SEATS: u8 = 62;
+    /// The host's code-mod vehicles and their shared trunks (`crate::coop_vehicles`): the
+    /// host's vehicles, dents, trunk contents and answers (table [`EVERYONE`] or the guest's
+    /// id), a guest's trunk and repair requests (table 0, never relayed to other guests).
+    pub const VEHICLES: u8 = 63;
+    /// How the host's code-mod objects look (`crate::coop_surfaces`): each guest's own copy
+    /// from the host, a guest's wipe or question to it (table 0, never relayed).
+    pub const SURFACES: u8 = 65;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 
@@ -88,6 +99,8 @@ pub struct Tables {
     pub names: HashMap<u8, String>,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
+    /// One-shot velocities awaiting a replicated lying pose (actor -> velocity, seconds left).
+    pub replica_shoves: HashMap<u32, ([f32; 3], f32)>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link

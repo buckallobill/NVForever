@@ -15,6 +15,8 @@ pub(super) const CHAT: u32 = 8124;
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// The claimed pose block on `Msg::State` (a rider's bones), and the riding bit with it.
+pub(super) const RIDER_POSE: u32 = 8201;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -50,6 +52,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        RIDER_POSE => Some("Riding Poses"),
         _ => None,
     }
 }
@@ -70,7 +73,7 @@ pub struct Offer {
 
 impl Default for Offer {
     fn default() -> Self {
-        Self { cores: 1, features: LOCAL.to_vec() }
+        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| f.id != RIDER_POSE).collect() }
     }
 }
 
@@ -81,6 +84,10 @@ pub enum Mismatch {
 }
 
 impl Offer {
+    pub(super) fn enable_pose(&mut self) {
+        self.features = LOCAL.to_vec();
+    }
+
     pub(super) fn select(&self, guest: &Self) -> Result<Self, Mismatch> {
         if !self.cores.is_power_of_two() || self.cores & guest.cores == 0 {
             return Err(Mismatch::Core);
