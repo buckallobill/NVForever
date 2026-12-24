@@ -184,4 +184,4 @@ copy. Only the speaker's choice is made. The listener's cursor is its own and is
 - Setting: the Lobby menu's Social tab, "Listeners' skills count in conversations"
   (`listen-skills`, on by default, kept in `coop-lobby.ini`). It is the host's rule for the
   whole lobby: it reaches the guests with the host's other rows, and a guest's menu shows it
-  read-only ("Set by the host.").
+  read-only ("Set by the host."). With it off the host counts no values a guest sends.

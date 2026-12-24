@@ -516,6 +516,8 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// The host: its rule that listeners' skills count (`crate::coop_listen::SKILLS_ROW`) is off.
+    skills_off: bool,
     /// The host: the guests' terminal choices to run, once it is not loading ([`host_terminals`]).
     terminals: Vec<TerminalAsk>,
 }
@@ -587,6 +589,7 @@ fn talks(
     let party = party_on(lobby.as_deref());
     with_world(rt, sim, |rt| {
         if tables.host {
+            held.skills_off = lobby.as_deref().is_some_and(|l| !l.on(crate::coop_listen::SKILLS_ROW));
             host_talks(&mut rt.game, tables, party, &mut held);
             // Kept while the host loads.
             if !rt.game.loading {
@@ -627,12 +630,13 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         let reply = |seq: u32, reply: Reply| Msg::Reply { seq, reply }.encode();
         let menu_reply = |seq: u32, reply: MenuReply| Msg::MenuReply { seq, reply }.encode();
         // What its listeners lend a guest, before its request; from a game that agreed to
-        // Listen to Conversation only.
+        // Listen to Conversation only. With the host's rule off they count for nothing,
+        // whatever the guest sends.
         if let Msg::Listeners { lent, .. } = &msg {
             if !tables.listen_peers.contains(&from) {
                 continue;
             }
-            g.party_set_listeners(from, lent);
+            g.party_set_listeners(from, if held.skills_off { &[] } else { lent });
         }
         match msg {
             Msg::Items { seq, last, entries } => {
@@ -1561,6 +1565,23 @@ mod tests {
         let asked = deliver_messages(&mut guest, 1, &mut host);
         assert!(matches!(&asked[..], [Msg::Stats { .. }, Msg::Listeners { refresh: false, .. }, Msg::Items { .. }, Msg::Pick { .. }]), "{asked:?}");
         assert_eq!(lent_at_host(&mut host), [(SPEECH, 80.0)]);
+    }
+
+    #[test]
+    fn a_host_whose_rule_is_off_takes_no_listeners_values() {
+        let (mut host, mut guest) = (player_app(true), player_app(false));
+        set_listening(&mut host, true, &[0, 1]);
+        set_listening(&mut guest, true, &[]);
+        assert!(host.world_mut().resource_mut::<LobbySettings>().set_own(crate::coop_listen::SKILLS_ROW, "0"));
+        open_talk(&mut guest, &mut host);
+        // This guest's game sends them all the same.
+        assert!(listened_to(&mut guest));
+        guest.update();
+        let asked = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(asked.last(), Some(Msg::Listeners { refresh: true, lent, .. }) if !lent.is_empty()), "{asked:?}");
+        assert!(lent_at_host(&mut host).is_empty());
+        let answer = deliver_messages(&mut host, 0, &mut guest);
+        assert!(matches!(&answer[..], [Msg::Reply { reply: Reply { then: Then::Choices { .. }, .. }, .. }]), "answered as ever: {answer:?}");
     }
 
     #[test]
