@@ -49,6 +49,9 @@ use rest::{ModelRoot, RestFromMesh, Vertices};
 
 /// How far from the asked point a surface may be: 10 cm in game units.
 const REACH: f32 = 7.0;
+/// How far a hit on a simple collision shape may lie from the skin it stands for: 2 m in game
+/// units. A box round a body with legs and a neck stands well off most of it.
+const BEHIND: f32 = 140.0;
 /// A mark stands this far off its surface: 1.5 mm in game units.
 const LIFT: f32 = 0.105;
 /// Marks are not drawn past this: 25 m in game units, where a bullet hole is two pixels. A larger
@@ -487,7 +490,11 @@ fn sync(
     }
     for request in bridge.take_space_requests() {
         let state = bridge.state(request.token);
-        bridge.answer_space(request.id, models.find(request.token).and_then(|(root, _)| place(&request, root, state.as_deref(), &models, &stores)));
+        let hit = match models.find(request.token) {
+            Some((root, _)) => place(&request, root, state.as_deref(), &models, &stores),
+            None => Err("its model is not there".to_owned()),
+        };
+        bridge.answer_space(request.id, hit);
     }
     let touched = if draw.objects.is_empty() { HashSet::new() } else { stores.touched() };
     draw.pictures.advance(&mut stores.images, &cache.limits, now);
@@ -828,8 +835,10 @@ fn root_scale(root: Entity, stores: &Stores) -> f32 {
     stores.transforms.get(root).map_or(1.0, |t| t.scale.x.abs()).max(1e-6)
 }
 
-/// Where a point in the world lies on the model at rest.
-fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, models: &Models, stores: &Stores) -> Option<SpaceHit> {
+/// Where a point in the world lies on the model at rest, or why nowhere. A point off the skin
+/// that has a normal is one on a collision shape: what counts is the skin on the line through
+/// it, behind the shape first, then in front of it.
+fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, models: &Models, stores: &Stores) -> Result<SpaceHit, String> {
     let parts = models.parts(root);
     // The grid spans what can be wiped: reins that reach out would leave it coarse on a body.
     let wiped = |entity: &Entity| {
@@ -841,26 +850,45 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     let bounds = rest::bounds(boxed.iter().filter_map(|&e| {
         let part = stores.parts.get(e).ok()?;
         Some((stores.meshes.get(&part.1 .0)?, part.0 .0))
-    }))?;
+    }))
+    .ok_or("its model has no surface")?;
     let mut out = SpaceHit { at: [0.0; 3], normal: [0.0, 1.0, 0.0], per_unit: 1.0 / root_scale(root, stores), bounds, parts: Vec::new() };
-    let Some(at) = request.at else { return Some(out) };
+    let Some(at) = request.at else { return Ok(out) };
     let (at, normal) = (to_bevy(at), request.normal.map(to_bevy));
-    let mut best = REACH;
-    let mut found = None;
+    let mut drawn = Vec::new();
     for entity in parts {
         let Ok((rest, mesh, _, _, _, skin)) = stores.parts.get(entity) else { continue };
         let (Some(mesh), Ok(place)) = (stores.meshes.get(&mesh.0), stores.places.get(entity)) else { continue };
         let Some(vertices) = Vertices::of(mesh) else { continue };
         let skin = skin.and_then(|s| Some((s, stores.binds.get(&s.inverse_bindposes)?)));
         let posed = rest::posed(&vertices, place, skin, &stores.places);
-        let Some(hit) = rest::nearest(&posed, rest::triangles(mesh, posed.len()), at, normal, best) else { continue };
-        (best, found) = (hit.distance, Some(entity));
-        let corners = hit.triangle.map(|i| rest.0.transform_point3(Vec3::from(vertices.at[i])));
-        out.at = (corners[0] * hit.weights.x + corners[1] * hit.weights.y + corners[2] * hit.weights.z).to_array();
-        out.normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y).to_array();
+        drawn.push((entity, rest.0, mesh, vertices, posed));
     }
-    out.parts = models.path(root, found?);
-    Some(out)
+    // The best of all parts, each looked at no farther than the best so far.
+    let search = |reach: f32, look: &dyn Fn(&[Vec3], &Mesh, f32) -> Option<rest::Nearest>| {
+        let mut best: Option<(usize, rest::Nearest)> = None;
+        for (i, (_, _, mesh, _, posed)) in drawn.iter().enumerate() {
+            if let Some(hit) = look(posed, mesh, best.map_or(reach, |(_, b)| b.distance)) {
+                best = Some((i, hit));
+            }
+        }
+        best
+    };
+    let near = |normal: Option<Vec3>, reach: f32| search(reach, &move |posed, mesh, reach| rest::nearest(posed, rest::triangles(mesh, posed.len()), at, normal, reach));
+    let along = |normal: Vec3, way: f32| search(BEHIND, &move |posed, mesh, reach| rest::along(posed, rest::triangles(mesh, posed.len()), at, normal, way, reach));
+    let line = normal.and_then(Vec3::try_normalize);
+    let found = near(normal, REACH).or_else(|| line.and_then(|n| along(n, -1.0).or_else(|| along(n, 1.0))));
+    let Some((part, hit)) = found else {
+        let off = near(None, f32::INFINITY).map_or_else(|| "nothing of it is drawn".to_owned(), |(_, hit)| format!("the nearest surface is {:.0} units off", hit.distance));
+        let line = if line.is_some() { format!(", and none faces the point within {BEHIND:.0} units along its normal") } else { String::new() };
+        return Err(format!("no place for it on the model: {off}{line}"));
+    };
+    let (entity, rest, _, vertices, _) = &drawn[part];
+    let corners = hit.triangle.map(|i| rest.transform_point3(Vec3::from(vertices.at[i])));
+    out.at = (corners[0] * hit.weights.x + corners[1] * hit.weights.y + corners[2] * hit.weights.z).to_array();
+    out.normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y).to_array();
+    out.parts = models.path(root, *entity);
+    Ok(out)
 }
 
 /// Keeps the marks in view under [`MARKS_DRAWN`]: the farthest objects show none.
@@ -968,5 +996,73 @@ mod tests {
             assert_eq!(on.len(), 1);
             assert_eq!(world.get::<ChildOf>(on[0]).expect("parent").parent(), door);
         }
+    }
+
+    /// Asks where `at`, with `normal`, lies on the model.
+    fn ask(world: &mut World, root: Entity, at: Vec3, normal: Option<Vec3>) -> Result<SpaceHit, String> {
+        let token = HandleToken::new(7).expect("token");
+        let request = SpaceRequest { id: 1, token, at: Some(to_game(at)), normal: normal.map(to_game) };
+        world.run_system_once(move |models: Models, stores: Stores| place(&request, root, None, &models, &stores)).expect("system")
+    }
+
+    #[test]
+    fn a_hit_on_a_shape_round_a_skinned_body_finds_the_skin_behind_it() {
+        use bevy::mesh::VertexAttributeValues;
+        // Two sides of a body half a metre thick, on a bone that has moved and turned.
+        let sides = vec![
+            [-1.0, 0.0, 0.25], [1.0, 0.0, 0.25], [0.0, 2.0, 0.25],
+            [1.0, 0.0, -0.25], [-1.0, 0.0, -0.25], [0.0, 2.0, -0.25],
+        ];
+        let body = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, sides)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 6]))
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0, 0.0, 0.0, 0.0]; 6]);
+        let (mut world, ..) = car(0.0);
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(body);
+        let binds = world.resource_mut::<Assets<SkinnedMeshInverseBindposes>>().add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        let at = Transform::from_xyz(-400.0, 20.0, 250.0).with_scale(Vec3::splat(SCALE));
+        let root = world.spawn((ModelRoot, at, GlobalTransform::from(at))).id();
+        let moved = Transform::from_xyz(0.3, 0.1, -0.2).with_rotation(Quat::from_rotation_y(0.6));
+        let stands = GlobalTransform::from(at) * moved;
+        let bone = world.spawn((Name::new("spine"), moved, stands, ChildOf(root))).id();
+        world.spawn((
+            RestFromMesh(Mat4::IDENTITY),
+            Mesh3d(mesh),
+            SkinnedMesh { inverse_bindposes: binds, joints: vec![bone] },
+            Transform::IDENTITY,
+            GlobalTransform::from(at),
+            ChildOf(root),
+        ));
+        let skin = Vec3::new(0.1, 0.6, 0.25);
+        let out = stands.affine().transform_vector3(Vec3::Z).normalize();
+        let on = stands.transform_point(skin);
+
+        // Off the skin by 25 units, and as far under it: the side that was hit, not the other.
+        for off in [25.0, -25.0] {
+            let hit = ask(&mut world, root, on + out * off, Some(out)).expect("the skin");
+            assert!(Vec3::from(hit.at).distance(skin) < 1e-3, "{off}: {hit:?}");
+            assert!(Vec3::from(hit.normal).distance(Vec3::Z) < 1e-3, "{off}: {hit:?}");
+        }
+        // From the other side, the other side.
+        let hit = ask(&mut world, root, on - out * (0.5 * SCALE + 25.0), Some(-out)).expect("the far skin");
+        assert!((hit.at[2] + 0.25).abs() < 1e-3 && hit.normal[2] < -0.99, "{hit:?}");
+
+        // Without a normal there is no line to follow; past the limit or beside the body, no skin.
+        let miss = ask(&mut world, root, on + out * 25.0, None).expect_err("no line");
+        assert!(miss.contains("25 units off"), "{miss}");
+        assert!(ask(&mut world, root, on + out * (BEHIND + 5.0), Some(out)).is_err());
+        let beside = stands.transform_point(skin + Vec3::X * 2.0);
+        assert!(ask(&mut world, root, beside + out * 25.0, Some(out)).is_err());
+    }
+
+    #[test]
+    fn a_hit_off_an_open_door_is_the_doors() {
+        let (mut world, root, door) = car(-1.2);
+        let stands = *world.get::<GlobalTransform>(door).expect("door");
+        let out = stands.affine().transform_vector3(Vec3::Z).normalize();
+        let at = stands.transform_point(Vec3::new(0.3, 0.3, 0.0)) + out * 25.0;
+        let hit = ask(&mut world, root, at, Some(out)).expect("the door");
+        assert_eq!(hit.parts, ["door"]);
+        assert!(Vec3::from(hit.at).distance(Vec3::new(0.8, 0.3, 0.0)) < 1e-3, "{hit:?}");
     }
 }

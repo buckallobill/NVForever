@@ -237,9 +237,12 @@ surface.set(handle, nil)                                                      --
   too: to clear bullet holes only, remove those by id or part. On a look with a
   `base_map`, that picture's alpha says where paint is left (1) and where the mark is missing with it (0).
 - **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's
-  own space in its rest pose (`"rest"`); radius and size go with it. A world point that is not on
-  the drawn model is dropped with a line in the log. What is kept, and what `list` tells, is
-  in rest space.
+  own space in its rest pose (`"rest"`); radius and size go with it. A world point may lie
+  up to 7 units off the drawn model. A mark's may lie farther, as a hit on the simple shape round
+  a body does: it goes on the first surface facing it within 140 units along its normal, behind the
+  point or else in front of it. A point with no such surface is dropped, and the log says how far
+  off the nearest is. `add` gives an id before that is known: a mark that `list` still does not show
+  some frames later was dropped. What is kept, and what `list` tells, is in rest space.
 - **Saves.** The look of a persistent object is saved with it, wiping and marks included, and
   goes when the object goes. While its mod is missing, object and look are kept and not drawn.
   A handle without a `persist_id` has its look for as long as the handle lives.

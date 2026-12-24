@@ -139,6 +139,35 @@ pub(super) fn nearest(at: &[Vec3], triangles: impl Iterator<Item = [usize; 3]>, 
     best.map(|(_, hit)| hit)
 }
 
+/// The first triangle facing `normal` (of length one) on the line from `p` along it, `way` 1 or
+/// against it, -1, no farther than `reach`.
+pub(super) fn along(at: &[Vec3], triangles: impl Iterator<Item = [usize; 3]>, p: Vec3, normal: Vec3, way: f32, reach: f32) -> Option<Nearest> {
+    // So the line does not slip through between two triangles that share an edge.
+    const EDGE: f32 = -1e-4;
+    let mut best: Option<Nearest> = None;
+    for triangle in triangles {
+        let [a, b, c] = triangle.map(|i| at[i]);
+        let (ab, ac) = (b - a, c - a);
+        let n = ab.cross(ac);
+        let facing = n.dot(normal);
+        if facing <= 1e-6 * n.length() {
+            continue;
+        }
+        let distance = (a - p).dot(n) / (facing * way);
+        if !(0.0..=best.map_or(reach, |b| b.distance)).contains(&distance) {
+            continue;
+        }
+        let on = p + normal * (way * distance) - a;
+        let area = n.length_squared();
+        let (v, w) = (on.cross(ac).dot(n) / area, ab.cross(on).dot(n) / area);
+        let weights = Vec3::new(1.0 - v - w, v, w);
+        if weights.min_element() >= EDGE {
+            best = Some(Nearest { distance, triangle, weights });
+        }
+    }
+    best
+}
+
 /// The corner weights of the point of a triangle nearest to `p`.
 fn closest(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let along = |from: Vec3, to: Vec3| {

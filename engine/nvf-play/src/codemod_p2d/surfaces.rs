@@ -45,8 +45,8 @@ impl SurfaceBridge {
         self.0.with_surfaces(|st| st.surfaces.take_requests())
     }
 
-    /// The place of one of them; `None` when it is not on the model.
-    pub fn answer_space(&self, id: u64, hit: Option<SpaceHit>) {
+    /// The place of one of them, or why it is not on the model.
+    pub fn answer_space(&self, id: u64, hit: Result<SpaceHit, String>) {
         self.0.with_surfaces(|st| st.surfaces.answer(id, hit));
     }
 }

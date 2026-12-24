@@ -357,16 +357,17 @@ impl SurfaceStore {
         self.settle(place);
     }
 
-    /// The renderer's answer to one request.
-    pub fn answer(&mut self, id: u64, hit: Option<SpaceHit>) {
+    /// The renderer's answer to one request: the place, or why there is none.
+    pub fn answer(&mut self, id: u64, hit: Result<SpaceHit, String>) {
         let Some(place) = self.waiting.iter()
             .find(|(_, line)| line.front().is_some_and(|w| w.request.is_some_and(|(r, _)| r == id)))
             .map(|(place, _)| place.clone())
         else { return };
-        match hit.filter(|h| h.bounds.validate().is_ok() && h.per_unit.is_finite() && h.per_unit > 0.0) {
-            Some(hit) => self.finish_first(&place, Some(hit)),
-            None => {
-                dropped("no place for it on the model");
+        let whole = |h: &SpaceHit| h.bounds.validate().is_ok() && h.per_unit.is_finite() && h.per_unit > 0.0;
+        match hit.and_then(|h| if whole(&h) { Ok(h) } else { Err("its model has no size".to_owned()) }) {
+            Ok(hit) => self.finish_first(&place, Some(hit)),
+            Err(why) => {
+                dropped(&why);
                 self.drop_first(&place);
             }
         }
@@ -618,13 +619,13 @@ mod tests {
         let asked = s.take_requests();
         assert_eq!(asked.len(), 1, "one at a time");
         assert_eq!((asked[0].at, asked[0].normal), (Some([9.0; 3]), Some([0.0, 0.0, 1.0])));
-        s.answer(asked[0].id + 1, Some(HIT));
+        s.answer(asked[0].id + 1, Ok(HIT));
         assert!(s.get(&place("one")).unwrap().marks.is_empty(), "not its answer");
-        s.answer(asked[0].id, Some(HIT));
+        s.answer(asked[0].id, Ok(HIT));
         assert!(s.get(&place("one")).unwrap().marks.is_empty(), "added, then removed");
         assert_eq!(s.get(&place("one")).unwrap().last_mark, 1);
         let asked = s.take_requests();
-        s.answer(asked[0].id, Some(HIT));
+        s.answer(asked[0].id, Ok(HIT));
         let state = s.get(&place("one")).unwrap();
         assert_eq!(state.wipe.as_ref().unwrap().local.as_ref().unwrap().bounds, BOX);
         s.write(&me, place("one"), spot(Space::Rest));
@@ -636,7 +637,7 @@ mod tests {
         let mut s = drawn();
         s.write(&owner("sample"), place("one"), mark(1));
         let id = s.take_requests()[0].id;
-        s.answer(id, Some(HIT));
+        s.answer(id, Ok(HIT));
         let m = &s.get(&place("one")).unwrap().marks[0];
         assert_eq!((m.at, m.normal), (HIT.at, [0.0, 1.0, 0.0]));
         assert!((m.size - 0.05).abs() < 1e-6);
@@ -655,7 +656,7 @@ mod tests {
         assert!(state.marks.is_empty() && !state.materials.is_empty());
         s.write(&me, place("one"), mark(1));
         let id = s.take_requests().pop().unwrap().id;
-        s.answer(id, None);
+        s.answer(id, Err("nothing there".into()));
         assert!(s.get(&place("one")).unwrap().marks.is_empty());
         link(&mut s, &[], &["one"]);
         s.write(&me, place("one"), mark(1));
@@ -730,7 +731,7 @@ mod tests {
         s.write(&me, at.clone(), whole("all", 0.25));
         let before = s.get(&at).unwrap().clone();
         let id = s.take_requests()[0].id;
-        s.answer(id, Some(HIT));
+        s.answer(id, Ok(HIT));
         let asks = s.take_asks();
         assert_eq!(asks.len(), 2);
         assert_eq!(asks[0].0, key("far"));
