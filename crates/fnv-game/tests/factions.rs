@@ -1887,10 +1887,10 @@ fn allies_stay_out_when_start_combat_targets_the_guest_directly() {
 #[test]
 fn a_scripted_fight_uses_the_guests_own_faction_disguise() {
     let mut f = fixture();
-    let disguise = fnv_game::coop_standing::DISGUISES[0];
+    let (gear, _, enemy) = fnv_game::coop_disguises::FACTION_OUTFITS[0];
     let outfit = FormId(0x8800);
-    f.data.form_lists.insert(disguise.gear, vec![outfit]);
-    f.data.faction_reactions.entry(FormId(RATS)).or_default().push((disguise.enemy, 1));
+    f.data.form_lists.insert(gear, vec![outfit]);
+    f.data.faction_reactions.entry(FormId(RATS)).or_default().push((enemy, 1));
 
     let mut g = game(&f);
     let (own, player, guest) = (FormId(OWN_REF), FormId::PLAYER_REF, FormId(GUEST_REF));
