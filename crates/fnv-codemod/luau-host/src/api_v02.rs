@@ -6,6 +6,7 @@
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
 use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, Vec3};
+use nvforever_codemod::v03::pad_input;
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, physics_movement, quests_world, rpg_economy,
@@ -1310,6 +1311,7 @@ fn install_input(lua: &Lua) -> Result<()> {
             Ok(input_camera::axis(kind))
         })?,
     )?;
+    lib.set("pad_active", lua.create_function(|_, ()| Ok(pad_input::pad_active()))?)?;
     lib.set(
         "consume_control",
         lua.create_function(|lua, name: LuaString| {

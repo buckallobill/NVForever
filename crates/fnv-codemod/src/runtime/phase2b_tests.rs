@@ -462,3 +462,52 @@ fn a_held_mod_hears_nothing_and_goes_on_from_the_same_moment() {
     assert_eq!(heard(&h), "tick vehicle-hit input-action tick vehicle-hit");
     assert!(h.is_held(), "and the hold goes on after it");
 }
+
+#[test]
+fn a_luau_mod_reads_which_device_looks() {
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+
+function on_event()
+    storage.set("seen", tostring(input.pad_active()))
+end
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.luau"), SRC).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "pad-active"
+name = "Pad active"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "pad_active binding"
+permissions = ["events", "save", "input.bind"]
+function-prefix = "PadActive_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let p2b = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.set_phase2b_host(Arc::clone(&p2b) as Arc<dyn crate::phase2b::Phase2bHost>)
+        .unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    let seen = [false, true].map(|active| {
+        p2b.set_pad_snapshot(crate::phase2b::PadSnapshot {
+            active,
+            ..Default::default()
+        });
+        h.gameplay_stage(&mut game, Some(0.016));
+        String::from_utf8(h.snapshot()["pad-active"].storage["seen"].clone()).unwrap()
+    });
+    assert_eq!(seen, ["false", "true"]);
+}
