@@ -122,6 +122,15 @@ pub fn settle_time(limit: f32) -> f32 {
     (limit / 4.0).clamp(MIN_SETTLE, MAX_SETTLE)
 }
 
+/// The time limit of a fresh ragdoll, and the settle at its end, seconds. `flight`: how long it flew first, thrown by a
+/// blast with Experimental ragdolls on (`fnv_phys::PhysWorld::limp_flies`). The crowded limit counts from the landing,
+/// [`MAX_AWAKE`] at most: a body in the air touches nothing the solver has to work on, and of eight people a grenade
+/// threw five were held still moving, one with a leg in the air (film of 2026-12-24).
+fn fresh_limit(crowded: bool, flight: f32) -> (f32, f32) {
+    let own = if crowded { MAX_AWAKE_CROWDED } else { MAX_AWAKE };
+    ((own + flight).min(MAX_AWAKE), settle_time(own))
+}
+
 pub const FELL_THROUGH: f32 = 150.0;
 pub const LIFT_ABOVE: f32 = 20.0;
 pub const MAX_LIFTS: u8 = 3;
@@ -378,7 +387,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, flight: 0.0, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -451,6 +460,8 @@ pub struct Corpse {
     /// it has).
     awake: f32,
     woken: Woken,
+    /// How many of them it flew, thrown ([`fresh_limit`]).
+    flight: f32,
     /// Its settle before it is held at rest, while it settles.
     settle: Option<Settle>,
     /// #2083's probe: the frames a hit's shove struck it since it started or was roused
@@ -854,7 +865,7 @@ fn start(
         c.calm = 0.0;
         c.since.clear();
         c.window = 0.0;
-        c.awake = 0.0;
+        (c.awake, c.flight) = (0.0, 0.0);
         c.woken = Woken::Fresh;
         c.settle = None;
         c.hits = 0;
@@ -1153,7 +1164,7 @@ pub(crate) fn pose(
                 phys.world.unsettle_ragdoll(id);
             }
             c.settle_contacts = None;
-            (c.calm, c.awake, c.window, c.settled, c.woken) = (0.0, 0.0, 0.0, false, Woken::Fresh);
+            (c.calm, c.awake, c.flight, c.window, c.settled, c.woken) = (0.0, 0.0, 0.0, 0.0, false, Woken::Fresh);
             c.since.clear();
             // Drawn between its steps, as the camera carrying it is.
             let drawn = drawn_bones(&phys, id).unwrap_or_else(|| nodes.clone());
@@ -1168,7 +1179,7 @@ pub(crate) fn pose(
             // Calm from scratch; a hit's shove alone moves it for less long.
             c.calm = 0.0;
             c.since.clear();
-            c.awake = 0.0;
+            (c.awake, c.flight) = (0.0, 0.0);
             c.settle = None;
             let shoved = if roused { ragdolls.shoved_at_rest.contains(&id) } else { ragdolls.shoved.contains(&id) };
             c.woken = if shoved { Woken::Shoved } else { Woken::Fresh };
@@ -1186,6 +1197,9 @@ pub(crate) fn pose(
             c.hits += 1;
         }
         c.awake += awake_dt;
+        if phys.world.limp_flies(id) {
+            c.flight = c.awake;
+        }
         c.window += dt;
         if c.since.len() != now.len() {
             (c.since, c.window) = (now, 0.0);
@@ -1218,12 +1232,12 @@ pub(crate) fn pose(
         }
         // Its time limit: a fresh one's depends on how many others move.
         let crowded = c.woken == Woken::Fresh && !full_time.contains(&id);
-        let limit = match c.woken {
-            Woken::Shoved => MAX_AWAKE_SHOVED,
-            Woken::Fresh if crowded => MAX_AWAKE_CROWDED,
-            Woken::Fresh => MAX_AWAKE,
+        let (limit, settle) = match c.woken {
+            Woken::Shoved => (MAX_AWAKE_SHOVED, settle_time(MAX_AWAKE_SHOVED)),
+            Woken::Fresh => fresh_limit(crowded, c.flight),
         };
-        let limit = if phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
+        let floats = phys.world.ragdoll_in_water(id) && limit < MAX_AWAKE_IN_WATER;
+        let (limit, settle) = if floats { (MAX_AWAKE_IN_WATER, settle_time(MAX_AWAKE_IN_WATER)) } else { (limit, settle) };
         let last_window = ragdolls.calm.get(&id).map_or((0.0, 0.0), |m| (m.speed, m.spin));
         let spinner = ragdolls.calm.get(&id).map_or_else(String::new, |m| m.spinner.clone());
         let (awake, calm_for) = (c.awake, c.calm);
@@ -1288,10 +1302,10 @@ pub(crate) fn pose(
         } else if calm_for >= CALM_TIME && last_window.0 < CALM_QUIET * CALM_SPEED && last_window.1 < CALM_QUIET * CALM_SPIN {
             // Calm and all but still: held at once, nothing left to see stop.
             rest_how = Some("held still");
-        } else if calm_for >= CALM_TIME || awake >= limit - settle_time(limit) {
+        } else if calm_for >= CALM_TIME || awake >= limit - settle {
             // Calm long enough, or near its time limit: it settles, then is held at rest.
             let calm = calm_for >= CALM_TIME;
-            let length = if calm { MIN_SETTLE } else { settle_time(limit) };
+            let length = if calm { MIN_SETTLE } else { settle };
             c.settle = Some(Settle { elapsed: 0.0, length, calm, crowded: !calm && crowded && limit < MAX_AWAKE_IN_WATER, from: last_window });
             // #2083's probe: what it touches as its settle begins.
             if probe_on {
@@ -1529,6 +1543,16 @@ pub(crate) mod tests {
         assert!(!super::same_place(Some((Space::Exterior, FREESIDE)), (Space::Exterior, 0x000D_A726)));
         // No place recorded: counts as here.
         assert!(super::same_place(None, (Space::Exterior, FREESIDE)));
+    }
+
+    /// A thrown body's crowded limit counts from its landing, within the full one; nothing else changes for the flight.
+    #[test]
+    fn a_crowded_limit_counts_from_the_landing() {
+        assert_eq!(fresh_limit(true, 0.0), (MAX_AWAKE_CROWDED, settle_time(MAX_AWAKE_CROWDED)), "as before");
+        assert_eq!(fresh_limit(false, 0.0), (MAX_AWAKE, settle_time(MAX_AWAKE)), "as before");
+        assert_eq!(fresh_limit(true, 1.5), (MAX_AWAKE_CROWDED + 1.5, settle_time(MAX_AWAKE_CROWDED)));
+        assert_eq!(fresh_limit(true, 60.0).0, MAX_AWAKE);
+        assert_eq!(fresh_limit(false, 1.5), fresh_limit(false, 0.0));
     }
 
     /// #2083: a ragdoll held at its time limit counts as still moving only when its last
