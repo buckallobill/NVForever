@@ -371,6 +371,24 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert!(matches!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(4.0), XVal::Num(-1.0)]), Some(Err(_))));
 }
 
+/// A code mod's StopIdle ends the actor's idle and drops one still asked for; without an
+/// actor it is an error that stops nothing.
+#[test]
+fn code_mod_stop_idle_ends_the_actors_idle() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let actor = FormId(0x7A01);
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.idle_requests.push(crate::idles::IdleRequest { actor, idle: FormId(0x7A00), source: crate::idles::IdleSource::Script, pov: None });
+    assert_eq!(g.invoke_gameplay_extender("StopIdle", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.idle_stops, [actor]);
+    assert!(g.idle_requests.is_empty());
+    ctx.on = None;
+    assert!(matches!(g.invoke_gameplay_extender("StopIdle", &ctx, &[]), Some(Err(_))));
+    assert_eq!(g.gaps.idle_stops, [actor]);
+}
+
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
 /// and on a co-op guest (whose DisablePlayerControls does nothing).
 #[test]

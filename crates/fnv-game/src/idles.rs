@@ -375,6 +375,13 @@ impl<'a> Game<'a> {
         self.waiting_script_idles.remove(&actor);
     }
 
+    /// StopIdle: `actor`'s special idle ends at the engine's next frame, and none asked
+    /// for before starts.
+    pub fn stop_idle(&mut self, actor: FormId) {
+        self.clear_pending_idle_requests(actor);
+        self.gaps.idle_stops.push(actor);
+    }
+
     /// Publish the script-requested special idles still waiting on async `.kf` loading in
     /// the animating layer [design]. Replaces the previous snapshot each `drive` pass;
     /// does not touch `idle_playing` or `last_idle`.

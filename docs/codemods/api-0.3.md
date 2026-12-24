@@ -252,6 +252,11 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   and on a co-op guest alike. It locks nothing: the player can draw again at once. It needs
   `script.functions` and `game.write`. `DisablePlayerControls` does nothing on a guest, so
   use this instead.
+- **End an idle (`StopIdle`, Luau, through `script.call`):**
+  `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
+  package's or a script's) at the next frame. The game may start another right after: an
+  NPC still fleeing cowers again. It needs `script.functions` and `game.write`. On a co-op
+  guest it changes that player's own copy only.
 
 ## Clean-room & packaging rules
 

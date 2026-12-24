@@ -229,6 +229,14 @@ impl Game<'_> {
         if name == "holsterweapon" {
             return crate::nvse_hud::call(self, &name, subject, args);
         }
+        // Ends the actor's special idle, as PlayIdle (callable already) starts one.
+        if name == "stopidle" {
+            let Some(actor) = subject else {
+                return Some(Err("StopIdle needs an actor".to_string()));
+            };
+            self.stop_idle(actor);
+            return Some(Ok(XVal::from_value(Value::ZERO)));
+        }
         crate::nvse_actor_queries::call(self, &name, subject, args)
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))
