@@ -209,6 +209,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("throw:{actor}:{:.0}:{:.0}", velocity[0], spin[2])
                 }
                 Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
+                Phase2dCommand::SetPassThrough { refs, .. } => format!("pass-through:{refs:?}"),
                 Phase2dCommand::SetPose { pos, .. } => format!("pose:{:.0},{:.0},{:.0}", pos[0], pos[1], pos[2]),
                 Phase2dCommand::AddRideView(_) => "ride-view".into(),
                 Phase2dCommand::SetCrashTolerance { token, .. } => format!("crash:{}", token.get()),
