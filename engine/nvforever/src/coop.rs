@@ -2913,7 +2913,7 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
             sneak_attack: h.flags & hit_flag::SNEAK != 0,
             hit_pos: h.at.map(|at| at.point),
             hit_dir: h.at.map(|at| at.dir),
-            gas: (h.flags & hit_flag::GAS != 0).then(|| nvf_play::combat::GasHit { spark: h.flags & hit_flag::SPARK != 0 }),
+            gas: (h.flags & hit_flag::GAS != 0).then_some(nvf_play::combat::GasHit { spark: h.flags & hit_flag::SPARK != 0 }),
         },
     }
 }
