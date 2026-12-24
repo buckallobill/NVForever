@@ -108,6 +108,9 @@ pub struct GapsState {
     /// SetCameraEase's ask, for the engine to take: the seconds a change of view moves over,
     /// and whether the player's aim is taken from the screen.
     pub ease_request: Option<(f32, bool)>,
+    /// SetKnockdownView's word, until it is taken back: a code mod's camera layer has the view
+    /// while the player lies knocked down and gets up, instead of the engine's own camera.
+    pub knockdown_view: bool,
     /// SetViewKeyEase's ask: the seconds every first/third change moves over from now on, 0 for
     /// none.
     pub view_key_ease_request: Option<f32>,

@@ -264,6 +264,8 @@ impl Game<'_> {
     /// fast the player's next holster plays, taken at the same place. `SetCameraEase seconds
     /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`), and
     /// `SetViewKeyEase seconds` every later first/third change, 0 ending that.
+    /// `SetKnockdownView 1` lets the mod's camera layers have the view while the player lies knocked
+    /// down and gets up, for as long as one of them gives a place; 0 ends that.
     /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
     /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
@@ -295,6 +297,13 @@ impl Game<'_> {
                 };
                 let keep_aim = matches!(args.get(1), Some(XVal::Num(n)) if *n != 0.0);
                 self.gaps.ease_request = Some((seconds, keep_aim));
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setknockdownview" => {
+                match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() => self.gaps.knockdown_view = *n != 0.0,
+                    _ => return Some(Err("SetKnockdownView takes 0 or 1".to_string())),
+                }
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setviewkeyease" => {

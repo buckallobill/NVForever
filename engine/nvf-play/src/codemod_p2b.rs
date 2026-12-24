@@ -1148,6 +1148,11 @@ impl CameraLayerState {
         self.pose_layers.values().any(|l| l.body_visibility == BodyVisibility::HideHead && l.override_pos.is_some() && l.weight > 0.0)
     }
 
+    /// Whether a drawn layer says where the camera is, so that [`crate::control::place_camera`] puts it there.
+    pub fn places_camera(&self) -> bool {
+        !self.silent() && self.pose_layers.values().any(|l| l.override_pos.is_some() && l.weight > 0.0)
+    }
+
     /// Keep the eye from the feet, so it rides along.
     pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
         // An attached camera's eye is noted where it is placed (`note_attached_eye`).
@@ -4789,6 +4794,21 @@ mod tests {
         layers.set_resting(false);
         assert_eq!(layers.resolve_pose(150.0), before);
         assert!(layers.has_pose_overrides());
+    }
+
+    #[test]
+    fn only_a_drawn_layer_with_a_place_places_the_camera() {
+        let mut layers = CameraLayerState::default();
+        assert!(!layers.places_camera());
+        assert!(layers.set_layer("mod", "look", CameraLayerSpec { lock_player_movement: true, ..Default::default() }));
+        assert!(!layers.places_camera(), "it gives no place");
+        let eye = CameraLayerSpec { weight: 0.0, override_pos: Some([10.0, 0.0, 60.0]), body_visibility: BodyVisibility::HideHead, ..Default::default() };
+        assert!(layers.set_layer("mod", "eye", eye.clone()));
+        assert!(!layers.places_camera(), "nor does one without weight");
+        assert!(layers.set_layer("mod", "eye", CameraLayerSpec { weight: 1.0, ..eye }));
+        assert!(layers.places_camera());
+        layers.set_resting(true);
+        assert!(!layers.places_camera(), "at rest under the Pip-Boy");
     }
 
     #[test]

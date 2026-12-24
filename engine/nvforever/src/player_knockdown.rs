@@ -16,7 +16,8 @@
 //!   the body ([`PoseHold`]); then the view changes in one cut. A bike crash has one camera of its own
 //!   from the throw to the rider standing ([`CrashCamera`]), as does someone thrown out of a
 //!   vehicle; a view change asked for as they left the seat is not eased then. Once up, the camera eases back
-//!   to the player's view [design].
+//!   to the player's view [design]. A code mod that asks (`SetKnockdownView`) has the view with its own camera layer
+//!   for as long as that gives a place; when it lets go the view goes on from where it was ([`PlayerKnockdown::lend`]).
 //! - **Controls**: all held from the fall until the get-up clip is over
 //!   (`nvf_play::script::ScriptState::locks`).
 //! - **Lying**: the side the body lies on (the knocked-out NPCs' rule, `knockouts.rs`) is
@@ -124,8 +125,12 @@ pub struct PlayerKnockdown {
     off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
     leaving: Option<Leave>,
+    /// A code mod asked for the view of the knockdown (`SetKnockdownView`).
+    lends_view: bool,
 }
 
+/// Seconds a code mod may keep the view once the player stands, before the way back is called off.
+const LEND_MAX: f32 = 2.0;
 /// Seconds the camera takes back to the player's view once they stand.
 const LEAVE_SECONDS: f32 = 0.7;
 /// Nearer the player's eye than this the view has arrived: the body is put away and the first-person arms come back.
@@ -138,6 +143,8 @@ struct Leave {
     age: f32,
     /// Still far enough from the player's eye to see them from outside.
     outside: bool,
+    /// Seconds a code mod has had the view on the way.
+    lent: f32,
 }
 
 /// `share` of the way from `from` to `to`, going round the player's `eye` rather than through the body, and ending
@@ -536,6 +543,33 @@ impl PlayerKnockdown {
         self.revive_lying() || self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying))
     }
 
+    /// Whether a code mod asked for the view of the player's knockdowns.
+    pub(crate) fn lends_view(&self) -> bool {
+        self.lends_view
+    }
+
+    /// A code mod's camera layer has placed the camera at `t` this frame (`placed`) and asked to keep it there: true if
+    /// it does, in a knockdown that has no moving camera of its own. The engine's views then go on from there, so
+    /// nothing jumps when the mod lets go. `eye` is the player's own.
+    fn lend(&mut self, placed: bool, t: &Transform, eye: Option<Vec3>, dt: f32) -> bool {
+        if !placed || !self.lends_view {
+            return false;
+        }
+        if let Some(d) = self.down.as_mut() {
+            if d.chase.is_some() || d.crash_cam.is_some() {
+                return false;
+            }
+            (d.held, d.view, d.lent) = (Some(*t), Some(*t), true);
+            return true;
+        }
+        let (Some(mut leave), Some(eye)) = (self.leaving, eye) else { return false };
+        leave.lent += dt;
+        (leave.from, leave.age) = (*t, 0.0);
+        leave.outside = t.translation.distance(eye) > LEAVE_NEAR;
+        self.leaving = (leave.lent < LEND_MAX).then_some(leave);
+        true
+    }
+
     /// The body lies as a ragdoll: `player_body.rs` leaves it alone.
     pub fn ragdolled(&self) -> bool {
         self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying) && d.body.is_some())
@@ -636,9 +670,17 @@ struct Down {
     slide_hold: bool,
     /// Game seconds spent in the bike-crash flight/slide.
     slide_time: f32,
+    /// A code mod has had the view: it stays where that left it until the player is up.
+    lent: bool,
 }
 
 impl Down {
+    /// The view that stays while the player gets up, before the third-person camera has it: of the body lying while the
+    /// pose is `holding`, and a code mod's last one throughout.
+    fn rising_view(&self, holding: bool) -> Option<Transform> {
+        self.view.filter(|_| holding || self.lent)
+    }
+
     /// Give the player the view they had before the fall.
     fn view_back(&self, control: &mut PlayerControl) {
         if self.was_first {
@@ -812,6 +854,7 @@ pub(crate) fn watch(
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let kd = &mut *kd;
+    kd.lends_view = rt.game.gaps.knockdown_view;
     if kd.leaving.is_some() && (rt.game.is_dead(me) || death.down() || rt.game.knockout(me).is_some()) {
         kd.leaving = None;
     }
@@ -932,6 +975,7 @@ pub(crate) fn watch(
             own_car: crash.filter(|cr| cr.pose.car).map(|cr| cr.root),
             face_up: None,
             revive: reviving,
+            lent: false,
         });
         kd.sync_first_rig_log(false);
         kd.thrown = (None, -TIP_AGAIN);
@@ -1111,7 +1155,7 @@ pub(crate) fn watch(
                 control.knockdown_cam = false;
                 d.view_back(&mut control);
                 // The view goes back from where it is, not at once.
-                kd.leaving = d.outside_view.then(|| cams.single().ok().map(|&from| Leave { from, age: 0.0, outside: true })).flatten();
+                kd.leaving = d.outside_view.then(|| cams.single().ok().map(|&from| Leave { from, age: 0.0, outside: true, lent: 0.0 })).flatten();
                 kd.down = None;
                 kd.sync_first_rig_log(false);
             }
@@ -1137,8 +1181,16 @@ type CrashCars<'w, 's> = (
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars, (player, mut ease): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>),
+    (cars, children, meshes): CrashCars, (player, mut ease, layers): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>),
 ) {
+    if kd.lends_view {
+        let placed = layers.is_some_and(|l| l.places_camera());
+        let eye = player.as_deref().map(|p| space::to_bevy(p.eye()));
+        if cams.single().is_ok_and(|t| kd.lend(placed, t, eye, real.delta_secs())) {
+            kd.sync_first_rig_log(false);
+            return;
+        }
+    }
     // Up again: `t` is the player's own view this frame, and the camera is on its way to it.
     if kd.down.is_none() {
         let (Some(mut leave), Some(player), Ok(mut t)) = (kd.leaving, player, cams.single_mut()) else { return };
@@ -1177,7 +1229,7 @@ pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut
     if !matches!(d.phase, Phase::Lying) && d.crash_cam.is_none() {
         // Getting up: the third-person camera takes over once the lying pose has become the clip's, in one cut.
         // Eased over from the start of that, it swung round the body, which leaned over and left the picture.
-        if let Some(view) = d.view.filter(|_| holding) {
+        if let Some(view) = d.rising_view(holding) {
             *t = view;
         } else if let Some(ease) = ease.as_mut() {
             ease.cut();
@@ -1536,9 +1588,59 @@ mod tests {
                 revive,
                 slide_hold: false,
                 slide_time: 0.0,
+                lent: false,
             }),
             ..default()
         }
+    }
+
+    fn rising() -> Phase {
+        Phase::Rising { idle: None, lay: None, aligned: false, frames: 0, since: 0.0, seen: false }
+    }
+
+    /// A code mod's camera has the view of a fall only when it asked and gives a place; when it lets go, lying, getting
+    /// up or on the way back, the view goes on from where it was.
+    #[test]
+    fn a_mod_that_asks_has_the_view_of_a_fall_and_gives_it_back_without_a_jump() {
+        let eye = Vec3::new(0.0, 110.0, 0.0);
+        let at = Transform::from_xyz(30.0, 20.0, 5.0).with_rotation(Quat::from_rotation_z(0.3));
+        // Not asked for, or no layer with a place: nothing changes.
+        for (asked, placed) in [(false, true), (true, false), (false, false)] {
+            let mut kd = down(None, true, Phase::Lying);
+            kd.lends_view = asked;
+            assert!(!kd.lend(placed, &at, Some(eye), 0.016));
+            let d = kd.down.as_ref().unwrap();
+            assert!(d.held.is_none() && d.view.is_none() && !d.lent);
+        }
+        // Lying: the view stays where the mod had it.
+        let mut kd = down(None, true, Phase::Lying);
+        kd.lends_view = true;
+        assert!(kd.lend(true, &at, Some(eye), 0.016));
+        assert_eq!(kd.down.as_ref().unwrap().held, Some(at));
+        // Getting up: no cut to the third-person camera, which has it as before without a mod.
+        kd.down.as_mut().unwrap().phase = rising();
+        assert_eq!(kd.down.as_ref().unwrap().rising_view(false), Some(at));
+        let mut own = down(None, true, rising());
+        own.down.as_mut().unwrap().view = Some(at);
+        assert_eq!(own.down.as_ref().unwrap().rising_view(true), Some(at));
+        assert_eq!(own.down.as_ref().unwrap().rising_view(false), None);
+        // Up: the way back begins where the mod lets go, however late.
+        let from = Transform::from_xyz(200.0, 150.0, 0.0);
+        let mut kd = PlayerKnockdown { leaving: Some(Leave { from, age: 0.5, outside: true, lent: 0.0 }), lends_view: true, ..default() };
+        assert!(kd.lend(true, &at, Some(eye), 0.1));
+        let leave = kd.leaving.unwrap();
+        assert_eq!((leave.from, leave.age), (at, 0.0));
+        let first = leave_view(eye, leave.from, Transform::from_translation(eye), 0.0);
+        assert!(first.translation.distance(at.translation) < 0.1 && first.rotation.angle_between(at.rotation) < 0.01);
+        // A layer that never goes away does not keep it for good.
+        for _ in 0..25 {
+            kd.lend(true, &at, Some(eye), 0.1);
+        }
+        assert!(kd.leaving.is_none());
+        // A revive's camera follows the body whatever a mod asks.
+        let mut kd = down(Some((Vec2::NEG_Y, None)), true, Phase::Lying);
+        kd.lends_view = true;
+        assert!(!kd.lend(true, &at, Some(eye), 0.016));
     }
 
     /// Revived from first person: the held controls keep the player's own view in first
