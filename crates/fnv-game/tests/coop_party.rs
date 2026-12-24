@@ -1538,6 +1538,25 @@ fn a_party_hire_stands_though_its_introduction_closed_the_way_for_a_new_talk() {
 }
 
 #[test]
+fn a_party_pick_that_goes_on_to_the_hire_line_makes_the_companion_the_guests() {
+    // The choice's own line does not hire; its follow-up, said next with no choice between,
+    // does, as Veronica's (INFO 0x00147788, then 0x00147789).
+    let mut f = fixture_opts(Opts { companion: true, intro_hire: true, ..Opts::default() });
+    f.data.top_level.clear();
+    f.data.infos.get_mut(&FormId(I_INTRO)).unwrap().choices = vec![FormId(T_CHAT)];
+    f.data.infos.get_mut(&FormId(I_CHAT)).unwrap().follow_ups = vec![FormId(I_HIRE)];
+    let (mut host, hirer, _other) = host_with_two_guests(&f);
+    let r = open(&mut host, hirer, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_CHAT)).expect("the line before the hire is offered");
+    assert!(host.party_led_to(HIRER, clerk(), FormId(I_HIRE)), "the talk leads to the hire");
+    let r = host.party_pick(1, Some(hirer), &items(&[]), at, FormId(I_CHAT));
+    assert_eq!(r.then, Then::Ended, "the hire ends the talk");
+    assert!(host.is_teammate(clerk()), "hired");
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER), "by the guest, not the host");
+    assert!(host.said.contains(&(clerk(), FormId(I_CHAT))), "the line before it was said");
+}
+
+#[test]
 fn a_new_party_talk_that_does_not_offer_the_hire_takes_it_back() {
     let f = fixture_opts(Opts { companion: true, intro_hire: true, intro_before_stage: true, ..Opts::default() });
     let (mut host, hirer, _other) = host_with_two_guests(&f);

@@ -886,8 +886,10 @@ impl Game<'_> {
             c
         });
         if let Some(leader) = self.party_leader(at) {
+            let offered: Vec<FormId> = conv.iter().flat_map(|c| &c.choices).map(|ch| ch.info).collect();
+            let mut hires: Vec<FormId> = self.coop_with_leader(leader, |g| offered.into_iter().filter_map(|i| g.coop_companion_line_after(speaker, i)).map(|(_, line)| line).collect());
             let lines = &self.coop_companion_lines().lines;
-            let hires: Vec<FormId> = conv.iter().flat_map(|c| &c.choices).map(|ch| ch.info).filter(|i| lines.get(i).is_some_and(|l| l.hires)).collect();
+            hires.retain(|i| lines.get(i).is_some_and(|l| l.hires));
             self.party.hires.insert(leader, (speaker, hires));
         }
         match conv {
@@ -1292,8 +1294,10 @@ impl Game<'_> {
         self.party.hires.get(&leader).is_some_and(|(a, lines)| *a == actor && lines.contains(&info))
     }
 
-    /// Guest `guest` picked `info` of `speaker`, a companion's own hire or fire line
-    /// ([`Game::coop_companion_lines`]): `None` for any other line. The host runs it as the
+    /// Guest `guest` picked `info` of `speaker`, a companion's own hire or fire line or one
+    /// that goes on to it with no choice between ([`Game::coop_companion_line_after`]; the
+    /// lines before it run, unheard, as over the companions' wire [design]): `None` for any
+    /// other line. The host runs it as the
     /// companions' wire does ([`Game::coop_companion_line`]), with the guest as the
     /// companion's leader and that guest's own party limits, so the companion joins the
     /// guest's party (module notes, "Companions"). The talk is over when it ran, as a hire
@@ -1301,13 +1305,17 @@ impl Game<'_> {
     /// out. A guest whose character the host does not know is refused: the line is never
     /// run as the host's.
     fn party_companion_pick(&mut self, guest: u8, at: Option<FormId>, speaker: FormId, info: FormId) -> Option<Reply> {
-        self.coop_companion_lines().lines.get(&info)?;
+        let leader = self.party_leader(at);
+        let (before, info) = match leader {
+            Some(l) => self.coop_with_leader(l, |g| g.coop_companion_line_after(speaker, info)),
+            None => self.coop_companion_line_after(speaker, info),
+        }?;
         let name = self.data.name(speaker);
-        let Some(leader) = self.party_leader(at) else {
+        let Some(leader) = leader else {
             tracing::info!("party mode: guest {guest} picked {name}'s companion line {info}, but no character is known for its actor {at:?}: refused");
             return Some(Reply::refused(Refusal::NotAvailable));
         };
-        match self.coop_companion_line(leader, speaker, info) {
+        match self.coop_companion_line_from(leader, speaker, &before, info) {
             Ok(joined) => {
                 self.party.talks.remove(&guest);
                 let what = if joined { "joins" } else { "leaves" };

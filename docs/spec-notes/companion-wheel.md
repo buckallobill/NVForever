@@ -221,7 +221,7 @@ scripts do the work [observed, FalloutNV.esm]:
   NAME subrecords, read with `fnvtool esm decode`; a scan of all INFO records found no other
   that names those topics].
 - The introduction greeting 0x001467AC is Say Once and its result sets
-  `VVeronicaBoSRepWarn1` (GLOB 0x00167161) to 6, the threshold her quit check reads; a hire
+  `VVeronicaBoSRepWarn1` (GLOB 0x00167161) above 0, the threshold her quit check reads; a hire
   that skips it leaves the threshold 0 [observed: FalloutNV.esm, its DATA flags
   and SCRO 0x00167161, read with `fnvtool esm decode`; in game,
   #8570 pair runs: INFO 0x0015C23A fires right after such a hire].
