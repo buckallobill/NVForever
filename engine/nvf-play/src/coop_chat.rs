@@ -798,8 +798,8 @@ fn room_of(tables: &crate::coop_tables::Tables, own: Option<(u32, [f32; 3])>) ->
     Room { players, spots }
 }
 
-/// The chat log's file for a day: `<home>/logs/chat-YYYY-MM-DD.txt` [owner request: one file a
-/// day, kept for ever, #6648].
+/// The chat log's file for a day: `<home>/logs/chat-YYYY-MM-DD.txt` [design, #6648: one
+/// file a day, never deleted].
 pub fn log_path(home: &std::path::Path, date: &str) -> std::path::PathBuf {
     home.join("logs").join(format!("chat-{date}.txt"))
 }
