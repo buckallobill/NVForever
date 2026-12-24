@@ -4946,6 +4946,19 @@ fn constrain_with_pillion(
     let dir = Quat::from_rotation_z(*slip) * forward * speed.signum();
     let motion = dir * distance;
     *pos = start + motion;
+    // The road can lift a climbing bike into what hangs over it, a trailer across the road. The
+    // box is then in it and backing out counts as driving into it too: backing, let that go.
+    if *speed < 0.0 {
+        for _ in 0..2 {
+            let held = queries.sweep_walls(&shape, &pose(start, *yaw), motion.to_array(), &filter, walkable);
+            let Ok(Some(hit)) = held else { break };
+            let fnv_phys::Owner::Ref { form_id, .. } = hit.owner else { break };
+            if distance * hit.fraction > 1.0 || hit.normal[2] > -walkable {
+                break;
+            }
+            filter.exclude.push(fnv_phys::Key::Ref(form_id));
+        }
+    }
     // Ignore separating contacts on both casts, including when backing out.
     let cast = |at, delta: Vec3| {
         queries.sweep_walls(&shape, &pose(at, *yaw), delta.to_array(), &filter, walkable)
@@ -9421,6 +9434,28 @@ mod tests {
                     assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{degrees} {top} {climbing} {way}: {sweep:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_bike_wedged_under_something_backs_out_but_not_through_a_wall() {
+        // Sloped like the underside of a trailer across a climb, and low enough to be in the box.
+        let roof = |x: f32| 90.0 + 0.34 * x;
+        for (wall, blocked) in [(false, false), (true, true)] {
+            let mut phys = PhysState::default();
+            assert!(phys.world.add_static_trimesh(
+                504,
+                &[[-300.0, -100.0, roof(-300.0)], [300.0, -100.0, roof(300.0)], [0.0, 100.0, roof(0.0)]],
+                // Wound to face down, as an underside does.
+                &[[0, 2, 1]]
+            ));
+            if wall {
+                assert!(phys.world.add_static_box(505, [-84.0, 0.0, 30.0], [2.0, 100.0, 30.0]));
+            }
+            let (mut pos, mut yaw, mut speed) = (Vec3::X * -2.0, 0.0, -70.0);
+            let sweep =
+                constrain(&mut phys, (Vec3::ZERO, 0.0), &mut pos, &mut yaw, &mut speed, None, &mut 0.0);
+            assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{wall}: {sweep:?}");
         }
     }
 
