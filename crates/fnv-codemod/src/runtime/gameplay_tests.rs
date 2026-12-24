@@ -978,6 +978,7 @@ scripts = ["mod.luau"]
 authors = ["Test"]
 license = "MIT"
 description = "Item facts test"
+function-prefix = "ItemFacts"
 permissions = ["game.read"]
 "#,
         )
