@@ -271,14 +271,15 @@ impl Game<'_> {
     /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
     /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
     /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
-    /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn]` changes how ridden bikes handle,
+    /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn lean kick]` changes how ridden bikes handle,
     /// each 0 leaving the engine's own: a share of its acceleration; the most sideways g in a turn and
     /// the speed (units a second) from which it is there; the degrees of wheelie or stoppie that throw
     /// the rider, on the ground only; the degrees a second a held wheelie rises (above 0 a wheel lifts
     /// only with full throttle and the stick held back, which on keys is Run, and Sneak leans forward); a share of the air controls and spin; and the
     /// degrees off the ground a touchdown survives; the seconds the rear takes to let go under the handbrake,
     /// and to grip again after it; and the radians a second the rear swings round in a burnout, gas and
-    /// brake held together at little speed.
+    /// brake held together at little speed; the degrees of lean at most in a turn (40 unasked, never more than 55); and the
+    /// handbrake's swing as a share of the engine's own.
     fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
         match name {
             "togglefirstperson" => {
@@ -328,13 +329,13 @@ impl Game<'_> {
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setridehandling" => {
-                let mut handling = [0.0_f32; 10];
-                let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.0, 180.0, 3.0, 3.0, 6.0];
+                let mut handling = [0.0_f32; 12];
+                let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.0, 180.0, 3.0, 3.0, 6.0, 90.0, 3.0];
                 for (i, (value, most)) in handling.iter_mut().zip(most).enumerate() {
                     match args.get(i) {
                         Some(XVal::Num(n)) if (0.0..=most).contains(n) => *value = *n as f32,
                         None if i > 0 => {}
-                        _ => return Some(Err("SetRideHandling takes accel 0..1.5 [turnG 0..3 turnSpeed 0..5000 fall 0..180 lift 0..360 air 0..1 land 0..180 slide 0..3 regrip 0..3 burn 0..6]".to_string())),
+                        _ => return Some(Err("SetRideHandling takes accel 0..1.5 [turnG 0..3 turnSpeed 0..5000 fall 0..180 lift 0..360 air 0..1 land 0..180 slide 0..3 regrip 0..3 burn 0..6 lean 0..90 kick 0..3]".to_string())),
                     }
                 }
                 self.gaps.ride_handling_request = Some(handling);
