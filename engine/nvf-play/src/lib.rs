@@ -88,6 +88,7 @@ pub mod coop_skip;
 pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
+pub mod coop_audio;
 pub mod coop_tables;
 pub mod coop_party;
 pub mod darts_foes;
@@ -717,7 +718,7 @@ impl Plugin for PlayPlugin {
             .add_plugins((drink_contest::DrinkContestPlugin, drink_coop::DrinkCoopPlugin, drink_world::DrinkWorldPlugin))
             // Co-op's social layer: the interaction wheel, one conversation per NPC, name
             // tags and pings, emotes (nothing runs outside a session but the emote wheel).
-            .add_plugins((coop_social::CoopSocialPlugin, coop_companions::CoopCompanionsPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, coop_party::CoopPartyPlugin, lobby_settings::LobbySettingsPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
+            .add_plugins((coop_social::CoopSocialPlugin, coop_audio::CoopAudioPlugin, coop_companions::CoopCompanionsPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, coop_party::CoopPartyPlugin, lobby_settings::LobbySettingsPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))
             // Co-op matches: darts, pool, Five Finger Fillet (extra games, sessions only).
             .add_plugins((coop_tables::matches::MatchViewsPlugin, minigames::MinigamesPlugin, pool::PoolPlugin, match_lobby::MatchLobbyPlugin, table_spots::TableSpotsPlugin))
 
