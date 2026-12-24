@@ -995,7 +995,7 @@ fn actor_jumps(
     location: Res<Location>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     rigs: Query<&ActorRig>,
-    (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
+    (mut out, mut by_actors, swimmers): (MessageWriter<PlaySound>, MessageWriter<ActorSound>, Option<Res<crate::swimming::Swimmers>>),
 ) {
     let (Some(sfx), Some(player), Some(p)) = (sfx, player, phys.as_deref_mut()) else {
         air.clear();
@@ -1013,8 +1013,9 @@ fn actor_jumps(
         if out_of_range(Vec3::from_array(m.feet), listener, second.as_deref()) {
             continue;
         }
-        // Coming up out of water or falling into it is no jump on the ground.
-        if p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
+        // Coming up out of water or falling into it is no jump on the ground. A copy of
+        // another game's actor has no character here: that game's word.
+        if swimmers.as_deref().is_some_and(|s| s.0.contains(&m.reference)) || p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
             continue;
         }
         let Ok(rig) = rigs.get(m.actor) else { continue };

@@ -9,6 +9,9 @@
 //! - A guest's copy ([`CopyActs`]) plays what it was told in order, each once, as soon as it
 //!   has the weapon for it out. A count its pose brings that nothing was told of (a host
 //!   without the lane, a lost packet) plays a plain attack.
+//! - Whether an NPC swims or is in the air (#6407) is a state, told when it changes and again
+//!   while it lasts ([`MovesSent`]); a guest's copy takes it when it is drawn at that moment
+//!   ([`CopyMoves`]), as its pose is drawn a little behind.
 
 use super::*;
 use crate::attack_anims::{Power, SwingPick};
@@ -20,6 +23,9 @@ use nvf_coop::acts::{Act, Attack, Swing, What, Who};
 pub(super) struct NpcActs {
     pub attacks: u16,
     reloads: u16,
+    /// Whether it swims and whether it is in the air, and how often that changed.
+    moves: (bool, bool),
+    moved: u16,
 }
 
 impl NpcActs {
@@ -34,6 +40,20 @@ impl NpcActs {
         };
         *count = count.wrapping_add(1);
         Some(Act { who: Who::Npc(a.actor), count: *count, what })
+    }
+
+    /// Whether it swims or is in the air now. A swimmer is not in the air.
+    pub fn moves(&mut self, swimming: bool, in_air: bool) {
+        let now = (swimming, in_air && !swimming);
+        if self.moves != now {
+            (self.moves, self.moved) = (now, self.moved.wrapping_add(1));
+        }
+    }
+
+    /// [`Self::moves`] as the guests are told it; `None` for one that only ever walked.
+    pub fn moving(&self, actor: u32) -> Option<Act> {
+        let (swimming, in_air) = self.moves;
+        (self.moved != 0 || swimming || in_air).then_some(Act { who: Who::Npc(actor), count: self.moved, what: What::Moves { swimming, in_air } })
     }
 }
 
@@ -183,6 +203,8 @@ impl CopyActs {
                 self.waiting.push_back(Waiting { count, since: now, did: Did::Attack(Some(k)) });
             }
             What::Reload { round } => self.waiting.push_back(Waiting { count: 0, since: now, did: Did::Reload(round) }),
+            // A state, not an act to play ([`CopyMoves`]).
+            What::Moves { .. } => {}
         }
     }
 
@@ -232,6 +254,87 @@ impl CopyActs {
 /// How long something told waits for its weapon to be out, seconds [design: an attack shown
 /// later than this answers nothing on the screen].
 pub(super) const WAIT: f32 = 1.0;
+
+/// What one guest was told of how one NPC moves.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MovesSent {
+    count: u16,
+    /// When it was told last, and when it was first told this (seconds of `Time`).
+    at: f32,
+    since: f32,
+}
+
+impl MovesSent {
+    /// Whether the guest is told `a` now: when it changed, and every [`MOVES_AGAIN`] while it
+    /// swims or is in the air and for [`MOVES_SETTLE`] after a change. `sent`: what the guest
+    /// was told before.
+    pub fn due(sent: &mut Option<Self>, a: &Act, now: f32) -> bool {
+        let walks = a.what == What::Moves { swimming: false, in_air: false };
+        let since = match sent {
+            // It takes one it was told nothing of for a walker.
+            None if walks => return false,
+            Some(s) if s.count == a.count => {
+                if now - s.at < MOVES_AGAIN || (walks && now - s.since > MOVES_SETTLE) {
+                    return false;
+                }
+                s.since
+            }
+            _ => now,
+        };
+        *sent = Some(Self { count: a.count, at: now, since });
+        true
+    }
+}
+
+/// How often how an NPC moves is told again, and for how long after it is back on its feet
+/// (seconds) [design: a guest that lost all copies of a packet is put right within about a
+/// second].
+const MOVES_AGAIN: f32 = 1.0;
+const MOVES_SETTLE: f32 = 3.0;
+/// How long a copy keeps on with what it was told and is told no more (seconds) [design:
+/// three of those lost in a row].
+const STATE_LOST: f32 = 4.0;
+
+/// How one of the host's NPCs moves, on a guest.
+#[derive(Debug, Default)]
+pub(super) struct CopyMoves {
+    /// Whether it swims and whether it is in the air at the moment it is drawn at.
+    pub swimming: bool,
+    pub in_air: bool,
+    /// What was told after that moment, and when it was heard.
+    ahead: VecDeque<(f32, bool, bool)>,
+    /// When it was last told.
+    heard: f32,
+}
+
+impl CopyMoves {
+    pub fn told(&mut self, now: f32, swimming: bool, in_air: bool) {
+        self.heard = now;
+        let last = self.ahead.back().map_or((self.swimming, self.in_air), |&(_, s, a)| (s, a));
+        if last != (swimming, in_air) {
+            self.ahead.push_back((now, swimming, in_air));
+        }
+    }
+
+    /// Its copy is drawn as it was at `at`.
+    pub fn drawn_at(&mut self, at: f32) {
+        while let Some(&(_, swimming, in_air)) = self.ahead.front().filter(|(heard, ..)| *heard <= at) {
+            (self.swimming, self.in_air) = (swimming, in_air);
+            self.ahead.pop_front();
+        }
+    }
+
+    /// Not told for longer than it is told again: its host started again, or the news that it
+    /// ended was lost. It walks.
+    pub fn lost(&self, now: f32) -> bool {
+        now - self.heard > STATE_LOST
+    }
+
+    /// It walks and nothing else was told: the same as nothing kept.
+    pub fn walks(&self) -> bool {
+        !self.swimming && !self.in_air && self.ahead.is_empty()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -303,7 +406,7 @@ mod tests {
         assert_eq!(n.note(&asked(false, Move::Reload, None, None), None), Some(Act { who: Who::Npc(7), count: 1, what: What::Reload { round: false } }));
         assert_eq!(n.note(&asked(false, Move::ReloadRound, None, None), None), Some(Act { who: Who::Npc(7), count: 2, what: What::Reload { round: true } }));
         assert_eq!((n.note(&asked(true, Move::BlockHit, None, None), None), n.note(&asked(true, Move::Recoil, None, None), None)), (None, None));
-        assert_eq!(n, NpcActs { attacks: 1, reloads: 2 });
+        assert_eq!(n, NpcActs { attacks: 1, reloads: 2, ..NpcActs::default() });
         assert_eq!((copied_reload(7, None, false).kind, copied_reload(7, None, true).kind), (Move::Reload, Move::ReloadRound));
     }
 
@@ -476,5 +579,68 @@ mod tests {
         assert_eq!(plays(&mut c, 0.0, true), [POWER]);
         c.told(&act(2, attack::POWER), 0.0);
         assert_eq!(plays(&mut c, 0.0, true), [POWER]);
+    }
+
+    /// #6407: swimming and in the air are told when they change, a swimmer is not in the
+    /// air, and an NPC that only walks is told nothing of.
+    #[test]
+    fn how_an_npc_moves_is_told_when_it_changes() {
+        let mut n = NpcActs::default();
+        n.moves(false, false);
+        assert_eq!(n.moving(7), None);
+        let mut say = |swimming, in_air| {
+            n.moves(swimming, in_air);
+            n.moving(7).map(|a| (a.count, a.what))
+        };
+        assert_eq!(say(true, true), Some((1, What::Moves { swimming: true, in_air: false })));
+        assert_eq!(say(true, false), Some((1, What::Moves { swimming: true, in_air: false })));
+        assert_eq!(say(false, true), Some((2, What::Moves { swimming: false, in_air: true })));
+        assert_eq!(say(false, false), Some((3, What::Moves { swimming: false, in_air: false })));
+    }
+
+    #[test]
+    fn how_an_npc_moves_is_told_again_while_it_lasts() {
+        let act = |count, swimming| Act { who: Who::Npc(7), count, what: What::Moves { swimming, in_air: false } };
+        let mut sent = None;
+        assert!(!MovesSent::due(&mut sent, &act(4, false), 0.0), "a walker is what the guest takes it for");
+        assert!(MovesSent::due(&mut sent, &act(5, true), 0.0));
+        assert!(!MovesSent::due(&mut sent, &act(5, true), 0.5));
+        for t in 1..20 {
+            assert!(MovesSent::due(&mut sent, &act(5, true), t as f32), "still swimming at {t}");
+        }
+        assert!(MovesSent::due(&mut sent, &act(6, false), 19.1), "out of the water, at once");
+        assert!(MovesSent::due(&mut sent, &act(6, false), 20.2));
+        assert!(!MovesSent::due(&mut sent, &act(6, false), 30.0), "told often enough");
+    }
+
+    /// A copy is drawn a little behind: it leaves the ground when its pose does.
+    #[test]
+    fn a_copy_moves_as_it_did_when_it_is_drawn() {
+        let mut c = CopyMoves::default();
+        c.told(1.0, false, true);
+        c.told(1.2, false, true);
+        c.told(1.5, false, false);
+        for (at, in_air) in [(0.9, false), (1.0, true), (1.4, true), (1.5, false)] {
+            c.drawn_at(at);
+            assert_eq!((c.in_air, c.swimming), (in_air, false), "at {at}");
+        }
+        assert!(c.walks());
+        // Two changes between two frames: the newest.
+        c.told(2.0, false, true);
+        c.told(2.1, true, false);
+        assert!(!c.walks());
+        c.drawn_at(3.0);
+        assert!(c.swimming && !c.in_air);
+    }
+
+    /// Its host started again, or the news that it ended was lost: it does not swim on.
+    #[test]
+    fn a_copy_told_no_more_walks_again() {
+        let mut m = CopyMoves::default();
+        m.told(1.0, true, false);
+        m.drawn_at(1.0);
+        m.told(1.0 + MOVES_AGAIN, true, false);
+        assert!(m.swimming && !m.lost(1.0 + STATE_LOST) && !m.lost(2.0 + STATE_LOST));
+        assert!(m.lost(2.1 + STATE_LOST));
     }
 }
