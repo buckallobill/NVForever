@@ -18,6 +18,7 @@ use crate::codemod_gltf_pbr::{
     CachedGltfPrimitive, CodemodAssetCache, CodemodPbrExt, CodemodPbrMaterial, CodemodPbrUniform,
     DecodedRawRgba, GltfSamplerKey, ImageRoleKey, MipKind,
 };
+use crate::surface_draw::rest::triangles;
 use nvf_play::codemod_p2a::fnv_codemod::phase2a::Rgb;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2d::rig_box::RigBounds;
@@ -664,6 +665,11 @@ pub struct SpawnedGltfRig {
 
 /// The extent of a model at rest (its bind pose for skinned parts) at scale one, in game
 /// axes: the model's up (glTF +Y) is +Z. `None` for a model with no vertices.
+///
+/// Only what covers an area at rest counts: a model may have points far out that nothing draws,
+/// to stay in view while its joints reach there, and no shot should stop at those. The box that
+/// decides whether a part is in view is another one and keeps them. A model with no area at all
+/// has the extent of its points.
 pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
     fn walk<'a>(
         node: &'a ParsedGltfNode,
@@ -682,7 +688,9 @@ pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
     for root in &asset.roots {
         walk(root, Mat4::IDENTITY, &mut world, &mut parts);
     }
-    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    let none = (Vec3::MAX, Vec3::MIN);
+    let with = |(low, high): (Vec3, Vec3), at: Vec3| if at.is_finite() { (low.min(at), high.max(at)) } else { (low, high) };
+    let (mut drawn, mut all) = (none, none);
     for (place, skin, mesh) in parts {
         let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION).and_then(|a| a.as_float3()) else {
             continue;
@@ -704,6 +712,7 @@ pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
             }
             _ => None,
         };
+        let mut placed = Vec::with_capacity(positions.len());
         for (v, &p) in positions.iter().enumerate() {
             let p = Vec3::from_array(p);
             let mut at = place.transform_point3(p);
@@ -720,15 +729,20 @@ pub fn rest_bounds(asset: &ParsedGltfAsset) -> Option<RigBounds> {
                     at = sum / total;
                 }
             }
-            if at.is_finite() {
-                low = low.min(at);
-                high = high.max(at);
+            all = with(all, at);
+            placed.push(at);
+        }
+        for corners in triangles(mesh, placed.len()) {
+            let [a, b, c] = corners.map(|i| placed[i]);
+            if (b - a).cross(c - a).length_squared() > 1e-20 {
+                drawn = [a, b, c].into_iter().fold(drawn, with);
             }
         }
     }
-    low.cmple(high)
-        .all()
-        .then(|| (Vec3::new(low.x, -high.z, low.y), Vec3::new(high.x, -low.z, high.y)))
+    [drawn, all]
+        .into_iter()
+        .find(|(low, high)| low.cmple(*high).all())
+        .map(|(low, high)| (Vec3::new(low.x, -high.z, low.y), Vec3::new(high.x, -low.z, high.y)))
 }
 
 /// Parse and validate a package-local `.glb` or `.gltf` asset using `bridge`
@@ -4078,6 +4092,17 @@ pub(crate) mod tests {
         assert_eq!(rest_bounds(&asset(None)), Some((Vec3::new(10., -6., 0.), Vec3::new(12., 0., 4.))));
         // Skinned: the joint places it, not the mesh's node.
         assert_eq!(rest_bounds(&asset(Some(0))), Some((Vec3::new(0., -6., 100.), Vec3::new(2., 0., 104.))));
+        // Points far out count neither in a triangle without area nor in none.
+        let mut far = asset(Some(0));
+        let mesh = &mut far.roots[0].primitives[0].mesh;
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0., 0.], [2., 4., 0.], [0., 0., 6.], [-300., -20., 450.], [300., 260., -250.]]);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 5]));
+        mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1., 0., 0., 0.]; 5]));
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2, 3, 3, 3]));
+        assert_eq!(rest_bounds(&far), rest_bounds(&asset(Some(0))));
+        // With nothing but points, they are the extent.
+        far.roots[0].primitives[0].mesh.insert_indices(Indices::U32(vec![3, 3, 3, 4, 4, 4]));
+        assert_eq!(rest_bounds(&far), Some((Vec3::new(-300., -450., 80.), Vec3::new(300., 250., 360.))));
         let mut empty = asset(None);
         empty.roots[0].primitives.clear();
         assert_eq!(rest_bounds(&empty), None);

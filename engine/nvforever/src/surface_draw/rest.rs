@@ -92,7 +92,7 @@ impl<'a> Vertices<'a> {
 }
 
 /// The triangles of a mesh, by vertex.
-pub(super) fn triangles(mesh: &Mesh, count: usize) -> impl Iterator<Item = [usize; 3]> + '_ {
+pub(crate) fn triangles(mesh: &Mesh, count: usize) -> impl Iterator<Item = [usize; 3]> + '_ {
     let mut indices: Box<dyn Iterator<Item = usize>> = match mesh.indices() {
         Some(indices) => Box::new(indices.iter()),
         None => Box::new(0..count),
