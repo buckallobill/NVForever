@@ -233,6 +233,7 @@ fn host_game(f: &Fixture) -> (Game<'_>, FormId) {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
+    g.set_actor_place(FormId::PLAYER_REF, Some(FormId(HOST_CELL)), [0.0; 3], 0.0).unwrap();
     g.player_entered(Some(FormId(HOST_CELL)));
     let guest = g.world.place(FormId::PLAYER_BASE, Some(FormId(GUEST_CELL)), [250.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
     g.coop_actors.insert(guest, "P2".into());
