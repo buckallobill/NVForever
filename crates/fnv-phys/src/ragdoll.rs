@@ -451,7 +451,8 @@ fn meets(passes: &HashMap<u32, u32>, rag: u32, other: Option<Owner>) -> bool {
 /// an animated skeleton): the nearest rotation is used.
 /// An actor's joints as its own skeleton holds them [design]: where the pose it is built in puts a child's anchor apart
 /// from its parent's (a man's elbows: 2.4 units along the upper arm), the parent's anchor moves to the child's, so that
-/// no bone is drawn longer or shorter than the skeleton's. Far apart is a pose gone wrong and is left to the joint.
+/// no bone is drawn longer or shorter than the skeleton's. Far apart is a pose gone wrong and is left to the joint. A
+/// slider's and a spring's anchors are apart by design: that is their travel and their length.
 fn fit_anchors(data: &Arc<Ragdoll>, nodes: &[Option<Iso>], cut: &[usize], f: f32, k: f32) -> Arc<Ragdoll> {
     let pose = |i: usize| {
         let mut local = data.bodies.get(i)?.object.body_transform;
@@ -463,7 +464,8 @@ fn fit_anchors(data: &Arc<Ragdoll>, nodes: &[Option<Iso>], cut: &[usize], f: f32
         let Some((a, b)) = pose(j.a).zip(pose(j.b)) else { continue };
         let child = a.rotation * (vec3(j.pivot_a) * (f * k)) + a.translation;
         let apart = (child - (b.rotation * (vec3(j.pivot_b) * (f * k)) + b.translation)).length() / k;
-        if cut.contains(&ji) || !(apart > 0.25 && apart < 8.0) {
+        let by_design = matches!(j.kind, JointKind::Prismatic { .. } | JointKind::Spring { .. });
+        if by_design || cut.contains(&ji) || !(apart > 0.25 && apart < 8.0) {
             continue;
         }
         let seat = b.rotation.inverse() * (child - b.translation) / (f * k);

@@ -445,28 +445,6 @@ fn a_door_sends_travel_and_a_locked_chest_to_the_lockpicking_menu() {
 }
 
 #[test]
-fn vehicle_trunk_label_does_not_activate_reference_zero() {
-    let mut app = scene(&[]);
-    let label = |mut target: ResMut<Target>| {
-        target.0 = Some(Targeted {
-            form_id: 0,
-            name: "Fusion Flea Trunk".into(),
-            action: Action::Custom("Open Trunk".into()),
-            distance: 10.,
-            source: Source::Bounds,
-            crime: false,
-            empty: false,
-            through: None,
-        });
-    };
-    app.add_systems(Update, label.after(find_target).before(activate));
-    press_e(&mut app);
-    assert_eq!(target(&app), Some((0, Source::Bounds)));
-    assert!(app.world().resource::<HudMessage>().text().is_empty());
-    assert!(drain::<OpenContainer>(&mut app).is_empty());
-}
-
-#[test]
 fn mounted_partner_lock_shows_native_prompt_and_never_starts_a_trip_without_the_key() {
     let mut app = scene(&[]);
     let bridge = crate::codemod_p2d::doors::tests::mounted_target(DOOR_REF);

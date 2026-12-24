@@ -7329,6 +7329,7 @@ impl Rider<'_, '_> {
         if self.vehicle_took_seat() {
             return;
         }
+        (self.seat.aloft, self.seat.speed) = (false, 0.0);
         // Travel already chose a new position. Never return to the old world.
         if self.seat.hold.take().is_none() || self.seat.moved_away {
             self.seat.seated = false;

@@ -463,36 +463,6 @@ impl InventoryMessage {
     }
 }
 
-#[cfg(test)]
-mod exchange_tests {
-    use super::*;
-    use fnv_sim::{FormId, inventory::Inventory};
-
-    #[test]
-    fn insufficient_duplicate_debits_and_overflow_are_atomic() {
-        let mut inv = Inventory::default();
-        inv.add(FormId(1), 5);
-        inv.add(FormId(2), i32::MAX);
-        let before = inv.clone();
-        let mut x = Exchange { take: vec![(1, 4), (1, 2)], give: vec![(2, 1)] };
-        assert!(x.commit(&mut inv).is_err());
-        assert_eq!(inv, before);
-        x.take.pop();
-        assert!(x.commit(&mut inv).is_err());
-        assert_eq!(inv, before);
-        x.give = vec![(3, 2)];
-        assert_eq!(x.commit(&mut inv), Ok(()));
-        assert_eq!((inv.count(FormId(1)), inv.count(FormId(3))), (1, 2));
-    }
-
-    #[test]
-    fn inventory_replication_round_trip() {
-        let msg = InventoryMessage::Apply { session: 11, ticket: 42, owner: "test".into(),
-            exchange: Exchange { take: vec![(15, 10)], give: vec![(7, 1)] } };
-        assert_eq!(msg.encode().as_deref().and_then(InventoryMessage::decode), Some(msg));
-    }
-}
-
 /// Engine bridge trait implemented by `nvf_play::codemod_p3a::Phase3aBridge`
 /// (and test doubles in `fnv-codemod` unit tests).
 pub trait Phase3aHost: Send + Sync {
@@ -736,6 +706,36 @@ impl ModRateLimiter {
 
     pub fn clear(&mut self) {
         self.buckets.clear();
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+    use fnv_sim::{FormId, inventory::Inventory};
+
+    #[test]
+    fn insufficient_duplicate_debits_and_overflow_are_atomic() {
+        let mut inv = Inventory::default();
+        inv.add(FormId(1), 5);
+        inv.add(FormId(2), i32::MAX);
+        let before = inv.clone();
+        let mut x = Exchange { take: vec![(1, 4), (1, 2)], give: vec![(2, 1)] };
+        assert!(x.commit(&mut inv).is_err());
+        assert_eq!(inv, before);
+        x.take.pop();
+        assert!(x.commit(&mut inv).is_err());
+        assert_eq!(inv, before);
+        x.give = vec![(3, 2)];
+        assert_eq!(x.commit(&mut inv), Ok(()));
+        assert_eq!((inv.count(FormId(1)), inv.count(FormId(3))), (1, 2));
+    }
+
+    #[test]
+    fn inventory_replication_round_trip() {
+        let msg = InventoryMessage::Apply { session: 11, ticket: 42, owner: "test".into(),
+            exchange: Exchange { take: vec![(15, 10)], give: vec![(7, 1)] } };
+        assert_eq!(msg.encode().as_deref().and_then(InventoryMessage::decode), Some(msg));
     }
 }
 

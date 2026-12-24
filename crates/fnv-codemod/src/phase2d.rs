@@ -1313,6 +1313,21 @@ pub fn validate_winch_length(rest_length: f32) -> Result<f32, String> {
     Ok(rest_length)
 }
 
+#[derive(Clone, Debug)]
+pub struct DoorEvent {
+    pub token: HandleToken,
+    pub kind: crate::owned_handles::HandleKind,
+    pub persist_id: Option<String>,
+    pub door: u32,
+    pub from_cell: u32,
+    pub to_cell: u32,
+    pub to_worldspace: u32,
+    pub phase: &'static str,
+    pub pos: [f32;3],
+    pub rot: [f32;4],
+    pub seat_pos: [f32;3],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,19 +1351,4 @@ mod tests {
         let t = validate_torque([1e20, 0.0, 0.0]).expect("huge finite torque");
         assert!((t[0] - MAX_VEHICLE_TORQUE_NM).abs() < 1.0 && t[1] == 0.0 && t[2] == 0.0, "got {t:?}");
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct DoorEvent {
-    pub token: HandleToken,
-    pub kind: crate::owned_handles::HandleKind,
-    pub persist_id: Option<String>,
-    pub door: u32,
-    pub from_cell: u32,
-    pub to_cell: u32,
-    pub to_worldspace: u32,
-    pub phase: &'static str,
-    pub pos: [f32;3],
-    pub rot: [f32;4],
-    pub seat_pos: [f32;3],
 }
