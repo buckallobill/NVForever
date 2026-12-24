@@ -369,6 +369,16 @@ fn vehicle_rear_signals_follow_pedals_and_engaged_gear() {
 }
 
 impl LiveVehicle {
+    /// Off the ground, and its riders with it: every wheel is. A hover boat rides what is
+    /// under it and never is; an aircraft without wheels is, a metre up.
+    fn aloft(&self) -> bool {
+        match self.spec.drive_kind {
+            DriveKind::HoverBoat => false,
+            DriveKind::VtolAircraft if self.last_state.wheels.is_empty() => self.last_state.altitude > 70.0,
+            _ => !self.last_state.wheels.is_empty() && !self.last_state.wheels.iter().any(|w| w.grounded),
+        }
+    }
+
     fn driving_controls(&self) -> VehicleControls {
         let controls = self.remote_controls.unwrap_or(self.controls);
         if self.spec.drive_kind != DriveKind::Wheeled {
@@ -1813,6 +1823,32 @@ impl Phase2dBridge {
             }
         }
         found
+    }
+
+    /// The vehicle's wheels are all off the ground ([`LiveVehicle::aloft`]); false for one
+    /// that is not there.
+    pub fn vehicle_aloft(&self, token: HandleToken) -> bool {
+        self.lock().vehicles.get(&token).is_some_and(|v| v.aloft())
+    }
+
+    /// Take the player out of a vehicle's seat without putting it beside the vehicle: a fast
+    /// travel leaves the vehicle where it is. Whether the player sat in one.
+    pub fn leave_seat_for_travel(&self) -> bool {
+        let mut st = self.lock();
+        let mut sat = false;
+        for v in st.vehicles.values_mut() {
+            for slot in &mut v.seats {
+                if *slot == Some(PLAYER_REF) {
+                    *slot = None;
+                    sat = true;
+                    info!("mod car: the player travels out of {}; it stays where it is", v.vehicle_key);
+                }
+            }
+        }
+        if sat {
+            st.holding_player_seat = false;
+        }
+        sat
     }
 
     /// Tracked crew stations are selected by proximity, including the rear row.
@@ -3508,7 +3544,7 @@ pub(crate) fn post_physics_vehicles(
                     for _ in 0..steps {
                         hooks.push(Phase2bEvent::MovementTick {
                             actor: FormId::PLAYER_REF, dt: phys.world.params.dt, feet, velocity,
-                            grounded, swimming: false, sliding: false, wall_normal: None,
+                            grounded: grounded && !seat.off_ground(), swimming: false, sliding: false, wall_normal: None,
                         });
                     }
                 }
@@ -3590,13 +3626,16 @@ pub(crate) fn post_physics_vehicles(
                     let world_pos = attached.map_or_else(
                         || transform_point(v.last_state.pos, v.last_state.rot, local), |p| p.pos);
                     if *actor == PLAYER_REF {
+                        seat.seated = true;
+                        seat.aloft = v.aloft();
+                        seat.speed = Vec3::from_array(v.last_state.linear_vel).length();
                         attachments::lock_player(phys, &mut player, &mut seat, world_pos);
                         let fwd = rotate_vec3_by_quat(v.last_state.rot, [0.0, 1.0, 0.0]);
                         let right = rotate_vec3_by_quat(v.last_state.rot, [1.0, 0.0, 0.0]);
                         if attached.is_none() && fwd[0].hypot(fwd[1]) > 1e-4 {
                             player.heading = fwd[0].atan2(fwd[1]).rem_euclid(std::f32::consts::TAU);
                         }
-                        let grounded = v.last_state.wheels.iter().any(|w| w.grounded);
+                        let grounded = !v.aloft();
                         seated_player_tick = Some((world_pos, v.last_state.linear_vel, grounded));
                         if matches!(v.spec.drive_kind, DriveKind::Wheeled) {
                             let mut f_sum = 0.0f32;

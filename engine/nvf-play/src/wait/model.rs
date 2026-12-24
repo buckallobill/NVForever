@@ -307,10 +307,12 @@ pub enum Refusal {
     OwnedBed,
     /// The player's Wait Only Seated tweak, and the player does not sit [design: docs/design/tweaks.md].
     NotSeated,
+    /// The player sits in a vehicle or is mounted.
+    InVehicle,
 }
 
 impl Refusal {
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
     pub const ALL: [Refusal; Refusal::COUNT] = [
         Refusal::Forbidden,
         Refusal::UnderWater,
@@ -320,6 +322,7 @@ impl Refusal {
         Refusal::Trespassing,
         Refusal::OwnedBed,
         Refusal::NotSeated,
+        Refusal::InVehicle,
     ];
 
     /// For the log.
@@ -333,6 +336,7 @@ impl Refusal {
             Refusal::Trespassing => "trespassing",
             Refusal::OwnedBed => "someone else's bed",
             Refusal::NotSeated => "not seated (tweak)",
+            Refusal::InVehicle => "in a vehicle or mounted",
         }
     }
 }
@@ -356,6 +360,11 @@ pub struct RefusalWords {
     pub owned_bed: String,
     /// NVForever's own: no setting exists for the tweak's refusal.
     pub not_seated: String,
+    /// NVForever's own: the player sits in a vehicle or is mounted.
+    pub in_vehicle: String,
+    /// A mod's own words for that, about its seat or mount (`SetRideWaitText`): forgotten
+    /// when the player gets off.
+    pub own_vehicle: Option<String>,
 }
 
 impl Default for RefusalWords {
@@ -371,6 +380,8 @@ impl Default for RefusalWords {
             hostiles_sleep: s("You cannot sleep with enemies close by."),
             owned_bed: s("This bed belongs to someone else."),
             not_seated: s("You can only wait while sitting down."),
+            in_vehicle: s("You cannot wait while in a vehicle."),
+            own_vehicle: None,
         }
     }
 }
@@ -404,6 +415,7 @@ impl RefusalWords {
             (Refusal::HostilesNear, true) => &self.hostiles_sleep,
             (Refusal::OwnedBed, _) => &self.owned_bed,
             (Refusal::NotSeated, _) => &self.not_seated,
+            (Refusal::InVehicle, _) => self.own_vehicle.as_deref().unwrap_or(&self.in_vehicle),
         }
     }
 
@@ -416,7 +428,7 @@ impl RefusalWords {
             (Refusal::HostilesNear, false) => Some("sNoWaitHostilActorsNear"),
             (Refusal::HostilesNear, true) => Some("sNoSleepHostileActorsNear"),
             (Refusal::OwnedBed, _) => Some("sNoSleepInOwnedBed"),
-            (Refusal::Falling | Refusal::Radiation | Refusal::Trespassing | Refusal::NotSeated, _) => None,
+            (Refusal::Falling | Refusal::Radiation | Refusal::Trespassing | Refusal::NotSeated | Refusal::InVehicle, _) => None,
         }
     }
 }
@@ -427,6 +439,15 @@ mod tests {
 
     fn cal(day: f32, month: f32, hour: f32) -> Calendar {
         Calendar { year: 2281.0, month, day, hour, days_passed: 6.44 }
+    }
+
+    #[test]
+    fn in_a_vehicle_the_line_is_the_mods_or_the_engines_own() {
+        let mut w = RefusalWords::default();
+        assert_eq!(w.line(Refusal::InVehicle, false), "You cannot wait while in a vehicle.");
+        w.own_vehicle = Some("You cannot wait while riding.".into());
+        assert_eq!(w.line(Refusal::InVehicle, false), "You cannot wait while riding.");
+        assert_eq!(RefusalWords::setting(Refusal::InVehicle, false), None);
     }
 
     #[test]

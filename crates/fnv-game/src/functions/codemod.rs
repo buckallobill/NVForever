@@ -328,6 +328,22 @@ impl Game<'_> {
                 self.gaps.ride_lean_request = Some(limits);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
+            "setrideairborne" => {
+                let aloft = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() => *n != 0.0,
+                    _ => return Some(Err("SetRideAirborne takes 0 or 1".to_string())),
+                };
+                self.gaps.ride_airborne_request = Some(aloft);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridewaittext" => {
+                let text = match args.first() {
+                    Some(XVal::Str(text)) if text.chars().count() <= 160 => text.clone(),
+                    _ => return Some(Err("SetRideWaitText takes a text of up to 160 characters".to_string())),
+                };
+                self.gaps.ride_wait_text_request = Some(text);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
             "setridehandling" => {
                 let mut handling = [0.0_f32; 12];
                 let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.0, 180.0, 3.0, 3.0, 6.0, 90.0, 3.0];

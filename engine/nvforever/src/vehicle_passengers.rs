@@ -2420,6 +2420,13 @@ fn handle_guest_coop_sync(
                         if let Some(ps) = world_p.player_seat.as_deref_mut() {
                             ps.hold = Some(seat_info.seat_world_game);
                             ps.seated = true;
+                            // A guest passenger is in the air with its car; the host's wheels
+                            // are in the car's copy here.
+                            ps.aloft = match v.kind {
+                                LiveVehicleRef::Car(token) => world_p.bridge2d.as_deref().is_some_and(|b| b.vehicle_aloft(token)),
+                                LiveVehicleRef::Bike(_) => false,
+                            };
+                            ps.speed = Vec3::from_array(v.velocity).length();
                             ps.leave = false;
                         }
                         if let Some(p) = world_p.player.as_deref_mut() {
@@ -3150,6 +3157,7 @@ fn apply_seated_actor_poses(
                         ps.attached = true;
                         ps.hold = Some(pose.pos);
                         ps.seated = true;
+                        (ps.aloft, ps.speed) = (false, 0.0);
                         ps.leave = false;
                     }
                     if let Some(p) = world_p.player.as_deref_mut() {

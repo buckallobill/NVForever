@@ -118,7 +118,10 @@ are tried in, are NVForever's reading [hypothesis unless marked]:
      Leg, Costs a Nuka-Cola) change the map's answer only [not built for the scripts'
      check].
 3. **In the air**: the player's collision body is not on the ground (falling,
-   jumping). Text `sNoFastTravelInAir`.
+   jumping). Text `sNoFastTravelInAir`. In a mod's vehicle or on its mount the player is in
+   the air only while that is (`PlayerSeat::off_ground`). **Moving**: a ride faster than a
+   run (350 units a second) refuses with NVForever's own line [design]. A car stays where it
+   is when the player travels out of it.
 4. **In combat**: a hostile actor near has detected the player — the music's battle
    test (`crate::music`, `MusicCues::combat`) [hypothesis: the player's own combat state
    is not modelled apart from it]. Text `sNoFastTravelCombat`.

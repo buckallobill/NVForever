@@ -405,6 +405,8 @@ pub(super) fn lock_player(
     player.feet = pos;
     if let Some(c) = phys.player.as_mut() {
         phys.world.place_character(c, pos);
+        // `place_character` leaves it off the ground; what holds it says whether it is.
+        seat.ground(c);
     }
     phys.prev_feet = pos;
 }
@@ -681,6 +683,11 @@ pub(super) fn follow(
                 .emit(a.owner.clone(), a.event(true, pose.pos, "attached"));
         }
         if a.actor == PLAYER_REF {
+            // A mount is on the ground unless its mod says otherwise; `seated` first, so the
+            // lock knows the player rides.
+            seat.seated = true;
+            seat.aloft = false;
+            seat.speed = a.velocity.length();
             lock_player(&mut phys, &mut player, &mut seat, pose.pos);
             seat.attached = true;
             seat.seated = true;
