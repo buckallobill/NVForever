@@ -4822,6 +4822,8 @@ mod tests {
         assert!(!layers.places_camera(), "nor does one without weight");
         assert!(layers.set_layer("mod", "eye", CameraLayerSpec { weight: 1.0, ..eye }));
         assert!(layers.places_camera());
+        // The layers rest only once the player's eye is known: `commit_camera_layer_ticks` notes it each frame.
+        layers.note_eye([0.0; 3]);
         layers.set_resting(true);
         assert!(!layers.places_camera(), "at rest under the Pip-Boy");
     }
