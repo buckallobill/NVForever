@@ -91,6 +91,7 @@ impl Plugin for SurfaceDrawPlugin {
                 .after(crate::codemod_vfx::drive_vfx)
                 .after(nvf_play::PlaySet::Sync),
         );
+        app.add_systems(Last, follow_shape);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .insert_resource(room)
@@ -202,6 +203,19 @@ impl Waiting {
     fn over(&self, gate: &PipelineGate, now: f32) -> bool {
         let asked = gate.frames().wrapping_sub(self.frame) >= early::FRAMES && gate.pending_uploads() == 0;
         now - self.since >= COMPILING || (asked && gate.busy() == 0)
+    }
+}
+
+/// On the twin of a [`Waiting`].
+#[derive(Component)]
+struct Twin;
+
+/// A twin has its part's shape, whatever moves that.
+fn follow_shape(mut twins: Query<(&ChildOf, &mut MeshMorphWeights), With<Twin>>, parts: Query<&MeshMorphWeights, Without<Twin>>) {
+    for (of, mut shape) in &mut twins {
+        if let Ok(part) = parts.get(of.parent()) {
+            shape.clone_from(part);
+        }
     }
 }
 
@@ -344,7 +358,7 @@ struct Stores<'w, 's> {
     places: Query<'w, 's, &'static GlobalTransform>,
     transforms: Query<'w, 's, &'static Transform>,
     shown: Query<'w, 's, &'static Visibility>,
-    morphs: Query<'w, 's, (), With<MeshMorphWeights>>,
+    morphs: Query<'w, 's, &'static MeshMorphWeights>,
     standard_events: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
     pbr_events: MessageReader<'w, 's, AssetEvent<CodemodPbrMaterial>>,
 }
@@ -724,15 +738,19 @@ fn wait(had: Option<Waiting>, entity: Entity, material: &SurfaceMaterial, gate: 
         }
         commands.entity(had.twin).try_despawn();
         if same {
+            debug!("surface: a part kept what it had for {:.0} ms, until its new look's shader was there", (now - had.since) * 1000.0);
             return None;
         }
     }
     let (_, mesh, _, _, _, skin) = stores.parts.get(entity).ok()?;
     let (mesh, skin) = (mesh.clone(), skin.cloned());
     let material = stores.looks.add(material.clone());
-    let mut twin = commands.spawn((mesh, MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Inherited, NoFrustumCulling, ChildOf(entity)));
+    let mut twin = commands.spawn((Twin, mesh, MeshMaterial3d(material.clone()), Transform::IDENTITY, Visibility::Inherited, NoFrustumCulling, ChildOf(entity)));
     if let Some(skin) = skin {
         twin.insert(skin);
+    }
+    if let Ok(shape) = stores.morphs.get(entity) {
+        twin.insert(shape.clone());
     }
     Some(Waiting { entity, twin: twin.id(), material, since: now, frame: gate.frames() })
 }
@@ -790,10 +808,9 @@ fn dress(object: &mut Object, parts: Vec<Entity>, blank: &Handle<Image>, shelf: 
             },
         };
         let other = had.as_ref().is_none_or(|had| stores.looks.get(&had.material).is_some_and(|old| other_shader(old, &material)));
-        // Not a model that is still unseen, nor what would be seen twice through itself. A twin
-        // of a part with morph targets would not follow them.
+        // Not a model that is still unseen, nor what would be seen twice through itself.
         let solid = matches!(material.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
-        if let Some(gate) = gate.filter(|_| other && solid && object.held.is_none() && !stores.morphs.contains(entity)) {
+        if let Some(gate) = gate.filter(|_| other && solid && object.held.is_none()) {
             let on = waited.iter().position(|w| w.entity == entity).map(|i| waited.swap_remove(i));
             if let Some(waiting) = wait(on, entity, &material, gate, shelf.now, commands, stores) {
                 object.waiting.push(waiting);
@@ -1096,7 +1113,9 @@ mod tests {
     fn a_first_look_goes_on_only_once_it_can_be_drawn() {
         let (mut world, _, door) = car(0.0);
         let own = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
-        world.entity_mut(door).insert((GltfMaterialName("cloth".into()), MeshMaterial3d(own)));
+        // With a shape of its own, as a horse's gear has.
+        let shape = |to: f32| MeshMorphWeights::Value { weights: vec![to] };
+        world.entity_mut(door).insert((GltfMaterialName("cloth".into()), MeshMaterial3d(own), shape(0.25)));
         let looks = BTreeMap::from([("cloth".to_owned(), Look { roughness: Some(0.4), ..default() })]);
         let gate = PipelineGate::default();
         let step = |world: &mut World, object: Object, now: f32| {
@@ -1118,6 +1137,15 @@ mod tests {
         let (object, done) = step(&mut world, Object::new(Arc::new(SurfaceState { materials: looks, ..default() })), 0.0);
         assert!(!done && !worn(&world), "it would be drawn as a flat shape");
         assert_eq!(twins(&world), 1, "something must ask for the shader");
+        let twin = world.get::<Children>(door).expect("a twin")[0];
+        let drawn = |world: &World| match world.get::<MeshMorphWeights>(twin) {
+            Some(MeshMorphWeights::Value { weights }) => weights.clone(),
+            _ => Vec::new(),
+        };
+        assert_eq!(drawn(&world), [0.25]);
+        world.entity_mut(door).insert(shape(0.75));
+        world.run_system_once(follow_shape).expect("system");
+        assert_eq!(drawn(&world), [0.75], "in another shape it would show beside the part");
         for _ in 0..early::FRAMES {
             gate.set_busy_for_test(1);
         }
