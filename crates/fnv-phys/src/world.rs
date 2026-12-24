@@ -515,6 +515,9 @@ pub struct PhysWorld {
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
     /// Car cabins one actor's ragdoll goes over ([`PhysWorld::set_ragdoll_roofs`]).
     pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
+    /// How code mods have an actor's body fall while it is limp
+    /// ([`PhysWorld::set_limp_feel`]), by actor reference FormID.
+    pub(crate) limp: BTreeMap<u32, crate::ragdoll::Limp>,
     /// Gore pieces by their id (`crate::gore`).
     pub(crate) gore: BTreeMap<u32, RigidBodyHandle>,
     /// Code Mods 0.4 dynamic destructible debris chunks by monotonic id.
@@ -633,6 +636,7 @@ impl PhysWorld {
             kept_cuts: HashMap::new(),
             passes_ragdoll: HashMap::new(),
             roofs: (0, Vec::new()),
+            limp: BTreeMap::new(),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
             next_debris_id: 1,
@@ -1286,8 +1290,14 @@ impl PhysWorld {
             struck_ragdolls.extend(self.ragdoll_of.get(&h).map(|o| o.0));
             n += 1;
         }
-        for id in struck_ragdolls {
+        struck_ragdolls.dedup();
+        for &id in &struck_ragdolls {
             self.unsettle_ragdoll(id);
+        }
+        if !self.limp.is_empty() {
+            for id in struck_ragdolls.into_iter().collect::<std::collections::BTreeSet<_>>() {
+                self.scatter_limbs(id);
+            }
         }
         n
     }
@@ -1885,6 +1895,7 @@ impl PhysWorld {
             self.lift_over_roofs();
             self.open_knees();
             self.brace_limbs();
+            self.soften_limbs();
             let thrown = self.thrown_speeds();
             let places = self.thrown_places(&thrown);
             self.step_world();
@@ -2258,6 +2269,7 @@ impl PhysWorld {
             kept_cuts: self.kept_cuts.clone(),
             passes_ragdoll: self.passes_ragdoll.clone(),
             roofs: self.roofs.clone(),
+            limp: self.limp.clone(),
             gore: self.gore.clone(),
             debris_bodies: self.debris_bodies.clone(),
             next_debris_id: self.next_debris_id,

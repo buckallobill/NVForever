@@ -68,6 +68,7 @@ impl Plugin for CodemodRigPlugin {
                     .run_if(resource_exists::<PhysState>),
             )
             .add_systems(PostUpdate, mark_down.after(drive_rigs))
+            .add_systems(PostUpdate, set_limp_feels.before(drive_rigs).run_if(resource_exists::<PhysState>))
             .add_systems(
                 PostUpdate,
                 pose_rigs
@@ -249,6 +250,34 @@ type Living<'w, 's> = Query<
     (Entity, &'static ActorRig, Option<&'static crate::outfits::Dressed>, Has<Corpse>),
     Without<DrawOnly>,
 >;
+
+/// Give the physics world what mods asked of limp bodies (`limp-bodies`), and take it back
+/// when they let go or end. `set`: whom it was given for; a new physics world has none.
+fn set_limp_feels(bridge: Option<Res<Phase4aBridge>>, mut phys: ResMut<PhysState>, mut set: Local<HashSet<u32>>) {
+    let wanted = bridge.as_deref().map(Phase4aBridge::limp_feels).unwrap_or_default();
+    if wanted.is_empty() && set.is_empty() {
+        return;
+    }
+    set.retain(|id| {
+        let kept = wanted.contains_key(id);
+        if !kept {
+            phys.world.set_limp_feel(*id, None);
+        }
+        kept
+    });
+    for (id, feel) in wanted {
+        let feel = fnv_phys::LimpFeel {
+            soft: feel.soft,
+            pull: feel.pull,
+            scatter: feel.scatter,
+            relaxed: feel.relaxed.into_iter().map(|j| fnv_phys::RelaxedJoint { bone: j.bone, bend: j.bend, out: j.out }).collect(),
+        };
+        if phys.world.limp_feel(id) != Some(&feel) {
+            phys.world.set_limp_feel(id, Some(feel));
+        }
+        set.insert(id);
+    }
+}
 
 /// Build, drop, command and move the rigs (module notes).
 #[allow(clippy::too_many_arguments)]

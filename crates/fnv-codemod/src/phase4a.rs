@@ -751,6 +751,60 @@ pub enum Phase4aCommand {
     DestroyRig {
         token: HandleToken,
     },
+    /// How `actor`'s body falls while it is limp; `None`: as the original game's.
+    SetLimpFeel {
+        actor: u32,
+        feel: Option<LimpFeel>,
+    },
+}
+
+/// Actors one mod may have a [`LimpFeel`] on; past it the one it asked for first is let go.
+pub const MAX_LIMP_FEELS_PER_MOD: usize = 64;
+/// Joints one [`LimpFeel`] may name.
+pub const MAX_RELAXED_JOINTS: usize = 32;
+/// The most of each part of a [`LimpFeel`] (`fnv_phys::LimpFeel` has the same limits).
+pub const MAX_LIMP_SOFT: f32 = 0.5;
+pub const MAX_LIMP_PULL: f32 = 0.33;
+
+/// How a limp body falls (`limp-bodies`), as `fnv_phys::LimpFeel` has it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LimpFeel {
+    pub soft: f32,
+    pub pull: f32,
+    pub scatter: f32,
+    pub relaxed: Vec<RelaxedJoint>,
+}
+
+/// Where one joint rests, radians.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelaxedJoint {
+    pub bone: String,
+    pub bend: f32,
+    pub out: f32,
+}
+
+pub fn validate_limp_feel(actor: u32, feel: &LimpFeel) -> Result<(), String> {
+    if actor == 0 {
+        return Err("actor ref cannot be 0".into());
+    }
+    for (name, value, most) in [("soft", feel.soft, MAX_LIMP_SOFT), ("pull", feel.pull, MAX_LIMP_PULL), ("scatter", feel.scatter, 1.0)] {
+        if !(0.0..=most).contains(&value) {
+            return Err(format!("{name} must be 0 to {most}"));
+        }
+    }
+    if feel.relaxed.len() > MAX_RELAXED_JOINTS {
+        return Err(format!("at most {MAX_RELAXED_JOINTS} relaxed joints"));
+    }
+    for j in &feel.relaxed {
+        if j.bone.is_empty() || j.bone.len() > MAX_BONE_NAME_BYTES {
+            return Err(format!("a relaxed joint's bone name must be 1..={MAX_BONE_NAME_BYTES} bytes"));
+        }
+        let turn = -std::f32::consts::PI..=std::f32::consts::PI;
+        if !turn.contains(&j.bend) || !turn.contains(&j.out) {
+            return Err("a relaxed joint's bend and out must be between -pi and pi radians".into());
+        }
+    }
+    Ok(())
 }
 
 /// Delivered to [`Phase4aHost`] in commit order.

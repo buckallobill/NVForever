@@ -639,3 +639,20 @@ heights read for 30 s.
   when a ragdoll in water comes to rest; at exit `physics: N loose item bodies in water at
   exit: <ref> (floats|sinks, its top N units from the surface), ...`. Smoke
   `ragdoll-floats`, `loose-items-float`.
+
+## 9. A limp body a code mod asked for [design]
+
+`PhysWorld::set_limp_feel` (`crates/fnv-phys/src/ragdoll/soft.rs`), per actor, off for
+everyone no mod asked for: their ragdolls take the same steps bit for bit.
+
+- **Soft stops.** The motor that holds a joint's friction (§4) is turned up while the joint
+  moves towards a limit: per second 60 at the limit itself, falling with the square of the
+  distance to nothing at the edge of the soft part (a share of the range, at most 0.5
+  radians). Its target is no turning, so it only takes speed away. The hard limits stay.
+- **Pull.** A pair of turns on a limb and what it hangs from, at most a third of the torque
+  the limb's own weight has about the joint, less the faster it already turns that way. Off
+  while a thrown rider is braced (§4) and faded out once every part is slow.
+- **Scatter.** A body thrown at 150 units a second or more: each arm and leg gets a swing of
+  its own, from the actor and the number of the throw, so it repeats; somebody upright also
+  turns over with the feet behind. The mean velocity of the swings is taken out and all
+  speeds are scaled down to the energy the throw had.

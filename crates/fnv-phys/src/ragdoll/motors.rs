@@ -225,6 +225,11 @@ impl PhysWorld {
         if b.body_type() != kind {
             b.set_body_type(kind, true);
         }
+        if mode != BodyMode::Powered {
+            if let Some(r) = self.ragdolls.get_mut(&form_id) {
+                r.powered.remove(&body);
+            }
+        }
         if mode == BodyMode::Limp {
             for h in joints {
                 if let Some(j) = self.w.impulse_joints.get_mut(h, true) {
@@ -283,6 +288,9 @@ impl PhysWorld {
             // body b's frame to body a's frame: fb⁻¹ · Lb⁻¹ · rel · La · fa.
             let q = (fb.inverse() * lb.rotation.inverse() * rel.normalize() * la.rotation * fa).normalize();
             set.push((main, axis_angles(q), *t));
+        }
+        if let Some(r) = self.ragdolls.get_mut(&form_id) {
+            r.powered.extend(set.iter().map(|(_, _, t)| t.body));
         }
         let mut n = 0;
         for (handle, angles, t) in set {

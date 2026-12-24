@@ -28,7 +28,7 @@ use fnv_codemod::phase4a::{
     SpeedClass, Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
 };
 use fnv_codemod::phase4a::{
-    GameClip, GameClipTrack, GAME_CLIP_RATE, MAX_GAME_CLIP_SECONDS, MAX_GAME_CLIP_TRACKS,
+    GameClip, GameClipTrack, LimpFeel, MAX_LIMP_FEELS_PER_MOD, GAME_CLIP_RATE, MAX_GAME_CLIP_SECONDS, MAX_GAME_CLIP_TRACKS,
 };
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
@@ -86,6 +86,8 @@ struct Inner {
     cache_most: Option<u64>,
     /// Committed physical rigs: actor by (owner, token).
     rigs: BTreeMap<(OwnerScope, HandleToken), u32>,
+    /// How limp bodies fall, by actor: the mod that asked and what for, the last asked last.
+    limp_feels: Vec<(OwnerScope, u32, LimpFeel)>,
     /// Published by the engine's rig system for `physical-rig` reads.
     layouts: HashMap<u32, RigInfo>,
     body_states: HashMap<u32, Vec<RigBodyState>>,
@@ -203,6 +205,11 @@ impl Phase4aBridge {
         actors.sort_unstable();
         actors.dedup();
         actors
+    }
+
+    /// How each actor's limp body falls, where a mod asked: the last to ask has it.
+    pub fn limp_feels(&self) -> BTreeMap<u32, LimpFeel> {
+        self.lock().limp_feels.iter().map(|(_, actor, feel)| (*actor, feel.clone())).collect()
     }
 
     /// Publish an actor's rig layout (`None`: the rig is gone).
@@ -413,6 +420,17 @@ impl Phase4aHost for Phase4aBridge {
                     Phase4aCommand::DestroyRig { token } => {
                         inner.rigs.remove(&(owner.clone(), *token));
                     }
+                    Phase4aCommand::SetLimpFeel { actor, feel } => {
+                        inner.limp_feels.retain(|(o, a, _)| o != owner || a != actor);
+                        if let Some(feel) = feel {
+                            if inner.limp_feels.iter().filter(|(o, ..)| o == owner).count() >= MAX_LIMP_FEELS_PER_MOD {
+                                if let Some(first) = inner.limp_feels.iter().position(|(o, ..)| o == owner) {
+                                    inner.limp_feels.remove(first);
+                                }
+                            }
+                            inner.limp_feels.push((owner.clone(), *actor, feel.clone()));
+                        }
+                    }
                 },
                 Phase4aAction::Scope(event) => match event {
                     ScopeEvent::HandlesReleased { owner, released } => {
@@ -438,6 +456,7 @@ impl Phase4aHost for Phase4aBridge {
                         inner.movement.retain(|(o, _), _| o != owner);
                         inner.walks.retain(|(o, _), _| o != owner);
                         inner.rigs.retain(|(o, _), _| o != owner);
+                        inner.limp_feels.retain(|(o, ..)| o != owner);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
                 },
@@ -2813,6 +2832,36 @@ mod tests {
             released: Vec::new(),
         })]);
         assert!(bridge.rig_actors().is_empty());
+
+        // How limp bodies fall: the last mod to ask has the actor, and a mod's go with it.
+        let soft = |soft| Some(LimpFeel { soft, ..Default::default() });
+        let set = |owner: &OwnerScope, actor, feel| {
+            bridge.apply_actions(&[Phase4aAction::Command { owner: owner.clone(), command: Phase4aCommand::SetLimpFeel { actor, feel } }]);
+        };
+        let retire = |owner: &OwnerScope| {
+            bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::OwnerRetired {
+                owner: owner.clone(),
+                reason: fnv_codemod::RetireReason::Unload,
+                targets: Vec::new(),
+                released: Vec::new(),
+            })]);
+        };
+        set(&a, 7, soft(0.1));
+        set(&b, 7, soft(0.2));
+        assert_eq!(bridge.limp_feels()[&7].soft, 0.2);
+        set(&a, 7, soft(0.3));
+        assert_eq!(bridge.limp_feels()[&7].soft, 0.3);
+        retire(&a);
+        assert_eq!(bridge.limp_feels()[&7].soft, 0.2, "mod-b's stays");
+        set(&b, 7, None);
+        assert!(bridge.limp_feels().is_empty());
+        for actor in 1..=MAX_LIMP_FEELS_PER_MOD as u32 + 1 {
+            set(&b, actor, soft(0.1));
+        }
+        let held = bridge.limp_feels();
+        assert!(held.len() == MAX_LIMP_FEELS_PER_MOD && !held.contains_key(&1), "the first is let go");
+        retire(&b);
+        assert!(bridge.limp_feels().is_empty());
 
         let layout = RigInfo {
             bodies: vec!["Bip01 Pelvis".into()],
