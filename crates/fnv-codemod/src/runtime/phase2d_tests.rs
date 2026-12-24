@@ -188,6 +188,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::SetModelTransform { vehicle_key, transform } => {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
+                Phase2dCommand::SetHitMaterial { vehicle_key, material } => format!("hit:{vehicle_key}:{material:?}"),
                 Phase2dCommand::Surface { .. } => "surface".into(),
                 Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
                 Phase2dCommand::AttachActor { .. } => "attach-actor".into(),
@@ -525,6 +526,11 @@ function on_init()
     assert(vehicles.set_grips(h, {open_l=0/0}) == nil)
     assert(vehicles.set_grips(bike, {turn=true}) == nil)
     assert(vehicles.set_grips(h, nil))
+    assert(vehicles.set_hit_material("buggy", "metal"))
+    local set, whynot = vehicles.set_hit_material("buggy", "leather")
+    assert(set == nil and whynot.message:find("leather") and whynot.message:find("hollow_metal"))
+    assert(vehicles.set_hit_material("", "metal") == nil)
+    assert(vehicles.set_hit_material("buggy"))
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)
@@ -551,6 +557,11 @@ end
     assert!(rec.snapshot().iter().any(|a| matches!(a,
         Phase2dAction::Command { command: Phase2dCommand::SetPivot { target, .. }, .. }
         if *target == 1.)));
+    let struck: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetHitMaterial { material, .. }, .. } => Some(material),
+        _ => None,
+    }).collect();
+    assert_eq!(struck, [Some("metal"), None]);
     let poses: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetPassengerPose { seat, local_pos, .. }, .. } => {
             Some((seat, local_pos))

@@ -864,6 +864,13 @@ interface vehicle-motion {
     record grip-hold { turn: bool, open-left: f32, open-right: f32 }
     set-grips: func(handle: owned-handle, hold: option<grip-hold>) -> result<_, error>;
 
+    // What this mod's vehicles of `vehicle-key` are struck as: the game's own impact material
+    // whose effect, sound and debris a shot, blow or blast shows on them. One of stone, dirt,
+    // grass, glass, metal, wood, organic, cloth, water, hollow_metal, organic_bug and
+    // organic_glow. With one the game leaves no decal of its own on them. `none`, as at first,
+    // is struck as dirt. In co-op every player's mod sets it, as it defines the vehicle.
+    set-hit-material: func(vehicle-key: string, material: option<string>) -> result<_, error>;
+
     // What a key moves: a body part, how far the body has turned from its standing pose to
     // its seated one (`turn`), or how far open the seat's door is (`door`).
     enum seat-part { hips, head, left-hand, right-hand, left-foot, right-foot, turn, door }
@@ -1136,6 +1143,11 @@ interface rig-chains {
     /// A joint has one tie; a new one replaces it.
     tie-rig-joint: func(handle: owned-handle, joint: string, tie: joint-tie) -> result<_, error>;
     untie-rig-joint: func(handle: owned-handle, joint: string) -> result<_, error>;
+
+    /// What the whole rig is struck as, as `vehicle-motion.set-hit-material` has it for a
+    /// vehicle. Shots and blows meet the box round the rig, not the mod's own collision
+    /// shapes, so it has one material.
+    set-rig-hit-material: func(handle: owned-handle, material: option<string>) -> result<_, error>;
 }
 
 // Host link surface. Optional exports are resolved separately.

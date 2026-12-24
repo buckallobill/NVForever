@@ -791,6 +791,10 @@ impl PhysWorld {
         self.vehicle_bodies.contains_key(&h)
     }
 
+    pub(crate) fn vehicle_collider(&self, id: u32) -> Option<ColliderHandle> {
+        self.vehicles.get(&id).map(|v| v.collider)
+    }
+
     /// Scale propulsion after driver/AI input, without changing tire or brake tuning.
     pub fn set_vehicle_power_limit(&mut self, id: u32, limit: f32) {
         if let Some(v) = self.vehicles.get_mut(&id).filter(|_| (0.0..=1.0).contains(&limit)) {
@@ -2836,6 +2840,12 @@ mod tests {
         }
         let settled = w.vehicle_state(vid).expect("state");
         assert!(settled.wheels.iter().all(|wh| wh.grounded), "all 4 wheels should be grounded: {:?}", settled.wheels);
+        // A shot at its side strikes the material it was given, none before.
+        for code in [None, Some(5), None] {
+            assert!(w.set_body_material(vid, code));
+            let h = w.queries().ray([500.0, settled.pos[1], settled.pos[2]], [-1.0, 0.0, 0.0], 1000.0, &Default::default()).expect("the body");
+            assert_eq!((h.owner.key(), h.material), (crate::world::Key::Ref(vid), code));
+        }
         assert!(settled.pos[2] > 20.0 && settled.pos[2] < 80.0, "resting height z={}", settled.pos[2]);
 
         w.set_vehicle_power_limit(vid, 0.0);

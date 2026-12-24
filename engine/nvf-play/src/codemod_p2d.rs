@@ -589,6 +589,8 @@ struct Phase2dState {
     def_owners: BTreeMap<String, OwnerScope>,
     /// How each `(mod_id, vehicle_key)` model maps to game space, as its mod set it.
     model_transforms: BTreeMap<(String, String), ModelTransform>,
+    /// What each `(mod_id, vehicle_key)` is struck as (`fnv_combat::fx::body_material`).
+    hit_materials: BTreeMap<(String, String), u32>,
     /// Co-op guest: the host vehicles (`coop_net`) whose trunk the local mod opened.
     guest_trunk_requests: Vec<u64>,
     /// Co-op guest: the host vehicles (`coop_net`) the local mod repaired.
@@ -644,6 +646,13 @@ impl Phase2dState {
     /// A parked object or an unbound guest copy has no visible or interactive body.
     fn hidden(&self, v: &LiveVehicle) -> bool {
         if self.coop_guest_mode { v.coop_net.is_none() } else { v.parked }
+    }
+
+    fn hit_material(&self, v: &LiveVehicle) -> Option<u32> {
+        if self.hit_materials.is_empty() {
+            return None;
+        }
+        self.hit_materials.get(&(v.owner.mod_id.to_string(), v.vehicle_key.clone())).copied()
     }
 
     /// The space a vehicle is simulated and drawn in: its registered door world,
@@ -885,6 +894,19 @@ impl Phase2dState {
                 let count = self.model_transforms.keys().filter(|(m, _)| *m == key.0).count();
                 if count < MAX_VEHICLE_DEFS_PER_MOD || self.model_transforms.contains_key(&key) {
                     self.model_transforms.insert(key, transform);
+                }
+            }
+            // Of the definition, so the co-op proxies a guest makes from its own have it too.
+            Phase2dCommand::SetHitMaterial { vehicle_key, material } => {
+                let key = (owner.mod_id.to_string(), vehicle_key);
+                match material.and_then(fnv_combat::fx::body_material) {
+                    Some(code) if self.defs.contains_key(&key) => {
+                        self.hit_materials.insert(key, code);
+                    }
+                    Some(_) => warn!("codemod[vehicles]: hit material for {}, which {} has not defined", key.1, key.0),
+                    None => {
+                        self.hit_materials.remove(&key);
+                    }
                 }
             }
             Phase2dCommand::SpawnVehicle { token, vehicle_key, pos, rot } => {
@@ -1231,6 +1253,7 @@ impl Phase2dState {
                 }
                 self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.model_transforms.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.hit_materials.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 if self.def_owners.get(owner.mod_id.as_ref()) == Some(&owner) {
                     self.def_owners.remove(owner.mod_id.as_ref());
                 }
@@ -2270,6 +2293,7 @@ impl Phase2dBridge {
         st.native_view = None;
         st.ride = None;
         st.defs.clear();
+        st.hit_materials.clear();
         st.def_owners.clear();
         st.mesh = default();
         st.pending_mount.clear();
@@ -3034,6 +3058,7 @@ pub(crate) fn pre_physics_vehicles(
         // walks indoors. Its saved exterior still owns the simulation.
         let home = st.vehicles.get(&tok).and_then(|v| st.home_space(v));
         let away = home.is_some_and(|home| home != space);
+        let hit_material = st.vehicles.get(&tok).and_then(|v| st.hit_material(v));
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         if away {
             v.pending_forces.clear();
@@ -3095,6 +3120,7 @@ pub(crate) fn pre_physics_vehicles(
             }
             v.tuning_dirty = false;
         }
+        phys.world.set_body_material(v.phys_id, hit_material);
         if guest {
             // The host's vehicle: a kinematic proxy where the host says it is, never driven here.
             phys.world.set_vehicle_proxy_pose(v.phys_id, v.last_state.pos, v.last_state.rot);
@@ -5033,6 +5059,37 @@ mod tests {
             },
         }]);
         token
+    }
+
+    #[test]
+    fn a_hit_material_is_the_definitions_on_a_guests_proxy_too() {
+        assert_eq!(fnv_codemod::phase2d::HIT_MATERIALS, fnv_combat::fx::IMPACT_MATERIALS);
+        let own = owner("sample");
+        let set = |bridge: &Phase2dBridge, material| {
+            bridge.lock().apply_command(own.clone(), Phase2dCommand::SetHitMaterial { vehicle_key: "buggy".into(), material });
+        };
+        let struck = |bridge: &Phase2dBridge| {
+            let st = bridge.lock();
+            st.vehicles.values().map(|v| st.hit_material(v)).collect::<Vec<_>>()
+        };
+        let metal = fnv_combat::fx::body_material("metal");
+        let host = Phase2dBridge::new();
+        set(&host, Some("metal"));
+        define(&host, &own, false);
+        spawn(&host, &own, 1);
+        assert_eq!(struck(&host), [None], "set before there was such a vehicle");
+        set(&host, Some("metal"));
+        assert_eq!(struck(&host), [metal]);
+
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        set(&guest, Some("metal"));
+        guest.set_coop_guest_mode(true);
+        guest.coop_apply_host_vehicle(&host.coop_host_vehicles()[0].0);
+        assert_eq!(struck(&guest), [metal]);
+
+        set(&host, None);
+        assert_eq!(struck(&host), [None]);
     }
 
     #[test]

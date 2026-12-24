@@ -640,6 +640,11 @@ pub enum Phase2dCommand {
         vehicle_key: String,
         transform: ModelTransform,
     },
+    /// What the mod's vehicles of `vehicle_key` are struck as ([`hit_material`]).
+    SetHitMaterial {
+        vehicle_key: String,
+        material: Option<&'static str>,
+    },
     SpawnVehicle {
         token: HandleToken,
         vehicle_key: String,
@@ -1042,6 +1047,20 @@ pub trait Phase2dHost: Send + Sync {
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
     }
+}
+
+/// The game's impact materials a mod's body may be struck as, in the order of an impact
+/// data set (`fnv_combat::fx::IMPACT_MATERIALS`).
+pub const HIT_MATERIALS: [&str; 12] =
+    ["stone", "dirt", "grass", "glass", "metal", "wood", "organic", "cloth", "water", "hollow_metal", "organic_bug", "organic_glow"];
+
+/// The one of [`HIT_MATERIALS`] a mod named, if it named any.
+pub fn hit_material(name: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(name) = name else { return Ok(None) };
+    HIT_MATERIALS.iter().find(|m| **m == name).map(|m| Some(*m)).ok_or_else(|| {
+        let shown: String = name.chars().take(32).collect();
+        format!("unknown hit material {shown:?}: it is one of {}", HIT_MATERIALS.join(", "))
+    })
 }
 
 pub fn validate_key(key: &str, label: &str) -> Result<(), String> {

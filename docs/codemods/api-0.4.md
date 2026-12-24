@@ -306,6 +306,34 @@ and wind scale returns to the declaration value. Invalid paths, ranges, excess
 chains and drives for missing IDs return `nil, error`. Cloth settings control
 whether these cosmetic offsets are applied.
 
+## What a rig or vehicle is struck as
+
+A shot, a blow or a blast shows the game's own effect, sound and debris for the
+material it meets. A mod's rigs and vehicles have none unless the mod names one, and
+are struck as dirt.
+
+```luau
+-- A rig, under `anim.rig` (`rig-chains@0.4.0`)
+assert(anim_ik.set_rig_hit_material(rig, "organic"))
+-- Every vehicle of a key this mod has defined, under `vehicles.control` (`vehicle-motion@0.4.0`)
+assert(vehicles.set_hit_material("crawler", "metal"))
+```
+
+The names are the game's impact materials: `stone`, `dirt`, `grass`, `glass`, `metal`,
+`wood`, `organic`, `cloth`, `water`, `hollow_metal`, `organic_bug` and `organic_glow`.
+Any other gives `nil` and an error that lists them. `nil` takes the material away.
+
+- With a material the game leaves no decal of its own on the body: that would hang in
+  the air once the body moves. Draw your own marks with the `surface` calls.
+- A rig has one material. Weapon fire meets the box round the whole rig, not the shapes
+  of `rig_collision.set_rig_colliders`, so a part cannot have another. A blast beside a
+  rig shows the ground's.
+- The effect starts where the shot met that box, which can be a little off the model.
+- In co-op, set it in every player's game, as the rig is spawned or the vehicle defined.
+  Whoever shoots sends the others the effect their own game chose.
+- The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
+  game's collision material nearest to the name.
+
 ## Rigs drawn between writes, and joints held at a bone
 
 A mod writes its rig once a movement step; the screen draws more often than that,

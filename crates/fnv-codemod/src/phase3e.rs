@@ -272,6 +272,8 @@ pub enum Phase3eCommand {
     },
     RigChain { token: HandleToken, id: String, change: ChainChange },
     SetRigDrawing { token: HandleToken, drawing: RigDrawing },
+    /// What the rig is struck as ([`crate::phase2d::hit_material`]).
+    SetRigHitMaterial { token: HandleToken, material: Option<&'static str> },
     /// None lets the joint go.
     TieRigJoint { token: HandleToken, joint: String, tie: Option<JointTie> },
     DestroySkinnedRig {

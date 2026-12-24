@@ -80,6 +80,12 @@ To move a hand to another place on the rim, open it, move its node there with
 `set_part_transform`, lifted off the rim on the way, and close it. Turn the node
 back towards its place in the model as it goes, or the palm stays turned.
 
+## What it is struck as
+
+`set_hit_material("key", "metal")`, after `define_vehicle`, has shots, blows and blasts
+show the game's metal effect and sound on every vehicle of that key, and no decal.
+Without it they show dirt. The names are in `docs/codemods/api-0.4.md`.
+
 ## Pivots
 
 Put an identity-oriented named glTF node at each hinge and put the geometry

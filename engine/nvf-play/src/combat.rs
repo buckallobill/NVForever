@@ -7215,7 +7215,7 @@ fn melee(
                     Some(impact) => {
                         stats.melee_impacts += 1;
                         debug!("combat: melee impact {impact} ({material}) at ({:.0}, {:.0}, {:.0})", h.point[0], h.point[1], h.point[2]);
-                        let fx = ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false, shot: None };
+                        let fx = ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: !fnv_combat::fx::takes_decal(h.material), splatter: false, shot: None };
                         stats.share_impact(fx, false);
                         show_impact(s, script.as_deref(), &sim, fx, &mut sounds, &mut impacts);
                     }
@@ -8106,7 +8106,7 @@ fn fly_remote(
             picked.write(crate::world_sounds::log_impact(s, h.actor.map(|a| a as u32), h.actor.is_some(), h.material, material, impact));
             let Some(impact) = impact else { continue };
             let actor = h.actor.map(actor_ref);
-            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId(0), point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: false, splatter: false, shot: None }, &mut sounds, &mut impacts);
+            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId(0), point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: !fnv_combat::fx::takes_decal(h.material), splatter: false, shot: None }, &mut sounds, &mut impacts);
         }
     }
 }
@@ -8811,7 +8811,7 @@ fn fly(
             let impact = e.impact_dataset.zip(ground.as_ref().filter(|_| water.is_none())).and_then(|(set, g)| sfx.as_deref()?.forms.impact_id(set, fnv_combat::fx::impact_material(g.material)));
             if let (Some(impact), Some(g)) = (impact, ground.filter(|_| water.is_none())) {
                 // The dirt is the cause's (no one's without one): detection hears it as theirs.
-                effects.1.write(ImpactFx { impact, shooter: cause.map_or(FormId(0), |c| c.actor), point: g.point, normal: g.normal, dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false, shot: None });
+                effects.1.write(ImpactFx { impact, shooter: cause.map_or(FormId(0), |c| c.actor), point: g.point, normal: g.normal, dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: !fnv_combat::fx::takes_decal(g.material), splatter: false, shot: None });
                 if let Some(i) = sfx.as_deref().and_then(|s| s.forms.impacts.get(&impact)) {
                     for sound in i.sound_1.into_iter().chain(i.sound_2) {
                         effects.0.write(PlaySound { sound, at: Some(g.point) });
@@ -9147,7 +9147,7 @@ fn fly(
             };
             impact_material = Some(material);
             if let Some(impact) = impact {
-                let fx = ImpactFx { impact, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: on_weapon, no_decal: stopped || on_weapon, splatter: false, shot: p.by.sound };
+                let fx = ImpactFx { impact, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: on_weapon, no_decal: stopped || on_weapon || !fnv_combat::fx::takes_decal(p.material), splatter: false, shot: p.by.sound };
                 stats.share_impact(fx, p.flown);
                 show_impact(s, script.as_deref(), &sim, fx, &mut effects.0, &mut effects.1);
             }

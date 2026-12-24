@@ -363,6 +363,8 @@ pub struct LiveSkinnedRig {
     pub vats_ref_id: Option<u32>,
     /// The model's extent at rest, which sizes the rig's box.
     pub bounds: Option<RigBounds>,
+    /// What weapon fire strikes on that box (`fnv_combat::fx::body_material`).
+    pub hit_material: Option<u32>,
 }
 
 /// Put the box round a rig where the rig is, sized from its model
@@ -374,9 +376,12 @@ fn place_rig_box(
     rot: [f32; 4],
     scale: f32,
     bounds: Option<RigBounds>,
+    hit_material: Option<u32>,
 ) {
     let b = rig_box(rot, scale, bounds);
     world.set_rig_box(id, pos, b.yaw, b.center.to_array(), b.half.to_array());
+    // A box of another size is a new one.
+    world.set_body_material(id, hit_material);
 }
 
 impl LiveSkinnedRig {
@@ -1127,6 +1132,7 @@ fn drain_anim_ik_ops(
                             tracks: RigTracks::default(),
                             morphs: spawned.morphs,
                             vats_ref_id: None,
+                            hit_material: None,
                             bounds: spawned.bounds,
                         };
                         if let Some(clip) = &spec.initial_clip {
@@ -1158,7 +1164,7 @@ fn drain_anim_ik_ops(
                             }
                         }
                         if let Some(phys) = phys.as_deref_mut() {
-                            place_rig_box(&mut phys.world, ref_id, spec.pos, spec.rot, spec.scale, bounds);
+                            place_rig_box(&mut phys.world, ref_id, spec.pos, spec.rot, spec.scale, bounds, None);
                             phys.world.update_queries();
                         }
                         if let Some(p4b) = p4b.as_deref() {
@@ -1197,7 +1203,7 @@ fn drain_anim_ik_ops(
                         }
                         if let Some(phys) = phys.as_deref_mut() {
                             // Moves the box; queries refresh when next asked.
-                            place_rig_box(&mut phys.world, ref_id, pos, rot, scale, rig.bounds);
+                            place_rig_box(&mut phys.world, ref_id, pos, rot, scale, rig.bounds, rig.hit_material);
                         }
                     }
                 }
@@ -1235,6 +1241,14 @@ fn drain_anim_ik_ops(
             Phase3eEngineOp::SetRigDrawing { owner, token, drawing } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     rig.tracks.drawing = drawing;
+                }
+            }
+            Phase3eEngineOp::SetRigHitMaterial { owner, token, material } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    rig.hit_material = material.and_then(fnv_combat::fx::body_material);
+                    if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                        phys.world.set_body_material(ref_id, rig.hit_material);
+                    }
                 }
             }
             Phase3eEngineOp::TieRigJoint { owner, token, joint, tie } => ties::change(&mut runtime, (owner, token), &joint, tie),
@@ -2138,6 +2152,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
             bounds: None,
             tracks: RigTracks::default(),
         }
@@ -2337,6 +2352,7 @@ mod tests {
             tracks: RigTracks::default(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
             bounds: None,
         };
 
@@ -2403,6 +2419,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
             bounds: None,
             tracks: RigTracks::default(),
         };
@@ -2455,6 +2472,7 @@ mod tests {
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
+            hit_material: None,
             bounds: None,
             tracks: RigTracks::default(),
         };

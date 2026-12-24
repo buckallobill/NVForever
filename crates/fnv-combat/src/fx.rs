@@ -556,6 +556,9 @@ fn load_one(r: &Record, d: &[Decoded], edid: Option<String>, fid: &dyn Fn(Option
 /// record has no table for it. No code (terrain) counts as dirt [design].
 pub fn impact_material(code: Option<u32>) -> &'static str {
     let Some(code) = code else { return "dirt" };
+    if code & MOD_BODY != 0 && code & (BUG | GLOW) != 0 {
+        return if code & BUG != 0 { "organic_bug" } else { "organic_glow" };
+    }
     match code % 32 {
         0 | 10 | 19 => "stone",
         1 => "cloth",
@@ -570,6 +573,41 @@ pub fn impact_material(code: Option<u32>) -> &'static str {
         // Metal, heavy metal, chain, caps, elevators, solid parts, guns, and the rest.
         _ => "metal",
     }
+}
+
+/// Marks the code of a code mod's body ([`body_material`]), above every collision code.
+const MOD_BODY: u32 = 1 << 16;
+/// The two organic materials that have no collision code of their own.
+const BUG: u32 = 1 << 17;
+const GLOW: u32 = 1 << 18;
+
+/// The code a code mod's body carries for the material `name` of [`IMPACT_MATERIALS`]:
+/// [`impact_material`] gives the name back, and code mod 32 is the collision material
+/// nearest to it. `None` for any other name.
+pub fn body_material(name: &str) -> Option<u32> {
+    let code = match name {
+        "stone" => 0,
+        "cloth" => 1,
+        "dirt" => 2,
+        "glass" => 3,
+        "grass" => 4,
+        "metal" => 5,
+        "organic" => 6,
+        "organic_bug" => 6 | BUG,
+        "organic_glow" => 6 | GLOW,
+        "water" => 8,
+        "wood" => 9,
+        "hollow_metal" => 16,
+        _ => return None,
+    };
+    Some(MOD_BODY | code)
+}
+
+/// Whether an impact leaves the game's decal on what it struck. Not on a code mod's body
+/// with a material of its own: the decal hangs from the cell, so it would stay behind in
+/// the air when the body moves, and the mod draws its own marks [design].
+pub fn takes_decal(code: Option<u32>) -> bool {
+    code.is_none_or(|c| c & MOD_BODY == 0)
 }
 
 #[cfg(test)]
@@ -588,7 +626,22 @@ mod tests {
         assert_eq!(impact_material(Some(35)), "glass");
         for code in 0..128 {
             assert!(IMPACT_MATERIALS.contains(&impact_material(Some(code))));
+            assert!(takes_decal(Some(code)));
         }
+    }
+
+    #[test]
+    fn a_mod_bodys_material_is_the_impact_material_of_its_name() {
+        for name in IMPACT_MATERIALS {
+            let code = body_material(name);
+            assert_eq!(impact_material(code), name);
+            assert!(code.is_some() && !takes_decal(code), "{name}");
+        }
+        for name in ["", "Organic", "leather"] {
+            assert_eq!(body_material(name), None, "{name}");
+        }
+        // Without one a body is struck as before: dirt, and its decal.
+        assert!(takes_decal(None));
     }
 
     #[test]

@@ -2087,6 +2087,17 @@ impl vehicle_motion::Host for Data {
         Ok(())
     }
 
+    fn set_hit_material(&mut self, vehicle_key: String, material: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let material = crate::phase2d::hit_material(material.as_deref()).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetHitMaterial {
+            vehicle_key, material,
+        });
+        Ok(())
+    }
+
     fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
         -> Result<vehicle_motion::TrackSpeeds, types::Error>
     {
@@ -2429,6 +2440,17 @@ impl rig_chains::Host for Data {
         self.rig_drawing_change(handle, |token| {
             let joint = phase3e::validate_name("joint", &joint)?;
             Ok(phase3e::Phase3eCommand::TieRigJoint { token, joint, tie: None })
+        })
+    }
+
+    fn set_rig_hit_material(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        material: Option<String>,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let material = crate::phase2d::hit_material(material.as_deref())?;
+            Ok(phase3e::Phase3eCommand::SetRigHitMaterial { token, material })
         })
     }
 }

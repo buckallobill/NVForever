@@ -509,6 +509,29 @@ end
 }
 
 #[test]
+fn a_rig_is_struck_as_the_material_its_mod_names() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "struck", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    assert(anim_ik.set_rig_hit_material(r, "organic"))
+    local ok, err = anim_ik.set_rig_hit_material(r, "leather")
+    assert(ok == nil and err.message:find("leather") and err.message:find("cloth"))
+    assert(anim_ik.set_rig_hit_material(r))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let Some(Phase3eCommand::SpawnSkinnedRig { token, .. }) = commands.first() else { panic!("{commands:?}") };
+    let token = *token;
+    assert_eq!(commands[1..], [
+        Phase3eCommand::SetRigHitMaterial { token, material: Some("organic") },
+        Phase3eCommand::SetRigHitMaterial { token, material: None },
+    ]);
+}
+
+#[test]
 fn the_held_rope_example_loads() {
     let tmp = tempdir().unwrap();
     let source = include_str!("../../../../examples/codemods/held-rope/main.luau");

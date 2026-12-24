@@ -103,6 +103,26 @@ impl PhysWorld {
         true
     }
 
+    /// The material code rays report for body `id`, a rig's box ([`Self::set_rig_box`]) or
+    /// a vehicle; `None`, as at first, for none. Kept while the body only moves: a box or
+    /// vehicle made anew starts without. False when there is no such body.
+    pub fn set_body_material(&mut self, id: u32, code: Option<u32>) -> bool {
+        let rig = self.rig_boxes.iter().find(|(r, _)| *r == id).map(|&(_, h)| h);
+        let Some(handle) = rig.or_else(|| self.vehicle_collider(id)).filter(|&h| self.w.colliders.contains(h)) else {
+            return false;
+        };
+        match code {
+            Some(code) if self.material_of(handle, 0) == Some(code) => {}
+            Some(code) => {
+                self.materials.insert(handle, Arc::from([code]));
+            }
+            None => {
+                self.materials.remove(&handle);
+            }
+        }
+        true
+    }
+
     /// Each live rig box: handle, world pose and half extents (physics units).
     fn rig_box_shapes(&self) -> impl Iterator<Item = (ColliderHandle, Pose, Vector)> + '_ {
         self.rig_boxes.iter().filter_map(|&(_, h)| {
@@ -336,6 +356,29 @@ mod tests {
         assert!(w.set_rig_box(42, [0.; 3], EAST, CENTER, HALF));
         assert!(hit(&mut w, [60., 500., 50.], [0., -1., 0.]));
         assert!(!hit(&mut w, [500., 60., 50.], [-1., 0., 0.]));
+    }
+
+    #[test]
+    fn a_rig_box_is_struck_as_the_material_it_was_given() {
+        let struck = |w: &mut PhysWorld, x: f32| {
+            let h = w.queries().meeting_rig_boxes().ray([x, 500., 50.], [0., -1., 0.], 1000., &Default::default());
+            h.expect("the box").material
+        };
+        let mut w = still();
+        assert!(!w.set_body_material(42, Some(6)), "no box yet");
+        assert!(w.set_rig_box(42, [0.; 3], 0., CENTER, HALF));
+        assert_eq!(struck(&mut w, 0.), None);
+        assert!(w.set_body_material(42, Some(6)));
+        assert_eq!(struck(&mut w, 0.), Some(6));
+        // It goes with the box, and changes with the next call.
+        assert!(w.set_rig_box(42, [300., 0., 0.], 0., CENTER, HALF));
+        assert_eq!(struck(&mut w, 300.), Some(6));
+        assert!(w.set_body_material(42, Some(9)));
+        assert_eq!(struck(&mut w, 300.), Some(9));
+        assert!(w.set_body_material(42, None));
+        assert_eq!(struck(&mut w, 300.), None);
+        w.remove_ref(42);
+        assert!(!w.set_body_material(42, Some(6)));
     }
 
     #[test]

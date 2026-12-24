@@ -5,6 +5,10 @@
 export type FormId = number
 export type ScriptValue = nil | number | string | { form: FormId }
 
+-- The game's own impact materials, for what a mod's rig or vehicle is struck as.
+export type HitMaterial = "stone" | "dirt" | "grass" | "glass" | "metal" | "wood" | "organic" | "cloth"
+    | "water" | "hollow_metal" | "organic_bug" | "organic_glow"
+
 export type ParamKind = "int" | "number" | "form" | "ref" | "text" | "actor-value" | "any"
 
 export type ScriptParam = {
@@ -947,6 +951,9 @@ declare vehicles: {
     -- them, open_l and open_r are 0 (fingers closed) to 1 (straight). Drawn on this side only.
     -- None: palms and fingers as without it.
     set_grips: ((handle: OwnedHandle, hold: { turn: boolean?, open_l: number?, open_r: number? }?) -> (boolean?, HostError?))?,
+    -- What this mod's vehicles of that key are struck as, once defined: the game's effect, sound and
+    -- debris on them, and none of its decals. None: struck as dirt, as without it.
+    set_hit_material: ((vehicle_key: string, material: HitMaterial?) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
@@ -1598,6 +1605,8 @@ declare anim_ik: {
     -- Holds a joint at a living actor's bone, as drawn in that frame. The joints in `follow` give way.
     tie_rig_joint: (rig: AnimIkOwnedHandle, joint: string, tie: RigJointTie) -> (boolean?, HostError?),
     untie_rig_joint: (rig: AnimIkOwnedHandle, joint: string) -> (boolean?, HostError?),
+    -- What the whole rig is struck as, like vehicles.set_hit_material.
+    set_rig_hit_material: (rig: AnimIkOwnedHandle, material: HitMaterial?) -> (boolean?, HostError?),
     destroy_skinned_rig: (handle: AnimIkOwnedHandle) -> (boolean?, HostError?),
     -- Last propagated actor bone in game space. Poll to renew the sample.
     actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),

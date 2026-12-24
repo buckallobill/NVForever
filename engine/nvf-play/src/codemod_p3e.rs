@@ -67,6 +67,7 @@ pub enum Phase3eEngineOp {
     },
     RigChain { owner: OwnerScope, token: HandleToken, id: String, change: fnv_codemod::phase3e::ChainChange },
     SetRigDrawing { owner: OwnerScope, token: HandleToken, drawing: RigDrawing },
+    SetRigHitMaterial { owner: OwnerScope, token: HandleToken, material: Option<&'static str> },
     TieRigJoint { owner: OwnerScope, token: HandleToken, joint: String, tie: Option<JointTie> },
     DestroySkinnedRig {
         owner: OwnerScope,
@@ -388,6 +389,11 @@ impl Phase3eHost for Phase3eBridge {
                     Phase3eCommand::SetRigDrawing { token, drawing } => {
                         inner.engine_ops.push(Phase3eEngineOp::SetRigDrawing {
                             owner: owner.clone(), token: *token, drawing: *drawing,
+                        });
+                    }
+                    Phase3eCommand::SetRigHitMaterial { token, material } => {
+                        inner.engine_ops.push(Phase3eEngineOp::SetRigHitMaterial {
+                            owner: owner.clone(), token: *token, material: *material,
                         });
                     }
                     Phase3eCommand::TieRigJoint { token, joint, tie } => {

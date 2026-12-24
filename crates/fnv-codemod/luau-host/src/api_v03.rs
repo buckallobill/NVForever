@@ -963,6 +963,12 @@ fn install_rig_chains(lua: &Lua, aik: &Table) -> Result<()> {
             Err(e) => multi_err(lua, e),
         }
     })?)?;
+    aik.set("set_rig_hit_material", lua.create_function(|lua, (handle, material): (Value, Option<String>)| {
+        match rig_chains::set_rig_hit_material(extract_anim_ik_handle(&handle)?, material.as_deref()) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
 
     Ok(())
 }
