@@ -456,6 +456,7 @@ mod tests {
             tracks: Default::default(),
             vats_ref_id: None,
             bounds: None,
+            hit_material: None,
         };
         let mut rt = AnimIkRuntime::default();
         let key = (owner, HandleToken::new(1).unwrap());

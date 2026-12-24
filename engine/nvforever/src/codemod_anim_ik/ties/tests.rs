@@ -81,6 +81,7 @@ impl Scene {
             morphs: Vec::new(),
             vats_ref_id: None,
             bounds: None,
+            hit_material: None,
         };
         world.resource_mut::<AnimIkRuntime>().rigs.insert((owner, token), rig);
         Self { app, lens, hand, rings }

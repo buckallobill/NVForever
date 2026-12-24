@@ -1267,7 +1267,7 @@ mod tests {
             node_entities: BTreeMap::from([(0, bone)]), named_nodes: BTreeMap::from([("Hand".into(), 0)]),
             node_base_transforms: default(), node_parents: default(), animations: vec![],
             active_clips: vec![], joint_overrides: default(), morphs: vec![], vats_ref_id: None, bounds: None,
-            tracks: default(),
+            hit_material: None, tracks: default(),
         });
         app.insert_resource(vfx).insert_resource(rigs);
         let attach = |parent, token, part| Phase2dAction::Command {

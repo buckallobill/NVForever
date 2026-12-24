@@ -865,7 +865,7 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
         drawn.push((entity, rest.0, mesh, vertices, posed));
     }
     // The best of all parts, each looked at no farther than the best so far.
-    let search = |reach: f32, look: &dyn Fn(&[Vec3], &Mesh, f32) -> Option<rest::Nearest>| {
+    let search = |reach: f32, look: &PartLook<'_>| {
         let mut best: Option<(usize, rest::Nearest)> = None;
         for (i, (_, _, mesh, _, posed)) in drawn.iter().enumerate() {
             if let Some(hit) = look(posed, mesh, best.map_or(reach, |(_, b)| b.distance)) {
@@ -890,6 +890,9 @@ fn place(request: &SpaceRequest, root: Entity, state: Option<&SurfaceState>, mod
     out.parts = models.path(root, *entity);
     Ok(out)
 }
+
+/// How a search looks at one part: its posed vertices, its mesh and how far it may look.
+type PartLook<'a> = dyn Fn(&[Vec3], &Mesh, f32) -> Option<rest::Nearest> + 'a;
 
 /// Keeps the marks in view under [`MARKS_DRAWN`]: the farthest objects show none.
 fn limit_marks(draw: Res<SurfaceDraw>, cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>, places: Query<&GlobalTransform>, mut shown: Query<&mut Visibility>) {
