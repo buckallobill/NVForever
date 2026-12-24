@@ -298,9 +298,16 @@ fn stage_explosion_does_not_self_nuke_emitting_car_but_damages_neighbor_and_burn
 const LAUNCHER: FormId = FormId(0x0000_0E40);
 const GUEST: FormId = FormId(0x0000_0E41);
 
+/// The game of a co-op host.
+fn host_app() -> App {
+    let mut a = make_app();
+    a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_game = true;
+    a
+}
+
 /// A co-op guest's game, which follows the host's destruction stages.
 fn guest_app() -> App {
-    let mut a = make_app();
+    let mut a = host_app();
     a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_host_destruction = true;
     a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
     a
@@ -338,7 +345,7 @@ fn a_guests_blast_goes_to_the_host_and_leaves_its_own_copies_alone() {
 /// guest's and names the car, so the guests that follow the stages are sent it.
 #[test]
 fn a_guests_blast_breaks_the_hosts_car_and_the_stage_blast_is_the_guests() {
-    let mut a = make_app();
+    let mut a = host_app();
     a.add_message::<RemoteHit>().add_systems(Update, remote_hits.before(fly));
     let cause = Cause { actor: FormId::PLAYER_REF, weapon: LAUNCHER, vats: false };
     let hit = RelayedHit::on_object(CAR_A, 60.0, cause, HitMore { blast: Some(EXPL_NUKE), ..HitMore::default() });
@@ -348,11 +355,12 @@ fn a_guests_blast_breaks_the_hosts_car_and_the_stage_blast_is_the_guests() {
     assert_eq!(blasts.iter().map(|b| (b.explosion, b.cause, b.emitter, b.shared)).collect::<Vec<_>>(), [(EXPL_MED, Some(GUEST), Some(CAR_A), false)]);
 }
 
-/// #5574: a car shot until it burns blows up seconds later as the doing of the hit that set
-/// it burning, not of nobody, nor of who scratched it meanwhile.
+/// #5574: in co-op a car shot until it burns blows up seconds later as the doing of the hit
+/// that set it burning, not of nobody, nor of who scratched it meanwhile. In single player
+/// it is nobody's, as before.
 #[test]
 fn a_burning_car_blows_up_as_the_doing_of_who_set_it_burning() {
-    let mut a = make_app();
+    let mut a = host_app();
     let shoot = |a: &mut App, amount: f32, cause: Option<Cause>| {
         a.world_mut().resource_scope(|world, mut combat: Mut<Combat>| {
             world.resource_scope(|world, mut sim: Mut<SimState>| {
@@ -371,21 +379,22 @@ fn a_burning_car_blows_up_as_the_doing_of_who_set_it_burning() {
     let nuke = blasts.iter().find(|b| b.explosion == EXPL_NUKE && b.emitter == Some(CAR_A)).expect("it burned down");
     assert_eq!(nuke.cause, Some(GUEST));
 
-    // One a script set burning is nobody's, whoever hit it before.
-    let mut b = make_app();
-    shoot(&mut b, 1.0, by(GUEST));
-    shoot(&mut b, 60.0, None);
-    step(&mut b, 0.05);
-    step(&mut b, 3.0);
-    let blasts = step(&mut b, 3.0);
-    assert_eq!(blasts.iter().find(|x| x.explosion == EXPL_NUKE && x.emitter == Some(CAR_A)).expect("it burned down").cause, None);
+    // One a script set burning is nobody's, whoever hit it before; so is any outside co-op.
+    for (mut b, set_burning_by) in [(host_app(), None), (make_app(), by(FormId::PLAYER_REF))] {
+        shoot(&mut b, 1.0, by(GUEST));
+        shoot(&mut b, 60.0, set_burning_by);
+        step(&mut b, 0.05);
+        step(&mut b, 3.0);
+        let blasts = step(&mut b, 3.0);
+        assert_eq!(blasts.iter().find(|x| x.explosion == EXPL_NUKE && x.emitter == Some(CAR_A)).expect("it burned down").cause, None);
+    }
 }
 
 /// #5574: a guest's shot or blast on a gas cloud runs the cloud's own hit blocks in the
 /// host's world; its script's damage burns it, and its explosion is that guest's.
 #[test]
 fn a_guests_gas_hit_burns_the_hosts_cloud_and_its_explosion_is_the_guests() {
-    let mut a = make_app();
+    let mut a = host_app();
     a.add_message::<RemoteHit>().add_systems(Update, remote_hits.before(fly));
     let send = |a: &mut App, by: FormId| {
         let cause = Cause { actor: FormId::PLAYER_REF, weapon: LAUNCHER, vats: false };

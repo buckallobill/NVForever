@@ -490,8 +490,9 @@ pub struct ObjectDebris {
 /// Who set an explosion off: the actor whose shot (or thrown or placed explosive) it came
 /// from and that weapon. Its blast hits are that actor's hits with that weapon, as a
 /// bullet's are (OnHit's attacker, kill credit and XP, combat-rules.md §11); `None` for
-/// one nobody set off (a script's own). A destructible that burns down is the doing of the
-/// hit that set it burning ([`Combat::set_burning`]).
+/// one nobody set off this frame (a destruction stage burning down) [design]. In a co-op
+/// game a destructible that burns down is the doing of the hit that set it burning
+/// ([`Combat::set_burning`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cause {
     actor: FormId,
@@ -1765,11 +1766,10 @@ pub struct Combat {
     /// script caller source actor (for `PlaceAtMe` blasts without a weapon `Cause`).
     boom: Vec<QueuedBlast>,
     /// The destructibles burning down (a car on fire, a gas cloud alight), each with the hit
-    /// that took it to the stage it burns in: the blasts it goes on to set off are that
-    /// hit's (kill credit, co-op's friendly fire) [hypothesis: players of the original
-    /// report that people beside a car they shot turn on them when it blows up,
-    /// docs/spec-notes/combat-rules.md §11]. Not saved: one still burning in a loaded game is
-    /// nobody's.
+    /// that took it to the stage it burns in: in a co-op game (`Game::coop_game`) the blasts
+    /// it goes on to set off are that hit's, for the friendly fire setting and the kill's
+    /// owner [design: co-op only, docs/spec-notes/combat-rules.md §11]; in single player
+    /// they are nobody's. Not saved: one still burning in a loaded game is nobody's.
     set_burning: HashMap<FormId, Cause>,
     /// The explosions Meltdown gives off, for the No Self Meltdown Damage tweak [design: docs/design/tweaks.md].
     meltdowns: HashSet<FormId>,
@@ -7761,9 +7761,10 @@ fn scripted_changes(script: Option<&ScriptState>) -> usize {
 }
 
 /// The stage changes the scripts of a hit made (a gas cloud's OnHitWith block damages the
-/// cloud): those after the first `before` are `cause`'s, as if the hit had made them.
+/// cloud): in a co-op game those after the first `before` are `cause`'s, as if the hit had
+/// made them; in single player they wait for [`fly`], nobody's.
 fn credit_scripted_changes(c: &mut Combat, sim: &SimState, script: Option<&mut ScriptState>, before: usize, cause: Cause) {
-    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.coop_game) else { return };
     let all = &mut rt.game.destruction_changes;
     for (r, ch) in all.split_off(before.min(all.len())) {
         note_burning(c, r, &ch, Some(cause));
@@ -7808,8 +7809,8 @@ fn blast_reaching(sim: &SimState, id: FormId, at: V3, r: FormId) -> HitMore {
 /// OnHit and OnHitWith blocks, then OnMagicEffectHit for the weapon's object effect, as
 /// for a shot on any object; with `spark` (a gun fired inside it, a blast), a hit with
 /// `GasTrapDummy` too when none of those ran a block. Its scripts damage it, and its
-/// destruction stages burn it and set off its explosion, `cause`'s as the hit is
-/// ([`credit_scripted_changes`]).
+/// destruction stages burn it and set off its explosion, in a co-op game `cause`'s as the
+/// hit is ([`credit_scripted_changes`]).
 fn gas_hit(c: &mut Combat, sim: &mut SimState, mut script: Option<&mut ScriptState>, r: FormId, cause: Option<Cause>, spark: bool, what: &str) {
     let before = scripted_changes(script.as_deref());
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -8554,7 +8555,7 @@ fn fly(
             queue_destruction(c, &sim, r, &ch, None);
         }
         for (r, ch) in burning {
-            let cause = c.set_burning.get(&r).copied();
+            let cause = c.set_burning.get(&r).copied().filter(|_| rt.game.coop_game);
             queue_destruction(c, &sim, r, &ch, cause);
         }
         c.set_burning.retain(|r, _| rt.game.extra.get(r).is_some_and(|e| e.burning.is_some()));

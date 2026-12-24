@@ -1309,13 +1309,11 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
     radiation and the placed impact object are logged and not built.
   - is the hit of whoever set it off, with that weapon: the shooter of the projectile
     that exploded, the actor who detonated a placed charge, the attacker whose hit
-    reached a destruction stage. A stage reached by burning down is the doing of the hit
-    that took the object to the stage it burns in, and what a hit's scripts do to an object
-    (a gas cloud's OnHitWith) is that hit's [hypothesis, #5574: players of Fallout 3 and New
-    Vegas report that people beside a car they shot turn on them when it blows up, in the
-    thread "Does this mod exist?" on the gamesas forum, and they disagree on whether its
-    kills give XP; whether a wait for the fire changes it is not said. Observer check
-    [5574-burning-car-credit](../handoff/observer-checks/5574-burning-car-credit.md)]. One a
+    reached a destruction stage. A stage reached by burning down has no attacker
+    [design]. In a co-op game it has: burning down is the doing of the hit that took the
+    object to the stage it burns in, and what a hit's scripts do to an object (a gas
+    cloud's OnHitWith) is that hit's, so that the friendly fire setting covers these
+    blasts and their kills have an owner [design, co-op only, #5574]. There too, one a
     script set burning, or that burned already when the save was made, has no attacker
     [design]. Until 2026-10-19 every blast was the player's, with the player's weapon:
     an NPC's Incinerator or grenade on another NPC gave the player XP and a hit marker,
