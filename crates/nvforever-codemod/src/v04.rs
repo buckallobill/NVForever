@@ -182,6 +182,8 @@ pub trait CodeModV04 {
     fn on_event_v02(_event: EventV02) {}
     fn on_door_travel(_e: crate::v02::objects::DoorEvent) -> bool { true }
     fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
+    /// Every explosion, once, on the host, after `events_v02::subscribe_explosion(true)`.
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -274,6 +276,9 @@ macro_rules! export_codemod_v04 {
             }
             fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
                 <$guest as $crate::v04::CodeModV04>::on_vehicle_hit(hit);
+            }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_explosion(blast);
             }
             fn on_vehicle_actor_hit(hit: $crate::v02::VehicleActorHitInfo) {
                 <$guest as $crate::v04::CodeModV04>::on_vehicle_actor_hit(hit);

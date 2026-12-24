@@ -1510,6 +1510,8 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
             let k = text(&kind_s)?;
             let result = if k == "vehicle-hit" {
                 events_v02::set_vehicle_hit_subscription(true)
+            } else if k == "explosion" {
+                events_v02::subscribe_explosion(true)
             } else if k == "vehicle-actor-hit" {
                 events_v02::subscribe_vehicle_actor_hit(true)
             } else {
@@ -1529,6 +1531,8 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
             let k = text(&kind_s)?;
             let result = if k == "vehicle-hit" {
                 events_v02::set_vehicle_hit_subscription(false)
+            } else if k == "explosion" {
+                events_v02::subscribe_explosion(false)
             } else if k == "vehicle-actor-hit" {
                 events_v02::subscribe_vehicle_actor_hit(false)
             } else {
@@ -1558,6 +1562,23 @@ pub fn vehicle_hit_args(lua: &Lua, i: events_v02::VehicleHitInfo) -> Result<Mult
     data.set("kind", if i.hitscan { "hitscan" } else { "projectile" })?;
     Ok(MultiValue::from_iter([
         Value::String(lua.create_string("vehicle-hit")?),
+        Value::Table(data),
+    ]))
+}
+
+pub fn explosion_args(lua: &Lua, i: events_v02::ExplosionInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("radius", i.radius)?;
+    data.set("damage", i.damage)?;
+    data.set("force", i.force)?;
+    data.set("weapon", i.weapon)?;
+    data.set("explosion", i.explosion)?;
+    data.set("shooter", i.shooter)?;
+    // An id above 2^31 is lost as a table key; its string form is not.
+    data.set("shooter_key", i.shooter.to_string())?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("explosion")?),
         Value::Table(data),
     ]))
 }

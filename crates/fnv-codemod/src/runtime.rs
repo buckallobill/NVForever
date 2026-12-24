@@ -1839,6 +1839,10 @@ impl Host {
             .get_func(&mut store, "on-vehicle-actor-hit")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_explosion = instance
+            .get_func(&mut store, "on-explosion")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1959,6 +1963,7 @@ impl Host {
             call_function,
             on_event,
             on_vehicle_actor_hit,
+            on_explosion,
             on_event_v02,
             on_door_travel,
             on_vehicle_hit,
@@ -2463,6 +2468,7 @@ impl Host {
                 v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
                 v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
                 v02::EventCallback::VehicleActorHit(_) => tier.on_vehicle_actor_hit.is_none(),
+                v02::EventCallback::Explosion(_) => tier.on_explosion.is_none(),
             } {
                 continue;
             }
@@ -3645,6 +3651,7 @@ struct Tier {
     on_door_travel: Option<TypedFunc<(v02::objects::DoorEvent,), (bool,)>>,
     on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
     on_vehicle_actor_hit: Option<TypedFunc<(v02::events_v02::VehicleActorHitInfo,), ()>>,
+    on_explosion: Option<TypedFunc<(v02::events_v02::ExplosionInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,

@@ -1300,6 +1300,7 @@ pub(super) enum EventCallback {
     Standard(events_v02::EventV02),
     VehicleHit(events_v02::VehicleHitInfo),
     VehicleActorHit(events_v02::VehicleActorHitInfo),
+    Explosion(events_v02::ExplosionInfo),
 }
 
 pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
@@ -1331,6 +1332,17 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
             projectile: *projectile,
             shooter: *shooter,
             hitscan: *hitscan,
+        }),
+        E::Explosion {
+            point, radius, damage, force, weapon, explosion, shooter,
+        } => return EventCallback::Explosion(events_v02::ExplosionInfo {
+            point: to_wit_vec3(*point),
+            radius: *radius,
+            damage: *damage,
+            force: *force,
+            weapon: *weapon,
+            explosion: *explosion,
+            shooter: *shooter,
         }),
         E::ProjectileHit {
             shooter,
@@ -2432,6 +2444,10 @@ impl events_v02::Host for Data {
 
     fn subscribe_vehicle_actor_hit(&mut self, enabled: bool) -> Result<(), types::Error> {
         self.set_event_subscription(phase2b::EventKindV02::VehicleActorHit, enabled)
+    }
+
+    fn subscribe_explosion(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::Explosion, enabled)
     }
 
     fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {

@@ -69,7 +69,7 @@ pub use objects::{ObjectHandle, Owner, OwnerKind, OwnerTarget};
 pub use spatial_query::{PlacedRef, RayHit};
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
-    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,
+    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, ExplosionInfo, FootstepInfo, HackInfo,
     InputActionInfo, JumpInfo, LockpickInfo, MovementTickInfo, ProjectileHitInfo,
     RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleActorHitInfo, VehicleAiArrivedInfo,
     VehicleImpactInfo, VehicleHitInfo, VehicleJointBrokenInfo, WeaponFireInfo, WeatherTickInfo,
@@ -479,6 +479,8 @@ pub trait CodeModV02 {
     fn on_event_v02(_event: EventV02) {}
     fn on_door_travel(_e: crate::v02::objects::DoorEvent) -> bool { true }
     fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
+    /// Every explosion, once, on the host, after `events_v02::subscribe_explosion(true)`.
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
 
     fn on_pre_damage(_event: PreDamageEvent) -> DamageDecision {
         DamageDecision {
@@ -535,6 +537,9 @@ macro_rules! export_codemod_v02 {
             }
             fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
                 <$guest as $crate::v02::CodeModV02>::on_vehicle_hit(hit);
+            }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v02::CodeModV02>::on_explosion(blast);
             }
             fn on_vehicle_actor_hit(hit: $crate::v02::VehicleActorHitInfo) {
                 <$guest as $crate::v02::CodeModV02>::on_vehicle_actor_hit(hit);

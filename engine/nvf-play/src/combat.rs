@@ -7423,6 +7423,23 @@ pub(crate) fn friendly_fire_spares(friendly_fire_off: bool, attacker_is_other_pl
     friendly_fire_off && attacker_is_other_player
 }
 
+impl Combat {
+    /// What a mod is told of an explosion another game set off (a co-op guest's grenade):
+    /// the reach, damage and force of its record. `None` for a record this game does not hold.
+    pub fn explosion_contact(&self, explosion: FormId, point: V3, shooter: Option<FormId>) -> Option<crate::codemod_p2b::BlastContact> {
+        let x = self.forms.explosions.get(&explosion)?;
+        Some(crate::codemod_p2b::BlastContact {
+            point,
+            radius: x.radius,
+            damage: x.damage,
+            force: x.force,
+            weapon: 0,
+            explosion: explosion.0,
+            shooter: shooter.map_or(0, |a| a.0),
+        })
+    }
+}
+
 /// Whether a blast goes to the other games: every blast this game's simulation makes,
 /// caused or not (a script's `PlaceAtMe` of an explosion has no cause), except a
 /// destructible's stage blast. A guest runs no world scripts, so the host's scripted blasts
@@ -8725,6 +8742,21 @@ fn fly(
             if !by.is_empty() && (r - x.radius).abs() > 1e-3 {
                 info!("combat: perks change {}'s radius {:.0} -> {:.0} ({})", x.edid.as_deref().unwrap_or("?"), x.radius, r.max(0.0), by.join(", "));
                 x.radius = r.max(0.0);
+            }
+        }
+        // A mod is told of every explosion, one that hurts nobody included. A co-op guest's
+        // game tells nobody: the host hears of the guest's own when it arrives there.
+        if stats.relay.is_none() {
+            if let Some(q) = p2b_hooks.as_deref_mut() {
+                q.push(crate::codemod_p2b::Phase2bEvent::Explosion(crate::codemod_p2b::BlastContact {
+                    point: at,
+                    radius: x.radius,
+                    damage: x.damage,
+                    force: x.force,
+                    weapon: cause.map_or(0, |c| c.weapon.0),
+                    explosion: id.0,
+                    shooter: cause.map(|c| c.actor).or(source).map_or(0, |a| a.0),
+                }));
             }
         }
         // Water near enough to throw up, when no ground lies between the blast and it:

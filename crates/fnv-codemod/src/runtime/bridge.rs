@@ -257,6 +257,7 @@ impl GuestCall<'_> {
             Self::EventV02(super::v02::EventCallback::Door(..)) => "on-door-travel",
             Self::EventV02(super::v02::EventCallback::VehicleHit(_)) => "on-vehicle-hit",
             Self::EventV02(super::v02::EventCallback::VehicleActorHit(_)) => "on-vehicle-actor-hit",
+            Self::EventV02(super::v02::EventCallback::Explosion(_)) => "on-explosion",
             Self::EventV02(_) => "on-event-v02",
             Self::EventV03(_) => "on-event-v03",
             Self::EventV031(_) => "on-event-v031",
@@ -316,6 +317,11 @@ impl GuestCall<'_> {
             Self::EventV02(super::v02::EventCallback::VehicleActorHit(hit)) => {
                 if let Some(f) = tier.on_vehicle_actor_hit {
                     f.call_async(&mut tier.store, (hit,)).await?;
+                }
+            }
+            Self::EventV02(super::v02::EventCallback::Explosion(blast)) => {
+                if let Some(f) = tier.on_explosion {
+                    f.call_async(&mut tier.store, (blast,)).await?;
                 }
             }
             Self::EventV02(super::v02::EventCallback::Standard(event)) => {

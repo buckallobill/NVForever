@@ -22,6 +22,8 @@ start disabled. Enable the mod in NVForever and review its permission prompt
 
 ## Gameplay APIs from 0.2
 
+- [The `explosion` event](explosion-event.md): every explosion, once, on the host.
+
 The [0.2 WIT](../../schemas/codemod/wit-v02/world.wit) also applies to later
 versions. Use an updated SDK or script host to access the new calls. Existing
 components retain the original `define-npc` import. In Rust source, set

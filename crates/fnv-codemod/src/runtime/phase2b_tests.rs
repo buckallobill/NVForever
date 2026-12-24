@@ -308,6 +308,43 @@ fn vehicle_hit_reaches_luau_without_combat_write() {
 }
 
 #[test]
+fn an_explosion_reaches_luau_once_with_the_shooter_as_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(dir.path().join("main.luau"), r#"
+        local seen, by = 0, {}
+        function on_init()
+            assert(events_v02.subscribe("explosion"))
+        end
+        function on_event_v02(kind, blast)
+            assert(kind == "explosion")
+            assert(blast.point.x == 1 and blast.point.y == 2 and blast.point.z == 3)
+            assert(blast.radius == 900 and blast.damage == 125 and blast.force == 40)
+            assert(blast.weapon == 10 and blast.explosion == 20)
+            assert(blast.shooter == 4278190081 and blast.shooter_key == "4278190081")
+            by[blast.shooter_key] = (by[blast.shooter_key] or 0) + 1
+            seen += 1
+            storage.set("seen", tostring(seen) .. ":" .. tostring(by["4278190081"]))
+        end
+    "#).unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    for want in ["1:1", "2:2"] {
+        bridge.push_event(EventV02::Explosion {
+            point: [1.0, 2.0, 3.0], radius: 900.0, damage: 125.0, force: 40.0,
+            weapon: 10, explosion: 20, shooter: 0xFF00_0001,
+        });
+        h.drain_phase2b_events(Some(&mut game));
+        assert_eq!(h.snapshot()[ID].storage["seen"], want.as_bytes());
+    }
+}
+
+#[test]
 fn phase2b_permission_denials_in_luau() {
     let dir = tempfile::tempdir().unwrap();
     let package = p2b_package(dir.path(), Guest::Luau, "\"script.functions\", \"save\"");

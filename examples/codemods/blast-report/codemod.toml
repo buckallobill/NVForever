@@ -1,0 +1,10 @@
+id = "blast-report"
+name = "Blast Report"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Logs every explosion and how far off the player stood."
+permissions = ["events", "game.read", "script.functions"]

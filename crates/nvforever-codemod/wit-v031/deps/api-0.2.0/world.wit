@@ -409,6 +409,23 @@ interface events-v02 {
         hitscan: bool,
     }
 
+    /// One explosion that went off, whoever or whatever it hurt, if anything. Positions and
+    /// distances are game units, as `vehicle-hit-info`'s. Sent once per explosion, on the host,
+    /// a co-op guest's own included.
+    record explosion-info {
+        point: vec3,
+        radius: f32,
+        /// The explosion's own damage, before distance, armour or perks.
+        damage: f32,
+        force: f32,
+        /// The weapon behind it, or 0 (none, or a co-op guest's).
+        weapon: form-id,
+        /// The explosion record.
+        explosion: form-id,
+        /// Who set it off, or 0.
+        shooter: ref-id,
+    }
+
     record projectile-hit-info {
         shooter: ref-id,
         weapon: form-id,
@@ -583,6 +600,7 @@ interface events-v02 {
     // Additive hooks keep the existing enum and variant ABI for compiled guests.
     set-vehicle-hit-subscription: func(enabled: bool) -> result<_, error>;
     subscribe-vehicle-actor-hit: func(enabled: bool) -> result<_, error>;
+    subscribe-explosion: func(enabled: bool) -> result<_, error>;
     subscribe: func(kind: event-kind-v02) -> result<_, error>;
     unsubscribe: func(kind: event-kind-v02) -> result<_, error>;
 }
@@ -1403,11 +1421,12 @@ world code-mod-v02 {
     import rig-collision;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
-    use events-v02.{event-v02, vehicle-hit-info, vehicle-actor-hit-info};
+    use events-v02.{event-v02, vehicle-hit-info, vehicle-actor-hit-info, explosion-info};
     use combat-pipeline.{pre-damage-event, damage-decision};
     use dialogue-audio.{dialogue-choice-event, dialogue-response};
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
     export on-vehicle-actor-hit: func(hit: vehicle-actor-hit-info);
+    export on-explosion: func(blast: explosion-info);
     export on-event-v02: func(e: event-v02);
     use objects.{door-event};
     export on-door-travel: func(e: door-event) -> bool;

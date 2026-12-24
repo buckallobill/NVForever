@@ -434,6 +434,7 @@ export type EventKindV02 =
     | "vehicle-joint-broken"
     | "vehicle-hit"
     | "vehicle-actor-hit"
+    | "explosion"
 
 export type VehicleHitInfo = {
     vehicle: number,
@@ -444,6 +445,18 @@ export type VehicleHitInfo = {
     projectile: FormId,
     shooter: FormId,
     kind: "hitscan" | "projectile",
+}
+
+-- "explosion": every explosion once, on the host, one that hurts nobody included. Game units.
+export type ExplosionInfo = {
+    point: Vec3,
+    radius: number,
+    damage: number, -- the explosion's own, before distance and armour
+    force: number,
+    weapon: FormId, -- 0 when there is none, or a co-op guest's
+    explosion: FormId,
+    shooter: FormId, -- 0 when nobody
+    shooter_key: string, -- the shooter for use as a table key
 }
 
 export type VehicleActorHitInfo = {

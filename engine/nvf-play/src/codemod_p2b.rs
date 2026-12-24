@@ -1626,6 +1626,7 @@ pub enum Phase2bHook {
     WeatherTick = 1 << 9,
     MovementTick = 1 << 10,
     VehicleHit = 1 << 11,
+    Explosion = 1 << 12,
 }
 
 /// A world-space contact before resolving the collider to its live vehicle.
@@ -1640,6 +1641,18 @@ pub struct VehicleContact {
     pub hitscan: bool,
 }
 
+/// One explosion as a mod is told of it, in world game units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastContact {
+    pub point: [f32; 3],
+    pub radius: f32,
+    pub damage: f32,
+    pub force: f32,
+    pub weapon: u32,
+    pub explosion: u32,
+    pub shooter: u32,
+}
+
 /// Typed payload captured at the combat and gameplay hooks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase2bEvent {
@@ -1652,6 +1665,7 @@ pub enum Phase2bEvent {
         dir: Option<[f32; 3]>,
     },
     VehicleHit(u64, VehicleContact),
+    Explosion(BlastContact),
     ProjectileHit {
         shooter: FormId,
         weapon: FormId,
@@ -1726,6 +1740,7 @@ impl Phase2bEvent {
         match self {
             Self::WeaponFire { .. } => Phase2bHook::WeaponFire,
             Self::VehicleHit(..) => Phase2bHook::VehicleHit,
+            Self::Explosion(..) => Phase2bHook::Explosion,
             Self::ProjectileHit { .. } => Phase2bHook::ProjectileHit,
             Self::Jump { .. } => Phase2bHook::Jump,
             Self::Reload { .. } => Phase2bHook::Reload,
@@ -2746,6 +2761,7 @@ fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
         EventKindV02::VehicleHit => Phase2bHook::VehicleHit,
+        EventKindV02::Explosion => Phase2bHook::Explosion,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -2787,6 +2803,15 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::Explosion(blast) => EventV02::Explosion {
+            point: blast.point,
+            radius: blast.radius,
+            damage: blast.damage,
+            force: blast.force,
+            weapon: blast.weapon,
+            explosion: blast.explosion,
+            shooter: blast.shooter,
         },
         Phase2bEvent::VehicleHit(vehicle, hit) => EventV02::VehicleHit {
             vehicle,
@@ -4499,6 +4524,25 @@ fn drive_phase2b_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explosion_is_queued_only_for_a_listener() {
+        let blast = BlastContact { point: [1.0, 2.0, 3.0], radius: 900.0, damage: 125.0, force: 40.0, weapon: 10, explosion: 20, shooter: 30 };
+        let mut queue = Phase2bEventQueue::default();
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty(), "nobody listens");
+        queue.subscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        let events = queue.drain();
+        assert_eq!(events, vec![Phase2bEvent::Explosion(blast)]);
+        assert!(matches!(
+            to_event_v02(events[0].clone()),
+            EventV02::Explosion { radius, shooter: 30, explosion: 20, .. } if radius == 900.0
+        ));
+        queue.unsubscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty());
+    }
 
     #[test]
     fn a_first_person_look_is_the_players_while_its_layers_rest() {
