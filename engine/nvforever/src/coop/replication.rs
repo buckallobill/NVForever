@@ -2058,7 +2058,7 @@ fn critical_changes(world: &fnv_sim::World, shadow: &mut Shadow, held: &mut BTre
     // that saw a nonzero stage (`held`), even if it has since left the area.
     let over = |id: &u32| !marks.binary_search_by_key(&FormId(*id), |m| m.reference).is_ok_and(|i| (1..=repl::MAX_CRITICAL_STAGE).contains(&marks[i].stage));
     let restored: Vec<u32> = held.iter().copied().filter(over).collect();
-    let made: HashSet<u32> = shadow.holding(comp::EXISTS).map(|(id, _)| id).collect();
+    let made: HashSet<u32> = shadow.refs_with(comp::EXISTS).into_iter().collect();
     let mut changes = Vec::new();
     let mut send = |reference, value| {
         if shadow.take(reference, &value) {
