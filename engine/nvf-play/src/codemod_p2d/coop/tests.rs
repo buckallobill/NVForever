@@ -330,17 +330,14 @@ fn an_older_place_does_not_move_a_car_back() {
 /// Through the systems: the host's car as a body of the guest's world, and its player seated.
 #[test]
 fn a_guest_sits_in_the_hosts_car_and_gets_off_beside_it() {
-    use crate::codemods::m3b_tests::{discover, script_app};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = script_app(discover(&fnv_install::EngineHome::new(tmp.path())), crate::script::ScriptState::over_no_plugins());
     let (host, guest) = session([100.0, 0.0, 50.0]);
     spawn(&guest, 5, [0.0; 3]);
-    app.init_resource::<crate::furniture::PlayerSeat>()
-        .init_resource::<Time>()
-        .init_resource::<crate::phys::PhysState>()
-        .insert_resource(crate::player::Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
-        .insert_resource(guest.clone());
-    let world = app.world_mut();
+    let world = &mut World::new();
+    world.init_resource::<crate::furniture::PlayerSeat>();
+    world.init_resource::<Time>();
+    world.init_resource::<crate::phys::PhysState>();
+    world.insert_resource(crate::player::Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+    world.insert_resource(guest.clone());
     let step = |world: &mut World| world.run_system_once(pre_physics_vehicles).unwrap();
     step(world);
     let phys_id = mine(&guest).phys_id;
