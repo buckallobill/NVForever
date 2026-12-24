@@ -340,7 +340,7 @@ impl RuntimeFormSpec {
     pub fn item_model(&self) -> Option<Option<&String>> {
         match self {
             Self::Weapon(d) => Some(d.model.as_ref()),
-            Self::Ammo(d) => Some(d.model.as_ref()),
+            Self::Ammo(_) => Some(None), // no model of its own to ask for
             Self::Armor(d) => Some(d.model.as_ref()),
             Self::Consumable(d) => Some(d.model.as_ref()),
             Self::Misc(d) => Some(d.model.as_ref()),
