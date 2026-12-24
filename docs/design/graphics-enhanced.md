@@ -1842,6 +1842,12 @@ the same key, `rt-ignore-known-crash=1`, admits the adapter; the test aid does t
   `Blend meshes into ground was on, on a card with a known crash (issue #8607)` in its crash
   report's message, so it is grouped apart from other losses (player-reports.md §3.2). It
   says that the blend was on, not that it was the cause.
+- **Surface weather under the same rule** [design, a stopgap until the shader that hangs is
+  found]: the adapters the rule refuses get no `NVF_SURFACE_WEATHER` code in their shaders, so a
+  mod's wet ground, snow and dust are not drawn there; the same key admits them.
+  [observed: an RX 9070 XT, 26.12.1, Very High, outdoors, 24 Dec 2026] The device was lost 5 and
+  11 s into both runs of the merge of #8632, with no mod loaded, and in neither run of its parent.
+  [hypothesis] The rule's other cards and versions fail alike; only this one was tried.
 
 **Off** [design: `mesh_terrain_blend.rs::BlendGate`, `close_gate`;
 `terrain_surface.rs::SurfaceBakePlugin`; vendored bevy_pbr `MaterialGate` and bevy_render
