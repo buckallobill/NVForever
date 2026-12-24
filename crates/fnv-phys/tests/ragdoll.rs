@@ -1624,3 +1624,435 @@ fn a_thrown_riders_knees_and_elbows_stay_bent_through_a_flip() {
     let elbow = thrown_bent("Bip01 L Forearm", "Bip01 L UpperArm", 1.26);
     assert!(knee > 0.75 && elbow > 0.75, "bent for {knee} and {elbow} of the flight");
 }
+
+/// The steps a second of 7, 16 and 33 ms frames.
+const RATES: [f32; 3] = [143.0, 60.0, 30.0];
+
+fn ground_at(hz: f32, gravity: f32) -> PhysWorld {
+    let mut w = PhysWorld::new(PhysParams { dt: 1.0 / hz, gravity, ..PhysParams::default() });
+    for x in -1..=0 {
+        for y in -1..=0 {
+            w.add_terrain((x, y), &vec![0.0; SIDE * SIDE]);
+        }
+    }
+    w
+}
+
+fn feel(soft: f32, pull: f32, scatter: f32) -> LimpFeel {
+    LimpFeel { soft, pull, scatter, relaxed: vec![] }
+}
+
+/// A person `k`'s way of standing, leaning a little, `up` over the ground.
+fn leaning(rag: &Ragdoll, k: usize, up: f32) -> Vec<Iso> {
+    let (heading, tilt) = (k as f32 * 0.83, 0.1 + 0.03 * k as f32);
+    let ((sh, ch), (st, ct)) = (heading.sin_cos(), tilt.sin_cos());
+    let place = Iso { translation: [100.0, 100.0, up], rotation: [ch, -sh * ct, sh * st, sh, ch * ct, -ch * st, 0.0, st, ct] };
+    rag.bodies.iter().map(|b| place.compose(&b.rest())).collect()
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// A [`person`]'s mass-weighted velocity, movement energy and height energy (kg and game units), from the stored
+/// masses and inertia.
+fn motion(w: &PhysWorld, id: u32, rag: &Ragdoll) -> ([f32; 3], f32, f32) {
+    let (states, spins, masses) = (w.ragdoll_nodes(id).unwrap(), w.ragdoll_spins(id).unwrap(), w.ragdoll_masses(id).unwrap());
+    let (mut p, mut moving, mut high, mut all) = ([0.0f32; 3], 0.0, 0.0, 0.0);
+    let (at, _, _) = w.ragdoll_mass_center(id).unwrap();
+    for (i, b) in rag.bodies.iter().enumerate() {
+        let (s, spin, m, t) = (states[i].unwrap(), spins[i].unwrap(), masses[i], b.inertia.unwrap());
+        let r = s.rotation;
+        // The spin in the body's own frame, where its inertia is along the axes.
+        let own = [0, 1, 2].map(|c| r[c] * spin[0] + r[3 + c] * spin[1] + r[6 + c] * spin[2]);
+        moving += 0.5 * m * dot3(s.linvel, s.linvel) + 0.5 * (t[0] * own[0] * own[0] + t[4] * own[1] * own[1] + t[8] * own[2] * own[2]);
+        for (p, v) in p.iter_mut().zip(s.linvel) {
+            *p += m * v;
+        }
+        all += m;
+    }
+    high += all * w.params.gravity * at[2];
+    (p.map(|v| v / all), moving, high)
+}
+
+/// Nobody asked: a body falls bit for bit as it always did, also with another actor's feel set, and once its own is
+/// taken back.
+#[test]
+fn a_body_no_mod_asked_for_falls_as_before() {
+    let rag = person();
+    let fall = |before: &dyn Fn(&mut PhysWorld), then: &dyn Fn(&mut PhysWorld)| {
+        let mut w = ground();
+        before(&mut w);
+        w.add_ragdoll(&RagdollStart { velocity: [300.0, 0.0, 200.0], ..start(0x10, &rag, &leaning(&rag, 3, 4.0)) });
+        then(&mut w);
+        for i in 0..240 {
+            if i == 120 {
+                w.push_dynamic([80.0, 100.0, 0.0], 300.0, 500.0);
+            }
+            w.step();
+        }
+        nodes(&w, 0x10)
+    };
+    let plain = fall(&|_| {}, &|_| {});
+    assert_eq!(plain, fall(&|w| w.set_limp_feel(0x11, Some(feel(0.25, 0.2, 1.0))), &|_| {}), "another actor's");
+    assert_eq!(plain, fall(&|w| w.set_limp_feel(0x10, Some(LimpFeel::default())), &|_| {}), "every part off");
+    let taken_back = |w: &mut PhysWorld| {
+        w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 0.0)));
+        w.set_limp_feel(0x10, None);
+    };
+    assert_eq!(plain, fall(&|_| {}, &taken_back), "taken back");
+    assert_ne!(plain, fall(&|w| w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0))), &|_| {}), "asked for");
+}
+
+/// A joint's motors are its own again when the feel is taken back in mid fall.
+#[test]
+fn a_feel_taken_back_in_a_fall_leaves_no_brake() {
+    let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.2, 0.2]) };
+    // Near its stop, hanging arm still moving: braked it takes longer than let go.
+    let reach = |take_back: bool| {
+        let (mut w, rag) = arm_world(hinge, 60.0);
+        w.set_limp_feel(7, Some(feel(0.5, 0.0, 0.0)));
+        for i in 0..240 {
+            if i == 12 && take_back {
+                w.set_limp_feel(7, None);
+            }
+            w.step();
+            if arm_angle(&w, &rag) < -1.15 {
+                return i;
+            }
+        }
+        240
+    };
+    let (braked, free) = (reach(false), reach(true));
+    assert!(free < braked, "{free} {braked}");
+}
+
+/// [`arm_on_block`]'s arm and block, not yet stepped.
+fn arm_world(kind: JointKind, hz: f32) -> (PhysWorld, Arc<Ragdoll>) {
+    let mut w = ground_at(hz, 9.81 * 70.0);
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("arm", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 30.0, 0.0], radius: 3.0 }, 4.0, [0.0, 25.0, 39.0]),
+            body("block", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]),
+        ],
+        joints: vec![joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind)],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    w.add_ragdoll(&start(7, &rag, &rest));
+    (w, rag)
+}
+
+fn arm_angle(w: &PhysWorld, rag: &Ragdoll) -> f32 {
+    let n = nodes(w, 7);
+    rag.joints[0].angles(&n[0], &n[1]).twist
+}
+
+/// A falling arm comes to its stop slowly, gets there all the same, and does not swing back from it, at every rate.
+#[test]
+fn a_soft_stop_slows_the_joint_and_does_not_hold_it_up() {
+    let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.0, 0.4]) };
+    for hz in RATES {
+        let run = |soft: f32| {
+            let (mut w, rag) = arm_world(hinge, hz);
+            w.set_limp_feel(7, Some(feel(soft, 0.0, 0.0)));
+            let (mut speed, mut lowest) = (0.0f32, 0.0f32);
+            let mut at = 0.0;
+            for _ in 0..(3.0 * hz) as usize {
+                w.step();
+                let now = arm_angle(&w, &rag);
+                if now < -0.93 && speed == 0.0 {
+                    speed = (at - now) * hz;
+                }
+                lowest = lowest.min(now);
+                at = now;
+            }
+            (speed, lowest, at)
+        };
+        let (hard, soft) = (run(0.0), run(0.3));
+        eprintln!("{hz} Hz: hard {hard:?}, soft {soft:?}");
+        assert!(soft.0 < 0.5 * hard.0, "{hz} Hz: {soft:?} against {hard:?}");
+        assert!((soft.2 + 1.0).abs() < 0.05, "{hz} Hz: it hangs at its stop: {soft:?}");
+        assert!(soft.1 > -1.06 && soft.1 >= hard.1 - 0.01, "{hz} Hz: past the stop: {soft:?}");
+    }
+}
+
+/// With gravity the pull lifts no limb; without it the same pull brings the joint to its relaxed place.
+#[test]
+fn the_pull_loses_to_gravity_and_finds_its_place_without_it() {
+    let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.2, 1.2]) };
+    let up = |bend: f32| LimpFeel { relaxed: vec![RelaxedJoint { bone: "arm".into(), bend, out: 0.0 }], ..feel(0.25, 0.33, 0.0) };
+    for hz in RATES {
+        let settle = |f: Option<LimpFeel>, gravity: f32| {
+            let (mut w, rag) = arm_world(hinge, hz);
+            w.set_limp_feel(7, f);
+            let mut calm = PhysWorld::new(PhysParams { dt: 1.0 / hz, gravity, ..PhysParams::default() });
+            if gravity == 0.0 {
+                let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+                calm.add_ragdoll(&start(7, &rag, &rest));
+                calm.set_limp_feel(7, w.limp_feel(7).cloned());
+                w = calm;
+            }
+            for _ in 0..(4.0 * hz) as usize {
+                w.step();
+            }
+            arm_angle(&w, &rag)
+        };
+        let (off, on) = (settle(None, 686.7), settle(Some(up(1.0)), 686.7));
+        assert!((on - off).abs() < 0.06, "{hz} Hz: {on} against {off}");
+        // It weighs nothing there: its pull is a share of nothing.
+        assert!(settle(Some(up(1.0)), 0.0).abs() < 0.01, "{hz} Hz");
+    }
+}
+
+/// Through falls and hard shoves the joints stay as well inside their limits with every part on, at rest too.
+#[test]
+fn a_soft_body_keeps_its_limits() {
+    let rag = person();
+    for hz in RATES {
+        for k in 0..4 {
+            let run = |f: Option<LimpFeel>| {
+                let mut w = ground_at(hz, 686.7);
+                w.set_limp_feel(0x10, f);
+                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0)));
+                let (mut out, mut last) = (0.0f32, 0.0);
+                for i in 0..(5.0 * hz) as usize {
+                    if i == hz as usize {
+                        let n = nodes(&w, 0x10);
+                        let (dy, dx) = (k as f32 * 1.5).sin_cos();
+                        w.push_ragdoll(0x10, n[3].translation, [1000.0 * dx, 1000.0 * dy, 300.0]);
+                        w.push_ragdoll(0x10, n[8].translation, [-700.0 * dy, 700.0 * dx, 0.0]);
+                    }
+                    w.step();
+                    last = worst_violation(&rag, &nodes(&w, 0x10), &[]).0;
+                    out = out.max(last);
+                }
+                (out.to_degrees(), last.to_degrees())
+            };
+            let (off, on) = (run(None), run(Some(feel(0.25, 0.2, 1.0))));
+            eprintln!("{hz} Hz, {k}: most past a limit off {off:.1?}, on {on:.1?} degrees (moving, at the end)");
+            assert!(on.0 < off.0.max(20.0) * 1.25, "{hz} Hz, {k}: {on:?} against {off:?}");
+            assert!(on.1 < 7.0, "{hz} Hz, {k}: {on:?}");
+        }
+    }
+}
+
+/// A soft body comes to rest at least as well as the original's, and shivers no more once it lies.
+#[test]
+fn a_soft_body_comes_to_rest() {
+    let rag = person();
+    for hz in RATES {
+        let count = |f: Option<LimpFeel>| {
+            let mut times = Vec::new();
+            let mut spin = 0.0f32;
+            for k in 0..16 {
+                let mut w = ground_at(hz, 686.7);
+                w.set_limp_feel(0x10, f.clone());
+                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0 + (k % 4) as f32 * 5.0)));
+                times.push(calm_after(&mut w, 0x10, hz, 8.0).unwrap_or(f32::INFINITY));
+                spin = spin.max(w.ragdoll_speed(0x10).unwrap().1);
+            }
+            (times.iter().filter(|&&t| t <= 3.0).count(), times.iter().filter(|&&t| t <= 5.0).count(), spin)
+        };
+        let (off, on) = (count(None), count(Some(feel(0.25, 0.2, 1.0))));
+        eprintln!("{hz} Hz: calm by 3 s and 5 s, and the fastest spin then: off {off:?}, on {on:?}");
+        assert!(on.0 + 2 >= off.0 && on.1 + 1 >= off.1 && on.2 < off.2.max(0.6) * 1.5, "{hz} Hz: {on:?} against {off:?}");
+    }
+}
+
+/// Neither the brakes nor the pull drive a body: in the air, where nothing else can, its energy does not grow.
+#[test]
+fn a_soft_body_gains_no_energy() {
+    let rag = person();
+    for hz in RATES {
+        for k in 0..4 {
+            let run = |f: Option<LimpFeel>| {
+                let mut w = PhysWorld::new(PhysParams { dt: 1.0 / hz, ..PhysParams::default() });
+                w.set_limp_feel(0x10, f);
+                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 2000.0)));
+                w.set_ragdoll_rigid_velocity(0x10, [100.0, 100.0, 2096.0], [200.0, 0.0, 0.0], [1.0, 4.0, 0.0]);
+                w.step();
+                let (_, m, h) = motion(&w, 0x10, &rag);
+                let mut most = 0.0f32;
+                for _ in 0..(1.5 * hz) as usize {
+                    w.step();
+                    let (_, m2, h2) = motion(&w, 0x10, &rag);
+                    most = most.max((m2 + h2 - m - h) / m);
+                }
+                most
+            };
+            // (The thrown body's own brace works its limbs in every run.)
+            let (off, soft, all) = (run(None), run(Some(feel(0.25, 0.0, 0.0))), run(Some(feel(0.25, 0.2, 0.0))));
+            eprintln!("{hz} Hz, {k}: most energy gained, of its movement: off {off:.4}, soft {soft:.4}, soft and pull {all:.4}");
+            assert!(soft <= off + 0.02 && all <= off + 0.05, "{hz} Hz, {k}: off {off}, soft {soft}, with the pull {all}");
+        }
+    }
+}
+
+/// A blast's scatter leaves the throw as a whole what it was: same speed less what the swings cost, no more energy, and
+/// the feet behind the head. Two people are not thrown alike, and the same one is thrown the same again.
+#[test]
+fn a_scattered_throw_is_no_bigger_and_never_twice_alike() {
+    let rag = person();
+    let throw = |id: u32, f: Option<LimpFeel>, hz: f32, seconds: f32| {
+        let mut w = ground_at(hz, 686.7);
+        w.set_limp_feel(id, f);
+        w.add_ragdoll(&RagdollStart { velocity: [500.0, 0.0, 250.0], ..start(id, &rag, &leaning(&rag, 0, 4.0)) });
+        for _ in 0..(seconds * hz) as usize {
+            w.step();
+        }
+        w
+    };
+    let some = Some(feel(0.25, 0.2, 1.0));
+    let (plain, on) = (throw(0x10, None, 60.0, 0.0), throw(0x10, some.clone(), 60.0, 0.0));
+    let ((v0, e0, _), (v1, e1, _)) = (motion(&plain, 0x10, &rag), motion(&on, 0x10, &rag));
+    let (s0, s1) = (dot3(v0, v0).sqrt(), dot3(v1, v1).sqrt());
+    eprintln!("thrown at {s0:.0}, scattered {s1:.0} units/s; energy {:.3}", e1 / e0);
+    assert!(s1 <= s0 * 1.001 && s1 > s0 * 0.85, "{s0} {s1}");
+    assert!(e1 <= e0 * 1.01, "{e0} {e1}");
+    assert!((v1[1] / s1).abs() < 0.02 && (v1[2] / v1[0] - 0.5).abs() < 0.02, "the same way: {v1:?}");
+    let speed = |w: &PhysWorld, id: u32, i: usize| w.ragdoll_nodes(id).unwrap()[i].unwrap().linvel[0];
+    assert!(speed(&on, 0x10, 5) < speed(&on, 0x10, 3) && speed(&on, 0x10, 7) < speed(&on, 0x10, 3), "the feet lag");
+    let spins = |w: &PhysWorld, id: u32| w.ragdoll_spins(id).unwrap();
+    let limbs = spins(&on, 0x10);
+    let apart = |a: usize, b: usize| (0..3).map(|k| (limbs[a].unwrap()[k] - limbs[b].unwrap()[k]).powi(2)).sum::<f32>().sqrt();
+    assert!(apart(4, 6) > 0.5 && apart(8, 10) > 0.5 && apart(4, 5) < 1e-3, "each limb its own way, a leg as one");
+    assert_eq!(limbs, spins(&throw(0x10, some.clone(), 60.0, 0.0), 0x10));
+    assert_ne!(limbs, spins(&throw(0x11, some.clone(), 60.0, 0.0), 0x11));
+    for hz in RATES {
+        let far = |f: &Option<LimpFeel>| (0x10..0x18).map(|id| throw(id, f.clone(), hz, 4.0).ragdoll_mass_center(id).unwrap().0[0] - 100.0).collect::<Vec<_>>();
+        let (off, on) = (far(&None), far(&some));
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        eprintln!("{hz} Hz: came down {:.0} units off, {:.0} on ({on:.0?})", mean(&off), mean(&on));
+        assert!(mean(&on) <= mean(&off) * 1.05, "{hz} Hz: {on:?} against {off:?}");
+    }
+}
+
+/// A blast scatters a body that lies or stands there, and a cut limb and a corpse put to rest and roused keep the feel.
+#[test]
+fn a_feel_stays_through_cuts_rest_and_a_blast() {
+    let rag = person();
+    let mut w = ground();
+    w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
+    w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, 2, 4.0)));
+    for _ in 0..120 {
+        w.step();
+    }
+    assert_eq!(w.cut_ragdoll(0x10, &[9]), 1);
+    assert!(w.set_ragdoll_at_rest(0x10));
+    for _ in 0..30 {
+        w.step();
+    }
+    assert!(w.push_dynamic([60.0, 100.0, -20.0], 400.0, 900.0) > 0);
+    for _ in 0..240 {
+        w.step();
+        assert!(nodes(&w, 0x10).iter().all(|n| n.translation.iter().all(|v| v.is_finite())));
+    }
+    assert_eq!(w.limp_feel(0x10).unwrap().scatter, 1.0);
+    let (out, joint) = worst_violation(&rag, &nodes(&w, 0x10), &[8]);
+    assert!(out < 0.15, "joint {joint} {:.1} degrees out", out.to_degrees());
+}
+
+/// A living rig gone limp (a code mod's: somebody on a rope) is braked too, but not a body its mod's motors drive.
+#[test]
+fn a_limp_living_rig_is_soft_and_a_powered_one_is_left_alone() {
+    let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.0, 1.0]) };
+    let run = |f: Option<LimpFeel>, target: Option<[f32; 4]>| {
+        let (mut w, rag) = arm_world(hinge, 60.0);
+        w.add_living_ragdoll(&start(7, &rag, &rag.bodies.iter().map(|b| b.rest()).collect::<Vec<_>>()));
+        w.set_limp_feel(7, f);
+        w.set_ragdoll_body_mode(7, 0, if target.is_some() { BodyMode::Powered } else { BodyMode::Limp });
+        let (mut fastest, mut at) = (0.0f32, 0.0);
+        for _ in 0..180 {
+            if let Some(rel) = target {
+                w.set_ragdoll_motors(7, &[MotorTarget { body: 0, rel, stiffness: 400.0, damping: 40.0, max_torque: f32::INFINITY }]);
+            }
+            w.step();
+            let now = arm_angle(&w, &rag);
+            if now < -0.8 {
+                fastest = fastest.max((at - now) * 60.0);
+            }
+            at = now;
+        }
+        (fastest, at)
+    };
+    let (off, on) = (run(None, None), run(Some(feel(0.4, 0.2, 0.0)), None));
+    eprintln!("limp: off {off:?}, on {on:?}");
+    assert!(on.0 < 0.6 * off.0 && (on.1 - off.1).abs() < 0.06, "{on:?} against {off:?}");
+    let turn = [(-0.4f32).sin(), 0.0, 0.0, 0.4f32.cos()];
+    assert_eq!(run(None, Some(turn)), run(Some(feel(0.4, 0.2, 0.0)), Some(turn)), "powered: the mod's motors alone");
+}
+
+/// What eight falling bodies cost a step with and without it (printed, not judged: a machine's load decides it).
+#[test]
+fn eight_soft_bodies_cost() {
+    let rag = person();
+    let run = |f: Option<LimpFeel>| {
+        let mut w = ground();
+        for id in 0..8u32 {
+            w.set_limp_feel(0x10 + id, f.clone());
+            let mut at = leaning(&rag, id as usize, 60.0);
+            at.iter_mut().for_each(|n| n.translation[0] += id as f32 * 300.0 - 1100.0);
+            w.add_ragdoll(&start(0x10 + id, &rag, &at));
+        }
+        let began = std::time::Instant::now();
+        for _ in 0..180 {
+            w.step();
+        }
+        began.elapsed().as_secs_f64() * 1e6 / 180.0
+    };
+    run(None);
+    let (off, on) = (run(None), run(Some(feel(0.25, 0.2, 1.0))));
+    eprintln!("a step with eight bodies: {off:.0} us, soft {on:.0} us");
+}
+
+/// The setting and a mod's asking are one thing: the same feel gives the same fall bit for bit either way, a mod's goes
+/// before the setting, and the setting switched off again gives everybody the original's.
+#[test]
+fn the_setting_for_everyone_is_the_same_fall_as_a_mods() {
+    let rag = person();
+    let fall = |set: &dyn Fn(&mut PhysWorld)| {
+        let mut w = ground();
+        set(&mut w);
+        for id in [0x10, 0x11] {
+            let mut at = leaning(&rag, 3, 4.0);
+            at.iter_mut().for_each(|n| n.translation[0] -= (id - 0x10) as f32 * 600.0);
+            w.add_ragdoll(&RagdollStart { velocity: [300.0, 0.0, 200.0], ..start(id, &rag, &at) });
+        }
+        for _ in 0..180 {
+            w.step();
+        }
+        (nodes(&w, 0x10), nodes(&w, 0x11))
+    };
+    let plain = fall(&|_| {});
+    let all = fall(&|w| w.set_limp_feel_of_all(Some(LimpFeel::natural())));
+    assert!(all.0 != plain.0 && all.1 != plain.1, "everybody");
+    let asked = fall(&|w| [0x10, 0x11].into_iter().for_each(|id| w.set_limp_feel(id, Some(LimpFeel::natural()))));
+    assert_eq!(all, asked);
+    let mods = fall(&|w| {
+        w.set_limp_feel_of_all(Some(LimpFeel::natural()));
+        w.set_limp_feel(0x10, Some(feel(0.4, 0.0, 0.0)));
+    });
+    assert!(mods.0 != all.0 && mods.1 == all.1, "a mod's own goes first");
+    let off = fall(&|w| {
+        w.set_limp_feel_of_all(Some(LimpFeel::natural()));
+        w.set_limp_feel_of_all(None);
+    });
+    assert_eq!(off, plain);
+}
+
+/// Somebody thrown as a whole (from a ride, the player off their feet) has the swings of that throw and its brace: the
+/// setting adds none of its own to them.
+#[test]
+fn a_braced_throw_is_not_scattered_as_well() {
+    let rag = person();
+    let spins = |on: bool| {
+        let mut w = ground();
+        w.add_ragdoll(&start(0x14, &rag, &leaning(&rag, 0, 40.0)));
+        assert!(w.tumble_ragdoll(0x14, [500.0, 0.0, 250.0]));
+        w.set_limp_feel_of_all(on.then(LimpFeel::natural));
+        w.set_limp_feel(0x14, on.then(LimpFeel::natural));
+        w.ragdoll_spins(0x14)
+    };
+    assert_eq!(spins(false), spins(true));
+}

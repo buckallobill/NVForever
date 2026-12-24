@@ -875,3 +875,31 @@ fn a_luau_manifest_may_ask_for_anim_movement_only_of_the_motion_tier() {
         assert!(error.contains("requires runtime = \"wasm\""), "{permission}: {error}");
     }
 }
+
+#[test]
+fn a_luau_mod_sets_how_a_limp_body_falls() {
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(tmp.path(), "0.4", r#""physics.write""#, r#"
+    assert(physics.set_limp_feel(0x14, {soft=0.25, pull=0.2, scatter=1, relaxed={{bone="L Calf", bend=0.8}, {bone="L Thigh", bend=0.5, out=0.2}}}))
+    assert(physics.set_limp_feel(0xFF000801, {soft=0.1}))
+    assert(physics.set_limp_feel(0x14))
+    for _, bad in {{soft=0.6}, {pull=0.5}, {scatter=-1}, {soft=0/0}, {relaxed={{bone="", bend=0}}}, {relaxed={{bone="L Calf", bend=4}}}} do
+        local ok, err = physics.set_limp_feel(0x14, bad)
+        assert(ok == nil and err.message)
+    end
+    assert(physics.set_limp_feel(0, {soft=0.1}) == nil)
+    local many = {}
+    for i = 1, 33 do many[i] = {bone="b", bend=0} end
+    assert(physics.set_limp_feel(0x14, {relaxed=many}) == nil)
+"#);
+    use crate::phase4a::{LimpFeel, RelaxedJoint};
+    let joint = |bone: &str, bend, out| RelaxedJoint { bone: bone.into(), bend, out };
+    assert_eq!(rec.commands(), [
+        Phase4aCommand::SetLimpFeel {
+            actor: 0x14,
+            feel: Some(LimpFeel { soft: 0.25, pull: 0.2, scatter: 1.0, relaxed: vec![joint("L Calf", 0.8, 0.0), joint("L Thigh", 0.5, 0.2)] }),
+        },
+        Phase4aCommand::SetLimpFeel { actor: 0xFF00_0801, feel: Some(LimpFeel { soft: 0.1, ..Default::default() }) },
+        Phase4aCommand::SetLimpFeel { actor: 0x14, feel: None },
+    ]);
+}

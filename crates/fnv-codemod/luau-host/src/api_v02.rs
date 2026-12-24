@@ -1211,6 +1211,33 @@ fn install_physics(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_limp_feel",
+        lua.create_function(|lua, (r, feel): (u32, Option<Table>)| {
+            use nvforever_codemod::v04::limp_bodies::{self, LimpFeel, RelaxedJoint};
+            let feel = feel
+                .map(|t| {
+                    let mut relaxed = Vec::new();
+                    if let Some(list) = t.get::<Option<Table>>("relaxed")? {
+                        for j in list.sequence_values::<Table>() {
+                            let j = j?;
+                            relaxed.push(RelaxedJoint {
+                                bone: j.get("bone")?,
+                                bend: j.get("bend")?,
+                                out: j.get::<Option<f32>>("out")?.unwrap_or(0.0),
+                            });
+                        }
+                    }
+                    let part = |name: &str| t.get::<Option<f32>>(name).map(|v| v.unwrap_or(0.0));
+                    Ok::<_, mlua::Error>(LimpFeel { soft: part("soft")?, pull: part("pull")?, scatter: part("scatter")?, relaxed })
+                })
+                .transpose()?;
+            match limp_bodies::set_limp_feel(r, feel.as_ref()) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    lib.set(
         "grab_ref",
         lua.create_function(
             |lua, (r, hold_v, stiffness, damping): (u32, Value, f32, f32)| {

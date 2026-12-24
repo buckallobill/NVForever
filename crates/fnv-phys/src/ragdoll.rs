@@ -38,7 +38,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod motors;
+mod soft;
 pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
+pub(crate) use soft::Limp;
+pub use soft::{LimpFeel, RelaxedJoint, MAX_PULL, MAX_SOFT};
 
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
@@ -233,6 +236,9 @@ pub(crate) struct RagdollBodies {
     pub(crate) living: bool,
     /// Thrown from a ride ([`PhysWorld::brace_limbs`]); kept when done, so it happens once.
     brace: Option<Brace>,
+    /// Bodies whose joint's motors a code mod's rig drives towards a target
+    /// ([`PhysWorld::set_ragdoll_motors`]), until they are limp or kinematic again.
+    powered: std::collections::BTreeSet<usize>,
 }
 
 /// A thrown rider's muscles while in the air [design]: how long since the throw, how long nothing has touched them,
@@ -306,6 +312,47 @@ fn within_stops(way: Vector, axis: Vector, side: Vector, lean: [f32; 2], cone: f
     let held = way.dot(side).clamp(-1.0, 1.0).asin().clamp(low.min(high), high.max(low));
     let flat = (way - side * way.dot(side)).try_normalize().unwrap_or(axis);
     flat * held.cos() + side * held.sin()
+}
+
+/// A person's own sideways and up in the bind pose (`s` metres a game unit, actor scale included): sideways is the way a
+/// knee's axis lies, so that forward is the way a shin does not fold. `None` for a skeleton without a person's legs and trunk.
+fn person_axes(data: &Ragdoll, s: f32) -> Option<(Vector, Vector)> {
+    let bone = |i: usize| data.bodies.get(i).and_then(|b| b.object.node.as_deref()).unwrap_or_default();
+    let rest = |i: usize| data.bodies.get(i).and_then(|b| loose_pose(&b.rest(), s));
+    let index = |part: &str| (0..data.bodies.len()).find(|&i| bone(i).ends_with(part));
+    let lateral = data.joints.iter().filter(|j| bone(j.a).ends_with("L Calf")).find_map(|j| {
+        let (a, b) = (data.bodies.get(j.a)?, data.bodies.get(j.b)?);
+        hinge_bend(j, (&a.rest(), &b.rest()), rest(j.a)?.rotation, rest(j.b)?.rotation).map(|h| h.1)
+    })?;
+    // A person's pelvis body is named "Bip01 NonAccum".
+    let pelvis = index("Pelvis").or_else(|| index("NonAccum"))?;
+    let up = (rest(index("Spine2")?)?.translation - rest(pelvis)?.translation).normalize_or_zero();
+    Some((lateral, up))
+}
+
+/// How the limb on joint `j` must turn (an axis times radians, world) to point `angle` forward of hanging and `out` to
+/// its side, within its joint's stops. `limb`: the way it points now; `turned`: the rotations of the joint's bodies.
+fn swing_turn(data: &Ragdoll, j: &RagdollJoint, s: f32, (lateral, up): (Vector, Vector), limb: Vector, turned: (Rotation, Rotation), (angle, out): (f32, f32)) -> Option<Vector> {
+    let rest = |i: usize| data.bodies.get(i).and_then(|b| loose_pose(&b.rest(), s));
+    let (parent, child) = (rest(j.b)?, rest(j.a)?);
+    let lateral = lateral.normalize_or_zero();
+    let joint = child.rotation * (vec3(j.pivot_a) * s) + child.translation;
+    let side = if (joint - parent.translation).dot(lateral) < 0.0 { -lateral } else { lateral };
+    let forward = (-up).cross(lateral);
+    let target = (forward * angle.sin() - up * angle.cos()) * out.cos() + side * out.sin();
+    let target = turned.1 * (parent.rotation.inverse() * target);
+    // Never asked past a stop: a shoulder swings 75° forward and no further.
+    let target = match j.kind {
+        JointKind::Ragdoll { twist_a, twist_b, plane_b, cone_max, plane_min, plane_max, .. } => {
+            let asked = Rotation::from_rotation_arc(limb, target) * (turned.0 * vec3(twist_a));
+            let (axis, side) = (turned.1 * vec3(twist_b), turned.1 * vec3(plane_b));
+            let held = within_stops(asked, axis.normalize_or_zero(), side.normalize_or_zero(), [plane_min, plane_max], cone_max);
+            Rotation::from_rotation_arc(asked.normalize_or_zero(), held.normalize_or_zero()) * target
+        }
+        _ => target,
+    };
+    let way = limb.cross(target);
+    Some(way.normalize_or_zero() * way.length().atan2(limb.dot(target)))
 }
 
 /// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
@@ -729,7 +776,9 @@ impl PhysWorld {
         let cut: Vec<usize> = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
         // Once, from the skeleton: fitted again on every rouse, a corpse's joints would drift by what the solver left open.
         let data = if s.asleep { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
-        self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+        let report = self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false);
+        self.scatter_limbs(s.form_id);
+        report
     }
 
     /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
@@ -768,7 +817,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, brace: None };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, brace: None, powered: Default::default() };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1333,6 +1382,7 @@ impl PhysWorld {
         let spin = spin.clamp_length_max(MAX_PUSH_SPIN);
         body.set_linvel(body.linvel() + dv, true);
         body.set_angvel(body.angvel() + spin, true);
+        self.scatter_limbs(form_id);
         true
     }
 
@@ -1909,23 +1959,14 @@ impl PhysWorld {
             let share = fade * (brace.age / BRACE_IN).min(1.0);
             let s = r.scale.max(1e-3) * k;
             let bone = |i: usize| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).unwrap_or_default();
-            let rest = |i: usize| r.data.bodies.get(i).and_then(|b| loose_pose(&b.rest(), s));
             let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
-            let index = |part: &str| (0..r.data.bodies.len()).find(|&i| bone(i).ends_with(part));
             // The whole body's turning (its heaviest part's) and middle: what flings limbs straight in a fast flip.
             let parts: Vec<(f32, Vector, Vector)> = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).map(|b| (b.mass(), b.center_of_mass(), b.angvel())).collect();
             // Not once they come down: the blow's own spin would kick the limbs out.
             let whole = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).filter(|_| brace.landed.is_none()).map_or(Vector::ZERO, |p| p.2).clamp_length_max(BRACE_SPIN_MAX);
             let total: f32 = parts.iter().map(|p| p.0).sum();
             let middle = parts.iter().fold(Vector::ZERO, |sum, p| sum + p.1 * p.0) / total.max(1e-6);
-            // The body's own up and forward in the bind pose: forward is the way a shin does not fold.
-            let lateral = r.data.joints.iter().filter(|j| bone(j.a).ends_with("L Calf")).find_map(|j| {
-                let (a, b) = (r.data.bodies.get(j.a)?, r.data.bodies.get(j.b)?);
-                hinge_bend(j, (&a.rest(), &b.rest()), rest(j.a)?.rotation, rest(j.b)?.rotation).map(|h| h.1)
-            });
-            // A person's pelvis body is named "Bip01 NonAccum".
-            let pelvis = index("Pelvis").or_else(|| index("NonAccum"));
-            let up = index("Spine2").zip(pelvis).and_then(|(c, p)| Some((rest(c)?.translation - rest(p)?.translation).normalize_or_zero()));
+            let axes = person_axes(&r.data, s);
             for (ji, j) in r.data.joints.iter().enumerate() {
                 if r.cut.contains(&ji) {
                     continue;
@@ -1940,27 +1981,8 @@ impl PhysWorld {
                 let (turn, spin, along) = if let Some(bind) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)).and_then(|(x, y)| hinge_bend(j, (&x.rest(), &y.rest()), a.position().rotation, b.position().rotation)) {
                     (bind.1 * (angle - bind.0), bind.1 * spin.dot(bind.1), Some(bind.1))
                 } else {
-                    let (Some(lateral), Some(up), Some(parent), Some(child)) = (lateral, up, rest(j.b), rest(j.a)) else { continue };
-                    let lateral = lateral.normalize_or_zero();
-                    let joint = child.rotation * (vec3(j.pivot_a) * s) + child.translation;
-                    let side = if (joint - parent.translation).dot(lateral) < 0.0 { -lateral } else { lateral };
-                    let forward = (-up).cross(lateral);
-                    let target = (forward * angle.sin() - up * angle.cos()) * out.cos() + side * out.sin();
-                    let target = b.position().rotation * (parent.rotation.inverse() * target);
                     let limb = (a.center_of_mass() - anchor).normalize_or_zero();
-                    // Never asked past a stop: a shoulder swings 75° forward and no further.
-                    let target = match j.kind {
-                        JointKind::Ragdoll { twist_a, twist_b, plane_b, cone_max, plane_min, plane_max, .. } => {
-                            let bone = a.position().rotation * vec3(twist_a);
-                            let asked = Rotation::from_rotation_arc(limb, target) * bone;
-                            let (axis, side) = (b.position().rotation * vec3(twist_b), b.position().rotation * vec3(plane_b));
-                            let held = within_stops(asked, axis.normalize_or_zero(), side.normalize_or_zero(), [plane_min, plane_max], cone_max);
-                            Rotation::from_rotation_arc(asked.normalize_or_zero(), held.normalize_or_zero()) * target
-                        }
-                        _ => target,
-                    };
-                    let way = limb.cross(target);
-                    let turn = way.normalize_or_zero() * way.length().atan2(limb.dot(target));
+                    let Some(turn) = axes.and_then(|axes| swing_turn(&r.data, j, s, axes, limb, (a.position().rotation, b.position().rotation), (angle, out))) else { continue };
                     (turn, spin - limb * spin.dot(limb), None)
                 };
                 // The limb and all that hangs from it, about the joint, against what it hangs from.

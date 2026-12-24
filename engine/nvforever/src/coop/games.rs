@@ -29,7 +29,7 @@ pub(super) fn sync_extra_games(mut coop: ResMut<Coop>, games: Option<ResMut<Extr
 /// sends its own values to the guests (`Coop::lobby_rows`) and its friendly-fire row is the
 /// session's rule; a guest's store shows what the host sent, read-only, until the session
 /// ends; join approval follows the host's own row (`nvf_coop::prefs`).
-pub(super) fn sync_lobby_settings(mut coop: ResMut<Coop>, lobby: Option<ResMut<LobbySettings>>) {
+pub(super) fn sync_lobby_settings(mut coop: ResMut<Coop>, lobby: Option<ResMut<LobbySettings>>, ragdolls: Option<Res<crate::ragdoll::ExperimentalRagdolls>>) {
     let Some(mut lobby) = lobby else { return };
     let (host, guest) = (coop.is_host(), coop.is_guest());
     // The difficulty lock counts only in a session; single player is never locked.
@@ -37,7 +37,11 @@ pub(super) fn sync_lobby_settings(mut coop: ResMut<Coop>, lobby: Option<ResMut<L
         lobby.set_session(host || guest);
     }
     if host {
-        let rows = lobby.host_rows();
+        let mut rows = lobby.host_rows();
+        // Only while it is on: with it off nothing goes out that did not before.
+        if ragdolls.is_some_and(|r| r.0) {
+            rows.push((nvf_play::lobby_settings::RAGDOLLS_KEY.to_string(), "1".to_string()));
+        }
         if coop.lobby_rows != rows {
             coop.lobby_rows = rows;
         }

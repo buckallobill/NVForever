@@ -510,6 +510,21 @@ export type CameraLayerPatch = {
     pitch_max_deg: number?,
 }
 
+-- Where the joint above `bone` (the end of its name, "L Calf") rests, radians: a knee's or an
+-- elbow's bend from straight, else forward of hanging, and `out` to the side.
+export type RelaxedJoint = { bone: string, bend: number, out: number? }
+
+export type LimpFeel = {
+    -- The share of a joint's range (0 to 0.5) at each limit over which it slows down.
+    soft: number?,
+    -- A pull to the relaxed pose, a share (0 to 0.33) of the limb's own weight.
+    pull: number?,
+    -- How much a blast or a hard hit swings each limb its own way (0 to 1).
+    scatter: number?,
+    -- At most 32; the other joints rest in the middle of their range.
+    relaxed: { RelaxedJoint }?,
+}
+
 declare physics: {
     get_velocity: (r: FormId) -> (Vec3?, HostError?),
     set_velocity: (r: FormId, vel: Vec3) -> (boolean?, HostError?),
@@ -528,6 +543,9 @@ declare physics: {
     detach_tether: (handle: OwnedHandle) -> (boolean?, HostError?),
     apply_radial_impulse: (origin: Vec3, radius: number, force: number, falloff: FalloffMode?, upward_lift: number?, affect_actors: boolean?) -> (number?, HostError?),
     set_ragdoll: (r: FormId, enabled: boolean) -> (boolean?, HostError?),
+    -- How this actor's body falls whenever it is limp (dead, knocked out, a rig's limp bodies).
+    -- Kept until nil or the mod's end. None: as the player's setting has it. Set it in every player's game.
+    set_limp_feel: ((r: FormId, feel: LimpFeel?) -> (boolean?, HostError?))?,
     grab_ref: (r: FormId, hold_point: Vec3, stiffness: number, damping: number) -> (OwnedHandle?, HostError?),
     update_grab: (handle: OwnedHandle, hold_point: Vec3) -> (boolean?, HostError?),
     release_grab: (handle: OwnedHandle, throw_impulse: Vec3?) -> (boolean?, HostError?),

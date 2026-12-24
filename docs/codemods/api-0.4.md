@@ -354,6 +354,42 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 - The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
   game's collision material nearest to the name.
 
+## How a limp body falls
+
+A corpse, somebody knocked out (`physics.set_ragdoll`) and the limp bodies of a
+`physical-rig` fall as the original game's do, or, with the player's setting Experimental
+ragdolls on, all of them the way described here. A mod may ask for it per actor, whatever
+the setting, and its own values then go first
+(`limp-bodies@0.4.0`, `physics.write`):
+
+```luau
+assert(physics.set_limp_feel(actor, {
+    soft = 0.25,    -- 0 to 0.5: the share of a joint's range at each limit where it slows
+    pull = 0.2,     -- 0 to 0.33: a pull to the relaxed pose, a share of the limb's weight
+    scatter = 1,    -- 0 to 1: a blast or hard hit swings each limb its own way
+    relaxed = {     -- optional, radians; joints not named rest mid-range
+        { bone = "L Calf", bend = 0.8 },
+        { bone = "L Thigh", bend = 0.5, out = 0.2 },
+    },
+}))
+physics.set_limp_feel(actor, nil)   -- as the player's setting has it again
+```
+
+- Each part is off when it is 0 or left out, and an actor with every part off falls as the
+  player's setting has it. Other actors are never touched.
+- The skeleton's own joint limits stay. `soft` only slows a joint on its way to one.
+- The pull lifts no limb against gravity and fades as the body comes to rest.
+- `scatter` makes a throw no bigger. A mod hears of an `explosion` a frame after it threw
+  people: a body already flying when `scatter` is set is scattered then.
+- It works on any skeleton. `bend` is a knee's or an elbow's bend from straight, or how far
+  a limb is forward of hanging, and `out` its angle to the side; the last two need a
+  person's legs and trunk. `bone` is the end of the bone's name.
+- It is kept whether the actor is limp or not, until `nil`, the mod's end, or 64 later
+  actors. Of two mods, the last to ask has the actor. It is not saved: set it again after a
+  load.
+- In co-op each player's game works out the fall itself. Set it in every player's game;
+  the `explosion` event comes on the host only, so tell the others.
+
 ## Rigs drawn between writes, and joints held at a bone
 
 A mod writes its rig once a movement step; the screen draws more often than that,

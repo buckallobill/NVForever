@@ -134,7 +134,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "physics.write",
         "Change movement and physics",
-        &["physics-movement"],
+        &["physics-movement", "limp-bodies"],
     ),
     v02(
         "input.bind",
@@ -406,6 +406,7 @@ const V04_GATED: &[&str] = &[
     "coop-players",
     "item-looks",
     "crosshair",
+    "limp-bodies",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -511,7 +512,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "weather-sky" => Some("weather.write"),
         "vfx-render" | "dust" => Some("vfx.draw"),
         "audio-3d" => Some("audio.play"),
-        "physics-movement" => Some("physics.write"),
+        "physics-movement" | "limp-bodies" => Some("physics.write"),
         "input-camera" => Some("input.bind"),
         "animations" => Some("anim.play"),
         "spatial-query" => Some("game.read"),
@@ -606,6 +607,9 @@ mod tests {
         }
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "crosshair").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("crosshair", None), Some("ui.overlay"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "limp-bodies").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "limp-bodies").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("limp-bodies", None), Some("physics.write"));
     }
 
     #[test]
