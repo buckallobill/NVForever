@@ -1093,6 +1093,45 @@ mod tests {
     }
 
     #[test]
+    fn a_first_look_goes_on_only_once_it_can_be_drawn() {
+        let (mut world, _, door) = car(0.0);
+        let own = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+        world.entity_mut(door).insert((GltfMaterialName("cloth".into()), MeshMaterial3d(own)));
+        let looks = BTreeMap::from([("cloth".to_owned(), Look { roughness: Some(0.4), ..default() })]);
+        let gate = PipelineGate::default();
+        let step = |world: &mut World, object: Object, now: f32| {
+            let gate = gate.clone();
+            let mut object = Some(object);
+            let system = move |mut commands: Commands, mut stores: Stores| {
+                let mut object = object.take().expect("run once");
+                let (mut pictures, files, limits) = (Pictures::default(), Phase2aBridge::default(), CodeModAssetBudget::default());
+                let mut shelf = Shelf { pictures: &mut pictures, owner: "test", files: &files, game: None, limits: &limits, now };
+                let done = dress(&mut object, vec![door], &Handle::default(), &mut shelf, Some(&gate), &mut commands, &mut stores);
+                (object, done)
+            };
+            world.run_system_once(system).expect("system")
+        };
+        let worn = |world: &World| world.entity(door).contains::<MeshMaterial3d<SurfaceMaterial>>();
+        let twins = |world: &World| world.get::<Children>(door).map_or(0, |c| c.len());
+
+        gate.set_busy_for_test(1);
+        let (object, done) = step(&mut world, Object::new(Arc::new(SurfaceState { materials: looks, ..default() })), 0.0);
+        assert!(!done && !worn(&world), "it would be drawn as a flat shape");
+        assert_eq!(twins(&world), 1, "something must ask for the shader");
+        for _ in 0..early::FRAMES {
+            gate.set_busy_for_test(1);
+        }
+        let (object, done) = step(&mut world, object, 0.5);
+        assert!(!done && !worn(&world), "still compiling");
+        assert_eq!(twins(&world), 1);
+        gate.set_busy_for_test(0);
+        let (object, done) = step(&mut world, object, 0.6);
+        assert!(done && worn(&world));
+        assert_eq!(twins(&world), 0);
+        assert!(object.waiting.is_empty());
+    }
+
+    #[test]
     fn a_door_hit_while_open_is_marked_where_it_was_hit_and_the_mark_turns_with_it() {
         let on_door = Vec3::new(0.3, 0.3, 0.0);
         for open in [0.0, -1.2] {
