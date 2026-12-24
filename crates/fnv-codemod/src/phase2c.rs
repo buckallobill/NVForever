@@ -336,6 +336,18 @@ impl RuntimeFormSpec {
         }
     }
 
+    /// For what can be carried, the model it asked for, if any; `None` for the rest.
+    pub fn item_model(&self) -> Option<Option<&String>> {
+        match self {
+            Self::Weapon(d) => Some(d.model.as_ref()),
+            Self::Ammo(d) => Some(d.model.as_ref()),
+            Self::Armor(d) => Some(d.model.as_ref()),
+            Self::Consumable(d) => Some(d.model.as_ref()),
+            Self::Misc(d) => Some(d.model.as_ref()),
+            Self::Perk(_) | Self::Faction(_) | Self::Npc(_) | Self::WorldObject(_) => None,
+        }
+    }
+
     pub fn clone_from(&self) -> Option<u32> {
         match self {
             Self::Weapon(d) => d.clone_from,

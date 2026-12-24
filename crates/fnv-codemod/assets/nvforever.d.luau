@@ -192,6 +192,10 @@ declare inventory: {
 declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
+    name: (id: FormId) -> string?,
+    weight: (id: FormId) -> number?,
+    -- "Quest Item", "Non-Playable", "Power Armor"
+    keywords_or_flags: (id: FormId) -> { string },
     value: (id: FormId) -> { form: FormId },
 }
 
