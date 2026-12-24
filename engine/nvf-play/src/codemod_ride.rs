@@ -648,6 +648,8 @@ enum Sweep {
     Error,
     Clear(f32),
     Hit(f32, f32, fnv_phys::SweepHit),
+    /// Clear of walls, through a loose thing worth feeling: travel, speed it took, its mass.
+    Loose(f32, f32, f32, fnv_phys::SweepHit),
 }
 
 struct Mount {
@@ -1600,6 +1602,7 @@ impl RideToggle {
             Sweep::Error => "error".to_owned(),
             Sweep::Clear(d) => format!("clear {d:.3}"),
             Sweep::Hit(d, _, hit) => format!("hit {d:.3} {:?} n={:.2?}", hit.owner, hit.normal),
+            Sweep::Loose(d, _, mass, hit) => format!("loose {d:.3} {mass:.1} {:?}", hit.owner),
         };
         let spin_f = m.wheel_spin[0].to_degrees().rem_euclid(360.0);
         let spin_r = m.wheel_spin[1].to_degrees().rem_euclid(360.0);
@@ -4261,6 +4264,24 @@ const SLIDE_RETENTION: f32 = 0.96;
 // [design] Crash thresholds and throw dynamics, in game units (70/m), radians and seconds.
 // [owner-feel 12-17] Was 450 (~6.4 m/s): slow knocks keep the rider on, fast hits still throw.
 const CRASH_IMPACT_SPEED: f32 = 700.0;
+/// [design] Havok mass of a bike with its rider, for what running into loose things costs it.
+const BIKE_MASS: f32 = 300.0;
+/// [design] A loose thing throws the rider only from a third of that.
+const LOOSE_THROWS: f32 = BIKE_MASS / 3.0;
+/// [design] From this mass a loose thing is felt through the bars.
+const LOOSE_FELT: f32 = 20.0;
+/// [design] What a struck thing gets: a little more than momentum alone, some of it upward.
+const LOOSE_BOUNCE: f32 = 0.3;
+const LOOSE_LIFT: f32 = 0.25;
+const LOOSE_MOST_SPEED: f32 = 2600.0;
+const LOOSE_HITS: usize = 8;
+
+/// A bike closing at `closing` u/s on a loose thing of `mass`: the speed the bike loses
+/// (momentum) and the speed the thing gets.
+fn loose_hit(closing: f32, mass: f32) -> (f32, f32) {
+    let share = closing.max(0.0) / (BIKE_MASS + mass);
+    (share * mass, share * BIKE_MASS * (1.0 + LOOSE_BOUNCE))
+}
 const CRASH_FALL_SPEED: f32 = 900.0;
 /// [owner-feel 12-17] A landing on both wheels at the right angle survives a much harder
 /// fall than a sloppy one: the owner's clip threw him at 1089 u/s from a dead-level landing
@@ -4810,6 +4831,23 @@ fn constrain_with_pillion(
     // [design] The bike takes 50 degrees. PLAYER_MAX_SLOPE_DEG is 47 on foot.
     let walkable = MAX_GRADE_ANGLE.cos();
     let distance = (*pos - start).length();
+    // Loose things are no walls: they are found first, left out of what follows and knocked away.
+    let heading = Quat::from_rotation_z(*slip) * (Quat::from_rotation_z(*yaw) * Vec3::X) * speed.signum();
+    let mut loose = Vec::new();
+    while distance > 0.0 && loose.len() < LOOSE_HITS {
+        let ahead = (heading * (distance + 1.0)).to_array();
+        let Ok(Some(hit)) = queries.sweep_walls(&shape, &pose(start, *yaw), ahead, &filter, walkable) else {
+            break;
+        };
+        let fnv_phys::Owner::Ref { form_id, .. } = hit.owner else {
+            break;
+        };
+        let Some(mass) = queries.loose_mass(form_id) else {
+            break;
+        };
+        filter.exclude.push(fnv_phys::Key::Ref(form_id));
+        loose.push((form_id, mass, hit));
+    }
     let mut center = start;
     let step = turn / steps.max(1) as f32;
     let before = pose(start, old);
@@ -4862,7 +4900,8 @@ fn constrain_with_pillion(
     let cast = |at, delta: Vec3| {
         queries.sweep_walls(&shape, &pose(at, *yaw), delta.to_array(), &filter, walkable)
     };
-    match cast(start, motion) {
+    let closing = speed.abs();
+    let swept = match cast(start, motion) {
         Ok(Some(hit)) => {
             let travel = distance * hit.fraction;
             let advance = (travel - 1.0).max(0.0);
@@ -4904,6 +4943,24 @@ fn constrain_with_pillion(
             *speed = 0.0;
             Sweep::Error
         }
+    };
+    let (mut lost, mut heaviest) = (0.0, None::<(f32, fnv_phys::SweepHit)>);
+    for (form_id, mass, hit) in loose {
+        let theirs = phys.world.ref_velocity(form_id).map_or(Vec3::ZERO, Vec3::from_array);
+        let (loss, gain) = loose_hit(closing - theirs.dot(heading), mass);
+        let push = (heading + Vec3::Z * LOOSE_LIFT).normalize_or_zero() * (gain * mass);
+        phys.world.push_ref(form_id, hit.point, push.to_array(), LOOSE_MOST_SPEED);
+        lost += loss;
+        if heaviest.as_ref().is_none_or(|(most, _)| mass > *most) {
+            heaviest = Some((mass, hit));
+        }
+    }
+    if lost > 0.0 {
+        *speed = speed.signum() * (speed.abs() - lost).max(0.0);
+    }
+    match (swept, heaviest) {
+        (Sweep::Clear(travel), Some((mass, hit))) if mass >= LOOSE_FELT => Sweep::Loose(travel, lost, mass, hit),
+        (swept, _) => swept,
     }
 }
 
@@ -6260,7 +6317,7 @@ fn drive(
             }
             let mut kick = 0.0_f32;
             let mut impact_normal_loss = 0.0_f32;
-            if let Sweep::Hit(_, normal_lost, hit) = &m.sweep {
+            if let Sweep::Hit(_, normal_lost, hit) | Sweep::Loose(_, normal_lost, _, hit) = &m.sweep {
                 let lost = (incoming - m.speed.abs()).max(0.0);
                 if limits.is_none() || matches!(hit.owner, fnv_phys::Owner::Ref { .. }) {
                     impact_normal_loss = *normal_lost;
@@ -6271,6 +6328,12 @@ fn drive(
                         hit.normal, hit.owner
                     );
                     kick = lost;
+                    // A heavy loose thing shakes the bars.
+                    if let Sweep::Loose(_, _, mass, _) = m.sweep {
+                        let side = if m.bank.angle.abs() > 1e-3 { m.bank.angle.signum() } else { 1.0 };
+                        let jolt = (mass / LOOSE_THROWS).min(1.0) * (lost / 200.0).min(1.0);
+                        m.bank.velocity = (m.bank.velocity + jolt * 2.5 * side).clamp(-3.0, 3.0);
+                    }
                 }
                 if lost > 400.0 {
                     m.throttle_cut = 0.4;
@@ -6516,9 +6579,16 @@ fn drive(
             } else {
                 // Air landings were already judged by `landing_throws_rider` above.
                 let fall = if landed_from_air { 0.0 } else { fall_speed };
+                let loose = match m.sweep {
+                    Sweep::Loose(_, _, mass, _) => Some(mass),
+                    _ => None,
+                };
+                // A loose thing throws only when heavy, by the speed it took: nothing to be head-on with.
+                let struck = if loose.is_some_and(|mass| mass < LOOSE_THROWS) { 0.0 } else { impact_normal_loss };
                 crash_lost = match limits {
-                    Some(t) => tuned_impact(impact_normal_loss, incoming, t),
-                    None => crash_trigger(impact_normal_loss, fall),
+                    Some(t) if loose.is_some() => (struck > 0.0 && struck >= t.min_impact_speed).then_some(struck),
+                    Some(t) => tuned_impact(struck, incoming, t),
+                    None => crash_trigger(struck, fall),
                 };
                 if crash_lost.is_some() {
                     info!(
@@ -9447,6 +9517,71 @@ mod tests {
             [-1.0, 0.0, 0.0],
         );
         assert!(v.x < 0.0 && v.y > 560.0 && v.length() < MAX_SPEED);
+    }
+
+    /// A bike at `speed` u/s running into a loose box of `mass` at `fps`: the speed it ends at,
+    /// the speed the box got, and whether it was felt and whether it hit as a wall.
+    fn into_loose(mass: f32, speed: f32, fps: f32) -> (f32, f32, bool, bool) {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        let mut phys = PhysState::default();
+        let thing = CollisionObject {
+            node: None,
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Dynamic,
+            layer: fnv_phys::layers::CLUTTER,
+            mass,
+            friction: 0.5,
+            restitution: 0.0,
+            shape: Shape::Box { half_extents: [8.0, 8.0, 8.0] }.into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        let pose = fnv_phys::RefPose {
+            form_id: 902,
+            position: [200.0, 0.0, 50.0],
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        };
+        assert_eq!(phys.world.add_ref(&pose, &[thing]).colliders, 1);
+        let (mut pos, mut yaw, mut now) = (Vec3::ZERO, 0.0_f32, speed);
+        let (mut felt, mut walled) = (false, false);
+        for _ in 0..(2.0 * fps) as u32 {
+            if pos.x > 400.0 {
+                break;
+            }
+            let from = (pos, yaw);
+            pos.x += now / fps;
+            match constrain(&mut phys, from, &mut pos, &mut yaw, &mut now, None, &mut 0.0) {
+                Sweep::Loose(..) => felt = true,
+                Sweep::Hit(..) => walled = true,
+                _ => {}
+            }
+        }
+        let theirs = phys.world.ref_velocity(902).map_or(0.0, |v| v[0]);
+        (now, theirs, felt, walled)
+    }
+
+    #[test]
+    fn a_loose_thing_costs_the_bike_its_momentum_and_no_more() {
+        // 30 and 100 km/h, at 144, 60 and 30 steps a second.
+        for speed in [583.0_f32, 1944.0] {
+            for fps in [144.0_f32, 60.0, 30.0] {
+                for mass in [1.0_f32, 10.0, 60.0, 300.0] {
+                    let (ends, theirs, felt, walled) = into_loose(mass, speed, fps);
+                    let what = format!("{mass} at {speed} u/s, {fps} fps: bike {ends}, thing {theirs}");
+                    assert!(!walled, "{what}");
+                    assert!((ends - speed * (1.0 - mass / (BIKE_MASS + mass))).abs() < 1.0, "{what}");
+                    assert!(theirs > ends, "it gets out of the way: {what}");
+                    assert_eq!(felt, mass >= LOOSE_FELT, "{what}");
+                }
+            }
+        }
+        // Only the heavy one takes enough speed to throw, and only when fast.
+        let threw = |mass: f32, speed: f32| mass >= LOOSE_THROWS && loose_hit(speed, mass).0 >= CRASH_IMPACT_SPEED;
+        assert!(!threw(2.5, 1944.0) && !threw(60.0, 1944.0) && !threw(300.0, 583.0) && threw(300.0, 1944.0));
     }
 
     #[test]

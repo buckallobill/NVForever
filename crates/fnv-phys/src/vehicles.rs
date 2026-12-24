@@ -29,6 +29,9 @@ pub const MAX_VEHICLE_JOINTS_IN_WORLD: usize = 128;
 pub const MAX_AI_EVENTS_PER_WORLD: usize = 64;
 pub const MAX_JOINT_EVENTS_PER_WORLD: usize = 64;
 
+/// [design] A loose thing lighter than this (Havok mass) is no ground for a wheel.
+const ROLLED_OVER: f32 = 60.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Wheeled,
@@ -1640,7 +1643,16 @@ impl PhysWorld {
                     let mount_m = pos_m + rot * Vector::new(w.mount[0] * k, w.mount[1] * k, w.mount[2] * k);
                     let origin_u = [mount_m.x / k, mount_m.y / k, mount_m.z / k];
                     let dir = [-up_w.x, -up_w.y, -up_w.z];
-                    wheel_hits.push(q.ray(origin_u, dir, w.travel + w.radius, &filter));
+                    let mut hit = q.ray(origin_u, dir, w.travel + w.radius, &filter);
+                    // A wheel rolls over a light loose thing, it does not climb it.
+                    while let Some(Owner::Ref { form_id, .. }) = hit.as_ref().map(|h| h.owner) {
+                        if !q.loose_mass(form_id).is_some_and(|mass| mass < ROLLED_OVER) {
+                            break;
+                        }
+                        filter.exclude.push(Key::Ref(form_id));
+                        hit = q.ray(origin_u, dir, w.travel + w.radius, &filter);
+                    }
+                    wheel_hits.push(hit);
                 }
                 let center_u = [pos_m.x / k, pos_m.y / k, pos_m.z / k];
                 chassis_altitude = q
