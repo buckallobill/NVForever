@@ -241,6 +241,14 @@ impl Game<'_> {
             self.stop_idle(actor);
             return Some(Ok(XVal::from_value(Value::ZERO)));
         }
+        // Whether this machine's own player aims: the aim control as the game takes it, held or
+        // toggled, with a gun out.
+        if name == "isaiming" {
+            if subject.is_some_and(|actor| actor != fnv_sim::FormId::PLAYER_REF) {
+                return Some(Err("IsAiming answers for the player only".to_string()));
+            }
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.jip2.told.aiming)))));
+        }
         // Whether the player's interaction with the reference is turned off, by a script or
         // a mod. The setter needs the calling mod's instance and is answered in the host.
         if name == "getinteractiondisabled" {
