@@ -410,8 +410,8 @@ fn lay_over(
             let mut elsewhere = false;
             match ground {
                 Some((under, stands)) => {
-                    elsewhere = got_up_elsewhere(under.drawn, stood);
-                    if elsewhere {
+                    elsewhere = got_up_elsewhere(under.drawn, stood, moved);
+                    if another_level(under.drawn, stood) {
                         info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, stood - under.drawn, under.drawn, stood);
                     } else {
                         info!("knockout: {:08X} gets up on the ground it lies on, z {:.0} (stood at z {:.0}, pelvis at z {:.0}, its feet come to z {:.0})", r.0, under.drawn, stood, lying[2], stands.drawn);
@@ -430,8 +430,8 @@ fn lay_over(
                 if !res.put_walker(id, feet, crate::nav::tr_heading(&t)) {
                     lift = 0.0;
                 }
-                // On another level the way it was on is gone: it takes up its
-                // package afresh from where it stands (#7421).
+                // On another level, or far from where it stood, the way it was on is
+                // gone: it takes up its package afresh from where it stands (#7421).
                 if elsewhere && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| res.got_up_elsewhere(&mut rt.game, id, feet, crate::nav::tr_heading(&t))) {
                     info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
                 }
@@ -450,7 +450,13 @@ fn lay_over(
 /// A body lying this far, or further, from the height it stood at lies on another level,
 /// game units [engineering choice: well over what a pose on a slope or a step differs by,
 /// under a storey]: the way it was on is gone.
-const GOT_UP_ELSEWHERE: f32 = 48.0;
+const ANOTHER_LEVEL: f32 = 48.0;
+
+/// Moved this far, or further, along the ground while it lay (dragged, thrown), the way it
+/// was on is gone too, game units [engineering choice: a fall where it stands and a shove
+/// move it up to about 150, as the get-up clip begins some way from the actor's own place;
+/// a drag moves it thousands].
+const DRAGGED_AWAY: f32 = 256.0;
 
 /// How far above and below the lying pelvis the ground under a body getting up is looked
 /// for, game units [engineering choice: above, a little, as a ray started higher meets
@@ -469,9 +475,15 @@ const GROUND_LOOK_DOWN: f32 = 4096.0;
 const GROUND_PIECE: f32 = 12.0;
 
 /// Whether a body whose ground lies at `ground` lies on another level than the one it
-/// stood on at `stood` ([`GOT_UP_ELSEWHERE`]).
-fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
-    (ground - stood).abs() >= GOT_UP_ELSEWHERE
+/// stood on at `stood` ([`ANOTHER_LEVEL`]).
+fn another_level(ground: f32, stood: f32) -> bool {
+    (ground - stood).abs() >= ANOTHER_LEVEL
+}
+
+/// Whether the way an actor was on is gone when it gets up: it lies on another level
+/// ([`another_level`]), or `moved` far along the ground ([`DRAGGED_AWAY`]).
+fn got_up_elsewhere(ground: f32, stood: f32, moved: f32) -> bool {
+    another_level(ground, stood) || moved >= DRAGGED_AWAY
 }
 
 /// The ground under a body whose pelvis lies at `pelvis` (game space), and the ground at
@@ -488,7 +500,7 @@ fn get_up_ground(pelvis: [f32; 3], feet: [f32; 2], mut ground: impl FnMut([f32; 
     let mut stands = under;
     for i in 1..=pieces {
         let at = from + way * (i as f32 / pieces as f32);
-        match ground([at.x, at.y, stands.bare + GROUND_PIECE], GROUND_PIECE + GOT_UP_ELSEWHERE) {
+        match ground([at.x, at.y, stands.bare + GROUND_PIECE], GROUND_PIECE + ANOTHER_LEVEL) {
             Some(next) => stands = next,
             None => break,
         }
@@ -508,12 +520,16 @@ mod got_up_tests {
     use super::*;
 
     #[test]
-    fn only_another_level_is_elsewhere() {
-        assert!(!got_up_elsewhere(100.0, 100.0));
-        assert!(!got_up_elsewhere(80.0, 100.0));
-        assert!(!got_up_elsewhere(130.0, 100.0));
-        assert!(got_up_elsewhere(-150.0, 100.0));
-        assert!(got_up_elsewhere(160.0, 100.0));
+    fn only_another_level_or_a_long_drag_is_elsewhere() {
+        for moved in [0.0, 81.0, 154.0] {
+            assert!(!got_up_elsewhere(100.0, 100.0, moved));
+            assert!(!got_up_elsewhere(80.0, 100.0, moved));
+            assert!(!got_up_elsewhere(130.0, 100.0, moved));
+            assert!(got_up_elsewhere(-150.0, 100.0, moved));
+            assert!(got_up_elsewhere(160.0, 100.0, moved));
+        }
+        assert!(got_up_elsewhere(100.0, 100.0, 256.0), "dragged along level ground");
+        assert!(got_up_elsewhere(4223.0, 4269.0, 6382.0), "dragged down a slope");
     }
 
     /// The first surface under a place among those `at` has there, as a ray down finds it.
