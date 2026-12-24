@@ -11,7 +11,7 @@ guest becomes eligible again when it has a stand-in and sends a non-loading
 sample, provided it is connected and up. The host acts on the latest sample it
 has received: a hit sent before the loading sample arrived is not taken back.
 
-The receiving game supplies the geometry to the existing hit record and records
+[design] The receiving game supplies the geometry to the existing hit record and records
 the point for Get3DDistanceFromHitToNiNode before applying a remote player hit.
 A remote player hit without geometry clears the point of the hit before it.
 Both drawn NPC attacks and relayed hits on the player skip the NPC ragdoll push.
