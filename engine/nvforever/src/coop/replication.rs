@@ -684,6 +684,14 @@ impl SceneShadow {
             }
             let Some(mut scene) = scene.filter(|s| !s.deleted) else { continue };
             let raw = FormId(scene.alias);
+            // Nothing new since it was sent: it is admitted already, so nothing is counted again.
+            if let Some((sent_as, old)) = self.sent.get(&id) {
+                scene.alias = old.alias;
+                if *sent_as == raw && *old == scene {
+                    continue;
+                }
+                scene.alias = raw.0;
+            }
             let base = if raw.0 < CLONE_BASE { CLONE_LOCAL } else { CLONE_BASE };
             let mut wires = BTreeSet::new();
             let mut wire = None;

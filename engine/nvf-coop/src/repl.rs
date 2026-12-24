@@ -150,10 +150,10 @@ pub mod comp {
     pub const COUNT: usize = 17;
 }
 
-/// Room for the fixed placement and record headers in a 1000-byte reliable item.
+/// Room for the fixed placement and record headers in a 1000-byte reliable item [design].
 pub const MAX_SCENE_FIELDS: usize = 940;
 
-/// Session budgets apply to the live set, including frozen models.
+/// Session budgets apply to the live set, including frozen models [design].
 pub const MAX_SCENES: usize = 512;
 pub const MAX_SCENE_ALIASES: usize = 256;
 pub const MAX_SCENE_BYTES: usize = 256 * 1024;
