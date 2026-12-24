@@ -17,7 +17,8 @@ use super::{hinge_bend, joint_friction, person_axes, swing_turn, within_stops, R
 use crate::convert::vec3;
 use crate::world::PhysWorld;
 use fnv_collide::ragdoll::{JointKind, RagdollJoint};
-use rapier3d::math::Rotation;
+use fnv_collide::Iso;
+use rapier3d::math::{Matrix, Rotation};
 use rapier3d::prelude::*;
 use std::collections::BTreeMap;
 
@@ -29,6 +30,8 @@ pub const MAX_PULL: f32 = 0.33;
 /// The brake at the stop itself, per second, falling to nothing at the soft part's edge. Through a soft part of 0.3
 /// radians it takes 6 radians a second off a joint, whatever the frame rate.
 const BRAKE: f32 = 60.0;
+/// A joint this slow is not braked, rad/s: a limb that sinks against its stop would creep there, and fall asleep on the way.
+const BRAKE_FROM: f32 = 1.0;
 /// No soft part is wider than this, radians.
 const SOFT_WIDEST: f32 = 0.5;
 /// The turn from which a limb is pulled in full, radians, and the turning speed at which the pull lets go, rad/s.
@@ -37,12 +40,13 @@ const PULL_SPEED: f32 = 4.0;
 /// The share of the way to that speed the pull takes two bodies in one step: a pelvis is pulled by three joints at once,
 /// and in full they would throw it past where each wants it, a little further every step.
 const PULL_STEP: f32 = 0.5;
-/// Every part slower than this (game units a second, radians a second) is a body coming to rest: the pull waits a
-/// little, then fades.
-const QUIET_SPEED: f32 = 15.0;
-const QUIET_SPIN: f32 = 1.0;
-const QUIET_WAIT: f32 = 0.25;
-const QUIET_FADE: f32 = 0.75;
+/// A body whose middle is slower than this (game units a second) has come down: the pull fades within this time, seconds.
+/// Not measured by its limbs, which the pull itself may keep moving. Kept up longer it worked an arm the body lies on out
+/// of its shoulder's stops, where it stayed.
+const QUIET_SPEED: f32 = 40.0;
+const QUIET_FADE: f32 = 0.25;
+/// Nothing is pulled at a joint this far past its stops, radians, or at one next to it: the pull would push it on.
+const PULL_WITHIN: f32 = 0.03;
 /// The stiffness of a damped joint's motor while it brakes: stiff, and told from a friction motor's
 /// ([`super::JOINT_FRICTION_STIFFNESS`]), so that the joint is given its damping back.
 const DAMPED_BRAKE: f32 = 5.0e3;
@@ -220,7 +224,7 @@ fn brake(room: f32, speed: f32, zone: f32, dt: f32) -> f32 {
             left = mid;
         }
     }
-    speed - most
+    (speed - most).min((speed - BRAKE_FROM).max(0.0))
 }
 
 /// The [`brake`] for an angle `at` moving at `rate` between the stops `lo` and `hi`, `soft` of the range soft at each.
@@ -255,6 +259,12 @@ fn side_of(r: &RagdollBodies, without: usize, from: usize) -> Vec<usize> {
         at += 1;
     }
     out
+}
+
+/// A body's turn alone, for a joint's angles.
+fn turned_only(q: Rotation) -> Iso {
+    let m = Matrix::from_quat(q);
+    Iso { translation: [0.0; 3], rotation: [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z] }
 }
 
 /// How far a hinge that is `straight` in the bind pose rests bent, between its stops `lo` and `hi`: as `told`, or midway.
@@ -447,10 +457,11 @@ impl PhysWorld {
             if loose().all(|b| b.is_sleeping()) {
                 continue;
             }
-            let quiet = loose().all(|b| b.linvel().length() < QUIET_SPEED * k && b.angvel().length() < QUIET_SPIN);
-            limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_WAIT + QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
+            let (mass, push) = loose().fold((0.0, Vector::ZERO), |(m, p), b| (m + b.mass(), p + b.linvel() * b.mass()));
+            let quiet = push.length() < QUIET_SPEED * k * mass;
+            limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
             let braced = r.brace.is_some_and(|b| !b.done);
-            let fade = (1.0 - (limp.quiet - QUIET_WAIT) / QUIET_FADE).clamp(0.0, 1.0) * (1.0 - r.settle.unwrap_or(0.0));
+            let fade = (1.0 - limp.quiet / QUIET_FADE) * (1.0 - r.settle.unwrap_or(0.0));
             let pull = if braced { 0.0 } else { feel.pull * fade };
             let s = r.scale.max(1e-3) * k;
             // On four legs nothing hangs along the spine: only somebody upright has these angles.
@@ -458,6 +469,14 @@ impl PhysWorld {
             // The setting's own angles are a person's, a mod's are for whom it named.
             let relaxed: &[RelaxedJoint] = if own.is_some() || axes.is_some() { &feel.relaxed } else { &[] };
             let inertias: Vec<[Vector; 3]> = (0..r.bodies.len()).map(|i| body(i).map_or([Vector::ZERO; 3], |(_, b)| own_inertia(b))).collect();
+            let mut strained = vec![false; r.bodies.len()];
+            for j in r.data.joints.iter().enumerate().filter(|(ji, _)| pull > 0.0 && !r.cut.contains(ji)).map(|(_, j)| j) {
+                let (Some((_, a)), Some((_, b))) = (body(j.a), body(j.b)) else { continue };
+                if !j.within(&j.angles(&turned_only(a.position().rotation), &turned_only(b.position().rotation)), PULL_WITHIN) {
+                    strained[j.a] = true;
+                    strained[j.b] = true;
+                }
+            }
             for (ji, j) in r.data.joints.iter().enumerate() {
                 if r.cut.contains(&ji) || r.powered.contains(&j.a) {
                     continue;
@@ -489,7 +508,7 @@ impl PhysWorld {
                 }
                 let light = if own.mass <= rest.mass { &own } else { &rest };
                 let weight = light.middle.length() * gravity;
-                if pull <= 0.0 || weight <= 0.0 {
+                if pull <= 0.0 || weight <= 0.0 || strained[j.a] || strained[j.b] {
                     continue;
                 }
                 let limb = (a.center_of_mass() - anchor).normalize_or_zero();
