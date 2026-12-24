@@ -1709,6 +1709,15 @@ impl PhysWorld {
         self.refs.get(&form_id)?.iter().filter_map(|&b| self.w.bodies.get(b).filter(|x| x.is_dynamic()).map(|x| x.mass())).max_by(f32::total_cmp)
     }
 
+    /// The mass of a loose reference, one a vehicle or a bike can knock away: its heaviest
+    /// dynamic body. `None` for anything fixed and for a vehicle.
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        if self.vehicles.contains_key(&form_id) {
+            return None;
+        }
+        self.ref_mass(form_id)
+    }
+
     /// The centre of mass of a reference's first body, game units.
     pub fn ref_center(&self, form_id: u32) -> Option<[f32; 3]> {
         let b = *self.refs.get(&form_id)?.first()?;
@@ -2522,6 +2531,11 @@ pub struct Queries<'a> {
 }
 
 impl Queries<'_> {
+    /// [`PhysWorld::loose_mass`].
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        self.world.loose_mass(form_id)
+    }
+
     /// Let rays stop on the boxes round mod rigs ([`PhysWorld::set_rig_box`]). Only for
     /// weapon fire: every other ray passes them.
     pub fn meeting_rig_boxes(mut self) -> Self {
