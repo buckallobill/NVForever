@@ -6323,7 +6323,7 @@ fn drive(
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                ([bike, pillion_occ], clearance, if landing { 0.0 } else { m.suspension.grade }),
+                ([bike, pillion_occ], clearance, m.suspension.grade),
                 &mut m.slip,
             );
             // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
@@ -9351,36 +9351,40 @@ mod tests {
 
     #[test]
     fn a_climbing_bike_passes_the_buried_joints_of_a_steep_static_road() {
-        let grade = 25_f32.to_radians();
         let joint = 100.0;
-        let surface = joint * grade.tan();
-        // `top` is the upright face's top above (or under) the road at the joint.
-        for (top, climbing, blocked) in
-            [(-2.0, 0.0, true), (-2.0, grade, false), (90.0, grade, true)]
-        {
-            let mut phys = PhysState::default();
-            let rise = 300.0 * grade.tan();
-            assert!(phys.world.add_static_trimesh(
-                502,
-                &[[-300.0, -400.0, -rise], [300.0, -400.0, rise], [0.0, 400.0, 0.0]],
-                &[[0, 1, 2]]
-            ));
-            assert!(phys.world.add_static_box(
-                503,
-                [joint + 2.0, 0.0, surface + top - 60.0],
-                [2.0, 100.0, 60.0]
-            ));
-            let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
-            let sweep = constrain_with_pillion(
-                &mut phys,
-                (Vec3::ZERO, 0.0),
-                &mut pos,
-                &mut yaw,
-                &mut speed,
-                ([None, None], STEP_HEIGHT, climbing),
-                &mut 0.0,
-            );
-            assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{top} {climbing}: {sweep:?}");
+        // Riding, and just down from a small hop, where the higher clearance is still not enough
+        // for a level box on a steeper road.
+        for (degrees, clearance) in [(25_f32, STEP_HEIGHT), (29.0, LANDING_CLEARANCE)] {
+            let grade = degrees.to_radians();
+            let surface = joint * grade.tan();
+            // `top` is the upright face's top above (or under) the road at the joint.
+            for (top, climbing, blocked) in
+                [(-2.0, 0.0, true), (-2.0, grade, false), (90.0, grade, true)]
+            {
+                let mut phys = PhysState::default();
+                let rise = 300.0 * grade.tan();
+                assert!(phys.world.add_static_trimesh(
+                    502,
+                    &[[-300.0, -400.0, -rise], [300.0, -400.0, rise], [0.0, 400.0, 0.0]],
+                    &[[0, 1, 2]]
+                ));
+                assert!(phys.world.add_static_box(
+                    503,
+                    [joint + 2.0, 0.0, surface + top - 60.0],
+                    [2.0, 100.0, 60.0]
+                ));
+                let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+                let sweep = constrain_with_pillion(
+                    &mut phys,
+                    (Vec3::ZERO, 0.0),
+                    &mut pos,
+                    &mut yaw,
+                    &mut speed,
+                    ([None, None], clearance, climbing),
+                    &mut 0.0,
+                );
+                assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{degrees} {top} {climbing}: {sweep:?}");
+            }
         }
     }
 
