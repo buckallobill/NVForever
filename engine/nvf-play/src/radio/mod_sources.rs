@@ -36,7 +36,7 @@ fn heard(s: &RadioSource, eye: [f32; 3]) -> Option<(f32, Option<[f32; 3]>)> {
         return Some((s.volume, None));
     }
     let d = (0..3).map(|i| (s.pos[i] - eye[i]).powi(2)).sum::<f32>().sqrt();
-    (d < s.range).then(|| (s.volume * (1.0 - d / s.range), Some(s.pos)))
+    (d < s.range).then_some((s.volume * (1.0 - d / s.range), Some(s.pos)))
 }
 
 impl Radio {
