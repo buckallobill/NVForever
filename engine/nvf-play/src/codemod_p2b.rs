@@ -1153,6 +1153,11 @@ impl CameraLayerState {
         !self.silent() && self.pose_layers.values().any(|l| l.override_pos.is_some() && l.weight > 0.0)
     }
 
+    /// Where that camera stands from the player's feet (game space).
+    pub fn own_eye(&self) -> Option<[f32; 3]> {
+        self.eye_offset.filter(|_| self.places_own_eye())
+    }
+
     /// Keep the eye from the feet, so it rides along.
     pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
         // An attached camera's eye is noted where it is placed (`note_attached_eye`).

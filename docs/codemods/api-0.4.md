@@ -154,8 +154,9 @@ reloads or fails lets go at once. Call them each frame.
 See `examples/codemods/hold-fire`.
 
 A mod camera that stands for the player's own eye (a layer with a position and `hide-head`)
-takes the first-person sights with it: as the gun comes up, the arms move to that camera, so the
-sights lie on the middle of the picture. The hip hold stays where the body has it.
+sees a gun as on foot: while a gun is drawn, the first-person arms and gun are drawn at that
+camera and the body's own arms and weapon are not, so the hip hold and the sights are the usual
+ones. Holstered, and with a melee or thrown weapon, the view shows the body's arms.
 
 ## Added lines on the game's prompt
 

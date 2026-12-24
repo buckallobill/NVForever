@@ -601,6 +601,7 @@ declare input: {
 }
 
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
+--- With a position and a gun drawn, the first-person arms and gun are drawn at that eye instead of the body's arms and weapon.
 export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all" | "hide-head"
 
 -- camera.set_attached_layer (api 0.3.1). Points are {x = right, y = forward, z = up} in the

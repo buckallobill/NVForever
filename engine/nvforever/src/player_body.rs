@@ -1402,44 +1402,63 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
 /// first-person arms with it, game units: a chase or fly-by view leaves them on the body.
 const ARMS_FOLLOW_REACH: f32 = 100.0;
 
-/// How far the arms go from the body's eye to the camera of a mod that stands for that eye:
-/// all the way with the gun on the sights, not at all at the hip, `share` of it between.
-/// Without this the sights lie on the body's eye, beside or behind the camera.
-fn sights_to_camera(camera: Vec3, eye: Vec3, share: f32) -> Option<Affine3A> {
-    (share > 0.0).then(|| Affine3A::from_translation((camera - eye) * share.min(1.0)))
+/// [design] A mod camera that stands for the player's own eye (hide-head with a position, as
+/// on a mount) with a gun out: that eye sees its arms as on foot. The first-person arms and gun
+/// are drawn, and the body's own arms and weapon are not, so the hip hold and the sights are the
+/// ones on foot. A melee weapon, a thrown one or empty hands stay the body's.
+fn gun_for_own_eye(own_eye: bool, phase: WeaponPhase, prefix: &str) -> bool {
+    own_eye && phase != WeaponPhase::Holstered && matches!(prefix, "1hp" | "2hr" | "2ha" | "2hh" | "2hl")
+}
+
+/// The first-person arms, posed with their eye at `eye` (game space), moved to stand under
+/// `camera` (Bevy space). Their root is a child of the world root, so it moves in game space.
+fn arms_at_camera(arms: Transform, camera: Vec3, eye: Vec3) -> Transform {
+    let to = Vec3::from_array(nvf_play::space::to_game(camera));
+    Transform { translation: arms.translation + (to - eye), ..arms }
 }
 
 /// An attached camera is placed in `PostUpdate` (`nvf_play::camera_attach`), and the
 /// first-person arms were posed under the player's own: they go where this one went. Arms
-/// posed on a seat stay on it. A code mod's own eye takes them by the sights' share
-/// ([`sights_to_camera`]).
+/// posed on a seat stay on it. Arms drawn for a mod's own eye ([`gun_for_own_eye`]) go to its
+/// camera wherever that is.
 fn carry_arms_with_camera(
     state: Res<PlayerBody>,
     (attached, ease): (Option<Res<AttachedCamera>>, Option<Res<ViewEase>>),
-    layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
     player: Option<Res<Player>>,
     cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
     mut transforms: Query<&mut Transform>,
     // The arms as this left them, and the camera they stood under.
     mut last: Local<Option<(Transform, bevy::math::Affine3A)>>,
+    // The same for a mod's own eye: the arms as written, and as they were posed.
+    mut own: Local<Option<(Transform, Transform)>>,
 ) {
+    let arms_of = |state: &PlayerBody| state.body.as_ref().and_then(|b| b.first.as_ref()).map(|f| f.lens.map_or(f.root, |[outer, _]| outer));
+    let before = own.take();
+    if let Some(outer) = arms_of(&state) {
+        // What was moved last time and not posed again since stands where it was posed.
+        if let (Some((written, posed)), Ok(mut arms)) = (before, transforms.get_mut(outer)) {
+            if *arms == written {
+                *arms = posed;
+            }
+        }
+        let camera = cameras.single().ok().and_then(|c| transforms.get(c).ok()).map(|t| t.translation);
+        if let (Some(eye), Some(camera), Ok(mut arms)) = (state.own_eye_arms, camera, transforms.get_mut(outer)) {
+            let posed = *arms;
+            *arms = arms_at_camera(posed, camera, eye);
+            *own = Some((*arms, posed));
+            *last = None;
+            return;
+        }
+    }
     let carried = (|| {
         // The attachment's move, then the view change's.
         let moves = [attached.as_ref().and_then(|a| a.shift()), ease.as_ref().and_then(|e| e.shift())];
-        let shift = moves.into_iter().flatten().reduce(|first, then| then * first);
+        let shift = moves.into_iter().flatten().reduce(|first, then| then * first).filter(|_| !state.seat_arms)?;
         let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
         let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
-        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH || state.seat_arms {
+        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
             return None;
         }
-        let own_eye = layers.as_deref().is_some_and(|l| l.places_own_eye());
-        // Where the attachment's or the view change's move has the arms' eye already.
-        let moved = shift.map_or(eye, |s| s.transform_point3(eye));
-        let to_eye = if own_eye { sights_to_camera(camera.translation.into(), moved, state.motion.sights_eased) } else { None };
-        let shift = match (shift, to_eye) {
-            (None, None) => return None,
-            (shift, to_eye) => to_eye.unwrap_or(Affine3A::IDENTITY) * shift.unwrap_or(Affine3A::IDENTITY),
-        };
         let f = state.body.as_ref()?.first.as_ref()?;
         let outer = f.lens.map_or(f.root, |[outer, _]| outer);
         let mut arms = transforms.get_mut(outer).ok()?;
@@ -2231,6 +2250,9 @@ pub struct PlayerBody {
     /// The first-person arms are posed on the seat the player rides this frame, and stay on it
     /// when an attached camera moves ([`carry_arms_with_camera`]).
     seat_arms: bool,
+    /// The eye the first-person arms were posed about this frame (game space), when they are
+    /// drawn for a mod's own eye ([`gun_for_own_eye`]).
+    own_eye_arms: Option<Vec3>,
     /// The seat whose grips the first-person arms were last seen on.
     arms_seat: Option<nvf_play::codemod_ride::RidePose>,
     /// The view is on its way out of the player's eyes or into them over a seat with arms of its own.
@@ -5192,12 +5214,21 @@ mod upper_body_tests {
     }
 
     #[test]
-    fn the_arms_go_to_a_mods_eye_only_with_the_sights() {
-        let (eye, camera) = (Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 104.0, -10.0));
-        assert!(sights_to_camera(camera, eye, 0.0).is_none(), "the hip hold stays where it is");
-        let at = |share| sights_to_camera(camera, eye, share).unwrap().transform_point3(eye);
-        assert!(at(1.0).abs_diff_eq(camera, 1e-4));
-        assert!(at(0.5).abs_diff_eq(eye.lerp(camera, 0.5), 1e-4));
+    fn a_mods_own_eye_sees_a_gun_as_on_foot() {
+        assert!(gun_for_own_eye(true, WeaponPhase::Drawn, "2hr") && gun_for_own_eye(true, WeaponPhase::Drawing, "1hp"));
+        assert!(!gun_for_own_eye(false, WeaponPhase::Drawn, "2hr"), "no own eye");
+        assert!(!gun_for_own_eye(true, WeaponPhase::Holstered, "2hr"), "the hands stay the body's");
+        assert!(!gun_for_own_eye(true, WeaponPhase::Drawn, "1hm"), "a melee weapon stays in the body's hand");
+    }
+
+    #[test]
+    fn arms_at_a_mods_camera_move_in_game_space() {
+        let posed = Transform::from_xyz(10.0, 20.0, 30.0);
+        // The eye the arms were posed about, and a camera 5 units north of it and 68 below.
+        let eye = Vec3::new(0.0, 0.0, 168.0);
+        let camera = nvf_play::space::to_bevy([0.0, 5.0, 100.0]);
+        let moved = arms_at_camera(posed, camera, eye);
+        assert!(moved.translation.abs_diff_eq(Vec3::new(10.0, 25.0, -38.0), 1e-3), "{:?}", moved.translation);
     }
 
     #[test]
@@ -6422,6 +6453,7 @@ fn drive_body(
     state.ridden = None;
     state.car_arms = None;
     state.seat_arms = false;
+    state.own_eye_arms = None;
     // Taken up by the walking branch alone: any other drops it.
     let left_seat = state.arms_seat.take();
     let was_crossing = state.crossing.take();
@@ -6430,6 +6462,8 @@ fn drive_body(
     // A layer eye must not pull the seated root back under the vanilla arms camera.
     let headless = layer_hides_head(layers.as_deref().map(|l| l.resolved_body_visibility()), control.ease_body);
     let own_body = state.first_person_body && !headless;
+    // A mod's camera that stands for the player's eye, from the feet ([`gun_for_own_eye`]).
+    let own_eye = layers.as_deref().and_then(|l| l.own_eye()).filter(|_| headless);
     let talk = state.talk;
     let seat_look = std::mem::take(&mut seat.look);
     // A footfall since the body was last posed is used this frame or dropped, never kept
@@ -6861,7 +6895,7 @@ fn drive_body(
     // The weapon: draw and holster, timed by the clips of the rig in view.
     let prefix = m.prefix;
     let timing_rig = match body.first.as_mut() {
-        Some(f) if !third_view && !headless => f,
+        Some(f) if !third_view && (!headless || gun_for_own_eye(own_eye.is_some(), m.hands.phase, prefix)) => f,
         _ => &mut body.third,
     };
     let (draw_t, away_t) = timing_rig.transitions(&mut ctx, stance, prefix);
@@ -7688,13 +7722,20 @@ fn drive_body(
     // in for the body's own while they are up (weapon out, drawing or putting away, or
     // the Pip-Boy raised: `Seen::upright`).
     let has_first = body.first.is_some();
+    let eye_gun = !third_view && has_first && pipboy.is_none() && gun_for_own_eye(own_eye.is_some(), m.hands.phase, m.prefix);
     // The muzzle of the weapon in hand, for combat (shots are drawn from it;
     // `WeaponAnim::muzzle`): in the first-person rig while that view is on (its weapon
     // is the one seen in hand, with or without the body below it), else the body's.
     let seen = match body.first.as_ref() {
-        Some(f) if !third_view && !headless => f,
+        Some(f) if !third_view && (!headless || eye_gun) => f,
         _ => &body.third,
     };
+    // Those arms are drawn at the mod's eye, so their muzzle and ejection port are there too.
+    let root = match (eye_gun, own_eye, first_eye) {
+        (true, Some(o), Some(e)) => Transform { translation: root.translation + (Vec3::from_array(player.feet) + Vec3::from_array(o) - e), ..root },
+        _ => root,
+    };
+    state.own_eye_arms = first_eye.filter(|_| eye_gun);
     anim.muzzle = if m.hands.in_hand { seen.muzzle_at(root).map(|p| p.to_array()) } else { None };
     state.weapon_aim = if m.hands.in_hand { seen.weapon_aim_at(root) } else { None };
     state.muzzle_entity = seen.muzzle_entity.filter(|_| m.hands.in_hand);
@@ -7703,7 +7744,7 @@ fn drive_body(
     if seen.ejected && m.hands.in_hand {
         anim.ejects = anim.ejects.wrapping_add(1);
     }
-    let seen = if headless { Seen::HEADLESS } else if frame.upright {
+    let seen = if headless && !eye_gun { Seen::HEADLESS } else if headless || frame.upright {
         Seen::upright(m.hands.in_hand, m.hands.phase != WeaponPhase::Holstered, pipboy.is_some())
     } else {
         // The glance checked: the weapon in the hand is not seen (`pipboy_check.rs`).
@@ -7723,7 +7764,7 @@ fn drive_body(
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
-    let first_shown = !headless && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
+    let first_shown = (!headless || eye_gun) && show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
     // A passenger, until the camera is placed: last frame's says which is drawn.
     let walk = (seen, first_shown);
     let (seen, first_shown) = match passenger {
