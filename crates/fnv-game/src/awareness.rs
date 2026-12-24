@@ -1085,14 +1085,15 @@ impl Game<'_> {
         if let Some(&h) = self.detection_round.as_ref().and_then(|r| r.hostile.as_ref()?.get(&(actor, other))) {
             return h;
         }
-        let h = self.hostile_to_now(actor, other);
+        let h = self.hostile_to_now(actor, other, true);
         if let Some(kept) = self.detection_round.as_mut().and_then(|r| r.hostile.as_mut()) {
             kept.insert((actor, other), h);
         }
         h
     }
 
-    fn hostile_to_now(&mut self, actor: FormId, other: FormId) -> bool {
+    /// [`Game::hostile_to`] worked out now; `forced` false leaves StartCombat's orders out.
+    fn hostile_to_now(&mut self, actor: FormId, other: FormId, forced: bool) -> bool {
         // What the rule reads that is looked up with `&mut`: both actors' Aggression (the
         // rule asks it of `actor`, and of `other` when it asks how `other` stands towards
         // the player), and in a round their kinship facts, kept for it.
@@ -1100,7 +1101,7 @@ impl Game<'_> {
         self.keep_kin_facts(actor);
         self.keep_kin_facts(other);
         let aggression = |r: FormId| (r == actor).then_some(of_actor).or((r == other).then_some(of_other));
-        self.hostility(actor, other, &aggression).is_some_and(Hostile::is)
+        self.hostility_as(actor, other, &aggression, forced).is_some_and(Hostile::is)
     }
 
     /// Why `actor` would attack `other` now, for the log ([`Hostile`]); `None` when it
@@ -1298,7 +1299,7 @@ impl Game<'_> {
         // (`crate::coop`) [design]; with shared faction standing, through its own
         // disguises (`crate::coop_standing`).
         if self.is_coop_actor(other) {
-            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, true, self.standing_lens(other));
+            return self.hostility_wearing(actor, FormId::PLAYER_REF, aggression, forced, self.standing_lens(other));
         }
         // The player's teammates "act and react as if in the player faction for the
         // purposes of combat. Other actors will treat the actor as if he were in the
@@ -2525,24 +2526,30 @@ impl Game<'_> {
 
     /// Whether `actor` fights `foe` only because a script told it to: a StartCombat on the
     /// player, who has not hit it and whom it would not attack otherwise (no grudge, its
-    /// records leave the player alone). Such a fight is the actor's own, not an attack on
+    /// records leave the player alone). Guests' stand-ins count as the player because
+    /// the players are one side. Such a fight is the actor's own, not an attack on
     /// it, so its allies do not take it up and it sends them no alarm
     /// (`crate::provocation` module notes, "Assistance") [hypothesis: Assistance answers
     /// an ally being attacked; the Silver Rush intro's customer, whose StartCombat makes
     /// him run out and whose OnHit player alone sets the Van Graffs against the player,
     /// FalloutNV.esm SCPT 0x0012424C, #2520; observer-checks.md question 180].
     pub fn unprovoked_scripted_fight(&mut self, actor: FormId, foe: FormId) -> bool {
+        let player = self.as_player(foe);
         // A dead actor's fight is over; it calls no allies either way.
-        if foe != FormId::PLAYER_REF || self.is_dead(actor) || !self.awareness.forced.contains(&(actor, foe)) || self.provocations.holds(actor, foe) {
+        if player != FormId::PLAYER_REF || self.is_dead(actor) {
             return false;
         }
-        if self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == foe)) {
+        // A co-op encounter's StartCombat can name the guest's stand-in itself.
+        let forced = self.awareness.forced.contains(&(actor, foe)) || (foe != player && self.awareness.forced.contains(&(actor, player)));
+        if !forced || self.provocations.holds(actor, player) || (foe != player && self.provocations.holds(actor, foe)) {
             return false;
         }
-        self.awareness.forced.remove(&(actor, foe));
-        let own = self.hostile_to_now(actor, foe);
-        self.awareness.forced.insert((actor, foe));
-        !own
+        if self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && (x.owner == foe || x.owner == player))) {
+            return false;
+        }
+        // What the actor thinks of this very player without the order: a guest is judged by
+        // its own disguise (`crate::coop_standing`).
+        !self.hostile_to_now(actor, foe, false)
     }
 
     /// `actor.StopCombat`: the actor leaves its combat state [documented: catalogue
