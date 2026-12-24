@@ -2,6 +2,7 @@
 //! No plugin, pass, or scheduled system. Only drive_vfx can activate the pool.
 use super::*;
 use crate::codemod_gltf_pbr::CodemodPbrMaterial;
+use fnv_codemod::phase2a::PuffMotion;
 
 const CAP: usize = 384;
 const SLICES: usize = 3;
@@ -35,6 +36,83 @@ pub(super) fn nearby(pos: Vec3, camera: Vec3) -> bool {
     pos.distance_squared(camera) <= RANGE * RANGE
 }
 
+/// How long an asked-for puff takes to show, seconds [design].
+const SHOW: f32 = 0.12;
+/// How fast its parts circle, radians a second [design].
+const TURN: f32 = 1.1;
+
+/// A slice that moves as a mod asked, all of it exact over a frame, so that the frame rate does
+/// not change it.
+struct Flow {
+    motion: PuffMotion,
+    /// Where the slice sits in the puff, at its first size.
+    offset: Vec3,
+    /// The middle of the puff.
+    middle: Vec3,
+    phase: f32,
+}
+
+impl Flow {
+    /// The puff's middle after `dt` more seconds: its speed gives way to the wind and the rise.
+    fn drift(&mut self, vel: &mut Vec3, wind: Vec2, dt: f32) {
+        let m = &self.motion;
+        if m.drag <= 1e-3 {
+            self.middle += *vel * dt;
+            return;
+        }
+        let to = Vec3::new(wind.x * m.wind, m.rise, wind.y * m.wind);
+        let kept = (-m.drag * dt).exp();
+        self.middle += to * dt + (*vel - to) * ((1.0 - kept) / m.drag);
+        *vel = to + (*vel - to) * kept;
+    }
+
+    /// Its size over the first one, `t` of its life gone: quick at first, then slower.
+    fn scale(&self, t: f32) -> f32 {
+        1.0 + (self.motion.growth - 1.0) * t.powf(0.6)
+    }
+
+    fn place(&self, size: f32, age: f32, t: f32) -> Vec3 {
+        let scale = self.scale(t);
+        let turn = |a: f32| (a + TURN * age).sin() - a.sin();
+        let swirl = Vec3::new(turn(self.phase), 0.4 * turn(self.phase * 1.7), turn(self.phase + 1.9));
+        // A grown puff stands on the ground rather than half in it.
+        self.middle + self.offset * scale + swirl * (self.motion.swirl / TURN) + Vec3::Y * size * (scale - 1.0) * 0.25
+    }
+
+    fn fade(&self, age: f32, t: f32, distance: f32) -> f32 {
+        let near = if self.motion.camera_fade > 0.0 {
+            let n = (distance / self.motion.camera_fade).clamp(0.0, 1.0);
+            n * n * (3.0 - 2.0 * n)
+        } else {
+            1.0
+        };
+        (age / SHOW).min(1.0) * (1.0 - t).max(0.0).powf(1.5) * near
+    }
+}
+
+/// The nearest a simple particle (no drag, no wind of its own) comes to a puff that moves as
+/// asked: the same way covered over its life.
+pub(super) fn simple(spec: &ParticleEmitterSpec, motion: &PuffMotion, wind: Vec2) -> ParticleEmitterSpec {
+    let mut spec = spec.clone();
+    let own = if motion.drag <= 1e-3 {
+        1.0
+    } else {
+        let x = motion.drag * spec.lifetime.max(1e-3);
+        (1.0 - (-x).exp()) / x
+    };
+    let to = if motion.drag <= 1e-3 {
+        [0.0; 3]
+    } else {
+        // Bevy's z is the game's south.
+        [wind.x * motion.wind, -wind.y * motion.wind, motion.rise]
+    };
+    for (v, to) in spec.velocity.iter_mut().zip(to) {
+        *v = to + (*v - to) * own;
+    }
+    spec.size_end = spec.size_start * motion.growth;
+    spec
+}
+
 struct Slice {
     entity: Entity,
     material: Handle<CodemodPbrMaterial>,
@@ -44,6 +122,7 @@ struct Slice {
     lifetime: f32,
     size: f32,
     opacity: f32,
+    flow: Option<Flow>,
 }
 
 #[derive(Default)]
@@ -71,6 +150,7 @@ impl Pool {
         materials: &mut Assets<CodemodPbrMaterial>,
         assets: (Handle<Mesh>, Handle<Image>),
         spec: &ParticleEmitterSpec,
+        motion: Option<PuffMotion>,
         origin: Vec3,
         rng: &mut u64,
     ) {
@@ -94,14 +174,21 @@ impl Pool {
             let mut mat = materials.get_mut(&material).expect("pool holds a strong material handle");
             mat.base.base_color = Color::linear_rgba(rgb.r, rgb.g, rgb.b, 0.0);
             mat.extension.params.scalars.w = (size * 0.32).max(0.1);
+            let own = nvf_play::space::to_bevy(spec.velocity);
+            let (vel, flow) = match motion {
+                None => (own + offset * 0.8, None),
+                Some(motion) => {
+                    let phase = next_lcg(rng) * std::f32::consts::TAU;
+                    (own, Some(Flow { motion, offset, middle: pos - offset, phase }))
+                }
+            };
             let entity = commands.spawn((
                 Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()),
                 Transform::from_translation(pos), NotShadowCaster,
             )).id();
             self.active.push(Slice {
                 entity, material, pos,
-                vel: nvf_play::space::to_bevy(spec.velocity) + offset * 0.8,
-                age: 0.0, lifetime: spec.lifetime, size, opacity: spec.alpha * 0.46,
+                vel, age: 0.0, lifetime: spec.lifetime, size, opacity: spec.alpha * 0.46, flow,
             });
         }
     }
@@ -120,21 +207,32 @@ impl Pool {
         let drag = 1.0 - (-2.3 * dt).exp();
         self.active.retain_mut(|s| {
             s.age += dt;
-            s.vel = s.vel.lerp(drift, drag);
-            s.pos += s.vel * dt;
+            let t = s.age / s.lifetime;
+            if let Some(flow) = &mut s.flow {
+                flow.drift(&mut s.vel, wind, dt);
+                s.pos = flow.place(s.size, s.age, t.min(1.0));
+            } else {
+                s.vel = s.vel.lerp(drift, drag);
+                s.pos += s.vel * dt;
+            }
             if s.age >= s.lifetime || !nearby(s.pos, eye) {
                 commands.entity(s.entity).try_despawn();
                 self.spare.push(s.material.clone());
                 return false;
             }
-            let t = s.age / s.lifetime;
+            let scale = s.flow.as_ref().map_or(1.0 + 1.2 * t, |f| f.scale(t));
             if let Ok((mut tf, _)) = transforms.get_mut(s.entity) {
                 tf.translation = s.pos;
                 tf.rotation = rotation;
-                tf.scale = Vec3::splat(s.size * (1.0 + 1.2 * t));
+                tf.scale = Vec3::splat(s.size * scale);
             }
             if let Some(mut mat) = materials.get_mut(&s.material) {
-                let fade = (t * 8.0).min(1.0) * (1.0 - t).powi(2);
+                let fade = if let Some(flow) = &s.flow {
+                    mat.extension.params.scalars.w = (s.size * scale * 0.32).max(0.1);
+                    flow.fade(s.age, t, s.pos.distance(eye))
+                } else {
+                    (t * 8.0).min(1.0) * (1.0 - t).powi(2)
+                };
                 mat.base.base_color.set_alpha(s.opacity * fade);
             }
             true
@@ -151,6 +249,42 @@ mod tests {
         let state = CodemodVfxState::default();
         assert!(!state.dust.running());
         assert_eq!(state.dust.active.capacity() + state.dust.spare.capacity(), 0);
+    }
+
+    fn flow(drag: f32) -> Flow {
+        let motion = PuffMotion { growth: 6.0, wind: 0.5, rise: 20.0, drag, swirl: 15.0, camera_fade: 300.0 };
+        Flow { motion, offset: Vec3::X * 5.0, middle: Vec3::ZERO, phase: 1.0 }
+    }
+
+    #[test]
+    fn an_asked_puff_goes_with_the_wind_at_any_frame_rate() {
+        let wind = Vec2::new(120.0, -40.0);
+        let run = |dt: f32| {
+            let (mut f, mut vel, steps) = (flow(2.0), Vec3::new(-300.0, 0.0, 0.0), (4.0 / dt).round() as u32);
+            for _ in 0..steps {
+                f.drift(&mut vel, wind, dt);
+            }
+            (f.middle, vel)
+        };
+        let (at, vel) = run(1.0 / 64.0);
+        assert!(vel.distance(Vec3::new(60.0, 20.0, -20.0)) < 0.5, "{vel}");
+        for dt in [1.0 / 128.0, 1.0 / 32.0, 0.25] {
+            assert!(run(dt).0.distance(at) < 0.2, "{dt}: {} {at}", run(dt).0);
+        }
+        // No wind: it only rises and stops where its own speed carried it.
+        let (mut f, mut vel) = (flow(2.0), Vec3::new(-300.0, 0.0, 0.0));
+        f.drift(&mut vel, Vec2::ZERO, 60.0);
+        assert!((f.middle.x + 150.0).abs() < 0.1 && f.middle.z == 0.0 && f.middle.y > 1000.0, "{}", f.middle);
+    }
+
+    #[test]
+    fn an_asked_puff_grows_thins_and_clears_the_camera() {
+        let f = flow(2.0);
+        assert_eq!((f.scale(0.0), f.scale(1.0)), (1.0, 6.0));
+        assert!(f.scale(0.2) > 2.5, "most of the growth comes early");
+        assert_eq!((f.fade(0.0, 0.0, 1e4), f.fade(5.0, 1.0, 1e4)), (0.0, 0.0));
+        assert!(f.fade(1.0, 0.2, 1e4) > f.fade(2.0, 0.4, 1e4));
+        assert!(f.fade(1.0, 0.2, 30.0) < 0.05 && f.fade(1.0, 0.2, 300.0) == f.fade(1.0, 0.2, 1e4));
     }
 
     #[test]

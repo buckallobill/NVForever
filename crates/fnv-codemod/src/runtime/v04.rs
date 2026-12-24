@@ -1847,6 +1847,24 @@ impl world_destruct::Host for Data {
 
 impl dust::Host for Data {
     fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
+        self.puff(d, None)
+    }
+
+    fn emit_puff(&mut self, d: dust::DustSpec, m: dust::PuffMotion) -> Result<(), types::Error> {
+        let motion = crate::phase2a::PuffMotion {
+            growth: m.growth,
+            wind: m.wind,
+            rise: m.rise,
+            drag: m.drag,
+            swirl: m.swirl,
+            camera_fade: m.camera_fade,
+        };
+        self.puff(d, Some(motion))
+    }
+}
+
+impl Data {
+    fn puff(&mut self, d: dust::DustSpec, motion: Option<crate::phase2a::PuffMotion>) -> Result<(), types::Error> {
         use crate::phase2a::{validate_particle_spec, ParticleEmitterSpec, Phase2aCommand, Rgb, VfxAnchor};
         self.v04_claim_stage("dust", "vfx.draw")?;
         if !(0.0..=512.0).contains(&d.size) || !(0.0..=15.0).contains(&d.lifetime) {
@@ -1871,9 +1889,12 @@ impl dust::Host for Data {
             emit_radius: 0.0,
         };
         validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        if let Some(motion) = &motion {
+            crate::phase2a::validate_puff_motion(motion).map_err(invalid_arg)?;
+        }
         if d.strength > 0.0 {
             let owner = self.scope.owner.clone();
-            self.scope.state().record_command(&owner, Phase2aCommand::EmitDust { spec });
+            self.scope.state().record_command(&owner, Phase2aCommand::EmitDust { spec, motion });
         }
         Ok(())
     }

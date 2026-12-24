@@ -243,6 +243,16 @@ are best effort. Distance and particle budgets can suppress rendering.
 High uses wind, scene lighting and soft depth intersections on the main
 camera. Off and Low use the same call for a simple puff.
 
+Smoke and dust that should hang in the air take optional fields on the same call:
+`growth` (0.1 to 16, last diameter over first), `wind` (0 to 2, share of the game's
+wind), `rise` and `swirl` (units per second), `drag` (0 to 20 per second, how fast
+the puff's own speed is lost) and `camera_fade` (0 to 4096 units, closer to the
+camera it thins out). With any of them set, the others default to 2.2, 0.24, 0, 0,
+2.3 and 0. Without them the puff is the plain one. Off and Low take growth, wind
+and rise into account roughly. High keeps at most 128 puffs in the air for all mods
+together, so ask for fewer, larger ones. Rust guests call `v04::dust::emit_puff(spec,
+v04::dust::PuffMotion { .. })`.
+
 The local mesh ride reports front then rear. Only read point and surface
 while grounded. Surfaces are `road`, `rock`, `dirt` or `sand`. Slip is an
 estimated 0 to 1 fraction from sideways motion and rear brake lock.

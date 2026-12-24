@@ -1015,7 +1015,7 @@ pub fn drive_vfx(
                             entry.spec = spec;
                         }
                     }
-                    Phase2aCommand::EmitDust { spec } => {
+                    Phase2aCommand::EmitDust { spec, motion } => {
                         let VfxAnchor::World(pos) = &spec.anchor else { continue };
                         let Ok(camera) = cam.single() else { continue };
                         let origin = nvf_play::space::to_bevy(*pos);
@@ -1029,6 +1029,13 @@ pub fn drive_vfx(
                         }
                         let mut rng = 0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
                         if count == 1 {
+                            let spec = match &motion {
+                                Some(m) => {
+                                    let wind = sky.as_deref().and_then(crate::wind_dust::game_wind_velocity).unwrap_or_default();
+                                    dust::simple(&spec, m, wind)
+                                }
+                                None => spec,
+                            };
                             spawn_one_particle(
                                 &mut commands, &mut state, &mut meshes, &mut images,
                                 &mut materials, cam_rot, origin, &spec, &mut rng,
@@ -1043,7 +1050,7 @@ pub fn drive_vfx(
                             let tex = state.particle_tex.get_or_insert_with(|| {
                                 images.add(crate::codemod_weather::soft_radial_puff_image())
                             }).clone();
-                            state.dust.emit(&mut commands, mats, (mesh, tex), &spec, origin, &mut rng);
+                            state.dust.emit(&mut commands, mats, (mesh, tex), &spec, motion, origin, &mut rng);
                             state.particles_emitted = state.particles_emitted.wrapping_add(count as u32);
                         }
                     }
@@ -2103,7 +2110,7 @@ mod tests {
             let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
             spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
             spec.lifetime = 0.12;
-            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust { spec }));
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust { spec, motion: None }));
         };
         app.update();
         emit(9000.0);

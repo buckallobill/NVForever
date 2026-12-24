@@ -388,7 +388,10 @@ declare vfx: {
     spawn_particle_emitter: (spec: ParticleEmitterSpec) -> (OwnedHandle?, HostError?),
     update_particle_emitter: (handle: OwnedHandle, spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     -- API 0.4, vfx.draw
-    emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number }) -> (boolean?, HostError?))?,
+    -- With any of the optional fields the puff moves and spreads as they say: `growth` is its last
+    -- diameter over its first, `wind` its share of the game's wind, `rise` and `swirl` units a second,
+    -- `drag` how fast its own speed is lost (per second), `camera_fade` how near the camera it thins out.
+    emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number, growth: number?, wind: number?, rise: number?, drag: number?, swirl: number?, camera_fade: number? }) -> (boolean?, HostError?))?,
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     spawn_decal: (spec: DecalSpec) -> (OwnedHandle?, HostError?),
     set_post_process_layer: (spec: LayerSpec, patch: PostProcessPatch) -> (boolean?, HostError?),

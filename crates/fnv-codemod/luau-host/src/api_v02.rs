@@ -755,7 +755,22 @@ fn install_vfx(lua: &Lua) -> Result<()> {
                 size: t.get("size")?,
                 lifetime: t.get("lifetime")?,
             };
-            match dust::emit_dust(spec) {
+            let (growth, wind, rise) = (opt_f32(&t, "growth")?, opt_f32(&t, "wind")?, opt_f32(&t, "rise")?);
+            let (drag, swirl, camera_fade) = (opt_f32(&t, "drag")?, opt_f32(&t, "swirl")?, opt_f32(&t, "camera_fade")?);
+            let sent = if [growth, wind, rise, drag, swirl, camera_fade].iter().any(Option::is_some) {
+                // What is left out keeps the plain puff's value.
+                dust::emit_puff(spec, dust::PuffMotion {
+                    growth: growth.unwrap_or(2.2),
+                    wind: wind.unwrap_or(0.24),
+                    rise: rise.unwrap_or(0.0),
+                    drag: drag.unwrap_or(2.3),
+                    swirl: swirl.unwrap_or(0.0),
+                    camera_fade: camera_fade.unwrap_or(0.0),
+                })
+            } else {
+                dust::emit_dust(spec)
+            };
+            match sent {
                 Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
