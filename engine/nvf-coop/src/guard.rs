@@ -165,8 +165,9 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
         Kind::Item(crate::codemod_net::CODEMOD_REL) => r(128.0, 96.0),
-        // Seats and a trunk's opens, closes and requests, as shared loot's [design].
-        Kind::Item(crate::vehicle_net::VEHICLE_REL) => r(20.0, 10.0),
+        // A trunk's opens, closes and requests at shared loot's rate, and seats beside them
+        // [design].
+        Kind::Item(crate::vehicle_net::VEHICLE_REL) => r(30.0, 15.0),
         Kind::CodemodUnreliable => r(96.0, 64.0),
         Kind::Item(_) => None,
     }

@@ -236,6 +236,9 @@ pub struct PhysState {
     staged_at: Option<[f32; 3]>,
     /// Layered per-ref gravity scale overrides for rigid refs (Code Mods 0.2 Phase 2B).
     ref_gravity_layers: BTreeMap<u32, fnv_phys::ScalarLayers>,
+    /// The vehicles other players ride here, on a co-op host: their ground stays loaded
+    /// wherever they are (`crate::codemod_p2d`, #8855). Empty otherwise.
+    pub(crate) guest_vehicles: Vec<u32>,
     /// Test aid: prepares cells instead of the plugins and archives.
     #[cfg(test)]
     fake: Option<fn(&Job) -> Prepared>,
@@ -332,6 +335,7 @@ impl PhysState {
             sneak_bounding_box_fix: false,
             left: HashMap::new(),
             under_landscape: HashSet::new(),
+            guest_vehicles: Vec::new(),
             stats: PhysStats::default(),
             prev_feet: [0.0; 3],
             persistent_by_grid: Arc::default(),
@@ -3067,7 +3071,7 @@ impl PhysState {
     fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
-        let plan = cells::plan_around(self.space, &known, feet, &self.world.driven_vehicle_anchors());
+        let plan = cells::plan_around(self.space, &known, feet, &self.world.vehicle_ground_anchors(&self.guest_vehicles));
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
         for c in plan.unload {

@@ -499,13 +499,13 @@ impl PhysWorld {
         true
     }
 
-    /// Where the ground must stay loaded for vehicles somebody sits in: each one's place, and
-    /// where its speed takes it in [`GROUND_AHEAD`] seconds (game units).
-    pub fn driven_vehicle_anchors(&self) -> Vec<[f32; 3]> {
+    /// Where the ground must stay loaded for the vehicles `ids`: each one's place, and where
+    /// its speed takes it in [`GROUND_AHEAD`] seconds (game units).
+    pub fn vehicle_ground_anchors(&self, ids: &[u32]) -> Vec<[f32; 3]> {
         let k = self.k;
-        self.vehicles
-            .values()
-            .filter(|v| !v.proxy && !v.occupants.is_empty())
+        ids.iter()
+            .filter_map(|id| self.vehicles.get(id))
+            .filter(|v| !v.proxy)
             .filter_map(|v| self.w.bodies.get(v.body))
             .flat_map(|b| {
                 let (p, ahead) = (b.position().translation, b.position().translation + b.linvel() * GROUND_AHEAD);
@@ -1811,13 +1811,14 @@ mod tests {
     }
 
     #[test]
-    fn ground_is_asked_for_only_under_vehicles_somebody_drives() {
+    fn ground_is_asked_for_only_under_the_vehicles_named() {
         let mut w = flat_ground_world();
         w.add_vehicle(9, parked([700.0, 0.0, 40.0])).unwrap();
-        assert!(w.driven_vehicle_anchors().is_empty());
         w.set_vehicle_occupants(9, [5]);
-        assert!(w.driven_vehicle_anchors().iter().all(|a| (a[0] - 700.0).abs() < 1.0));
-        assert_eq!(w.driven_vehicle_anchors().len(), 2);
+        assert!(w.vehicle_ground_anchors(&[]).is_empty());
+        let anchors = w.vehicle_ground_anchors(&[9, 10]);
+        assert_eq!(anchors.len(), 2);
+        assert!(anchors.iter().all(|a| (a[0] - 700.0).abs() < 1.0));
     }
 
     #[test]

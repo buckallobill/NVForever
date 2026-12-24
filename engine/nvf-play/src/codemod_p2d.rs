@@ -163,7 +163,7 @@ impl Phase2dState {
         for _ in 0..span {
             let id = CODEMOD_VEHICLE_TRUNK_FORM_BASE + (self.next_trunk_offset % span);
             self.next_trunk_offset = self.next_trunk_offset.wrapping_add(1);
-            if !self.vehicles.values().any(|v| v.trunk_base == Some(id))
+            if !self.vehicles.values().any(|v| v.uses_trunk_base(id))
                 && !self.pending_cleanup_trunks.iter().any(|(base, _, _)| *base == id) {
                 return id;
             }
@@ -300,6 +300,7 @@ impl Phase2dState {
                 let mut spawn_pos = pos;
                 let mut spawn_rot = rot;
                 let mut restored_trunk_items = Vec::new();
+                let (mut space, mut space_unsaid) = (None, false);
                 if let Some(idx) = self
                     .saved_vehicles
                     .iter()
@@ -309,12 +310,17 @@ impl Phase2dState {
                     spawn_pos = saved.pos;
                     spawn_rot = saved.rot;
                     restored_trunk_items = saved.trunk_items;
+                    (space, space_unsaid) = (saved.space, saved.space.is_none());
                 }
                 self.insert_vehicle(owner, token, vehicle_key, spec, spawn_pos, spawn_rot, restored_trunk_items);
-                if self.coop.role == CoopRole::Guest {
-                    if let Some(v) = self.vehicles.get_mut(&token) {
-                        v.set_aside();
+                let (guest, here) = (self.coop.role == CoopRole::Guest, self.coop.here);
+                if let Some(v) = self.vehicles.get_mut(&token) {
+                    (v.coop.space, v.coop.space_unsaid) = (space, space_unsaid);
+                    if guest {
+                        v.set_aside(Some(here));
                     }
+                }
+                if guest {
                     self.bind();
                 }
             }
@@ -605,6 +611,7 @@ impl Phase2dBridge {
                 pos,
                 rot,
                 trunk_items,
+                space: v.own_space(),
             });
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
@@ -871,6 +878,12 @@ pub(crate) fn pre_physics_vehicles(
         phys.world.remove_vehicle(pid);
     }
 
+    // The ground around this player is loaded: they are in the space the physics has.
+    let here = coop::space_of(&phys);
+    let settled = phys.ready_at(player.feet);
+    let hosting = st.coop.role == CoopRole::Host;
+    phys.guest_vehicles = st.ridden_by_guests(here);
+
     // 2. Spawn new vehicles into PhysWorld and push controls/AI/forces/torques.
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
@@ -885,8 +898,14 @@ pub(crate) fn pre_physics_vehicles(
                 }
                 Err(e) => {
                     warn!("codemod[vehicles]: failed to spawn physics body for {}: {e}", v.vehicle_key);
-                    let owner = v.owner.clone();
-                    st.finished_handles.push((owner, tok));
+                    let (owner, unclaimed) = (v.owner.clone(), v.coop.unclaimed);
+                    let of_host = v.coop.net.filter(|_| !v.is_local());
+                    if let Some(net) = of_host {
+                        st.coop.not_made(net);
+                    }
+                    if !unclaimed {
+                        st.finished_handles.push((owner, tok));
+                    }
                     st.retire_vehicle(tok);
                     continue;
                 }
@@ -896,7 +915,8 @@ pub(crate) fn pre_physics_vehicles(
             phys.world.set_vehicle_proxy_pose(v.phys_id, v.last_state.pos, v.last_state.rot);
             continue;
         }
-        v.hold_off_ground(&mut phys);
+        v.settle_space(here, settled, player.feet);
+        v.hold_off_ground(&mut phys, hosting);
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
             if let Some(ref ai) = v.ai_drive {
@@ -1388,7 +1408,7 @@ pub(crate) fn post_physics_vehicles(
                     let _ = sim.world.set_deleted(fid, true);
                 }
             }
-            if !bridge.lock().vehicles.values().any(|v| v.trunk_base == Some(base)) {
+            if !bridge.lock().vehicles.values().any(|v| v.uses_trunk_base(base)) {
                 sim.forms.remove_runtime_base(FormId(base));
             }
         }
@@ -1554,7 +1574,7 @@ mod tests {
         bridge.restore_from_save(Some(CodemodVehiclesSection {
             version: 1, vehicles: vec![SavedCodemodVehicle {
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(), pos: [0.0; 3],
-                rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }],
+                rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }], space: None,
             }],
         }));
         world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
@@ -1602,7 +1622,7 @@ mod tests {
             vehicles: vec![SavedCodemodVehicle {
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0],
-                trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }],
+                trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }], space: None,
             }],
         }));
         for (scope, tok) in [(own.clone(), token), (other.clone(), other_token)] {
@@ -1748,6 +1768,7 @@ mod tests {
                 pos: [10.0, 20.0, 30.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7 }],
+                space: None,
             }],
         }));
         bridge.apply_actions(&[
@@ -1831,6 +1852,7 @@ mod tests {
                 trunk_items: (1..=300u32)
                     .map(|item| SavedVehicleTrunkItem { item, count: 1 })
                     .collect(),
+                space: None,
             });
         }
         bridge.restore_from_save(Some(CodemodVehiclesSection {

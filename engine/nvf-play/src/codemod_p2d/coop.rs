@@ -17,7 +17,7 @@
 //! ([`Shared::own`]): a save writes that, and it is back when the session ends.
 
 use super::*;
-use nvf_coop::vehicle_net::{newer, Controls, Motion, VehicleMsg, Wheel};
+use nvf_coop::vehicle_net::{newer, Controls, Motion, VehicleMsg, Wheel, VEHICLES_MAX};
 
 /// How far from a vehicle's box a guest may stand to get in or open its trunk, as the host
 /// sees it (game units) [design: the prompt's 150 with room for the guest's late position].
@@ -31,6 +31,9 @@ const CARRY_MAX: f32 = 0.25;
 /// distance (game units) at which it is put there at once.
 const FOLLOW_RATE: f32 = 12.0;
 const FOLLOW_JUMP: f32 = 400.0;
+/// How long after asking for a seat this player may ask again (seconds) [design]: a mod that
+/// asks every frame must not use up the host's patience with this guest.
+const ASK_AGAIN: f32 = 0.5;
 /// The bit of the tokens the stand-ins no mod has a handle on use: a mod's count up from 1.
 const STAND_IN_BIT: u64 = 1 << 63;
 
@@ -62,9 +65,11 @@ pub(super) struct Own {
     trunk_world: Option<u64>,
     pub trunk_initialized: bool,
     pub restored_trunk_items: Vec<SavedVehicleTrunkItem>,
+    space: Option<u32>,
+    space_unsaid: bool,
 }
 
-/// A vehicle's co-op side; nothing of it is set in single player.
+/// A vehicle's co-op side; in single player only its space is set.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Shared {
     /// The host's id of it. On a guest: the host's vehicle this one stands for.
@@ -76,8 +81,11 @@ pub(super) struct Shared {
     /// A guest's: it is in the space this player is in, and its place is known.
     pub here: bool,
     pub own: Option<Own>,
-    /// The host's: the space it was made in, and whether it is held still.
-    space: Option<u32>,
+    /// The space it stands in, when that is known ([`LiveVehicle::settle_space`]).
+    pub space: Option<u32>,
+    /// Its place is from a save that did not say in which space.
+    pub space_unsaid: bool,
+    /// The host's: it is held still.
     held: bool,
     /// The session ended while it was held.
     unhold: bool,
@@ -96,6 +104,10 @@ struct Remote {
     leaving: bool,
     /// The log line about a definition that is not the host's was written.
     told: bool,
+    /// The physics refused a body for it: not tried again.
+    refused: bool,
+    /// When this player last asked for a seat of it.
+    asked: Option<f32>,
 }
 
 /// The state's co-op side.
@@ -108,7 +120,26 @@ pub(super) struct CoopVehicles {
     remotes: BTreeMap<u32, Remote>,
     requests: Vec<VehicleMsg>,
     /// The space this player is in.
-    here: u32,
+    pub here: u32,
+    /// A guest's: the time of its last frame.
+    now: f32,
+}
+
+impl CoopVehicles {
+    /// The host's vehicle `net` could not be made here.
+    pub(super) fn not_made(&mut self, net: u32) {
+        if let Some(r) = self.remotes.get_mut(&net) {
+            r.refused = true;
+        }
+    }
+}
+
+/// The interior cell or worldspace the physics has loaded.
+pub(super) fn space_of(phys: &crate::phys::PhysState) -> u32 {
+    match phys.space {
+        crate::phys::cells::Space::Interior(c) => c,
+        crate::phys::cells::Space::Exterior => phys.worldspace,
+    }
 }
 
 /// A vehicle of the host's, for the guests' `Record`: its seats by the host's references.
@@ -209,18 +240,39 @@ impl LiveVehicle {
         self.is_local() || self.coop.here
     }
 
-    /// The host's: held still while the ground under it is not loaded (the host is indoors, or
-    /// far away and nobody rides), or it would fall out of the world.
-    pub(super) fn hold_off_ground(&mut self, phys: &mut crate::phys::PhysState) {
+    /// Whether `base` is its trunk's, or that of the trunk put aside.
+    pub(super) fn uses_trunk_base(&self, base: u32) -> bool {
+        self.trunk_base == Some(base) || self.coop.own.as_ref().is_some_and(|o| o.trunk_base == Some(base))
+    }
+
+    /// The space this game's own vehicle stands in, for the save.
+    pub(super) fn own_space(&self) -> Option<u32> {
+        self.coop.own.as_ref().map_or(self.coop.space, |o| o.space)
+    }
+
+    /// Find out which space it stands in: `here` is this player's, `feet` where they are in
+    /// it, and `settled` whether they have arrived there. A mod makes a vehicle where the
+    /// player is. One from a save that did not say is in the space where the player comes up
+    /// to it. And whatever was thought before, one the player sits in is where they are.
+    pub(super) fn settle_space(&mut self, here: u32, settled: bool, feet: [f32; 3]) {
+        let found = self.coop.space.is_none() && (!self.coop.space_unsaid || self.distance(feet) <= COOP_USE_REACH);
+        if settled && (found || self.seats.contains(&Some(PLAYER_REF))) {
+            (self.coop.space, self.coop.space_unsaid) = (Some(here), false);
+        }
+    }
+
+    /// The host's (`hosting`): held still while the ground under it is not loaded (the host is
+    /// indoors, or far away and nobody rides) or it is not known where it stands, or it would
+    /// fall out of the world.
+    pub(super) fn hold_off_ground(&mut self, phys: &mut crate::phys::PhysState, hosting: bool) {
         if std::mem::take(&mut self.coop.unhold) {
             phys.world.hold_vehicle(self.phys_id, false);
         }
-        let Some(space) = self.coop.space else { return };
-        let here = match phys.space {
-            crate::phys::cells::Space::Interior(c) => c,
-            crate::phys::cells::Space::Exterior => phys.worldspace,
-        };
-        let hold = space != here || !phys.ready_at(self.last_state.pos);
+        if !hosting {
+            return;
+        }
+        let here = space_of(phys);
+        let hold = self.coop.space != Some(here) || !phys.ready_at(self.last_state.pos);
         if hold != self.coop.held && phys.world.hold_vehicle(self.phys_id, hold) {
             self.coop.held = hold;
         }
@@ -281,8 +333,10 @@ impl LiveVehicle {
         };
     }
 
-    /// Put its place and trunk aside: from now on it stands for a vehicle of the host's.
-    pub(super) fn set_aside(&mut self) {
+    /// Put its place and trunk aside: from now on it stands for a vehicle of the host's. One
+    /// made just now is in the space `made_in`.
+    pub(super) fn set_aside(&mut self, made_in: Option<u32>) {
+        let space = self.coop.space.take().or(made_in.filter(|_| !self.coop.space_unsaid));
         self.coop.own = Some(Own {
             pos: self.last_state.pos,
             rot: self.last_state.rot,
@@ -291,6 +345,8 @@ impl LiveVehicle {
             trunk_world: self.trunk_world.take(),
             trunk_initialized: std::mem::take(&mut self.trunk_initialized),
             restored_trunk_items: std::mem::take(&mut self.restored_trunk_items),
+            space,
+            space_unsaid: space.is_none(),
         });
         self.coop.waiting = true;
         self.ai_drive = None;
@@ -302,6 +358,12 @@ impl LiveVehicle {
 }
 
 impl Phase2dState {
+    /// The host's vehicles in its space `here` that a guest rides, by their physics id.
+    pub(super) fn ridden_by_guests(&self, here: u32) -> Vec<u32> {
+        let guest = |s: &Option<u32>| s.is_some_and(|a| self.coop.guests.values().any(|g| *g == a));
+        self.vehicles.values().filter(|v| v.is_local() && v.coop.space == Some(here) && v.seats.iter().any(guest)).map(|v| v.phys_id).collect()
+    }
+
     /// Take `token`'s body out of the physics world; it is made again when it is needed.
     fn drop_body(&mut self, token: HandleToken) {
         if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.spawned_in_phys) {
@@ -344,8 +406,7 @@ impl Phase2dState {
                         v.controls = let_go();
                     }
                     // Let go of on the next frame, as single player has it.
-                    let unhold = v.coop.held;
-                    v.coop = Shared { unhold, ..Shared::default() };
+                    v.coop = Shared { unhold: v.coop.held, space: v.coop.space, space_unsaid: v.coop.space_unsaid, ..Shared::default() };
                 }
             }
             CoopRole::Guest => {
@@ -365,6 +426,7 @@ impl Phase2dState {
                     v.controls = VehicleControls::default();
                     (v.trunk_base, v.trunk_id, v.trunk_world) = (own.trunk_base, own.trunk_id, own.trunk_world);
                     (v.trunk_initialized, v.restored_trunk_items) = (own.trunk_initialized, own.restored_trunk_items);
+                    (v.coop.space, v.coop.space_unsaid) = (own.space, own.space_unsaid);
                 }
             }
         }
@@ -373,7 +435,7 @@ impl Phase2dState {
                 self.empty_seats(token);
                 self.drop_body(token);
                 if let Some(v) = self.vehicles.get_mut(&token) {
-                    v.set_aside();
+                    v.set_aside(None);
                 }
             }
         }
@@ -456,6 +518,9 @@ impl Phase2dState {
     /// The host's vehicle `net` in the table, with no mod's handle on it.
     fn stand_in(&mut self, net: u32) {
         let Some(r) = self.coop.remotes.get_mut(&net) else { return };
+        if r.refused {
+            return;
+        }
         let Some(spec) = self.defs.get(&(r.mod_id.clone(), r.key.clone())).cloned() else { return };
         if fingerprint(&spec) != r.spec {
             if !std::mem::replace(&mut r.told, true) {
@@ -477,7 +542,9 @@ impl Phase2dState {
         }
     }
 
-    /// The seats of the vehicle that stands for `net`, as the host said.
+    /// The seats of the vehicle that stands for `net`, as the host said. This player takes
+    /// theirs when the vehicle is there ([`Phase2dState::follow_host`] calls again then), and
+    /// not in one no mod here has a handle on: nothing could let them off.
     fn seat_as_host(&mut self, net: u32) {
         let Some(r) = self.coop.remotes.get_mut(&net) else { return };
         let mut seats = r.seats.clone();
@@ -485,7 +552,16 @@ impl Phase2dState {
             r.leaving = seats.contains(&Some(PLAYER_REF));
             seats.iter_mut().filter(|s| **s == Some(PLAYER_REF)).for_each(|s| *s = None);
         }
-        let Some(token) = self.vehicles.values().find(|v| v.coop.net == Some(net)).map(|v| v.token) else { return };
+        let Some(v) = self.vehicles.values().find(|v| v.coop.net == Some(net)) else { return };
+        let (token, unclaimed) = (v.token, v.coop.unclaimed);
+        let sits = v.seats.contains(&Some(PLAYER_REF));
+        if seats.contains(&Some(PLAYER_REF)) && !sits && !v.usable() {
+            seats.iter_mut().filter(|s| **s == Some(PLAYER_REF)).for_each(|s| *s = None);
+            if unclaimed {
+                r.leaving = true;
+                self.coop.requests.push(VehicleMsg::Leave { net });
+            }
+        }
         let on = seats.contains(&Some(PLAYER_REF));
         if on {
             for v in self.vehicles.values_mut().filter(|v| v.token != token) {
@@ -504,9 +580,10 @@ impl Phase2dState {
 
     /// A guest's frame, before the physics: the vehicles follow the host's.
     pub(super) fn follow_host(&mut self, now: f32, dt: f32) {
+        self.coop.now = now;
         self.bind();
         let here = self.coop.here;
-        let mut gone = Vec::new();
+        let (mut gone, mut come) = (Vec::new(), Vec::new());
         for v in self.vehicles.values_mut() {
             let Some(r) = v.coop.net.and_then(|n| self.coop.remotes.get(&n)) else { continue };
             let motion = r.motion.as_ref().filter(|(m, _)| m.space == here);
@@ -516,7 +593,12 @@ impl Phase2dState {
                 continue;
             };
             v.follow(m, now - at, dt);
-            v.coop.here = true;
+            if !std::mem::replace(&mut v.coop.here, true) {
+                come.push(m.net);
+            }
+        }
+        for net in come {
+            self.seat_as_host(net);
         }
         for token in gone {
             self.drop_body(token);
@@ -526,8 +608,12 @@ impl Phase2dState {
     /// This player asks for a seat of the host's vehicle; the host's `Record` answers.
     pub(super) fn ask_seat(&mut self, owner: &OwnerScope, token: HandleToken, seat: u32) {
         let Some(net) = self.vehicles.get(&token).filter(|v| v.owner == *owner && v.coop.here).and_then(|v| v.coop.net) else { return };
+        let Some(r) = self.coop.remotes.get_mut(&net) else { return };
         if let Ok(seat) = u8::try_from(seat) {
-            self.coop.requests.push(VehicleMsg::Seat { net, seat });
+            if r.asked.is_none_or(|t| self.coop.now - t >= ASK_AGAIN) {
+                r.asked = Some(self.coop.now);
+                self.coop.requests.push(VehicleMsg::Seat { net, seat });
+            }
         }
     }
 
@@ -535,7 +621,7 @@ impl Phase2dState {
     pub(super) fn tell_leave(&mut self, token: HandleToken) {
         let Some(net) = self.vehicles.get(&token).and_then(|v| v.coop.net) else { return };
         if let Some(r) = self.coop.remotes.get_mut(&net) {
-            r.leaving = true;
+            (r.leaving, r.asked) = (true, None);
             self.coop.requests.push(VehicleMsg::Leave { net });
         }
     }
@@ -545,8 +631,8 @@ impl Phase2dBridge {
     /// This game's part in the vehicles, and the space it is in: every frame.
     pub fn coop_role(&self, role: CoopRole, here: u32) {
         let mut st = self.lock();
-        st.take_role(role);
         st.coop.here = here;
+        st.take_role(role);
     }
 
     /// The host's frame: `guests` are the players that share its vehicles, by their id: their
@@ -557,14 +643,11 @@ impl Phase2dBridge {
         let st = &mut *st;
         let gone: Vec<u32> = st.coop.guests.values().copied().filter(|a| !guests.values().any(|g| g == a)).collect();
         st.coop.guests.clone_from(guests);
-        let here = st.coop.here;
         for v in st.vehicles.values_mut() {
             v.seats.iter_mut().filter(|s| s.is_some_and(|a| gone.contains(&a))).for_each(|s| *s = None);
             if v.coop.net.is_none() {
                 st.coop.next_net = st.coop.next_net.wrapping_add(1).max(1);
                 v.coop.net = Some(st.coop.next_net);
-                // Made where the host is: a mod names no other space.
-                v.coop.space = Some(here);
                 // Its trunk now, so a guest's open finds one.
                 if v.trunk_base.is_some() && v.trunk_id.is_none() {
                     st.pending_trunk_open.push((v.owner.clone(), v.token, false));
@@ -662,6 +745,13 @@ impl Phase2dBridge {
         true
     }
 
+    /// The guest whose actor is `actor` started its stream again: its count may start anew.
+    pub fn coop_guest_restarted(&self, actor: u32) {
+        for d in self.lock().vehicles.values_mut().filter_map(|v| v.coop.driver.as_mut()).filter(|d| d.actor == actor) {
+            d.seq = None;
+        }
+    }
+
     /// The guest whose actor is `actor` got off `net`.
     pub fn coop_leave(&self, net: u32, actor: u32) {
         if let Some(v) = self.lock().vehicles.values_mut().find(|v| v.coop.net == Some(net)) {
@@ -696,9 +786,17 @@ impl Phase2dBridge {
             return;
         }
         let net = r.net;
-        let old = st.coop.remotes.remove(&net);
-        let (motion, leaving) = old.map_or((None, false), |o| (o.motion, o.leaving));
-        st.coop.remotes.insert(net, Remote { mod_id: r.mod_id, key: r.key, spec: r.spec, seats: r.seats, motion, leaving, told: false });
+        if st.coop.remotes.len() >= VEHICLES_MAX && !st.coop.remotes.contains_key(&net) {
+            return;
+        }
+        let mut new = Remote { mod_id: r.mod_id, key: r.key, spec: r.spec, seats: r.seats, motion: None, leaving: false, told: false, refused: false, asked: None };
+        if let Some(old) = st.coop.remotes.remove(&net) {
+            if (&old.mod_id, &old.key, old.spec) == (&new.mod_id, &new.key, new.spec) {
+                (new.told, new.refused) = (old.told, old.refused);
+            }
+            (new.motion, new.leaving, new.asked) = (old.motion, old.leaving, old.asked);
+        }
+        st.coop.remotes.insert(net, new);
         st.bind();
         st.seat_as_host(net);
     }
@@ -715,7 +813,7 @@ impl Phase2dBridge {
     /// A guest: the host tells everything anew; what it has not answered it never will.
     pub fn coop_host_restarted(&self) {
         for r in self.lock().coop.remotes.values_mut() {
-            r.leaving = false;
+            (r.leaving, r.asked) = (false, None);
             r.motion = None;
         }
     }

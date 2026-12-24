@@ -55,7 +55,12 @@ fn session(pos: [f32; 3]) -> (Phase2dBridge, Phase2dBridge) {
     host.coop_role(CoopRole::Host, HERE);
     guest.coop_role(CoopRole::Guest, HERE);
     spawn(&host, 1, pos);
-    host.lock().vehicles.get_mut(&token(1)).unwrap().spawned_in_phys = true;
+    {
+        let mut st = host.lock();
+        let car = st.vehicles.get_mut(&token(1)).unwrap();
+        car.spawned_in_phys = true;
+        car.coop.space = Some(HERE);
+    }
     host_frame(&host, 0.0);
     carry(&host, &guest, 0.0);
     (host, guest)
@@ -63,6 +68,14 @@ fn session(pos: [f32; 3]) -> (Phase2dBridge, Phase2dBridge) {
 
 fn host_frame(host: &Phase2dBridge, now: f32) {
     host.coop_host_frame(&BTreeMap::from([(1, GUEST)]), now);
+}
+
+/// [`session`], with the guest's mod having a handle on the car.
+fn session_with_mod(pos: [f32; 3]) -> (Phase2dBridge, Phase2dBridge) {
+    let (host, guest) = session(pos);
+    spawn(&guest, 5, [0.0; 3]);
+    guest.lock().follow_host(0.0, 1.0 / 60.0);
+    (host, guest)
 }
 
 /// Everything the host tells, as the guest names the players.
@@ -147,7 +160,7 @@ fn a_car_in_another_space_is_not_drawn() {
 
 #[test]
 fn one_guest_drives_and_only_while_it_sits_there() {
-    let (host, guest) = session([0.0; 3]);
+    let (host, guest) = session_with_mod([0.0; 3]);
     let n = net(&host);
     let gas = Controls { throttle: 1.0, ..Controls::default() };
     let throttle = || mine(&host).controls.throttle;
@@ -219,7 +232,7 @@ fn getting_off_is_at_once_and_a_late_word_does_not_seat_again() {
 
 #[test]
 fn a_guest_put_off_by_the_host_stands_beside_the_car() {
-    let (host, guest) = session([0.0; 3]);
+    let (host, guest) = session_with_mod([0.0; 3]);
     let n = net(&host);
     host.coop_seat(n, 0, GUEST, 0.0);
     carry(&host, &guest, 0.1);
@@ -256,7 +269,7 @@ fn a_guests_own_car_is_put_aside_saved_and_given_back() {
     define(&guest, spec());
     guest.restore_from_save(Some(CodemodVehiclesSection {
         version: 1,
-        vehicles: vec![SavedCodemodVehicle { mod_id: "a-mod".into(), vehicle_key: "a-car".into(), pos: [7.0; 3], rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 3 }] }],
+        vehicles: vec![SavedCodemodVehicle { mod_id: "a-mod".into(), vehicle_key: "a-car".into(), pos: [7.0; 3], rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 3 }], space: Some(0x1234) }],
     }));
     define(&guest, spec());
     spawn(&guest, 5, [0.0; 3]);
@@ -268,9 +281,11 @@ fn a_guests_own_car_is_put_aside_saved_and_given_back() {
     assert_eq!(mine(&guest).last_state.pos, [100.0, 0.0, 0.0]);
     let during = guest.build_save_section(&sim).unwrap().vehicles;
     assert_eq!((during.len(), during[0].pos, during[0].trunk_items.len()), (1, before[0].pos, 1));
+    assert_eq!((during[0].space, before[0].space), (Some(0x1234), Some(0x1234)));
     guest.coop_role(CoopRole::Off, HERE);
     let car = mine(&guest);
     assert_eq!((car.last_state.pos, car.restored_trunk_items.len(), car.is_local()), ([7.0; 3], 1, true));
+    assert_eq!(car.coop.space, Some(0x1234));
 }
 
 #[test]
@@ -283,13 +298,12 @@ fn a_stand_in_no_mod_has_is_not_saved_and_goes_with_the_session() {
 
 #[test]
 fn a_car_the_host_takes_away_is_gone_here() {
-    let (host, guest) = session([0.0; 3]);
+    let (host, guest) = session_with_mod([0.0; 3]);
     host.coop_seat(net(&host), 0, GUEST, 0.0);
     carry(&host, &guest, 0.0);
     guest.coop_hear_list(&[]);
-    let st = guest.lock();
-    assert!(st.vehicles.is_empty());
-    assert_eq!(st.pending_dismount_actors.len(), 1, "its rider stands where it was");
+    assert!(guest.render_snapshot().is_empty(), "the mod's handle waits for another");
+    assert_eq!(guest.lock().pending_dismount_actors.len(), 1, "its rider stands where it was");
 }
 
 #[test]
@@ -325,6 +339,129 @@ fn an_older_place_does_not_move_a_car_back() {
     guest.coop_hear_motion(at(90, 0.0), 0.2);
     guest.lock().follow_host(0.2, 0.016);
     assert_eq!(mine(&guest).last_state.pos[0], 5_000.0);
+}
+
+#[test]
+fn a_car_left_outside_is_not_where_its_owner_opened_the_lobby() {
+    let host = Phase2dBridge::new();
+    define(&host, spec());
+    spawn(&host, 1, [0.0; 3]);
+    let settle = |here, feet| host.lock().vehicles.get_mut(&token(1)).unwrap().settle_space(here, true, feet);
+    settle(HERE, [0.0; 3]);
+    // Indoors: a lobby is opened, and the car stays outside.
+    settle(0x1234, [0.0; 3]);
+    host.coop_role(CoopRole::Host, 0x1234);
+    host_frame(&host, 0.0);
+    assert_eq!(mine(&host).coop.space, Some(HERE));
+    // Whatever it was thought to be in, the driver knows better.
+    host.lock().vehicles.get_mut(&token(1)).unwrap().seats[0] = Some(PLAYER_REF);
+    settle(0x5678, [0.0; 3]);
+    assert_eq!(mine(&host).coop.space, Some(0x5678));
+}
+
+#[test]
+fn a_car_of_an_older_save_is_found_where_the_player_comes_up_to_it() {
+    let host = Phase2dBridge::new();
+    host.restore_from_save(Some(CodemodVehiclesSection {
+        version: 1,
+        vehicles: vec![SavedCodemodVehicle { mod_id: "a-mod".into(), vehicle_key: "a-car".into(), pos: [5_000.0, 0.0, 0.0], rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![], space: None }],
+    }));
+    define(&host, spec());
+    spawn(&host, 1, [0.0; 3]);
+    host.lock().vehicles.get_mut(&token(1)).unwrap().spawned_in_phys = true;
+    host.coop_role(CoopRole::Host, 0x1234);
+    host_frame(&host, 0.0);
+    let settle = |here, feet| host.lock().vehicles.get_mut(&token(1)).unwrap().settle_space(here, true, feet);
+    settle(0x1234, [0.0; 3]);
+    assert!(host.coop_motions(1).is_empty(), "nobody is told a place in the wrong space");
+    settle(HERE, [4_900.0, 0.0, 0.0]);
+    assert_eq!(host.coop_motions(1)[0].space, HERE);
+}
+
+#[test]
+fn ground_is_kept_only_under_what_guests_ride_in_the_hosts_space() {
+    let (host, _) = session([0.0; 3]);
+    host.lock().vehicles.get_mut(&token(1)).unwrap().seats[0] = Some(PLAYER_REF);
+    assert!(host.lock().ridden_by_guests(HERE).is_empty(), "the player's own ground is loaded as ever");
+    assert!(host.coop_seat(net(&host), 1, GUEST, 0.0));
+    let car = mine(&host).phys_id;
+    assert_eq!(host.lock().ridden_by_guests(HERE), [car]);
+    assert!(host.lock().ridden_by_guests(0x1234).is_empty());
+    host.coop_role(CoopRole::Off, HERE);
+    assert!(host.lock().ridden_by_guests(HERE).is_empty());
+}
+
+#[test]
+fn a_guest_sits_only_in_a_car_that_is_there_and_that_it_can_leave() {
+    let (host, guest) = session([0.0; 3]);
+    let n = net(&host);
+    host.coop_seat(n, 0, GUEST, 0.0);
+    carry(&host, &guest, 0.1);
+    assert_eq!(mine(&guest).seats, [None, None], "no mod here could let it off");
+    assert_eq!(guest.coop_requests(), [VehicleMsg::Leave { net: n }]);
+    carry(&host, &guest, 0.2);
+    assert!(guest.coop_requests().is_empty(), "said once");
+    // With a mod's handle: from when the car's place is known.
+    let (host, guest) = session_with_mod([0.0; 3]);
+    guest.coop_role(CoopRole::Guest, 0x1234);
+    guest.lock().follow_host(0.0, 0.016);
+    host.coop_seat(net(&host), 0, GUEST, 0.0);
+    carry(&host, &guest, 0.1);
+    assert_eq!(mine(&guest).seats, [None, None]);
+    guest.coop_role(CoopRole::Guest, HERE);
+    guest.lock().follow_host(0.2, 0.016);
+    assert_eq!(mine(&guest).seats, [Some(PLAYER_REF), None]);
+}
+
+#[test]
+fn a_mod_that_asks_every_frame_asks_the_host_twice_a_second() {
+    let (_, guest) = session_with_mod([0.0; 3]);
+    for f in 0..60 {
+        let mut st = guest.lock();
+        st.follow_host(f as f32 / 60.0, 1.0 / 60.0);
+        st.ask_seat(&owner(), token(5), 0);
+    }
+    assert_eq!(guest.coop_requests().len(), 2);
+}
+
+#[test]
+fn a_guest_whose_stream_starts_again_steers_from_a_new_count() {
+    let (host, _) = session([0.0; 3]);
+    let n = net(&host);
+    host.coop_seat(n, 0, GUEST, 0.0);
+    host.coop_drive(n, GUEST, 500, &Controls::default(), 0.0);
+    host.coop_guest_restarted(GUEST);
+    host.coop_drive(n, GUEST, 1, &Controls { throttle: 1.0, ..Controls::default() }, 0.1);
+    assert_eq!(mine(&host).controls.throttle, 1.0);
+}
+
+#[test]
+fn a_host_cannot_tell_of_vehicles_without_end_nor_have_one_tried_for_ever() {
+    let (host, guest) = session([0.0; 3]);
+    let known = host.coop_records().remove(0);
+    for net in 1_000..1_000 + 2 * VEHICLES_MAX as u32 {
+        guest.coop_hear_record(CoopRecord { net, ..known.clone() });
+    }
+    assert_eq!(guest.lock().coop.remotes.len(), VEHICLES_MAX);
+    guest.coop_hear_list(&[known.net]);
+    // The physics refuses its body.
+    let made = mine(&guest).token;
+    guest.lock().coop.not_made(known.net);
+    guest.lock().retire_vehicle(made);
+    guest.coop_hear_record(known);
+    assert!(guest.lock().vehicles.is_empty());
+}
+
+#[test]
+fn a_trunk_put_aside_keeps_its_number() {
+    let guest = Phase2dBridge::new();
+    define(&guest, spec());
+    spawn(&guest, 5, [0.0; 3]);
+    let base = mine(&guest).trunk_base.unwrap();
+    guest.coop_role(CoopRole::Guest, HERE);
+    let mut st = guest.lock();
+    st.next_trunk_offset = base - CODEMOD_VEHICLE_TRUNK_FORM_BASE;
+    assert_ne!(st.alloc_trunk_id(), base);
 }
 
 /// Through the systems: the host's car as a body of the guest's world, and its player seated.

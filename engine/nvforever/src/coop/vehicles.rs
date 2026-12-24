@@ -99,6 +99,12 @@ struct Trunks<'a> {
     of: &'a BTreeMap<u32, FormId>,
 }
 
+/// Whether a trunk that holds `held` takes `base`: what a save keeps of one is all it holds,
+/// or the host's next load would lose the rest.
+fn has_room(held: &BTreeMap<u32, i32>, base: u32) -> bool {
+    held.len() < fnv_save::MAX_CODEMOD_TRUNK_ITEMS || held.contains_key(&base)
+}
+
 impl Holder for Trunks<'_> {
     fn items(&mut self, net: u32) -> Option<BTreeMap<u32, i32>> {
         loot::Inventories(self.world).items(self.of.get(&net)?.0)
@@ -107,7 +113,11 @@ impl Holder for Trunks<'_> {
         self.of.get(&net).map_or(0, |r| loot::Inventories(self.world).take(r.0, base, n))
     }
     fn put(&mut self, net: u32, base: u32, n: i32) -> i32 {
-        self.of.get(&net).map_or(0, |r| loot::Inventories(self.world).put(r.0, base, n))
+        let Some(r) = self.of.get(&net) else { return 0 };
+        if !has_room(&loot::local_items(self.world, r.0), base) {
+            return 0;
+        }
+        loot::Inventories(self.world).put(r.0, base, n)
     }
 }
 
@@ -137,10 +147,18 @@ pub(super) fn vehicles(
     // The host's guests that share its vehicles.
     let guests: Vec<u8> = if host { coop.peers.iter().filter(|(&id, p)| !p.lost && shares(id)).map(|(&id, _)| id).collect() } else { Vec::new() };
     if role != CoopRole::Guest && coop.vehicles.sharing {
-        // What the host did not answer is not known: no item is there twice.
-        let fixes = coop.vehicles.copies.abandon();
+        // What the host did not answer is not known, and what was not even asked for (moved
+        // since the last frame) counts as that: no item is there twice.
+        let copies = &mut coop.vehicles.copies;
         if let Some(sim) = sim.as_deref_mut() {
-            loot::fix(&mut coop.vehicles.copies, |_| None, sim, None, &fixes);
+            let of = bridge.coop_trunks();
+            for net in copies.open_ones().collect::<Vec<_>>() {
+                if let Some(r) = of.get(&net) {
+                    let _ = copies.frame(net, &loot::local_items(&mut sim.world, r.0));
+                }
+            }
+            let fixes = copies.abandon();
+            loot::fix(copies, |_| None, sim, None, &fixes);
         }
     }
     bridge.coop_role(role, here);
@@ -168,6 +186,9 @@ fn host_frame(coop: &mut Coop, bridge: &Phase2dBridge, guests: &[u8], inbound: V
     let riders: BTreeMap<u8, u32> = mates.iter().filter(|(id, _)| guests.contains(id)).map(|(&id, &a)| (id, a)).collect();
     for &id in resets {
         coop.vehicles.forget(id);
+        if let Some(&actor) = mates.get(&id) {
+            bridge.coop_guest_restarted(actor);
+        }
     }
     for id in coop.vehicles.told.iter().copied().filter(|id| !guests.contains(id)).collect::<Vec<_>>() {
         coop.vehicles.forget(id);
@@ -361,6 +382,15 @@ mod tests {
         assert!(due(Some((1.0, true)), true, 2.0));
         assert!(due(Some((1.0, true)), false, 1.06), "it drives off");
         assert!(!due(Some((1.0, false)), false, 1.02));
+    }
+
+    #[test]
+    fn a_trunk_takes_no_more_kinds_of_items_than_a_save_keeps() {
+        let mut held: BTreeMap<u32, i32> = (1..fnv_save::MAX_CODEMOD_TRUNK_ITEMS as u32).map(|b| (b, 1)).collect();
+        assert!(has_room(&held, 9_999));
+        held.insert(9_999, 1);
+        assert!(!has_room(&held, 10_000));
+        assert!(has_room(&held, 9_999), "more of what is in it");
     }
 
     #[test]

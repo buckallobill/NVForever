@@ -944,6 +944,9 @@ pub struct SavedCodemodVehicle {
     pub rot: [f32; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
     pub trunk_items: Vec<SavedVehicleTrunkItem>,
+    /// The interior cell or worldspace it stands in (#8855); absent in older saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<u32>,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -2640,6 +2643,7 @@ mod tests {
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                space: Some(0xDA726),
             }],
         };
         let mut valid_codemods = BTreeMap::new();

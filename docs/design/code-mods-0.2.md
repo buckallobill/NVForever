@@ -523,13 +523,18 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     solid.
   - On a guest `mount-actor` and `dismount-actor` count for the player only. A mount is asked
     of the host, within 400 units of the vehicle, and may be refused: the player is in the
-    seat once they are at it. `set-controls` counts from the driver's seat. `apply-force`,
+    seat once they are at it. One asked for again within 0.5 s is not sent. `set-controls` counts from the driver's seat. `apply-force`,
     `apply-torque`, `ai-drive-to` and the joints do nothing to the host's vehicles there, and
     `vehicle-impact` comes to the host's mod only.
   - While a guest drives, the host's mod's `set-controls` and `ai-drive-to` wait. A guest
     driver unheard for 0.5 s, or gone, leaves the handbrake on; a guest that leaves or loses
     the connection leaves its seat free.
-  - The trunk is one container for everybody, whatever the Shared loot row says.
+  - The trunk is one container for everybody, whatever the Shared loot row says. A guest's
+    item of a new kind is refused once it holds the 256 stacks a save keeps.
+  - A vehicle stands in the space (interior cell or worldspace) its mod made it in; the save
+    names it (`space`, absent in older saves: then it is where the player next comes up to
+    it). While the host is in another space the vehicle stands still. The ground under a
+    vehicle a guest rides stays loaded on the host, however far off it is.
   - `set-part-transform` stays each game's own: a mod sets the parts from the state's wheels
     on every machine. So do lights and sounds; what a mod switches on or off it shares itself
     (`net.sync`).
