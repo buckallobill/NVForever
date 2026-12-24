@@ -419,6 +419,8 @@ physics.set_limp_feel(actor, nil)   -- as the player's setting has it again
 - Each part is off when it is 0 or left out, and an actor with every part off falls as the
   player's setting has it. Other actors are never touched.
 - The skeleton's own joint limits stay. `soft` only slows a joint on its way to one.
+- `soft` and `pull` work once the body is down (or hangs from something): the fall itself is
+  the original game's.
 - The pull lifts no limb against gravity and fades as the body comes to rest.
 - `scatter` makes a throw no bigger. A mod hears of an `explosion` a frame after it threw
   people: a body already flying when `scatter` is set is scattered then.

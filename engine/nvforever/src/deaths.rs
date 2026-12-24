@@ -35,7 +35,7 @@ use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::ragdoll::Ragdolls;
 use bevy::prelude::*;
 use nvf_assets::data::GameData;
-use nvf_play::combat::{is_dead, ActorHit, Combat, ForcedHitReaction};
+use nvf_play::combat::{is_dead, ActorHit, Combat, ForcedHitReaction, HitFeedback};
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
@@ -126,8 +126,10 @@ fn show_hits_and_deaths(
     world: Option<Res<WorldData>>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
-    (vats, kill_cam, mut dismembered): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>),
+    (vats, kill_cam, mut dismembered, feedback): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>, Option<ResMut<HitFeedback>>),
 ) {
+    // Whom a blast killed this frame, and how it throws them (Experimental ragdolls).
+    let blown = feedback.filter(|f| !f.blown.is_empty()).map(|mut f| std::mem::take(&mut f.blown)).unwrap_or_default();
     // Actors whose code mod's rig reacts to hits in place of the engine (`codemod_rig.rs`),
     // and those whose mod plays their deaths on it, for how long.
     let own_reactions = motion.as_deref().map(|m| m.own_reactions.clone()).unwrap_or_default();
@@ -183,6 +185,9 @@ fn show_hits_and_deaths(
             }
             let mut corpse = corpse;
             if let (Some(v), Some(c)) = (released, corpse.as_mut().filter(|_| falls)) {
+                c.velocity = v;
+            }
+            if let (Some(&v), None, None, Some(c)) = (blown.get(&r.0), released, shove, corpse.as_mut().filter(|_| falls)) {
                 c.velocity = v;
             }
             if let Some(v) = shove {
