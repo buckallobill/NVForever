@@ -4286,9 +4286,9 @@ const SLIDE_RETENTION: f32 = 0.96;
 // [owner-feel 12-17] Was 450 (~6.4 m/s): slow knocks keep the rider on, fast hits still throw.
 const CRASH_IMPACT_SPEED: f32 = 700.0;
 /// [design] Havok mass of a bike with its rider, for what running into loose things costs it.
-const BIKE_MASS: f32 = 300.0;
+const LADEN_BIKE_MASS: f32 = 300.0;
 /// [design] A loose thing throws the rider only from a third of that.
-const LOOSE_THROWS: f32 = BIKE_MASS / 3.0;
+const LOOSE_THROWS: f32 = LADEN_BIKE_MASS / 3.0;
 /// [design] From this mass a loose thing is felt through the bars.
 const LOOSE_FELT: f32 = 20.0;
 /// [design] What a struck thing gets: a little more than momentum alone, some of it upward.
@@ -4300,8 +4300,8 @@ const LOOSE_HITS: usize = 32;
 /// A bike closing at `closing` u/s on a loose thing of `mass`: the speed the bike loses
 /// (momentum) and the speed the thing gets.
 fn loose_hit(closing: f32, mass: f32) -> (f32, f32) {
-    let share = closing.max(0.0) / (BIKE_MASS + mass);
-    (share * mass, share * BIKE_MASS * (1.0 + LOOSE_BOUNCE))
+    let share = closing.max(0.0) / (LADEN_BIKE_MASS + mass);
+    (share * mass, share * LADEN_BIKE_MASS * (1.0 + LOOSE_BOUNCE))
 }
 const CRASH_FALL_SPEED: f32 = 900.0;
 /// [owner-feel 12-17] A landing on both wheels at the right angle survives a much harder
@@ -9598,7 +9598,7 @@ mod tests {
 
     #[test]
     fn a_loose_thing_costs_the_bike_its_momentum_and_no_more() {
-        let kept = |speed: f32, masses: &[f32]| masses.iter().fold(speed, |v, m| v * (1.0 - m / (BIKE_MASS + m)));
+        let kept = |speed: f32, masses: &[f32]| masses.iter().fold(speed, |v, m| v * (1.0 - m / (LADEN_BIKE_MASS + m)));
         // 30 and 100 km/h, at 144, 60 and 30 steps a second.
         for speed in [583.0_f32, 1944.0] {
             for fps in [144.0_f32, 60.0, 30.0] {
