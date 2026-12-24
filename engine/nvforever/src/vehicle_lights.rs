@@ -246,18 +246,21 @@ const TAIL_COLOUR: [f32; 3] = [1.0, 0.08, 0.04];
 const BRAKE_COLOUR: [f32; 3] = [1.0, 0.05, 0.02];
 const REVERSE_COLOUR: [f32; 3] = [0.95, 0.96, 1.0];
 
-const HEAD_LOW_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.1;
-const HEAD_HIGH_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.8;
-const HEAD_LOW_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 1.4;
-const HEAD_HIGH_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 2.2;
-const HEAD_LOW_RANGE: f32 = RANGE;
-const HEAD_HIGH_RANGE: f32 = RANGE * 1.75;
-const HEAD_LOW_OUTER_DEG: f32 = 32.0;
-const HEAD_LOW_INNER_DEG: f32 = 16.0;
-const HEAD_HIGH_OUTER_DEG: f32 = 26.0;
-const HEAD_HIGH_INNER_DEG: f32 = 14.0;
-const HEAD_LOW_PITCH_RAD: f32 = -5.0_f32.to_radians();
-const HEAD_HIGH_PITCH_RAD: f32 = -1.0_f32.to_radians();
+// The headlamps [design], per lamp: a car has two, a bike one. Cone angles are from the axis. Both beams take
+// the flashlight's near ramp ([`crate::lights::display_shader::flashlight_near_factor`]), so the strength goes
+// down the road without washing out what stands right at the bumper.
+const HEAD_LOW_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.75;
+const HEAD_HIGH_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 2.6;
+const HEAD_LOW_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 2.25;
+const HEAD_HIGH_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 3.25;
+const HEAD_LOW_RANGE: f32 = RANGE * 1.5;
+const HEAD_HIGH_RANGE: f32 = RANGE * 2.5;
+const HEAD_LOW_OUTER_DEG: f32 = 41.0;
+const HEAD_LOW_INNER_DEG: f32 = 8.0;
+const HEAD_HIGH_OUTER_DEG: f32 = 36.0;
+const HEAD_HIGH_INNER_DEG: f32 = 9.0;
+const HEAD_LOW_PITCH_RAD: f32 = -2.5_f32.to_radians();
+const HEAD_HIGH_PITCH_RAD: f32 = -0.75_f32.to_radians();
 
 const TAIL_BRIGHTNESS: f32 = 0.25;
 const TAIL_RANGE: f32 = 350.0;
@@ -294,6 +297,8 @@ enum LightSpec {
         inner_deg: f32,
         outer_deg: f32,
         shadows: bool,
+        /// Weak right at the lamp and full from 400 units on, as the flashlight is.
+        near_ramp: bool,
     },
 }
 
@@ -573,6 +578,7 @@ fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)
                 inner_deg: HEAD_LOW_INNER_DEG,
                 outer_deg: HEAD_LOW_OUTER_DEG,
                 shadows: true,
+                near_ramp: true,
             },
             HEAD_LOW_PITCH_RAD,
         )),
@@ -588,6 +594,7 @@ fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)
                 inner_deg: HEAD_HIGH_INNER_DEG,
                 outer_deg: HEAD_HIGH_OUTER_DEG,
                 shadows: true,
+                near_ramp: true,
             },
             HEAD_HIGH_PITCH_RAD,
         )),
@@ -620,6 +627,7 @@ fn tail_spec(mask: u8) -> Option<LightSpec> {
             inner_deg: REAR_INNER_DEG,
             outer_deg: REAR_OUTER_DEG,
             shadows: false,
+            near_ramp: false,
         })
     } else if mask & vehicle_light_mask::TAIL != 0 {
         Some(LightSpec::Spot {
@@ -629,6 +637,7 @@ fn tail_spec(mask: u8) -> Option<LightSpec> {
             inner_deg: REAR_INNER_DEG,
             outer_deg: REAR_OUTER_DEG,
             shadows: false,
+            near_ramp: false,
         })
     } else {
         None
@@ -644,6 +653,7 @@ fn reverse_spec(mask: u8) -> Option<LightSpec> {
             inner_deg: REAR_INNER_DEG,
             outer_deg: REAR_OUTER_DEG,
             shadows: false,
+            near_ramp: false,
         })
     } else {
         None
@@ -1074,13 +1084,17 @@ pub fn sync_vehicle_lights(
         }
 
         let (vehicle_id, slot) = key;
-        let LightSpec::Spot { colour, range, brightness, inner_deg, outer_deg, shadows } = spec;
+        let LightSpec::Spot { colour, range, brightness, inner_deg, outer_deg, shadows, near_ramp } =
+            spec;
+        let mut light = vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows);
+        // The flag the lighting shader knows a light with a near ramp by (`nvf_flashlight_near`).
+        light.affects_lightmapped_mesh_diffuse = !near_ramp;
         let e = commands.spawn((
             Name::new(format!("VehicleLight({vehicle_id:#x},{slot:?})")),
             VehicleLightEntity { vehicle_id, slot },
             tf,
             crate::place_layers::SlotAware,
-            vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows),
+            light,
         ));
         let parent = e.id();
         state.spawned_lights.insert(key, (parent, spec));
@@ -1218,6 +1232,26 @@ mod tests {
         assert_eq!(sun_up(None), 0.0);
         // Aimed backwards and down.
         const { assert!(REAR_PITCH_RAD < 0.0) };
+    }
+
+    #[test]
+    fn high_beam_reaches_further_than_low_and_only_headlamps_take_the_near_ramp() {
+        for bike in [false, true] {
+            let spot = |mode| {
+                let (LightSpec::Spot { range, brightness, inner_deg, outer_deg, near_ramp, .. }, _) =
+                    headlight_spec(mode, bike).unwrap();
+                assert!(near_ramp && inner_deg < outer_deg);
+                (range, brightness, outer_deg)
+            };
+            let (low, high) = (spot(HeadlightMode::Low), spot(HeadlightMode::High));
+            assert!(high.0 > low.0 && high.1 > low.1, "{low:?} {high:?}");
+        }
+        for spec in [
+            tail_spec(vehicle_light_mask::BRAKE),
+            reverse_spec(vehicle_light_mask::REVERSE),
+        ] {
+            assert!(matches!(spec, Some(LightSpec::Spot { near_ramp: false, .. })), "{spec:?}");
+        }
     }
 
     #[test]
