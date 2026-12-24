@@ -5,10 +5,19 @@ fn id(form: Option<FormId>) -> Option<u32> {
 }
 
 impl Host {
+    /// The mods' part of a frame. A stage without time is a load's or a menu page's
+    /// (`Game::run_code_mod_stage`) and runs while the game stands still ([`Host::set_held`]);
+    /// one with time does not, and leaves the game's events queued.
     pub fn gameplay_stage(&mut self, game: &mut Game<'_>, dt: Option<f32>) {
-        if !self.call_stack.is_empty() {
+        if !self.call_stack.is_empty() || (self.held && dt.is_some()) {
             return;
         }
+        let held = std::mem::take(&mut self.held);
+        self.play_stage(game, dt);
+        self.held = held;
+    }
+
+    fn play_stage(&mut self, game: &mut Game<'_>, dt: Option<f32>) {
         self.purge_faulted_boxes(Some(game));
         self.begin_frame(super::super::GameTime {
             frame: game.frame,
@@ -21,6 +30,7 @@ impl Host {
             };
             self.deliver_event(game, event);
         }
+        self.deliver_held_events(game);
         let mut remaining = game_api::MAX_QUEUED_GAMEPLAY_EVENTS;
         self.drain_events(game, &mut remaining);
         self.drain_phase2b_events(Some(game));

@@ -18,6 +18,9 @@ pub const DEFAULT_VISUAL_BUDGET_MS: f64 = 2.0;
 pub struct Settings {
     pub enabled: bool,
     pub visual_budget_ms: f64,
+    /// The most fuel a mod may ask for in its `[limits]`:
+    /// `MaxInitFuel`, `MaxCallFuel`, `MaxFrameFuel` (positive integers).
+    pub fuel_caps: crate::FuelBudget,
     pub mods: BTreeMap<String, bool>,
 }
 
@@ -26,6 +29,7 @@ impl Default for Settings {
         Self {
             enabled: true,
             visual_budget_ms: DEFAULT_VISUAL_BUDGET_MS,
+            fuel_caps: crate::FuelBudget::DEFAULT_CAPS,
             mods: BTreeMap::new(),
         }
     }
@@ -53,6 +57,17 @@ impl Settings {
                 if let Ok(ms) = value.parse::<f64>() {
                     if ms.is_finite() && ms >= 0.0 {
                         settings.visual_budget_ms = ms;
+                    }
+                }
+            } else if let Some(cap) = match key {
+                "MaxInitFuel" => Some(&mut settings.fuel_caps.init),
+                "MaxCallFuel" => Some(&mut settings.fuel_caps.call),
+                "MaxFrameFuel" => Some(&mut settings.fuel_caps.frame),
+                _ => None,
+            } {
+                if let Ok(fuel) = value.replace('_', "").parse::<u64>() {
+                    if fuel > 0 {
+                        *cap = fuel;
                     }
                 }
             } else if validate_id(key).is_ok() && matches!(value, "0" | "1") {
@@ -85,6 +100,16 @@ impl Settings {
             u8::from(self.enabled),
             self.visual_budget_ms,
         ));
+        let defaults = crate::FuelBudget::DEFAULT_CAPS;
+        for (key, cap, default) in [
+            ("MaxInitFuel", self.fuel_caps.init, defaults.init),
+            ("MaxCallFuel", self.fuel_caps.call, defaults.call),
+            ("MaxFrameFuel", self.fuel_caps.frame, defaults.frame),
+        ] {
+            if cap != default {
+                text.push_str(&format!("{key}={cap}\n"));
+            }
+        }
         for (id, enabled) in &self.mods {
             validate_id(id)?;
             text.push_str(&format!("{id}={}\n", u8::from(*enabled)));

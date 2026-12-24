@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
-//!
-//! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! Shared Luau host. Install API extensions according to the manifest version.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -13,6 +9,11 @@ mod api_v03;
 mod api_v031;
 mod api_v04;
 mod payload;
+
+fn lua_integer_to_i32(value: mlua::Integer) -> Result<i32, std::num::TryFromIntError> {
+    // Widen exactly first so the checked conversion works for either Lua integer width.
+    i32::try_from(i128::from(value))
+}
 
 #[allow(
     clippy::too_many_arguments,
@@ -70,6 +71,9 @@ mod bindings {
             "nvforever:api/quests-world@0.2.0": nvforever_codemod::v02::quests_world,
             "nvforever:api/rpg-economy@0.2.0": nvforever_codemod::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": nvforever_codemod::v02::status_effects,
+            "nvforever:api/objects@0.2.0": nvforever_codemod::v02::objects,
+            "nvforever:api/rig-collision@0.2.0": nvforever_codemod::v02::rig_collision,
+            "nvforever:api/attachments@0.2.0": nvforever_codemod::v02::attachments,
             "nvforever:api/vehicles@0.2.0": nvforever_codemod::v02::vehicles,
             "nvforever:api/coop-net@0.3.0": nvforever_codemod::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": nvforever_codemod::v03::world_builder,
@@ -92,6 +96,17 @@ mod bindings {
             "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
             "nvforever:api/actor-query@0.3.1": nvforever_codemod::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
+            "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
+            "nvforever:api/balance-game@0.4.0": nvforever_codemod::v04::balance_game,
+            "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
+            "nvforever:api/item-looks@0.4.0": nvforever_codemod::v04::item_looks,
+            "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
+            "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
+            "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,
+            "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
+            "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
+            "nvforever:api/rig-joints@0.4.0": nvforever_codemod::v04::rig_joints,
+            "nvforever:api/surface@0.4.0": nvforever_codemod::v04::surface,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
             "nvforever:api/motion-types@0.4.0": nvforever_codemod::v04::motion_types,
             "nvforever:api/pose-control@0.4.0": nvforever_codemod::v04::pose_control,
@@ -188,11 +203,14 @@ impl ScriptHost {
         }
         if is_v04() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
+            api_v031::install_spatial_v04(&lua).map_err(|e| e.to_string())?;
+            api_v02::surface::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the
         // sandboxed global environment.
         lua.sandbox(true).map_err(|e| e.to_string())?;
+        install_budget_interrupt(&lua);
 
         let mut chunks = Vec::with_capacity(files.len());
         for (name, bytes) in files {
@@ -229,12 +247,34 @@ impl ScriptHost {
             LuaValue::Nil => LuaValue::Nil,
             LuaValue::Function(function) => {
                 let args = args(&self.lua).map_err(|e| e.to_string())?;
-                function.call::<LuaValue>(args).map_err(|e| e.to_string())?
+                function.call::<LuaValue>(args).map_err(|e| format!("{name}: {e}"))?
             }
             _ => return Err(format!("{name} must be a function")),
         };
         result(&self.lua, value).map_err(|e| e.to_string())
     }
+}
+
+/// VM interrupts between two `mod-scope.budget-left` checks: a host call each
+/// time is too dear, and 64 interrupts (calls and loop turns) use far less fuel
+/// than the host's reserve past the budget (`fuel_reserve`, at least 1M).
+const BUDGET_CHECK_INTERRUPTS: u32 = 64;
+
+/// Stop the running Luau call with an error once the host's fuel budget for it is
+/// spent. The error unwinds like any script error (logged with the callback's
+/// name) and the mod keeps running; without it Wasmtime would trap and stop the
+/// mod. A `pcall` that catches it is stopped again at the next check.
+fn install_budget_interrupt(lua: &Lua) {
+    let ticks = std::sync::atomic::AtomicU32::new(0);
+    lua.set_interrupt(move |_| {
+        let n = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n.is_multiple_of(BUDGET_CHECK_INTERRUPTS)
+            && nvforever_codemod::v02::mod_scope::budget_left() == 0
+        {
+            return Err(mlua::Error::RuntimeError("fuel budget for this call is spent".into()));
+        }
+        Ok(mlua::VmState::Continue)
+    });
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
@@ -264,6 +304,53 @@ impl Guest for GuestHost {
         log_error(with_host(|host| {
             host.callback("on_event", |lua| payload::event(lua, event), |_, _| Ok(()))
         }));
+    }
+
+    fn on_door_travel(e: nvforever_codemod::v02::objects::DoorEvent) -> bool {
+        let name = if e.phase == "request" { "on_door_travel_request" } else { "on_door_travel" };
+        match with_host(|host| host.callback(name,|lua| api_v02::door_args(lua,e),|_,v| {
+            if let LuaValue::Table(t) = v { return Ok(t.get::<Option<bool>>("allow")? != Some(false)); }
+            Ok(true)
+        })) {
+            Ok(allow) => allow,
+            Err(e) => { log_error(Err(e)); true }
+        }
+    }
+
+    fn on_vehicle_hit(hit: nvforever_codemod::v02::VehicleHitInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::vehicle_hit_args(lua, hit),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_explosion(blast: nvforever_codemod::v02::ExplosionInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::explosion_args(lua, blast),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_vehicle_actor_hit(hit: nvforever_codemod::v02::VehicleActorHitInfo) {
+        if is_v02_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v02",
+                    |lua| api_v02::vehicle_actor_hit_args(lua, hit),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {
@@ -551,7 +638,7 @@ impl Guest for GuestHost {
                 Ok(mlua::VmState::Continue)
             });
             let call_res: mlua::Result<MultiValue> = func.call(());
-            host.lua.remove_interrupt();
+            install_budget_interrupt(&host.lua);
             let values = call_res.map_err(|e| e.to_string())?;
             if values.is_empty() {
                 return Ok("nil".into());

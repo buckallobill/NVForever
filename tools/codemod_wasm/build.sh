@@ -55,7 +55,9 @@ cargo metadata --manifest-path examples/codemods/cape/Cargo.toml --locked --form
 python3 tools/codemod_wasm/license_inputs.py "$out"/*-metadata.json --output "$out"
 
 export CARGO_TARGET_DIR="$RUNNER_TEMP/codemod-wasm-luau"
-export LUAU_CXXFLAGS="-fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefix"
+# Luau tells whole numbers that fit an int by casting there and back. Without the last flag the
+# cast may be assumed to fit, and table lookups miss every whole number outside an int's range.
+export LUAU_CXXFLAGS="-fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -fno-strict-float-cast-overflow $prefix"
 export CFLAGS_wasm32_wasip2="-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefix"
 export CXXFLAGS_wasm32_wasip2="$LUAU_CXXFLAGS"
 export RUSTFLAGS="$base_flags -L native=$WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip2/eh -L native=$WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip2 -l static=c++abi -l static=unwind"

@@ -569,16 +569,16 @@ fn script_files_are_held_to_the_games_sizes_and_encoding() {
         )
     };
     let script = |i: usize, size: usize| (format!("s{i}.lua"), vec![b' '; size]);
-    let full: Vec<_> = (0..4).map(|i| script(i, 128 * 1024)).collect();
+    let full: Vec<_> = (0..8).map(|i| script(i, 128 * 1024)).collect();
     install(&full).unwrap();
 
     let error = install(&[script(0, 128 * 1024 + 1)]).unwrap_err();
     assert!(error.contains("s0.lua exceeds 131072 bytes"), "{error}");
 
     let mut over = full.clone();
-    over.push(script(4, 1));
+    over.push(script(8, 1));
     let error = install(&over).unwrap_err();
-    assert!(error.contains("together exceed 524288 bytes"), "{error}");
+    assert!(error.contains("together exceed 1048576 bytes"), "{error}");
 
     let error = install(&[("bad.lua".to_string(), vec![0xff, 0xfe])]).unwrap_err();
     assert!(error.contains("bad.lua is not valid UTF-8"), "{error}");

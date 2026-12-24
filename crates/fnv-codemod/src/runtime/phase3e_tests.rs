@@ -286,6 +286,149 @@ end
 }
 
 #[test]
+fn inherited_anim_ik_has_no_joint_calls_before_v04() {
+    for api in ["0.3", "0.3.1"] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p5_package(
+            tmp.path(), "chains", api, r#""anim.rig""#, GuestKind::Luau,
+            Some(r#"
+function on_init()
+    assert(type(anim_ik.spawn_skinned_rig) == "function")
+    assert(anim_ik.set_rig_drawing == nil)
+    assert(anim_ik.tie_rig_joint == nil)
+    assert(anim_ik.untie_rig_joint == nil)
+end
+"#),
+        );
+        run_pkg(tmp.path(), pkg);
+    }
+}
+
+#[test]
+fn component_importing_rig_joints_is_refused_before_v04() {
+    // A component whose only import is the 0.4 rig-joints interface.
+    let wasm = wat::parse_str(
+        r#"(component (import "nvforever:api/rig-joints@0.4.0" (instance)))"#,
+    )
+    .unwrap();
+    let manifest = |api: &str| {
+        Manifest::parse(&format!(
+            r#"
+id = "chains-wasm"
+name = "Chains Wasm"
+version = "0.1.0"
+api = "{api}"
+component = "mod.wasm"
+authors = ["Test"]
+license = "MIT"
+description = "imports rig-joints"
+permissions = ["anim.rig"]
+function-prefix = "Chains_"
+"#
+        ))
+        .unwrap()
+    };
+    for api in ["0.3", "0.3.1"] {
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        let err = host
+            .load(&manifest(api), &wasm)
+            .err()
+            .unwrap_or_else(|| panic!("api {api} must refuse a rig-joints import"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("rig-joints@0.4") && msg.contains("requires api = \"0.4\""),
+            "api {api}: unexpected refusal: {msg}"
+        );
+        assert!(msg.contains(&format!("manifest declares api = \"{api}\"")), "{msg}");
+    }
+    // Control: at api 0.4 the import is not refused for its api (any other load
+    // failure of this bare component, e.g. missing exports, is unrelated).
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    if let Some(err) = host.load(&manifest("0.4"), &wasm).err() {
+        let msg = format!("{err:#}");
+        assert!(!msg.contains("requires api"), "api 0.4 wrongly refused: {msg}");
+    }
+}
+
+#[test]
+fn a_rigs_drawing_and_ties_reach_the_engine_as_asked() {
+    use crate::phase3e::{JointTie, RigDrawing};
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "ties", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    assert(anim_ik.set_rig_drawing(r, "between"))
+    assert(not pcall(function() return anim_ik.set_rig_drawing(r, "behind") end))
+    assert(anim_ik.tie_rig_joint(r, "Pin", {actor=0x14, bone="Bip01 R Hand"}))
+    assert(anim_ik.tie_rig_joint(r, "Pin", {
+        actor=0x14, bone="Bip01 R Hand", first_person=true, pos={x=1,y=2,z=3},
+        rot={x=0,y=0,z=0,w=2}, follow={"Mid","Tip"}, weight=0.5,
+    }))
+    -- Named twice, itself, too heavy, no bone: each refused.
+    local function refused(t) local ok, err = anim_ik.tie_rig_joint(r, "Pin", t) assert(ok == nil and err ~= nil) end
+    refused({actor=0x14, bone="Hand", follow={"Tip","tip"}})
+    refused({actor=0x14, bone="Hand", follow={"Pin"}})
+    refused({actor=0x14, bone="Hand", weight=1.5})
+    refused({actor=0x14, bone=""})
+    local many = {}
+    for i = 1, 65 do many[i] = "R" .. i end
+    refused({actor=0x14, bone="Hand", follow=many})
+    assert(anim_ik.untie_rig_joint(r, "Pin"))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let Some(Phase3eCommand::SpawnSkinnedRig { token, .. }) = commands.first() else { panic!("{commands:?}") };
+    let (token, joint) = (*token, "Pin".to_string());
+    let plain = JointTie {
+        actor: 0x14, bone: "Bip01 R Hand".into(), first_person: None, pos: [0.0; 3], rot: None, follow: Vec::new(), weight: 1.0,
+    };
+    let full = JointTie {
+        first_person: Some(true), pos: [1.0, 2.0, 3.0], rot: Some([0.0, 0.0, 0.0, 1.0]),
+        follow: vec!["Mid".into(), "Tip".into()], weight: 0.5, ..plain.clone()
+    };
+    assert_eq!(commands[1..], [
+        Phase3eCommand::SetRigDrawing { token, drawing: RigDrawing::Between },
+        Phase3eCommand::TieRigJoint { token, joint: joint.clone(), tie: Some(plain) },
+        Phase3eCommand::TieRigJoint { token, joint: joint.clone(), tie: Some(full) },
+        Phase3eCommand::TieRigJoint { token, joint, tie: None },
+    ]);
+}
+
+#[test]
+fn a_rig_is_struck_as_the_material_its_mod_names() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "struck", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    assert(anim_ik.set_rig_hit_material(r, "organic"))
+    local ok, err = anim_ik.set_rig_hit_material(r, "leather")
+    assert(ok == nil and err.message:find("leather") and err.message:find("cloth"))
+    assert(anim_ik.set_rig_hit_material(r))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let Some(Phase3eCommand::SpawnSkinnedRig { token, .. }) = commands.first() else { panic!("{commands:?}") };
+    let token = *token;
+    assert_eq!(commands[1..], [
+        Phase3eCommand::SetRigHitMaterial { token, material: Some("organic") },
+        Phase3eCommand::SetRigHitMaterial { token, material: None },
+    ]);
+}
+
+#[test]
+fn the_held_rope_example_loads() {
+    let tmp = tempdir().unwrap();
+    let source = include_str!("../../../../examples/codemods/held-rope/main.luau");
+    let pkg = write_p5_package(tmp.path(), "held-rope", "0.4", r#""events", "input.bind", "anim.rig""#, GuestKind::Luau, Some(source));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert!(rec.commands().is_empty(), "nothing is spawned before the key is pressed");
+}
+
+#[test]
 fn v01_and_v02_mods_cannot_access_anim_ik_in_luau() {
     let tmp = tempdir().unwrap();
     for api in ["0.1", "0.2"] {

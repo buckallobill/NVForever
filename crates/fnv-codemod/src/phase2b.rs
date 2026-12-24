@@ -119,6 +119,7 @@ pub enum BodyVisibility {
     Inherit,
     HideThirdPerson,
     HideAll,
+    HideHead,
 }
 
 /// A controller axis read by `pad-input.pad-axis` (API 0.3, #8003).
@@ -243,6 +244,9 @@ pub enum EventKindV02 {
     VehicleImpact = 1 << 17,
     VehicleAiArrived = 1 << 18,
     VehicleJointBroken = 1 << 19,
+    VehicleHit = 1 << 20,
+    VehicleActorHit = 1 << 21,
+    Explosion = 1 << 22,
 }
 
 impl EventKindV02 {
@@ -321,6 +325,16 @@ pub enum EventV02 {
         mods: u32,
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
+    },
+    VehicleHit {
+        vehicle: u64,
+        point: [f32; 3],
+        normal: [f32; 3],
+        damage: f32,
+        weapon: u32,
+        projectile: u32,
+        shooter: u32,
+        hitscan: bool,
     },
     ProjectileHit {
         shooter: u32,
@@ -430,6 +444,25 @@ pub enum EventV02 {
         effect_key: String,
         reason: EffectEndReason,
     },
+    VehicleActorHit {
+        owner_mod_id: Option<String>,
+        vehicle: u64,
+        actor: u32,
+        point: [f32; 3],
+        speed: f32,
+        energy: f32,
+        damage: f32,
+        outcome: String,
+    },
+    Explosion {
+        point: [f32; 3],
+        radius: f32,
+        damage: f32,
+        force: f32,
+        weapon: u32,
+        explosion: u32,
+        shooter: u32,
+    },
     VehicleImpact {
         /// Owning mod ID for the vehicle handle.
         owner_mod_id: Option<String>,
@@ -457,6 +490,7 @@ impl EventV02 {
     pub const fn kind(&self) -> EventKindV02 {
         match self {
             Self::WeaponFire { .. } => EventKindV02::WeaponFire,
+            Self::VehicleHit { .. } => EventKindV02::VehicleHit,
             Self::ProjectileHit { .. } => EventKindV02::ProjectileHit,
             Self::Jump { .. } => EventKindV02::Jump,
             Self::Reload { .. } => EventKindV02::Reload,
@@ -473,6 +507,8 @@ impl EventV02 {
             Self::TerminalChoice { .. } => EventKindV02::TerminalChoice,
             Self::EffectTick { .. } => EventKindV02::EffectTick,
             Self::EffectEnd { .. } => EventKindV02::EffectEnd,
+            Self::VehicleActorHit { .. } => EventKindV02::VehicleActorHit,
+            Self::Explosion { .. } => EventKindV02::Explosion,
             Self::VehicleImpact { .. } => EventKindV02::VehicleImpact,
             Self::VehicleAiArrived { .. } => EventKindV02::VehicleAiArrived,
             Self::VehicleJointBroken { .. } => EventKindV02::VehicleJointBroken,
@@ -613,6 +649,13 @@ pub enum Phase2bCommand {
         spec: LayerMeta,
         patch: Box<CameraLayerPatch>,
     },
+    SetAttachedCameraLayer {
+        owner: OwnerScope,
+        load_ordinal: u32,
+        spec: LayerMeta,
+        attach: Box<CameraAttach>,
+        visibility: BodyVisibility,
+    },
     ClearCameraLayer {
         owner: OwnerScope,
         name: LayerName,
@@ -725,6 +768,18 @@ pub trait Phase2bHost: Send + Sync {
         PadSnapshot::default()
     }
 
+    /// The attached camera's free look, degrees right and up of the attachment's own
+    /// direction; `None` while no camera is attached.
+    fn attached_camera_look(&self) -> Option<[f32; 2]> {
+        None
+    }
+
+    /// Whether the engine's own crosshair shows, as last drawn; a mod's `crosshair` hold
+    /// does not count.
+    fn crosshair_visible(&self) -> bool {
+        false
+    }
+
     fn actors_in_radius(
         &self,
         _pos: [f32; 3],
@@ -732,6 +787,10 @@ pub trait Phase2bHost: Send + Sync {
         _max_count: u32,
     ) -> Result<Vec<u32>, String> {
         Ok(Vec::new())
+    }
+
+    fn find_refs(&self, _bases: &[u32], _center: [f32; 3], _radius: f32, _max: u32) -> Vec<(u32, u32, [f32; 3])> {
+        Vec::new()
     }
 
     fn refs_in_radius(
@@ -753,6 +812,11 @@ pub trait Phase2bHost: Send + Sync {
     }
 
     fn sample_terrain_height(&self, _x: f32, _y: f32) -> Option<f32> {
+        None
+    }
+
+    /// The surface of the water a point is in or over.
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
         None
     }
 
@@ -822,6 +886,7 @@ struct RecordingState {
     refs_in_radius: Vec<u32>,
     navmesh_path: Vec<[f32; 3]>,
     terrain_height: Option<f32>,
+    water_surface: Option<f32>,
     biome: Option<String>,
     ray_hit: Option<RayHit>,
     actions: Vec<Phase2bAction>,
@@ -892,6 +957,13 @@ impl RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height = h;
+    }
+
+    pub fn set_water_surface(&self, h: Option<f32>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface = h;
     }
 
     pub fn set_biome(&self, biome: Option<String>) {
@@ -1090,6 +1162,13 @@ impl Phase2bHost for RecordingPhase2bHost {
             .terrain_height
     }
 
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         self.state
             .lock()
@@ -1248,6 +1327,80 @@ pub fn validate_control_name(name: &str) -> Result<(), String> {
     {
         return Err("control-name contains invalid characters".into());
     }
+    Ok(())
+}
+
+/// What an attached camera layer rides. Handle tokens were checked against the caller.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CameraAnchor {
+    Rig(u64, Option<String>),
+    Vehicle(u64, Option<String>),
+    Reference(u32),
+    /// The vehicle the local player sits in.
+    Seated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraLook {
+    #[default]
+    Fixed,
+    Free,
+    Player,
+}
+
+/// `set_attached_camera_layer`: offsets are right, forward and up in the anchor's space
+/// (game units), angles in degrees, times in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraAttach {
+    pub anchor: CameraAnchor,
+    pub offset: [f32; 3],
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub look_at: Option<[f32; 3]>,
+    pub look: CameraLook,
+    pub yaw_limit_deg: f32,
+    pub pitch_up_deg: f32,
+    pub pitch_down_deg: f32,
+    pub recenter_after: f32,
+    pub recenter_rate: f32,
+    pub smoothing: f32,
+    pub height_smoothing: Option<f32>,
+    pub height_lag_max: f32,
+    pub tilt: f32,
+    pub collide: bool,
+    pub rests_under_pipboy: bool,
+    pub lock_player_movement: bool,
+}
+
+/// The most an attached camera may trail its anchor, seconds.
+pub const MAX_CAMERA_SMOOTHING: f32 = 5.0;
+
+pub fn validate_camera_attach(attach: &CameraAttach) -> Result<(), String> {
+    if let CameraAnchor::Rig(_, Some(name)) | CameraAnchor::Vehicle(_, Some(name)) = &attach.anchor {
+        if name.is_empty() || name.len() > MAX_BONE_NAME_BYTES {
+            return Err("invalid bone or part name".into());
+        }
+    }
+    if attach.anchor == CameraAnchor::Reference(0) {
+        return Err("invalid anchor reference".into());
+    }
+    validate_vec3_max_mag(attach.offset, MAX_CAMERA_OFFSET_MAG, "offset")?;
+    if let Some(v) = attach.look_at {
+        validate_vec3_max_mag(v, MAX_CAMERA_OFFSET_MAG, "look-at")?;
+    }
+    validate_range(attach.yaw_deg, -360.0, 360.0, "yaw-deg")?;
+    validate_range(attach.pitch_deg, -90.0, 90.0, "pitch-deg")?;
+    validate_range(attach.yaw_limit_deg, 0.0, 180.0, "yaw-limit-deg")?;
+    validate_range(attach.pitch_up_deg, 0.0, 90.0, "pitch-up-deg")?;
+    validate_range(attach.pitch_down_deg, 0.0, 90.0, "pitch-down-deg")?;
+    validate_range(attach.recenter_after, 0.0, 60.0, "recenter-after")?;
+    validate_range(attach.recenter_rate, 0.0, 100.0, "recenter-rate")?;
+    validate_range(attach.smoothing, 0.0, MAX_CAMERA_SMOOTHING, "smoothing")?;
+    if let Some(v) = attach.height_smoothing {
+        validate_range(v, 0.0, MAX_CAMERA_SMOOTHING, "height-smoothing")?;
+    }
+    validate_range(attach.height_lag_max, 0.0, MAX_CAMERA_OFFSET_MAG, "height-lag-max")?;
+    validate_range(attach.tilt, 0.0, 1.0, "tilt")?;
     Ok(())
 }
 

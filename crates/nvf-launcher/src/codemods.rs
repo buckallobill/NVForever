@@ -49,6 +49,8 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("content.define", "Adds items, characters and places"),
     ("ai.control", "Directs characters and companions"),
     ("dialogue.write", "Adds dialogue"),
+    ("world.collide", "Adds collision to mod-owned rigs"),
+    ("actors.attach", "Attaches actors to moving objects"),
     ("vehicles.control", "Adds vehicles"),
     ("net.sync", "Syncs code-mod messages and state in co-op"),
     ("world.build", "Builds interiors, doors and terrain"),
@@ -554,7 +556,7 @@ impl Release {
         }
         if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
             && self.info.permissions.union(&self.info.script_permissions).any(|p| {
-                matches!(p.as_str(), "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets")
+                matches!(p.as_str(), "anim.pose" | "physics.rig" | "debug.draw" | "anim.assets")
             })
         {
             return Some("Motion-tier permissions require a compiled Wasm component.".into());
@@ -681,7 +683,7 @@ const RELEASE_FIELDS: &[&str] = &[
     "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 ];
 const REQUIREMENT_FIELDS: &[&str] = &["id", "version"];
-const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];
+const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers", "init-fuel", "call-fuel", "frame-fuel"];
 
 /// Shown for an entry this build can't read; it doesn't promise that updating helps.
 const UNREADABLE: &str = "This entry uses something this NVForever doesn't understand.";

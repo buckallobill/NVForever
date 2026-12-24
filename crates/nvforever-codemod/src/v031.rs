@@ -56,6 +56,9 @@ pub mod bindings {
             "nvforever:api/quests-world@0.2.0": crate::v02::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::v02::status_effects,
+            "nvforever:api/objects@0.2.0": crate::v02::objects,
+            "nvforever:api/attachments@0.2.0": crate::v02::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::v02::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::v02::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::v03::world_builder,
@@ -103,7 +106,12 @@ pub trait CodeModV031 {
 
     fn on_event(_event: Event) {}
 
+    fn on_vehicle_actor_hit(_hit: crate::v02::VehicleActorHitInfo) {}
     fn on_event_v02(_event: EventV02) {}
+    fn on_door_travel(_e: crate::v02::objects::DoorEvent) -> bool { true }
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
+    /// Every explosion, once, on the host, after `events_v02::subscribe_explosion(true)`.
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -178,6 +186,19 @@ macro_rules! export_codemod_v031 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v031::CodeModV031>::on_event(event);
             }
+            fn on_door_travel(e: $crate::v02::objects::DoorEvent) -> bool {
+                <$guest as $crate::v031::CodeModV031>::on_door_travel(e)
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v031::CodeModV031>::on_vehicle_hit(hit);
+            }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v031::CodeModV031>::on_explosion(blast);
+            }
+            fn on_vehicle_actor_hit(hit: $crate::v02::VehicleActorHitInfo) {
+                <$guest as $crate::v031::CodeModV031>::on_vehicle_actor_hit(hit);
+            }
+
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v031::CodeModV031>::on_event_v02(event);
             }

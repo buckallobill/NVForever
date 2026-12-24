@@ -9,6 +9,7 @@
 use super::ownership::ScopeError;
 use super::{gameplay, types, Data, ErrorCode};
 use crate::owned_handles::{HandleError, HandleKind, HandleToken, OwnedResource};
+use crate::phase3e;
 use crate::phase4a::{
     self, ActionFlags, ActorFrameIn, ActorPost, BonePose, ClaimBones, ClaimSpec, FrameFlags,
     GroundSample, Intent, MotionOut, Phase4aCommand, RootMotionMode, RootTransform,
@@ -19,10 +20,13 @@ use crate::phase4c_bridge::{self, Phase4cBridgeHost};
 use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
 use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
+mod surfaces;
+
 mod wit_v04 {
     wasmtime::component::bindgen!({
         path: "../../schemas/codemod/wit-v04",
         world: "code-mod-host-v04",
+        imports: { "nvforever:api/container-rules": async },
         exports: { default: async },
         with: {
             "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
@@ -63,6 +67,9 @@ mod wit_v04 {
             "nvforever:api/quests-world@0.2.0": crate::runtime::v02::nvforever::api0_2_0::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::status_effects,
+            "nvforever:api/objects@0.2.0": crate::runtime::v02::nvforever::api0_2_0::objects,
+            "nvforever:api/attachments@0.2.0": crate::runtime::v02::nvforever::api0_2_0::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::runtime::v02::nvforever::api0_2_0::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::runtime::v02::nvforever::api0_2_0::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::runtime::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::runtime::v03::world_builder,
@@ -94,6 +101,8 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
+    dust, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
+    crosshair, water, container_rules,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -237,6 +246,20 @@ impl Data {
         Ok(token.get())
     }
 
+    /// The token of a movement claim this mod holds.
+    fn movement_token(&mut self, raw: u64) -> Result<HandleToken, types::Error> {
+        self.v04_claim_stage("movement-control", "anim.movement")?;
+        let token = HandleToken::new(raw).ok_or_else(|| invalid_arg("claim token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .handles()
+            .get(&owner, token, HandleKind::MovementClaim)
+            .map_err(handle_error)?;
+        Ok(token)
+    }
+
     fn release(
         &mut self,
         interface: &str,
@@ -272,6 +295,17 @@ impl motion_types::Host for Data {
             .and_then(|host| host.motion_load(&self.id))
             .filter(|load| load.is_finite())
             .map_or(0.0, |load| load.max(0.0))
+    }
+
+    fn draw_clock(&mut self) -> f64 {
+        if !self.motion {
+            return 0.0;
+        }
+        self.phase4a_host()
+            .ok()
+            .and_then(|host| host.draw_clock())
+            .filter(|clock| clock.is_finite())
+            .map_or(0.0, |clock| clock.max(0.0))
     }
 }
 
@@ -311,6 +345,17 @@ impl pose_control::Host for Data {
             HandleKind::PoseClaim,
             |token| Phase4aCommand::ReleasePose { token },
         )
+    }
+
+    fn draw_as_written(&mut self, claim: pose_control::PoseClaim, on: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("pose-control", "anim.pose")?;
+        let token = HandleToken::new(claim.token).ok_or_else(|| invalid_arg("claim token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::PoseClaim).map_err(handle_error)?;
+        state.record_phase4a_command(&owner, Phase4aCommand::DrawAsWritten { token, on });
+        Ok(())
     }
 
     fn claimed_actors(&mut self) -> Vec<u32> {
@@ -353,6 +398,43 @@ impl movement_control::Host for Data {
             |token| Phase4aCommand::ClaimMovement { token, actor, mode },
         )?;
         Ok(movement_control::MovementClaim { token })
+    }
+
+    fn walk_to(
+        &mut self,
+        claim: movement_control::MovementClaim,
+        x: f32,
+        y: f32,
+        heading: Option<f32>,
+    ) -> Result<(), types::Error> {
+        if !(x.is_finite() && y.is_finite() && heading.is_none_or(f32::is_finite)) {
+            return Err(invalid_arg("x, y and heading must be finite"));
+        }
+        let token = self.movement_token(claim.token)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase4a_command(&owner, Phase4aCommand::WalkTo { token, x, y, heading });
+        Ok(())
+    }
+
+    fn get_walk_state(
+        &mut self,
+        claim: movement_control::MovementClaim,
+    ) -> Result<movement_control::WalkState, types::Error> {
+        let token = self.movement_token(claim.token)?;
+        Ok(match self.phase4a_host()?.walk_state(&self.scope.owner, token) {
+            phase4a::WalkState::Idle => movement_control::WalkState::Idle,
+            phase4a::WalkState::Walking => movement_control::WalkState::Walking,
+            phase4a::WalkState::Arrived => movement_control::WalkState::Arrived,
+            phase4a::WalkState::Blocked => movement_control::WalkState::Blocked,
+            phase4a::WalkState::LetGo => movement_control::WalkState::LetGo,
+        })
+    }
+
+    fn stop_walk(&mut self, claim: movement_control::MovementClaim) -> Result<(), types::Error> {
+        let token = self.movement_token(claim.token)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase4a_command(&owner, Phase4aCommand::StopWalk { token });
+        Ok(())
     }
 
     fn release_movement(
@@ -532,10 +614,22 @@ impl Data {
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
-        let Some(buffer) = self.keys.as_mut() else {
+        if self.keys.is_none() {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
+        }
+        // What the engine would not do is said here, while the mod can act on it.
+        let refusal = self.phase4a_host().ok().and_then(|h| h.rig_refusal(command.actor()));
+        if let Some(why) = refusal {
+            let code = match why {
+                phase4a::RigRefusal::NotBuilt => ErrorCode::NotFound,
+                _ => ErrorCode::Denied,
+            };
+            return Err(gameplay::error(code, why.to_string()));
+        }
+        let Some(buffer) = self.keys.as_mut() else {
+            return Err(wrong_stage("the motion call is over"));
         };
         buffer
             .push_rig(command)
@@ -997,6 +1091,7 @@ fn from_wit_body_visibility(
         W::Inherit => crate::phase2b::BodyVisibility::Inherit,
         W::HideThirdPerson => crate::phase2b::BodyVisibility::HideThirdPerson,
         W::HideAll => crate::phase2b::BodyVisibility::HideAll,
+        W::HideHead => crate::phase2b::BodyVisibility::HideHead,
     }
 }
 
@@ -1245,7 +1340,202 @@ impl Data {
     }
 }
 
+impl balance_game::Host for Data {
+    fn balance_start(&mut self, spec: balance_game::BalanceSpec) -> Result<(), types::Error> {
+        self.v04_claim_stage("balance-game", "ui.menus")?;
+        let spec = phase4b::BalanceSpec {
+            title: spec.title,
+            ring: spec.ring,
+            ball: spec.ball,
+            push: spec.push,
+            push_gap: spec.push_gap,
+            steer: spec.steer,
+            damping: spec.damping,
+            hold_secs: spec.hold_secs,
+            out_secs: spec.out_secs,
+        };
+        phase4b::validate_balance_spec(&spec).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::Balance { owner, spec: Some(spec) })
+            .map_err(failed)
+    }
+
+    fn balance_stop(&mut self) -> Result<(), types::Error> {
+        self.v04_claim_stage("balance-game", "ui.menus")?;
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::Balance { owner, spec: None })
+            .map_err(failed)
+    }
+
+    fn balance_now(&mut self) -> Result<Option<balance_game::BalanceView>, types::Error> {
+        self.v04_api("balance-game")?;
+        let owner = self.scope.owner.clone();
+        Ok(self.phase4b_host()?.balance_view(&owner).map(|v| balance_game::BalanceView {
+            state: match v.state {
+                phase4b::BalanceOutcome::Countdown => balance_game::BalanceOutcome::Countdown,
+                phase4b::BalanceOutcome::Running => balance_game::BalanceOutcome::Running,
+                phase4b::BalanceOutcome::Won => balance_game::BalanceOutcome::Won,
+                phase4b::BalanceOutcome::Lost => balance_game::BalanceOutcome::Lost,
+            },
+            held: v.held,
+            out: v.out,
+            x: v.x,
+            y: v.y,
+        }))
+    }
+}
+
+impl coop_players::Host for Data {
+    fn player_actor(&mut self, peer: u8) -> Result<Option<u32>, types::Error> {
+        self.v04_api("coop-players")?;
+        Ok(self.phase4b_host()?.player_actor(peer))
+    }
+
+    fn friendly_fire_on(&mut self) -> Result<bool, types::Error> {
+        self.v04_api("coop-players")?;
+        Ok(self.phase4b_host()?.friendly_fire())
+    }
+}
+
+impl water::Host for Data {
+    fn surface_at(&mut self, point: types::Vec3) -> Result<Option<f32>, types::Error> {
+        self.v04_read_stage("water", "game.read")?;
+        let point = [point.x, point.y, point.z];
+        crate::phase2a::validate_vec3(point, "point").map_err(invalid_arg)?;
+        Ok(self.phase2b_host().and_then(|h| h.water_surface_at(point)))
+    }
+}
+
+impl crosshair::Host for Data {
+    fn visible(&mut self) -> Result<bool, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
+    }
+
+    fn hud_color(&mut self) -> Result<crosshair::Rgb, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        let host = self.phase2b1_host().ok_or_else(|| failed("no HUD to read"))?;
+        let [r, g, b] = host.hud_color();
+        Ok(crosshair::Rgb { r, g, b })
+    }
+}
+
+impl Data {
+    /// `form` when it is an item this mod defined and still has.
+    fn own_runtime_form(&self, form: u32, field: &str) -> Result<u32, types::Error> {
+        self.scope
+            .state()
+            .handles()
+            .owner_kind_backends(&self.scope.owner, HandleKind::RuntimeForm)
+            .iter()
+            .any(|&(_, backend)| backend == u64::from(form))
+            .then_some(form)
+            .ok_or_else(|| denied(format!("{field} {form:#010x} is not an item this mod defined")))
+    }
+}
+
+impl item_looks::Host for Data {
+    fn set_item_icon(&mut self, item: u32, icon: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("item-looks", "content.define")?;
+        if let Some(path) = &icon {
+            crate::phase2a::validate_asset_path(path, crate::phase2c::ICON_ASSET_EXTS, false, "icon").map_err(invalid_arg)?;
+        }
+        let item = self.own_runtime_form(item, "item")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetItemIcon { owner: owner.clone(), item, icon });
+        Ok(())
+    }
+
+    fn set_held_shown(&mut self, actor: u32, weapon: u32, shown: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("item-looks", "content.define")?;
+        if actor != 0x14 {
+            self.permit("game.write")?;
+        }
+        crate::phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let weapon = self.own_runtime_form(weapon, "weapon")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldShown { owner: owner.clone(), actor, weapon, shown });
+        Ok(())
+    }
+}
+
+impl container_rules::Host for Data {
+    async fn set_rules(&mut self, container: u32, rules: Option<container_rules::Rules>) -> Result<(), types::Error> {
+        self.v04_claim_stage("container-rules", "game.write")?;
+        crate::phase2b::validate_ref_id(container, "container").map_err(invalid_arg)?;
+        let rules = rules.map(|r| crate::phase2c::ContainerRules {
+            only: r.only.map(|rows| {
+                rows.into_iter().map(|row| crate::phase2c::ContainerItemRule { item: row.item, most: row.most, text: row.text }).collect()
+            }),
+            text: r.text,
+            quest_text: r.quest_text,
+            max_weight: r.max_weight,
+            weight_text: r.weight_text,
+        });
+        if let Some(rules) = &rules {
+            crate::phase2c::validate_container_rules(rules).map_err(invalid_arg)?;
+        }
+        let target = self.scope.state().spawn_target(&self.scope.owner, container);
+        let crate::phase2c::SpawnTarget::Live(container) = target else {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "the container is not in the world yet"));
+        };
+        let base = self
+            .game("game.write", move |game| {
+                let id = fnv_sim::FormId(container);
+                let world = &game.world;
+                Ok(world.peek(id).map(|r| r.base).or_else(|| world.placed.get(id).map(|r| r.base)).map(|base| base.0))
+            })
+            .await?
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, format!("no reference {container:#010x}")))?;
+        let base = self.own_runtime_form(base, "container base")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetContainerRules { owner: owner.clone(), container, base, rules });
+        Ok(())
+    }
+}
+
 impl radio_audio::Host for Data {
+    fn game_stations(&mut self) -> Result<Vec<radio_audio::GameStation>, types::Error> {
+        self.v04_api("radio-audio")?;
+        Ok(self
+            .phase4b_host()?
+            .game_stations()
+            .into_iter()
+            .map(|(form, name, receivable)| radio_audio::GameStation { form, name, receivable })
+            .collect())
+    }
+
+    fn set_source(&mut self, key: String, spec: Option<radio_audio::RadioSource>) -> Result<(), types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let spec = spec.map(|s| phase4b::RadioSource {
+            station: s.station,
+            pos: wit_vec3(s.pos),
+            range: s.range,
+            volume: s.volume,
+            listener_inside: s.listener_inside,
+            line: s.line.map(|l| phase4b::SourceLine { file: l.file, flat_file: l.flat_file, into: l.into }),
+        });
+        if let Some(spec) = &spec {
+            phase4b::validate_radio_source(&key, spec).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.phase4b_host()?
+            .execute(phase4b::Phase4bCommand::SetRadioSource { owner, key, spec })
+            .map_err(failed)
+    }
+
+    fn source_line_now(&mut self, key: String) -> Result<Option<radio_audio::SourceLine>, types::Error> {
+        self.v04_api("radio-audio")?;
+        let owner = self.scope.owner.clone();
+        Ok(self
+            .phase4b_host()?
+            .radio_source_line(&owner, &key)
+            .map(|l| radio_audio::SourceLine { file: l.file, flat_file: l.flat_file, into: l.into }))
+    }
+
     fn register_radio_station(
         &mut self,
         spec: radio_audio::RadioStationSpec,
@@ -1658,6 +1948,510 @@ impl world_destruct::Host for Data {
         let host = self.phase4b_host()?;
         host.get_destructible_hp(&self.scope.owner, token)
             .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "destructible not found"))
+    }
+}
+
+impl dust::Host for Data {
+    fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
+        self.puff(d, None)
+    }
+
+    fn emit_puff(&mut self, d: dust::DustSpec, m: dust::PuffMotion) -> Result<(), types::Error> {
+        let motion = crate::phase2a::PuffMotion {
+            growth: m.growth,
+            wind: m.wind,
+            rise: m.rise,
+            drag: m.drag,
+            swirl: m.swirl,
+            camera_fade: m.camera_fade,
+        };
+        self.puff(d, Some(motion))
+    }
+}
+
+impl Data {
+    fn puff(&mut self, d: dust::DustSpec, motion: Option<crate::phase2a::PuffMotion>) -> Result<(), types::Error> {
+        use crate::phase2a::{validate_particle_spec, ParticleEmitterSpec, Phase2aCommand, Rgb, VfxAnchor};
+        self.v04_claim_stage("dust", "vfx.draw")?;
+        if !(0.0..=512.0).contains(&d.size) || !(0.0..=15.0).contains(&d.lifetime) {
+            return Err(invalid_arg("dust size or lifetime out of range"));
+        }
+        let color = Rgb { r: d.color.r, g: d.color.g, b: d.color.b };
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World(from_vec3(d.pos)),
+            velocity: from_vec3(d.vel),
+            spread_angle: 0.15,
+            rate: 0.0,
+            lifetime: d.lifetime,
+            size_start: d.size,
+            size_end: d.size * 2.2,
+            color_start: color,
+            color_end: color,
+            alpha: d.strength,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        if let Some(motion) = &motion {
+            crate::phase2a::validate_puff_motion(motion).map_err(invalid_arg)?;
+        }
+        if d.strength > 0.0 {
+            let owner = self.scope.owner.clone();
+            self.scope.state().record_command(&owner, Phase2aCommand::EmitDust { spec, motion, facing_light: d.facing_light });
+        }
+        Ok(())
+    }
+}
+
+fn seat_motion(m: vehicle_motion::SeatMotion) -> crate::phase2d::SeatMotion {
+    use crate::phase2d::{SeatAnchor, SeatKey, SeatMotion, SeatPart};
+    use vehicle_motion::{SeatAnchor as A, SeatPart as P};
+    SeatMotion {
+        duration: m.duration,
+        keys: m.keys.into_iter().map(|k| SeatKey {
+            part: match k.part {
+                P::Hips => SeatPart::Hips, P::Head => SeatPart::Head,
+                P::LeftHand => SeatPart::LeftHand, P::RightHand => SeatPart::RightHand,
+                P::LeftFoot => SeatPart::LeftFoot, P::RightFoot => SeatPart::RightFoot,
+                P::Turn => SeatPart::Turn, P::Door => SeatPart::Door,
+            },
+            time: k.time,
+            anchor: match k.anchor {
+                A::Standing => SeatAnchor::Standing, A::Seated => SeatAnchor::Seated,
+                A::Vehicle => SeatAnchor::Vehicle, A::Door => SeatAnchor::Door,
+                A::Body => SeatAnchor::Body,
+            },
+            pos: from_vec3(k.pos),
+            lift: k.lift,
+        }).collect(),
+    }
+}
+
+impl vehicle_motion::Host for Data {
+    fn define_tracked(&mut self, spec: super::v02::vehicles::VehicleSpec) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        self.register_vehicle_spec(spec, true)
+    }
+
+    fn local_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<u8>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.local_seat(&self.scope.owner, token))
+    }
+
+    fn set_passenger_pose(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        seat: u8, offset: types::Vec3, yaw_node: String) -> Result<types::Vec3, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let offset = from_vec3(offset);
+        if yaw_node.len() > 44 || !offset.iter().all(|x| x.is_finite() && x.abs() <= 1024.) {
+            return Err(invalid_arg("invalid passenger pose"));
+        }
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let local_pos = host.passenger_pose(&owner, token, seat, offset, &yaw_node)
+            .map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPassengerPose {
+            token, seat, local_pos,
+        });
+        Ok(to_vec3(local_pos))
+    }
+
+    fn set_seat_motion(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: u8, entering: bool,
+        motion: Option<vehicle_motion::SeatMotion>) -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let (token, seats) = if HandleKind::from(handle.kind) == HandleKind::Vehicle {
+            (self.check_handle(handle, HandleKind::Vehicle)?, 8)
+        } else {
+            (self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?, 2)
+        };
+        let motion = motion.map(seat_motion);
+        if let Some(m) = &motion { m.validate().map_err(invalid_arg)?; }
+        if seat >= seats { return Err(invalid_arg("no such seat")); }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatMotion {
+            token, seat, entering, motion,
+        });
+        Ok(())
+    }
+
+    fn set_seat_exits(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: u8,
+        exits: Vec<vehicle_motion::SeatExit>) -> Result<(), types::Error>
+    {
+        use crate::phase2d::{BodyKey, SeatExit, MAX_SEAT_EXITS};
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        if exits.len() > MAX_SEAT_EXITS { return Err(invalid_arg("too many seat exits")); }
+        let exits: Vec<_> = exits.into_iter().map(|e| SeatExit {
+            pos: from_vec3(e.pos),
+            through: e.through.map(from_vec3),
+            motion: e.motion.map(seat_motion),
+            body: e.body.into_iter().map(|k| BodyKey {
+                time: k.time, front: from_vec3(k.front), up: from_vec3(k.up),
+            }).collect(),
+            door: e.door,
+        }).collect();
+        for e in &exits { e.validate().map_err(invalid_arg)?; }
+        if seat >= 8 { return Err(invalid_arg("no such seat")); }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetSeatExits {
+            token, seat, exits,
+        });
+        Ok(())
+    }
+
+    fn throw_actor(&mut self, handle: super::v02::modifier_types::OwnedHandle, actor: u32, velocity: types::Vec3,
+        spin: types::Vec3) -> Result<types::Vec3, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        if actor != 0x14 { self.v02_stage("physics-movement", "physics.write", true)?; }
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        crate::phase2b::validate_ref_id(actor, "actor").map_err(invalid_arg)?;
+        let capped = |v: types::Vec3, most: f32| {
+            let v = from_vec3(v);
+            let len = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            let k = (f64::from(most) / len.max(1e-6)).min(1.0);
+            v.iter().all(|x| x.is_finite()).then(|| v.map(|x| (f64::from(x) * k) as f32))
+        };
+        let velocity = capped(velocity, crate::phase2b::MAX_CHAR_SPEED).ok_or_else(|| invalid_arg("velocity must be finite"))?;
+        let spin = capped(spin, crate::phase2d::MAX_THROW_SPIN).ok_or_else(|| invalid_arg("spin must be finite"))?;
+        let owner = self.scope.owner.clone();
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let velocity = host.throw_way(&owner, token, actor, velocity).map_err(super::v02::p2b_host_err)?;
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::ThrowActor {
+            token, actor, velocity, spin,
+        });
+        Ok(types::Vec3 { x: velocity[0], y: velocity[1], z: velocity[2] })
+    }
+
+    fn remote_seat(&mut self, handle: super::v02::modifier_types::OwnedHandle, peer: u8)
+        -> Result<Option<u8>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.remote_seat(&self.scope.owner, token, peer))
+    }
+
+    fn hold_use(&mut self, handle: super::v02::modifier_types::OwnedHandle, hold: bool)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::HoldUse { token, hold });
+        Ok(())
+    }
+
+    fn get_use(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<vehicle_motion::UseState, types::Error>
+    {
+        use crate::phase2d::UseState;
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(match host.use_state(&self.scope.owner, token) {
+            UseState::Idle => vehicle_motion::UseState::Idle,
+            UseState::Pressed => vehicle_motion::UseState::Pressed,
+            UseState::Asked => vehicle_motion::UseState::Asked,
+            UseState::Seated => vehicle_motion::UseState::Seated,
+            UseState::Refused => vehicle_motion::UseState::Refused,
+        })
+    }
+
+    fn seat_player(&mut self, handle: super::v02::modifier_types::OwnedHandle, seat: Option<u8>)
+        -> Result<(), types::Error>
+    {
+        use super::v02::vehicles::Host as _;
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        if HandleKind::from(handle.kind) == HandleKind::Vehicle {
+            let seat = seat.ok_or_else(|| invalid_arg("name a seat of this vehicle"))?;
+            return self.mount_actor(handle, u32::from(seat), fnv_sim::FormId::PLAYER_REF.0);
+        }
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        if seat.is_some_and(|s| s > 1) {
+            return Err(invalid_arg("a ride mesh has seats 0 and 1"));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SeatPlayer { token, seat });
+        Ok(())
+    }
+
+    fn get_ride_place(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<vehicle_motion::RidePlace>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.ride_place(&self.scope.owner, token).map(|p| vehicle_motion::RidePlace {
+            pos: to_vec3(p.pos),
+            heading: p.heading,
+            seats: p.seats.into_iter().map(to_vec3).collect(),
+        }))
+    }
+
+    fn get_ride_rotation(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<Option<(f32, f32, f32, f32)>, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let host = self.scope.state().phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        Ok(host.ride_place(&self.scope.owner, token).map(|p| p.rot.into()))
+    }
+
+    fn set_ride_rise(&mut self, handle: super::v02::modifier_types::OwnedHandle, rise: Option<vehicle_motion::RideRise>)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?;
+        let rise = rise.map(|r| crate::phase2d::RideRise { wait: r.wait, time: r.time });
+        if let Some(r) = &rise {
+            r.validate().map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetRideRise { token, rise });
+        Ok(())
+    }
+
+    fn set_grips(&mut self, handle: super::v02::modifier_types::OwnedHandle, hold: Option<vehicle_motion::GripHold>)
+        -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let hold = hold.map(|h| crate::phase2d::GripHold { turn: h.turn, open: [h.open_left, h.open_right] });
+        if let Some(h) = &hold {
+            h.validate().map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetGrips { token, hold });
+        Ok(())
+    }
+
+    fn set_hit_material(&mut self, vehicle_key: String, material: Option<String>) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let material = crate::phase2d::hit_material(material.as_deref()).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetHitMaterial {
+            vehicle_key, material,
+        });
+        Ok(())
+    }
+
+    fn get_track_speeds(&mut self, handle: super::v02::modifier_types::OwnedHandle)
+        -> Result<vehicle_motion::TrackSpeeds, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        let [left, right] = host.track_speeds(&self.scope.owner, token)
+            .map_err(super::v02::p2b_host_err)?;
+        Ok(vehicle_motion::TrackSpeeds { left, right })
+    }
+
+    fn get_steering(&mut self, handle: super::v02::modifier_types::OwnedHandle) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        host.steering(&self.scope.owner, token).map_err(super::v02::p2b_host_err)
+    }
+
+    fn set_pose(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        pos: types::Vec3, rot: Option<(f32, f32, f32, f32)>, world: Option<u32>) -> Result<(), types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let pos = [pos.x, pos.y, pos.z];
+        let rot = rot.map(|(x, y, z, w)| [x, y, z, w]);
+        if !pos.iter().all(|v| v.is_finite() && v.abs() < 1.0e7)
+            || rot.is_some_and(|q| !q.iter().all(|v| v.is_finite()) || q.iter().map(|v| v * v).sum::<f32>() < 1.0e-6)
+        {
+            return Err(invalid_arg("invalid pose"));
+        }
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        if host.is_guest() { return Err(invalid_arg("only the host moves vehicles")); }
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPose { token, pos, rot, world });
+        Ok(())
+    }
+
+    fn set_pivot_target(&mut self, handle: super::v02::modifier_types::OwnedHandle,
+        node: String, spec: vehicle_motion::PivotTarget) -> Result<f32, types::Error>
+    {
+        self.v04_claim_stage("vehicle-motion", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let vehicle_motion::PivotTarget { pitch, lower, upper, rate, target } = spec;
+        if ![lower, upper, rate, target].into_iter().all(f32::is_finite)
+            || lower > upper || lower < -1000.0 || upper > 1000.0 || rate <= 0.0 || rate > 500.0
+            || node.len() > 44 || node.contains(char::is_control) || upper - lower > std::f32::consts::TAU + 0.00001
+        {
+            return Err(invalid_arg("invalid pivot limits, node or rate"));
+        }
+        crate::phase2d::validate_part_transform(&node, [0.0; 3], [0., 0., 0., 1.], [1.; 3])
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        if host.is_guest() { return Err(invalid_arg("only the host controls pivots")); }
+        let angle = host.pivot_angle(&owner, token, &node).map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetPivot {
+            token, node, pitch, lower, upper, rate, target: target.clamp(lower, upper),
+        });
+        Ok(angle)
+    }
+}
+
+impl ride_crash::Host for Data {
+    fn set_ride_feel(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        t: ride_crash::RideFeel,
+    ) -> Result<(), types::Error> {
+        use crate::phase2d::{Phase2dCommand, RideFeel};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        let token = match HandleKind::from(handle.kind) {
+            HandleKind::Vehicle => self.check_handle(handle, HandleKind::Vehicle)?,
+            HandleKind::MeshInstance => self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?,
+            _ => return Err(gameplay::error(ErrorCode::WrongType, "expected a vehicle or ride mesh")),
+        };
+        let stock = RideFeel::default();
+        let feel = RideFeel {
+            stiffness: t.stiffness.unwrap_or(stock.stiffness),
+            damping: t.damping.unwrap_or(stock.damping),
+            travel: t.travel.unwrap_or(stock.travel),
+            rough_absorption: t.rough_absorption.unwrap_or(stock.rough_absorption),
+            steering: t.steering.unwrap_or(stock.steering),
+            lean_response: t.lean_response.unwrap_or(stock.lean_response),
+            terrain_slip_deg: t.terrain_slip_deg.unwrap_or(stock.terrain_slip_deg),
+            air_pitch: t.air_pitch.unwrap_or(stock.air_pitch),
+            air_gravity: t.air_gravity.unwrap_or(stock.air_gravity),
+            landing_absorption: t.landing_absorption.unwrap_or(stock.landing_absorption),
+            chase_lag: t.chase_lag.unwrap_or(stock.chase_lag),
+            chase_pullback: t.chase_pullback.unwrap_or(stock.chase_pullback),
+        };
+        if ![feel.stiffness, feel.damping, feel.travel, feel.steering, feel.lean_response,
+             feel.air_pitch, feel.air_gravity, feel.chase_pullback]
+            .into_iter().all(|v| (0.5..=1.5).contains(&v))
+            || !(0.5..=3.0).contains(&feel.chase_lag)
+            || !(0.0..=1.0).contains(&feel.rough_absorption)
+            || !(0.0..=1.0).contains(&feel.landing_absorption)
+            || !(0.0..=10.0).contains(&feel.terrain_slip_deg)
+        {
+            return Err(invalid_arg("ride feel value outside supported range"));
+        }
+        let mut state = self.scope.state();
+        if state.phase2d().is_none() {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "vehicle host is not attached"));
+        }
+        state.record_phase2d_command(&self.scope.owner, Phase2dCommand::SetRideFeel { token, feel });
+        Ok(())
+    }
+
+    fn get_ride_wheels(&mut self) -> Result<Vec<ride_crash::WheelContact>, types::Error> {
+        self.v04_read_stage("ride-crash", "vehicles.control")?;
+        let ride = self.scope.state().phase2d().and_then(|host| host.get_ride_state());
+        Ok(ride.into_iter().flat_map(|r| r.wheels).map(|w| ride_crash::WheelContact {
+            grounded: w.grounded,
+            point: to_vec3(w.point),
+            slip: w.slip,
+            surface: w.surface.into(),
+        }).collect())
+    }
+
+    fn get_ride_motion(&mut self) -> Result<Option<ride_crash::RideMotion>, types::Error> {
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        Ok(self.scope.state().phase2d().and_then(|host| host.get_ride_state()).map(|s| {
+            let m = s.motion;
+            ride_crash::RideMotion {
+                signed_speed: m.signed_speed,
+                vertical_speed: m.vertical_speed,
+                bank: m.bank,
+                pitch: m.pitch,
+                compression_front: m.compression[0],
+                compression_rear: m.compression[1],
+                seat: to_vec3(m.seat),
+                seat_rotation: to_quat(m.seat_rotation),
+                eye: to_vec3(m.eye),
+                first_person: m.view.map(|v| v.0),
+                view_position: m.view.map(|v| to_vec3(v.1)),
+                view_rotation: m.view.map(|v| to_quat(v.2)),
+            }
+        }))
+    }
+
+    fn add_ride_view(&mut self, offset: types::Vec3, angles: types::Vec3) -> Result<(), types::Error> {
+        use crate::phase2d::{Phase2dCommand, RideViewDelta};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        self.check_permission("input.bind")?;
+        let offset = from_vec3(offset);
+        let angles = from_vec3(angles);
+        if !offset.iter().all(|n| n.abs() <= 12.0) || !angles.iter().all(|n| n.abs() <= 0.25) {
+            return Err(invalid_arg("ride view exceeds 12 units or 0.25 radians per axis"));
+        }
+        let mut state = self.scope.state();
+        let ride = state.phase2d().and_then(|host| host.get_ride_state())
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no mounted ride"))?;
+        let delta = RideViewDelta { generation: ride.motion.generation, offset, angles };
+        state.record_phase2d_command(&self.scope.owner, Phase2dCommand::AddRideView(delta));
+        Ok(())
+    }
+
+    fn set_crash_tolerance(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        t: ride_crash::CrashTolerance,
+    ) -> Result<(), types::Error> {
+        use crate::phase2d::{CrashTolerance, Phase2dCommand};
+        self.v04_claim_stage("ride-crash", "vehicles.control")?;
+        let token = match HandleKind::from(handle.kind) {
+            HandleKind::Vehicle => self.check_handle(handle, HandleKind::Vehicle)?,
+            HandleKind::MeshInstance => self.check_handle_with_subkind(handle, HandleKind::MeshInstance, 0)?,
+            _ => return Err(gameplay::error(ErrorCode::WrongType, "expected a vehicle or ride mesh")),
+        };
+        if ![t.min_impact_speed, t.max_land_fall_speed, t.min_melee_damage,
+             t.min_power_damage, t.min_blast_damage, t.max_blast_distance]
+            .into_iter().all(|v| v.is_finite() && v >= 0.0)
+            || !(0.0..=90.0).contains(&t.head_on_angle)
+            || !(90.0..=180.0).contains(&t.flip_angle)
+            || ![t.max_land_pitch, t.max_land_lean, t.max_land_yaw]
+                .into_iter().all(|v| (0.0..=180.0).contains(&v))
+        {
+            return Err(invalid_arg("invalid crash speed, damage, distance or angle"));
+        }
+        let tolerance = CrashTolerance {
+            min_impact_speed: t.min_impact_speed,
+            head_on_angle: t.head_on_angle,
+            max_land_fall_speed: t.max_land_fall_speed,
+            max_land_pitch: t.max_land_pitch,
+            max_land_lean: t.max_land_lean,
+            max_land_yaw: t.max_land_yaw,
+            flip_angle: t.flip_angle,
+            min_melee_damage: t.min_melee_damage,
+            min_power_damage: t.min_power_damage,
+            min_blast_damage: t.min_blast_damage,
+            max_blast_distance: t.max_blast_distance,
+        };
+        let mut state = self.scope.state();
+        if state.phase2d().is_none() {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "vehicle host is not attached"));
+        }
+        state.record_phase2d_command(
+            &self.scope.owner, Phase2dCommand::SetCrashTolerance { token, tolerance },
+        );
+        Ok(())
     }
 }
 
@@ -2567,9 +3361,170 @@ impl dialogue_v04::Host for Data {
     }
 }
 
+impl Data {
+    fn rig_drawing_change(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        command: impl FnOnce(HandleToken) -> Result<phase3e::Phase3eCommand, String>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("rig-joints", "anim.rig")?;
+        let token = super::v03::parse_rig_handle(handle)?;
+        let command = command(token).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::SkinnedRig)
+            .map_err(handle_error)?;
+        state.record_phase3e_command(&owner, command);
+        Ok(())
+    }
+}
+
+impl rig_joints::Host for Data {
+    fn set_rig_drawing(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        drawing: rig_joints::RigDrawing,
+    ) -> Result<(), types::Error> {
+        let drawing = match drawing {
+            rig_joints::RigDrawing::Ahead => phase3e::RigDrawing::Ahead,
+            rig_joints::RigDrawing::Between => phase3e::RigDrawing::Between,
+            rig_joints::RigDrawing::Written => phase3e::RigDrawing::Written,
+        };
+        self.rig_drawing_change(handle, |token| Ok(phase3e::Phase3eCommand::SetRigDrawing { token, drawing }))
+    }
+
+    fn tie_rig_joint(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        joint: String,
+        tie: rig_joints::JointTie,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let joint = phase3e::validate_name("joint", &joint)?;
+            let tie = phase3e::JointTie {
+                actor: tie.actor,
+                bone: tie.bone,
+                first_person: tie.first_person,
+                pos: from_vec3(tie.pos),
+                rot: tie.rot.map(from_quat),
+                follow: tie.follow,
+                weight: tie.weight,
+            }
+            .checked(&joint)?;
+            Ok(phase3e::Phase3eCommand::TieRigJoint { token, joint, tie: Some(tie) })
+        })
+    }
+
+    fn untie_rig_joint(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        joint: String,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let joint = phase3e::validate_name("joint", &joint)?;
+            Ok(phase3e::Phase3eCommand::TieRigJoint { token, joint, tie: None })
+        })
+    }
+
+    fn set_rig_hit_material(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        material: Option<String>,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(handle, |token| {
+            let material = crate::phase2d::hit_material(material.as_deref())?;
+            Ok(phase3e::Phase3eCommand::SetRigHitMaterial { token, material })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rig_data(api: crate::ApiVersion) -> Data {
+        use crate::modifiers::{InstanceGeneration, OwnerScope, TierKind};
+        use std::sync::{Arc, Mutex};
+        let host = super::super::Host::new(None, 7, std::time::Duration::ZERO).unwrap();
+        let initial = super::super::initial_rngs(7, "joints", crate::Runtime::ScriptHost, false);
+        let rng = Arc::new(Mutex::new(initial.guest));
+        let wasi_rng = initial
+            .wasi
+            .map_or_else(|| Arc::clone(&rng), |r| Arc::new(Mutex::new(r)));
+        let wasi = super::super::wasi::State::new(
+            "joints",
+            host.start_time,
+            wasi_rng,
+            initial.wasi_seed,
+            None,
+        );
+        Data {
+            id: "joints".into(),
+            api,
+            scope: super::super::ownership::TierScope::new(
+                Arc::clone(&host.scope),
+                OwnerScope::new(host.session, "joints", InstanceGeneration(1), TierKind::Gameplay),
+            ),
+            time: host.time,
+            wasi,
+            visual_log: None,
+            visual_state: None,
+            visual_share: Default::default(),
+            motion: false,
+            kernels: Default::default(),
+            keys: None,
+            rng,
+            loaded: Arc::clone(&host.loaded),
+            loaded_api: Arc::clone(&host.loaded_api),
+            bridge: Default::default(),
+            permissions: ["anim.rig".to_owned()].into_iter().collect(),
+            prefix: String::new(),
+            mod_index: 0,
+            instance_id: 0,
+            init: true,
+            storage: Default::default(),
+            extensions: Default::default(),
+            in_hook: false,
+            in_shutdown: false,
+            in_audio_decide: false,
+            audio_hook_registered: false,
+            audio_hook_categories: Default::default(),
+            audio_clamp_warned: false,
+            limits: super::super::Limits {
+                used: 0,
+                total: Arc::new(super::super::MemoryBudget {
+                    used: std::sync::atomic::AtomicUsize::new(0),
+                    cap: 1024 * 1024,
+                }),
+                reclaim: None,
+            },
+            fuel_left: None,
+            fuel_reserve: 0,
+        }
+    }
+
+    #[test]
+    fn rig_joints_claim_is_denied_below_api_04() {
+        for api in [crate::ApiVersion::V03, crate::ApiVersion::V031] {
+            let data = rig_data(api);
+            // The permission is held (inherited anim.rig), so only the api gate can refuse.
+            assert!(data.permissions.contains("anim.rig"));
+            let err = data
+                .v04_claim_stage("rig-joints", "anim.rig")
+                .expect_err("a pre-0.4 api must be refused");
+            assert!(matches!(err.code, ErrorCode::Denied), "wrong code for {}", api.as_str());
+            assert_eq!(
+                err.message,
+                format!(
+                    "rig-joints requires api = \"0.4\" (manifest declares api = \"{}\")",
+                    api.as_str()
+                )
+            );
+        }
+        let data = rig_data(crate::ApiVersion::V04);
+        assert!(data.v04_claim_stage("rig-joints", "anim.rig").is_ok());
+    }
 
     #[test]
     fn flags_convert_bit_for_bit() {

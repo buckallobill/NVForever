@@ -5,6 +5,7 @@ use super::{
     types::{self, ErrorCode},
     Data, Game,
 };
+use crate::phase2c::{EquipmentChange, Phase2cCommand, SpawnTarget};
 use fnv_game::{
     functions::{
         self,
@@ -388,6 +389,7 @@ impl refs::Host for Data {
         target: u32,
         offset: types::Vec3,
     ) -> HostResult<GuestResult<()>> {
+        if self.scope.state().phase2d().is_some_and(|h|h.rider_frozen(r)) {return Ok(Ok(()))}
         Ok(self
             .game("game.write", move |g| {
                 verb(
@@ -406,6 +408,7 @@ impl refs::Host for Data {
             .await)
     }
     async fn set_position(&mut self, r: u32, p: types::Vec3) -> HostResult<GuestResult<()>> {
+        if self.scope.state().phase2d().is_some_and(|h|h.rider_frozen(r)) {return Ok(Ok(()))}
         Ok(self
             .game("game.write", move |g| {
                 if ![p.x, p.y, p.z].into_iter().all(f32::is_finite) {
@@ -477,6 +480,39 @@ impl super::v031::actor_query::Host for Data {
     }
 }
 
+impl EquipmentChange {
+    fn execute(self, game: &mut Game<'_>, target: u32) -> GuestResult<()> {
+        actor(game, target)?;
+        let name = if self.equip { "EquipItem" } else { "UnequipItem" };
+        verb(game, name, Some(target), &[form(self.item), number(0), number(u8::from(self.silent))]).map(|_| ())
+    }
+
+    /// Run the same gameplay verb once the engine has created the pending actor.
+    pub fn apply_to_spawn(self, game: &mut Game<'_>, target: u32) -> Result<(), String> {
+        self.execute(game, target).map_err(|e| e.message)
+    }
+}
+
+impl Data {
+    async fn change_equipment(&mut self, ref_id: u32, change: EquipmentChange) -> GuestResult<()> {
+        self.permit("game.write")?;
+        let target = {
+            let mut state = self.scope.state();
+            match state.spawn_target(&self.scope.owner, ref_id) {
+                SpawnTarget::Live(id) => id,
+                SpawnTarget::Pending => {
+                    state.record_phase2c_command(
+                        &self.scope.owner,
+                        Phase2cCommand::ChangeSpawnEquipment { ref_id, change },
+                    );
+                    return Ok(());
+                }
+            }
+        };
+        self.game("game.write", move |game| change.execute(game, target)).await
+    }
+}
+
 impl actors::Host for Data {
     async fn get_av(&mut self, a: u32, name: String) -> HostResult<GuestResult<f64>> {
         Ok(self
@@ -531,7 +567,9 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn equipped(&mut self, a: u32) -> HostResult<Vec<u32>> {
+        let target = self.scope.state().spawn_target(&self.scope.owner, a);
         self.inspect(move |g| {
+            let SpawnTarget::Live(a) = target else { return Ok(Vec::new()) };
             Ok(g.world
                 .inspect_inventory(FormId(a))
                 .ok()
@@ -600,32 +638,10 @@ impl actors::Host for Data {
             .await)
     }
     async fn equip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "EquipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        Ok(self.change_equipment(a, EquipmentChange { item, equip: true, silent }).await)
     }
     async fn unequip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "UnequipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        Ok(self.change_equipment(a, EquipmentChange { item, equip: false, silent }).await)
     }
     async fn kill(&mut self, a: u32, killer: Option<u32>) -> HostResult<GuestResult<()>> {
         Ok(self
@@ -646,7 +662,72 @@ impl actors::Host for Data {
     }
 }
 
+impl Data {
+    fn inventory_backend(&self, remote: bool) -> GuestResult<Option<Arc<dyn crate::phase3a::Phase3aHost>>> {
+        let state = self.scope.state();
+        let net = state.phase3a();
+        if state.phase2d().is_some_and(|h| h.is_guest())
+            || net.as_ref().is_some_and(|h| !h.is_authoritative_host())
+        {
+            return Err(error(ErrorCode::Denied, "host only"));
+        }
+        if !remote {
+            return Ok(None);
+        }
+        if self.api < crate::ApiVersion::V03 {
+            return Err(error(ErrorCode::Denied, "guest inventory requires API 0.3"));
+        }
+        self.check_permission("net.sync")?;
+        net.map(Some).ok_or_else(|| fail("guest unavailable"))
+    }
+}
+
 impl inventory::Host for Data {
+    async fn count_for(&mut self, peer: u32, item: u32) -> HostResult<GuestResult<i32>> {
+        let net = match self.permit("game.read").and_then(|_| self.inventory_backend(peer != 0)) {
+            Ok(net) => net,
+            Err(e) => return Ok(Err(e)),
+        };
+        let owner = self.id.clone();
+        Ok(self.inspect(move |g| match net {
+            Some(net) => net.guest_count(&owner, peer, item).map_err(fail),
+            None => g.world.inspect_inventory(FormId::PLAYER_REF)
+                .map(|inv| inv.count(FormId(item))).map_err(world_error),
+        }).await)
+    }
+
+    async fn transact(&mut self, peer: u32, take: Vec<inventory::Stack>, give: Vec<inventory::Stack>)
+        -> HostResult<GuestResult<Option<u32>>>
+    {
+        let net = match self.permit("game.write").and_then(|_| self.inventory_backend(peer != 0)) {
+            Ok(net) => net,
+            Err(e) => return Ok(Err(e)),
+        };
+        let rows = |v: Vec<inventory::Stack>| v.into_iter().map(|s| (s.item, s.count)).collect();
+        let exchange = crate::phase3a::Exchange { take: rows(take), give: rows(give) };
+        let owner = self.id.clone();
+        Ok(self.game("game.write", move |g| {
+            exchange.validate().map_err(fail)?;
+            if let Some(net) = net {
+                net.guest_exchange(&owner, peer, exchange).map(Some).map_err(fail)
+            } else {
+                let result = exchange.apply(&mut g.world);
+                tracing::info!(%owner, ?exchange, ?result, "host inventory transaction");
+                result.map(|()| None).map_err(fail)
+            }
+        }).await)
+    }
+
+    async fn transaction_status(&mut self, ticket: u32) -> HostResult<GuestResult<bool>> {
+        let net = match self.permit("game.write").and_then(|_| self.inventory_backend(true)) {
+            Ok(Some(net)) => net,
+            Ok(None) => return Ok(Err(fail("guest unavailable"))),
+            Err(e) => return Ok(Err(e)),
+        };
+        let owner = self.id.clone();
+        Ok(self.game("game.write", move |_| net.exchange_status(&owner, ticket).map_err(fail)).await)
+    }
+
     async fn count(&mut self, holder: u32, item: u32) -> HostResult<i32> {
         self.inspect(move |g| {
             Ok(g.world
@@ -830,6 +911,27 @@ fn param_kind(kind: script::ParamType) -> ParamKind {
     }
 }
 
+/// `SetInteractionDisabled` on a reference with 1 or 0, for the calling mod's instance.
+fn set_interaction_disabled(
+    game: &mut Game<'_>,
+    instance_id: u64,
+    on: Option<u32>,
+    args: &[types::Value],
+) -> GuestResult<types::Value> {
+    let invalid = |message: &str| error(ErrorCode::InvalidArg, message);
+    let target = on
+        .filter(|&id| id != 0)
+        .ok_or_else(|| invalid("SetInteractionDisabled needs a reference"))?;
+    let off = match args {
+        [types::Value::Int(n)] => *n != 0,
+        [types::Value::Number(n)] if n.is_finite() => *n != 0.0,
+        _ => return Err(invalid("SetInteractionDisabled takes 1 or 0")),
+    };
+    game.code_mod_set_interaction_disabled(instance_id, FormId(target), off)
+        .map_err(|message| error(ErrorCode::InvalidArg, message))?;
+    Ok(types::Value::Number(0.0))
+}
+
 impl script::Host for Data {
     async fn register(
         &mut self,
@@ -889,11 +991,16 @@ impl script::Host for Data {
             return Ok(Err(e));
         }
         let ctx = context(format!("codemod[{}]", self.id), on);
+        let instance_id = self.instance_id;
         Ok(self
             .bridge
             .request(move |host, game| {
                 let game = game
                     .ok_or_else(|| error(ErrorCode::NotLoaded, "no game attached to this call"))?;
+                // Held for this instance, so that it ends with it.
+                if name.eq_ignore_ascii_case("SetInteractionDisabled") {
+                    return set_interaction_disabled(game, instance_id, on, &args);
+                }
                 let args = args.into_iter().map(bridge::from_wit).collect();
                 let kind = match host.registry.by_name(&game.data.table, &name) {
                     Some(Kind::CodeMod { sig, .. }) => host

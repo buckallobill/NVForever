@@ -109,12 +109,14 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "globals",
             "spatial-query",
             "spatial-query-ext",
+            "objects",
+            "water",
         ],
     ),
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script"],
+        &["refs", "actors", "inventory", "quests", "globals", "script", "objects", "container-rules"],
     ),
     v01(
         "events",
@@ -130,7 +132,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
-    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "vfx-render-v04", "render-ext"]),
+    v02(
+        "vfx.draw",
+        "Draw lights and effects",
+        &["vfx-render", "vfx-render-v04", "render-ext", "dust"],
+    ),
     v02(
         "audio.play",
         "Play sounds and music",
@@ -147,7 +153,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &["input-camera", "pad-input", "input-camera-ext", "render-ext"],
     ),
     v02("anim.play", "Play animations", &["animations", "render-ext"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext"]),
+    v02(
+        "ui.overlay",
+        "Draw 2D HUD overlays",
+        &["hud-overlay", "render-ext", "crosshair"],
+    ),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -156,15 +166,17 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "content.define",
         "Add items, actors and world objects",
-        &["content", "quests-world", "rpg-economy", "status-effects"],
+        &["content", "quests-world", "rpg-economy", "status-effects", "item-looks"],
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02("world.collide", "Make owned rigs solid", &["rig-collision"]),
+    v02("actors.attach", "Attach actors to moving anchors", &["attachments"]),
+    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash", "vehicle-motion"]),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
-        &["coop-net"],
+        &["coop-net", "coop-players"],
     ),
     v03(
         "world.build",
@@ -179,7 +191,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "render.material",
         "Override material properties",
-        &["render-fx", "vfx-render-v04"],
+        &["render-fx", "vfx-render-v04", "surface"],
     ),
     v03(
         "interop.export",
@@ -193,13 +205,13 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v03(
         "anim.rig",
-        "Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends",
-        &["anim-ik", "anim-ik-ext", "anim-ik-v04"],
+        "Load skinned glTF rigs, declare riders for exterior door travel, set IK targets and blend ragdolls",
+        &["anim-ik", "anim-ik-ext", "anim-ik-v04", "rig-joints"],
     ),
     v03(
         "ui.menus",
         "Open interactive custom UI panels, controls, inventory grids, and 3D model previews",
-        &["ui-menus"],
+        &["ui-menus", "balance-game"],
     ),
     v03(
         "world.sim",
@@ -348,9 +360,9 @@ const V01_GATED: &[&str] = &[
     "world-query",
 ];
 
-/// Interfaces in `nvforever:api@0.2.0`. Both are ungated: `modifier-types`
-/// holds only types and `mod-scope` affects only caller-owned resources.
-const V02_UNGATED: &[&str] = &["modifier-types", "mod-scope"];
+/// These interfaces contain types or operate on scoped resources.
+/// Object creation checks the capability of the requested kind at call time.
+const V02_UNGATED: &[&str] = &["modifier-types", "mod-scope", "objects"];
 
 /// Gated interfaces in `nvforever:api@0.2.0`.
 const V02_GATED: &[&str] = &[
@@ -371,6 +383,8 @@ const V02_GATED: &[&str] = &[
     "rpg-economy",
     "status-effects",
     "vehicles",
+    "rig-collision",
+    "attachments",
 ];
 
 /// Gated interfaces in `nvforever:api@0.3.0`.
@@ -409,6 +423,8 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
+    "rig-joints",
+    "surface",
     "pose-control",
     "movement-control",
     "anim-assets",
@@ -419,6 +435,9 @@ const V04_GATED: &[&str] = &[
     "radio-audio",
     "combat-vats",
     "camera-cinematic",
+    "ride-crash",
+    "dust",
+    "vehicle-motion",
     "world-destruct",
     "procedural-gfx",
     "external-bridge",
@@ -427,6 +446,12 @@ const V04_GATED: &[&str] = &[
     "anim-ik-v04",
     "dialogue-v04",
     "events-v04",
+    "balance-game",
+    "coop-players",
+    "item-looks",
+    "crosshair",
+    "water",
+    "container-rules",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -511,12 +536,17 @@ pub(crate) fn import_any_permissions(
     function: Option<&str>,
 ) -> &'static [&'static str] {
     match interface {
+        "objects" => match function {
+            Some("set-owner" | "report-theft") => &["game.write"],
+            Some("get-owner") => &["game.read"],
+            _ => &[],
+        },
         "forms" => &["game.read"],
         "refs" | "actors" | "inventory" | "quests" | "globals" => match function {
             Some(
                 "move-to" | "set-position" | "enable" | "disable" | "place-at" | "set-av"
                 | "mod-av" | "damage-av" | "restore-av" | "equip" | "unequip" | "kill"
-                | "start-combat" | "add" | "remove" | "set-stage" | "set-variable" | "start"
+                | "start-combat" | "transact" | "transaction-status" | "add" | "remove" | "set-stage" | "set-variable" | "start"
                 | "stop" | "set",
             ) => &["game.write"],
             _ => &["game.read"],
@@ -537,20 +567,24 @@ pub(crate) fn import_any_permissions(
         "nif-data" => &["visual.nif-data"],
         "world-query" => &["visual.world"],
         "weather-sky" => &["weather.write"],
-        "vfx-render" => &["vfx.draw"],
+        "vfx-render" | "dust" => &["vfx.draw"],
         "audio-3d" => &["audio.play"],
         "physics-movement" => &["physics.write"],
         "input-camera" => &["input.bind"],
         "animations" => &["anim.play"],
         "spatial-query" => &["game.read"],
         "events-v02" => &["events"],
-        "hud-overlay" => &["ui.overlay"],
+        "hud-overlay" | "crosshair" => &["ui.overlay"],
         "combat-pipeline" => &["combat.write"],
-        "content" | "quests-world" | "rpg-economy" | "status-effects" => &["content.define"],
+        "content" | "quests-world" | "rpg-economy" | "status-effects" | "item-looks" => {
+            &["content.define"]
+        }
         "ai-patrols" => &["ai.control"],
         "dialogue-audio" => &["dialogue.write"],
-        "vehicles" => &["vehicles.control"],
-        "coop-net" => &["net.sync"],
+        "rig-collision" => &["world.collide"],
+        "attachments" => &["actors.attach"],
+        "vehicles" | "ride-crash" | "vehicle-motion" => &["vehicles.control"],
+        "coop-net" | "coop-players" => &["net.sync"],
         "world-builder" => &["world.build"],
         "actor-query" => &["game.read"],
         "render-ext" => match function {
@@ -578,8 +612,9 @@ pub(crate) fn import_any_permissions(
             Some("export-function" | "unexport-function" | "publish-topic") => &["interop.export"],
             _ => &["interop.call"],
         },
-        "anim-ik" | "anim-ik-ext" => &["anim.rig"],
-        "ui-menus" => &["ui.menus"],
+        "surface" => &["render.material"],
+        "anim-ik" | "anim-ik-ext" | "rig-joints" => &["anim.rig"],
+        "ui-menus" | "balance-game" => &["ui.menus"],
         "world-sim" => &["world.sim"],
         "events-v03" => &["events"],
         "pad-input" => &["input.bind"],
@@ -590,7 +625,8 @@ pub(crate) fn import_any_permissions(
         "assets" => &["assets.preload"],
         "events-v031" => &["events"],
         "audio-3d-ext" => &["audio.play"],
-        "spatial-query-ext" => &["game.read"],
+        "spatial-query-ext" | "water" => &["game.read"],
+        "container-rules" => &["game.write"],
         "world-sim-ext" => &["world.sim"],
         "audio-live" => &["audio.control"],
         "pose-control" => &["anim.pose"],
@@ -647,6 +683,40 @@ mod tests {
     }
 
     #[test]
+    fn new_rig_interfaces_require_v04_even_with_the_inherited_rig_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            validate_permission(api, "anim.rig").unwrap();
+            assert!(import_rule(api, (0, 4, 0), "rig-joints").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "rig-joints").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("rig-joints", None), Some("anim.rig"));
+    }
+
+    #[test]
+    fn surfaces_require_v04_and_the_material_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            assert!(import_rule(api, (0, 4, 0), "surface").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("surface", None), Some("render.material"));
+    }
+
+    #[test]
+    fn the_crosshair_query_requires_v04_and_the_overlay_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            assert!(import_rule(api, (0, 4, 0), "crosshair").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "crosshair").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("crosshair", None), Some("ui.overlay"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "water").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "water").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("water", None), Some("game.read"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "container-rules").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "container-rules").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("container-rules", None), Some("game.write"));
+    }
+
+    #[test]
     fn token_tables_match_the_design() {
         let v01: Vec<_> = tokens(ApiVersion::V01).collect();
         assert_eq!(
@@ -666,9 +736,9 @@ mod tests {
             ]
         );
         let added: Vec<_> = tokens(ApiVersion::V02).skip(v01.len()).collect();
-        assert_eq!(added, ["weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play", "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write", "vehicles.control"]);
-        assert_eq!(tokens(ApiVersion::V02).count(), 23);
-        let added_v03: Vec<_> = tokens(ApiVersion::V03).skip(23).collect();
+        assert_eq!(added, ["weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play", "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write", "world.collide", "actors.attach", "vehicles.control"]);
+        assert_eq!(tokens(ApiVersion::V02).count(), 25);
+        let added_v03: Vec<_> = tokens(ApiVersion::V03).skip(25).collect();
         assert_eq!(
             added_v03,
             [
@@ -684,13 +754,13 @@ mod tests {
             ]
         );
         let v03: Vec<_> = tokens(ApiVersion::V03).collect();
-        assert_eq!(v03.len(), 32);
+        assert_eq!(v03.len(), 34);
         assert!(tokens(ApiVersion::V031).take(v03.len()).eq(v03.iter().copied()));
         for token in v03 {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
         assert_eq!(
-            tokens(ApiVersion::V031).skip(32).collect::<Vec<_>>(),
+            tokens(ApiVersion::V031).skip(34).collect::<Vec<_>>(),
             ["render.shader", "assets.preload", "audio.control"]
         );
         for token in ["render.shader", "assets.preload", "audio.control"] {
@@ -702,7 +772,7 @@ mod tests {
                 ImportRule::Gated
             );
         }
-        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(35).collect();
+        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(37).collect();
         assert_eq!(
             added_v04,
             [
@@ -791,7 +861,17 @@ mod tests {
     }
 
     #[test]
+    fn ownership_imports_separate_reads_from_authoritative_writes() {
+        assert_eq!(import_permission("objects", Some("get-owner")), Some("game.read"));
+        assert_eq!(import_permission("objects", Some("set-owner")), Some("game.write"));
+        assert_eq!(import_permission("objects", Some("report-theft")), Some("game.write"));
+        assert_eq!(import_permission("objects", Some("spawn")), None);
+    }
+
+    #[test]
     fn every_gated_interface_maps_to_a_token_of_its_line() {
+        assert!(import_rule(ApiVersion::V01, (0, 1, 0), "rig-collision").is_err());
+        assert_eq!(import_rule(ApiVersion::V03, (0, 2, 0), "rig-collision").unwrap(), ImportRule::Gated);
         for interface in V01_GATED {
             let token = import_permission(interface, None).unwrap();
             assert_eq!(capability(token).unwrap().since, ApiVersion::V01);

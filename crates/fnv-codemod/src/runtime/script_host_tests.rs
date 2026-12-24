@@ -6,7 +6,6 @@ use super::{
 use crate::{discover, resolve, DiscoveryOptions, Settings};
 use fnv_game::{code_mod::Event, game::RunCtx};
 use std::{fs, path::Path};
-use wasmtime::Trap;
 
 const HELLO: &str = include_str!("../../../../examples/codemods/hello-script/codemod.toml");
 const LUA: &str = include_str!("../../../../examples/codemods/hello-script/main.lua");
@@ -217,25 +216,55 @@ fn restoring_older_save_resets_script_gameplay_rng_to_fresh_draw() {
 }
 
 #[test]
-fn script_host_measures_the_same_wasmtime_fuel_cutoff() {
+fn script_host_stops_a_runaway_call_and_the_next_call_works() {
     let temp = tempfile::tempdir().unwrap();
     let pkg = package(
         temp.path(),
         HELLO,
-        "function on_config_changed(key) while true do end end",
+        r#"function on_config_changed(key)
+  if key == "spin" then
+    while true do end
+  end
+  storage.set("done", key)
+end
+"#,
     );
-    let mut remaining = Vec::new();
+    let (log, _guard) = capture_logs();
+    let mut used = Vec::new();
     for _ in 0..3 {
         let mut host = host();
         let fixture = WorldFixture::combat();
         host.load_package_in_game(&pkg, temp.path(), None, &mut fixture.game())
             .unwrap();
-        let err = host.config_changed("hello-script", "x").unwrap_err();
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
-        assert!(!host.gameplay_active("hello-script"));
-        remaining.push(host.mods[0].frame_fuel);
+        // The loop is stopped at the call's budget as a Luau error, not a trap.
+        let spent = host.config_changed("hello-script", "spin").unwrap().unwrap();
+        assert!(spent >= CALL_FUEL && spent < CALL_FUEL + fuel_reserve(CALL_FUEL), "{spent}");
+        assert!(host.gameplay_active("hello-script"));
+        assert!(!host.snapshot()["hello-script"].storage.contains_key("done"));
+        // The frame has budget left for another call, and the mod still answers.
+        host.config_changed("hello-script", "after").unwrap().unwrap();
+        assert_eq!(host.snapshot()["hello-script"].storage["done"], b"after".to_vec());
+        used.push(spent);
     }
-    assert_eq!(remaining, [FRAME_FUEL - CALL_FUEL; 3]);
+    assert!(used.windows(2).all(|w| w[0] == w[1]), "fuel cutoff must be deterministic: {used:?}");
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("on_config_changed: ") && text.contains("fuel budget for this call is spent"), "{text}");
+}
+
+#[test]
+fn script_host_load_uses_the_mods_requested_init_budget_within_the_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = format!("{HELLO}\n[limits]\ninit-fuel = 3000000000\ncall-fuel = 50000000\nframe-fuel = 99000000000\n");
+    let pkg = package(temp.path(), &manifest, "function on_init() end");
+    let mut host = host();
+    host.set_fuel_caps(FuelBudget { frame: 400_000_000, ..FuelBudget::DEFAULT_CAPS });
+    let fixture = WorldFixture::combat();
+    host.load_package_in_game(&pkg, temp.path(), None, &mut fixture.game())
+        .unwrap();
+    assert_eq!(
+        host.fuel_budget("hello-script"),
+        Some(FuelBudget { init: 3_000_000_000, call: 50_000_000, frame: 400_000_000 })
+    );
 }
 
 #[test]
@@ -384,6 +413,44 @@ function on_init()
     assert(err2 ~= nil)
     local r = math.random(1, 10)
     assert(r >= 1 and r <= 10 and r == math.floor(r))
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("hello-script"));
+}
+
+/// Whole numbers outside an `int`'s range are table keys like any other. They depend on a
+/// compiler flag of the bundled host (`luau-host/README.md`).
+#[test]
+fn luau_tables_find_whole_number_keys_of_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local keys = { 0x7FFFFFFF, 0x80000000, 0xFF000000, 0xFFFFFFFF, 2^53, -2^31, -2^31 - 1, math.huge }
+    local t = {}
+    for i, key in keys do
+        t[key] = 0
+        t[key] = i
+    end
+    for i, key in keys do
+        assert(t[key] == i, `{key}: {t[key]}`)
+        assert(rawget(t, key) == i, `rawget {key}`)
+    end
+    local n = 0
+    for key, value in pairs(t) do
+        n += 1
+        assert(keys[value] == key, `pairs {key}: {value}`)
+    end
+    assert(n == #keys, `{n} entries for {#keys} keys`)
+    for _, key in keys do
+        t[key] = nil
+    end
+    assert(next(t) == nil, "a removed key is still there")
 end
 "#;
     let pkg = package(dir.path(), HELLO, script);
@@ -930,6 +997,131 @@ end
     h.load_package_in_game(&dyn_pkg, dyn_dir.path(), None, &mut game)
         .unwrap();
     assert!(h.gameplay_active("v02-weather-dyn"));
+}
+
+const TICK_MANIFEST: &str = r#"id = "tick-fuel"
+name = "Tick fuel"
+version = "1.0.0"
+api = "0.2"
+runtime = "script-host"
+scripts = ["main.lua"]
+authors = ["Test"]
+license = "MIT"
+description = "Burns fuel in event handlers"
+permissions = ["events"]
+script-permissions = ["events"]
+function-prefix = "TickFuel_"
+"#;
+
+/// The handler burns `dt` loop iterations, so a test picks each call's cost.
+const TICK_SCRIPT: &str = r#"
+function on_init()
+    events_v02.subscribe("movement-tick")
+    events_v02.subscribe("weather-tick")
+end
+function on_event_v02(kind, data)
+    local n = data.dt or data.fade
+    local x = 0
+    for i = 1, n do x = x + i end
+end
+"#;
+
+fn tick_event(iterations: f32) -> crate::phase2b::EventV02 {
+    crate::phase2b::EventV02::MovementTick {
+        actor: 0x14,
+        dt: iterations,
+        feet: [0.0; 3],
+        velocity: [0.0; 3],
+        grounded: true,
+        swimming: false,
+        sliding: false,
+        wall_normal: None,
+    }
+}
+
+fn weather_event(iterations: f32) -> crate::phase2b::EventV02 {
+    crate::phase2b::EventV02::WeatherTick {
+        worldspace: 1,
+        weather: 1,
+        outgoing_weather: None,
+        fade: iterations,
+        game_hour: 0.0,
+        quantized_step: 0,
+    }
+}
+
+fn tick_host(temp: &Path) -> (Host, WorldFixture) {
+    let pkg = package(temp, TICK_MANIFEST, TICK_SCRIPT);
+    let fixture = WorldFixture::combat();
+    let mut host = host();
+    host.load_package_in_game(&pkg, temp, None, &mut fixture.game())
+        .unwrap();
+    (host, fixture)
+}
+
+/// Fuel one handler call costs for `iterations` loop turns, by the movement pool.
+fn tick_cost(iterations: f32) -> u64 {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    let before = host.mods[0].tick_fuel;
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+    before - host.mods[0].tick_fuel
+}
+
+#[test]
+fn movement_ticks_of_a_catch_up_frame_each_get_their_own_fuel() {
+    let iterations = 9_000_000.0 / (tick_cost(10_000.0) as f32 / 10_000.0);
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    assert_eq!(host.devtools_snapshot().mods[0].fuel_budget, FRAME_FUEL + TICK_FRAME_FUEL);
+    for _ in 0..MAX_CATCHUP_TICKS {
+        host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+        assert!(host.gameplay_active("tick-fuel"), "a tick killed the mod");
+    }
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL, "ticks drew from the shared budget");
+    let used = TICK_FRAME_FUEL - host.mods[0].tick_fuel;
+    assert!(used > 4 * 8_000_000 && used < 4 * 10_000_000, "used {used}");
+    // The next frame gives the pool back.
+    host.begin_frame(GameTime { frame: 1, ..GameTime::default() });
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+}
+
+#[test]
+fn a_runaway_movement_tick_still_hits_the_call_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(1.0e9));
+    assert!(TICK_FRAME_FUEL - host.mods[0].tick_fuel >= CALL_FUEL);
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
+fn movement_ticks_stop_when_the_frame_pool_is_spent() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.mods[0].tick_fuel = 0;
+    host.dispatch_event_v02(Some(&mut fixture.game()), tick_event(10.0));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
+fn other_events_still_share_the_frame_budget() {
+    let iterations = 9_000_000.0 / (tick_cost(10_000.0) as f32 / 10_000.0);
+    let temp = tempfile::tempdir().unwrap();
+    let (mut host, fixture) = tick_host(temp.path());
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert!(host.mods[0].frame_fuel < FRAME_FUEL - 8_000_000);
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    host.mods[0].frame_fuel = 0;
+    host.dispatch_event_v02(Some(&mut fixture.game()), weather_event(iterations));
+    assert!(host.gameplay_active("tick-fuel"));
+    assert_eq!(host.mods[0].tick_fuel, TICK_FRAME_FUEL);
 }
 #[test]
 fn luau_v031_script_call_reaches_get_pos() {

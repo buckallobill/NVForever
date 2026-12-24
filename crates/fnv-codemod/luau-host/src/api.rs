@@ -14,6 +14,85 @@ fn text(value: &LuaString) -> Result<BorrowedStr> {
     value.to_str()
 }
 
+fn inventory_number(value: Value) -> Result<u32> {
+    match value {
+        Value::Integer(n) => u32::try_from(n).map_err(Error::external),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n) => Ok(n as u32),
+        _ => Err(Error::runtime("expected unsigned integer")),
+    }
+}
+
+fn inventory_peer(value: Value) -> Result<u32> {
+    match value {
+        Value::String(s) if s.as_bytes().as_ref() == b"host" => Ok(0),
+        v => inventory_number(v),
+    }
+}
+
+fn container_rules(t: &Table) -> Result<nvforever_codemod::v04::container_rules::Rules> {
+    use crate::api_v02::{opt_f32, opt_str, opt_u32};
+    use nvforever_codemod::v04::container_rules::{ItemRule, Rules};
+    let only = match t.get::<Option<Table>>("only")? {
+        None => None,
+        Some(rows) => {
+            // One more than allowed is enough for the engine to say so.
+            let mut only = Vec::new();
+            for row in rows.sequence_values::<Table>().take(65) {
+                let row = row?;
+                let item = opt_u32(&row, "item")?.ok_or_else(|| Error::runtime("missing integer item"))?;
+                only.push(ItemRule { item, most: opt_u32(&row, "most")?, text: opt_str(&row, "text")? });
+            }
+            Some(only)
+        }
+    };
+    Ok(Rules {
+        only,
+        text: opt_str(t, "text")?,
+        quest_text: opt_str(t, "quest_text")?,
+        max_weight: opt_f32(t, "max_weight")?,
+        weight_text: opt_str(t, "weight_text")?,
+    })
+}
+
+fn inventory_rows(rows: Option<Table>) -> Result<Vec<inventory::Stack>> {
+    let Some(rows) = rows else { return Ok(Vec::new()) };
+    let len = rows.raw_len();
+    if len > 128 {
+        return Err(Error::runtime("too many inventory stacks"));
+    }
+    for pair in rows.clone().pairs::<Value, Value>() {
+        let index = inventory_number(pair?.0)? as usize;
+        if index == 0 || index > len {
+            return Err(Error::runtime("expected dense stack array"));
+        }
+    }
+    (1..=len).map(|index| {
+        let row: Table = rows.raw_get(index)?;
+        let field = |key: &str, pos: usize| -> Result<u32> {
+            let v: Value = row.raw_get(key)?;
+            inventory_number(if v.is_nil() { row.raw_get(pos)? } else { v })
+        };
+        Ok(inventory::Stack {
+            item: field("item", 1)?,
+            count: i32::try_from(field("count", 2)?).map_err(Error::external)?,
+        })
+    }).collect()
+}
+
+fn transaction_result(lua: &Lua, result: std::result::Result<Option<u32>, types::Error>) -> Result<mlua::MultiValue> {
+    match result {
+        Ok(None) => crate::api_v02::multi_ok_unit(),
+        Ok(Some(ticket)) => {
+            let pending = lua.create_table()?;
+            pending.set("code", "pending")?;
+            pending.set("message", "waiting for inventory receipt")?;
+            pending.set("ticket", ticket)?;
+            Ok(mlua::MultiValue::from_iter([Value::Nil, Value::Table(pending)]))
+        }
+        Err(e) => crate::api_v02::multi_err(lua, e),
+    }
+}
+
 fn next_u64() -> u64 {
     (u64::from(random::next_u32()) << 32) | u64::from(random::next_u32())
 }
@@ -180,6 +259,8 @@ pub fn install(lua: &Lua) -> Result<()> {
             ))
         })?,
     )?;
+    // script.call (engine functions by name) stays open from API 0.2 up: mods on 0.3+
+    // still need it for SetVehiclePaint and the other engine-side calls.
     if crate::is_v02_or_newer() {
         script_tbl.set(
             "call",
@@ -411,6 +492,43 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             },
         )?,
     )?;
+    inv_tbl.set("count_for", lua.create_function(|lua, (peer, item): (Value, Value)| {
+        match inventory::count_for(inventory_peer(peer)?, inventory_number(item)?) {
+            Ok(n) => Ok(mlua::MultiValue::from_iter([Value::Number(f64::from(n))])),
+            Err(e) => crate::api_v02::multi_err(lua, e),
+        }
+    })?)?;
+    inv_tbl.set("transact", lua.create_function(|lua, args: Table| {
+        let parse = || -> Result<_> {
+            let peer = inventory_peer(args.raw_get("peer")?)?;
+            let take = inventory_rows(args.raw_get("take")?)?;
+            let give = inventory_rows(args.raw_get("give")?)?;
+            Ok((peer, take, give))
+        };
+        match parse() {
+            Ok((peer, take, give)) => transaction_result(lua, inventory::transact(peer, &take, &give)),
+            Err(e) => crate::api_v02::multi_err(lua, types::Error {
+                code: types::ErrorCode::InvalidArg,
+                message: e.to_string(),
+            }),
+        }
+    })?)?;
+    inv_tbl.set("transaction_status", lua.create_function(|lua, ticket: Value| {
+        let ticket = inventory_number(ticket)?;
+        transaction_result(lua, inventory::transaction_status(ticket).map(|done| (!done).then_some(ticket)))
+    })?)?;
+    inv_tbl.set("set_rules", lua.create_function(|lua, (container, rules): (Value, Option<Table>)| {
+        let parse = || -> Result<_> {
+            Ok((inventory_number(container)?, rules.as_ref().map(container_rules).transpose()?))
+        };
+        let result = parse()
+            .map_err(|e| types::Error { code: types::ErrorCode::InvalidArg, message: e.to_string() })
+            .and_then(|(container, rules)| nvforever_codemod::v04::container_rules::set_rules(container, rules.as_ref()));
+        match result {
+            Ok(()) => crate::api_v02::multi_ok_unit(),
+            Err(e) => crate::api_v02::multi_err(lua, e),
+        }
+    })?)?;
     env.set("inventory", inv_tbl)?;
 
     let forms_tbl = lua.create_table()?;
@@ -425,6 +543,19 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
         lua.create_function(|_, name: LuaString| {
             Ok(nvforever_codemod::forms::by_editor_id(&text(&name)?))
         })?,
+    )?;
+    // What a form is, read only.
+    forms_tbl.set(
+        "name",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::name(id)))?,
+    )?;
+    forms_tbl.set(
+        "weight",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::weight(id)))?,
+    )?;
+    forms_tbl.set(
+        "keywords_or_flags",
+        lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::keywords_or_flags(id)))?,
     )?;
     forms_tbl.set(
         "value",

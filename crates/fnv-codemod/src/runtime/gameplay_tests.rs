@@ -200,6 +200,13 @@ impl WorldFixture {
         }
     }
 
+    /// With the reference `id` made from `base`.
+    pub(super) fn placing(id: u32, base: u32) -> Self {
+        let mut fixture = Self::new();
+        fixture.placed.refs.insert(FormId(id), PlacedRef { id: FormId(id), sig: *b"REFR", base: FormId(base), ..cold_actor() });
+        fixture
+    }
+
     pub(super) fn combat() -> Self {
         let mut fixture = Self::new();
         fixture.data.actors.insert(
@@ -232,6 +239,9 @@ fn allowed() -> Manifest {
 #[test]
 fn gameplay_imports_enforce_permissions_before_linking() {
     for (interface, function, permission) in [
+        ("inventory", "transact", "game.write"),
+        ("inventory", "transaction-status", "game.write"),
+        ("inventory", "count-for", "game.read"),
         ("forms", "by-editor-id", "game.read"),
         ("refs", "enable", "game.write"),
         ("script", "register", "script.functions"),
@@ -295,6 +305,11 @@ fn typed_imports_operate_on_a_real_game_and_enforce_stage_and_budget() {
     assert!(!run!(actors::Host::is_dead(data, PLAYER)));
     run!(inventory::Host::add(data, PLAYER, ITEM, 3, true)).unwrap();
     assert_eq!(run!(inventory::Host::count(data, PLAYER, ITEM)), 3);
+    let stack = |count| inventory::Stack { item: ITEM, count };
+    assert!(run!(inventory::Host::transact(data, 0, vec![stack(2), stack(2)], vec![stack(1)])).is_err());
+    assert!(run!(inventory::Host::transact(data, 7, vec![stack(1)], vec![])).is_err());
+    assert_eq!(run!(inventory::Host::count_for(data, 0, ITEM)).unwrap(), 3);
+    assert_eq!(run!(inventory::Host::transact(data, 0, vec![stack(1)], vec![stack(1)])).unwrap(), None);
     assert!(run!(inventory::Host::items(data, PLAYER))
         .iter()
         .any(|s| s.item == ITEM && s.count == 3));
@@ -926,4 +941,59 @@ pub(super) fn hello_vm_round_trip(bytes: &[u8], manifest: &Manifest) {
         next.lock().unwrap().snapshot()["hello"].storage["calls"],
         3_u64.to_le_bytes()
     );
+}
+
+/// A Luau mod reads what an item is called, what one of it weighs and whether a quest needs it.
+#[test]
+fn a_luau_mod_asks_what_an_item_is() {
+    for quest_item in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mod_dir = dir.path().join("CodeMods").join("item-facts");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let flags = if quest_item { "Quest Item" } else { "" };
+        std::fs::write(
+            mod_dir.join("mod.luau"),
+            format!(
+                r#"
+function on_init()
+    assert(forms.name({ITEM}) == "Synthetic item")
+    assert(forms.weight({ITEM}) == 2)
+    assert(table.concat(forms.keywords_or_flags({ITEM}), ",") == "{flags}")
+    assert(forms.name(0x7FF) == nil and forms.weight(0x7FF) == nil)
+    assert(#forms.keywords_or_flags(0x7FF) == 0)
+end
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("codemod.toml"),
+            r#"
+id = "item-facts"
+name = "Item facts"
+version = "0.3.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["mod.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Item facts test"
+permissions = ["game.read"]
+function-prefix = "Item_"
+"#,
+        )
+        .unwrap();
+        let pkg = Package::open(&mod_dir).unwrap();
+        let mut fixture_game = WorldFixture::new();
+        let item = fixture_game.forms.bases.get_mut(&FormId(ITEM)).unwrap();
+        let BaseData::Item(item) = &mut item.data else {
+            panic!("the fixture's item")
+        };
+        item.quest_item = quest_item;
+        let mut game = fixture_game.game();
+        Host::new(None, 7, Duration::ZERO)
+            .unwrap()
+            .load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+    }
 }

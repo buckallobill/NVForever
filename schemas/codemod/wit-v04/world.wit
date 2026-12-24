@@ -180,6 +180,16 @@ interface motion-types {
     // tier, a mod sheds work as it nears 1: past the budget a call is
     // interrupted and the instance stopped.
     motion-load: func() -> f32;
+
+    // The time this frame is drawn at, on the movement steps' clock: the
+    // steps taken, less one, plus the share of the next step the frame has
+    // gone into (the same time the engine draws stepped things at). What a mod
+    // wrote in two steps that follow each other can be sampled between them
+    // with it, instead of estimating that share from frame times. In
+    // on-pose-finalize it is this frame's; in on-motion-prepare, which runs
+    // before the steps, the last frame's. 0 outside the motion tier and before
+    // a frame is measured.
+    draw-clock: func() -> f64;
 }
 
 // Gated by `anim.pose` (api = "0.4"). Gameplay tier.
@@ -202,6 +212,10 @@ interface pose-control {
 
     claim-pose: func(actor: u32, spec: claim-spec) -> result<pose-claim, error>;
     release-pose: func(claim: pose-claim) -> result<_, error>;
+    // `on`: this claim's poses are already made for the frame being drawn, so
+    // draw them as written instead of blending them between movement steps.
+    // Off by default. Only the player's pose is blended.
+    draw-as-written: func(claim: pose-claim, on: bool) -> result<_, error>;
     // Actors this mod holds a pose claim on.
     claimed-actors: func() -> list<u32>;
 }
@@ -221,6 +235,29 @@ interface movement-control {
 
     claim-movement: func(actor: u32, mode: root-motion-mode) -> result<movement-claim, error>;
     release-movement: func(claim: movement-claim) -> result<_, error>;
+
+    // Where a `walk-to` stands.
+    enum walk-state {
+        // None asked, or asked this frame and not yet begun.
+        idle,
+        walking,
+        // At the spot, turned to the heading.
+        arrived,
+        // No nearer for a while (a wall, a car in the way) or too long about it.
+        blocked,
+        // The player took the controls back (a movement key or Jump), a menu, a seat or
+        // something else that holds the player, a stun, a hit, a fall, or another walk took over.
+        let-go,
+    }
+
+    // Walk the player to the ground point `x`, `y` with the game's own walk (its speed,
+    // collision, slopes and animation), then turn to `heading` if given (radians clockwise
+    // from north, as `root-transform.yaw`). `claim` must be a movement claim on the player
+    // (others stay idle). Asking again for a spot close by (under 32 units) moves the goal
+    // without starting the patience over.
+    walk-to: func(claim: movement-claim, x: f32, y: f32, heading: option<f32>) -> result<_, error>;
+    get-walk-state: func(claim: movement-claim) -> result<walk-state, error>;
+    stop-walk: func(claim: movement-claim) -> result<_, error>;
 }
 
 // Gated by `anim.assets` (api = "0.4"). Gameplay and motion tiers.
@@ -363,6 +400,10 @@ interface physical-rig {
 
     // Motion tier, for an actor sent in the current call; at most 64 bodies a
     // command and 256 commands a call.
+    // Taken whatever the actor is doing, suspended by an idle of the engine's or
+    // on furniture too: with its root body powered or limp the idle ends and it
+    // leaves the furniture, as when knocked out. `denied` for one dead, out cold
+    // or in a conversation, `not-found` while no rig is built.
     set-modes: func(actor: u32, modes: list<tuple<u16, body-mode>>) -> result<_, error>;
     set-targets: func(actor: u32, targets: list<motor-target>) -> result<_, error>;
     impulse-at: func(actor: u32, body: u16, point: vec3, impulse: vec3) -> result<_, error>;
@@ -423,6 +464,20 @@ interface radio-audio {
         radius: f32,
         static-falloff: f32,
     }
+
+    record game-station { form: u32, name: string, receivable: bool }
+    record source-line { file: string, flat-file: string, into: f32 }
+    record radio-source {
+        station: u32,
+        pos: vec3,
+        range: f32,
+        volume: f32,
+        listener-inside: bool,
+        line: option<source-line>,
+    }
+    game-stations: func() -> result<list<game-station>, error>;
+    set-source: func(key: string, spec: option<radio-source>) -> result<_, error>;
+    source-line-now: func(key: string) -> result<option<source-line>, error>;
 
     record radio-station-spec {
         key: string,
@@ -1058,9 +1113,569 @@ interface dialogue-v04 {
     close-dialogue-scene: func(scene: u64) -> result<bool, error>;
 }
 
+// Per owned ride. Speeds and distances use game units, angles use degrees.
+interface ride-crash {
+    use nvforever:api/types@0.1.0.{error, vec3, quat};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    record wheel-contact {
+        grounded: bool,
+        point: vec3,
+        slip: f32,
+        surface: string,
+    }
+    // Local mesh ride, front then rear. Ignore point and surface when airborne.
+    get-ride-wheels: func() -> result<list<wheel-contact>, error>;
+
+    /// Local driver, game space (Z up), game units, seconds and radians.
+    /// Camera rotation is the native view before cosmetic deltas.
+    record ride-motion {
+        signed-speed: f32,
+        vertical-speed: f32,
+        bank: f32,
+        pitch: f32,
+        compression-front: f32,
+        compression-rear: f32,
+        seat: vec3,
+        seat-rotation: quat,
+        eye: vec3,
+        first-person: option<bool>,
+        view-position: option<vec3>,
+        view-rotation: option<quat>,
+    }
+
+    get-ride-motion: func() -> result<option<ride-motion>, error>;
+    /// Renew each frame. Right/forward/up in game units and pitch/yaw/roll in radians.
+    add-ride-view: func(offset: vec3, angles: vec3) -> result<_, error>;
+
+    record crash-tolerance {
+        min-impact-speed: f32,
+        head-on-angle: f32,
+        max-land-fall-speed: f32,
+        max-land-pitch: f32,
+        max-land-lean: f32,
+        max-land-yaw: f32,
+        flip-angle: f32,
+        min-melee-damage: f32,
+        min-power-damage: f32,
+        min-blast-damage: f32,
+        max-blast-distance: f32,
+    }
+
+    set-crash-tolerance: func(handle: owned-handle, tolerance: crash-tolerance) -> result<_, error>;
+
+    /// Replaces this ride's settings. Omitted fields restore stock behavior.
+    /// Scales default to 1 (0.5..1.5), except chase-lag (0.5..3).
+    /// Absorption fractions (0..1) and terrain slip (0..10 degrees) default to zero.
+    record ride-feel {
+        stiffness: option<f32>,
+        damping: option<f32>,
+        travel: option<f32>,
+        rough-absorption: option<f32>,
+        steering: option<f32>,
+        lean-response: option<f32>,
+        terrain-slip-deg: option<f32>,
+        air-pitch: option<f32>,
+        air-gravity: option<f32>,
+        landing-absorption: option<f32>,
+        chase-lag: option<f32>,
+        chase-pullback: option<f32>,
+    }
+
+    set-ride-feel: func(handle: owned-handle, feel: ride-feel) -> result<_, error>;
+}
+
+interface dust {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+    record dust-spec {
+        pos: vec3,
+        vel: vec3,
+        strength: f32,
+        color: rgb,
+        size: f32,
+        lifetime: f32,
+        /// Lit by the side it turns to the camera, brighter with the sun behind you and darker
+        /// against it. False: lit like open ground, the same from every side.
+        facing-light: bool,
+    }
+    emit-dust: func(spec: dust-spec) -> result<_, error>;
+    /// How a puff moves and spreads after it is let go.
+    record puff-motion {
+        /// Diameter at the end of its life over the diameter at the start.
+        growth: f32,
+        /// The share of the game's wind it takes on.
+        wind: f32,
+        /// How fast it rises once its own speed is gone, units a second.
+        rise: f32,
+        /// How fast its own speed gives way to wind and rise, per second.
+        drag: f32,
+        /// How fast its parts wander sideways, units a second.
+        swirl: f32,
+        /// Closer than this to the camera it thins out; 0 never.
+        camera-fade: f32,
+    }
+    /// A dust puff that moves and spreads as asked.
+    emit-puff: func(spec: dust-spec, motion: puff-motion) -> result<_, error>;
+}
+
+interface vehicle-motion {
+    use nvforever:api/types@0.1.0.{error, ref-id, vec3};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    use nvforever:api/vehicles@0.2.0.{vehicle-spec};
+
+    record track-speeds { left: f32, right: f32 }
+    record pivot-target {
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    }
+    define-tracked: func(spec: vehicle-spec) -> result<_, error>;
+    local-seat: func(handle: owned-handle) -> result<option<u8>, error>;
+    set-passenger-pose: func(handle: owned-handle, seat: u8, offset: vec3, yaw-node: string) -> result<vec3, error>;
+    remote-seat: func(handle: owned-handle, peer: u8) -> result<option<u8>, error>;
+    get-track-speeds: func(handle: owned-handle) -> result<track-speeds, error>;
+    /// The steering its driver gives it, -1 to 1, positive right, whichever player drives. 0
+    /// with nobody at the wheel.
+    get-steering: func(handle: owned-handle) -> result<f32, error>;
+    set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
+    set-pose: func(handle: owned-handle, pos: vec3, rot: option<tuple<f32, f32, f32, f32>>, worldspace: option<u32>) -> result<_, error>;
+
+    // Where the local player's Activate on one of the mod's ride meshes stands.
+    enum use-state {
+        idle,
+        // Pressed on a ride the mod holds, and not yet answered. Read it at least every half
+        // second until then: an unread press, or a second one, mounts as if it were not held.
+        pressed,
+        // A co-op guest's `seat-player`, on its way to the host.
+        asked,
+        seated,
+        // `seat-player` found the seat taken, the player too far off, dead, held or already
+        // seated, or the host gave no seat.
+        refused,
+    }
+
+    // Hand the local player's Activate on this ride mesh to the mod, or give it back. Holding
+    // it again drops a press that waits. The prompt, getting off and other rides are untouched.
+    hold-use: func(handle: owned-handle, hold: bool) -> result<_, error>;
+    get-use: func(handle: owned-handle) -> result<use-state, error>;
+    // Seat the local player as Activate would (theft, co-op host and all). `none` is the seat
+    // Activate would give. On a declared vehicle `seat` is required, and it is `mount-actor`.
+    seat-player: func(handle: owned-handle, seat: option<u8>) -> result<_, error>;
+
+    // Where a held ride stands on this side now: its ground point, heading (radians clockwise
+    // from north) and seats, front first. Absent while it is not held or not drawn.
+    record ride-place { pos: vec3, heading: f32, seats: list<vec3> }
+    get-ride-place: func(handle: owned-handle) -> result<option<ride-place>, error>;
+    // How a held ride lies on this side now: x, y, z, w, as `set-pose` takes it. Absent when
+    // its place is.
+    get-ride-rotation: func(handle: owned-handle) -> result<option<tuple<f32, f32, f32, f32>>, error>;
+
+    // How this ride is stood up when the local player gets on while it lies on the ground: after
+    // `wait` seconds (0 to 5), over `time` seconds (0.1 to 5). It takes no controls until it is
+    // up. `none`, as at first, has it upright at once.
+    record ride-rise { wait: f32, time: f32 }
+    set-ride-rise: func(handle: owned-handle, rise: option<ride-rise>) -> result<_, error>;
+
+    // How a driver's hands hold this declared vehicle's `grip_l` and `grip_r` nodes. With `turn`
+    // the palms turn as far as those nodes have turned in the vehicle from where the model has
+    // them. `open-left` and `open-right` are 0, fingers closed round the grip, to 1, straight.
+    // For drawing only, so each side of a co-op game sets its own. `none`, as at first, keeps the
+    // palms and fingers as they are without it.
+    record grip-hold { turn: bool, open-left: f32, open-right: f32 }
+    set-grips: func(handle: owned-handle, hold: option<grip-hold>) -> result<_, error>;
+
+    // What this mod's vehicles of `vehicle-key` are struck as: the game's own impact material
+    // whose effect, sound and debris a shot, blow or blast shows on them. One of stone, dirt,
+    // grass, glass, metal, wood, organic, cloth, water, hollow_metal, organic_bug and
+    // organic_glow. With one the game leaves no decal of its own on them. `none`, as at first,
+    // is struck as dirt. In co-op every player's mod sets it, as it defines the vehicle.
+    set-hit-material: func(vehicle-key: string, material: option<string>) -> result<_, error>;
+
+    // What a key moves: a body part, how far the body has turned from its standing pose to
+    // its seated one (`turn`), or how far open the seat's door is (`door`).
+    enum seat-part { hips, head, left-hand, right-hand, left-foot, right-foot, turn, door }
+    // What a key's `pos` is measured from: where the part is in the standing pose or in the
+    // seated pose, the vehicle's origin, the shut door, which carries the point as it opens, or
+    // where the moving body itself has the part (`body`: an arm that just hangs along).
+    enum seat-anchor { standing, seated, vehicle, door, body }
+    // `pos` is right, forward and up along the vehicle, game units. For `turn` and `door` its x
+    // is the fraction, 0 to 1, and the anchor is unused. `lift` raises the way from the key
+    // before to this one. Two keys in one place hold the part still between them.
+    record seat-key { part: seat-part, time: f32, anchor: seat-anchor, pos: vec3, lift: f32 }
+    record seat-motion { duration: f32, keys: list<seat-key> }
+    // How a body gets into (`entering`) or out of this seat, on this side's screen, for every
+    // player: timed targets the hips, head, hands and feet pass through, worked out for each
+    // drawn frame with the limbs at their own lengths. A part without keys goes from one pose to
+    // the other. `none` gives the seat its built-in motion back. Moves no body and no seat.
+    set-seat-motion: func(handle: owned-handle, seat: u8, entering: bool, motion: option<seat-motion>) -> result<_, error>;
+
+    // How the hips lie `time` seconds into a way out: which way they face, and which way the back
+    // goes up from them. Directions along the vehicle's right, forward and up, of any length.
+    record body-key { time: f32, front: vec3, up: vec3 }
+    // A place to stand after leaving a seat (from the vehicle's origin, right, forward, up) and
+    // the way there. With `through` set, nothing solid may stand between that point and `pos`.
+    // `body` turns a body that does not go upright from the seat to its feet; its `turn` keys
+    // then only mix the two poses. `door` is the seat whose door it goes through, where not its
+    // own. A `door` key at the very end leaves that door open until the exits are taken back.
+    record seat-exit { pos: vec3, through: option<vec3>, motion: option<seat-motion>, body: list<body-key>, door: option<u8> }
+    // Where bodies get out of this seat of a declared vehicle, in the order tried: the first with
+    // ground and room is taken, and its motion is drawn. Set it on every side. An empty list
+    // gives the seat its own `exit-offset` and way out back.
+    set-seat-exits: func(handle: owned-handle, seat: u8, exits: list<seat-exit>) -> result<_, error>;
+
+    // Throw `actor` out of the seat they sit in: a ragdoll from the seated pose, clear of the
+    // vehicle's body, at `velocity` (world, game units a second) and turning at `spin` (world axis
+    // times radians a second). They get up by themselves once they lie still, and the player's
+    // camera follows until then. The side is the one `velocity` leads to against the vehicle, or
+    // the seat's own; if that is blocked and nobody else is in the vehicle, the other one, with the
+    // sideways part turned round. Returns the velocity used. An error, and nobody moves, when both
+    // are blocked or `actor` does not sit there. Lengths are capped at 5000 and 12. In co-op the
+    // host decides; a guest throws only its own player. Anyone but the player also needs
+    // physics.write.
+    throw-actor: func(handle: owned-handle, actor: ref-id, velocity: vec3, spin: vec3) -> result<vec3, error>;
+}
+
+// Gameplay only, under render.material: how a mod's rig, mesh or vehicle looks beyond its
+// model file. Layers of dirt or paint, wiping them off, and small marks. A persistent
+// object's look is saved with it and is the same for every player of a co-op game.
+// "Rest space" is the model file's own space in its rest pose: its units and axes, before
+// the object's scale. "World" is game units with Z up. Colours are linear.
+interface surface {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/objects@0.2.0.{object-handle};
+
+    variant target {
+        handle(object-handle),
+        /// The mod's persistent object of this id, drawn or not.
+        persist-id(string),
+        /// A placed game object. Reserved: fails.
+        reference(u32),
+        /// An item's surface id. Reserved: fails.
+        item(u32),
+    }
+
+    /// One channel (0 to 3) of a picture, on texture layout 0 or 1.
+    record mask-map { %map: string, channel: u8, uv: u8 }
+
+    /// Where a layer gathers. Height: whole up to the first value, none from the second,
+    /// along the rest pose's up axis. Up: by how far the surface faces up.
+    variant mask { full, %map(mask-map), height(tuple<f32, f32>), up }
+
+    enum blend { blend, multiply }
+
+    /// Pictures that repeat every `size` of rest space.
+    record tile { color: string, normal: option<string>, roughness: option<string>, size: f32 }
+
+    record layer {
+        name: string,
+        mask: mask,
+        color: tuple<f32, f32, f32>,
+        blend: blend,
+        /// 0 keeps the light and dark of what is below, 1 covers it.
+        cover: f32,
+        roughness: option<f32>,
+        metallic: option<f32>,
+        cutoff: f32,
+        softness: f32,
+        edge-detail: f32,
+        /// How much of it there is at first; an object that already has the layer keeps its own.
+        strength: f32,
+        /// Wipe group 0 to 3. Layers with one can be wiped in spots, those that share one together.
+        wipe: option<u8>,
+        tile: option<tile>,
+    }
+
+    /// What replaces one named material's look; none keeps the file's.
+    record material {
+        /// Takes the place of the file's own base colour picture, alpha too, on its layout.
+        base-map: option<string>,
+        /// Multiplies the base picture, as color-map does.
+        base-color: option<tuple<f32, f32, f32>>,
+        color-map: option<string>,
+        uv: u8,
+        roughness: option<f32>,
+        metallic: option<f32>,
+        /// Bottom first.
+        layers: list<layer>,
+    }
+
+    /// New values of a layer the object has; none leaves one as it is.
+    record layer-patch {
+        strength: option<f32>,
+        cutoff: option<f32>,
+        color: option<tuple<f32, f32, f32>>,
+        roughness: option<f32>,
+    }
+
+    record patch {
+        /// By the material's name in the model file; none is the file's own look.
+        materials: list<tuple<string, option<material>>>,
+        /// By layer name, in every material that has the layer. Comes after the materials.
+        layers: list<tuple<string, layer-patch>>,
+    }
+
+    enum space { %world, rest }
+
+    /// The radius is in the same space as the point.
+    record spot { at: vec3, radius: f32, space: space }
+
+    record wipe-spec {
+        /// None: the whole object.
+        spot: option<spot>,
+        layers: list<string>,
+        /// -1 to 1; positive takes off, negative puts back.
+        amount: f32,
+    }
+
+    /// Which value of a picture's points tells the background: its alpha, how light, how dark, or
+    /// how far from a colour a point is.
+    variant ground { alpha, dark, light, color(tuple<f32, f32, f32>) }
+
+    /// Points at low or under it are left out, those at high or over it are whole. 0 to 1, of the
+    /// picture's values as stored.
+    record background { of: ground, low: f32, high: f32 }
+
+    /// One cell of a picture sheet, laid on the surface at `at`. Size is in the space of `at`.
+    record mark-spec {
+        /// An `assets/` picture of the mod, or `textures\....dds` out of the player's own game,
+        /// read only. One the player does not have draws nothing, with one line in the log.
+        sheet: string,
+        /// Relief, in the same cells as the sheet.
+        normal-map: option<string>,
+        /// Shade, roughness and metal in red, green and blue, in the same cells.
+        orm: option<string>,
+        /// The name `remove-marks` finds it by; when a node of the model has it, the mark goes on that
+        /// node or one under it. None: the named nodes it is put on, for a world point.
+        part: option<string>,
+        /// Columns and rows of the sheet.
+        grid: tuple<u8, u8>,
+        /// Column and row, from 0 at the top left.
+        cell: tuple<u8, u8>,
+        at: vec3,
+        normal: vec3,
+        space: space,
+        /// Radians about the normal.
+        angle: f32,
+        size: f32,
+        strength: f32,
+        /// Left, top, right and bottom of what is shown of the sheet, 0 to 1; the grid is then one
+        /// cell. It keeps its shape: size is its longer side.
+        area: option<tuple<f32, f32, f32, f32>>,
+        /// None: the picture's alpha.
+        background: option<background>,
+        /// Its one colour, in place of the picture's.
+        tint: option<tuple<f32, f32, f32>>,
+        /// Times its colours as stored, 0 to 4. None: 1, as they are.
+        brightness: option<f32>,
+        /// It is part of the paint: wear, layers and wiping go over it as they do beside it.
+        painted: bool,
+    }
+
+    record mark-patch { strength: option<f32>, size: option<f32>, angle: option<f32> }
+
+    /// Near is a rest-space point and radius. Part: on this node of the model or one under it.
+    variant mark-filter { id(u32), near(tuple<vec3, f32>), part(string), all }
+
+    record layer-info { material: string, name: string, strength: f32 }
+
+    /// Rest space.
+    record mark-info {
+        id: u32,
+        sheet: string,
+        cell: tuple<u8, u8>,
+        at: vec3,
+        normal: vec3,
+        angle: f32,
+        size: f32,
+        strength: f32,
+        /// Outermost first.
+        parts: list<string>,
+    }
+
+    record surface-info { layers: list<layer-info>, marks: list<mark-info> }
+
+    /// None drops the object's look, marks and all.
+    set-surface: func(of: target, patch: option<patch>) -> result<_, error>;
+    /// The only write a co-op guest may make to the host's objects.
+    wipe: func(of: target, spec: wipe-spec) -> result<_, error>;
+    /// The new mark's id.
+    add-mark: func(of: target, spec: mark-spec) -> result<u32, error>;
+    set-mark: func(of: target, id: u32, patch: mark-patch) -> result<_, error>;
+    remove-marks: func(of: target, which: mark-filter) -> result<_, error>;
+    /// As it was when this callback began.
+    read-surface: func(of: target) -> result<surface-info, error>;
+    /// The handle shows the look of the mod's persistent object of this id, as a co-op
+    /// guest's own copy does; none: its own again.
+    mirror: func(handle: object-handle, persist-id: option<string>) -> result<_, error>;
+}
+
+// Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
+interface rig-joints {
+    use nvforever:api/types@0.1.0.{vec3, quat, error};
+    use nvforever:api/anim-ik@0.3.0.{owned-handle};
+
+    /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
+    enum rig-drawing {
+        /// Between the writes, and on along the last movement for at most two steps while
+        /// the next write is not there yet. How every rig is drawn unless told otherwise.
+        ahead,
+        /// Between the last two writes, never past the newest: up to two steps later.
+        between,
+        /// At the newest write.
+        written,
+    }
+    set-rig-drawing: func(handle: owned-handle, drawing: rig-drawing) -> result<_, error>;
+
+    /// Holds a joint at a bone of a living actor, both as drawn in that very frame.
+    record joint-tie {
+        actor: u32,
+        bone: string,
+        /// The player's own arms (true) or whole body (false). None: whichever is in view.
+        first-person: option<bool>,
+        /// Game units on the bone's own axes, as actor-bone gives them.
+        pos: vec3,
+        /// From the joint's axes to the bone's. None: the joint keeps its own turn.
+        rot: option<quat>,
+        /// The joints that give way, nearest first, at most 64. The first takes nearly all
+        /// of the tied joint's shift, the last one none of it.
+        follow: list<string>,
+        /// 0 (as written) to 1 (at the bone).
+        weight: f32,
+    }
+    /// A joint has one tie; a new one replaces it.
+    tie-rig-joint: func(handle: owned-handle, joint: string, tie: joint-tie) -> result<_, error>;
+    untie-rig-joint: func(handle: owned-handle, joint: string) -> result<_, error>;
+
+    /// What the whole rig is struck as, as `vehicle-motion.set-hit-material` has it for a
+    /// vehicle. Shots and blows meet the box round the rig, not the mod's own collision
+    /// shapes, so it has one material.
+    set-rig-hit-material: func(handle: owned-handle, material: option<string>) -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
+// A ring the player steers a small circle inside while it is pushed about. One per mod;
+// it is drawn and steered on this machine.
+interface balance-game {
+    use nvforever:api/types@0.1.0.{error};
+
+    enum balance-outcome { countdown, running, won, lost }
+
+    /// The play field's radius is 1. Speeds are per second.
+    record balance-spec {
+        title: string,
+        ring: f32,
+        ball: f32,
+        push: f32,
+        push-gap: f32,
+        steer: f32,
+        damping: f32,
+        hold-secs: f32,
+        out-secs: f32,
+    }
+
+    record balance-view {
+        state: balance-outcome,
+        held: f32,
+        out: f32,
+        x: f32,
+        y: f32,
+    }
+
+    balance-start: func(spec: balance-spec) -> result<_, error>;
+    balance-stop: func() -> result<_, error>;
+    /// None when this mod has no game.
+    balance-now: func() -> result<option<balance-view>, error>;
+}
+
+interface coop-players {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// The actor standing for another player in this world.
+    player-actor: func(peer: u8) -> result<option<u32>, error>;
+    /// Whether the host lets players hurt each other. True outside co-op.
+    friendly-fire-on: func() -> result<bool, error>;
+}
+
+interface item-looks {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// The menu picture of one of this mod's own items, as an `assets/*.png` or
+    /// `assets/*.dds` of its package; none gives it the picture of what it was cloned from.
+    /// A file that cannot be read leaves that picture, with one line in the log.
+    set-item-icon: func(item: u32, icon: option<string>) -> result<_, error>;
+    /// Draw or hide the model of one of this mod's own weapons in one actor's hand and
+    /// holster, on this machine. Hidden, the actor still holds it. It is shown again when
+    /// the actor takes another weapon or the mod ends. Actors other than the player need
+    /// `game.write`.
+    set-held-shown: func(actor: u32, weapon: u32, shown: bool) -> result<_, error>;
+}
+
+// Gated by `ui.overlay` (api = "0.4"). No 0.4 interface covered the HUD, and `hud-overlay`
+// belongs to the 0.2 package, which stays as it is. To keep the crosshair off, or to hold
+// the player's shot, a mod calls `input-camera.consume-control` with "crosshair" or
+// "gunfire" each frame. What else of the HUD a mod may read goes here too.
+interface crosshair {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// 0 to 1 each, as `hud-overlay` takes them.
+    record rgb { r: f32, g: f32, b: f32 }
+
+    /// Whether the engine's crosshair shows on this machine's screen, as last drawn: false
+    /// in menus, down true iron sights or a scope, and when the player has it off. What
+    /// mods hold with `consume-control("crosshair")` does not count.
+    visible: func() -> result<bool, error>;
+    /// The colour the player has the HUD and the menus in now, at full brightness. The
+    /// player may change it at any time: ask again when drawing.
+    hud-color: func() -> result<rgb, error>;
+}
+
+// Gated by `game.read` (api = "0.4"). `spatial-query` belongs to the 0.2 package, which stays
+// as it is, and `world-query.water-height-at` answers the visual tier only.
+interface water {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    /// The height of the surface of the water a point is in or over, the one characters swim
+    /// at; none where there is no water. Dry ground in a cell that has water gets an answer
+    /// too: compare it with the ground. Placed water counts down to its own bottom.
+    surface-at: func(point: vec3) -> result<option<f32>, error>;
+}
+
+// Gated by `game.write` (api = "0.4"), as `inventory.add`. `inventory` belongs to the 0.1
+// package, which stays as it is.
+interface container-rules {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// One item that may go in: at most `most` of it in the container, any number when none.
+    /// `text` is what the player reads when no more goes in; none uses that of the rules.
+    record item-rule { item: u32, most: option<u32>, text: option<string> }
+
+    record rules {
+        /// The only items that may go in, at most 64; none allows every item.
+        only: option<list<item-rule>>,
+        /// What the player reads for an item not in `only`. Every text: 120 characters.
+        text: option<string>,
+        /// Given: quest items stay with the player, who reads this.
+        quest-text: option<string>,
+        /// The weight the container holds in all.
+        max-weight: option<f32>,
+        weight-text: option<string>,
+    }
+
+    /// What the player may put into one of this mod's own containers (a reference made from
+    /// its `define-world-object`, kind container) through the container menu, on this
+    /// machine. What is refused never leaves the player. The newest rules count, also with
+    /// the menu open; none takes them away. Taking out is never refused, and what scripts and
+    /// mods put in is not looked at. Not saved: set them again after a load.
+    set-rules: func(container: u32, rules: option<rules>) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
+    import ride-crash;
+    import dust;
+    import vehicle-motion;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -1068,6 +1683,8 @@ world code-mod-host-v04 {
     import motion-kernels;
     import anim-events;
     import physical-rig;
+    import rig-joints;
+    import surface;
     import motion-debug;
     import radio-audio;
     import combat-vats;
@@ -1080,10 +1697,19 @@ world code-mod-host-v04 {
     import anim-ik-v04;
     import dialogue-v04;
     import events-v04;
+    import balance-game;
+    import coop-players;
+    import item-looks;
+    import crosshair;
+    import water;
+    import container-rules;
 }
 
 world code-mod-v04 {
     include nvforever:api/code-mod-v031@0.3.1;
+    import ride-crash;
+    import dust;
+    import vehicle-motion;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -1091,6 +1717,8 @@ world code-mod-v04 {
     import motion-kernels;
     import anim-events;
     import physical-rig;
+    import rig-joints;
+    import surface;
     import motion-debug;
     import radio-audio;
     import combat-vats;
@@ -1103,6 +1731,12 @@ world code-mod-v04 {
     import anim-ik-v04;
     import dialogue-v04;
     import events-v04;
+    import balance-game;
+    import coop-players;
+    import item-looks;
+    import crosshair;
+    import water;
+    import container-rules;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

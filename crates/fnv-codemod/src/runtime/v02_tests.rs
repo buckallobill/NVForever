@@ -49,6 +49,33 @@ fn wit_roots_keep_frozen_01_copies_identical() {
 }
 
 #[test]
+fn published_v02_handle_and_damage_types_stay_compatible() {
+    // Rebuilding both sides of the parity tests can mask a break for existing components.
+    let wit = include_str!("../../../../schemas/codemod/wit-v02/world.wit")
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .flat_map(str::split_whitespace)
+        .collect::<String>();
+    for declaration in [
+        "enum handle-kind {
+            light, beam, rope, particle-emitter, decal, mesh-instance, sound, input-binding,
+            tether, runtime-form, world-reference, leveled-list-injection, animation,
+            attached-prop, ai-order, encounter-spawner, dialogue-tree, vehicle, hud-element,
+            projectile, activator-prompt, quest, map-marker, recipe, vendor, note, terminal,
+            status-effect, vehicle-joint,
+        }",
+        "record owned-handle { token: u64, kind: handle-kind }",
+        "record pre-damage-event {
+            attacker: option<ref-id>, target: ref-id, base-damage: f32, weapon: option<form-id>,
+            damage-kind: damage-kind, is-critical: bool, is-headshot: bool, hit-pos: option<vec3>,
+        }",
+    ] {
+        let expected = declaration.split_whitespace().collect::<String>();
+        assert!(wit.contains(&expected), "changed API 0.2 declaration: {declaration}");
+    }
+}
+
+#[test]
 fn manifest_api_version_gates_capability_tokens() {
     let v01 = Manifest::parse(&with_permissions(MANIFEST, "\"game.read\", \"visual.world\"")).unwrap();
     assert_eq!(v01.api_version().unwrap(), ApiVersion::V01);
@@ -65,7 +92,7 @@ fn manifest_api_version_gates_capability_tokens() {
     ))
     .unwrap();
     assert_eq!(v02.api_version().unwrap(), ApiVersion::V02);
-    assert_eq!(v02.permissions.len(), 23);
+    assert_eq!(v02.permissions.len(), 25);
     for capability in crate::capabilities::CAPABILITIES
         .iter()
         .filter(|c| c.interfaces.is_empty())
@@ -185,6 +212,33 @@ fn legacy_void_storage_remove_shim_stays_on_the_01_path() {
     .unwrap();
     let error = host().load(&v02, &wasm).unwrap_err();
     assert!(format!("{error:#}").contains("link component imports"), "{error:#}");
+}
+
+#[test]
+fn rig_collision_requires_permission_before_handle_lookup() {
+    let mut h = host();
+    h.load(&manifest_v02(), &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let err = v02::rig_collision::Host::clear_rig_colliders(data, 1).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(err.message.contains("world.collide"));
+    let wasm = fixture(&import("nvforever:api/rig-collision@0.2.0"), "", "", "", "");
+    let denied = host().load(&manifest_v02(), &wasm).unwrap_err();
+    assert!(format!("{denied:#}").contains("world.collide"));
+    let manifest = Manifest::parse(&with_permissions(
+        &MANIFEST.replace("api = \"0.1\"", "api = \"0.2\""), "\"world.collide\"",
+    )).unwrap();
+    host().load(&manifest, &wasm).unwrap();
+}
+
+#[test]
+fn actor_attachment_requires_permission_before_any_handle_lookup() {
+    let mut h = host();
+    h.load(&manifest_v02(), &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let err = v02::attachments::Host::take_events(data).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(err.message.contains("actors.attach"));
 }
 
 #[test]
@@ -560,19 +614,29 @@ function-prefix = "Mix_"
         .to_string()
         .contains(".lua, .luau"));
 
-    // 2. Fuel exhaustion disables only the offending mod.
-    for (runtime, file, loop_body, ok_body) in [
+    // 2. A loop is stopped at the call's budget and the mod keeps running; a loop that
+    //    swallows that stop runs past the reserve, traps, and disables only that mod.
+    for (runtime, file, loop_body, ok_body, traps) in [
         (
             "luau",
             "main.luau",
-            "function on_config_changed(_) while true do end end",
+            "function on_config_changed(k) if k == 'x' then while true do end end storage.set(k, 'ok') end",
             "function on_config_changed(k) storage.set(k, 'ok') end",
+            false,
         ),
         (
             "script-host",
             "main.lua",
-            "function on_config_changed(_) while true do end end",
+            "function on_config_changed(k) if k == 'x' then while true do end end storage.set(k, 'ok') end",
             "function on_config_changed(k) storage.set(k, 'ok') end",
+            false,
+        ),
+        (
+            "luau",
+            "main.luau",
+            "function on_config_changed(_) while true do pcall(function() while true do end end) end end",
+            "function on_config_changed(k) storage.set(k, 'ok') end",
+            true,
         ),
     ] {
         let bad_dir = tempfile::tempdir().unwrap();
@@ -607,9 +671,16 @@ function-prefix = "Mix_"
             .unwrap();
         h.load_package_in_game(&good_pkg, good_dir.path(), None, &mut game)
             .unwrap();
-        let err = h.config_changed("bad-loop", "x").unwrap_err();
-        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel));
-        assert!(!h.gameplay_active("bad-loop"));
+        if traps {
+            let err = h.config_changed("bad-loop", "x").unwrap_err();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::OutOfFuel), "{runtime}");
+            assert!(!h.gameplay_active("bad-loop"), "{runtime}");
+        } else {
+            h.config_changed("bad-loop", "x").unwrap();
+            assert!(h.gameplay_active("bad-loop"), "{runtime}");
+            h.config_changed("bad-loop", "y").unwrap();
+            assert_eq!(h.snapshot()["bad-loop"].storage["y"], b"ok", "{runtime}");
+        }
         assert!(h.gameplay_active("good-mod"));
         h.config_changed("good-mod", "ping").unwrap();
         assert_eq!(h.snapshot()["good-mod"].storage["ping"], b"ok");

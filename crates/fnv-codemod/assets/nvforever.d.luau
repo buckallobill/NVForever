@@ -5,6 +5,10 @@
 export type FormId = number
 export type ScriptValue = nil | number | string | { form: FormId }
 
+-- The game's own impact materials, for what a mod's rig or vehicle is struck as.
+export type HitMaterial = "stone" | "dirt" | "grass" | "glass" | "metal" | "wood" | "organic" | "cloth"
+    | "water" | "hollow_metal" | "organic_bug" | "organic_glow"
+
 export type ParamKind = "int" | "number" | "form" | "ref" | "text" | "actor-value" | "any"
 
 export type ScriptParam = {
@@ -178,7 +182,19 @@ declare actors: {
     start_combat: (id: FormId, target: FormId) -> (),
 }
 
+export type TransactionError = HostError | { code: "pending", message: string, ticket: number }
+export type ContainerRules = {
+    only: { { item: FormId, most: number?, text: string? } }?,
+    text: string?,
+    quest_text: string?,
+    max_weight: number?,
+    weight_text: string?,
+}
 declare inventory: {
+    set_rules: (container: FormId, rules: ContainerRules?) -> (boolean?, HostError?),
+    count_for: (peer: number | "host", item: FormId) -> (number?, HostError?),
+    transact: (request: { peer: number | "host", take: { InventoryStack | {number} }?, give: { InventoryStack | {number} }? }) -> (boolean?, TransactionError?),
+    transaction_status: (ticket: number) -> (boolean?, TransactionError?),
     count: (holder: FormId, item: FormId) -> number,
     items: (holder: FormId) -> { InventoryStack },
     add: (holder: FormId, item: FormId, count: number, silent: boolean?) -> (),
@@ -188,6 +204,10 @@ declare inventory: {
 declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
+    name: (id: FormId) -> string?,
+    weight: (id: FormId) -> number?,
+    -- "Quest Item", "Non-Playable", "Power Armor"
+    keywords_or_flags: (id: FormId) -> { string },
     value: (id: FormId) -> { form: FormId },
 }
 
@@ -360,9 +380,11 @@ export type MusicLayerSpec = {
 }
 
 -- API 0.2 only (nil when manifest declares api = "0.1")
+declare class AttachmentHandle end
+
 declare mod_scope: {
     clear_layer: (name: string) -> (boolean?, HostError?),
-    release_handle: (handle: OwnedHandle) -> (boolean?, HostError?),
+    release_handle: (handle: OwnedHandle | AttachmentHandle) -> (boolean?, HostError?),
     handle: (token: number, kind: HandleKind) -> OwnedHandle,
     token: (handle: OwnedHandle) -> number,
     kind: (handle: OwnedHandle) -> HandleKind,
@@ -426,6 +448,12 @@ declare vfx: {
     update_light: (handle: OwnedHandle, spec: LightSpec) -> (boolean?, HostError?),
     spawn_particle_emitter: (spec: ParticleEmitterSpec) -> (OwnedHandle?, HostError?),
     update_particle_emitter: (handle: OwnedHandle, spec: ParticleEmitterSpec) -> (boolean?, HostError?),
+    -- API 0.4, vfx.draw
+    -- With any of the optional fields the puff moves and spreads as they say: `growth` is its last
+    -- diameter over its first, `wind` its share of the game's wind, `rise` and `swirl` units a second,
+    -- `drag` how fast its own speed is lost (per second), `camera_fade` how near the camera it thins out.
+    -- `facing_light` lights it by the side it turns to the camera; without it, like open ground.
+    emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number, growth: number?, wind: number?, rise: number?, drag: number?, swirl: number?, camera_fade: number?, facing_light: boolean? }) -> (boolean?, HostError?))?,
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     -- API 0.3.1, vfx.draw. Absolute alpha, scale relative to spawn size, rotation in radians.
     update_decal: (handle: OwnedHandle, patch: { alpha: number?, scale: number?, position: Vec3?, rotation: number? }) -> (boolean?, HostError?),
@@ -475,6 +503,42 @@ export type EventKindV02 =
     | "vehicle-impact"
     | "vehicle-ai-arrived"
     | "vehicle-joint-broken"
+    | "vehicle-hit"
+    | "vehicle-actor-hit"
+    | "explosion"
+
+export type VehicleHitInfo = {
+    vehicle: number,
+    point: Vec3,
+    normal: Vec3,
+    damage: number,
+    weapon: FormId,
+    projectile: FormId,
+    shooter: FormId,
+    kind: "hitscan" | "projectile",
+}
+
+-- "explosion": every explosion once, on the host, one that hurts nobody included. Game units.
+export type ExplosionInfo = {
+    point: Vec3,
+    radius: number,
+    damage: number, -- the explosion's own, before distance and armour
+    force: number,
+    weapon: FormId, -- 0 when there is none, or a co-op guest's
+    explosion: FormId,
+    shooter: FormId, -- 0 when nobody
+    shooter_key: string, -- the shooter for use as a table key
+}
+
+export type VehicleActorHitInfo = {
+    vehicle: number,
+    actor: FormId,
+    point: Vec3,
+    speed: number,
+    energy: number,
+    damage: number,
+    outcome: "shove" | "knockdown" | "lethal",
+}
 
 export type SweepHit = {
     point: Vec3,
@@ -540,14 +604,63 @@ declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
+    -- While the game stands still (the pause menu, and photo mode outside co-op) no callback
+    -- runs, so a mod sees no press, release or axis. After it an action still down goes on being
+    -- pressed. One let go of meanwhile is up: an "input-action" event says so, to end what the
+    -- button held, but just_released stays false. For what letting go sets off (a throw, a
+    -- shot) act on just_released. A press that began meanwhile counts once the button was up.
+    -- Losing the controls while the game goes on (a menu, photo mode in co-op, the window's
+    -- focus) is the same at once: is_pressed false, the event, no just_released. A mod that
+    -- waits for just_released must also end when is_pressed is false.
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- Whether the controller is the device in use this frame (WIT pad-input.pad-active). "look-x"
+    -- and "look-y" differ by device: the right stick, -1..1 with up positive, or the mouse's
+    -- motion with down positive. False while the mod has no input (a menu, an unfocused window).
+    pad_active: () -> boolean,
+    -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
+    -- "gunfire" holds the player's shot (see hold_fire), "crosshair" keeps the crosshair off
+    -- (see hud_overlay.hide_crosshair) and "sights" keeps a gun from being aimed: no sights,
+    -- scope or aim zoom while aim is held.
+    -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
+    -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
+    -- "first-person-arms" draws the first-person arms and gun at a camera of the mod's that stands
+    -- for the player's eye (a position and hide-head) while a gun is drawn,
+    -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open
+    -- menu; register_action takes "Escape" to hear the press. The third press in a row within 3 s
+    -- opens the pause menu whatever a mod asks.
     consume_control: (control_name: string) -> (boolean?, HostError?),
+    -- Call it each frame the player's shot is to be held: no shot or throw starts, no ammo,
+    -- sound or recoil, and a trigger still pulled fires once the mod stops calling. Melee and
+    -- VATS mode's shots are not held. The same as consume_control("gunfire"). Needs input.bind.
+    hold_fire: () -> (boolean?, HostError?),
 }
 
-export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
+--- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
+--- To see a drawn gun from that eye as on foot, also call input.consume_control("first-person-arms") each frame.
+export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all" | "hide-head"
+
+-- camera.set_attached_layer (api 0.3.1). Points are {x = right, y = forward, z = up} in the
+-- anchor's space, game units; angles are degrees, times seconds.
+-- `vehicle` is the mod's own, `part` one of its named parts. `seated` is whatever vehicle the
+-- local player sits in, whoever owns it.
+export type CameraAnchor = { rig: AnimIkOwnedHandle, bone: string? } | { vehicle: OwnedHandle, part: string? } | { ref: FormId } | { seated: boolean }
+export type CameraAttach = {
+    anchor: CameraAnchor,
+    offset: Vec3?,
+    yaw_deg: number?, pitch_deg: number?,
+    look_at: Vec3?,
+    look: ("fixed" | "free" | "player")?,
+    yaw_limit_deg: number?, pitch_up_deg: number?, pitch_down_deg: number?,
+    recenter_after: number?, recenter_rate: number?,
+    smoothing: number?, height_smoothing: number?, height_lag_max: number?,
+    tilt: number?,
+    collide: boolean?,
+    rests_under_pipboy: boolean?,
+    lock_player_movement: boolean?,
+}
 
 export type NodePose = { pos: Vec3, forward: Vec3, right: Vec3, up: Vec3 }
 export type AimTarget = { crosshair_ref: FormId, crosshair_dist: number, crosshair_point: Vec3 }
@@ -568,6 +681,11 @@ declare camera: {
     player_view: () -> (PlayerView?, HostError?),
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
     set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
+    -- The layer's weight only says whether it is on (above 0).
+    set_attached_layer: (spec: LayerSpec, attach: CameraAttach, visibility: BodyVisibility?) -> (boolean?, HostError?),
+    -- Free look's turn from the attachment's direction, degrees right and up; nil when no
+    -- camera is attached.
+    attached_look: () -> (number?, number?),
     clear_layer: (name: string) -> (boolean?, HostError?),
 }
 
@@ -581,6 +699,22 @@ declare anim: {
 
 declare animations: typeof(anim)
 declare pipboy: { capture_input: (captured: boolean) -> (boolean?, HostError?) }
+-- API 0.4, permission anim.movement: the game's own walk for the local player, under a
+-- movement claim on 0x14. A straight line (no pathfinding); lets go on the player's keys,
+-- a menu, a seat or a stun, and reads "blocked" when it gets no nearer. get_walk_state
+-- reads "idle" until the tick after walk_to. After "blocked" or "let-go", ask again only
+-- on a new action of the player's. heading is in radians clockwise from north.
+-- Without a heading the spot is a point on the way: the player turns to where they go and
+-- goes at the pace their own keys would (a run, unless they chose to walk).
+declare class MovementClaim end
+declare movement: {
+    claim_movement: (actor: FormId, mode: ("engine-velocity" | "mod-displacement")?) -> (MovementClaim?, HostError?),
+    release_movement: (claim: MovementClaim) -> (boolean?, HostError?),
+    walk_to: (claim: MovementClaim, x: number, y: number, heading: number?) -> (boolean?, HostError?),
+    get_walk_state: (claim: MovementClaim) -> ("idle" | "walking" | "arrived" | "blocked" | "let-go" | nil, HostError?),
+    stop_walk: (claim: MovementClaim) -> (boolean?, HostError?),
+}
+
 declare spatial: {
     aim_target: () -> (AimTarget?, HostError?),
     actors_in_radius: (pos: Vec3, radius: number, max_count: number?) -> ({ FormId }?, HostError?),
@@ -590,6 +724,10 @@ declare spatial: {
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
     raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
+    -- The height of the surface of the water a point is in or over, nil where there is none
+    -- (api 0.4, game.read). Dry ground in a cell that has water gets an answer too: compare it
+    -- with the ground. Rays go through water.
+    water_height: (pos: Vec3) -> (number?, HostError?),
 }
 
 declare events_v02: {
@@ -625,6 +763,7 @@ export type DamageKind = "ballistic" | "melee" | "explosion" | "projectile" | "f
 export type PreDamageEvent = {
     attacker: FormId?, target: FormId, base_damage: number, weapon: FormId?,
     damage_kind: DamageKind, is_critical: boolean, is_headshot: boolean, hit_pos: Vec3?,
+    blast_center: Vec3?, source_pos: Vec3?, victim_pos: Vec3?,
 }
 export type DamageDecision = {
     scale: number?, flat_delta: number?, cancel: boolean?, reflect_to_attacker: number?,
@@ -653,6 +792,16 @@ declare hud_overlay: {
     update_text: (handle: OwnedHandle, spec: HudTextSpec) -> (boolean?, HostError?),
     draw_icon: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_radial_menu: (spec: RadialMenuSpec) -> (OwnedHandle?, HostError?),
+    -- Whether the engine's crosshair shows, as last drawn (api 0.4, ui.overlay): false in
+    -- menus, down true iron sights or a scope, and when the player has it off. A mod's own
+    -- hide_crosshair does not count.
+    crosshair: () -> ({ visible: boolean }?, HostError?),
+    -- The colour the player has the HUD and the menus in now, 0 to 1 each (api 0.4,
+    -- ui.overlay). The player may change it at any time: ask again when drawing.
+    color: () -> (Rgb?, HostError?),
+    -- Call it each frame the crosshair is to stay off, for a mark of the mod's own; the
+    -- prompt stays. The same as input.consume_control("crosshair"), so it needs input.bind.
+    hide_crosshair: () -> (boolean?, HostError?),
 }
 
 declare combat: {
@@ -681,14 +830,19 @@ export type DialogueResponse = {
 }
 
 declare content: {
-    define_weapon: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Held, holstered, drawn and dropped as `clone_from`; `model` puts the mod's own .nif or .glb
+    -- in its place. `icon` (api 0.4) is the menu picture, an assets/*.png or *.dds.
+    define_weapon: (spec: { key: string, name: string, clone_from: FormId?, model: string?, icon: string?, [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- Draws or hides the model of the mod's own weapon on one actor (api 0.4, this machine only).
+    -- Shown again when the actor takes another weapon or the mod ends.
+    set_held_shown: (actor: FormId, weapon: FormId, shown: boolean) -> (boolean?, HostError?),
     define_ammo: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_armor: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_consumable: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_npc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    define_npc: (spec: { face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     resolve_runtime_form: (key: string) -> FormId?,
     spawn_world_ref: (spec: { base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number? }) -> (SpawnedRefResult?, HostError?),
@@ -743,12 +897,191 @@ declare status_effects: {
     clear_effect: (actor: FormId, effect_key: string) -> (boolean?, HostError?),
 }
 
+export type VehiclePropTransform = {
+    translation: Vec3?,
+    rotation: { x: number, y: number, z: number, w: number }?,
+    scale: (number | Vec3)?,
+}
+
+export type ObjectOwner = { kind: "none" | "player" | "peer" | "npc" | "faction", id: number }
+declare ownership: {
+    set_owner: (target: FormId | OwnedHandle, owner: ObjectOwner) -> (boolean?, HostError?),
+    get_owner: (target: FormId | OwnedHandle) -> (ObjectOwner?, HostError?),
+}
+declare crime: {
+    report_theft: (spec: { victim: FormId, item_name: string, value: number, pos: Vec3? }) -> (number?, HostError?),
+}
+
+declare world: {
+    find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
+}
+
+export type MeshMount = { actor: FormId, handle: OwnedHandle, persist_key: string?, generation: number }
+export type MountEvent = MeshMount & { mounted: boolean, forced: boolean }
+
+export type RideState = {
+    mounted: boolean,
+    speed_kmh: number,
+    throttle: number,
+    brake: number,
+    airborne: boolean,
+    asset: string,
+    power_key: string?,
+    -- API 0.4 telemetry. Positions and compression use game units, angles use radians.
+    wheels: {{ grounded: boolean, point: Vec3, slip: number, surface: string }}?,
+    signed_speed: number?,
+    vertical_speed: number?,
+    bank: number?,
+    pitch: number?,
+    compression_front: number?,
+    compression_rear: number?,
+    seat: Vec3?,
+    seat_rotation: Quat?,
+    eye: Vec3?,
+    first_person: boolean?,
+    view_position: Vec3?,
+    view_rotation: Quat?,
+}
+
+declare ride: {
+    get_actor_ride: (actor: FormId) -> (MeshMount?, HostError?),
+    take_mount_events: () -> ({ MountEvent }?, HostError?),
+    -- Wait for forced=true, mounted=false on this actor and generation before launching.
+    force_dismount: (handle: OwnedHandle, actor: FormId, generation: number) -> (boolean?, HostError?),
+    set_power_limit: (limit: number, power_key: string?) -> (boolean?, HostError?),
+    get_ride_state: () -> (RideState?, HostError?),
+}
+
+type CrashTolerance = {
+    min_impact_speed: number,
+    head_on_angle: number,
+    max_land_fall_speed: number,
+    max_land_pitch: number,
+    max_land_lean: number,
+    max_land_yaw: number,
+    flip_angle: number,
+    min_melee_damage: number,
+    min_power_damage: number,
+    min_blast_damage: number,
+    max_blast_distance: number,
+}
+
+-- actors.attach, host only. Offsets are in game units, angle limits in radians.
+export type ActorAnchor = { rig: AnimIkOwnedHandle, bone: string? } | { vehicle: OwnedHandle, seat: number? } | { ref: FormId }
+export type AttachmentPatch = {
+    local_offset: Vec3?, actor_offset: Vec3?, local_rot: Quat?, exit_offset: Vec3?,
+    first_person: boolean?, camera_smoothing: number?,
+}
+export type AttachmentSpec = AttachmentPatch & {
+    actor: FormId, anchor: ActorAnchor, carry_velocity: boolean?, pose: string?,
+    gunner: boolean?, yaw_limit: number?, pitch_limit: number?, fall_speed: number?,
+}
+export type AttachmentExit = { exit_offset: Vec3?, safe_drop: boolean?, ragdoll: { impulse: Vec3? }? }
+export type AttachmentEvent = { actor: FormId, kind: "attach" | "detach", position: Vec3, reason: string, pose: string? }
+declare attachments: {
+    attach_actor: (spec: AttachmentSpec) -> (AttachmentHandle?, HostError?),
+    update_attachment: (handle: AttachmentHandle, options: AttachmentPatch) -> (boolean?, HostError?),
+    detach_actor: (handle: AttachmentHandle, options: AttachmentExit?) -> (Vec3?, HostError?),
+    take_events: () -> ({ AttachmentEvent }?, HostError?),
+}
+
+type RideFeel = {
+    stiffness: number?,
+    damping: number?,
+    travel: number?,
+    rough_absorption: number?,
+    steering: number?,
+    lean_response: number?,
+    terrain_slip_deg: number?,
+    air_pitch: number?,
+    air_gravity: number?,
+    landing_absorption: number?,
+    chase_lag: number?,
+    chase_pullback: number?,
+}
+
+type SeatMotion = {
+    duration: number,
+    keys: { {
+        part: "hips" | "head" | "left-hand" | "right-hand" | "left-foot" | "right-foot" | "turn" | "door",
+        time: number,
+        -- What x, y, z are measured from; "vehicle" when left out.
+        anchor: ("standing" | "seated" | "vehicle" | "door" | "body")?,
+        x: number?, y: number?, z: number?,
+        lift: number?,
+    } },
+}
+
+-- A place to stand after leaving a seat, x, y, z from the vehicle's origin, and the way there.
+type SeatExit = {
+    pos: Vec3,
+    -- Nothing solid may stand between this point and pos.
+    through: Vec3?,
+    motion: SeatMotion?,
+    -- Which way the hips face and the back goes up from them, along the vehicle.
+    body: { { time: number, front: Vec3, up: Vec3 } }?,
+    -- The seat whose door it goes through, where not its own.
+    door: number?,
+}
+
 declare vehicles: {
+    local_seat: ((handle: OwnedHandle) -> (number?, HostError?))?,
+    set_passenger_pose: ((handle: OwnedHandle, seat: number, offset: Vec3, yaw_node: string) -> (Vec3?, HostError?))?,
+    remote_seat: ((handle: OwnedHandle, peer: number) -> (number?, HostError?))?,
+    -- API 0.4. How bodies get into (entering) or out of a seat on this screen: timed targets for
+    -- hips, head, hands and feet, worked out for each drawn frame. x, y, z are right, forward and
+    -- up of the vehicle; for "turn" and "door" x is the fraction, and turn's y degrees further left on the way. No motion: the built-in one.
+    set_seat_motion: ((handle: OwnedHandle, seat: number, entering: boolean, motion: SeatMotion?) -> (boolean?, HostError?))?,
+    -- API 0.4. Up to 8 places to get out of a seat, tried in order: the first with ground and room
+    -- is taken and its motion drawn. Set it on every side. No list: the seat's own exit_offset.
+    set_seat_exits: ((handle: OwnedHandle, seat: number, exits: { SeatExit }?) -> (boolean?, HostError?))?,
+    -- API 0.4. Throw whoever sits there out as a ragdoll, from the seated pose and clear of the
+    -- vehicle, at velocity (world, units a second) and spin (world axis times radians a second).
+    -- Returns the velocity used: blocked on that side, it may be the other. nil and why when both
+    -- are blocked or the actor does not sit there. A co-op guest throws only its own player.
+    throw_actor: ((handle: OwnedHandle, actor: FormId, velocity: Vec3, spin: Vec3?) -> (Vec3?, HostError?))?,
+    -- API 0.4. The player's Activate on a ride mesh goes to the mod. Read get_use every tick
+    -- while "pressed": unread for half a second, or pressed again, it mounts as usual.
+    hold_use: ((handle: OwnedHandle, hold: boolean) -> (boolean?, HostError?))?,
+    get_use: ((handle: OwnedHandle) -> (("idle" | "pressed" | "asked" | "seated" | "refused")?, HostError?))?,
+    -- Seats the player as Activate would. No seat: the one Activate would give.
+    seat_player: ((handle: OwnedHandle, seat: number?) -> (boolean?, HostError?))?,
+    -- A held ride's ground point, heading (radians clockwise from north) and seats, front first.
+    get_ride_place: ((handle: OwnedHandle) -> ({ pos: Vec3, heading: number, seats: { Vec3 } }?, HostError?))?,
+    -- How a held ride lies on this side now, as set_pose takes it.
+    get_ride_rotation: ((handle: OwnedHandle) -> ({ x: number, y: number, z: number, w: number }?, HostError?))?,
+    -- How the ride is stood up when the player gets on while it lies on the ground, in seconds.
+    -- None: upright at once.
+    set_ride_rise: ((handle: OwnedHandle, rise: { wait: number, time: number }?) -> (boolean?, HostError?))?,
+    -- How a driver's hands hold the model's grip_l and grip_r nodes: turn has the palms turn with
+    -- them, open_l and open_r are 0 (fingers closed) to 1 (straight). Drawn on this side only.
+    -- None: palms and fingers as without it.
+    set_grips: ((handle: OwnedHandle, hold: { turn: boolean?, open_l: number?, open_r: number? }?) -> (boolean?, HostError?))?,
+    -- What this mod's vehicles of that key are struck as, once defined: the game's effect, sound and
+    -- debris on them, and none of its decals. None: struck as dirt, as without it.
+    set_hit_material: ((vehicle_key: string, material: HitMaterial?) -> (boolean?, HostError?))?,
+    get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
+    -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
+    get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
+    set_pivot_target: ((handle: OwnedHandle, node: string, spec: { pitch: boolean, lower: number, upper: number, rate: number, target: number }) -> (number?, HostError?))?,
+    set_crash_tolerance: ((handle: OwnedHandle, tolerance: CrashTolerance) -> (boolean?, HostError?))?,
+    set_ride_feel: ((handle: OwnedHandle, feel: RideFeel) -> (boolean?, HostError?))?,
+    -- Renew each frame. Offset is right/forward/up, angles are pitch/yaw/roll.
+    add_ride_view: ((offset: Vec3, angles: Vec3) -> (boolean?, HostError?))?,
+    -- API 0.4, host only. Moves a vehicle at rest; no rot keeps its heading, upright.
+    set_pose: ((handle: OwnedHandle, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?, worldspace: FormId?) -> (boolean?, HostError?))?,
+    -- Host only. The vehicle drives through these references until the next call.
+    set_pass_through: ((handle: OwnedHandle, refs: { FormId }) -> (boolean?, HostError?))?,
+    set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
+    get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
+    attach_prop: (parent: OwnedHandle | AnimIkOwnedHandle, spec: { asset: string, part: string?, bone: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
+    update_prop: (handle: OwnedHandle, local_transform: VehiclePropTransform, visible: boolean) -> (boolean?, HostError?),
+    detach_prop: (handle: OwnedHandle) -> (boolean?, HostError?),
     define_vehicle: (spec: {
         vehicle_key: string,
         name: string,
         asset: string,
-        drive_kind: "wheeled" | "bike" | "hover-boat" | "vtol-aircraft",
+        drive_kind: "tracked" | "wheeled" | "bike" | "hover-boat" | "vtol-aircraft",
         mass: number,
         half_extents: Vec3,
         com_offset: Vec3?,
@@ -757,15 +1090,24 @@ declare vehicles: {
         trunk_capacity: number?,
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),
-    spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?) -> (OwnedHandle?, HostError?),
+    set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
+    spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: Quat?, options: {persist_id: string, data: string?}?) -> (OwnedHandle?, HostError?),
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),
     set_part_transform: (handle: OwnedHandle, part_name: string, local_pos: Vec3?, local_rot: { x: number, y: number, z: number, w: number }?, local_scale: Vec3?) -> (boolean?, HostError?),
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
+    -- A label may add actions of the mod's own to the game's prompt, each drawn on a line of its
+    -- own under "E)", with M = "\u{2063}": "Drive" M name M word M key M pad_key, the last three
+    -- once for each line; an empty name keeps the vehicle's. The engine shows `key` or, while a
+    -- controller works the controls, `pad_key`. A ride mesh's label has no name part.
+    set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
+    repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
+    set_dent_limits: (handle: OwnedHandle, limits: { max_depth: number?, max_radius: number?, depth_per_kmh: number? }) -> (boolean?, HostError?),
+    get_ride_state: () -> (RideState?, HostError?),
+    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: "road" | "dirt" | "rock" | "sand", wheels: { { surface: "road" | "dirt" | "rock" | "sand", grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,
@@ -852,6 +1194,9 @@ type ReplicatedEntityState = {
 
 declare coop_net: {
     get_lobby_status: () -> LobbyStatus,
+    -- API 0.4: the actor standing for another player, and the host's friendly-fire setting.
+    peer_actor: ((peer_id: number) -> (FormId?, HostError?))?,
+    friendly_fire: (() -> (boolean?, HostError?))?,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     broadcast: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -981,6 +1326,9 @@ export type TravelState = {
 export type ExtensionEventKind = "travel-finished" | "asset-finished" | "interactable-activated"
 
 declare world_builder: {
+    -- `action` may add actions of the mod's own, each on a line under it: "Ride" M word M key
+    -- M pad_key with M = "\u{2063}" (see vehicles.set_use_prompt); up to 96 bytes. "Ride" may be
+    -- left empty to show the added lines alone.
     register_interactable: (spec: { key: string, label: string, action: string, world: FormId, interior: FormId?, rig: AnimIkOwnedHandle?, position: Vec3, radius: number }) -> (number?, HostError?),
     unregister_interactable: (handle: number) -> (boolean?, HostError?),
     define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
@@ -1111,6 +1459,19 @@ declare mod_interop: {
 --- API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls ---
 
 
+-- rig-collision 0.2.0, world.collide. Set replaces all shapes on an owned rig.
+type RigCollider = {
+    kind: "capsule" | "box" | "sphere", bone: string?, local_offset: Vec3, local_rot: Quat?,
+    radius: number?, half_height: number?, half_extents: Vec3?,
+}
+type RigCollisionSpec = {
+    shapes: {RigCollider}, ignore: {number}?, collides_with: ("actors" | "all" | "world-only")?,
+}
+declare rig_collision: {
+    set_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
+    clear_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
+}
+
 type SkinnedRigSpec = {
     asset_path: string,
     pos: Vec3,
@@ -1119,6 +1480,31 @@ type SkinnedRigSpec = {
     initial_clip: string?,
     looping: boolean?,
     speed: number?,
+}
+
+type PersistentSpec = {persist_id: string, data: string?} & (
+    {kind: "vehicle", key: string, pos: Vec3, rot: Quat?}
+    | ({kind: "skinned_rig"} & SkinnedRigSpec)
+    | ({kind: "mesh"} & MeshInstanceSpec)
+    | {kind: "world_ref", base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number?}
+)
+export type DoorTravel = { mount: OwnedHandle, persist_id: string?, new_handle: OwnedHandle?, door: number, from_cell: number, to_cell: number, to_worldspace: number, phase: "request" | "start" | "placed" | "done", pos: Vec3, rot: Quat, seat_pos: Vec3 }
+-- on_door_travel_request(e: DoorTravel) may return { allow = false, reason = "..." }.
+-- on_door_travel(e: DoorTravel) receives start, placed and done.
+declare mounts: {
+    set_door_travel: (OwnedHandle | AnimIkOwnedHandle, { enabled: boolean, reach: number? }) -> (boolean?, HostError?),
+    get_door_travel: (OwnedHandle | AnimIkOwnedHandle) -> ({ enabled: boolean, reach: number }?, HostError?),
+    set_rider: (OwnedHandle | AnimIkOwnedHandle, number, { seat_offset: Vec3 }?) -> (boolean?, HostError?),
+}
+declare objects: {
+    spawn: (spec: PersistentSpec) -> (OwnedHandle | AnimIkOwnedHandle | nil, HostError?),
+    set_definition: (persist_id: string, asset_path: string) -> (boolean?, HostError?),
+    park: (handle: OwnedHandle | AnimIkOwnedHandle) -> (boolean?, HostError?),
+    restore: (handle: OwnedHandle | AnimIkOwnedHandle) -> (boolean?, HostError?),
+    list_parked: () -> ({{persist_id: string, kind: string, definition: string, pos: Vec3, rot: Quat, scale: number}}?, HostError?),
+    get_data: (persist_id: string) -> (string?, HostError?),
+    set_data: (persist_id: string, data: string) -> (boolean?, HostError?),
+    take_events: () -> ({{persist_id: string, handle: OwnedHandle | AnimIkOwnedHandle, loaded: boolean}}?, HostError?),
 }
 
 type IkSolver = "two-bone" | "fabrik"
@@ -1149,6 +1535,83 @@ type ActiveRagdollSpec = {
     max_angle_deg: number,
 }
 
+-- API 0.4 or newer, with render.material (surface@0.4.0).
+-- A handle of a rig, mesh instance or vehicle, or the persist_id of a persistent object.
+export type SurfaceTarget = OwnedHandle | AnimIkOwnedHandle | string
+export type SurfaceColor = {number} | { r: number, g: number, b: number }
+export type SurfaceMask = "up" | { height: {number} } | { map: string, channel: number?, uv: number? }
+export type SurfaceLayer = {
+    name: string,
+    mask: SurfaceMask?, -- none: everywhere; channels count from 1
+    color: SurfaceColor?,
+    blend: ("blend" | "multiply")?,
+    cover: number?,
+    roughness: number?,
+    metallic: number?,
+    cutoff: number?,
+    softness: number?,
+    edge_detail: number?,
+    strength: number?, -- at first; an object that has the layer keeps its own
+    wipe: number?, -- wipe group 1 to 4
+    tile: { color: string, normal: string?, roughness: string?, size: number? }?,
+}
+-- New values of a layer the object has; a plain number is its strength.
+export type SurfaceLayerNow = number | { strength: number?, cutoff: number?, color: SurfaceColor?, roughness: number? }
+export type SurfaceMaterial = {
+    base_map: string?, -- in place of the file's own base colour picture, alpha too
+    base_color: SurfaceColor?,
+    color_map: string?,
+    uv: number?,
+    roughness: number?,
+    metallic: number?,
+    layers: {SurfaceLayer}?,
+}
+-- What of a picture is left out. Points at low or under it go, those at high or over it stay whole.
+export type SurfaceGround = "alpha" | "dark" | "light" | SurfaceColor
+export type SurfaceMark = {
+    sheet: string, -- assets/... of the mod, or textures\....dds of the player's own game
+    normal_map: string?, -- relief, in the same cells
+    orm: string?, -- shade, roughness and metal in red, green and blue, in the same cells
+    part: string?, -- a name to remove it by, and the node it goes on if the model has one; none: the named nodes a world point lands on
+    area: {number}?, -- left, top, right, bottom of what is shown, 0 to 1; size is its longer side
+    background: (SurfaceGround | { of: SurfaceGround, low: number?, high: number? })?,
+    tint: SurfaceColor?, -- its one colour, in place of the picture's
+    brightness: number?, -- times its colours, 0 to 4; none: 1
+    painted: boolean?, -- part of the paint: wear, layers and wiping go over it
+    grid: {number}?, -- columns and rows
+    cell: {number}?, -- column and row, from 1
+    at: Vec3,
+    normal: Vec3, -- away from the surface, of any length but 0
+    space: ("world" | "rest")?,
+    angle: number?,
+    size: number,
+    strength: number?,
+}
+export type SurfaceInfo = {
+    layers: {{ material: string, name: string, strength: number }},
+    marks: {{ id: number, sheet: string, cell: {number}, at: Vec3, normal: Vec3, angle: number, size: number, strength: number, parts: {string} }},
+}
+declare surface: {
+    -- A material set to false has the file's own look; no table at all drops everything.
+    set: (of: SurfaceTarget, look: { materials: {[string]: SurfaceMaterial | false}?, layers: {[string]: SurfaceLayerNow}? }?) -> (boolean?, HostError?),
+    wipe: (of: SurfaceTarget, spec: { at: Vec3?, space: ("world" | "rest")?, radius: number?, layers: {string}, amount: number }) -> (boolean?, HostError?),
+    add: (of: SurfaceTarget, mark: SurfaceMark) -> (number?, HostError?),
+    set_mark: (of: SurfaceTarget, id: number, mark: { strength: number?, size: number?, angle: number? }) -> (boolean?, HostError?),
+    remove: (of: SurfaceTarget, which: number | "all" | { near: Vec3, radius: number } | { part: string }) -> (boolean?, HostError?),
+    list: (of: SurfaceTarget) -> (SurfaceInfo?, HostError?),
+    mirror: (handle: OwnedHandle | AnimIkOwnedHandle, persist_id: string?) -> (boolean?, HostError?),
+}
+
+export type RigJointTie = {
+    actor: FormId,
+    bone: string,
+    first_person: boolean?, -- the player's own arms or whole body; nil: whichever is in view
+    pos: Vec3?, -- on the bone's own axes
+    rot: Quat?, -- from the joint's axes to the bone's; nil: the joint keeps its own turn
+    follow: {string}?, -- nearest first, at most 64; the last one stays where it is
+    weight: number?, -- 0 to 1, 1 if left out
+}
+
 declare anim_ik: {
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
@@ -1161,7 +1624,18 @@ declare anim_ik: {
     stop_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, blend_out_secs: number) -> (boolean?, HostError?),
     set_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string, rot_euler_deg: Vec3, pos_offset: Vec3, weight: number) -> (boolean?, HostError?),
     clear_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string) -> (boolean?, HostError?),
+    -- API 0.4 or newer, with anim.rig (rig-joints@0.4.0).
+    -- Where the rig is drawn between your writes. "ahead" (the default) goes on along the last movement
+    -- while the next write is not there yet, "between" never passes the newest, "written" is the newest.
+    set_rig_drawing: (rig: AnimIkOwnedHandle, drawing: "ahead" | "between" | "written") -> (boolean?, HostError?),
+    -- Holds a joint at a living actor's bone, as drawn in that frame. The joints in `follow` give way.
+    tie_rig_joint: (rig: AnimIkOwnedHandle, joint: string, tie: RigJointTie) -> (boolean?, HostError?),
+    untie_rig_joint: (rig: AnimIkOwnedHandle, joint: string) -> (boolean?, HostError?),
+    -- What the whole rig is struck as, like vehicles.set_hit_material.
+    set_rig_hit_material: (rig: AnimIkOwnedHandle, material: HitMaterial?) -> (boolean?, HostError?),
     destroy_skinned_rig: (handle: AnimIkOwnedHandle) -> (boolean?, HostError?),
+    -- Last propagated actor bone in game space. Poll to renew the sample.
+    actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),
     set_ik_target: (layer: string, spec: IkTargetSpec) -> (boolean?, HostError?),
     clear_ik_target: (layer: string) -> (boolean?, HostError?),
     clear_all_ik_targets: () -> (boolean?, HostError?),
@@ -1245,6 +1719,12 @@ type UiWidgetSpec = {
     cols: number?,
     rows: number?,
     slots: { UiGridSlot }?,
+    -- preview-3d: the .glb path may end in a framing query, all keys optional:
+    -- "assets/x.glb?focus_node=trunk&focus_offset=0,0.7,0&distance=2.6&fov_deg=40"
+    -- "assets/x.glb?first_person=1&eye_node=seat_driver&eye_offset=0,0.65,0&focus_node=dash_bobble"
+    -- focus_node/eye_node name glTF nodes; offsets are model-local metres; distance is metres.
+    -- A focus_node swaps the turntable for a gentle +/-20 degree sway (auto_spin 0 holds still);
+    -- first_person has no turntable. Unknown nodes fall back to the whole model.
     asset_path: string?,
     width_px: number?,
     height_px: number?,
@@ -1264,7 +1744,18 @@ type UiWidgetValue =
     | { kind: "grid-slots", slots: { UiGridSlot } }
     | { kind: "preview-angles", yaw_deg: number, pitch_deg: number, zoom: number }
 
+-- API 0.4: a ring to keep a steered circle inside (field radius 1). Drawn and steered on this
+-- machine with the mouse, left stick or movement keys; one per mod.
+export type BalanceSpec = {
+    title: string?, ring: number, ball: number?, push: number, push_gap: number,
+    steer: number?, damping: number?, hold_secs: number, out_secs: number,
+}
+export type BalanceState = { state: "countdown" | "running" | "won" | "lost", held: number, out: number, x: number, y: number }
+
 declare ui_menus: {
+    balance_start: ((spec: BalanceSpec) -> (boolean?, HostError?))?,
+    balance_stop: (() -> (boolean?, HostError?))?,
+    balance_state: (() -> (BalanceState?, HostError?))?,
     create_panel: (spec: UiPanelSpec) -> (UiMenuOwnedHandle?, HostError?),
     set_panel_visible: (panel: UiMenuOwnedHandle, visible: boolean) -> (boolean?, HostError?),
     upsert_widget: (panel: UiMenuOwnedHandle, widget: UiWidgetSpec) -> (boolean?, HostError?),
@@ -1551,6 +2042,13 @@ export type EventV04Kind =
     | "net-ws-closed" | "net_ws_closed"
     | "dialogue-choice" | "dialogue_choice"
     | "dialogue-closed" | "dialogue_closed"
+
+-- API 0.4, permission audio.radio: the game's own stations, played from a mod's source (a car radio).
+declare radio_audio: {
+    stations: (() -> ({ { form: FormId, name: string, receivable: boolean } }?, HostError?))?,
+    set_source: ((key: string, spec: { station: FormId, pos: Vec3, range: number, volume: number, listener_inside: boolean?, line: { file: string, flat_file: string, into: number }? }?) -> (boolean?, HostError?))?,
+    source_line: ((key: string) -> ({ file: string, flat_file: string, into: number }?, HostError?))?,
+}
 
 export type PlaceKey = {
     mod_id: string,

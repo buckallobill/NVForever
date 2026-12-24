@@ -28,7 +28,8 @@ function on_call(id, args, context)
         local done, err = mod_scope.release_handle(handle)
         return outcome(done, err, function() return "ok" end)
     elseif id == trap_id then
-        while true do end
+        -- Swallowing the budget stop runs past the reserve: a real fuel trap.
+        while true do pcall(function() while true do end end) end
     end
     error("unknown function ID")
 end

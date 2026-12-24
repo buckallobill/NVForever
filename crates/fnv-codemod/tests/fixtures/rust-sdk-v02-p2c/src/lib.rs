@@ -44,6 +44,7 @@ impl CodeModV02 for Phase2cParityMod {
             key: "parity_companion".into(),
             clone_from: Some(0x0010_4C51),
             name: "Scout Vera".into(),
+            face_from: None,
             race: None,
             female: true,
             level: 12,

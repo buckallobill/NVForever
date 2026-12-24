@@ -51,6 +51,8 @@ pub const MAX_DIALOGUE_CHOICES: usize = 16;
 pub const MAX_PROMPT_TEXT_BYTES: usize = 128;
 pub const MAX_PROMPT_VERB_BYTES: usize = 64;
 pub const MAX_PATROL_WAYPOINTS: usize = 64;
+pub const MAX_CONTAINER_RULE_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_TEXT_CHARS: usize = 120;
 pub const MAX_NPC_FACTIONS: usize = 16;
 pub const MAX_NPC_ITEMS: usize = 64;
 pub const MAX_FACTION_RELATIONS: usize = 32;
@@ -73,6 +75,7 @@ pub const MAX_LIGHT_RADIUS: f32 = 20_000.0;
 
 pub const MODEL_ASSET_EXTS: &[&str] = &[".glb", ".gltf", ".nif"];
 pub const AUDIO_ASSET_EXTS: &[&str] = &[".wav", ".ogg"];
+pub const ICON_ASSET_EXTS: &[&str] = &[".png", ".dds"];
 
 // ---------------------------------------------------------------------------
 // Domain Types — `content`
@@ -259,6 +262,7 @@ pub struct NpcDef {
     pub key: String,
     pub clone_from: Option<u32>,
     pub name: String,
+    pub face_from: Option<u32>,
     pub race: Option<u32>,
     pub female: bool,
     pub level: u16,
@@ -276,6 +280,28 @@ pub struct WorldObjectDef {
     pub model: Option<String>,
     pub light_radius: Option<f32>,
     pub light_color: Option<u32>,
+}
+
+/// One item of [`ContainerRules::only`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerItemRule {
+    pub item: u32,
+    /// How many of it the container may hold in all; any number when `None`.
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+/// What the player may put into a mod's own container (`container-rules.set-rules`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerRules {
+    /// The only items that may go in; every item when `None`.
+    pub only: Option<Vec<ContainerItemRule>>,
+    /// Said of an item not in `only`, or in it without a text of its own.
+    pub text: Option<String>,
+    /// Quest items stay with the player when given.
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,6 +357,18 @@ impl RuntimeFormSpec {
             Self::Faction(_) => RuntimeFormKind::Faction,
             Self::Npc(_) => RuntimeFormKind::Npc,
             Self::WorldObject(d) => d.kind.runtime_kind(),
+        }
+    }
+
+    /// For what can be carried, the model it asked for, if any; `None` for the rest.
+    pub fn item_model(&self) -> Option<Option<&String>> {
+        match self {
+            Self::Weapon(d) => Some(d.model.as_ref()),
+            Self::Ammo(_) => Some(None), // no model of its own to ask for
+            Self::Armor(d) => Some(d.model.as_ref()),
+            Self::Consumable(d) => Some(d.model.as_ref()),
+            Self::Misc(d) => Some(d.model.as_ref()),
+            Self::Perk(_) | Self::Faction(_) | Self::Npc(_) | Self::WorldObject(_) => None,
         }
     }
 
@@ -645,6 +683,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Npc(d) => {
+            if d.face_from == Some(0) {
+                return Err("face_from must be an NPC base".into());
+            }
             if d.race == Some(0) {
                 return Err("npc race must be non-zero when provided".to_string());
             }
@@ -688,6 +729,31 @@ pub fn validate_spawn_ref_spec(spec: &SpawnRefSpec) -> Result<(), String> {
     validate_vec3(spec.position, "position")?;
     validate_vec3(spec.rotation, "rotation")?;
     validate_range(spec.scale, MIN_SCALE, MAX_SCALE, "scale")?;
+    Ok(())
+}
+
+pub fn validate_container_rules(rules: &ContainerRules) -> Result<(), String> {
+    let only = rules.only.as_deref().unwrap_or_default();
+    if only.len() > MAX_CONTAINER_RULE_ITEMS {
+        return Err(format!("container rules name more than {MAX_CONTAINER_RULE_ITEMS} items"));
+    }
+    for (i, row) in only.iter().enumerate() {
+        if row.item == 0 {
+            return Err("container rules item FormID must be non-zero".to_string());
+        }
+        if only[..i].iter().any(|r| r.item == row.item) {
+            return Err(format!("container rules name {:#010x} twice", row.item));
+        }
+    }
+    let texts = [&rules.text, &rules.quest_text, &rules.weight_text];
+    for text in texts.into_iter().chain(only.iter().map(|r| &r.text)).flatten() {
+        if text.trim().is_empty() || text.chars().count() > MAX_CONTAINER_RULE_TEXT_CHARS || text.chars().any(char::is_control) {
+            return Err(format!("a container rules text is one line of 1 to {MAX_CONTAINER_RULE_TEXT_CHARS} characters"));
+        }
+    }
+    if rules.max_weight.is_some_and(|w| !w.is_finite() || w < 0.0) {
+        return Err("container rules max-weight must be 0 or more".to_string());
+    }
     Ok(())
 }
 
@@ -881,6 +947,19 @@ pub fn validate_say_line(
 // Host Commands, Action Stream & Bridge Trait
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnTarget {
+    Pending,
+    Live(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquipmentChange {
+    pub item: u32,
+    pub equip: bool,
+    pub silent: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2cCommand {
     DefineRuntimeForm {
@@ -894,6 +973,10 @@ pub enum Phase2cCommand {
         token: HandleToken,
         ref_id: u32,
         spec: SpawnRefSpec,
+    },
+    ChangeSpawnEquipment {
+        ref_id: u32,
+        change: EquipmentChange,
     },
     InjectLeveledItem {
         owner: OwnerScope,
@@ -992,6 +1075,27 @@ pub enum Phase2cCommand {
         audio_asset: Option<String>,
         duration_secs: f32,
     },
+    /// `item-looks.set-item-icon`: the picture of the owner's runtime item.
+    SetItemIcon {
+        owner: OwnerScope,
+        item: u32,
+        icon: Option<String>,
+    },
+    /// `item-looks.set-held-shown`: the owner's runtime weapon on one actor.
+    SetHeldShown {
+        owner: OwnerScope,
+        actor: u32,
+        weapon: u32,
+        shown: bool,
+    },
+    /// `container-rules.set-rules`: what goes into the reference `container`, made from the
+    /// owner's runtime form `base`.
+    SetContainerRules {
+        owner: OwnerScope,
+        container: u32,
+        base: u32,
+        rules: Option<ContainerRules>,
+    },
 }
 
 /// Chronologically ordered Phase 2C action delivered to the engine bridge.
@@ -1003,6 +1107,13 @@ pub enum Phase2cAction {
 
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
+    /// Only a known, unmaterialized spawn may defer gameplay writes.
+    fn spawn_target(&self, raw: u32) -> SpawnTarget {
+        SpawnTarget::Live(raw)
+    }
+
+    fn reference_handle(&self, _owner: &OwnerScope, _raw: u32) -> Option<HandleToken> { None }
+
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
     /// Called during `define-*` before committing the transaction; if the transaction
     /// rolls back, the FormID binding remains reserved cleanly without publishing the form.

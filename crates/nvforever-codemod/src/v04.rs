@@ -2,6 +2,9 @@
 //! Opt-in guest API for `codemod.toml` manifests with `api = "0.4"`: the
 //! character motion tier (docs/design/code-mods-0.4-animation.md).
 //!
+//! Use [`vehicle_motion`] with `vehicles.control` for skid steering and
+//! articulated vehicle nodes. The registration spec is [`crate::v02::vehicles::VehicleSpec`].
+//!
 //! API 0.4 keeps every 0.1, 0.2 and 0.3 interface unchanged and adds
 //! `motion-types`, `pose-control` (`anim.pose`), `movement-control`
 //! (`anim.movement`) and `anim-assets`
@@ -62,6 +65,9 @@ pub mod bindings {
             "nvforever:api/quests-world@0.2.0": crate::v02::quests_world,
             "nvforever:api/rpg-economy@0.2.0": crate::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": crate::v02::status_effects,
+            "nvforever:api/objects@0.2.0": crate::v02::objects,
+            "nvforever:api/attachments@0.2.0": crate::v02::attachments,
+            "nvforever:api/rig-collision@0.2.0": crate::v02::rig_collision,
             "nvforever:api/vehicles@0.2.0": crate::v02::vehicles,
             "nvforever:api/coop-net@0.3.0": crate::v03::coop_net,
             "nvforever:api/world-builder@0.3.0": crate::v03::world_builder,
@@ -89,12 +95,16 @@ pub mod bindings {
     });
 }
 
+
 pub use anim_events::AnimKey;
+pub use rig_joints::{JointTie, RigDrawing};
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
+    dust, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, crosshair,
+    item_looks, surface, water, container_rules,
 };
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
@@ -102,6 +112,8 @@ pub use combat_vats::{VatsPartSpec, VatsTarget};
 pub use dialogue_v04::{
     DialogueChoiceSpec, DialogueLayout, DialogueSceneSpec, DialogueStageSpec,
 };
+pub use dust::DustSpec;
+pub use ride_crash::{RideFeel, RideMotion, WheelContact};
 pub use events_v04::{
     CutsceneFinishedEvent, DialogueChoiceEvent as DialogueV04ChoiceEvent, DialogueCloseReason,
     DialogueClosedEvent, EventV04, EventV04Kind, NetHttpResponseEvent, NetWsClosedEvent,
@@ -121,6 +133,7 @@ pub use world_builder_v04::{
     CellDefSpec, HeightfieldSpec, LightingVolumeShape, LightingVolumeSpec, PlaceKey,
     StaticChunkSpec, WorldspaceSpec,
 };
+pub use vehicle_motion::{PivotTarget, TrackSpeeds};
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};
@@ -186,7 +199,12 @@ pub trait CodeModV04 {
 
     fn on_event(_event: Event) {}
 
+    fn on_vehicle_actor_hit(_hit: crate::v02::VehicleActorHitInfo) {}
     fn on_event_v02(_event: EventV02) {}
+    fn on_door_travel(_e: crate::v02::objects::DoorEvent) -> bool { true }
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
+    /// Every explosion, once, on the host, after `events_v02::subscribe_explosion(true)`.
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -276,6 +294,19 @@ macro_rules! export_codemod_v04 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v04::CodeModV04>::on_event(event);
             }
+            fn on_door_travel(e: $crate::v02::objects::DoorEvent) -> bool {
+                <$guest as $crate::v04::CodeModV04>::on_door_travel(e)
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_vehicle_hit(hit);
+            }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_explosion(blast);
+            }
+            fn on_vehicle_actor_hit(hit: $crate::v02::VehicleActorHitInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_vehicle_actor_hit(hit);
+            }
+
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v02(event);
             }

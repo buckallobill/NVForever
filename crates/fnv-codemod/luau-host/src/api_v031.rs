@@ -156,8 +156,75 @@ fn parse_body_visibility(name: &str) -> Result<BodyVisibility> {
         "inherit" => Ok(BodyVisibility::Inherit),
         "hide-third-person" => Ok(BodyVisibility::HideThirdPerson),
         "hide-all" => Ok(BodyVisibility::HideAll),
+        "hide-head" => Ok(BodyVisibility::HideHead),
         _ => Err(Error::runtime(format!("unknown body visibility {name:?}"))),
     }
+}
+
+/// `camera.set_attached_layer`'s attach table.
+fn parse_attach(t: &Table) -> Result<input_camera_ext::AttachSpec> {
+    let anchor: Table = t.get("anchor")?;
+    let anchor = match (
+        anchor.get::<Value>("rig")?,
+        anchor.get::<Value>("vehicle")?,
+        anchor.get::<Option<u32>>("ref")?,
+        opt_bool(&anchor, "seated")?.unwrap_or(false),
+    ) {
+        (rig @ Value::UserData(_), Value::Nil, None, false) => {
+            input_camera_ext::AttachAnchor::Rig(input_camera_ext::RigAnchor {
+                token: crate::api_v03::extract_anim_ik_handle(&rig)?.token,
+                bone: opt_str(&anchor, "bone")?,
+            })
+        }
+        (Value::Nil, vehicle @ Value::UserData(_), None, false) => {
+            input_camera_ext::AttachAnchor::Vehicle(input_camera_ext::VehicleAnchor {
+                vehicle: handle(&vehicle)?,
+                part: opt_str(&anchor, "part")?,
+            })
+        }
+        (Value::Nil, Value::Nil, Some(id), false) => input_camera_ext::AttachAnchor::Reference(id),
+        (Value::Nil, Value::Nil, None, true) => input_camera_ext::AttachAnchor::Seated,
+        _ => return Err(Error::runtime("expected one rig, vehicle, ref or seated anchor")),
+    };
+    let point = |key: &str| -> Result<Option<(f32, f32, f32)>> {
+        match t.get::<Value>(key)? {
+            Value::Nil => Ok(None),
+            v => parse_vec3_value(&v, key).map(|v| Some((v.x, v.y, v.z))),
+        }
+    };
+    let number = |key: &str, default: f32| opt_f32(t, key).map(|v| v.unwrap_or(default));
+    let look = match opt_str(t, "look")?.as_deref() {
+        None | Some("fixed") => input_camera_ext::AttachLook::Fixed,
+        Some("free") => input_camera_ext::AttachLook::Free,
+        Some("player") => input_camera_ext::AttachLook::Player,
+        Some(other) => return Err(Error::runtime(format!("unknown look {other:?}"))),
+    };
+    Ok(input_camera_ext::AttachSpec {
+        anchor,
+        offset: point("offset")?.unwrap_or_default(),
+        yaw_deg: number("yaw_deg", 0.0)?,
+        pitch_deg: number("pitch_deg", 0.0)?,
+        look_at: point("look_at")?,
+        look,
+        yaw_limit_deg: number("yaw_limit_deg", 180.0)?,
+        pitch_up_deg: number("pitch_up_deg", 60.0)?,
+        pitch_down_deg: number("pitch_down_deg", 60.0)?,
+        recenter_after: number("recenter_after", 0.0)?,
+        recenter_rate: number("recenter_rate", 3.0)?,
+        smoothing: number("smoothing", 0.0)?,
+        height_smoothing: opt_f32(t, "height_smoothing")?,
+        height_lag_max: number("height_lag_max", 0.0)?,
+        tilt: number("tilt", 1.0)?,
+        collide: opt_bool(t, "collide")?.unwrap_or(true),
+        rests_under_pipboy: opt_bool(t, "rests_under_pipboy")?.unwrap_or(false),
+        lock_player_movement: opt_bool(t, "lock_player_movement")?.unwrap_or(false),
+    })
+}
+
+#[test]
+fn parses_headless_layer() {
+    assert!(matches!(parse_body_visibility("hide-head"), Ok(BodyVisibility::HideHead)));
+    assert!(parse_body_visibility("hide-heads").is_err());
 }
 
 fn parse_asset_kind(name: &str) -> Result<AssetKind> {
@@ -527,6 +594,34 @@ pub fn install(lua: &Lua) -> Result<()> {
                 }
             },
         )?,
+    )?;
+
+    cam.set(
+        "set_attached_layer",
+        lua.create_function(
+            |lua, (spec_tbl, attach_tbl, vis_s): (Table, Table, Option<String>)| {
+                let spec = parse_layer_spec(&spec_tbl)?;
+                let attach = parse_attach(&attach_tbl)?;
+                let vis = vis_s.as_deref().map(parse_body_visibility).transpose()?;
+                let vis = vis.unwrap_or(BodyVisibility::Inherit);
+                match input_camera_ext::set_attached_camera_layer(&spec, &attach, vis) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(error) => multi_err(lua, error),
+                }
+            },
+        )?,
+    )?;
+    cam.set(
+        "attached_look",
+        lua.create_function(|_, ()| {
+            Ok(match input_camera_ext::attached_camera_look() {
+                Some((yaw, up)) => MultiValue::from_iter([
+                    Value::Number(f64::from(yaw)),
+                    Value::Number(f64::from(up)),
+                ]),
+                None => MultiValue::from_iter([Value::Nil]),
+            })
+        })?,
     )?;
 
     let wb: Table = globals.get("world_builder")?;
@@ -1239,6 +1334,19 @@ fn install_audio_v031(lua: &Lua, globals: &Table) -> Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+pub fn install_spatial_v04(lua: &Lua) -> Result<()> {
+    let lib: Table = lua.globals().get("spatial")?;
+    lib.set(
+        "water_height",
+        lua.create_function(|lua, pos: Value| {
+            match nvforever_codemod::v04::water::surface_at(parse_vec3_value(&pos, "pos")?) {
+                Ok(height) => Ok(MultiValue::from_iter([height.map_or(Value::Nil, |h| Value::Number(h.into()))])),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )
 }
 
 fn install_spatial_v031(lua: &Lua, globals: &Table) -> Result<()> {

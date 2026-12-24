@@ -15,9 +15,12 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 #[derive(Default)]
-struct RecordingPhase4aHost {
+pub(super) struct RecordingPhase4aHost {
     actions: Mutex<Vec<Phase4aAction>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    walk: Mutex<crate::phase4a::WalkState>,
+    /// Why every rig command is refused; `None`: they are taken.
+    refusal: Mutex<Option<crate::phase4a::RigRefusal>>,
 }
 
 impl RecordingPhase4aHost {
@@ -44,6 +47,14 @@ impl RecordingPhase4aHost {
 }
 
 impl Phase4aHost for RecordingPhase4aHost {
+    fn walk_state(&self, _owner: &OwnerScope, _token: crate::owned_handles::HandleToken) -> crate::phase4a::WalkState {
+        *self.walk.lock().unwrap()
+    }
+
+    fn rig_refusal(&self, _actor: u32) -> Option<crate::phase4a::RigRefusal> {
+        *self.refusal.lock().unwrap()
+    }
+
     fn apply_actions(&self, actions: &[Phase4aAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
     }
@@ -151,6 +162,7 @@ fn wit_v04_mirror_is_byte_identical() {
         "deps/api-0.1.0/world.wit",
         "deps/api-0.2.0/world.wit",
         "deps/api-0.3.0/world.wit",
+        "deps/api-0.3.1/world.wit",
     ] {
         let schema = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(file)).unwrap();
         let sdk = std::fs::read(root.join("../nvforever-codemod/wit-v04").join(file)).unwrap();
@@ -172,6 +184,10 @@ fn wit_v04_mirror_is_byte_identical() {
         (
             "deps/api-0.3.0/world.wit",
             "../../schemas/codemod/wit-v03/world.wit",
+        ),
+        (
+            "deps/api-0.3.1/world.wit",
+            "../../schemas/codemod/wit-v031/world.wit",
         ),
     ] {
         let copy = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(dep)).unwrap();
@@ -539,8 +555,29 @@ fn rigs_are_created_from_gameplay_and_driven_from_the_motion_tier() {
     assert!(format!("{err:#}").contains("physics.rig"), "{err:#}");
 }
 
+/// The fixture goes on to targets and an impulse only when its `set-modes` succeeds: one
+/// the engine cannot take is an error to the mod, not a command lost on the way.
+#[test]
+fn a_rig_command_the_engine_cannot_take_is_an_error_to_the_mod() {
+    use crate::phase4a::RigRefusal;
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-refused", "0.4", ALL_PERMS);
+    let (mut host, rec, _fixture) = load(tmp.path(), &pkg);
+    let mut queued = |refusal| {
+        *rec.refusal.lock().unwrap() = refusal;
+        let prepared = host.motion_prepare("m1-refused", 0.5, vec![frame(0x14, [0.0; 3])], BUDGET);
+        prepared.unwrap().rig.len()
+    };
+    for why in [RigRefusal::NotBuilt, RigRefusal::Dead, RigRefusal::OutCold, RigRefusal::Talking] {
+        assert_eq!(queued(Some(why)), 0, "{why}");
+    }
+    assert_eq!(queued(None), 3, "taken again");
+}
+
 #[test]
 fn a_capture_replays_on_a_fresh_instance_without_a_game() {
+    use crate::motion_capture::Answer;
+    use crate::phase4a::RigRefusal;
     let tmp = tempfile::tempdir().unwrap();
     let pkg = write_m1_package(tmp.path(), "m1-replay", "0.4", ALL_PERMS);
     // The file the fixture reads at init, as the test host gives it.
@@ -575,7 +612,12 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     let capture = host.finish_motion_capture().unwrap();
     assert!(!host.motion_capturing());
     assert_eq!(capture.calls.len(), 3);
-    assert!(capture.calls[0].answers.is_empty(), "the fixture asks the host nothing while preparing");
+    // Whether each rig command is taken is the engine's answer, given while the mod can
+    // still act on it: on the tape for the fixture's four (the last, no rotation, is
+    // refused by the host after that). It asks nothing else, and nothing in finalize.
+    let asked = capture.calls.iter().map(|c| c.answers.clone()).collect::<Vec<_>>();
+    let taken = vec![Answer::RigRefusal(None); 4];
+    assert_eq!(asked, [taken.clone(), taken, Vec::new()]);
     let capture = crate::motion_capture::Capture::from_bytes(&capture.to_bytes().unwrap()).unwrap();
 
     let replay = |capture: &crate::motion_capture::Capture| {
@@ -602,6 +644,14 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     let report = replay(&changed);
     assert_eq!(report.differed, vec![0], "{report:?}");
     assert!(!report.reproduced());
+
+    // A taped refusal reaches the mod in a replay: it stops at its first command, so
+    // that call's result has none. The replay's own host refuses nothing.
+    let mut refused = capture.clone();
+    refused.calls[0].answers = vec![Answer::RigRefusal(Some(RigRefusal::Dead))];
+    let report = replay(&refused);
+    assert_eq!(report.differed, vec![0], "{report:?}");
+    assert_eq!((report.missed_answers, report.unused_answers), (0, 0), "{report:?}");
 }
 
 #[test]
@@ -671,4 +721,156 @@ fn motion_workers_split_a_call_and_match_one_instance() {
         "motion results in actor order, as one instance gives them"
     );
     assert_eq!(one.2, split.2, "poses in actor order");
+}
+
+/// A Luau mod whose `on_init` is `body`, with `anim.movement` in `perms` or not.
+fn load_luau(dir: &std::path::Path, api: &str, perms: &str, body: &str) -> (Host, Arc<RecordingPhase4aHost>) {
+    let root = dir.join("walker");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("codemod.toml"),
+        format!(
+            r#"id = "walker"
+name = "Walker"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Walk binding"
+permissions = [{perms}]
+script-permissions = [{perms}]
+function-prefix = "Walker_"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("main.luau"), format!("function on_init()\n{body}\nend\n")).unwrap();
+    let pkg = Package::open(&root).unwrap();
+    let (host, rec, _fixture) = load(dir, &pkg);
+    (host, rec)
+}
+
+#[test]
+fn luau_walk_to_sends_the_claim_walk_stop_and_release() {
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(
+        tmp.path(),
+        "0.4",
+        r#""anim.movement""#,
+        r#"
+    local c = assert(movement.claim_movement(0x14))
+    assert(movement.walk_to(c, 10, 20, 1.5))
+    assert(movement.walk_to(c, 11, 21))
+    assert(movement.get_walk_state(c) == "idle")
+    local ok, err = movement.walk_to(c, 0 / 0, 0)
+    assert(ok == nil and err.code == "invalid-arg")
+    assert(not pcall(movement.walk_to, {}, 0, 0))
+    assert(not pcall(movement.claim_movement, 0x14, "sideways"))
+    assert(movement.stop_walk(c))
+    assert(movement.release_movement(c))
+"#,
+    );
+    let commands = rec.commands();
+    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert!(matches!(
+        commands[0],
+        Phase4aCommand::ClaimMovement {
+            actor: 0x14,
+            mode: crate::phase4a::RootMotionMode::EngineVelocity,
+            ..
+        }
+    ));
+    assert!(matches!(commands[1], Phase4aCommand::WalkTo { x, y, heading: Some(h), .. } if x == 10.0 && y == 20.0 && h == 1.5));
+    assert!(matches!(commands[2], Phase4aCommand::WalkTo { heading: None, .. }));
+    assert!(matches!(commands[3], Phase4aCommand::StopWalk { .. }));
+    assert!(matches!(commands[4], Phase4aCommand::ReleaseMovement { .. }));
+}
+
+#[test]
+fn luau_walk_state_is_read_by_its_wit_name() {
+    use crate::phase4a::WalkState;
+    for (state, name) in [
+        (WalkState::Walking, "walking"),
+        (WalkState::Arrived, "arrived"),
+        (WalkState::Blocked, "blocked"),
+        (WalkState::LetGo, "let-go"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        let rec = Arc::new(RecordingPhase4aHost::default());
+        *rec.walk.lock().unwrap() = state;
+        let root = tmp.path().join("walker");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("codemod.toml"),
+            r#"id = "walker"
+name = "Walker"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Walk binding"
+permissions = ["anim.movement"]
+script-permissions = ["anim.movement"]
+function-prefix = "Walker_"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.luau"),
+            format!(
+                "function on_init()\n    local c = assert(movement.claim_movement(0x14))\n    assert(movement.get_walk_state(c) == \"{name}\")\n    assert(movement.stop_walk(c))\nend\n"
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(&root).unwrap();
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        host.set_phase4a_host(Arc::clone(&rec) as Arc<dyn Phase4aHost>).unwrap();
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+        // The script reached its last line only if the name matched.
+        assert!(rec.commands().iter().any(|c| matches!(c, Phase4aCommand::StopWalk { .. })), "{name}");
+    }
+}
+
+#[test]
+fn luau_walk_needs_its_permission_and_api_0_4() {
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(
+        tmp.path(),
+        "0.4",
+        r#""game.read""#,
+        r#"
+    local c, err = movement.claim_movement(0x14)
+    assert(c == nil and err.code == "denied")
+"#,
+    );
+    assert!(rec.commands().is_empty());
+
+    let tmp = tempdir().unwrap();
+    let (_host, rec) = load_luau(tmp.path(), "0.3", r#""game.read""#, "    assert(movement == nil)");
+    assert!(rec.commands().is_empty());
+}
+
+/// The manifest check the game runs: a Luau codemod.toml may ask for `anim.movement`, and
+/// for none of the other motion-tier permissions.
+#[test]
+fn a_luau_manifest_may_ask_for_anim_movement_only_of_the_motion_tier() {
+    let manifest = |permission: &str| {
+        crate::Manifest::parse(&format!(
+            "id = \"walker\"\nname = \"Walker\"\nversion = \"1.0.0\"\napi = \"0.4\"\n\
+             runtime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"Test\"]\n\
+             license = \"MIT\"\ndescription = \"Walk binding\"\nfunction-prefix = \"Walker_\"\n\
+             permissions = [\"{permission}\"]\nscript-permissions = [\"{permission}\"]\n"
+        ))
+    };
+    manifest("anim.movement").unwrap();
+    for permission in ["anim.pose", "physics.rig", "debug.draw", "anim.assets"] {
+        let error = manifest(permission).unwrap_err().to_string();
+        assert!(error.contains("requires runtime = \"wasm\""), "{permission}: {error}");
+    }
 }

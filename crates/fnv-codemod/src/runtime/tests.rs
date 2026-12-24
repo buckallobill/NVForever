@@ -115,7 +115,8 @@ fn gameplay_fuel_cutoff_and_frame_budget_are_deterministic() {
         assert!(!host.gameplay_active("hello"));
         remainders.push(host.mods[0].frame_fuel);
     }
-    assert_eq!(remainders, [FRAME_FUEL - CALL_FUEL; 3]);
+    // A raw Wasm guest that ignores `budget-left` traps once it eats the reserve too.
+    assert_eq!(remainders, [FRAME_FUEL - CALL_FUEL - fuel_reserve(CALL_FUEL); 3]);
 
     let wasm = fixture("", "", "", "nop", "");
     let mut host = host();
@@ -141,6 +142,70 @@ fn gameplay_fuel_cutoff_and_frame_budget_are_deterministic() {
         .unwrap_err()
         .to_string()
         .contains("frame fuel"));
+    // A spent frame skips the call; the mod keeps running and the next frame works.
+    assert!(host.gameplay_active("hello"));
+    host.begin_frame(GameTime {
+        frame: 2,
+        ..GameTime::default()
+    });
+    assert_eq!(host.config_changed("hello", "x").unwrap(), Some(cost));
+}
+
+#[test]
+fn mod_spending_its_frame_budget_every_frame_is_throttled_then_restored() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let wasm = fixture("", "", "", "nop", "");
+    let mut host = host();
+    host.load(&manifest, &wasm).unwrap();
+    let mut frame = 0;
+    let mut next = |host: &mut Host| {
+        frame += 1;
+        host.begin_frame(GameTime { frame, ..GameTime::default() });
+    };
+    for _ in 0..THROTTLE_AFTER_FRAMES {
+        next(&mut host);
+        host.mods[0].frame_fuel = 0;
+        assert!(host.config_changed("hello", "x").is_err());
+    }
+    next(&mut host);
+    assert!(host.mods[0].throttled);
+    // Still spending it all: every other frame has no budget at all.
+    let mut budgets = Vec::new();
+    for _ in 0..4 {
+        next(&mut host);
+        budgets.push(host.mods[0].frame_fuel);
+        host.mods[0].frame_fuel = 0;
+        assert!(host.config_changed("hello", "x").is_err());
+    }
+    assert_eq!(budgets.iter().filter(|&&b| b == 0).count(), 2, "{budgets:?}");
+    assert!(host.mods[0].throttled);
+    assert!(host.gameplay_active("hello"));
+    // One frame within budget restores it.
+    next(&mut host);
+    if host.mods[0].frame_fuel == 0 {
+        next(&mut host);
+    }
+    assert!(host.config_changed("hello", "x").unwrap().is_some());
+    next(&mut host);
+    assert!(!host.mods[0].throttled);
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
+fn mod_fuel_requests_are_capped_by_the_host() {
+    let toml = |limits: &str| Manifest::parse(&format!("{MANIFEST}\n[limits]\n{limits}")).unwrap();
+    let caps = FuelBudget::DEFAULT_CAPS;
+    assert_eq!(FuelBudget::for_mod(&Manifest::parse(MANIFEST).unwrap().limits, &caps), FuelBudget::DEFAULT);
+    let asked = toml("init-fuel = 5000000000\ncall-fuel = 300000000\nframe-fuel = 600000000");
+    assert_eq!(
+        FuelBudget::for_mod(&asked.limits, &caps),
+        FuelBudget { init: 5_000_000_000, call: 300_000_000, frame: 600_000_000 }
+    );
+    let greedy = toml("init-fuel = 9223372036854775807\ncall-fuel = 9223372036854775807");
+    assert_eq!(FuelBudget::for_mod(&greedy.limits, &caps), FuelBudget { init: caps.init, call: FRAME_FUEL, frame: FRAME_FUEL });
+    // A player cap below the default lowers the default too.
+    let tight = FuelBudget { init: 1_000, call: 10, frame: 100 };
+    assert_eq!(FuelBudget::for_mod(&Manifest::parse(MANIFEST).unwrap().limits, &tight), FuelBudget { init: 1_000, call: 10, frame: 100 });
 }
 
 #[test]

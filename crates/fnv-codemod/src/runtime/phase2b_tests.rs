@@ -275,6 +275,76 @@ fn phase2b_two_way_rust_luau_parity() {
 }
 
 #[test]
+fn vehicle_hit_reaches_luau_without_combat_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(dir.path().join("main.luau"), r#"
+        function on_init()
+            assert(events_v02.subscribe("vehicle-hit"))
+        end
+        function on_event_v02(kind, hit)
+            assert(kind == "vehicle-hit" and hit.vehicle == 73)
+            assert(hit.point.x == 1 and hit.point.y == 2 and hit.point.z == 3)
+            assert(hit.normal.z == 1 and hit.weapon == 10 and hit.projectile == 20)
+            assert(hit.damage == 17.5 and hit.shooter == 30)
+            storage.set("received", hit.kind)
+        end
+    "#).unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    for (hitscan, kind) in [(true, "hitscan"), (false, "projectile")] {
+        bridge.push_event(EventV02::VehicleHit {
+            vehicle: 73, point: [1.0, 2.0, 3.0], normal: [0.0, 0.0, 1.0],
+            damage: 17.5, weapon: 10, projectile: 20, shooter: 30, hitscan,
+        });
+        h.drain_phase2b_events(Some(&mut game));
+        assert_eq!(h.snapshot()[ID].storage["received"], kind.as_bytes());
+    }
+}
+
+#[test]
+fn an_explosion_reaches_luau_once_with_the_shooter_as_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(dir.path().join("main.luau"), r#"
+        local seen, by = 0, {}
+        function on_init()
+            assert(events_v02.subscribe("explosion"))
+        end
+        function on_event_v02(kind, blast)
+            assert(kind == "explosion")
+            assert(blast.point.x == 1 and blast.point.y == 2 and blast.point.z == 3)
+            assert(blast.radius == 900 and blast.damage == 125 and blast.force == 40)
+            assert(blast.weapon == 10 and blast.explosion == 20)
+            assert(blast.shooter == 4278190081 and blast.shooter_key == "4278190081")
+            by[blast.shooter_key] = (by[blast.shooter_key] or 0) + 1
+            seen += 1
+            storage.set("seen", tostring(seen) .. ":" .. tostring(by["4278190081"]))
+        end
+    "#).unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    for want in ["1:1", "2:2"] {
+        bridge.push_event(EventV02::Explosion {
+            point: [1.0, 2.0, 3.0], radius: 900.0, damage: 125.0, force: 40.0,
+            weapon: 10, explosion: 20, shooter: 0xFF00_0001,
+        });
+        h.drain_phase2b_events(Some(&mut game));
+        assert_eq!(h.snapshot()[ID].storage["seen"], want.as_bytes());
+    }
+}
+
+#[test]
 fn phase2b_permission_denials_in_luau() {
     let dir = tempfile::tempdir().unwrap();
     let package = p2b_package(dir.path(), Guest::Luau, "\"script.functions\", \"save\"");
@@ -336,4 +406,108 @@ fn phase2b_finished_handle_reclamation_frees_quota() {
     let reclaimed = h.drain_finished_phase2a_handles();
     assert_eq!(reclaimed, 1);
     assert_eq!(h.with_scope(|s| s.handles().len()), before - 1);
+}
+
+#[test]
+fn a_held_mod_hears_nothing_and_goes_on_from_the_same_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = p2b_package(dir.path(), Guest::Luau, r#""events", "save""#);
+    fs::write(dir.path().join("main.luau"), r#"
+        local heard = {}
+        local function note(what)
+            table.insert(heard, what)
+            storage.set("heard", table.concat(heard, " "))
+        end
+        function on_init()
+            events.subscribe("tick")
+            assert(events_v02.subscribe("vehicle-hit"))
+            assert(events_v02.subscribe("input-action"))
+        end
+        function on_event(kind) note(kind) end
+        function on_event_v02(kind) note(kind) end
+    "#).unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = seed_recording_host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+    h.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    let heard = |h: &Host| String::from_utf8(h.snapshot()[ID].storage["heard"].clone()).unwrap();
+    let hit = || EventV02::VehicleHit {
+        vehicle: 73, point: [0.0; 3], normal: [0.0, 0.0, 1.0],
+        damage: 1.0, weapon: 10, projectile: 20, shooter: 30, hitscan: true,
+    };
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(heard(&h), "tick");
+
+    h.set_held(true);
+    // The engine tells of one event itself; another waits in the bridge, with an input.
+    h.dispatch_event_v02(Some(&mut game), hit());
+    bridge.push_event(EventV02::InputAction { owner_mod_id: Some(ID.into()), name: "throw".into(), pressed: false });
+    for _ in 0..300 {
+        h.gameplay_stage(&mut game, Some(0.016));
+        h.gameplay_frame(&mut game);
+    }
+    assert_eq!(heard(&h), "tick", "nothing reaches a held mod");
+
+    h.set_held(false);
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(heard(&h), "tick vehicle-hit input-action tick", "kept, once and in order, and one frame's tick");
+
+    // A menu page's stage has no time and runs in the pause menu.
+    h.set_held(true);
+    h.dispatch_event_v02(Some(&mut game), hit());
+    h.gameplay_stage(&mut game, None);
+    assert_eq!(heard(&h), "tick vehicle-hit input-action tick vehicle-hit");
+    assert!(h.is_held(), "and the hold goes on after it");
+}
+
+#[test]
+fn a_luau_mod_reads_which_device_looks() {
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+
+function on_event()
+    storage.set("seen", tostring(input.pad_active()))
+end
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.luau"), SRC).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "pad-active"
+name = "Pad active"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "pad_active binding"
+permissions = ["events", "save", "input.bind"]
+function-prefix = "PadActive_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let p2b = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.set_phase2b_host(Arc::clone(&p2b) as Arc<dyn crate::phase2b::Phase2bHost>)
+        .unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    let seen = [false, true].map(|active| {
+        p2b.set_pad_snapshot(crate::phase2b::PadSnapshot {
+            active,
+            ..Default::default()
+        });
+        h.gameplay_stage(&mut game, Some(0.016));
+        String::from_utf8(h.snapshot()["pad-active"].storage["seen"].clone()).unwrap()
+    });
+    assert_eq!(seen, ["false", "true"]);
 }
