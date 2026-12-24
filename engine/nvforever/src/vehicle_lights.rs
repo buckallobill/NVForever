@@ -249,17 +249,22 @@ const REVERSE_COLOUR: [f32; 3] = [0.95, 0.96, 1.0];
 // The headlamps [design], per lamp: a car has two, a bike one. Cone angles are from the axis. Both beams take
 // the flashlight's near ramp ([`crate::lights::display_shader::flashlight_near_factor`]), so the strength goes
 // down the road without washing out what stands right at the bumper.
-const HEAD_LOW_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.75;
+const HEAD_LOW_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 2.4;
 const HEAD_HIGH_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 2.6;
 const HEAD_LOW_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 2.25;
 const HEAD_HIGH_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 3.25;
 const HEAD_LOW_RANGE: f32 = RANGE * 1.5;
 const HEAD_HIGH_RANGE: f32 = RANGE * 2.5;
-const HEAD_LOW_OUTER_DEG: f32 = 41.0;
-const HEAD_LOW_INNER_DEG: f32 = 8.0;
+// A car's low beam is narrower and flatter at the edge than a bike's: at its strength the wider cone put
+// more on an oncoming driver close by than the high beam does.
+const HEAD_LOW_OUTER_DEG_CAR: f32 = 36.0;
+const HEAD_LOW_INNER_DEG_CAR: f32 = 11.0;
+const HEAD_LOW_OUTER_DEG_BIKE: f32 = 41.0;
+const HEAD_LOW_INNER_DEG_BIKE: f32 = 8.0;
 const HEAD_HIGH_OUTER_DEG: f32 = 36.0;
 const HEAD_HIGH_INNER_DEG: f32 = 9.0;
-const HEAD_LOW_PITCH_RAD: f32 = -2.5_f32.to_radians();
+const HEAD_LOW_PITCH_RAD_CAR: f32 = -1.5_f32.to_radians();
+const HEAD_LOW_PITCH_RAD_BIKE: f32 = -2.5_f32.to_radians();
 const HEAD_HIGH_PITCH_RAD: f32 = -0.75_f32.to_radians();
 
 const TAIL_BRIGHTNESS: f32 = 0.25;
@@ -575,12 +580,24 @@ fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)
                 } else {
                     HEAD_LOW_BRIGHTNESS_CAR
                 },
-                inner_deg: HEAD_LOW_INNER_DEG,
-                outer_deg: HEAD_LOW_OUTER_DEG,
+                inner_deg: if is_bike {
+                    HEAD_LOW_INNER_DEG_BIKE
+                } else {
+                    HEAD_LOW_INNER_DEG_CAR
+                },
+                outer_deg: if is_bike {
+                    HEAD_LOW_OUTER_DEG_BIKE
+                } else {
+                    HEAD_LOW_OUTER_DEG_CAR
+                },
                 shadows: true,
                 near_ramp: true,
             },
-            HEAD_LOW_PITCH_RAD,
+            if is_bike {
+                HEAD_LOW_PITCH_RAD_BIKE
+            } else {
+                HEAD_LOW_PITCH_RAD_CAR
+            },
         )),
         HeadlightMode::High => Some((
             LightSpec::Spot {
@@ -1251,6 +1268,32 @@ mod tests {
             reverse_spec(vehicle_light_mask::REVERSE),
         ] {
             assert!(matches!(spec, Some(LightSpec::Spot { near_ramp: false, .. })), "{spec:?}");
+        }
+    }
+
+    #[test]
+    fn a_cars_low_beam_never_gives_an_oncoming_driver_more_than_its_high_beam() {
+        // What one lamp puts on a point `ahead`, `across` and `up` metres from it, as the display-value
+        // light does: the cone (squared, as Bevy's spot lights fall off) times the game's falloff.
+        let on = |mode, ahead: f32, across: f32, up: f32| {
+            let (LightSpec::Spot { range, brightness, inner_deg, outer_deg, near_ramp, .. }, pitch) =
+                headlight_spec(mode, false).unwrap();
+            let to = Vec3::new(ahead, up, across) * UNITS_PER_METRE;
+            let axis = Vec3::new(pitch.cos(), pitch.sin(), 0.0);
+            let (cos_inner, cos_outer) = (inner_deg.to_radians().cos(), outer_deg.to_radians().cos());
+            let cone = ((axis.dot(to.normalize()) - cos_outer) / (cos_inner - cos_outer)).clamp(0.0, 1.0);
+            let falloff = crate::lights::display_shader::display_attenuation(to.length(), range, near_ramp);
+            brightness * cone * cone * falloff
+        };
+        // The oncoming lane: 8 to 60 m ahead, 2.5 to 5 m over, an eye up to 0.8 m above the lamp.
+        for ahead in (8..=60).map(|m| m as f32) {
+            for across in [2.5, 3.0, 3.5, 4.0, 4.5, 5.0] {
+                for up in [0.0, 0.2, 0.4, 0.6, 0.8] {
+                    let low = on(HeadlightMode::Low, ahead, across, up);
+                    let high = on(HeadlightMode::High, ahead, across, up);
+                    assert!(low <= high, "{ahead} {across} {up}: low {low} high {high}");
+                }
+            }
         }
     }
 
