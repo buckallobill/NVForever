@@ -593,6 +593,37 @@ fn semi_automatic_cycle_and_reload() {
 }
 
 #[test]
+fn a_shot_held_back_does_not_leave_and_a_pulled_trigger_fires_after() {
+    let t = CombatTuning::default();
+    let w = WeaponStats { clip_size: 20, ..gun(20) };
+    let timing = Timing { fire_delay: 0.2, ..Timing::of(&w, &ClipTiming::default(), &t) };
+    let hold = |c: &mut Cycle| -> Vec<Event> {
+        (0..30)
+            .flat_map(|_| {
+                c.hold_back();
+                c.step(&t, Input { trigger: false, reload: false, dt: 0.05, carried: 0 })
+            })
+            .collect()
+    };
+    // Winding up as the hold starts: no shot leaves and no round is spent.
+    let mut c = Cycle::new(&w, timing, false, 20);
+    assert_eq!(shots(&c.step(&t, Input { trigger: true, reload: false, dt: 0.05, carried: 0 })), 0);
+    assert!(matches!(c.phase, Phase::WindUp { .. }));
+    let ev = hold(&mut c);
+    assert_eq!((shots(&ev), c.magazine), (0, 20), "{ev:?}");
+    // Let go with the trigger still pulled: a semi-automatic weapon fires its one shot.
+    assert_eq!(shots(&run(&mut c, &t, 40, 0.05, |_| true, 0)), 1);
+    // An automatic one stops under the hold and goes on by itself after it.
+    let auto = WeaponStats { automatic: true, ..w };
+    let mut c = Cycle::new(&auto, Timing::of(&auto, &ClipTiming::default(), &t), false, 20);
+    assert!(shots(&run(&mut c, &t, 40, 0.05, |_| true, 0)) > 1);
+    let left = c.magazine;
+    assert_eq!(shots(&hold(&mut c)), 0);
+    assert_eq!(c.magazine, left);
+    assert!(shots(&run(&mut c, &t, 40, 0.05, |_| true, 0)) > 1);
+}
+
+#[test]
 fn the_tweaks_keep_a_semi_auto_pull_and_reload_in_recovery() {
     // docs/design/tweaks.md: bSemiAutoQueue and bReloadWhileFiring.
     let t = CombatTuning::default();

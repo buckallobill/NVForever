@@ -1292,6 +1292,16 @@ fn install_input(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    // `consume_control("gunfire")` under a name of its own: call it each frame.
+    lib.set(
+        "hold_fire",
+        lua.create_function(|lua, ()| {
+            match input_camera::consume_control("gunfire") {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
     lua.globals().set("input", lib)?;
     Ok(())
 }
@@ -2108,6 +2118,27 @@ fn install_hud_overlay(lua: &Lua) -> Result<()> {
         lua.create_function(|lua, spec: Table| {
             match hud_overlay::draw_radial_menu(&parse_radial_menu_spec(&spec)?) {
                 Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "crosshair",
+        lua.create_function(|lua, ()| match nvforever_codemod::v04::crosshair::visible() {
+            Ok(visible) => {
+                let t = lua.create_table()?;
+                t.set("visible", visible)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    // `consume_control("crosshair")` under a name of its own: call it each frame.
+    lib.set(
+        "hide_crosshair",
+        lua.create_function(|lua, ()| {
+            match input_camera::consume_control("crosshair") {
+                Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
         })?,

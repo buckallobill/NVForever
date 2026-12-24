@@ -760,6 +760,12 @@ pub trait Phase2bHost: Send + Sync {
         None
     }
 
+    /// Whether the engine's own crosshair shows, as last drawn; a mod's `crosshair` hold
+    /// does not count.
+    fn crosshair_visible(&self) -> bool {
+        false
+    }
+
     fn actors_in_radius(
         &self,
         _pos: [f32; 3],

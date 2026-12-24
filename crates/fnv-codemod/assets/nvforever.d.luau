@@ -540,13 +540,19 @@ declare input: {
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
-    -- For one frame: ask again every frame. Besides the game's controls, four names are no key:
+    -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
+    -- "gunfire" holds the player's shot (see hold_fire) and "crosshair" keeps the crosshair off
+    -- (see hud_overlay.hide_crosshair).
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
     -- the camera turns alone, "ride" holds the ridden bike (no gas, steering or lean, handbrake on),
     -- and "pause" keeps Esc (and a controller's Start) from the pause menu for a mod's own open
     -- menu; register_action takes "Escape" to hear the press. The third press in a row within 3 s
     -- opens the pause menu whatever a mod asks.
     consume_control: (control_name: string) -> (boolean?, HostError?),
+    -- Call it each frame the player's shot is to be held: no shot or throw starts, no ammo,
+    -- sound or recoil, and a trigger still pulled fires once the mod stops calling. Melee and
+    -- VATS mode's shots are not held. The same as consume_control("gunfire"). Needs input.bind.
+    hold_fire: () -> (boolean?, HostError?),
 }
 
 --- hide-head shows the local third-person body and weapon without the head or separate arms rig. The layer supplies the eye.
@@ -671,6 +677,13 @@ declare hud_overlay: {
     update_text: (handle: OwnedHandle, spec: HudTextSpec) -> (boolean?, HostError?),
     draw_icon: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_radial_menu: (spec: RadialMenuSpec) -> (OwnedHandle?, HostError?),
+    -- Whether the engine's crosshair shows, as last drawn (api 0.4, ui.overlay): false in
+    -- menus, down true iron sights or a scope, and when the player has it off. A mod's own
+    -- hide_crosshair does not count.
+    crosshair: () -> ({ visible: boolean }?, HostError?),
+    -- Call it each frame the crosshair is to stay off, for a mark of the mod's own; the
+    -- prompt stays. The same as input.consume_control("crosshair"), so it needs input.bind.
+    hide_crosshair: () -> (boolean?, HostError?),
 }
 
 declare combat: {

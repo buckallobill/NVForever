@@ -40,6 +40,7 @@ use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
 use fnv_sim::FormId;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -2429,6 +2430,10 @@ pub struct ControlConsumeState {
     turn: Vec<String>,
     /// The mods holding the bike the player rides this frame ([`Self::holds_ride`]).
     ride: Vec<String>,
+    /// The mods holding the player's shot this frame ([`Self::holds_gunfire`]).
+    gunfire: Vec<String>,
+    /// The mods keeping the crosshair off this frame ([`Self::holds_crosshair_off`]).
+    crosshair: Vec<String>,
     pause: PauseHold,
 }
 
@@ -2455,7 +2460,7 @@ pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty()
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty()
     }
 
     /// Whether this Esc press, at `now` real seconds, is a mod's and opens no pause menu.
@@ -2486,6 +2491,10 @@ impl ControlConsumeState {
             Some(&mut self.turn)
         } else if name.eq_ignore_ascii_case("ride") {
             Some(&mut self.ride)
+        } else if name.eq_ignore_ascii_case("gunfire") {
+            Some(&mut self.gunfire)
+        } else if name.eq_ignore_ascii_case("crosshair") {
+            Some(&mut self.crosshair)
         } else {
             None
         }
@@ -2551,12 +2560,26 @@ impl ControlConsumeState {
         !self.ride.is_empty()
     }
 
+    /// A mod holds the player's shot (`gunfire`): no shot or throw starts, and a trigger
+    /// still pulled fires once the mod lets go (`crate::combat::fire`). Melee and VATS
+    /// mode's shots are not held.
+    pub fn holds_gunfire(&self) -> bool {
+        !self.gunfire.is_empty()
+    }
+
+    /// A mod keeps the crosshair off (`crosshair`), for a mark of its own; the prompt stays.
+    pub fn holds_crosshair_off(&self) -> bool {
+        !self.crosshair.is_empty()
+    }
+
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
         self.entries.clear();
         self.stance.clear();
         self.turn.clear();
         self.ride.clear();
+        self.gunfire.clear();
+        self.crosshair.clear();
         self.pause.held = std::mem::take(&mut self.pause.asked);
     }
 
@@ -2570,7 +2593,7 @@ impl ControlConsumeState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        for holders in [&mut self.stance, &mut self.turn, &mut self.ride] {
+        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair] {
             holders.retain(|o| o != owner);
         }
         self.pause.asked.retain(|o| o != owner);
@@ -3588,6 +3611,7 @@ pub struct Phase2bBridge {
     terrain_sculpt_provider: Arc<RwLock<Option<TerrainSculptProvider>>>,
     phase3g: Arc<RwLock<Option<crate::codemod_p3g::Phase3gBridge>>>,
     attached_look: Arc<RwLock<Option<[f32; 2]>>>,
+    crosshair: Arc<AtomicBool>,
 }
 
 impl Phase2bBridge {
@@ -3653,6 +3677,11 @@ impl Phase2bBridge {
 
     pub fn set_attached_camera_look(&self, look: Option<[f32; 2]>) {
         *self.attached_look.write().unwrap_or_else(PoisonError::into_inner) = look;
+    }
+
+    /// Whether the engine's crosshair shows, from the pass that draws it (`crate::reticle`).
+    pub fn set_crosshair_visible(&self, visible: bool) {
+        self.crosshair.store(visible, Ordering::Relaxed);
     }
 
     pub fn publish_input_snapshot(
@@ -3756,6 +3785,10 @@ impl Phase2bHost for Phase2bBridge {
 
     fn attached_camera_look(&self) -> Option<[f32; 2]> {
         *self.attached_look.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn crosshair_visible(&self) -> bool {
+        self.crosshair.load(Ordering::Relaxed)
     }
 
     fn pad_snapshot(&self) -> PadSnapshot {
@@ -5275,6 +5308,21 @@ mod tests {
         for name in ["Escape", "esc"] {
             assert_eq!(parse_dynamic_bind(name).and_then(|b| b.key), Some(KeyCode::Escape), "{name}");
         }
+    }
+
+    #[test]
+    fn a_shot_and_the_crosshair_are_held_for_one_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "gunfire") && !c.holds_gunfire());
+        assert!(c.consume_control("aim", " GunFire ") && c.consume_control("aim", "crosshair"));
+        assert!(c.holds_gunfire() && c.holds_crosshair_off() && !c.is_empty());
+        assert!([Control::Use, Control::Block].iter().all(|&k| !c.is_consumed(k)), "the trigger stands");
+        c.clear_frame();
+        assert!(!c.holds_gunfire() && !c.holds_crosshair_off() && c.is_empty());
+        // A mod that is retired lets go at once; another's hold stands.
+        assert!(c.consume_control("aim", "gunfire") && c.consume_control("other", "crosshair"));
+        c.retire_owner("aim");
+        assert!(!c.holds_gunfire() && c.holds_crosshair_off());
     }
 
     #[test]

@@ -142,7 +142,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &["input-camera", "pad-input", "input-camera-ext"],
     ),
     v02("anim.play", "Play animations", &["animations"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay"]),
+    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "crosshair"]),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -405,6 +405,7 @@ const V04_GATED: &[&str] = &[
     "balance-game",
     "coop-players",
     "item-looks",
+    "crosshair",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -515,7 +516,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "animations" => Some("anim.play"),
         "spatial-query" => Some("game.read"),
         "events-v02" => Some("events"),
-        "hud-overlay" => Some("ui.overlay"),
+        "hud-overlay" | "crosshair" => Some("ui.overlay"),
         "combat-pipeline" => Some("combat.write"),
         "content" | "quests-world" | "rpg-economy" | "status-effects" | "item-looks" => Some("content.define"),
         "ai-patrols" => Some("ai.control"),
@@ -596,6 +597,15 @@ mod tests {
         }
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "surface").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("surface", None), Some("render.material"));
+    }
+
+    #[test]
+    fn the_crosshair_query_requires_v04_and_the_overlay_permission() {
+        for api in [ApiVersion::V03, ApiVersion::V031] {
+            assert!(import_rule(api, (0, 4, 0), "crosshair").is_err());
+        }
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "crosshair").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("crosshair", None), Some("ui.overlay"));
     }
 
     #[test]
