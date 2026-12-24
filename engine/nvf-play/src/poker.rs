@@ -674,13 +674,31 @@ fn log_events(s: &mut Session, events: &[Event], now: f32) {
 /// are played on the copy in order (`crate::coop_tables::poker`). A table that turns this
 /// player away closes the menu.
 #[allow(clippy::too_many_arguments)]
-fn follow(net: Res<PokerNet>, mut screen: ResMut<PokerScreen>, time: AidTime, tables: Option<Res<Tables>>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>, mut next: ResMut<NextState<PlayState>>) {
+fn follow(
+    net: Res<PokerNet>,
+    mut screen: ResMut<PokerScreen>,
+    time: AidTime,
+    tables: Option<Res<Tables>>,
+    extra: Option<Res<crate::extra_games::ExtraGames>>,
+    mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
+    mut next: ResMut<NextState<PlayState>>,
+) {
     let Some(s) = screen.0.as_mut() else { return };
     let Some(mut c) = s.coop.clone() else { return };
-    if !Tables::in_session(tables.as_deref()) {
-        // The session ended under the menu: the copy plays on as the single table.
+    if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
+        // The session ended under the menu, or the host turned Extra Co-op Games off (the
+        // shared tables are let go then, `shared::pump`): the copy plays on as the single
+        // table [design]. A copy's own shuffle is always the same one (the host picks the
+        // cards), so the table gets a new seed for the hands it deals from now on.
+        let now = time.elapsed_secs();
+        if s.table.street == Street::Over {
+            info!("poker: the table is not shared any more: the next hand is dealt alone");
+        } else {
+            info!("poker: the table is not shared any more: hand {} plays on alone", s.table.hand);
+        }
         s.coop = None;
-        s.next_hand = Some(time.elapsed_secs() + NEXT_HAND_SECONDS);
+        s.table.rng = ChaCha8Rng::seed_from_u64(seed_now(now));
+        s.next_hand = Some(now + NEXT_HAND_SECONDS);
         return;
     }
     if let Some(why) = net.refused {
@@ -1054,6 +1072,122 @@ mod tests {
             wins: Vec::new(),
             table_ref: None,
             coop: None,
+        }
+    }
+
+    const SHARED: u32 = 0x3333;
+
+    /// One game at a shared table: the host's own (`far` is `None`), or a guest's with the
+    /// host's tables beside it, joined by the messages the two would send.
+    struct Rig {
+        app: App,
+        far: Option<shared::PokerHost>,
+        t: f32,
+    }
+
+    impl Rig {
+        fn new(host: bool) -> Rig {
+            let me = if host { 0 } else { 1 };
+            let mut tables = Tables { on: true, me: Some(me), host, ..Default::default() };
+            tables.names.insert(0, "Host".into());
+            tables.names.insert(1, "Guest".into());
+            let mut extra = crate::extra_games::ExtraGames::default();
+            if host {
+                extra.set_own(true);
+            } else {
+                extra.set_host(Some(true));
+            }
+            let mut net = PokerNet::default();
+            net.arrive(SHARED, Casino::Tops, BUY_IN);
+            let seats = (0..=OPPONENTS).map(|i| Seat::new(&format!("Seat {i}"), BUY_IN, Style { tightness: 0.5, aggression: 0.5, bluff: 0.0 })).collect();
+            let mut s = new_session(Table::new(seats, SMALL_BLIND, BIG_BLIND, 1), Casino::Tops, BUY_IN, 0.0);
+            s.next_hand = None;
+            s.coop = Some(Coop { id: SHARED, me, hand: 0, played: 0, seat: None, asked: None });
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .init_resource::<Time<Real>>()
+                .init_resource::<crate::pause::PlayClock>()
+                .init_resource::<NextState<PlayState>>()
+                .insert_resource(net)
+                .insert_resource(tables)
+                .insert_resource(extra)
+                .insert_resource(PokerScreen(Some(s)))
+                .add_message::<PokerInput>()
+                .add_systems(Update, (shared::pump, follow, apply, step).chain());
+            Rig { app, far: (!host).then(shared::PokerHost::default), t: 0.0 }
+        }
+
+        /// A quarter second on, then the messages between the two games.
+        fn frame(&mut self) {
+            let dt = std::time::Duration::from_millis(250);
+            self.t += dt.as_secs_f32();
+            self.app.world_mut().resource_mut::<Time>().advance_by(dt);
+            self.app.world_mut().resource_mut::<Time<Real>>().advance_by(dt);
+            self.app.update();
+            let mut tables = self.app.world_mut().resource_mut::<Tables>();
+            let sent = std::mem::take(&mut tables.actions_out);
+            let Some(far) = self.far.as_mut() else { return };
+            for (table, _, blob) in sent {
+                far.handle(self.t, 1, table, &Intent::decode(&blob).expect("an ask reads"));
+            }
+            far.tick(self.t);
+            for (table, view) in far.tells() {
+                let blob = shared::Tell::State(view).encode().expect("a table fits");
+                tables.actions_in.push((0, table, crate::coop_tables::game::POKER, blob));
+            }
+        }
+
+        fn s(&self) -> &Session {
+            self.app.world().resource::<PokerScreen>().0.as_ref().unwrap()
+        }
+
+        /// Frames until `done`, at most `secs`.
+        fn until(&mut self, what: &str, secs: u32, done: impl Fn(&Session) -> bool) {
+            for _ in 0..secs * 4 {
+                if done(self.s()) {
+                    return;
+                }
+                self.frame();
+            }
+            assert!(done(self.s()), "not in {secs} s: {what}");
+        }
+    }
+
+    /// The host turns Extra Co-op Games off while a hand is on and it is this player's turn:
+    /// the hand goes on alone with the same cards and stacks, the player's choice counts,
+    /// the hand ends and the next one is dealt.
+    #[test]
+    fn a_hand_plays_on_alone_when_the_host_turns_the_extra_games_off() {
+        for host in [true, false] {
+            let who = if host { "host" } else { "guest" };
+            let mut r = Rig::new(host);
+            r.until("the player's turn in a shared hand", 600, |s| s.coop.is_some() && s.players_turn());
+            let of = |s: &Session| (s.table.hand, s.table.street, s.table.pot(), s.table.community.clone(), s.table.seats.iter().map(|x| (x.stack, x.hole.clone())).collect::<Vec<_>>());
+            let before = of(r.s());
+            assert_ne!(before.1, Street::Over, "{who}: in the middle of a hand");
+
+            {
+                let mut extra = r.app.world_mut().resource_mut::<crate::extra_games::ExtraGames>();
+                if host {
+                    extra.set_own(false);
+                } else {
+                    extra.set_host(Some(false));
+                }
+            }
+            r.frame();
+            assert!(r.s().coop.is_none(), "{who}: the table is the player's own");
+            assert!(r.app.world().resource::<PokerNet>().host.is_empty(), "{who}: no shared table is kept");
+            assert_eq!(of(r.s()), before, "{who}: the hand stands as it was");
+            assert!(r.s().players_turn(), "{who}: it is still the player's turn");
+
+            let stack = r.s().player().stack;
+            r.app.world_mut().write_message(PokerInput::Fold);
+            r.frame();
+            assert!(r.s().player().folded, "{who}: the player's choice counts");
+            r.until("the hand's end", 300, |s| s.table.street == Street::Over);
+            assert_eq!(r.s().player().stack, stack, "{who}: a folded hand costs what was in the pot, no more");
+            r.until("the next hand", 10, |s| s.table.hand == before.0 + 1 && s.table.street != Street::Over);
+            assert_eq!(r.s().player().hole.len(), 2, "{who}: dealt in");
         }
     }
 

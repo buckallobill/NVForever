@@ -140,7 +140,7 @@ rendering of the table with several players).
 
 ## 8. Left
 
-The same layer has no other game on it yet: roulette, slots, poker, Caravan (the tables'
+Roulette (§9), slots (§10) and poker (§11) are on the same layer. Not on it yet: Caravan (the tables'
 Caravan; the player-against-player Caravan of the interaction wheel is separate), darts,
 pool, arm wrestling, the drinking contest and fillet. Pool, darts and fillet are run by the
 mods' own scripts when those are installed, not by native code [design].
@@ -170,6 +170,10 @@ the world (its casino when the script gives none).
   at a wheel the guest has not walked up to, and asks faster than a burst of 16 and 6 a
   second. The host's table takes bets only while betting, never above the wheel's own
   maximum, and spins only for a seat that has bets down.
+- **A Finish Bet that was dropped.** The host's state says which seats have finished. A menu
+  whose Finish Bet the host does not hold after 1.5 s lets the player press it again, and tells
+  its bets again if the host does not have them either. One the host holds waits for the other
+  players' bets (60 s at most) [design].
 - **Left alone.** Alone in a session (or turned away), the menu plays as the single table.
   The ball's resting pocket, a spin's length and the pay-outs are the single table's.
 - **Casino Speed** (docs/design/tweaks.md) is each player's own screen and sound. The host's
@@ -205,6 +209,11 @@ Code: `coop_tables/poker.rs`, `poker.rs`. Game byte `POKER` (6). The table is th
 table (or the casino's).
 
 - **Gate.** The original has no poker, so shared poker is one of the games NVForever adds: it is shared only while the host's Extra Co-op Games row (Lobby page) is on; off, the table plays as alone [design, issue 5213]. Roulette and slots are the original's and are shared whenever co-op is on.
+- **The row turned off at an open table.** The host lets its poker tables go, and each game at
+  one plays on alone from there, as when the session ends: the hand on the table goes on with
+  the same cards and stacks, the opponents and the seats of the other players choose by the
+  opponents' rules, and the next hands are dealt by that game alone, from a shuffle of its own
+  [design]. Turned on again, a table opened after that is shared; the one still open is not.
 - **The host's table is the table.** Up to five players at the one table of the single menu,
   the seats nobody takes played by the opponents. A player that walks up sits at the next
   hand with its buy-in (100 to 200 caps, as alone); a player that leaves gets its stack back
@@ -225,7 +234,10 @@ table (or the casino's).
 - **What a game can read.** The cards of the hand are in the log, so a modified game could read
   the others' hole cards [design: accepted, as the blackjack table's hole card].
 
-Not proven by the tests: two real game windows over the network (the transport, the rendering
-of several players at a table).
+Run in two windows on one PC [observed: 2026-12-24, The Tops, a build with this branch's
+`afb46a68f6`]: hands 1 to 3 had the same table cards and the same stacks in both games; the same
+run had one shared roulette spin (§9) and one slot machine used in turn (§10). Not run: two PCs
+over a network, more than two players at a table, and the row turned off during a hand (a unit
+test covers that for the host's game and for a guest's).
 
 The shared roulette, slots and poker tables are the required negotiated feature 5213 revision 1 (`engine/nvf-coop/features/casino-tables.wire`, issue #5213, actions 2, 3 and 6): a build without it is refused at join, as with main's table games (7767, blackjack and matches; actions 1, 15, 16, 20-23), whose action bytes it does not share.

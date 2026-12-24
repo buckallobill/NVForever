@@ -166,7 +166,7 @@ pub struct Coop {
     /// (the spin under way when a player walks up is watched by nobody, not played).
     pub seen: Option<u32>,
     /// Finish Bet pressed: waiting for the others' bets and the host's ball (until the
-    /// bets change or the spin comes).
+    /// bets change, the spin comes, or the host turns out not to hold it: `ask_dropped`).
     pub asked: Option<f32>,
     /// That Finish Bet was pressed while the host's wheel still turned (a faster Casino
     /// Speed has the bets open again before the host's round is over): kept here and told
@@ -868,6 +868,10 @@ fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: Re
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
     let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
+    let held = v.seats.iter().any(|x| x.player == me && x.done);
+    if ask_dropped(c, held, time.elapsed_secs()) {
+        info!("roulette: the host does not hold this player's Finish Bet: it can be pressed again");
+    }
     let others: Vec<OtherBets> = v
         .seats
         .iter()
@@ -937,9 +941,29 @@ fn finish_early(mut net: ResMut<RouletteNet>, mut screen: ResMut<RouletteScreen>
     let now = time.elapsed_secs();
     if open && c.open_since.is_some_and(|t| now - t >= EARLY_FINISH_WAIT) {
         c.early = false;
+        // The host has it from here on: waited on like any other ([`ask_dropped`]).
+        c.asked = Some(now);
         net.ask(Intent::Spin);
         info!("roulette: spin asked of the host ({bets} bets down), finished before its wheel took bets");
     }
+}
+
+/// How long a Finish Bet is waited on before the host is taken to have dropped it (seconds)
+/// [design: as long as a choice at the shared poker table].
+const ASK_AGAIN: f32 = 1.5;
+
+/// Finish Bet was asked [`ASK_AGAIN`] ago and the host does not hold it (`held`: its seat for
+/// this player says finished): it was dropped, so the player can press again, and the bets
+/// are checked against the host's once more ([`resync`]), as they may have been dropped too.
+/// One the host holds waits for the others' bets as long as it takes, and one kept for the
+/// host's wheel (`early`) has not been asked yet ([`finish_early`]).
+fn ask_dropped(c: &mut Coop, held: bool, now: f32) -> bool {
+    if held || c.early || c.asked.is_none_or(|t| now - t <= ASK_AGAIN) {
+        return false;
+    }
+    c.asked = None;
+    c.synced = None;
+    true
 }
 
 /// The bets as the host takes them (a bet point's index, its stake): at most
@@ -1254,6 +1278,170 @@ mod tests {
         assert!(fastest.betting + 5.0 < fastest.open, "3x has its bets open well before the host's wheel: {fastest:?}");
     }
     use fnv_game::casino::Closed;
+
+    const WHEEL: u32 = 0x1234;
+    const ME: u8 = 1;
+
+    /// A guest's menu (player 1) at a shared wheel with 5 on S01, and the host's wheels.
+    struct Rig {
+        app: App,
+        host: shared::RouletteHost,
+        t: f32,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let mut table = Table::new(1, 100);
+            table.place("S01", 5, 100).unwrap();
+            let s = Session {
+                casino: FormId(7),
+                casino_name: String::new(),
+                chip: FormId(43),
+                model: None,
+                max_winnings: 1000,
+                table,
+                bet: 5,
+                cursor: "S01".into(),
+                phase: Phase::Betting,
+                chips: 100,
+                earnings: 0,
+                status: None,
+                help: None,
+                last: None,
+                banned: false,
+                forced: None,
+                rng: ChaCha8Rng::seed_from_u64(1),
+                luck_tilt: 0.0,
+                table_ref: None,
+                coop: Some(Coop { id: WHEEL, seen: Some(0), asked: None, early: false, open_since: None, synced: Some(0), others: Vec::new(), wait_line: None }),
+                speed: CasinoSpeed::X1,
+            };
+            let mut tables = Tables { on: true, me: Some(ME), host: false, ..Default::default() };
+            tables.names.insert(0, "Host".into());
+            tables.names.insert(ME, "Guest".into());
+            let mut net = RouletteNet::default();
+            net.arrive(WHEEL, 7, 1, 100);
+            let mut app = App::new();
+            app.init_resource::<Time>()
+                .init_resource::<crate::pause::PlayClock>()
+                .init_resource::<RouletteStats>()
+                .init_resource::<NextState<PlayState>>()
+                .insert_resource(net)
+                .insert_resource(tables)
+                .insert_resource(RouletteScreen(Some(s)))
+                .insert_resource(crate::sim::test_world::sim(Vec::new(), Vec::new()))
+                .add_message::<PlaySound>()
+                .add_message::<RatedSound>()
+                .add_message::<RouletteInput>()
+                .add_systems(Update, (follow, resync, finish_early, apply).chain());
+            let mut r = Rig { app, host: shared::RouletteHost::default(), t: 0.0 };
+            r.link();
+            r
+        }
+
+        fn frame(&mut self, secs: f32) {
+            self.t += secs;
+            self.app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(secs));
+            self.app.update();
+        }
+
+        /// What the menu asked goes to the host, and the wheel, if it changed, is told.
+        fn link(&mut self) {
+            for (table, intent) in self.asks() {
+                assert_eq!(self.host.handle(self.t, ME, table, &intent, &|id| id == 7, None), None);
+            }
+            self.tell();
+        }
+
+        fn tell(&mut self) {
+            for (_, v) in self.host.tells() {
+                self.app.world_mut().resource_mut::<RouletteNet>().view = Some(v);
+            }
+        }
+
+        /// What the menu asked, taken off its way to the host.
+        fn asks(&mut self) -> Vec<(u32, Intent)> {
+            std::mem::take(&mut self.app.world_mut().resource_mut::<RouletteNet>().out)
+        }
+
+        fn s(&self) -> &Session {
+            self.app.world().resource::<RouletteScreen>().0.as_ref().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_finish_bet_the_host_dropped_can_be_pressed_again_and_the_bets_are_told_again() {
+        let mut r = Rig::new();
+        r.app.world_mut().write_message(RouletteInput::Spin);
+        r.frame(0.1);
+        assert_eq!(r.asks(), vec![(WHEEL, Intent::Spin)], "asked, and lost before the host took it");
+        r.frame(1.0);
+        assert!(!r.s().can_finish(), "still waited on");
+        assert!(r.asks().is_empty());
+        r.frame(1.0);
+        assert!(r.s().can_finish(), "the host does not hold it: Finish Bet is back");
+        // The host never heard this player's bets either: they go out again.
+        r.link();
+        assert_eq!(r.host.view(WHEEL).unwrap().seats[0].bets, wire_bets(r.s()));
+        r.app.world_mut().write_message(RouletteInput::Spin);
+        r.frame(0.1);
+        r.link();
+        assert_eq!(r.host.view(WHEEL).unwrap().phase, shared::Phase::Spinning, "the second press throws the ball");
+    }
+
+    #[test]
+    fn a_finish_bet_kept_for_the_hosts_wheel_counts_as_dropped_only_once_it_was_asked() {
+        let mut r = Rig::new();
+        // The host's wheel at a round this screen has already shown (a faster Casino Speed).
+        let wheel = |r: &mut Rig, round, phase| {
+            let mut net = r.app.world_mut().resource_mut::<RouletteNet>();
+            let v = net.view.as_mut().expect("the wheel was told");
+            (v.round, v.phase) = (round, phase);
+        };
+        wheel(&mut r, 1, shared::Phase::Spinning);
+        r.app.world_mut().resource_mut::<RouletteScreen>().0.as_mut().unwrap().coop.as_mut().unwrap().seen = Some(1);
+        r.app.world_mut().write_message(RouletteInput::Spin);
+        for _ in 0..4 {
+            r.frame(1.0);
+            assert!(!r.s().can_finish(), "kept, not dropped");
+            assert!(r.asks().is_empty(), "nothing is asked while the wheel turns");
+        }
+        // It takes bets again: the bets are told at once, Finish Bet after the wait.
+        wheel(&mut r, 2, shared::Phase::Betting);
+        r.frame(0.1);
+        let mine = wire_bets(r.s());
+        assert_eq!(r.asks(), vec![(WHEEL, Intent::Bets(mine.clone()))]);
+        r.frame(EARLY_FINISH_WAIT - 0.5);
+        assert!(!r.s().can_finish() && r.asks().is_empty(), "still kept");
+        r.frame(0.6);
+        assert_eq!(r.asks(), vec![(WHEEL, Intent::Spin)]);
+        // Asked now, and lost: waited on as long as any other, then back.
+        r.frame(1.0);
+        assert!(!r.s().can_finish(), "waited on from when it was asked, not from the press");
+        r.frame(1.0);
+        assert!(r.s().can_finish(), "the host does not hold it: Finish Bet is back");
+        assert_eq!(r.asks(), vec![(WHEEL, Intent::Bets(mine))], "and the bets are told again");
+    }
+
+    #[test]
+    fn a_finish_bet_the_host_holds_waits_for_the_others() {
+        let mut r = Rig::new();
+        // Another player has a bet down and has not finished.
+        r.host.handle(r.t, 0, WHEEL, &Intent::Arrive { casino: 7, min: 1, max: 100 }, &|id| id == 7, None);
+        r.host.handle(r.t, 0, WHEEL, &Intent::Bets(vec![(0, 10)]), &|id| id == 7, None);
+        let mine = wire_bets(r.s());
+        r.host.handle(r.t, ME, WHEEL, &Intent::Bets(mine), &|id| id == 7, None);
+        r.tell();
+        r.app.world_mut().write_message(RouletteInput::Spin);
+        r.frame(0.1);
+        r.link();
+        for _ in 0..10 {
+            r.frame(1.0);
+        }
+        assert!(!r.s().can_finish(), "the host holds it: no second ask");
+        assert!(r.s().coop.as_ref().unwrap().wait_line.is_some(), "the player is told who is waited for");
+        assert!(r.asks().is_empty());
+    }
 
     #[test]
     fn the_aid_reads_its_steps() {

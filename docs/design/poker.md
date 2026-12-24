@@ -143,5 +143,6 @@ players at the one table, the seats nobody takes played by the opponents of §2,
 and every opponent's choice made by the host's game and told to every game; each game plays the
 hand on its own copy of the table, turned so that its player is the bottom seat. A player walks
 up with its own buy-in (§3), sits at the next hand, and leaves with its own stack (a hand it is in
-is folded for it). Outside a session nothing here applies. Details, the messages and the host's
+is folded for it). When the session ends, or the host turns Extra Co-op Games off, the menu plays
+on alone from the hand it is in. Outside a session nothing here applies. Details, the messages and the host's
 checks: [coop-shared-tables](../spec-notes/coop-shared-tables.md) §11.
