@@ -5773,7 +5773,7 @@ mod tests {
         observer.guest_handle(Msg::State { id: 2, seq: 5000, state: state(1.0) }, addr(1), now);
         observer.take_events();
         observer.guest_handle(Msg::State { id: 2, seq: 1, state: state(2.0) }, addr(1), now);
-        assert_eq!(observer.take_events(), vec![Event::State { id: 2, state: state(2.0) }]);
+        assert!(matches!(observer.take_events().as_slice(), [Event::State { id: 2, state: s, .. }] if *s == state(2.0)));
     }
 
     /// A guest whose packets stop is lost, not dropped, and gets its own id back when it

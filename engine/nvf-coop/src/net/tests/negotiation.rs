@@ -462,9 +462,9 @@ fn mixed_weapon_check_builds_join_and_omit_joining() {
         assert_eq!(next_state(&mut host).more, more_flag::IN_MENU);
         // A peer that sets the bit anyway cannot influence the host's door checks.
         host.handle(&encode(&Msg::State { id: 1, seq: 10, state: joining }), addr(2), now);
-        assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state } if state.more == more_flag::IN_MENU)));
+        assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state, .. } if state.more == more_flag::IN_MENU)));
         guest.handle(&encode(&Msg::State { id: 0, seq: 10, state: joining }), addr(1), now);
-        assert!(guest.take_events().iter().any(|e| matches!(e, Event::State { id: 0, state } if state.more == more_flag::IN_MENU)));
+        assert!(guest.take_events().iter().any(|e| matches!(e, Event::State { id: 0, state, .. } if state.more == more_flag::IN_MENU)));
     }
 }
 
@@ -518,7 +518,7 @@ fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
     new.tick(now);
     old.tick(now);
     host.tick(now);
-    assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state } if state.more == more_flag::JOINING)));
+    assert!(host.take_events().iter().any(|e| matches!(e, Event::State { id: 1, state, .. } if state.more == more_flag::JOINING)));
     assert_eq!(next_state(&mut old).more, 0);
 
     let checks = [
