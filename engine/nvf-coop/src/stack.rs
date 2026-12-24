@@ -143,10 +143,8 @@ struct Shared {
     /// A guest: the host's key, once its session is made and the service's key for the host
     /// was the one it answered with (a joined-by-address game has none).
     host_key: Option<[u8; 32]>,
-    /// A guest: the address its session with the host is at, once it is made.
-    host_at: Option<SocketAddr>,
-    /// This game's local ports (IPv4, IPv6).
-    ports: (Option<u16>, Option<u16>),
+    /// A guest's last proved direct route to the host.
+    resume: Option<Resume>,
     banned: Vec<[u8; 32]>,
     /// Keys kicked without a ban, each refused until its time ([`KICK_HOLD`]).
     kicked: Vec<([u8; 32], Instant)>,
@@ -246,12 +244,7 @@ impl Control {
     /// None before the session is made, and for a host reached through another player or
     /// a relay: that path is not an address the next run can ask at.
     pub fn resume(&self) -> Option<Resume> {
-        let s = lock(&self.0);
-        let host = s.host_at?;
-        if !matches!(Path::of(host), Path::Lan | Path::Direct) {
-            return None;
-        }
-        Some(Resume { host, host_key: *s.keys.get(&host)?, v4: s.ports.0, v6: s.ports.1 })
+        lock(&self.0).resume
     }
 
     /// Whether `key` is banned in this lobby.
@@ -359,8 +352,7 @@ impl Inner {
     fn new(socks: Sockets, me: Identity, host: bool, lobby: Option<u32>) -> (Self, Control) {
         let mut secure = Secure::new(me);
         secure.set_lobby(lobby);
-        let ports = (socks.local_addr().ok().filter(SocketAddr::is_ipv4).map(|a| a.port()), socks.local_addr_v6().map(|a| a.port()));
-        let shared = Arc::new(Mutex::new(Shared { ports, ..Shared::default() }));
+        let shared = Arc::new(Mutex::new(Shared::default()));
         let s = Self {
             socks,
             secure,
@@ -604,6 +596,15 @@ impl Inner {
             }
             self.open(&bytes, from, now);
         }
+        if let Some(host) = self.host_path {
+            let resume = self.secure.remote_key(host).filter(|_| matches!(Path::of(host), Path::Lan | Path::Direct)).map(|host_key| Resume {
+                host,
+                host_key,
+                v4: self.socks.local_v4_port_to(host),
+                v6: self.socks.local_addr_v6().map(|a| a.port()),
+            });
+            lock(&self.shared).resume = resume;
+        }
     }
 
     /// A guest: a packet of a player it relays, to the host in a frame (module notes).
@@ -644,7 +645,6 @@ impl Inner {
                         lock(&self.shared).host_key = Some(key);
                     }
                     self.host_path = Some(at);
-                    lock(&self.shared).host_at = Some(at);
                     self.host_heard = Some(now);
                     self.host_lost = false;
                     for m in std::mem::take(&mut self.waiting) {
@@ -994,6 +994,23 @@ mod tests {
         let (_, ge) = run(&mut host, &mut guest, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
         assert!(ge.contains(&Event::Welcomed(1)), "the same player, in its place again: {ge:?}");
         assert_eq!(ctl.resume().map(|r| r.host), Some(at), "and the run after it can go back too");
+    }
+
+    /// A direct route may use a retained birthday-punch socket instead of the main port.
+    #[test]
+    fn a_guests_next_run_reuses_the_kept_punch_port() {
+        let (mut host, _, at) = host_session();
+        let me = Identity::generate();
+        let socks = Sockets::guest(&[at]).unwrap();
+        let [port]: [u16; 1] = socks.open_extras(1, 1).try_into().expect("one spare loopback socket");
+        assert_ne!(socks.local_addr().unwrap().port(), port);
+        socks.close_extras(1, Some((port, at)));
+        let (stack, ctl) = Stack::guest(socks, me.clone(), 0);
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[at], 0, "Guest", token_of(&me.public()));
+        let (_, events) = run(&mut host, &mut guest, |e| e.contains(&Event::Welcomed(1)));
+        assert!(events.contains(&Event::Welcomed(1)), "{events:?}");
+        assert_eq!(ctl.resume().and_then(|r| r.v4), Some(port));
     }
 
     /// Going straight back, only the host the run before was with is taken: something else

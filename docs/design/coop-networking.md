@@ -453,6 +453,14 @@ Each phase is its own pull request with an issue first (CLAUDE.md), once this le
    the path, or a host reached through another player or a relay, which is no address to go
    back to) the new run joins by the lobby's code as before, and the host is asked. The host
    never skips its question on a key that is only claimed. Wire format unchanged.
+   [design] The load after a main-menu join uses the same handoff once welcomed. If the
+   successor fails to start, the surviving run tries the saved direct route before the
+   code. Direct return uses the IPv4 port that reached the host, including a kept NAT
+   punch socket. When a kick or lobby closure is received while the guest waits for the
+   autosave before loading, the autosave completes and the lobby-ended flow takes over.
+   A guest that comes back this way keeps its slot, so the host keeps what it knows of its
+   trades: each trade numbers its buys from a random start, so the new run's first buys are
+   not taken for the old run's.
 3. ~~Where the Worker lives~~ **Decided 2026-11-24:** a repository of its own, like the other
    Cloudflare applications.
 4. ~~Peer relay default~~ **Decided 2026-11-24: on** (the Relay for other players row).

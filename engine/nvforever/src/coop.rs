@@ -306,6 +306,44 @@ fn carried_resume() -> Option<nvf_coop::stack::Resume> {
     nvf_coop::stack::Resume::parse(&text?)
 }
 
+/// The way back a guest's load hands to the next run (pure): the link's own, and before
+/// the host answered, the one this run was started with for the same lobby. Once welcomed
+/// without one (the path goes through another player or a relay), none.
+fn resume_to_carry(
+    own: Option<nvf_coop::stack::Resume>,
+    welcomed: bool,
+    code: &str,
+    carried: Option<&(String, nvf_coop::stack::Resume)>,
+) -> Option<nvf_coop::stack::Resume> {
+    own.or_else(|| carried.filter(|(c, _)| !welcomed && c == code).map(|(_, r)| *r))
+}
+
+/// A guest's load: the new run joins the same lobby (the link is let go without a
+/// goodbye, as a host's is, so the host keeps its place a while). This run stops looking
+/// for the host: a second link from it would take the new run's place.
+fn hand_over_join(coop: &mut Coop) {
+    let Some(code) = coop.joined_code.clone() else { return };
+    let welcomed = coop.joining == Joining::Found || coop.link.as_ref().is_some_and(|l| l.id().is_some());
+    let own = coop.control.as_ref().and_then(nvf_coop::stack::Control::resume);
+    let resume = resume_to_carry(own, welcomed, &code, coop.carried.as_ref());
+    match &resume {
+        Some(r) => info!("co-op: a load restarts the game: the new run goes straight back to the host at {} (or joins {code} again)", r.host),
+        None => info!("co-op: a load restarts the game: the new run joins {code} again"),
+    }
+    carry_join(&code, &coop.join_password);
+    carry_resume(resume);
+    if let Some(link) = coop.link.take() {
+        link.abandon();
+    }
+    coop.control = None;
+    coop.going_back = None;
+    if coop.joining == Joining::Finding {
+        coop.joining = Joining::Idle;
+        coop.finding_since = None;
+    }
+    coop.handed_off = true;
+}
+
 /// What a join from the main menu does this frame (pure).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuJoin {
@@ -421,6 +459,9 @@ pub(crate) struct Coop {
     /// A guest's run that a load started is asking at its host's address ([`GoBack`]):
     /// the lobby's code to join by when nothing answers, and the address.
     going_back: Option<(String, std::net::SocketAddr)>,
+    /// The way back a load carried to this run, with its lobby's code: it goes on to the
+    /// next run when this one loads again before the host answered ([`resume_to_carry`]).
+    carried: Option<(String, nvf_coop::stack::Resume)>,
     browse_job: Option<browse::BrowseJob>,
     browse: Browse,
     browse_at: f32,
@@ -621,6 +662,7 @@ impl Coop {
             join_password: String::new(),
             joined_code: None,
             going_back: None,
+            carried: None,
             browse_job: None,
             browse: Browse::Idle,
             browse_at: f32::NEG_INFINITY,
@@ -754,6 +796,8 @@ impl Plugin for CoopPlugin {
         // command line it was started with says (`leave`).
         let ended = std::env::var_os(leave::NO_LOBBY_ENV).is_some();
         std::env::remove_var(leave::NO_LOBBY_ENV);
+        let join = carried_join();
+        let resume = carried_resume();
         if ended {
             info!("co-op: the lobby ended in the run before: not hosting or joining");
         } else if let Some(port) = c.host {
@@ -764,9 +808,9 @@ impl Plugin for CoopPlugin {
             coop.not_hosted_again();
         } else if let Some(join) = c.join.as_deref() {
             coop.start_joining(join);
-        } else if let Some((code, password)) = carried_join() {
+        } else if let Some((code, password)) = join {
             coop.join_password = password;
-            match carried_resume() {
+            match resume {
                 Some(r) => coop.start_going_back(&code, &r),
                 None => {
                     info!("co-op: joining {code} again (a load restarted the game)");
@@ -854,7 +898,7 @@ impl Plugin for CoopPlugin {
             // Always: this player's own menus pause the world in single player too
             // (`nvf_play::coop_hold`).
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
-            .add_systems(Update, (track_place, hand_over_on_load).run_if(coop_runs))
+            .add_systems(Update, (track_place, hand_over_on_load.after(leave::guest_leaves).before(crate::handoff::leave)).run_if(coop_runs))
             // Always: a join that failed is told on the screen it was asked from.
             .add_systems(Update, tell_failed_join.after(connect::poll).after(take_events))
             // Always: outside a lobby it discards this player's queued item uses, so a lobby
@@ -875,7 +919,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
-            .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
+            .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
             // Skipped before a lobby, their readers may see the last frame's main menu or quit
             // request on the frame one opens: the game is leaving then anyway.
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
@@ -1477,10 +1521,12 @@ impl Coop {
     /// host is not asked about this game again. `code` is the lobby's, joined by when the
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
+        self.carried = Some((code.to_string(), *r));
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
                 self.link = Some(link);
+                self.session_seen = true;
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1521,6 +1567,7 @@ impl Coop {
         self.repl.summon = None;
         self.joined_code = None;
         self.going_back = None;
+        self.carried = None;
         self.link = None;
         self.control = None;
         self.awaiting_host = false;
@@ -1889,14 +1936,17 @@ fn lobby(
         MenuJoin::Forget => coop.load_on_welcome = None,
         MenuJoin::Load => {
             if let Some((save, code, password)) = coop.load_on_welcome.take() {
-                // The load restarts the game and the link does not go across ([`carry_join`]):
-                // this one says goodbye, and the save's run joins again.
                 info!("co-op: the host let this game in: loading {} to join with", save.display());
-                coop.link = None;
-                coop.control = None;
-                carry_join(&code, &password);
-                coop.joining = Joining::Finding;
-                coop.finding_since = None;
+                // Keep the welcomed guest until hand_over_on_load can carry its route.
+                // A join without a network code still uses its existing code-only handoff.
+                if coop.joined_code.is_none() {
+                    coop.link = None;
+                    coop.control = None;
+                    carry_join(&code, &password);
+                    carry_resume(None);
+                    coop.joining = Joining::Finding;
+                    coop.finding_since = None;
+                }
                 loads.write(nvf_play::save::LoadRequest { path: save });
             }
         }
@@ -2033,30 +2083,19 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
     if h.leaving() && h.loading() && coop.is_host() && !coop.local_only() && !coop.handed_off {
         connect::hand_over(coop);
     } else if h.leaving() && h.loading() && coop.is_guest() && !coop.handed_off {
-        // A guest's load: the new run joins the same lobby (the link is let go without a
-        // goodbye, as a host's is, so the host keeps its place a while).
-        if let Some(code) = coop.joined_code.clone() {
-            let resume = coop.control.as_ref().and_then(nvf_coop::stack::Control::resume);
-            match &resume {
-                Some(r) => info!("co-op: a load restarts the game: the new run goes straight back to the host at {} (or joins {code} again)", r.host),
-                None => info!("co-op: a load restarts the game: the new run joins {code} again"),
-            }
-            carry_join(&code, &coop.join_password);
-            carry_resume(resume);
-            if let Some(link) = coop.link.take() {
-                link.abandon();
-            }
-            coop.control = None;
-            coop.handed_off = true;
-        }
+        hand_over_join(coop);
     } else if !h.leaving() && coop.handed_off && coop.joined_code.is_some() {
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
         let _ = carried_join();
-        let _ = carried_resume();
         let code = coop.joined_code.clone().unwrap_or_default();
-        info!("co-op: the new run did not take over: joining {code} again");
-        coop.start_joining(&code);
+        if let Some(resume) = carried_resume() {
+            info!("co-op: the new run did not take over: going straight back to the host");
+            coop.start_going_back(&code, &resume);
+        } else {
+            info!("co-op: the new run did not take over: joining {code} again");
+            coop.start_joining(&code);
+        }
     } else if !h.leaving() && coop.handed_off {
         coop.handed_off = false;
         info!("co-op: the new run did not take over: hosting the lobby again");
@@ -6753,6 +6792,40 @@ mod tests {
         for j in [Joining::Idle, Joining::Finding, Joining::Found, Joining::Failed("x".into())] {
             assert_eq!(menu_join_step(false, &j), MenuJoin::Wait);
         }
+    }
+
+    #[test]
+    fn a_welcomed_menu_join_keeps_its_link_until_load_handoff() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut coop = Coop::new("Guest".into());
+        let code = "127.0.0.1:27015";
+        let at = code.parse().unwrap();
+        let sockets = nvf_coop::sockets::Sockets::guest(&[at]).unwrap();
+        let me = nvf_coop::noise::Identity::generate();
+        let token = nvf_coop::stack::token_of(&me.public());
+        let (stack, ctl) = nvf_coop::stack::Stack::guest(sockets, me, 0);
+        let admission = stack.admission();
+        coop.link = Some(Link::new(Session::join_on(Box::new(stack), Box::new(admission), &[at], 0, "Guest", token)).unwrap());
+        coop.control = Some(ctl);
+        coop.joined_code = Some(code.into());
+        coop.joining = Joining::Found;
+        let path = std::path::PathBuf::from("menu-save.fos");
+        coop.load_on_welcome = Some((path.clone(), code.into(), String::new()));
+        let mut app = App::new();
+        app.insert_resource(coop)
+            .init_resource::<Time<Real>>()
+            .init_resource::<LobbyState>()
+            .init_resource::<CoopSwitch>()
+            .add_message::<LobbyRequest>()
+            .add_message::<nvf_play::save::LoadRequest>();
+        app.world_mut().run_system_once(lobby).unwrap();
+
+        let coop = app.world().resource::<Coop>();
+        assert!(coop.link.is_some() && coop.control.is_some());
+        assert_eq!(coop.joining, Joining::Found);
+        let mut loads = app.world_mut().resource_mut::<Messages<nvf_play::save::LoadRequest>>();
+        assert_eq!(loads.drain().last().map(|r| r.path), Some(path));
     }
 
     /// Each way a join from the main menu fails: no save loads, and the Join screen says
