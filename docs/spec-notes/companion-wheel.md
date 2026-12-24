@@ -189,6 +189,10 @@ scripts do the work [observed, FalloutNV.esm]:
   wait does not. Seen in the original: a teammate's IsSneaking followed the player's in the
   same sample, on and off; with the teammate flag cleared, the same NPC on its Follow
   package did not sneak [observed: npc-behaviour-compare.md §15.1].
+- [design, #9094] In co-op, a guest-led teammate on a Follow or Accompany package
+  targeting the player mirrors the stance sent by its own guest leader. A missing,
+  disconnected or loading stand-in contributes no sneak stance. The host shares the
+  guest-led teammate's stance even when its body is drawn only on a guest's screen.
 - As it starts it says FollowersStealthing ("Going stealthy…", Cass's line) when it has a
   line and is not saying another [hypothesis: when the topic is said]
   (`Game::companions_sneak`).
