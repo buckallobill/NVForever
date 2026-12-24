@@ -565,6 +565,10 @@ declare input: {
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- Whether the controller is the device in use this frame (WIT pad-input.pad-active). "look-x"
+    -- and "look-y" differ by device: the right stick, -1..1 with up positive, or the mouse's
+    -- motion with down positive. False while the mod has no input (a menu, an unfocused window).
+    pad_active: () -> boolean,
     -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
     -- "gunfire" holds the player's shot (see hold_fire), "crosshair" keeps the crosshair off
     -- (see hud_overlay.hide_crosshair) and "sights" keeps a gun from being aimed: no sights,

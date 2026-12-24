@@ -69,7 +69,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `ui-menus` | `ui_menus` | `v03::ui_menus` |
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
-| `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
+| `pad-input` | `input.pad_active` only (the rest is not in Luau yet) | `v03::pad_input` |
 
 API `0.3` adds two guest exports:
 - **Events (`events-v03`):** `on_event_v03(kind, data)` in Luau and
@@ -199,7 +199,10 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `clear-reverb-zone`, `clear-all-reverb-zones`, and `get-active-reverb-zone`.
 
 ### 9. Controller input (`pad-input`, `input.bind`)
-- `pad-active()`: whether the controller is the device in use this frame.
+- `pad-active()`, in Luau `input.pad_active()`: whether the controller is the
+  device in use this frame. A mod's own camera needs it: `input-camera.axis`'s
+  `look-x`/`look-y` are the right stick (-1..1, up positive) on a controller and
+  the mouse's motion (down positive) otherwise.
 - `pad-axis(axis)`: `left-x`, `left-y`, `right-x`, `right-y` (-1..1, y up, the
   game's dead zones), `left-trigger`, `right-trigger` (0..1). Like
   `input-camera.axis`, they are read only while the controller is in use.
