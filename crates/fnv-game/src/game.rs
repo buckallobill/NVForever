@@ -286,6 +286,13 @@ fn one_script_package<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<F
     })
 }
 
+/// `RefExtra::put_from`: two places, each a cell and a position.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PutFrom {
+    pub from: (FormId, [f32; 3]),
+    pub to: (FormId, [f32; 3]),
+}
+
 /// Per-reference state the Layer 4 world does not keep.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RefExtra {
@@ -397,6 +404,11 @@ pub struct RefExtra {
     /// ([`Game::package_held`], issue #3041). Cleared when a new package is chosen.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_relocated: bool,
+    /// Where the actor stood when it was put at the place of a package no door leads to,
+    /// and where that was (cell, position): from there it goes back the same way, as no
+    /// door leads back either (`fnv_ai`, packages.md §11, issue #2405).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub put_from: Option<PutFrom>,
     /// The actor reached the location of a current package whose type has no done state
     /// (Guard, Sandbox, Sleep, ...): Must Reach Location no longer holds it, Must
     /// Complete still does ([`Game::package_held`], issue #6045). Cleared when a package

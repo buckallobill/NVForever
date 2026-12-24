@@ -930,6 +930,13 @@ fn objects(
             most(K::QueueMost, n);
         }
         ws.held.append(&mut rt.game.sound_requests);
+        // Those at a reference of a cell not loaded: its place may be another space's. Its cell
+        // is the live world's: `Game::world` is a stand-in outside a script run
+        // (`crate::script::with_world`), without the spawned and moved references (#9507).
+        let cells = &rt.game.loaded_cells;
+        let cell = |r: FormId| sim.world.peek(r).map_or_else(|| sim.refs.get(r).and_then(|p| p.cell), |s| s.cell);
+        let loaded = |r: FormId| r == FormId::PLAYER_REF || cell(r).is_some_and(|c| cells.contains(&c));
+        script_sounds.away.extend(ws.held.iter().filter(|r| r.at.is_some_and(|at| !loaded(at))).map(|r| r.id));
     }
     let in_game = *state.get() == PlayState::Playing;
     let eye = player.as_deref().map(Player::eye);
@@ -951,7 +958,8 @@ fn objects(
         } else {
             ws.stats.script_2d += 1;
         }
-        info!("world sounds: a script plays {}{}", r.sound, r.at.map_or(String::new(), |a| format!(" at {a}")));
+        let away = if script_sounds.away.contains(&r.id) { ", in no loaded cell" } else { "" };
+        info!("world sounds: a script plays {}{}{away}", r.sound, r.at.map_or(String::new(), |a| format!(" at {a}")));
         script_sounds.plays.push((r.id, r.sound, at));
     }
     if !held.is_empty() && held.len() != ws.stats.script_held as usize {
@@ -1632,6 +1640,41 @@ mod tests {
             .add_message::<ActorSound>()
             .add_systems(Update, objects);
         (app, a, b)
+    }
+
+    /// #9507: whether a script's sound comes from a loaded cell goes by where its reference
+    /// is now, spawned and moved ones too, not by the stand-in world the game holds
+    /// between script runs.
+    #[test]
+    fn a_scripts_sound_is_away_only_where_no_cell_is_loaded() {
+        const NEAR: FormId = FormId(0x500);
+        const FAR: FormId = FormId(0x501);
+        let (mut app, _, _) = objects_app();
+        app.insert_resource(State::new(PlayState::Playing));
+        let mut script = crate::script::ScriptState::over_plugins(Box::leak(vec![empty_plugin()].into_boxed_slice()));
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let mut spawn = |cell| sim.world.place(FormId(CARTON), cell, [0.0; 3], [0.0; 3], 1).unwrap();
+        let (near, far, nowhere) = (spawn(Some(NEAR)), spawn(Some(FAR)), spawn(None));
+        let moved = spawn(Some(FAR));
+        sim.world.get(moved).unwrap().cell = Some(NEAR);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.loaded_cells.insert(NEAR);
+        let asked = [Some(near), Some(far), Some(nowhere), Some(moved), Some(FormId::PLAYER_REF), None];
+        for at in asked {
+            game.ask_sound(fnv_game::sound::SoundRequest { sound: UP, at, system: false, id: 0, point: None });
+        }
+        app.insert_resource(script);
+        app.update();
+        let heard = app.world().resource::<crate::sfx::ScriptSounds>();
+        let away: Vec<bool> = heard.plays.iter().map(|p| heard.away.contains(&p.0)).collect();
+        assert_eq!(away, [false, true, true, false, false, false]);
+    }
+
+    /// A plugin of a header alone.
+    fn empty_plugin() -> fnv_esm::Plugin {
+        let hedr = [b"HEDR".to_vec(), 12u16.to_le_bytes().to_vec(), vec![0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0]].concat();
+        let bytes = [b"TES4".to_vec(), (hedr.len() as u32).to_le_bytes().to_vec(), vec![0; 16], hedr].concat();
+        fnv_esm::Plugin::parse(&bytes, "WorldSounds.esm".into()).unwrap()
     }
 
     /// Tell these changes and run a frame: the sounds asked for.

@@ -788,7 +788,8 @@ normal package behavior"]:
   the radius is 0 [our choice]) for what the target names: a reference, references of a
   base form or of the bases of a form list, actors of a faction, or references of an
   object type. Nearest first, it goes to each and acts on it, until it has found the
-  target's count (at least 1) [hypothesis for every part of this paragraph]:
+  target's count (at least 1) [hypothesis for every part of this paragraph]. One with no
+  way to it is passed over, and the log says why (`AiEvent::FindNoWay`) [design, #9338]:
   - an item (ALCH, AMMO, ARMO, BOOK, INGR, KEYM, MISC, WEAP, NOTE, CHIP, IMOD, CCRD,
     CMNY): it picks it up (the default activation); flora: it harvests it; furniture: it
     sits (or lies) on it; an activator: it activates it (the default activation, its
@@ -1886,8 +1887,22 @@ so no triangle was searched; both places were on the navmesh [observed: the code
   to sleep when the player comes in and the cell loads (`script_trigger`: an actor
   touching a trigger in a loaded cell fires OnTriggerEnter); Holmes goes back to his
   holding cell. A disabled door between the two still joins them, so Loyal behind the
-  B-29 hangar's disabled doors (#2566, check 160) is not moved. In the loaded area
-  nothing changed: the package is set aside as before.
+  B-29 hangar's disabled doors (#2566, check 160) is not moved.
+- **In the loaded area** such an actor stays, its package set aside, as `NoDoorInSight`
+  ("stays: no door at all joins it and the place of …"), told apart from a path failure;
+  at its first update out of the loaded area it is put there, not an hour later. Atticus,
+  who has no Low level, stays in the safehouse, as he did in the original for 2.5 game days
+  [observed: check 145, 2026-11-25].
+- **Put back** [design]: a place no door leads to has no door out either. An actor put
+  there, whose next package leads out of it, is put back out of sight where it stood before
+  (`RefExtra::put_from`, saved; `AiEvent::PutBack`), and goes on from there; not into the
+  loaded area, where it would appear before the player. Before, Malcolm Holmes, put in his
+  holding cell when the player went indoors, was sent at the player again outdoors and never
+  came [observed: player reports, build 0.9.1: 27 path failures of
+  `SSHQMalcolmHolmesTalkToPlayerPackage` on 18 installs, "no door at all joins the two
+  places"; hypothesis: this is their cause]. The original moves an actor nobody sees in a
+  straight line through the walls at a walk [observed: check 145], so its Gomez takes hours
+  where ours is there at once.
 - **A creature that cannot open doors** whose way (to its package's place, or after
   the one it follows or goes up to talk to) needs a load door stays, and the package is
   set aside as for no way, but it is told apart (`AiEvent::DoorsClosedToIt`, engine log

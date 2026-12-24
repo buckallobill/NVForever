@@ -7,16 +7,16 @@ Spec: #9449, [combat-data.md](../../spec-notes/combat-data.md) §1.5,
 [vats-mode.md](../../design/vats-mode.md) §17.5
 
 V.A.T.S. has one box for all the legs of a side (a giant radscorpion has four), with one
-chance [observed: capture `o50e_vats_parts_9449`]. Ours aims at the part under the crosshair,
-else at the one aimed at before while it is in sight, else at the nearest in sight, and shows
-that part's chance [design].
+chance [observed: capture `o50e_vats_parts_9449`]. Ours aims, in the classic
+style, at the part with the lowest type (#9886), at the next one when the world hides it whole, and
+leaves out a part that is gone [design for the last two].
 
 **Answered for steps 1, 2 and 4** [observed: capture jobs `p53i_vats_legs_shots_9449` and
 `p53m_vats_left_legs_9449`, 2026-12-24]: all 15 shots at the legs of the near side went to
 the front leg, wherever the pointer was, and two queued attacks to the same leg; at the far side's
 legs 6 of 7 did (combat-data.md §1.5). A brahmin and a Military Cyber Dog show the rule that
 fits all three: the part of the group with the lowest body part type, not the nearest, nor the
-first or last listed [hypothesis]. The engine's part is #9886. Step 3 in part:
+first or last listed [hypothesis]. Step 3 in part:
 a post or a wagon in the line of fire stopped 6 of the shots, and neither the leg nor the box's
 95 % changed. A front leg wholly out of sight was not tried: the object placed to hide it did not.
 

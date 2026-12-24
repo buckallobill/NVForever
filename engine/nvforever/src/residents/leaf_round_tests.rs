@@ -36,6 +36,7 @@ struct Yard {
     unstuck: HashMap<u32, Unstuck>,
     rounds: LeafRounds,
     refusals: SkipRefusals,
+    leaps: HashMap<u32, super::super::Leap>,
     /// Creatures that only wander (`PhysMover::wandering`).
     wandering: HashSet<u32>,
     now: f32,
@@ -102,7 +103,7 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
     let way = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
     let mut walker = Walker::new(SPACE, points[0], fnv_nav::follow::heading_of(way), 100.0);
     walker.follower = Some(Follower::new(Path { legs: vec![leg], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 }));
-    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), wandering: HashSet::new(), now: 0.0 }
+    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), now: 0.0 }
 }
 
 impl Yard {
@@ -115,6 +116,7 @@ impl Yard {
             unstuck: &mut self.unstuck,
             skip_until: &mut skip_until,
             hopped: &mut hopped,
+            leaps: &mut self.leaps,
             barred: &mut barred,
             now: self.now,
             stats: &mut stats,
@@ -131,7 +133,7 @@ impl Yard {
         self.now += DT;
         if let Some(mut b) = self.phys.npcs.remove(&NPC.0) {
             b.prev_feet = b.ch.feet;
-            self.phys.world.move_character(&mut b.ch, fnv_phys::CharacterInput { velocity: b.velocity, ..Default::default() });
+            self.phys.world.move_character(&mut b.ch, fnv_phys::CharacterInput { velocity: b.velocity, jump: std::mem::take(&mut b.jump), ..Default::default() });
             self.phys.npcs.insert(NPC.0, b);
         }
         event
@@ -273,6 +275,59 @@ fn a_creature_does_not_wander_in_where_its_body_has_no_room() {
         assert!((flat(y.walker.feet, way[1]) - super::super::LAST_STRETCH).abs() < 5.0, "{case}");
         assert_eq!(y.walker.follower.is_none(), refused, "{case}");
     }
+}
+
+/// #9899: an item on a rock out of reach from the ground, the path's end under it. The
+/// actor climbs the rock's two steps on its way and never comes off its side, whatever the
+/// frame its feet reach the rock in; an item it can reach from its way is no reason to
+/// climb (#5683).
+#[test]
+fn an_actor_climbs_to_an_item_out_of_reach_without_coming_off_sideways() {
+    // Two steps, 58 and 116 high: each within one jump (61.6 and the step it climbs).
+    let rock: [Box3; 2] = [([0.0, -60.0, 29.0], [70.0, 60.0, 29.0]), ([0.0, -80.0, 58.0], [70.0, 40.0, 58.0])];
+    for start in [120.0, 121.3, 122.6, 123.9, 125.2] {
+        for (item, climbs) in [(140.0, true), (60.0, false)] {
+            let way = [[0.0, start, 0.0], [0.0, -80.0, 0.0]];
+            let mut y = yard(&rock, None, &way, None);
+            y.walker.speed = 300.0;
+            y.walker.reach_for = Some([0.0, -80.0, item]);
+            let (mut top, mut aside): (f32, f32) = (0.0, 0.0);
+            // Both steps take about two seconds, some hops falling short; the one that is not
+            // to climb is watched until the stuck rule comes in.
+            for _ in 0..(if climbs { 180 } else { 70 }) {
+                y.frame();
+                let feet = y.phys.npcs.get(&NPC.0).map_or(y.walker.feet, |b| b.ch.feet);
+                (top, aside) = (top.max(feet[2]), aside.max(feet[0].abs()));
+            }
+            let case = format!("from {start}, item at {item}: top {top}, aside {aside}, at {:?}", y.walker.feet);
+            assert_eq!(top > 110.0, climbs, "{case}");
+            if climbs {
+                assert!(aside < 20.0, "{case}");
+                // It stands on top: its walk did not end in the air (a body rising along an
+                // edge is called grounded for some frames).
+                assert!((y.walker.feet[2] - 116.0).abs() < 2.0 && y.walker.follower.is_none(), "{case}");
+            }
+        }
+    }
+}
+
+/// #9899: a jump taken on a detour keeps its way until the actor is down, though the detour
+/// ends in the air, and a landing higher than any before is getting on.
+#[test]
+fn a_jump_holds_what_it_was_decided_on_until_it_lands() {
+    use super::super::Leap;
+    let feet = [0.0, 0.0, 10.0];
+    let mut l = Leap::take_off(None, feet, [1.0, 0.0], [0.0, 1.0], 5.0);
+    assert_eq!(l.along, Some([1.0, 0.0]));
+    assert_eq!(l.step([10.0, 0.0, 50.0], false, 5.4), (true, false));
+    assert_eq!(l.step([20.0, 0.0, 60.0], true, 5.6), (false, true), "50 higher");
+    // The next jump of the same climb: down again it has not got on, higher it has.
+    let mut l = Leap::take_off(Some(&l), [20.0, 0.0, 10.0], [0.0, 1.0], [0.0, 1.0], 6.0);
+    assert_eq!(l.along, None);
+    assert_eq!(l.step([20.0, 5.0, 60.0], true, 6.5), (false, false), "climbed before");
+    // Hanging in the air it is not held for ever.
+    let mut l = Leap::take_off(None, feet, [0.0, 1.0], [0.0, 1.0], 7.0);
+    assert_eq!(l.step(feet, false, 7.0 + super::super::LEAP_MAX), (false, false));
 }
 
 #[test]

@@ -1171,8 +1171,12 @@ fn out_of_sight_an_actor_is_put_at_a_place_no_door_leads_to() {
     s.nav = no_door();
     s.run(1.0);
     let ev = s.events(R_TRAVEL);
-    assert!(matches!(ev[1], AiEvent::Unreachable { package, .. } if package.0 == P_TRAVEL_B), "{ev:?}");
+    assert!(matches!(ev[1], AiEvent::NoDoorInSight { package } if package.0 == P_TRAVEL_B), "{ev:?}");
     assert_eq!(s.feet(R_TRAVEL), START);
+    // Then out of sight: put there at its first update, not after the hour set aside.
+    assert!(s.ai.set_level(&s.game, actor, fnv_ai::ProcessLevel::Low));
+    s.run(out_of_sight * 2.0);
+    assert_eq!(s.ai.agents[&actor].walker.space, B, "{:?}", s.events(R_TRAVEL));
     // Out of sight: put at the package's place in B, arrived, its goal met.
     let mut s = sim(&f, &[R_TRAVEL]);
     s.nav = no_door();
@@ -1196,6 +1200,35 @@ fn out_of_sight_an_actor_is_put_at_a_place_no_door_leads_to() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package, .. } if package.0 == P_TRAVEL_B)), "{ev:?}");
     assert!(!ev.iter().any(|e| matches!(e, AiEvent::PutThere { .. })), "{ev:?}");
     assert_eq!(s.ai.agents[&actor].walker.space, A);
+}
+
+/// Put at a place no door leads out of (Malcolm Holmes in his holding cell, #2405), an
+/// actor whose package next sends it out of there is put back where it stood before, out
+/// of sight, and goes on from there. Not into the loaded area.
+#[test]
+fn out_of_sight_an_actor_put_where_no_door_leads_is_put_back_for_its_next_package() {
+    let f = fixture();
+    let actor = FormId(R_TRAVEL);
+    let back = [5150.0, 5150.0, 50.0];
+    for loaded in [false, true] {
+        let a = grid(1, [0.0, 0.0], 4, 0.0);
+        let b = grid(2, [5000.0, 5000.0], 3, 50.0);
+        let mut s = sim(&f, &[R_TRAVEL]);
+        s.nav = NavGraph::assemble(&[(&a, Some(CELL_A), Some(A)), (&b, Some(CELL_B), Some(B))]);
+        s.game.extra.entry(actor).or_default().put_from = Some(fnv_game::game::PutFrom { from: (FormId(CELL_B), back), to: (FormId(CELL_A), START) });
+        if loaded {
+            s.ai.set_loaded(Some(fnv_ai::process::LoadedArea { space: B, cells: Default::default() }));
+        }
+        assert!(s.ai.set_level(&s.game, actor, fnv_ai::ProcessLevel::Low));
+        s.run(fnv_ai::FAR_PROCESS_SECONDS as f64 * 4.0);
+        let ev = s.events(R_TRAVEL);
+        assert_eq!(ev.iter().any(|e| matches!(e, AiEvent::PutBack { package, to, .. } if package.0 == P_TRAVEL_B && to.pos == back)), !loaded, "{ev:?}");
+        if !loaded {
+            assert!(!ev.iter().any(|e| matches!(e, AiEvent::PutThere { .. })), "it walks from there: {ev:?}");
+            assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{ev:?}");
+            assert_eq!(s.game.extra[&actor].put_from, None);
+        }
+    }
 }
 
 /// The obstacle poll is skipped while nothing that could change an obstacle's presence or

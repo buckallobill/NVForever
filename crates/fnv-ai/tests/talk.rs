@@ -1352,6 +1352,36 @@ fn far_away_a_dialogue_package_walks_its_actor_to_the_player_but_does_not_talk()
     assert!(flat(s.agent(R_COME).walker.feet, [1100.0, 1100.0, 0.0]) <= 150.0);
 }
 
+/// #2405, Malcolm Holmes after the player went indoors and came out again: his package that
+/// goes up to the player starts in the place he was put at, which no door leads out of. Out
+/// of sight he is put back where he stood and sets off from there.
+#[test]
+fn an_actor_put_away_is_put_back_for_the_player_it_is_to_talk_to() {
+    use fnv_nav::record::{NavMeshRecord, Triangle};
+    let f = fixture();
+    let mut s = far_sim(&f, R_COME, [1100.0, 1100.0, 0.0]);
+    // The holding place: an island of the same cell.
+    let island = [3000.0, 3000.0, 0.0];
+    let sheet = |id: u32, at: f32, side: f32| NavMeshRecord {
+        form_id: id,
+        vertices: vec![[at, at, 0.0], [at + side, at, 0.0], [at + side, at + side, 0.0], [at, at + side, 0.0]],
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1, -1, 1], flags: 0, cover: 0 }, Triangle { v: [0, 2, 3], edges: [0, -1, -1], flags: 0, cover: 0 }],
+        ..Default::default()
+    };
+    let (room, holding) = (sheet(1, 0.0, 1200.0), sheet(2, 2900.0, 200.0));
+    s.nav = NavGraph::assemble(&[(&room, Some(CELL), Some(ROOM)), (&holding, Some(CELL), Some(ROOM))]);
+    let me = FormId(R_COME);
+    s.game.set_actor_place(me, Some(FormId(CELL)), island, 0.0).unwrap();
+    s.ai.relocate(&mut s.game, me);
+    s.game.extra.entry(me).or_default().put_from = Some(fnv_game::game::PutFrom { from: (FormId(CELL), CORNER), to: (FormId(CELL), island) });
+    for _ in 0..4 {
+        next_far_update(&mut s);
+    }
+    assert!(s.ai.events.iter().any(|e| e.actor == me && matches!(e.event, AiEvent::PutBack { .. })), "{:?}", s.ai.events);
+    assert!(s.agent(R_COME).walker.feet[0] < 1200.0, "{:?}", s.agent(R_COME).walker.feet);
+    assert_eq!(s.agent(R_COME).activity, Activity::Travelling);
+}
+
 #[test]
 fn far_away_an_approach_keeps_its_route_when_the_player_moves() {
     let f = fixture();

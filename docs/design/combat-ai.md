@@ -2101,6 +2101,13 @@ its blows), `crippled-torso-arms` (the player is held).
   from a power attack's clip: after the ghoul's lunge (hit at 0.67 s) its blow on the run
   had begun 232 units out by the lunge's time and missed.
 
+**A stall says why** (`npc_combat::stall_due`, #9837) [design]: a creature or melee fighter
+within 256 units beyond its strike distance that has decided nothing (no blow, hold or
+block, none due) for 5 s logs what keeps it, and again every 15 s: `… has begun no attack on
+… for 5 s: not facing it (80° off), …; at …, the target at …, moving at … units/s, stops
+within …, post …`. It changes nothing in the fight. A night stalker once stood 45 s without
+a line of log; the cause is not known.
+
 ### 18.4 Creatures' weapons (item 39, the nightkin's rebar club)
 
 Super mutants and nightkin are creatures (CREA type Super Mutant on
@@ -2583,7 +2590,11 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   condition kept). Ammunition is copied: one round of it is added to the fetcher's
   inventory and the source keeps its own. Then the weapon it went for is equipped. A
   fetch that has not arrived after 20 s, or whose item is gone, is dropped and the item
-  given up.
+  given up. An actor whose way has got no shorter for 2.5 s (`rearm::held_up`) while the
+  item is within its reach, 160 units horizontally and 192 up or down, takes it from where
+  it stands: what holds it up is what the item lies on [design, #9899: Violet pressed on a
+  rock 46 units from her ammunition until the 20 s were over]. It climbs to an item out of
+  reach from its way (actor-jumps.md §4).
 - **Fists** remain what an NPC fights with when nothing is usable and nothing is within
   reach.
 - **Not changed**: the weapon an actor starts with (the outfitting's rule by damage,
