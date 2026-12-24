@@ -32,6 +32,12 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 // NVForever surface buffer, the general writer's encoding (#8634).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
 
+@if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) import bevy_pbr::{
+    prepass::utils::prepass_depth,
+    render::view_transformations::depth_ndc_to_view_z,
+};
+@if(NVF_SURFACE) import nvforever::codemod_surface;
+
 struct CodemodPbrUniform {
     // Each slot packs affine columns + translation + channel:
     // uv0 = (c0.x, c0.y, c1.x, c1.y)
@@ -44,15 +50,41 @@ struct CodemodPbrUniform {
     occlusion_uv1: vec4<f32>,
     emissive_uv0: vec4<f32>,
     emissive_uv1: vec4<f32>,
-    // x = normal_scale, y = occlusion_strength, z = bitflags, w = unused
+    // x = normal_scale, y = occlusion_strength, z = bitflags, w = dust fade distance
     // bit 0 (1): normal custom uv / scale
     // bit 1 (2): mr custom uv
     // bit 2 (4): occlusion custom uv / strength
     // bit 3 (8): emissive custom uv
     scalars: vec4<f32>,
+    // Vehicle paint shader uniform: xyz = sRGB 0..255 paint color, w > 0.5 when painted (0.0 = off).
+    paint: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> codemod_pbr: CodemodPbrUniform;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var paint_kw_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var paint_kw_sampler: sampler;
+
+fn srgb_to_linear_channel(u: f32) -> f32 {
+    let c = clamp(u, 0.0, 1.0);
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(c.x),
+        srgb_to_linear_channel(c.y),
+        srgb_to_linear_channel(c.z),
+    );
+}
+
+@if(NVF_SURFACE_INK)
+fn linear_to_srgb_vec3(c: vec3<f32>) -> vec3<f32> {
+    let high = 1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, c * 12.92, c <= vec3<f32>(0.0031308));
+}
 
 fn select_raw_uv(in: VertexOutput, channel: f32) -> vec2<f32> {
 @if(VERTEX_UVS && VERTEX_UVS_B)
@@ -90,7 +122,57 @@ fn fragment(
     let extra_flags = u32(codemod_pbr.scalars.z + 0.5);
     let mip_bias = view.mip_bias;
 
+// A painted mark (surface_draw/marks.rs): its place in the picture and its strength come in the
+// vertex colour, each with 1 added, and the picture is the paint where the part has any.
+@if(NVF_SURFACE_INK)
+    let ink_uv = in.color.xy - 1.0;
+@if(NVF_SURFACE_INK)
+    var ink = codemod_surface::sample_ink(ink_uv);
+@if(NVF_SURFACE_INK)
+    var ink_in_paint = false;
+@if(NVF_SURFACE_INK) {
+    ink.a *= in.color.z - 1.0;
+    if any(ink_uv < vec2<f32>(0.0)) || any(ink_uv > vec2<f32>(1.0)) || ink.a < 1.0 / 255.0 {
+        discard;
+    }
+    pbr_input.material.base_color = vec4<f32>(pbr_input.material.base_color.rgb / in.color.rgb, pbr_input.material.base_color.a);
+}
+
 @if(VERTEX_UVS) {
+    // Vehicle paint pass: sRGB-space recolor with color-independent wear/rust/steel (K) and paint weight (W).
+    // Off (paint.w <= 0.5) leaves base_color bit-for-bit untouched.
+    if codemod_pbr.paint.w > 0.5
+        && (flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u
+    {
+        @if(BINDLESS)
+        let std_mat = pbr_bindings::material_array[material_indices[slot].material];
+        @else
+        let std_mat = pbr_bindings::material;
+        let raw_paint_uv = select_raw_uv(in, 0.0);
+        let paint_uv = (std_mat.uv_transform * vec3<f32>(raw_paint_uv, 1.0)).xy;
+        let kw = textureSampleBias(paint_kw_texture, paint_kw_sampler, paint_uv, mip_bias);
+        @if(BINDLESS)
+        let mr_tex = bindless_textures_2d[material_indices[slot].metallic_roughness_texture];
+        @else
+        let mr_tex = pbr_bindings::metallic_roughness_texture;
+        @if(BINDLESS)
+        let mr_smp = bindless_samplers_filtering[material_indices[slot].metallic_roughness_sampler];
+        @else
+        let mr_smp = pbr_bindings::metallic_roughness_sampler;
+        let shade = textureSampleBias(mr_tex, mr_smp, paint_uv, mip_bias).a * 1.45;
+        @if(NVF_SURFACE_INK)
+        let paint_color = linear_to_srgb_vec3(ink.rgb) * 255.0;
+        @if(NVF_SURFACE_INK)
+        ink_in_paint = true;
+        @if(NVF_SURFACE_INK)
+        let tinted = clamp(shade * paint_color, vec3<f32>(0.0), vec3<f32>(255.0));
+        @else
+        let tinted = clamp(shade * codemod_pbr.paint.xyz, vec3<f32>(0.0), vec3<f32>(255.0));
+        let srgb255 = clamp(kw.rgb * 255.0 + kw.a * tinted, vec3<f32>(0.0), vec3<f32>(255.0));
+        let painted_lin = srgb_to_linear_vec3(srgb255 / 255.0);
+        pbr_input.material.base_color = vec4<f32>(painted_lin * std_mat.base_color.rgb, 1.0);
+    }
+
     // Emissive custom UV transform
     if (extra_flags & 8u) != 0u
         && (flags & pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) != 0u
@@ -164,6 +246,32 @@ fn fragment(
     }
 }
 
+@if(NVF_SURFACE)
+    var surface_look: codemod_surface::Look;
+@if(NVF_SURFACE) {
+    var surface_pixel: codemod_surface::Pixel;
+    @if(VERTEX_UVS_A)
+    surface_pixel.uv = in.uv;
+    @if(VERTEX_UVS_B)
+    surface_pixel.uv_b = in.uv_b;
+    @if(NVF_REST_POSE)
+    surface_pixel.mesh_position = in.nvf_mesh_position;
+    @if(NVF_REST_POSE)
+    surface_pixel.mesh_normal = in.nvf_mesh_normal;
+    @if(NVF_SURFACE_INK)
+    surface_pixel.ink = vec4<f32>(ink.rgb, select(1.0, 0.0, ink_in_paint));
+    surface_look.color = pbr_input.material.base_color.rgb;
+    surface_look.roughness = pbr_input.material.perceptual_roughness;
+    surface_look.metallic = pbr_input.material.metallic;
+    surface_look = codemod_surface::apply(surface_look, surface_pixel);
+    pbr_input.material.base_color = vec4<f32>(surface_look.color, pbr_input.material.base_color.a);
+    pbr_input.material.perceptual_roughness = surface_look.roughness;
+    pbr_input.material.metallic = surface_look.metallic;
+}
+// Where the part's own picture has no paint left, neither has the mark.
+@if(NVF_SURFACE_INK)
+    pbr_input.material.base_color.a = ink.a * codemod_surface::paint_left(pbr_input.material.base_color.a);
+
 @if(VERTEX_UVS && VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP && (!PREPASS_PIPELINE || NORMAL_PREPASS_OR_DEFERRED_PREPASS)) {
     if (extra_flags & 1u) != 0u {
         @if(BINDLESS)
@@ -186,6 +294,23 @@ fn fragment(
             nt * 0.5 + 0.5,
         );
     }
+}
+
+@if(NVF_SURFACE_TILES) {
+    let surface_slope = codemod_surface::slope_to_world(surface_look.slope, in.nvf_mesh_position, in.world_position.xyz);
+    pbr_input.N = normalize(pbr_input.N - surface_slope);
+}
+
+@if(NVF_CODEMOD_DUST && !NVF_CODEMOD_DUST_FACING && !PREPASS_PIPELINE) {
+    // A puff is a card turned to the camera: lit by its own facing, it is grey against the sun and
+    // bright with it. Lit like the open ground, it is the same from every side.
+    pbr_input.N = vec3<f32>(0.0, 1.0, 0.0);
+}
+
+@if(NVF_CODEMOD_DUST && DEPTH_PREPASS && !PREPASS_PIPELINE) {
+    let scene = prepass_depth(in.position, 0u);
+    let gap = depth_ndc_to_view_z(max(in.position.z, 1e-7)) - depth_ndc_to_view_z(max(scene, 1e-7));
+    pbr_input.material.base_color.a *= smoothstep(0.0, codemod_pbr.scalars.w, gap);
 }
 
     pbr_input.material.base_color = alpha_discard(

@@ -28,6 +28,7 @@ pub(crate) const FRESNEL_EDIT: (&str, &str) = (
 
 /// Distance from the player's flashlight, game units, from which it lights at its full
 /// brightness (about 5.7 m) [design, #5647]. Nearer, [`flashlight_near_factor`] takes it down.
+/// Vehicle headlamps take the same ramp: they are marked as the flashlight is (`vehicle_lights.rs`).
 pub const FLASHLIGHT_NEAR_FULL: f32 = 400.0;
 /// What is left of the flashlight's brightness on a surface right at the light [design, #5647]:
 /// a wall a step away is still lit.

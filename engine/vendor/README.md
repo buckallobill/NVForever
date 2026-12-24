@@ -331,6 +331,12 @@ Mirrored-camera depth prepass culling fix: `src/prepass/mod.rs`
 main pass drew inverted faces with `depth_compare: Equal`, leaving opaque
 reflected meshes culled to `ClearColor`.
 
+The vertex at rest for code-mod looks ([design]): with the def `NVF_REST_POSE`,
+`src/render/forward_io.wesl` `VertexOutput` has two outputs more (locations 8 and 9) and
+`src/render/mesh.wesl` puts the vertex's position and normal there as they are in the mesh,
+before bones and morphs. Only nvforever `surface_draw` sets the def; without it both files
+compose to what they were.
+
 Motion-vector prepass work ([design, #4934]): `src/prepass/mod.rs` updates
 previous mesh transforms only while an active 3D or shadow view uses
 `MotionVectorPrepass`. It backfills on activation and visits changed transforms
