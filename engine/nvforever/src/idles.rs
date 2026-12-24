@@ -375,6 +375,15 @@ impl<C> IdleSlot<C> {
 pub struct ActorIdle(pub IdleSlot<Arc<BoundClip>>);
 
 impl ActorIdle {
+    /// Show the last pose of `clip`, which something else played to its end, fading out over
+    /// what the actor does next, as an idle that ends does. An idle still playing stays.
+    pub fn fade_from(&mut self, clip: Arc<BoundClip>) {
+        if self.0.playing().is_none() {
+            let keys = IdleKeys::read(clip.clip.start, clip.clip.stop, &clip.clip.text_keys);
+            self.0.start_clip(IdleSource::Script, clip, IdlePlay::played_out(keys));
+        }
+    }
+
     /// Whether a stimpak's upper-body idle shows (`npc_stimpaks.rs`): it is laid over the
     /// fight's aim and attacks too.
     pub fn over_pose(&self) -> bool {

@@ -201,6 +201,8 @@ Without it, or with no list, the seat keeps its `exit_offset` and way out. Each 
 With `body` keys the hips go from the seated pose through those turns to the standing one, so a
 body can hang upside down, crawl and stand up; keep neighbours under a third of a turn apart. The
 `turn` part then only mixes the bones of the two poses. Knees and elbows bend by the body's own up.
+Give the head, hands and feet keys too, with the `body` anchor where they just go along: a part
+without keys still goes straight from the one pose to the other, and bends the body after it.
 Let all of a seat's exits begin alike for the first 0.2 s: another player's body may reach its new
 place that much later, and only then is it known which exit they took. A `door` key at the very
 end leaves the door open until the seat's exits are taken back; without one it shuts. If no exit is

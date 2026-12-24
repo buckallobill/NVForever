@@ -574,7 +574,7 @@ mod tests {
             Msg::RiderWeight { vehicle_id: 7, shift: -127 },
         ];
         // Both VehiclePose payloads use tag 4, with and without contact.
-        let expected = [9, 5, 6, 11, 8, 7, 1, 2, 3, 4, 4, 12, 13];
+        let expected = [9, 5, 6, 11, 8, THROW, 7, 1, 2, 3, 4, 4, 12, 13];
         assert_eq!(RIG_COLLISION, 10);
         assert_eq!(msgs.len(), expected.len());
         for (m, tag) in msgs.into_iter().zip(expected) {

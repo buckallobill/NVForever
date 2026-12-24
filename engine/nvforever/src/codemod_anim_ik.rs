@@ -2420,4 +2420,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_rigs_box_goes_where_an_override_moves_a_joint() {
+        use bevy::asset::{AssetApp, AssetPlugin};
+        use bevy::camera::primitives::Aabb;
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::mesh::skinning::SkinnedMesh;
+
+        fn box_x(app: &mut App) -> (f32, f32) {
+            app.update();
+            let world = app.world_mut();
+            let aabb = world.query_filtered::<&Aabb, With<SkinnedMesh>>().single(world).unwrap();
+            (aabb.min().x, aabb.max().x)
+        }
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::transform::TransformPlugin))
+            .init_asset::<Mesh>()
+            .init_asset::<StandardMaterial>()
+            .init_asset::<Image>()
+            .init_asset::<SkinnedMeshInverseBindposes>()
+            .add_plugins(VisibilityPlugin);
+        let spawned = app
+            .world_mut()
+            .run_system_once(
+                |mut commands: Commands,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut materials: ResMut<Assets<StandardMaterial>>,
+                 mut images: ResMut<Assets<Image>>,
+                 mut binds: ResMut<Assets<SkinnedMeshInverseBindposes>>| {
+                    let glb = crate::codemod_gltf::tests::build_skinned_animated_glb(false, "LINEAR");
+                    let parsed = crate::codemod_gltf::parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into())).unwrap();
+                    crate::codemod_gltf::spawn_parsed_gltf_skinned(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        &mut images,
+                        &mut binds,
+                        parsed,
+                        Transform::IDENTITY,
+                        Visibility::Visible,
+                    )
+                },
+            )
+            .unwrap();
+        let (low, high) = box_x(&mut app);
+        assert!(low.abs() < 1e-3 && (high - 1.0).abs() < 1e-3, "at rest: {low} to {high}");
+
+        let owner = OwnerScope::new(
+            fnv_codemod::modifiers::SessionEpoch(1),
+            "test",
+            fnv_codemod::modifiers::InstanceGeneration(1),
+            fnv_codemod::modifiers::TierKind::Gameplay,
+        );
+        let mut rig = bare_rig(owner);
+        rig.node_base_transforms = spawned.node_base_transforms;
+        let tip = spawned.named_nodes["TipJoint"];
+        rig.joint_overrides.insert(tip, RigJointOverride { rot_euler_deg: [0.0; 3], pos_offset: [500.0, 0.0, 0.0], weight: 1.0 });
+        let moved = evaluate_rig_blend_tree(&rig, None, false)[&tip];
+        *app.world_mut().get_mut::<Transform>(spawned.node_entities[&tip]).unwrap() = moved;
+
+        // The middle corner hangs half on the moved joint: it is drawn at 251.
+        let (low, high) = box_x(&mut app);
+        assert!(low < 1e-3 && high > 251.0, "moved: {low} to {high}");
+    }
 }
