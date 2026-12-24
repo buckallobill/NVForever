@@ -102,6 +102,9 @@ for models placed in cells (§5: fires, steam, smoke). Code:
   unlit shapes' vertex colours, nif.md §6; the impact dust's 0.27–0.43 greys drew as
   0.57–0.69 when used as linear values, too pale and too visible on walls (owner,
   playtest list 5 item 48)].
+  Converted once, as the mesh is built: the material leaves the shader's own conversion of
+  unlit vertex colours off (`nvf_assets::particles` `take_linear_colors`). Since #2435 both
+  ran, and the dirt dust's 0.27 drew as 0.06: a black cloud at noon [observed].
 
 ## 3. Engine
 

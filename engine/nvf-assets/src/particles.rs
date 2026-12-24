@@ -1284,6 +1284,17 @@ pub fn particle_mesh() -> Mesh {
     m
 }
 
+/// A particle mesh's colours reach the shader linear already: the caller converts each
+/// particle's display colour once as it builds the squares and ribbons
+/// (`nvforever::particles` `display_colour`). An unlit shape's material asks the shader to
+/// convert the stored vertex colours itself (`nif_spawn::unlit_vertex_colors`, #2435);
+/// left on, a particle's colour was converted twice and the dirt dust's display 0.27 drew
+/// as 0.06, a black cloud in daylight. All of a particle's vertices have one colour, so
+/// converting it per fragment would change nothing else.
+fn take_linear_colors(material: &mut NifMaterial) {
+    material.extension.emissive_rule.z = 0.0;
+}
+
 impl ModelCtx<'_> {
     /// The particle systems of the file at `path` (read on first use; a failure is
     /// remembered).
@@ -1351,6 +1362,7 @@ impl ModelCtx<'_> {
             let mut template = particle_mesh();
             // Its soft distance is set once its emitter's radius is read (below).
             let (mut material, _missing) = shape_material(&props, &mut template, &mut self.textures, &self.data, &mut self.images, self.formats.as_deref());
+            take_linear_colors(&mut material);
             let data = ps.block_ref("data").and_then(|r| dec.get(r));
             let mut def = ParticleSystemDef {
                 name: ps.text("name").unwrap_or_default().to_string(),
@@ -1753,6 +1765,26 @@ impl ModelCtx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_colours_are_made_linear_once() {
+        use crate::nif_spawn::{display_to_linear, unlit_vertex_colors};
+        // As the shape builder leaves an unlit material, with the other rules set too.
+        let mut material = NifMaterial::default();
+        material.extension.emissive_rule = Vec4::new(1.0, 1.5, 0.0, 0.0);
+        unlit_vertex_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule.z, 1.0);
+        take_linear_colors(&mut material);
+        assert_eq!(material.extension.emissive_rule, Vec4::new(1.0, 1.5, 0.0, 0.0));
+        // `mpsdirtdust01.nif`'s second colour, red: the display value shown for the mesh's
+        // linear colour is the stored one; converted again it was a quarter of it.
+        let shown = |linear: f32| Color::linear_rgb(linear, 0.0, 0.0).to_srgba().red;
+        let mesh = display_to_linear(0.2706);
+        let shader = |c: f32, m: &NifMaterial| if m.extension.emissive_rule.z > 0.5 { display_to_linear(c) } else { c };
+        assert!((shown(shader(mesh, &material)) - 0.2706).abs() < 1e-3);
+        unlit_vertex_colors(&mut material);
+        assert!(shown(shader(mesh, &material)) < 0.07);
+    }
 
     #[test]
     fn external_idle_material_application_preserves_untargeted_members() {
