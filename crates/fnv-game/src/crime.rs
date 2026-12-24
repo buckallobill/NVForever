@@ -562,6 +562,16 @@ impl Game<'_> {
         }
     }
 
+    /// A permanent edit supersedes SetOwnershipTemp, including when clearing XOWN.
+    pub fn set_reference_owner(&mut self, r: FormId, owner: Option<FormId>, peer: Option<u8>) -> Result<(), String> {
+        let state = self.world.get(r).map_err(|e| e.to_string())?;
+        state.extra.owner = owner;
+        state.owner_peer = peer.filter(|_| owner == Some(FormId::PLAYER_BASE));
+        state.owner_edited = true;
+        self.showoff.temp_owners.remove(&r);
+        Ok(())
+    }
+
     /// Who owns a reference (module notes): its own owner, else its cell's. A reference
     /// made at run time (a dropped item) has no cell to inherit from [design].
     pub fn ownership(&self, r: FormId) -> Option<Ownership> {
@@ -808,6 +818,48 @@ impl Game<'_> {
         );
     }
 
+    /// Report a witnessed theft against an explicit NPC or faction owner (used for
+    /// owned world objects and vehicles that are not inventory items). Witnesses only:
+    /// if no witness currently sees the player, no crime, karma loss, or hostility is
+    /// raised. Returns the number of witnesses who observed the theft.
+    pub fn player_stole_from_owner(&mut self, owner: FormId, label: &str) -> usize {
+        if owner.0 == 0 {
+            return 0;
+        }
+        let o = Ownership {
+            owner,
+            rank: None,
+            from_cell: false,
+        };
+        if self.counts_as_owner(FormId::PLAYER_REF, &o) {
+            return 0;
+        }
+        let seen_by = self.crime_witnesses();
+        if seen_by.is_empty() {
+            return 0;
+        }
+        let count = seen_by.len();
+        let s = self.crime_settings();
+        if self.karma_for_theft(&o) {
+            self.change_karma(s.stealing, format!("stealing {label}"));
+        }
+        if !self.tweaks.stealing_no_alarm {
+            self.witnessed(Kind::Theft, &o);
+        }
+        count
+    }
+
+    /// Non-inventory theft uses ordinary alarms without an inventory item to reclaim.
+    /// Detection tracks the thief, and the crime count is independent of item price.
+    pub fn report_object_theft(&mut self, owner: FormId, label: &str, value: u32, pos: Option<[f32; 3]>) -> usize {
+        let o = Ownership { owner, rank: None, from_cell: false };
+        if owner.0 == 0 || self.counts_as_owner(FormId::PLAYER_REF, &o) {
+            return 0;
+        }
+        let location = pos.map_or_else(String::new, |p| format!(" at {p:?}"));
+        self.theft_alarm(&o, format!("stealing {label} ({value} caps){location}"), None)
+    }
+
     /// Report a theft for crime and karma, including when grabbing counts as theft.
     /// Returns whether the reference or container is owned by someone else.
     pub fn player_stole(&mut self, reference: Option<FormId>, container: Option<FormId>, item: FormId, count: i32) -> bool {
@@ -830,16 +882,19 @@ impl Game<'_> {
 
     fn report_stealing_alarm(&mut self, reference: FormId, item: FormId, count: i32) -> Option<FormId> {
         let o = self.owned_by_other(reference)?;
-        let s = self.crime_settings();
-        if self.karma_for_theft(&o) {
-            let name = self.data.name(item);
-            self.change_karma(s.stealing, format!("stealing {name} x{count}"));
-        }
-        // The player's tweak: theft raises no alarm [design: docs/design/tweaks.md].
-        if !self.tweaks.stealing_no_alarm {
-            self.witnessed_take_back(Kind::Theft, &o, Some((item, count)));
-        }
+        self.theft_alarm(&o, format!("stealing {} x{count}", self.data.name(item)), Some((item, count)));
         Some(o.owner)
+    }
+
+    fn theft_alarm(&mut self, o: &Ownership, reason: String, stolen: Option<(FormId, i32)>) -> usize {
+        if self.karma_for_theft(o) {
+            let delta = self.crime_settings().stealing;
+            self.change_karma(delta, reason);
+        }
+        if self.tweaks.stealing_no_alarm {
+            return if stolen.is_none() { self.crime_witnesses().len() } else { 0 };
+        }
+        self.witnessed_take_back(Kind::Theft, o, stolen)
     }
 
     /// The player picked or forced the lock of `reference` open (lockpicking's crime
@@ -906,7 +961,7 @@ impl Game<'_> {
     /// [`Game::witnessed`]; for the theft of `stolen` (an item and its count) each witness
     /// that speaks for the owner first tries to take it back ([`Game::begin_take_back`])
     /// instead of turning on the player at once.
-    fn witnessed_take_back(&mut self, kind: Kind, o: &Ownership, stolen: Option<(FormId, i32)>) {
+    fn witnessed_take_back(&mut self, kind: Kind, o: &Ownership, stolen: Option<(FormId, i32)>) -> usize {
         let seen_by = self.crime_witnesses();
         let owners: Vec<FormId> = seen_by.iter().copied().filter(|&w| self.speaks_for(w, o)).collect();
         // A faction that does not track crime does not remember it [documented: GECK wiki
@@ -939,11 +994,12 @@ impl Game<'_> {
         // an NPC owner's factions, or a faction owner's witnesses' own.
         let against: Vec<FormId> = if self.is_faction(o.owner) { owners.iter().flat_map(|&w| factions_of(self, w)).collect() } else { factions_of(self, o.owner) };
         self.crime_blows_disguise(&against, &owners);
-        let seen = !seen_by.is_empty();
+        let witness_count = seen_by.len();
         self.itr_witnessed(kind, Some(o.owner), &seen_by);
         self.crimes.notes.push(Note::Crime { kind, victim: Some(o.owner), seen_by, hostile });
         self.crimes.notes.extend(taking_back);
-        self.crime_infamy(kind, o.owner, seen);
+        self.crime_infamy(kind, o.owner, witness_count > 0);
+        witness_count
     }
 
     /// `witness` saw the player steal `count` of `item`: it starts trying to take the item

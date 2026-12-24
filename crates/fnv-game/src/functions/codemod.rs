@@ -2,6 +2,7 @@
 
 use super::{lookup_alias, lookup_name, Ctx, Kind};
 use crate::game::Game;
+use fnv_sim::FormId;
 use fnv_script::{
     table::{FunctionTable, ParamEnc, CONSOLE_OPCODE_BASE},
     vm::{ArgValue, Value, XVal},
@@ -236,12 +237,205 @@ impl Game<'_> {
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
         }
+        if let Some(result) = self.player_view_call(&name, args) {
+            return Some(result);
+        }
+        // Takes the player's weapon out where the player could, once: not a script's hold.
+        if name == "setweaponout" {
+            return Some(self.code_mod_weapon_out(subject, args));
+        }
+        // Ends the actor's special idle, as PlayIdle (callable already) starts one.
+        if name == "stopidle" {
+            let Some(actor) = subject else {
+                return Some(Err("StopIdle needs an actor".to_string()));
+            };
+            self.stop_idle(actor);
+            return Some(Ok(XVal::from_value(Value::ZERO)));
+        }
+        // Whether this machine's own player aims: the aim control as the game takes it, held or
+        // toggled, with a gun out.
+        if name == "isaiming" {
+            if subject.is_some_and(|actor| actor != fnv_sim::FormId::PLAYER_REF) {
+                return Some(Err("IsAiming answers for the player only".to_string()));
+            }
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.jip2.told.aiming)))));
+        }
+        // Whether the player's interaction with the reference is turned off, by a script or
+        // a mod. The setter needs the calling mod's instance and is answered in the host.
+        if name == "getinteractiondisabled" {
+            let Some(target) = subject else {
+                return Some(Err("GetInteractionDisabled needs a reference".to_string()));
+            };
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.gaps.interaction_off(target))))));
+        }
+        if let Some(result) = call_vehicle_custom(self, &name, args) {
+            return Some(result);
+        }
         // [design] Admit only the Pip-Boy toggle from this family. Its existing
         // handler updates the menu and queues the engine request together.
         if name == "togglepipboy" && !matches!(args, [] | [XVal::Num(_)]) {
             return Some(Err("TogglePipBoy expects one optional numeric tab".into()));
         }
         (crate::ext_calls::EXTENDER.gameplay_call)(self, &name, subject, args)
+    }
+
+    /// A code mod's `SetWeaponOut` (`script.call`), for this machine's player only. 1 files
+    /// one draw as by the player's own key: unlike a script's it holds nothing drawn, and
+    /// it is dropped where the player could not draw ([`Game::take_draw_ask`]). 0 is
+    /// HolsterWeapon [design].
+    fn code_mod_weapon_out(&mut self, subject: Option<FormId>, args: &[XVal]) -> Result<XVal, String> {
+        if subject != Some(FormId::PLAYER_REF) {
+            return Err("SetWeaponOut from a code mod works on the player only".to_string());
+        }
+        if matches!(args.first(), Some(XVal::Num(n)) if *n == 0.0) {
+            return (crate::ext_calls::EXTENDER.gameplay_call)(self, "holsterweapon", subject, &[]).unwrap_or(Ok(XVal::Num(0.0)));
+        }
+        self.hud.draw_ask = true;
+        Ok(XVal::Num(0.0))
+    }
+
+    /// Take the code mods' ask to draw the player's weapon: true when one is filed and the
+    /// player is alive, conscious, unrestrained and in no menu or conversation. A refused
+    /// ask is gone, not kept for later. The engine checks what only it knows (controls
+    /// off, seats, mounts, V.A.T.S.).
+    pub fn take_draw_ask(&mut self) -> bool {
+        std::mem::take(&mut self.hud.draw_ask)
+            && !self.in_menu()
+            && !self.extra.get(&FormId::PLAYER_REF).is_some_and(|e| e.dead || e.restrained || e.out_cold())
+    }
+
+    /// The mod-callable camera view (`camera.set_pov` / `camera.get_pov` in the Luau host):
+    /// `ToggleFirstPerson 1/0` asks the engine for first or third person (the same ask the
+    /// NVSE function makes, taken in `nvf_play::control::tell_scripts`). The getter is the
+    /// ordinary `IsPC1stPerson`, which reads the view the engine last showed, so a view
+    /// asked for this frame reads back from the next. `SetNextHolsterSpeed speed` files how
+    /// fast the player's next holster plays, taken at the same place. `SetCameraEase seconds
+    /// [keep_aim]` makes the view's next jumps moves (`nvf_play::view_ease`), and
+    /// `SetViewKeyEase seconds` every later first/third change, 0 ending that.
+    /// `SetKnockdownView 1` lets the mod's camera layers have the view while the player lies knocked
+    /// down and gets up, for as long as one of them gives a place; 0 ends that.
+    /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
+    /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
+    /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
+    /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
+    /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
+    /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn lean kick]` changes how ridden bikes handle,
+    /// each 0 leaving the engine's own: a share of its acceleration; the most sideways g in a turn and
+    /// the speed (units a second) from which it is there; the degrees of wheelie or stoppie that throw
+    /// the rider, on the ground only; the degrees a second a held wheelie rises (above 0 a wheel lifts
+    /// only with full throttle and the stick held back, which on keys is Run, and Sneak leans forward); a share of the air controls and spin; and the
+    /// degrees off the ground a touchdown survives; the seconds the rear takes to let go under the handbrake,
+    /// and to grip again after it; and the radians a second the rear swings round in a burnout, gas and
+    /// brake held together at little speed; the degrees of lean at most in a turn (40 unasked, never more than 55); and the
+    /// handbrake's swing as a share of the engine's own.
+    fn player_view_call(&mut self, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
+        match name {
+            "togglefirstperson" => {
+                let first = match args.first() {
+                    Some(XVal::Num(n)) => *n != 0.0,
+                    None => true,
+                    Some(_) => return Some(Err("ToggleFirstPerson takes 0 or 1".to_string())),
+                };
+                self.gaps.view_request = Some(first);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setcameraease" => {
+                let seconds = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n > 0.0 => *n as f32,
+                    _ => return Some(Err("SetCameraEase takes seconds above 0".to_string())),
+                };
+                let keep_aim = matches!(args.get(1), Some(XVal::Num(n)) if *n != 0.0);
+                self.gaps.ease_request = Some((seconds, keep_aim));
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setknockdownview" => {
+                match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() => self.gaps.knockdown_view = *n != 0.0,
+                    _ => return Some(Err("SetKnockdownView takes 0 or 1".to_string())),
+                }
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setviewkeyease" => {
+                let seconds = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n >= 0.0 => *n as f32,
+                    _ => return Some(Err("SetViewKeyEase takes seconds, 0 for none".to_string())),
+                };
+                self.gaps.view_key_ease_request = Some(seconds);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridelean" => {
+                let mut limits = [0.0_f32; 4];
+                let most = [720.0, 720.0, 720.0, 20000.0];
+                for (i, (limit, most)) in limits.iter_mut().zip(most).enumerate() {
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (0.0..=most).contains(n) => *limit = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideLean takes into [up flick 0..720] [accel 0..20000]".to_string())),
+                    }
+                }
+                self.gaps.ride_lean_request = Some(limits);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setrideairborne" => {
+                let aloft = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() => *n != 0.0,
+                    _ => return Some(Err("SetRideAirborne takes 0 or 1".to_string())),
+                };
+                self.gaps.ride_airborne_request = Some(aloft);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridewaittext" => {
+                let text = match args.first() {
+                    Some(XVal::Str(text)) if text.chars().count() <= 160 => text.clone(),
+                    _ => return Some(Err("SetRideWaitText takes a text of up to 160 characters".to_string())),
+                };
+                self.gaps.ride_wait_text_request = Some(text);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridehandling" => {
+                let mut handling = [0.0_f32; 12];
+                let most = [1.5, 3.0, 5000.0, 180.0, 360.0, 1.0, 180.0, 3.0, 3.0, 6.0, 90.0, 3.0];
+                for (i, (value, most)) in handling.iter_mut().zip(most).enumerate() {
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (0.0..=most).contains(n) => *value = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideHandling takes accel 0..1.5 [turnG 0..3 turnSpeed 0..5000 fall 0..180 lift 0..360 air 0..1 land 0..180 slide 0..3 regrip 0..3 burn 0..6 lean 0..90 kick 0..3]".to_string())),
+                    }
+                }
+                self.gaps.ride_handling_request = Some(handling);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setriderider" => {
+                let mut style = [0.0_f32, 0.0, 1.0];
+                for (i, (value, most)) in style.iter_mut().zip([45.0, 20.0, 1.0]).enumerate() {
+                    let least = if i == 0 { -most } else { 0.0 };
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (least..=most).contains(n) => *value = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideRider takes roll -45..45 [hips 0..20] [level 0..1]".to_string())),
+                    }
+                }
+                self.gaps.ride_rider_request = Some(style);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setriderebound" => {
+                let share = match args.first() {
+                    Some(XVal::Num(n)) if (0.0..=1.0).contains(n) => *n as f32,
+                    _ => return Some(Err("SetRideRebound takes a share, 0 to 1".to_string())),
+                };
+                self.gaps.ride_rebound_request = Some(share);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setnextholsterspeed" => {
+                let speed = match args.first() {
+                    Some(XVal::Num(n)) if n.is_finite() && *n > 0.0 => *n as f32,
+                    _ => return Some(Err("SetNextHolsterSpeed takes a speed above 0".to_string())),
+                };
+                self.gaps.holster_speed_request = Some(speed);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            _ => None,
+        }
     }
 
     pub fn invoke_named<E>(
@@ -508,5 +702,84 @@ fn script_arg(
         }
         (_, XVal::Ref(r)) => Ok(ArgValue::Value(Value::Ref(r))),
         (_, _) => Err(format!("invalid argument {}", index + 1)),
+    }
+}
+
+fn xval_u32(val: Option<&XVal>) -> Option<u32> {
+    match val? {
+        XVal::Ref(r) => Some(*r),
+        XVal::Num(n) if n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX) => Some(*n as u32),
+        _ => None,
+    }
+}
+
+fn xval_str(val: Option<&XVal>) -> Option<&str> {
+    match val? {
+        XVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// General gameplay extension functions callable via `script.call` from code mods
+/// for owned-object theft reporting and live vehicle customization sync.
+fn call_vehicle_custom(
+    game: &mut Game<'_>,
+    name: &str,
+    args: &[XVal],
+) -> Option<Result<XVal, String>> {
+    match name {
+        "reportownedtheft" => {
+            let Some(owner_raw) = xval_u32(args.first()) else {
+                return Some(Err("ReportOwnedTheft requires numeric/form owner id".into()));
+            };
+            let label = xval_str(args.get(1)).unwrap_or("vehicle");
+            let witnesses = game.player_stole_from_owner(fnv_sim::FormId(owner_raw), label);
+            Some(Ok(XVal::Num(witnesses as f64)))
+        }
+        "setvehiclecustomization" => {
+            let Some(target) = xval_str(args.first()) else {
+                return Some(Err("SetVehicleCustomization requires target string".into()));
+            };
+            let owner_kind = xval_str(args.get(1)).unwrap_or("none");
+            let owner_id = xval_u32(args.get(2)).unwrap_or(0);
+            let engine_stage = xval_u32(args.get(3)).unwrap_or(0).min(2) as u8;
+            let bobble_asset = xval_str(args.get(4)).unwrap_or("");
+            let bobble_marker = xval_str(args.get(5)).unwrap_or("");
+            let armor_tier = xval_u32(args.get(6)).unwrap_or(0).min(3) as u8;
+            let storage_tier = xval_u32(args.get(7)).unwrap_or(0).min(3) as u8;
+            if game.vehicle_custom_cmds.len() < 128 {
+                game.vehicle_custom_cmds.push(crate::game::VehicleCustomCmd {
+                    target: target.to_owned(),
+                    owner_kind: owner_kind.to_owned(),
+                    owner_id,
+                    engine_stage,
+                    bobble_asset: bobble_asset.to_owned(),
+                    bobble_marker: bobble_marker.to_owned(),
+                    armor_tier,
+                    storage_tier,
+                });
+            }
+            Some(Ok(XVal::Num(1.0)))
+        }
+        "setvehiclepaint" => {
+            let Some(target) = xval_str(args.first()) else {
+                return Some(Err("SetVehiclePaint requires target string".into()));
+            };
+            let color = xval_str(args.get(1)).unwrap_or("");
+            let stage = xval_u32(args.get(2)).unwrap_or(1).clamp(0, 4) as u8;
+            let material = xval_str(args.get(3)).unwrap_or("");
+            let dir = xval_str(args.get(4)).unwrap_or("");
+            if game.vehicle_paint_cmds.len() < 128 {
+                game.vehicle_paint_cmds.push(crate::game::VehiclePaintCmd {
+                    target: target.to_owned(),
+                    color: color.to_owned(),
+                    stage,
+                    material: material.to_owned(),
+                    dir: dir.to_owned(),
+                });
+            }
+            Some(Ok(XVal::Num(1.0)))
+        }
+        _ => None,
     }
 }

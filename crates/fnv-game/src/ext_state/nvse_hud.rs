@@ -33,6 +33,9 @@ pub struct HudState {
     pub weapon_due: BTreeMap<FormId, (bool, u64, bool)>,
     /// Draws (true) and holsters for the engine to take.
     pub weapon_asks: Vec<(FormId, bool)>,
+    /// A code mod asks for the player's weapon to come out as by the player's own key
+    /// (`Game::take_draw_ask`).
+    pub draw_ask: bool,
 }
 
 /// Seconds a corner message stays [hypothesis: the queue's pace is not measured].
@@ -51,6 +54,7 @@ impl Default for HudState {
             forced_out: BTreeSet::new(),
             weapon_due: BTreeMap::new(),
             weapon_asks: Vec::new(),
+            draw_ask: false,
         }
     }
 }

@@ -237,6 +237,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.extra.entry(who).or_default().weapon_out = false;
             g.showoff.unholster_pending.remove(&who);
             g.hud.weapon_due.remove(&who);
+            if who == FormId::PLAYER_REF {
+                g.hud.draw_ask = false;
+            }
             g.hud.weapon_asks.push((who, false));
             if g.hud.forced_out.contains(&who) {
                 g.weapon_change(who, true, true);

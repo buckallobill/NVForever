@@ -140,7 +140,7 @@ impl Game<'_> {
     /// form type is one SetInteractionDisabledType disabled, or SetInteractionDisabled
     /// disabled the reference [documented: both pages; scripted Activate still works].
     pub fn player_interaction_disabled(&self, target: FormId) -> bool {
-        if self.gaps.interaction_disabled.contains(&target) {
+        if self.gaps.interaction_off(target) {
             return true;
         }
         let types = &self.other.jip9.disabled_types;
