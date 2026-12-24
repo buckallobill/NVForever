@@ -126,11 +126,13 @@ impl Cut {
         if all < 1.0 {
             return Err(format!("{}: nothing of the area is left without its background", self.path));
         }
-        let mean: [f32; 3] = std::array::from_fn(|c| colors.iter().zip(&kept).map(|(p, w)| p[c] * w).sum::<f32>() / all);
+        let mean_of = |colors: &[[f32; 3]]| -> [f32; 3] { std::array::from_fn(|c| colors.iter().zip(&kept).map(|(p, w)| p[c] * w).sum::<f32>() / all) };
+        let mean = mean_of(&colors);
         spread(&mut colors, &kept, side, (1.0 / step).ceil().min(8.0) as usize, mean);
         if let Some(tint) = self.tint {
             let tint = tint.map(f32::from_bits);
-            let usual = luma(mean).max(0.1);
+            // Of what is drawn: the background's colour is out of the edges by now.
+            let usual = luma(mean_of(&colors)).max(0.1);
             for color in &mut colors {
                 let light = 1.0 + 0.35 * (luma(*color) / usual - 1.0).clamp(-1.0, 0.7);
                 *color = tint.map(|c| c * light);
@@ -210,7 +212,7 @@ mod tests {
         assert_eq!(made.width, made.height);
         assert_eq!(at(&made, 0.5, 0.5), [240, 240, 240, 255]);
         assert_eq!(at(&made, 0.1, 0.1)[3], 0);
-        assert!(!made.rgba.as_chunks::<4>().0.iter().any(|p| p[2] > p[0].max(p[1]) + 20), "none of the half beside it");
+        assert!(!made.rgba.as_chunks::<4>().0.iter().any(|p| p[2] > p[0].max(p[1]).saturating_add(20)), "none of the half beside it");
         assert!(made.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).all(|p| p[1] > 200), "no red rim");
     }
 
@@ -229,8 +231,8 @@ mod tests {
         let sign = Mark { area: Some([0.0, 0.0, 0.5, 1.0]), tint: Some([1.0, 0.0, 0.0]), ..mark(Some(dark)) };
         let made = Cut::of(&sign).expect("cut").make(&flag()).expect("made");
         assert_eq!(at(&made, 0.5, 0.5), [255, 0, 0, 255]);
-        let half = Cut::of(&Mark { brightness: 0.5, ..sign }).expect("cut").make(&flag()).expect("made");
-        assert_eq!(at(&half, 0.5, 0.5), [128, 0, 0, 255]);
+        let dim = Cut::of(&Mark { brightness: 0.6, ..sign }).expect("cut").make(&flag()).expect("made");
+        assert_eq!(at(&dim, 0.5, 0.5), [153, 0, 0, 255]);
     }
 
     #[test]
