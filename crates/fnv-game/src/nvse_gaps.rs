@@ -48,6 +48,9 @@ pub struct RadioSite {
     pub broadcast: fnv_world::radio::Broadcast,
 }
 
+/// How many references one code mod may hold turned off at a time.
+pub const MAX_MOD_INTERACTION_DISABLED: usize = 1024;
+
 /// This file's session state.
 #[derive(Debug, Default)]
 pub struct GapsState {
@@ -69,6 +72,10 @@ pub struct GapsState {
     pub hidden_slots: HashSet<u32>,
     /// References whose activation SetInteractionDisabled turned off.
     pub interaction_disabled: HashSet<FormId>,
+    /// The same, turned off by code mods: by the mod's instance, so that what a mod turned
+    /// off comes back when that instance ends, however it ends
+    /// ([`Game::code_mod_set_interaction_disabled`]).
+    pub mod_interaction_disabled: std::collections::BTreeMap<u64, HashSet<FormId>>,
     /// SetNthEffectBase's bases: (item, effect index).
     pub effect_bases: HashMap<(FormId, usize), FormId>,
     /// Actors whose special idle scripts stopped (StopIdle, ForceStopIdle), for the
@@ -154,6 +161,13 @@ pub struct GapsState {
     pub equipped_model_reloads: BTreeMap<FormId, u32>,
 }
 
+
+impl GapsState {
+    /// Whether a script or a code mod turned off the player's interaction with `r`.
+    pub fn interaction_off(&self, r: FormId) -> bool {
+        self.interaction_disabled.contains(&r) || self.mod_interaction_disabled.values().any(|held| held.contains(&r))
+    }
+}
 
 impl GapsState {
     pub(crate) fn queue_equipped_model_reload(&mut self, actor: FormId, mask: u32) {
@@ -1467,7 +1481,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getrespawn" => yes(subject.is_some_and(|r| g.respawns(r))),
         // On the reference, not its base [observed: gaps8, Doc 0 then 1 then 0, the base
         // 0].
-        "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_disabled.contains(&r))),
+        "getinteractiondisabled" => yes(subject.is_some_and(|r| g.gaps.interaction_off(r))),
         "setinteractiondisabled" => {
             if let Some(r) = subject {
                 if num(args, 0, 0.0) != 0.0 {

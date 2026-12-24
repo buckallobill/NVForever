@@ -257,6 +257,16 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   package's or a script's) at the next frame. The game may start another right after: an
   NPC still fleeing cowers again. It needs `script.functions` and `game.write`. On a co-op
   guest it changes that player's own copy only.
+- **Nobody can use or talk to it (`SetInteractionDisabled`, Luau, through `script.call`):**
+  `script.call("SetInteractionDisabled", ref, { 1 })` takes the prompt and the name off one
+  placed reference, and activating it by hand does nothing; `{ 0 }` gives both back. A
+  script's `Activate` still works. `script.call("GetInteractionDisabled", ref, {})` returns 1
+  while a script or any mod has it off. Each mod holds its own (at most 1024 references), so
+  `{ 0 }` never undoes a script's or another mod's. It ends by itself when the mod is
+  unloaded, reloaded or stopped by an error, and with a load; no save keeps it. It counts for
+  the player on this machine only: in co-op, call it on each machine. It needs
+  `script.functions` and `game.write`, and raises a Luau error when refused or on a build
+  without it: wrap it in `pcall`.
 
 ## Clean-room & packaging rules
 
