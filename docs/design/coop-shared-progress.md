@@ -91,7 +91,8 @@ Each claimed stage goes at once into the character's claim ledger
 loads (solo or hosting), `Game::replay_claims` applies the ledger before the first frame: each
 stage in order, through the dialogue line that set it on the host when one did (its result
 script carries choices no stage records), else `SetStage`, so the stages' own scripts make the
-world match (the engine runs it on the played world, `script::with_world`). Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
+world match (the engine runs it on the played world, `script::with_world`). A challenge the replay completes (a replayed quest counts as completed) runs
+its reward script muted too, so it pays no XP [design, #8804]. Rewards given live are muted while it runs (`Game::coop_replaying`): RewardXP,
 items and caps to the player (AddItem, AddItemHealthPercent), AddAchievement, ShowMessage, StartConversation. A SayTo says
 nothing, but the line the speaker would say (chosen as a SayTo chooses it, its conditions read
 in the guest's world) has its result scripts run at once, and so on through the SayTos they make,

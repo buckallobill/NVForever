@@ -2897,6 +2897,11 @@ pub struct Game<'a> {
     /// Claimed stages are being replayed (`Game::replay_claims`): rewards to the player
     /// are muted.
     pub coop_replaying: bool,
+    /// [design] Replayed quests awaiting their first GameMode run (#8804).
+    /// All coop_replaying gates apply throughout that call, including nested scripts:
+    /// player AddItem, ShowMessage and StartConversation are suppressed, SayTo diverted.
+    /// Saved with the world in case the player saves before a quest's delay expires.
+    pub coop_replay_hold: BTreeSet<FormId>,
     /// How many SayTo lines deep the replay is (`Game::coop_replay_say_to`). Not saved.
     pub coop_replay_depth: u8,
     /// Which characters were there for each stage the host set (`crate::coop_joint`).
@@ -3570,6 +3575,8 @@ pub struct GameSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_sequence_floor: Option<u32>,
     pub quests: BTreeMap<FormId, QuestState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub coop_replay_hold: BTreeSet<FormId>,
     pub instances: Vec<(InstKey, Instance)>,
     pub extra: BTreeMap<FormId, RefExtra>,
     pub player: PlayerState,
@@ -4679,6 +4686,7 @@ impl<'a> Game<'a> {
             coop_line: None,
             coop_source: None,
             coop_replaying: false,
+            coop_replay_hold: BTreeSet::new(),
             coop_replay_depth: 0,
             coop_presence: Default::default(),
             coop_places: Default::default(),
@@ -5089,6 +5097,7 @@ impl<'a> Game<'a> {
         let s = self.quest(q);
         if s.running {
             s.running = false;
+            self.coop_replay_hold.remove(&q);
             self.emit(EventKind::QuestStopped { quest: q });
             (crate::ext_calls::EXTENDER.quest_event)(self, q, false);
         }
@@ -5140,13 +5149,20 @@ impl<'a> Game<'a> {
             self.start_quest(q);
         }
         let qst = self.quest(q);
-        qst.stages_done.insert(stage);
+        let repeated = !qst.stages_done.insert(stage);
+        let running = qst.running;
         if let Some(cur) = qst.current_stage {
             if stage >= qst.stages_done.iter().next_back().copied().unwrap_or(stage) {
                 qst.current_stage = None;
             } else if stage > cur {
                 qst.current_stage = Some(stage);
             }
+        }
+        // Replaying a repeatable stage can restart a helper without changing stages_done.
+        if repeated && running && self.coop_replaying
+            && def.script.and_then(|s| data.enabled_script(s)).is_some_and(|u| u.has_block(event::GAME_MODE))
+        {
+            self.coop_replay_hold.insert(q);
         }
         // Joint progression: the guests here claim it (`crate::coop_joint`).
         self.coop_joint_stage(q, stage);
@@ -7364,7 +7380,19 @@ impl<'a> Game<'a> {
         // A quest's script, or an object's that names a quest, hands out to co-op guests
         // (`crate::coop_rewards::RewardLedger::open_script`).
         let opened = self.coop_rewards.on && self.open_coop_script(key, script);
+        // Normal ticks and waited hours both dispatch here. A blocked or waiting
+        // script has not yet seen the stage, even when its delay has elapsed.
+        let held = match key {
+            InstKey::Quest { quest } if event == event::GAME_MODE && self.coop_replay_hold.contains(&quest) => Some(quest),
+            _ => None,
+        };
+        let outer = self.coop_replaying;
+        self.coop_replaying |= held.is_some();
         let ran = self.run_blocks(key, script, event, subject, ctx, false);
+        self.coop_replaying = outer;
+        if let Some(q) = held.filter(|_| ran) {
+            self.coop_replay_hold.remove(&q);
+        }
         if opened {
             self.coop_rewards.close_script();
         }
@@ -11845,6 +11873,7 @@ impl<'a> Game<'a> {
             persistent_overrides: BTreeMap::new(),
             sim,
             quests: self.quests.clone(),
+            coop_replay_hold: self.coop_replay_hold.clone(),
             instances: self.instances.iter()
                 .filter(|(key, _)| match **key {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
@@ -11964,6 +11993,7 @@ impl<'a> Game<'a> {
         // An older save's `persistent_overrides` is not applied: a load reads the authored
         // persistence again, as the original's does [observed: o46e2_setpersistent_reload_7902].
         g.quests = s.quests.clone();
+        g.coop_replay_hold = s.coop_replay_hold.clone();
         g.instances = s.instances.iter().cloned().collect();
         // A start-game-enabled quest the save has no entry for came with a plugin added
         // since the game was saved (every game starts them all, `Game::new_game`, and an
