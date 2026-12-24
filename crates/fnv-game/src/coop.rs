@@ -241,7 +241,9 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 //   the action reference stays that player's own actor, so nothing the script does to
 //   whoever walked in reaches the host's player;
 // - what it shows or plays for "the player" goes to the player who walked in
-//   ([`Game::coop_acting`]);
+//   ([`Game::coop_acting`]), and to nobody else: the host, who may be far off, does not see
+//   it, and will not if the trigger spends itself. A script with a message that cannot be
+//   passed on (a box, buttons, variables to fill in) waits for the host;
 // - a random encounter's trigger is one of them where its script passes the same tests;
 // - the players are one side: it runs for the first of them in and the last one out
 //   ([`Game::another_player_in`]).
@@ -282,6 +284,11 @@ const HAS_PERK: u16 = 0x11C1;
 /// GetLinkedRef and IsActionRef (`crate::functions::refs`).
 const GET_LINKED_REF: u16 = 0x116B;
 const IS_ACTION_REF: u16 = 0x1069;
+/// GetSelf and PlaceAtMe (`crate::functions`).
+const GET_SELF: u16 = 0x10CE;
+const PLACE_AT_ME: u16 = 0x1025;
+/// ShowMessage (`crate::functions::misc`).
+const SHOW_MESSAGE: u16 = 0x1059;
 /// What a script may call and still only set the world up ([`EncounterFacts::world_only`]),
 /// besides the functions conditions may use, which only read [documented: GECK wiki,
 /// Condition Functions]. By name, a list of what is known to act on the reference it is
@@ -359,15 +366,20 @@ struct EncounterFacts {
     /// A GameMode block asks the player's distance.
     near: bool,
     /// All it does, in every block, is read, keep variables of its own and of other
-    /// references, and call [`WORLD_CALLS`], and nothing it does names the player but a
+    /// references, and call [`WORLD_CALLS`] on references known from the script; nothing it does names the player but a
     /// fight started with it: the script only sets the world up.
     world_only: bool,
     /// It calls GetLinkedRef.
     linked: bool,
-    /// The references it calls more than a read on.
+    /// The references it calls more than a read on, and those it keeps in a variable, which
+    /// it may call on later.
     acts_on: BTreeSet<FormId>,
+    /// Every form it names but the player.
+    refs: BTreeSet<FormId>,
     /// The packages it gives.
     packages: BTreeSet<FormId>,
+    /// It shows a message another player would not get ([`message_reaches_a_guest`]).
+    guest_misses: bool,
 }
 
 /// One block's calls and its use of GameDaysPassed.
@@ -380,10 +392,31 @@ struct BlockScan {
     sets_on: Vec<FormId>,
     /// The functions called with the player among their arguments.
     given_player: Vec<u16>,
+    /// The local variables it calls more than a read on, or gives to such a call.
+    on_vars: BTreeSet<u32>,
+    /// The local variables it sets, each with whether every value set is a reference it names,
+    /// its linked reference, itself or what it places ([`trigger_reaches`] knows those).
+    vars_known: BTreeMap<u32, bool>,
+    /// The references it keeps in variables.
+    kept: Vec<FormId>,
+    /// It shows a message another player would not get.
+    guest_misses: bool,
     /// It holds something this scan does not follow (an extended statement or expression,
     /// undecoded bytes, a variable of a reference held in a variable), sets a global, or
     /// keeps the player in a variable.
     opaque: bool,
+}
+
+/// Whether a ShowMessage call run on another player's behalf reaches that player
+/// (`crate::functions::misc::show_message`): a corner message without buttons, given no
+/// variables to fill in. Any other is dropped there, and so is lost for good where the trigger
+/// spends itself.
+fn message_reaches_a_guest(g: &Game, call: &Call, form: &dyn Fn(RefIndex) -> Option<FormId>) -> bool {
+    let plain = match call.args.first() {
+        Some(Arg::Ref(r)) => form(*r).is_some_and(|m| g.data.messages.get(&m).is_some_and(|d| d.buttons.is_empty()) && g.message_flags(m) & 1 == 0),
+        _ => false,
+    };
+    plain && call.args.iter().skip(1).all(|a| matches!(a, Arg::Int32(_)) || matches!(a, Arg::FormatVars(v) if v.is_empty()))
 }
 
 fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> EncounterFacts {
@@ -394,7 +427,23 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
     };
     let is_days = |t: &Token| matches!(t, Token::Var { var } if var.on.is_none() && matches!(var.var, VarSlot::Global { global } if days.is_some() && form(global) == days));
     let is_player = |r: &RefIndex| form(*r) == Some(FormId::PLAYER_REF);
+    // Whether a function only reads, and whether it only reads or acts on the world.
+    let reads = |op: u16| data.table.functions.get(&op).is_some_and(|f| f.condition_index.is_some());
+    let world_call = |op: u16| reads(op) || data.table.functions.get(&op).is_some_and(|f| WORLD_CALLS.contains(&f.name.as_str()));
     let note_args = |call: &Call, b: &mut BlockScan| {
+        b.guest_misses |= call.opcode == SHOW_MESSAGE && !message_reaches_a_guest(g, call, &form);
+        if !reads(call.opcode) && call.opcode != IS_ACTION_REF {
+            let args = call.args.iter().filter_map(|a| if let Arg::Ref(r) = a { Some(*r) } else { None });
+            for r in call.on.into_iter().chain(args) {
+                match unit.unit.slot(r) {
+                    Some(RefSlot::Form(_)) => {}
+                    Some(RefSlot::Local(v)) => {
+                        b.on_vars.insert(v);
+                    }
+                    _ => b.opaque = true,
+                }
+            }
+        }
         if call.args.iter().any(|a| matches!(a, Arg::Ref(r) if is_player(r))) {
             b.given_player.push(call.opcode);
         }
@@ -422,6 +471,17 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
                     b.opaque |= matches!(target.var, VarSlot::Global { .. })
                         || target.on.is_some_and(|r| form(r).is_none())
                         || expr.0.iter().any(|t| matches!(t, Token::Ref { r } if form(*r) == Some(FormId::PLAYER_REF)));
+                    let named = expr.0.iter().filter_map(|t| if let Token::Ref { r } = t { form(*r) } else { None });
+                    b.kept.extend(named.filter(|r| *r != FormId::PLAYER_REF));
+                    if let (None, VarSlot::Local { index, .. }) = (target.on, target.var) {
+                        let known = match expr.0.as_slice() {
+                            [Token::Ref { r }] => form(*r).is_some(),
+                            [Token::Call { call }] => matches!(call.opcode, GET_LINKED_REF | GET_SELF | PLACE_AT_ME),
+                            _ => false,
+                        };
+                        let k = b.vars_known.entry(u32::from(index)).or_insert(true);
+                        *k &= known;
+                    }
                     match target.on {
                         Some(r) => b.sets_on.extend(form(r)),
                         None => b.days_stored |= days && matches!(target.var, VarSlot::Local { .. }),
@@ -460,10 +520,9 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
     }
     let actor = |r: &FormId| g.world.placed.get(*r).is_some_and(|p| &p.sig == b"ACHR" || &p.sig == b"ACRE");
     let player = Some(FormId::PLAYER_REF);
-    // Whether a function only reads, and whether it only reads or acts on the world.
-    let reads = |op: u16| data.table.functions.get(&op).is_some_and(|f| f.condition_index.is_some());
-    let world_call = |op: u16| reads(op) || data.table.functions.get(&op).is_some_and(|f| WORLD_CALLS.contains(&f.name.as_str()));
-    let mut f = EncounterFacts { world_only: true, quests: unit.unit.refs.iter().filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).filter(|q| data.quests.contains_key(q)).collect(), ..Default::default() };
+    let mut f = EncounterFacts { world_only: true, refs: unit.unit.refs.iter().filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).filter(|r| *r != FormId::PLAYER_REF).collect(), quests: unit.unit.refs.iter().filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).filter(|q| data.quests.contains_key(q)).collect(), ..Default::default() };
+    let mut on_vars: BTreeSet<u32> = BTreeSet::new();
+    let mut vars_known: BTreeMap<u32, bool> = BTreeMap::new();
     let tops = std::iter::once((None, None, &unit.program.top)).chain(unit.program.blocks.iter().map(|b| (Some(b.event), b.params.as_ref(), &b.body)));
     for (event, params, body) in tops {
         let mut b = BlockScan::default();
@@ -473,6 +532,12 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
             && b.given_player.iter().all(|&op| reads(op) || matches!(op, START_COMBAT | IS_ACTION_REF));
         f.linked |= b.calls.iter().any(|c| c.0 == GET_LINKED_REF);
         f.acts_on.extend(b.calls.iter().filter(|c| c.1 != player && !reads(c.0)).filter_map(|c| c.1));
+        f.acts_on.extend(b.kept.iter().copied());
+        f.guest_misses |= b.guest_misses;
+        on_vars.append(&mut b.on_vars);
+        for (v, known) in std::mem::take(&mut b.vars_known) {
+            *vars_known.entry(v).or_insert(true) &= known;
+        }
         f.packages.extend(b.calls.iter().filter(|c| c.0 == ADD_SCRIPT_PACKAGE).filter_map(|c| c.2));
         let on_of = |op: u16| b.calls.iter().filter(move |c| c.0 == op).filter_map(|c| c.1);
         let enabled: BTreeSet<FormId> = on_of(ENABLE).filter(|r| actor(r)).collect();
@@ -496,6 +561,9 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         f.perk_trigger |= on_trigger && by_player && b.calls.iter().any(|c| c.0 == HAS_PERK && c.1 == player);
         f.near |= event == Some(crate::game::event::GAME_MODE) && near;
     }
+    // What a variable holds that it acts on must be known: one it never sets here, or sets to
+    // anything else, may hold whoever walked in, or somebody of the story's.
+    f.world_only &= on_vars.iter().all(|v| vars_known.get(v) == Some(&true));
     f
 }
 
@@ -606,41 +674,120 @@ fn find_coop_encounters(g: &Game) -> BTreeSet<FormId> {
     out
 }
 
+/// The story as the setup triggers' rule sees it ([`find_coop_shared_triggers`]).
+struct Story {
+    /// The quests a script may name and still be the world's.
+    quests: BTreeSet<FormId>,
+    /// What the story's own scripts name ([`story_named`]).
+    named: BTreeSet<FormId>,
+    /// That, and what any other script that tells the story names ([`Story::told_by`]): a
+    /// variable of one of these may be what a quest waits for.
+    told: BTreeSet<FormId>,
+}
+
+impl Story {
+    fn new(g: &Game, quests: BTreeSet<FormId>) -> Story {
+        let named = story_named(g, &quests);
+        let mut story = Story { quests, told: BTreeSet::new(), named };
+        let tell = g.data.units.iter().filter(|c| story.told_by(g, c));
+        let told: BTreeSet<FormId> = tell.flat_map(|c| &c.unit.refs).filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).collect();
+        story.told = &told | &story.named;
+        story
+    }
+
+    /// Whether a script moves or reads the story: it calls one of [`STORY_CALLS`] or names a
+    /// quest that is not one of [`Story::quests`].
+    fn told_by(&self, g: &Game, c: &Compiled) -> bool {
+        let mut calls = BTreeMap::new();
+        crate::intro::calls(&c.program, &mut calls);
+        STORY_CALLS.iter().any(|op| calls.contains_key(op)) || c.unit.refs.iter().any(|s| matches!(s, RefSlot::Form(x) if g.data.quests.contains_key(&FormId(*x)) && !self.quests.contains(&FormId(*x))))
+    }
+
+    /// Whether a package's result scripts tell the story.
+    fn told_by_package(&self, g: &Game, p: &FormId) -> bool {
+        g.data.packages.get(p).is_some_and(|units| units.iter().flatten().any(|&u| self.told_by(g, g.data.unit(u))))
+    }
+
+    /// The scripts that reach the story when they run: they tell it, act on somebody it
+    /// names, or act on a reference whose script does.
+    fn loud(&self, g: &Game, facts: &BTreeMap<FormId, EncounterFacts>) -> BTreeSet<FormId> {
+        let mut loud: BTreeSet<FormId> = facts.iter().filter(|(_, f)| f.story || !f.quests.is_subset(&self.quests) || [&f.acts_on, &f.sets_on].into_iter().any(|r| !r.is_disjoint(&self.named))).map(|(s, _)| *s).collect();
+        loop {
+            let more: Vec<FormId> = facts
+                .iter()
+                .filter(|(s, f)| !loud.contains(*s) && f.acts_on.iter().chain(&f.sets_on).any(|r| g.ref_script(*r).is_some_and(|t| loud.contains(&t))))
+                .map(|(s, _)| *s)
+                .collect();
+            if more.is_empty() {
+                return loud;
+            }
+            loud.extend(more);
+        }
+    }
+}
+
+/// The placed references a trigger `t`'s script can reach: those it names, for any use; where
+/// it asks for a linked reference, the ones linked from `t` and from those, on down the
+/// chain; and the enable children of all of them and of `t`, which come and go with their parent.
+fn trigger_reaches(g: &Game, t: FormId, f: &EncounterFacts) -> BTreeSet<FormId> {
+    let mut out: BTreeSet<FormId> = f.refs.iter().copied().filter(|r| g.world.placed.get(*r).is_some()).collect();
+    if f.linked {
+        let mut from: Vec<FormId> = out.iter().copied().chain([t]).collect();
+        while let Some(r) = from.pop() {
+            from.extend(g.linked_ref(r).filter(|l| out.insert(*l)));
+        }
+    }
+    let mut from: Vec<FormId> = out.iter().copied().chain([t]).collect();
+    while let Some(r) = from.pop() {
+        from.extend(g.world.placed.refs.enable_children(r).iter().copied().filter(|c| out.insert(*c)));
+    }
+    out
+}
+
 /// The placed triggers that only set the world up, which any player sets off (the notes
 /// above, "triggers that only set the world up"): a trigger block's script that is
 /// - **the world's**: [`EncounterFacts::world_only`];
-/// - **no story's**: it names no quest, calls none of [`STORY_CALLS`], and the story (a
-///   quest's script or stage result, a dialogue line's result script) names none of the
-///   references it acts on or sets variables of, nor the trigger's linked reference where it
-///   asks for that; it gives nobody a Dialogue package (a talk is the host's to have);
+/// - **no story's**: it names no quest, calls none of [`STORY_CALLS`], and gives nobody a
+///   Dialogue package (a talk is the host's to have);
+/// - **no loss**: every message it shows reaches the player who walked in
+///   ([`message_reaches_a_guest`]);
 /// - **the same one step on**: a reference it sets variables of has no script, or one that
-///   passes these tests too.
+///   passes these tests too;
+///
+/// and that reaches nothing of the story's ([`Story`]):
+/// - no quest's or dialogue line's script names a reference it reaches ([`trigger_reaches`]);
+/// - no script that tells the story names the trigger, or a reference it sets variables of;
+/// - nobody it reaches has a script or a package that tells the story (an actor whose death a
+///   quest counts), nor has a base it places, nor does a package it gives.
 ///
 /// A random encounter's script ([`find_coop_encounters`]) may name the encounters' own quests,
 /// where their scripts are the world's as well, and what those quests name is not the story's
-/// to it. Not a trigger that asks the player's perks ([`find_coop_perk_triggers`]: each
-/// player's own).
+/// to it. Where this cannot tell, the trigger is the host's own player's. Not a trigger that
+/// asks the player's perks ([`find_coop_perk_triggers`]: each player's own).
 fn find_coop_shared_triggers(g: &Game) -> BTreeSet<FormId> {
     use crate::game::event::{ON_TRIGGER, ON_TRIGGER_ENTER, ON_TRIGGER_LEAVE};
     let data = g.data;
     let days = data.by_edid("GameDaysPassed");
     let placed: BTreeMap<FormId, FormId> = data.scripted_by_cell.values().chain(data.template_scripted_by_cell.values()).flatten().filter_map(|&r| Some((r, g.ref_script(r)?))).collect();
-    let scripts: BTreeSet<FormId> = placed.values().copied().collect();
-    let facts: BTreeMap<FormId, EncounterFacts> = scripts.into_iter().filter_map(|s| Some((s, encounter_facts(g, data.enabled_script(s)?, days)))).collect();
-    let none = BTreeSet::new();
-    let named = story_named(g, &none);
-    // The encounters' own quests, and the story's names without theirs.
+    let facts: BTreeMap<FormId, EncounterFacts> = data.scripts.keys().filter_map(|&s| Some((s, encounter_facts(g, data.enabled_script(s)?, days)))).collect();
+    // The encounters' own quests: the story to every other script, not to theirs.
     let encounters = g.coop_encounters();
-    let world_quest = |q: &FormId| data.quests.get(q).and_then(|d| d.script).and_then(|s| data.enabled_script(s)).is_none_or(|u| encounter_facts(g, u, days).world_only);
+    let world_quest = |q: &FormId| data.quests.get(q).and_then(|d| d.script).and_then(|s| facts.get(&s)).is_none_or(|f| f.world_only);
     let own_quests: BTreeSet<FormId> = facts.iter().filter(|(s, _)| encounters.contains(*s)).flat_map(|(_, f)| f.quests.iter().copied()).filter(world_quest).collect();
-    let named_but_theirs = story_named(g, &own_quests);
-    let named_for = |s: &FormId| if encounters.contains(s) { &named_but_theirs } else { &named };
-    let quests_for = |s: &FormId| if encounters.contains(s) { &own_quests } else { &none };
+    let views = [BTreeSet::new(), own_quests].map(|quests| {
+        let story = Story::new(g, quests);
+        let loud = story.loud(g, &facts);
+        (story, loud)
+    });
+    let view = |s: &FormId| &views[usize::from(encounters.contains(s))];
     let talk = |p: &FormId| g.package_def(p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue);
     let mut setup: BTreeSet<FormId> = facts
         .iter()
-        .filter(|(s, f)| f.world_only && !f.story && f.quests.is_subset(quests_for(s)))
-        .filter(|(s, f)| [&f.controls, &f.acts_on, &f.sets_on].into_iter().all(|r| r.is_disjoint(named_for(s))) && !f.packages.iter().any(talk))
+        .filter(|(s, f)| {
+            let (story, loud) = view(s);
+            let brings_story = |r: &FormId| story.told_by_package(g, r) || data.script_of_base(*r).is_some_and(|s| loud.contains(&s));
+            f.world_only && !f.guest_misses && !loud.contains(*s) && !f.packages.iter().any(talk) && f.sets_on.is_disjoint(&story.told) && !f.refs.iter().any(brings_story)
+        })
         .map(|(s, _)| *s)
         .collect();
     // A script that sets a variable for one that fails the tests fails them itself, and so
@@ -656,10 +803,14 @@ fn find_coop_shared_triggers(g: &Game) -> BTreeSet<FormId> {
         }
     }
     let has_trigger = |s: FormId| data.enabled_script(s).is_some_and(|u| [ON_TRIGGER_ENTER, ON_TRIGGER, ON_TRIGGER_LEAVE].iter().any(|&b| u.has_block(b)));
-    let link_free = |r: FormId, s: &FormId| !facts.get(s).is_some_and(|f| f.linked) || g.linked_ref(r).is_none_or(|l| !named_for(s).contains(&l));
+    let actor = |r: FormId| g.world.placed.get(r).is_some_and(|p| &p.sig == b"ACHR" || &p.sig == b"ACRE");
+    let storied = |r: &FormId, (story, loud): &(Story, BTreeSet<FormId>)| {
+        story.named.contains(r) || g.ref_script(*r).is_some_and(|s| loud.contains(&s)) || (actor(*r) && g.package_list(*r).iter().any(|p| story.told_by_package(g, p)))
+    };
     placed
         .into_iter()
-        .filter(|(r, s)| setup.contains(s) && has_trigger(*s) && !g.coop_perk_triggers().contains(s) && link_free(*r, s))
+        .filter(|(r, s)| setup.contains(s) && has_trigger(*s) && !view(s).0.told.contains(r) && !g.coop_perk_triggers().contains(s))
+        .filter(|(r, s)| facts.get(s).is_some_and(|f| !trigger_reaches(g, *r, f).iter().any(|x| storied(x, view(s)))))
         .map(|(r, _)| r)
         .collect()
 }

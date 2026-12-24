@@ -47,9 +47,38 @@ const TELLS_QUIET: u32 = 9;
 const KEEPS_PLAYER: u32 = 10;
 const PERK_ON_WHO: u32 = 11;
 const TALKS: u32 = 12;
+const TOLD: u32 = 13;
+const COUNTED: u32 = 14;
+const HOLDS: u32 = 15;
+const HOLDS_QUIET: u32 = 16;
+const HOLDS_ANY: u32 = 17;
+const PARENT: u32 = 18;
+const LINKED_ON: u32 = 19;
+const PLACES: u32 = 20;
+const PACKAGE_ENDS: u32 = 21;
+const READ_BY_STORY: u32 = 22;
+const TELLS_READ: u32 = 23;
+const SHOWS_BOX: u32 = 24;
+const SHOWS_BUTTONS: u32 = 25;
+const SHOWS_COUNT: u32 = 26;
+const BOX: u32 = 0x332;
+const BUTTONS: u32 = 0x333;
+const COUNTS: u32 = 0x334;
+/// Actors: one whose death its script counts for the quest, one brought in with a marker,
+/// one linked from the linked one, and one with a package that ends with a stage.
+const S_COUNTED: u32 = 0x980;
+const B_COUNTED: u32 = 0x3E0;
+const R_COUNTED: u32 = 0x3E1;
+const R_MARKER: u32 = 0x3E2;
+const R_CHILD: u32 = 0x3E3;
+const B_WALKER: u32 = 0x3E4;
+const R_WALKER: u32 = 0x3E5;
+const PACKAGE: u32 = 0x3E6;
+const R_CHAIN: u32 = 0x3E7;
+const B_MARKER: u32 = 0x3E8;
 
 /// Each trigger's editor ID stem and source. `iRuns` counts its runs, `iOuts` its leaves.
-const TRIGGERS: [(&str, &str); 13] = [
+const TRIGGERS: [(&str, &str); 27] = [
     ("Setup", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.Enable\nShowMessage TestMessage\nend\nbegin OnTriggerLeave player\nset iOuts to iOuts + 1\nend\n"),
     ("Story", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.Enable\nSetStage TestQuest 10\nend\n"),
     ("MovesPlayer", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nplayer.MoveTo TestSpawnRef\nend\n"),
@@ -63,6 +92,20 @@ const TRIGGERS: [(&str, &str); 13] = [
     ("KeepsPlayer", "ref rWho\nbegin OnTriggerEnter player\nset rWho to player\nrWho.MoveTo TestSpawnRef\nend\n"),
     ("PerkOnWho", "ref rWho\nbegin OnTriggerEnter player\nif player.HasPerk TestTrait\nset iRuns to iRuns + 1\nset rWho to GetActionRef\nrWho.MoveTo TestSpawnRef\nendif\nend\n"),
     ("Talks", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.StartConversation player\nend\n"),
+    ("Told", "begin OnTriggerEnter player\nset iRuns to iRuns + 1\nTestSpawnRef.Enable\nend\n"),
+    ("EnablesCounted", "begin OnTriggerEnter player\nTestCountedRef.Enable\nend\n"),
+    ("Holds", "ref rWho\nbegin OnTriggerEnter player\nset rWho to TestStoryPersonRef\nrWho.Disable\nend\n"),
+    ("HoldsQuiet", "ref rWho\nbegin OnTriggerEnter player\nset rWho to TestSpawnRef\nrWho.Enable\nend\n"),
+    ("HoldsAny", "ref rWho\nbegin OnTriggerEnter player\nrWho.Disable\nend\n"),
+    ("Parent", "begin OnTriggerEnter player\nTestMarkerRef.Enable\nend\n"),
+    ("LinkedOn", "ref rLink\nbegin OnTriggerEnter player\nset rLink to GetLinkedRef\nset rLink to rLink.GetLinkedRef\nrLink.Enable\nend\n"),
+    ("Places", "begin OnTriggerEnter player\nPlaceAtMe TestCounted 1\nend\n"),
+    ("PackageEnds", "begin OnTriggerEnter player\nTestWalkerRef.Enable\nend\n"),
+    ("ReadByStory", "begin OnTriggerEnter player\nset iRuns to 1\nend\n"),
+    ("TellsRead", "begin OnTriggerEnter player\nset TestReadByStoryRef.iOuts to 1\nend\n"),
+    ("ShowsBox", "begin OnTriggerEnter player\nShowMessage TestBox\nDisable\nend\n"),
+    ("ShowsButtons", "begin OnTriggerEnter player\nShowMessage TestButtons\nDisable\nend\n"),
+    ("ShowsCount", "begin OnTriggerEnter player\nShowMessage TestCounts iRuns\nDisable\nend\n"),
 ];
 
 /// A script compiled from its source at load (it declares a string variable, which makes
@@ -74,11 +117,17 @@ fn source_script(fid: u32, edid: &str, source: &str) -> Vec<u8> {
 }
 
 fn npc(fid: u32, edid: &str) -> Vec<u8> {
+    npc_with(fid, edid, &[])
+}
+
+/// An NPC with more subrecords (its script, its packages).
+fn npc_with(fid: u32, edid: &str, more: &[fnv_esm::raw::Subrecord]) -> Vec<u8> {
     let mut acbs = 0u32.to_le_bytes().to_vec();
     acbs.extend([0u8; 16]);
     acbs.extend(0i16.to_le_bytes());
     acbs.extend(0u16.to_le_bytes());
-    record(b"NPC_", 0, fid, &[sub(b"EDID", z(edid)), sub(b"ACBS", acbs), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())])
+    let subs = vec![sub(b"EDID", z(edid)), sub(b"ACBS", acbs), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())];
+    record(b"NPC_", 0, fid, &[subs, more.to_vec()].concat())
 }
 
 fn placed(sig: &[u8; 4], flags: u32, fid: u32, edid: &str, base: u32, link: Option<u32>) -> Vec<u8> {
@@ -86,6 +135,12 @@ fn placed(sig: &[u8; 4], flags: u32, fid: u32, edid: &str, base: u32, link: Opti
     subs.extend(link.map(|l| sub(b"XLKR", l.to_le_bytes().to_vec())));
     subs.push(sub(b"DATA", [fid as f32, 0.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect()));
     record(sig, flags, fid, &subs)
+}
+
+/// An actor that is enabled with `parent`.
+fn child(fid: u32, edid: &str, base: u32, parent: u32) -> Vec<u8> {
+    let xesp = [parent.to_le_bytes().to_vec(), vec![0; 4]].concat();
+    record(b"ACHR", 0, fid, &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"XESP", xesp), sub(b"DATA", vec![0; 24])])
 }
 
 fn cell(id: u32, edid: &str, refs: &[u8]) -> Vec<u8> {
@@ -96,13 +151,21 @@ fn cell(id: u32, edid: &str, refs: &[u8]) -> Vec<u8> {
 fn plugin_bytes() -> Vec<u8> {
     /// A placed reference's "initially disabled" record flag.
     const OFF: u32 = 0x800;
-    let mut scripts = source_script(S_QUEST, "TestQuestScript", "begin GameMode\nif TestStoryPersonRef.GetDead\nset iRuns to 1\nendif\nif TestLinkedStoryRef.GetDisabled\nset iRuns to 2\nendif\nend\n");
+    let mut scripts = source_script(S_QUEST, "TestQuestScript", "begin GameMode\nif TestStoryPersonRef.GetDead\nset iRuns to 1\nendif\nif TestLinkedStoryRef.GetDisabled\nset iRuns to 2\nendif\nif TestToldRef.GetDisabled\nset iRuns to 3\nendif\nend\n");
+    // Not the quest's own script: an actor's, which counts its death for the quest and reads
+    // what a trigger noted.
+    scripts.extend(source_script(S_COUNTED, "TestCountedScript", "begin OnDeath\nif TestReadByStoryRef.iRuns\nset TestQuest.iRuns to TestQuest.iRuns + 1\nendif\nend\n"));
     let mut actis = Vec::new();
     let mut refs = [
         placed(b"ACHR", OFF, R_SPAWN, "TestSpawnRef", B_PLAIN, None),
         placed(b"ACHR", 0, R_STORY_PERSON, "TestStoryPersonRef", B_PLAIN, None),
         placed(b"ACHR", OFF, R_LINKED, "TestLinkedRef", B_PLAIN, None),
         placed(b"ACHR", OFF, R_LINKED_STORY, "TestLinkedStoryRef", B_PLAIN, None),
+        placed(b"ACHR", OFF, R_COUNTED, "TestCountedRef", B_COUNTED, None),
+        placed(b"REFR", OFF, R_MARKER, "TestMarkerRef", B_MARKER, None),
+        child(R_CHILD, "TestChildRef", B_COUNTED, R_MARKER),
+        placed(b"ACHR", OFF, R_WALKER, "TestWalkerRef", B_WALKER, None),
+        placed(b"ACHR", OFF, R_CHAIN, "TestChainRef", B_PLAIN, Some(R_STORY_PERSON)),
         // The linking script again, on a trigger linked to somebody of the story's.
         placed(b"REFR", 0, R + 0x20, "TestLinkedToStoryRef", B + LINKED, Some(R_LINKED_STORY)),
     ]
@@ -110,16 +173,34 @@ fn plugin_bytes() -> Vec<u8> {
     for (i, (name, source)) in (0u32..).zip(TRIGGERS) {
         scripts.extend(source_script(S + i, &format!("Test{name}Script"), source));
         actis.extend(record(b"ACTI", 0, B + i, &[sub(b"EDID", z(&format!("Test{name}"))), sub(b"SCRI", (S + i).to_le_bytes().to_vec())]));
-        refs.extend(placed(b"REFR", 0, R + i, &format!("Test{name}Ref"), B + i, (i == LINKED).then_some(R_LINKED)));
+        refs.extend(placed(b"REFR", 0, R + i, &format!("Test{name}Ref"), B + i, match i {
+            LINKED => Some(R_LINKED),
+            LINKED_ON => Some(R_CHAIN),
+            _ => None,
+        }));
     }
     let quest = record(b"QUST", 0, QUEST, &[sub(b"EDID", z("TestQuest")), sub(b"SCRI", S_QUEST.to_le_bytes().to_vec()), sub(b"DATA", [vec![0, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
     let message = record(b"MESG", 0, MESSAGE, &[sub(b"EDID", z("TestMessage")), sub(b"DESC", z("...")), sub(b"DNAM", 0u32.to_le_bytes().to_vec()), sub(b"TNAM", 4u32.to_le_bytes().to_vec())]);
+    let more = [
+        record(b"MESG", 0, BOX, &[sub(b"EDID", z("TestBox")), sub(b"DESC", z("...")), sub(b"DNAM", 1u32.to_le_bytes().to_vec())]),
+        record(b"MESG", 0, BUTTONS, &[sub(b"EDID", z("TestButtons")), sub(b"DESC", z("...")), sub(b"DNAM", 0u32.to_le_bytes().to_vec()), sub(b"ITXT", z("Yes")), sub(b"ITXT", z("No"))]),
+        record(b"MESG", 0, COUNTS, &[sub(b"EDID", z("TestCounts")), sub(b"DESC", z("%.0f")), sub(b"DNAM", 0u32.to_le_bytes().to_vec())]),
+    ]
+    .concat();
+    let message = [message, more].concat();
+    let counted = npc_with(B_COUNTED, "TestCounted", &[sub(b"SCRI", S_COUNTED.to_le_bytes().to_vec())]);
+    let walker = npc_with(B_WALKER, "TestWalker", &[sub(b"PKID", PACKAGE.to_le_bytes().to_vec())]);
+    // On its end, SetStage TestQuest 10.
+    let ends = st(0x1039, &[le16(2), vec![b'r'], le16(1), vec![b'n'], 10i32.to_le_bytes().to_vec()].concat());
+    actis.extend(record(b"ACTI", 0, B_MARKER, &[sub(b"EDID", z("TestMarker"))]));
+    let package = record(b"PACK", 0, PACKAGE, &[vec![sub(b"EDID", z("TestPackage")), sub(b"PKDT", vec![0u8; 12]), sub(b"POEA", Vec::new())], unit(0, &ends, &[], &[QUEST])].concat());
     let cells = [cell(HOST_CELL, "TestHostCell", &[]), cell(GUEST_CELL, "TestGuestCell", &refs)].concat();
     [
         tes4(),
         top(b"PERK", &record(b"PERK", 0, PERK, &[sub(b"EDID", z("TestTrait")), sub(b"DATA", vec![1, 1, 1, 1, 0])])),
         top(b"MESG", &message),
-        top(b"NPC_", &[npc(0x7, "Player"), npc(B_PLAIN, "TestPerson")].concat()),
+        top(b"NPC_", &[npc(0x7, "Player"), npc(B_PLAIN, "TestPerson"), counted, walker].concat()),
+        top(b"PACK", &package),
         top(b"ACTI", &actis),
         top(b"SCPT", &scripts),
         top(b"QUST", &quest),
@@ -178,7 +259,7 @@ fn the_triggers_any_player_sets_off_are_picked_by_what_their_scripts_do() {
     let f = fixture();
     let (g, guest) = host_game(&f);
     let found = g.coop_shared_triggers();
-    for (i, why) in [(SETUP, "it brings somebody in"), (ASKS_WHO, "it only asks who came"), (LINKED, "its linked reference is nobody's"), (TELLS_QUIET, "the one it tells is a setup trigger")] {
+    for (i, why) in [(SETUP, "it brings somebody in"), (ASKS_WHO, "it only asks who came"), (LINKED, "its linked reference is nobody's"), (TELLS_QUIET, "the one it tells is a setup trigger"), (HOLDS_QUIET, "the one it holds is nobody's")] {
         assert!(found.contains(&FormId(R + i)), "{why}: {found:?}");
         assert!(g.trigger_admits(FormId(R + i), guest, false), "{why}");
         assert!(!g.trigger_admits(FormId(R + i), guest, true), "a trap's volume is the guest's own game's: {why}");
@@ -193,6 +274,19 @@ fn the_triggers_any_player_sets_off_are_picked_by_what_their_scripts_do() {
         (TELLS_STORY, "the one it tells moves the story"),
         (KEEPS_PLAYER, "it keeps the player in a variable"),
         (TALKS, "it starts a talk with the player"),
+        (TOLD, "the quest's script names the trigger itself"),
+        (COUNTED, "the one it brings in counts its death for the quest"),
+        (PLACES, "the one it places does"),
+        (PARENT, "the one that comes in with the marker does"),
+        (PACKAGE_ENDS, "the one it brings in has a package that ends with a stage"),
+        (HOLDS, "it acts on somebody of the quest's through a variable"),
+        (HOLDS_ANY, "nothing here says whom its variable holds"),
+        (LINKED_ON, "the end of its chain of links is somebody of the quest's"),
+        (READ_BY_STORY, "an actor's script that tells the quest reads it"),
+        (SHOWS_BOX, "a message box does not reach the guest"),
+        (SHOWS_BUTTONS, "nor does a message with buttons"),
+        (SHOWS_COUNT, "nor one with a number to fill in"),
+        (TELLS_READ, "it sets a variable of the one that script reads"),
     ] {
         assert!(!found.contains(&FormId(R + i)), "{why}: {found:?}");
         assert!(!g.trigger_admits(FormId(R + i), guest, false), "{why}");

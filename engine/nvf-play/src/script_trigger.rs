@@ -56,6 +56,9 @@
 //!   NellisArtilleryScript counts the actors in its field in and out, and a player who
 //!   fast-travelled out of the field stayed counted, so the barrage never stopped after
 //!   the Boomers took the player in; [`leave_reported`]].
+//! - **Co-op**: another player's actor (`Game::coop_actors`) that is dead or disabled because
+//!   that player is down, out of touch or loading stays in the triggers it was in
+//!   ([`kept_by_stand_ins`]); one whose player left the game leaves them.
 //! - **Away** ([`Triggers::away`], #8724, #9127): those actors are kept as inside while
 //!   the trigger's cell is out of reach. When it loads again, each of them leaves it on
 //!   that frame with its OnTriggerLeave, run with the package it has by then, and one
@@ -354,8 +357,36 @@ fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, C
     out
 }
 
-/// The other players' actors of a co-op host's world with their capsules: present, living
-/// and in the loaded cells. They set off only the triggers `fnv_game::Game::trigger_admits`
+/// Whether another player's actor can walk into a trigger now: present, living and in the
+/// loaded cells.
+fn stand_in_counts(g: &fnv_game::Game, r: FormId) -> bool {
+    g.present(r) && !g.extra.get(&r).is_some_and(|e| e.dead) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c))
+}
+
+/// Whether trigger `t` and `actor` are in one worldspace or one interior. A co-op host has
+/// the cells round every player loaded at once, and two places can share coordinates.
+fn same_space(g: &fnv_game::Game, t: FormId, actor: FormId) -> bool {
+    let space = |r| g.cell_of(r).map(|c| g.world.placed.world_of(c).unwrap_or(c));
+    match (space(t), space(actor)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The pairs of `before` that a player still in the game keeps though its actor does not
+/// count now ([`stand_in_counts`]): it is down, its link is lost for a moment, or it is
+/// behind a loading screen, and the host's world has its actor dead or disabled for that.
+/// It walked nowhere, so it has left no trigger; without this it would leave and, up or
+/// back again, enter once more, and a script with no variable of its own for it would bring
+/// everything in twice [design, #6200]. The host's own player stays inside while down too.
+/// Where it is once it counts again decides as ever, and one whose actor is in another
+/// place by now has left.
+fn kept_by_stand_ins(g: &fnv_game::Game, before: &BTreeSet<(FormId, FormId)>) -> Vec<(FormId, FormId)> {
+    before.iter().copied().filter(|&(t, a)| g.is_coop_actor(a) && !stand_in_counts(g, a) && g.present(t) && same_space(g, t, a)).collect()
+}
+
+/// The other players' actors of a co-op host's world with their capsules, those that count
+/// ([`stand_in_counts`]). They set off only the triggers `fnv_game::Game::trigger_admits`
 /// lets them.
 fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
     let g = &rt.game;
@@ -363,11 +394,7 @@ fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
     g.coop_actors
         .keys()
         .copied()
-        .filter(|&r| {
-            g.present(r)
-                && !g.extra.get(&r).is_some_and(|e| e.dead)
-                && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c))
-        })
+        .filter(|&r| stand_in_counts(g, r))
         .filter_map(|r| {
             let feet = g.world.peek(r)?.pos;
             Some((r, Capsule { feet, radius: npc.radius, height: npc.height }))
@@ -606,7 +633,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
         let who = if guest { vec![(FormId::PLAYER_REF, player)] } else { actors(rt, phys, player) };
         for (a, cap) in who {
             for (t, s) in &shapes {
-                if s.touches(&cap) && rt.game.trigger_admits(*t, a, rt.triggers.from_model.contains(t)) {
+                if s.touches(&cap) && rt.game.trigger_admits(*t, a, rt.triggers.from_model.contains(t)) && (!rt.game.is_coop_actor(a) || same_space(&rt.game, *t, a)) {
                     now.insert((*t, a));
                 }
             }
@@ -621,6 +648,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     // the rest still count as inside, so their trigger's cell staying away keeps them.
     let back = returning(&mut rt.triggers.away, |t| trigger_cell_loaded(&rt.game, t));
     let before: BTreeSet<(FormId, FormId)> = rt.triggers.inside.union(&rt.triggers.away).copied().collect();
+    now.extend(kept_by_stand_ins(&rt.game, &before));
     let ch = trigger_changes(&before, &now);
     let g = &mut rt.game;
     let who = |g: &fnv_game::Game, a: FormId| if a == FormId::PLAYER_REF { "player".to_string() } else { g.data.name(a) };
@@ -659,7 +687,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     // actors are inside (`Game::trigger_frame`: GetSecondsPassed counts from it).
     // Co-op: the player's runs wait while a conversation is open that the world runs on
     // behind (`Game::trigger_waits_for_talk`, #6807).
-    let inside: Vec<(FormId, FormId)> = ch.inside.iter().copied().filter(|&(t, a)| a != FormId::PLAYER_REF || !g.trigger_waits_for_talk(t)).collect();
+    // Nor does a trigger run for a player it only keeps (`kept_by_stand_ins`) while its own
+    // cell is not loaded.
+    let runs = |t: FormId, a: FormId| if a == FormId::PLAYER_REF { !g.trigger_waits_for_talk(t) } else { !g.is_coop_actor(a) || trigger_cell_loaded(g, t) };
+    let inside: Vec<(FormId, FormId)> = ch.inside.iter().copied().filter(|&(t, a)| runs(t, a)).collect();
     // One run a frame for the players in a trigger they set off as one side.
     let mut first: Vec<(FormId, FormId)> = Vec::with_capacity(inside.len());
     for (t, a) in inside {
@@ -1429,6 +1460,93 @@ mod tests {
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1));
             assert!(rt.triggers.inside.is_empty() && rt.triggers.stand_ins.is_empty());
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "once");
+        }
+
+        /// A guest who goes down in the trigger and is revived there never left it: no Leave,
+        /// and above all no second Enter, which would bring everything in again. The same for
+        /// one whose link is lost for a moment or who is behind a loading screen, whose actor
+        /// is disabled meanwhile (nvforever's `stand_in_presence`).
+        #[test]
+        fn a_guest_down_lost_or_loading_stays_in_the_trigger() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let guest = stand_in(rt, &mut sim, TRIG_AT);
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0));
+
+            rt.game.extra.entry(guest).or_default().dead = true;
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "down");
+            }
+            // The host walks in and out beside it: the guest had set the trigger off, and is in it.
+            on_trigger(rt, &mut sim, "SetPrimitiveBound X 200");
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "the host after the downed guest: not again");
+            on_trigger(rt, &mut sim, "SetPrimitiveBound X 50");
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "and it is not left while the guest lies there");
+            rt.game.extra.entry(guest).or_default().dead = false;
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "revived where it lay: not entered again");
+
+            sim.world.set_enabled(guest, false).unwrap();
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "lost or loading");
+            }
+            sim.world.set_enabled(guest, true).unwrap();
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "back where it was: not entered again");
+
+            // Up and out: left, once. Down outside, it enters nothing by being carried in.
+            sim.world.get(guest).unwrap().pos = [-9000.0, 0.0, 0.0];
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1));
+            rt.game.extra.entry(guest).or_default().dead = true;
+            sim.world.get(guest).unwrap().pos = TRIG_AT;
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+        }
+
+        /// A guest who is down or lost and then leaves the game, or whose actor turns up in
+        /// another place (a door), has left the trigger.
+        #[test]
+        fn a_guest_down_or_lost_who_goes_for_good_leaves_the_trigger() {
+            for lost in [false, true] {
+                let (mut state, mut sim, play, phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                let guest = stand_in(rt, &mut sim, TRIG_AT);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0));
+                let away = |rt: &mut Runtime, sim: &mut SimState, on: bool| {
+                    if lost {
+                        sim.world.set_enabled(guest, !on).unwrap();
+                    } else {
+                        rt.game.extra.entry(guest).or_default().dead = on;
+                    }
+                };
+                away(rt, &mut sim, true);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+                // Through a door behind the loading screen.
+                sim.world.get(guest).unwrap().cell = Some(CELL_B);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "in another place: left");
+                sim.world.get(guest).unwrap().cell = Some(CELL_A);
+                away(rt, &mut sim, false);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0), "come back: entered");
+
+                away(rt, &mut sim, true);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+                sim.world.set_deleted(guest, true).unwrap();
+                rt.game.coop_actors.remove(&guest);
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "out of the game: left");
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "once");
+            }
+        }
+
+        /// The host has the cells round every player loaded: a guest in another interior at
+        /// the same coordinates is not in this one's trigger.
+        #[test]
+        fn a_guest_in_another_interior_does_not_touch_this_ones_trigger() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let guest = stand_in(rt, &mut sim, TRIG_AT);
+            sim.world.get(guest).unwrap().cell = Some(CELL_B);
+            with_world(rt, &mut sim, |rt| rt.game.set_coop_cells(BTreeSet::from([CELL_B])));
+            assert!(rt.game.loaded_cells.contains(&CELL_A) && rt.game.loaded_cells.contains(&CELL_B));
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            sim.world.get(guest).unwrap().cell = Some(CELL_A);
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0), "control: in this one it is");
         }
 
         /// #7547 control: the same enter and leave when the box keeps its bounds and the

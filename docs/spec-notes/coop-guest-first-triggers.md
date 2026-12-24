@@ -34,9 +34,20 @@ A script **only sets the world up** when all of it, not the trigger block alone,
   player nearest the attacker, as in a random encounter;
 - names no quest and calls no quest function, sets no global, and gives nobody a Dialogue
   package;
-- acts on no reference that a quest's script, a stage result or a dialogue line's result
-  script names, its linked reference included;
-- sets variables only of references whose own script passes these tests as well.
+- acts through a variable only on what the script itself shows it holds: a reference it names,
+  a linked reference, itself or what it places;
+- sets variables only of references whose own script passes these tests as well;
+- reaches nothing of the story's. It reaches the references it names for any use, those linked
+  from it where it asks for a linked reference, on down the chain, and the enable children of
+  all of these. None of them is named by a quest's script, a stage result or a dialogue
+  line's result script, and none has a script or a package that moves or reads a quest, acts on
+  somebody the story names, or acts on another that does. The same goes for a base it places and a
+  package it gives;
+- shows no message that would be lost: a message box, one with buttons and one with variables to
+  fill in are not passed on to a guest, and a trigger that spends itself would never show it
+  again;
+- is itself named by no script that moves or reads a quest, and sets no variable of a reference
+  that such a script names: the quest may wait for it.
 
 A script that fails one of these waits for the host, as every trigger did before. So a mistake
 in this rule leaves a place as it was, and does not move the host's story or player.
@@ -56,11 +67,17 @@ trigger also does something to the player stays the host's.
   true for it.
 - `player.HasPerk`, `ShowMessage` without buttons and `PlaySound` are those of the player who
   walked in, over the messages the perk triggers already use (`Effect::Shown`,
-  `Effect::Heard`). Nothing on the wire is new.
+  `Effect::Heard`). Nothing on the wire is new. A plain corner message is shown to that player
+  alone: the host does not see it then, nor later if the trigger spends itself.
 - The players are one side. The Enter runs for the first of them in and the Leave for the last
   one out, and OnTrigger runs once a frame, so a host who comes to where a guest already stands
   does not set the trigger off again. One who comes after everybody left sets it off again, as
   a single player's return does; such scripts keep a variable or disable themselves.
+- A guest who goes down in the trigger, loses its link for a moment or is behind a loading
+  screen is still in it, though its actor counts as dead or absent in the host's world then:
+  no Leave, and no second Enter once it is up or back. Where it is then decides as ever.
+- A guest is in a trigger only in the trigger's own worldspace or interior: the host has the
+  cells round every player loaded at once, and two places can share coordinates.
 - A guest whose cell unloads behind it, or whose game ends, leaves the trigger with its Leave,
   as the host's player does (#2449).
 
@@ -70,10 +87,10 @@ trigger also does something to the player stays the host's.
   00124125`] The Goodsprings trigger 0x00124125 is a placed box with a linked reference,
   0x0011E6E6.
 - [hypothesis: this rule repeated over FalloutNV.esm's records and script sources with a
-  throwaway reader, not with the engine] Of 1,379 placed references whose script has a trigger
-  block, 198 pass, random encounters' triggers among them. They open or close doors, bring in,
-  wake or move people and creatures, and drop rocks. Most of the others name a quest or
-  somebody a quest's scripts name.
+  throwaway reader, not with the engine] Of 1,393 placed references whose script has a trigger
+  block, about 92 pass (54 scripts), random encounters' triggers among them. They open or
+  close doors, bring in, wake or move creatures, and drop rocks. Most of the others name a
+  quest, or bring in somebody whose script counts for one.
 
 ## Not covered
 
@@ -81,7 +98,7 @@ trigger also does something to the player stays the host's.
   anything. The block's distance and cell questions already take the nearest player.
 - An encounter's trigger that starts a quest (StartQuest) waits for the host.
 - A trigger whose script makes somebody speak (Say, SayTo) waits for the host.
-- A message with buttons, the box flag or format arguments is dropped for a guest, as in a perk
-  trigger.
+- A trigger with a message box, or a message with buttons or variables to fill in, waits for the
+  host. (In a perk trigger such a message is dropped for a guest, as before.)
 - A save made while a guest stands in a trigger: the guest's Leave after the load is not the
   player's.
