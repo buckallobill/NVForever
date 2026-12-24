@@ -6554,6 +6554,9 @@ fn drive_body(
     // A held passenger stands on nothing: not falling.
     let character = phys.player.as_ref().filter(|_| passenger.is_none());
     let (grounded, swimming, ground_gap) = character.map_or((true, false, None), |c| (c.grounded, c.swimming, c.ground_gap));
+    // A rider's body is posed by the seat: a car or bike that jumps and lands plays no
+    // fall or landing on it (the character itself is in the air with the ride).
+    let grounded = grounded || seat.riding();
     // The body's vertical velocity in the air, for the weapon's jump and landing.
     let vertical = character.filter(|c| !c.grounded && !c.swimming).map_or(0.0, |c| c.vertical_speed);
     let stance = if swimming {
