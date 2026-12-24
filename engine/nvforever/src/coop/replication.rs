@@ -432,6 +432,12 @@ pub(super) struct Repl {
     /// References changed by replication on either side, for
     /// their visuals and collision to follow ([`nvf_play::RefChanged`]).
     refreshed: Vec<u32>,
+    /// A guest's: the host's created references this world held when the stream started
+    /// again and the host has not told of since ([`number_reused`]).
+    untold: BTreeSet<u32>,
+    /// A guest's: created references taken away because the host gave their number to
+    /// another ([`free_number`]), for their collision to go.
+    freed: Vec<u32>,
     // The host's.
     shadows: HashMap<u8, Shadow>,
     scenes: HashMap<u8, SceneShadow>,
@@ -1246,6 +1252,12 @@ pub(super) fn replicate(
     // Their enable children with them (bottles that follow a marker: the stream enabled
     // the marker, the bottles were drawn with no collision body, and a guest's shots went
     // through them [observed: buckallobill, in game, FNV 1.4.0.525]).
+    let freed = std::mem::take(&mut coop.repl.freed);
+    if let Some(p) = phys.as_deref_mut() {
+        for id in freed {
+            p.forget_created(id);
+        }
+    }
     let refreshed = std::mem::take(&mut coop.repl.refreshed);
     if !refreshed.is_empty() {
         for r in super::with_enable_children(sim.refs, refreshed.into_iter().map(FormId).collect()) {
@@ -2198,6 +2210,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             Event::RelReset { .. } => {
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
+                // A host that loaded a save numbers what it creates from there again.
+                r.untold = sim.world.created().map(|(k, _)| k.0).take_while(|k| *k < GUEST_CREATED).collect();
                 r.early_acts.clear();
                 // Before what it says next, in this same inbox.
                 destruction_restarts(r, sim, script.as_deref_mut());
@@ -2299,6 +2313,15 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 info!("replication: {:#010X} is {} in the host's world: here too", c.reference, if *on { "destroyed" } else { "not destroyed" });
                             }
                         }
+                        // The number was another reference's in the host's last run.
+                        let freed = number_reused(&sim.world, &r.untold, &c);
+                        if freed {
+                            free_number(r, sim, script.as_deref_mut(), c.reference);
+                            coop.presence_was.remove(&FormId(c.reference));
+                        }
+                        if matches!(c.value, Value::Exists { .. } | Value::Item { .. }) {
+                            r.untold.remove(&c.reference);
+                        }
                         // This player's own pickup of the item, in this very frame, before the
                         // host's word that it took it: both took it, and the host's player has
                         // it. The pickup is asked of the host like any other (and refused).
@@ -2316,6 +2339,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         let applied = apply_heard(sim, r, &c, residents.as_deref_mut(), commands);
                         if dressing {
                             super::loot::resync(&mut r.loot, sim, c.reference);
+                        }
+                        // Nothing was made in its place: what was drawn there goes.
+                        if freed && !applied {
+                            r.refreshed.push(c.reference);
                         }
                         if applied {
                             if !followed {
@@ -2378,6 +2405,12 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         info!("replication: the host put {} {rf} down at {:?}", sim.ref_name(None, rf.0).as_deref().unwrap_or("?"), c.pos);
                     }
                 } else if let Some(l) = repl::unpack_loose(&item) {
+                    // The host just made it: what an older run left under the number goes.
+                    if let Loose::Made { host, .. } = &l {
+                        if r.untold.contains(host) && replaceable(&sim.world, FormId(*host)) {
+                            free_number(r, sim, script.as_deref_mut(), *host);
+                        }
+                    }
                     guest_loose(link, r, sim, l, &mut moved);
                 } else if let Some(l) = nvf_coop::loot::unpack_loot(&item) {
                     r.loot_in.push((0, l));
@@ -2621,6 +2654,57 @@ fn place_here(sim: &nvf_play::sim::SimState, rf: u32) -> Option<Value> {
 /// put right.
 fn followed_place(heard: &HashMap<u32, Value>, sim: &nvf_play::sim::SimState, c: &Change) -> bool {
     matches!(c.value, Value::Place { .. }) && heard.get(&c.reference).is_some_and(|h| place_here(sim, c.reference).as_ref() == Some(h))
+}
+
+/// Whether what this guest's world has under `rf` can give way to the host's: a created
+/// reference with a host's number, not this game's own. Not an actor: its body is a
+/// resident's, which keeps its base for good (`residents.rs`).
+fn replaceable(world: &fnv_sim::World, rf: FormId) -> bool {
+    rf.is_dynamic() && rf.0 < GUEST_CREATED && world.peek(rf).is_some_and(|s| !fnv_game::ai::is_actor_base(world.forms, s.base))
+}
+
+/// Whether the host's change `c` is of another reference than the one this world has under
+/// that number. A host that loaded a save numbers what it creates from there again, so its
+/// number for this player's stand-in was an ash pile's in its last run, and the stand-in's
+/// `Enabled` brought the pile back (#6000). `Exists` and `Item` name the base. The host sends
+/// neither for an actor, but sends one of them first for a reference of the kind that stands
+/// here ([`world_values`]): an `Enabled` for one still in `untold` is of something else. A lost
+/// link that comes back tells of the same references with the same bases, and all stay.
+fn number_reused(world: &fnv_sim::World, untold: &BTreeSet<u32>, c: &Change) -> bool {
+    let rf = FormId(c.reference);
+    if !replaceable(world, rf) {
+        return false;
+    }
+    match &c.value {
+        Value::Exists { base, .. } | Value::Item { base, .. } => world.peek(rf).is_some_and(|s| s.base.0 != *base),
+        Value::Enabled { .. } => untold.contains(&c.reference) && world_values(world, rf, false).is_some_and(|v| matches!(v.first(), Some(Value::Exists { .. } | Value::Item { .. }))),
+        _ => false,
+    }
+}
+
+/// A guest: the created reference `id` of the host's last run goes whole, with what is kept
+/// here by its number, for the host's new one to be made as if the number was never used.
+fn free_number(r: &mut Repl, sim: &mut nvf_play::sim::SimState, script: Option<&mut nvf_play::script::ScriptState>, id: u32) {
+    let rf = FormId(id);
+    let name = sim.ref_name(None, id).as_deref().unwrap_or("?").to_string();
+    // A pickup of it the last run never answered: the units go back.
+    if let Some(held) = r.held.remove(&id) {
+        let _ = settle_pickup(sim, held, true);
+    }
+    match script.and_then(|s| s.rt.as_mut()) {
+        Some(rt) => nvf_play::script::with_world(rt, sim, |rt| rt.game.free_created_number(rf)),
+        None => sim.world.remove_created(rf),
+    };
+    r.untold.remove(&id);
+    r.shared.remove(&id);
+    r.host_took.remove(&id);
+    r.host_items.remove(&id);
+    r.heard_place.remove(&id);
+    if r.carrying.is_some_and(|(c, _)| c == id) {
+        r.carrying = None;
+    }
+    r.freed.push(id);
+    info!("replication: {name} {rf} is gone: the host's world has another reference under its number");
 }
 
 /// A guest: apply one of the host's changes here ([`apply`]); whether it changed anything.
@@ -4100,6 +4184,194 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed, [0x401]);
         assert!(!world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.culled(FormId(0x401)));
+    }
+
+    /// The bases of the reused number tests: two activators, two items and a person.
+    const PILE: u32 = 0x1B;
+    const BOX: u32 = 0x31;
+    const CUP: u32 = 0x30;
+    const BOOK: u32 = 0x32;
+    const PERSON: u32 = 0x400;
+    /// The number the host gives twice.
+    const TWICE: FormId = FormId(0xFF00_0001);
+
+    /// A guest whose world holds `here` (number, base), the last run's.
+    fn guest_of_an_older_run(here: &[(FormId, u32)]) -> bevy::prelude::World {
+        use fnv_sim::forms::{ActorBase, BaseData};
+        let mut forms = fnv_sim::FormStore::default();
+        let known = shared_world();
+        let person = BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None });
+        for (id, sig, data) in [
+            (PILE, *b"ACTI", BaseData::Activator),
+            (BOX, *b"ACTI", BaseData::Activator),
+            (CUP, *b"MISC", known.forms.bases[&FormId(0x30)].data.clone()),
+            (BOOK, *b"MISC", known.forms.bases[&FormId(0x30)].data.clone()),
+            (PERSON, *b"NPC_", person),
+        ] {
+            forms.bases.insert(FormId(id), fnv_sim::forms::BaseForm { id: FormId(id), sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            forms.sigs.insert(FormId(id), sig);
+        }
+        let (forms, refs) = (Box::leak(Box::new(forms)), Box::leak(Box::new(fnv_sim::RefTable::default())));
+        let mut sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        sim.world.number_created_from(GUEST_CREATED + 0x100);
+        for &(id, base) in here {
+            sim.world.place_as(id, FormId(base), None, [1.0; 3], [0.0; 3]).unwrap();
+        }
+        let session = net::Session::join_on(Box::new(super::super::tests::NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()), &["127.0.0.1:7777".parse().unwrap()], 0, "Guest", 9);
+        let mut coop = Coop::new("Guest".into());
+        coop.link = Some(Link::new(session).unwrap());
+        let mut world = bevy::prelude::World::new();
+        world.insert_resource(coop);
+        world.insert_resource(sim);
+        world.insert_resource(nvf_play::script::ScriptState::over_plugins(&[]));
+        world
+    }
+
+    /// The guest hears `items` in one frame, on a stream that starts again when `again`.
+    fn hear(world: &mut bevy::prelude::World, again: bool, items: Vec<Vec<u8>>) {
+        use bevy::ecs::system::RunSystemOnce;
+        {
+            let mut coop = world.resource_mut::<Coop>();
+            if again {
+                coop.repl.inbox.push(Event::RelReset { id: 0 });
+            }
+            coop.repl.inbox.extend(items.into_iter().map(|item| Event::Reliable { id: 0, item }));
+        }
+        world
+            .run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
+                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+            })
+            .unwrap();
+    }
+
+    fn says(reference: FormId, values: &[Value]) -> Vec<Vec<u8>> {
+        let changes: Vec<Change> = values.iter().map(|v| Change { reference: reference.0, value: v.clone() }).collect();
+        repl::pack_changes(&changes, ITEM)
+    }
+
+    fn made(base: u32) -> Value {
+        Value::Exists { base, cell: 0, pos: [5.0; 3], rot: [0.0; 3] }
+    }
+
+    const THERE: Value = Value::Enabled { enabled: true, deleted: false };
+
+    fn state(world: &bevy::prelude::World, id: FormId) -> Option<&fnv_sim::world::RefState> {
+        world.resource::<nvf_play::sim::SimState>().world.peek(id)
+    }
+
+    /// #6000: the host loaded a save and gave an ash pile's number to something else. The
+    /// guest has the new one, whichever of its values comes first, and no pile.
+    #[test]
+    fn a_number_the_host_gives_again_is_the_new_reference_here() {
+        for values in [[made(BOX), THERE], [THERE, made(BOX)], [made(PERSON), THERE]] {
+            let base = values.iter().find_map(|v| if let Value::Exists { base, .. } = v { Some(*base) } else { None }).unwrap();
+            let mut world = guest_of_an_older_run(&[(TWICE, PILE)]);
+            hear(&mut world, true, says(TWICE, &values));
+            let s = state(&world, TWICE).unwrap();
+            assert_eq!((s.base.0, s.pos), (base, [5.0; 3]), "{values:?}");
+            assert!(s.enabled() && !s.deleted());
+            let r = &world.resource::<Coop>().repl;
+            assert_eq!(r.freed, [TWICE.0], "the pile's collision goes");
+            assert!(r.untold.is_empty());
+        }
+    }
+
+    /// The pile's link goes from both ends with the pile, though no stream started again.
+    #[test]
+    fn a_pile_whose_number_is_given_again_is_no_ones_pile() {
+        let body = FormId(0x401);
+        let mut world = guest_of_an_older_run(&[(TWICE, PILE)]);
+        let extra = &mut world.resource_mut::<nvf_play::script::ScriptState>().into_inner().rt.as_mut().unwrap().game.extra;
+        extra.entry(TWICE).or_default().ash_pile_source = Some(body);
+        extra.entry(body).or_default().ash_pile = Some(TWICE);
+        hear(&mut world, false, says(TWICE, &[made(BOX), THERE]));
+        assert_eq!(state(&world, TWICE).unwrap().base.0, BOX);
+        let game = &world.resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert_eq!((game.ash_pile_source(TWICE), game.extra[&body].ash_pile), (None, None));
+    }
+
+    /// The case of the report: the host's new reference is this player's stand-in. The host
+    /// sends no `Exists` for an actor, only that it is there, and the guest makes none, as in
+    /// a run where the number was free. The old pile must not come back for it.
+    #[test]
+    fn the_hosts_word_on_a_stand_in_does_not_bring_an_old_pile_back() {
+        let mut world = guest_of_an_older_run(&[(TWICE, PILE)]);
+        world.resource_mut::<nvf_play::sim::SimState>().world.set_deleted(TWICE, true).unwrap();
+        hear(&mut world, true, says(TWICE, &[THERE]));
+        assert!(state(&world, TWICE).is_none());
+        let r = &world.resource::<Coop>().repl;
+        assert_eq!((&r.freed[..], &r.refreshed[..]), (&[TWICE.0][..], &[TWICE.0][..]), "its collision and drawing go");
+    }
+
+    /// A lost link came back and the host's world is the same: a reference keeps what it has
+    /// here, and so does an item the host only says is there. One told with another base
+    /// beside them is replaced.
+    #[test]
+    fn the_same_references_told_again_stay_as_they_are() {
+        let (kept, item) = (FormId(0xFF00_0002), FormId(0xFF00_0003));
+        let mut world = guest_of_an_older_run(&[(TWICE, PILE), (kept, BOX), (item, CUP)]);
+        {
+            let mut sim = world.resource_mut::<nvf_play::sim::SimState>();
+            sim.world.get(kept).unwrap().open = true;
+            sim.world.get(item).unwrap().count = 7;
+        }
+        let told = [says(TWICE, &[made(BOX), THERE]), says(kept, &[made(BOX), THERE]), says(item, &[THERE])].concat();
+        hear(&mut world, true, told);
+        assert_eq!(world.resource::<Coop>().repl.freed, [TWICE.0]);
+        let s = state(&world, kept).unwrap();
+        assert!(s.open && s.pos == [1.0; 3], "not made again");
+        assert_eq!(state(&world, item).unwrap().count, 7);
+        // Told of already, so a later word that it is there is of the same one.
+        hear(&mut world, false, says(kept, &[Value::Enabled { enabled: false, deleted: false }]));
+        assert!(state(&world, kept).is_some_and(|s| s.open && !s.enabled()));
+    }
+
+    /// This game's own created references, numbered above the host's, are never replaced.
+    #[test]
+    fn a_reference_with_a_guests_number_is_never_replaced() {
+        let own = FormId(GUEST_CREATED + 1);
+        let mut world = guest_of_an_older_run(&[(TWICE, PILE), (own, PILE)]);
+        hear(&mut world, true, [says(TWICE, &[made(BOX), THERE]), says(own, &[THERE, made(BOX)])].concat());
+        assert_eq!(state(&world, TWICE).unwrap().base.0, BOX);
+        assert_eq!(state(&world, own).unwrap().base.0, PILE);
+        assert_eq!(world.resource::<Coop>().repl.freed, [TWICE.0]);
+    }
+
+    /// A player's drop under a number the last run gave to another drop: the new item lies
+    /// here, and the old one going is not this player's pickup of it.
+    #[test]
+    fn a_drop_under_a_reused_number_is_the_new_item() {
+        let mut world = guest_of_an_older_run(&[(TWICE, CUP)]);
+        world.resource_mut::<nvf_play::sim::SimState>().world.get(TWICE).unwrap().player_drop = true;
+        world.resource_mut::<Coop>().repl.shared.insert(TWICE.0, (CUP, 1));
+        let item = Value::Item { base: BOOK, count: 2, cell: 0, pos: [5.0; 3], rot: [0.0; 3], data: ItemData::default() };
+        hear(&mut world, true, says(TWICE, &[item, THERE]));
+        let s = state(&world, TWICE).unwrap();
+        assert_eq!((s.base.0, s.count, s.pos), (BOOK, 2, [5.0; 3]));
+        assert!(s.player_drop && !s.deleted());
+        let r = &world.resource::<Coop>().repl;
+        assert_eq!(r.shared.get(&TWICE.0), Some(&(BOOK, 2)));
+        assert_eq!(r.loose, 0, "no pickup is asked of the host");
+    }
+
+    /// This player's own drop takes a number the last run gave to something else: it lies
+    /// here under it. Before, the old one stood for it, and gone as it was it counted as
+    /// this player's pickup, which took the drop away for everyone.
+    #[test]
+    fn a_guests_drop_takes_a_reused_number() {
+        let local = FormId(GUEST_CREATED + 1);
+        let mut world = guest_of_an_older_run(&[(TWICE, PILE), (local, CUP)]);
+        {
+            let mut sim = world.resource_mut::<nvf_play::sim::SimState>();
+            sim.world.set_deleted(TWICE, true).unwrap();
+            sim.world.get(local).unwrap().player_drop = true;
+        }
+        hear(&mut world, true, vec![repl::pack_loose(&Loose::Made { local: local.0, host: TWICE.0 })]);
+        let s = state(&world, TWICE).unwrap();
+        assert_eq!(s.base.0, CUP);
+        assert!(s.player_drop && !s.deleted());
+        assert!(state(&world, local).unwrap().deleted());
+        assert_eq!(world.resource::<Coop>().repl.loose, 1, "the host's answer, and no pickup");
     }
 
     #[test]

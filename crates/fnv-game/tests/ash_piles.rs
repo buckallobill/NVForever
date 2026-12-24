@@ -374,6 +374,28 @@ fn a_guest_can_search_a_goo_pile_when_the_dynamic_body_arrives_last() {
     assert_eq!(done.activation.outcome, Outcome::OpenedContainer { container: body });
 }
 
+/// The host gave a pile's number to another reference: the pile goes with its link from
+/// both ends, and the body it was of can have a new pile. Another pile keeps its link.
+#[test]
+fn a_piles_number_given_to_another_reference_takes_its_link_away() {
+    use fnv_game::ash_piles::PileLink;
+    let f = fixture();
+    let mut guest = game(&f);
+    let (pile, other) = (FormId(0xFF00_0001), FormId(0xFF00_0002));
+    for (id, base) in [(pile, ASH), (other, GOO)] {
+        guest.world.place_as(id, FormId(base), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    }
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    guest.extra.entry(other).or_default().ash_pile_source = Some(P);
+    guest.extra.entry(P).or_default().ash_pile = Some(other);
+    assert!(guest.free_created_number(pile));
+    assert!(guest.world.peek(pile).is_none());
+    assert_eq!((guest.ash_pile_source(pile), guest.extra[&RAIDER_REF].ash_pile), (None, None));
+    assert_eq!((guest.ash_pile_source(other), guest.extra[&P].ash_pile), (Some(P), Some(other)));
+    assert!(!guest.free_created_number(pile), "once");
+    assert!(!guest.free_created_number(RAIDER_REF), "a placed reference keeps its number");
+}
+
 const PLAY_MAGIC_SHADER_VISUALS: u16 = 0x1123;
 const STOP_MAGIC_SHADER_VISUALS: u16 = 0x1125;
 

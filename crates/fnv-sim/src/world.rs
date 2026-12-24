@@ -3124,6 +3124,37 @@ impl<'a> World<'a> {
         true
     }
 
+    /// Take created reference `id` out of the world whole, as if it had never been made:
+    /// its number is free for [`World::place_as`]. A deleted one ([`World::set_deleted`])
+    /// keeps its number. For a co-op guest, whose host gives its numbers again after it
+    /// loaded a save [design]. Whether it was there.
+    pub fn remove_created(&mut self, id: FormId) -> bool {
+        if !id.is_dynamic() || self.refs.remove(&id).is_none() {
+            return false;
+        }
+        self.touch(id);
+        self.touched_refs.insert(id);
+        self.sorted_refs.remove(&id);
+        self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+        self.non_actor_created.remove(&id);
+        self.note_dynamic_touch(id, None);
+        // What is kept by reference beside its state.
+        self.temporary_scene_ref_models.remove(&id);
+        self.default_open.remove(&id);
+        self.carry_bonus.remove(&id);
+        self.weight_rules.remove(&id);
+        self.inventory_sources.remove(&id);
+        self.created_inventory_sources.remove(&id);
+        self.ref_levels.remove(&id);
+        self.death_items.remove(&id);
+        self.deleted_created.remove(&id);
+        self.transient_refs.remove(&id);
+        self.enable_parent_edits.remove(&id);
+        self.own_enable.remove(&id);
+        self.note_presence(Some(id));
+        true
+    }
+
     /// Move the dynamic counter to at least `next`: references created from now on are
     /// numbered from there (a co-op guest keeps its own above the host's,
     /// [`World::place_as`]).

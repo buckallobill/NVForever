@@ -228,6 +228,28 @@ impl Game<'_> {
         PileLink::Linked(true)
     }
 
+    /// Co-op guest: the host gave the number of created reference `id` to another reference
+    /// (its game loaded a save and numbers what it creates from there again). What this game
+    /// has under it goes whole, its pile links from both ends too, so the host's can be made
+    /// (`World::place_as`). Whether there was one.
+    pub fn free_created_number(&mut self, id: FormId) -> bool {
+        if !self.world.remove_created(id) {
+            return false;
+        }
+        if let Some(e) = self.extra.remove(&id) {
+            if let Some(source) = e.ash_pile_source.and_then(|s| self.extra.get_mut(&s)).filter(|s| s.ash_pile == Some(id)) {
+                source.ash_pile = None;
+            }
+            if let Some(pile) = e.ash_pile.and_then(|p| self.extra.get_mut(&p)).filter(|p| p.ash_pile_source == Some(id)) {
+                pile.ash_pile_source = None;
+            }
+        }
+        self.instances.remove(&crate::game::InstKey::Ref { reference: id });
+        self.script_looks.stop_all(id);
+        self.moved.remove(&id);
+        true
+    }
+
     /// ResurrectActor of an actor that left a pile, or its cell's reset bringing it back:
     /// the pile is removed, and no longer leads to the living actor's inventory
     /// [hypothesis] (#7044).

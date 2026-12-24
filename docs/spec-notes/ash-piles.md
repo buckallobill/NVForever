@@ -144,3 +144,10 @@ The host resolves a guest's critical hit from its own weapon records and kill re
   piles are deleted. What still holds comes again. That covers what the guest's own
   save brought too. A link to a pile still deleted here waits until the host's sweep
   brings the pile back (at most about a second).
+- A host that loaded a save gives the numbers of created references again, so a pile's
+  number can be another reference's now. The guest's old reference then goes whole (state,
+  link, drawing, collision) before the host's is made. The host's word names the base
+  (`Exists`, `Item`), or says that something is there without naming it first, as it does
+  only for an actor (the guest's own stand-in, which the guest never makes). A lost link
+  that came back tells of the same references, so nothing is replaced. The guest's own
+  numbers and an old created actor are left alone.
