@@ -206,3 +206,24 @@ scripts do the work [observed, FalloutNV.esm]:
 - **Companion wheel disable & teammate ammo defaults** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_16_companion_wheel_disabled_and_ammo_edges`: `PROBE|w6d8_16_companion_wheel_disabled_and_ammo_edges|w0=0 w1=1 w2=1 w3=0 am0=1 amT=1 st0=0 am1=0 st2=0 am2=1 plrW=0 plrAm=1`]: `GetWheelDisabled` defaults to `0`, `SetWheelDisabled` toggles `1`/`0`, `GetTeammateUsingAmmo` defaults to `1` for both NPCs and player (`am0=1 amT=1 plrAm=1`), and `SetTeammateUsingAmmo 0`/`1` updates the flag (`am1=0 am2=1`).
 - **Companion sneak mirroring requires both teammate + Follow** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_17_companion_sneak_mirroring_follow_vs_sandbox`: `PROBE|w6d8_17_companion_sneak_mirroring_follow_vs_sandbox|ps1=1 tmFol=1 tmSbx=0 nonTmFol=0 ps2=0 tmFol2=0`]: only a teammate running a Follow package mirrors player sneak (`tmFol=1 -> tmFol2=0`); a sandboxed teammate (`tmSbx=0`) and a non-teammate follower (`nonTmFol=0`) do not.
 - **`SetIgnoreFriendlyHits` / `GetIgnoreFriendlyHits` & `GetFriendHit`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_18_ignore_friendly_hits_and_get_friend_hit`: `PROBE|w6d8_18_ignore_friendly_hits_and_get_friend_hit|ig0=0 fh0=0 igTm=0 ig1=1 ig2=1 ig3=0`]: both default to `0` (`ig0=0 fh0=0`), `SetPlayerTeammate 1` does not auto-enable `IgnoreFriendlyHits` (`igTm=0`), and `SetIgnoreFriendlyHits 1`/`0` toggles cleanly (`ig1=1 ig2=1 ig3=0`).
+
+## 8. A companion's first hire goes through its talk (#8570)
+
+- Veronica's hire line (INFO 0x00147789, topic 0x00147784) is a choice only of INFO
+  0x001476A3 (topic 0x00147680). The topics before it lead back to her introduction:
+  greeting INFO 0x001467AC offers topic 0x001467A6, whose first line 0x001467AD has a
+  follow-up (TCFU) 0x001467AE, and that line's Add Topics (NAME) teach topic 0x001467A2,
+  from which the choices lead on to her hire [observed: FalloutNV.esm, INFO TCLT, TCFU and
+  NAME subrecords, read with `fnvtool esm decode`; a scan of all INFO records found no other
+  that names those topics].
+- The introduction greeting 0x001467AC is Say Once and its result sets
+  `VVeronicaBoSRepWarn1` (GLOB 0x00167161) to 6, the threshold her quit check reads; a hire
+  that skips it leaves the threshold 0 [observed: FalloutNV.esm, its DATA flags
+  and SCRO 0x00167161, read with `fnvtool esm decode`; in game,
+  #8570 pair runs: INFO 0x0015C23A fires right after such a hire].
+- Boone's hire line (INFO 0x0015F30D, topic 0x000964E6) is the follow-up (TCFU) of INFO
+  0x000964EA, the first line of topic 0x000964E6, which INFO 0x0009656B offers as a choice
+  [observed: FalloutNV.esm, the TCFU and TCLT subrecords, read with `fnvtool esm decode`].
+- A line with a follow-up is followed by it with no choice between (§3.4 of
+  `dialogue.md`); the engine's way to a first hire over the co-op wire follows the same
+  rule (`Game::coop_hire_way`) [design: the original's talk, walked for a guest].

@@ -48,7 +48,7 @@ use fnv_script::ir::{Arg, Stmt};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub use crate::coop_joint::CharacterId;
 
@@ -63,6 +63,80 @@ pub const LEAVE_GRACE: f64 = 180.0;
 /// units) [design: the reach a conversation may start from and stay within,
 /// `nvf-play`'s `coop_talk::WALKED_AWAY` and a little more for a companion running up].
 pub const TALK_REACH: f32 = 700.0;
+
+/// The most lines [`Game::coop_hire_way`] looks at for one hire line [design: a
+/// companion's talk up to its hire is a few dozen lines; Veronica's introduction has under
+/// 50].
+pub const WAY_LINES_MAX: usize = 400;
+
+/// Of those, the most revisits with different learned topics. Prefer unseen lines
+/// because a talk can teach topics in many orders.
+pub const WAY_AGAIN_MAX: usize = 100;
+
+/// A line on a way [`Game::coop_hire_way`] looks at.
+#[derive(Debug, Clone)]
+struct HireStep {
+    line: FormId,
+    /// The topic it is said under.
+    topic: FormId,
+    /// The step before it (its place in [`HireSearch::steps`]); none for a greeting.
+    before: Option<usize>,
+    /// The topics the way up to it, itself included, taught the player.
+    learned: BTreeSet<FormId>,
+}
+
+/// The ways [`Game::coop_hire_way`] has looked at.
+#[derive(Debug, Default)]
+struct HireSearch {
+    steps: Vec<HireStep>,
+    /// What the ways to each line (under its topic) taught so far.
+    taught: BTreeMap<(FormId, FormId), Vec<BTreeSet<FormId>>>,
+    /// Lines not looked at yet, looked at before `again`.
+    first: VecDeque<usize>,
+    /// Lines to revisit with a different set of topics.
+    again: VecDeque<usize>,
+    /// How many steps went to `again`.
+    repeats: usize,
+}
+
+impl HireSearch {
+    /// A learned topic can shadow a Link From answer. Only identical sets are equivalent.
+    fn visit(&mut self, step: HireStep) {
+        let earlier = self.taught.entry((step.line, step.topic)).or_default();
+        if earlier.contains(&step.learned) {
+            return;
+        }
+        let new = earlier.is_empty();
+        if self.steps.len() >= WAY_LINES_MAX || (!new && self.repeats >= WAY_AGAIN_MAX) {
+            return;
+        }
+        earlier.push(step.learned.clone());
+        if new {
+            self.first.push_back(self.steps.len());
+        } else {
+            self.repeats += 1;
+            self.again.push_back(self.steps.len());
+        }
+        self.steps.push(step);
+    }
+
+    /// The next step to look at.
+    fn take(&mut self) -> Option<usize> {
+        self.first.pop_front().or_else(|| self.again.pop_front())
+    }
+
+    /// The lines from the greeting to step `last`, in the order they are said.
+    fn way(&self, last: usize) -> Vec<FormId> {
+        let mut way = Vec::new();
+        let mut at = Some(last);
+        while let Some(i) = at {
+            way.push(self.steps[i].line);
+            at = self.steps[i].before;
+        }
+        way.reverse();
+        way
+    }
+}
 
 /// The followers quest's variables that make the party's limit, which each leader has a
 /// copy of [observed: FalloutNV.esm VNPCFollowersQuestSCRIPT: `bHumanoidInParty`,
@@ -747,10 +821,12 @@ impl Game<'_> {
         self.coop_reach(leader, actor) == Reach::Near
     }
 
-    /// The lines of `actor` that `leader` may pick now: its hire lines when it is nobody's
-    /// and the conditions hold in the host's world with the leader's variables, its fire
-    /// lines when the leader leads it. Said by the host's rules for the line: the same
-    /// ones the original checks.
+    /// The lines of `actor` that `leader` may pick now: its hire lines when it is nobody's,
+    /// the conditions hold in the host's world with the leader's variables and a
+    /// conversation with it leads there now ([`Game::coop_hire_way`]), its fire lines when
+    /// the leader leads it. A hire line the leader's Party-mode talk offers needs no other
+    /// way ([`Game::party_led_to`]). Said by the host's rules for the line: the same ones the
+    /// original checks.
     pub fn coop_offers_for(&mut self, leader: CharacterId, actor: FormId) -> Vec<FormId> {
         let led = self.coop_party.leader_of(actor);
         if led.is_some_and(|l| l != leader)
@@ -767,12 +843,102 @@ impl Game<'_> {
             .filter(|(_, l)| speaks_for(self, l, actor) && (l.hires == led.is_none()))
             .map(|(i, _)| *i)
             .collect();
+        let walked: Vec<FormId> = cands.iter().copied().filter(|&i| self.party_led_to(leader, actor, i)).collect();
         self.coop_with_leader(leader, |g| {
             cands
                 .into_iter()
-                .filter(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i))
+                .filter(|&i| g.can_say(actor, Some(FormId::PLAYER_REF), i) && (led.is_some() || walked.contains(&i) || g.coop_hire_way(actor, i).is_some()))
                 .collect()
         })
+    }
+
+    /// The lines a conversation with `actor` says before the player may pick its hire line
+    /// `info`, as the host's world has them now: from a greeting `actor` could open with,
+    /// through the topics each line offers (its choices, or the top-level and known
+    /// topics, with what the lines before taught: their Add Topics), to a line that offers
+    /// `info`. Unseen lines take priority over shorter revisits. `None` if no way is found (e.g. a
+    /// topic not learned yet, a condition not met). The original reaches a companion's
+    /// first hire only through its talk: Veronica's hire line (INFO 0x00147789) is reached
+    /// only through her introduction (GREETING 0x001467AC and the topics after it), whose
+    /// greeting sets the reputation thresholds her quit check reads
+    /// (`VVeronicaBoSRepWarn1`, GLOB 0x00167161, to 6); Boone's (0x0015F30D) answers
+    /// CraigBooneComeWithMe, a topic his quest's talk teaches (INFO 0x00096526's Add
+    /// Topics) [observed: FalloutNV.esm]. A line said before (a talk already walked there,
+    /// a Party-mode guest's) counts though Say Once holds it back now
+    /// ([`Game::player_link_lines`]).
+    pub fn coop_hire_way(&mut self, actor: FormId, info: FormId) -> Option<Vec<FormId>> {
+        let greeting = self.data.greeting?;
+        let dv = self.dialogue_view();
+        let base: Vec<FormId> = self.player.topics.iter().copied().collect();
+        let taught = |learned: &BTreeSet<FormId>, line: FormId| {
+            let mut l = learned.clone();
+            l.extend(dv.info(&line).into_iter().flat_map(|d| d.add_topics.iter().copied()).filter(|t| !base.contains(t)));
+            l
+        };
+        let mut search = HireSearch::default();
+        // What each link is answered with: the world stands still while the search looks.
+        let mut answers: BTreeMap<(FormId, Option<FormId>), Vec<FormId>> = BTreeMap::new();
+        for line in self.player_link_lines(actor, crate::dialogue::Link { topic: greeting, from: None }, false) {
+            search.visit(HireStep { line, topic: greeting, before: None, learned: taught(&BTreeSet::new(), line) });
+        }
+        while let Some(at) = search.take() {
+            let HireStep { line, topic, learned, .. } = search.steps[at].clone();
+            let Some(def) = dv.info(&line) else { continue };
+            // A Goodbye line ends the talk: nothing is offered after it.
+            if def.has(crate::data::info_flag::GOODBYE) {
+                continue;
+            }
+            // A line with a follow-up (TCFU) goes on to it with no choice between: the
+            // first follow-up the speaker can say is said next, and the talk goes on from
+            // there ([`Game::next_follow_up`]). Veronica's answer to one of her
+            // introduction's choices (INFO 0x001467AD) goes on to INFO 0x001467AE, whose
+            // added topic leads on to her hire [observed: FalloutNV.esm, TCFU and NAME].
+            if let Some(next) = self.next_follow_up(actor, def) {
+                if next == info {
+                    return Some(search.way(at));
+                }
+                let next_topic = dv.info(&next).and_then(|d| d.topic).unwrap_or(topic);
+                search.visit(HireStep { line: next, topic: next_topic, before: Some(at), learned: taught(&learned, next) });
+                continue;
+            }
+            let known: Vec<FormId> = base.iter().chain(&learned).copied().collect();
+            for link in self.player_links_known(topic, def, &known) {
+                let lines = answers.entry((link.topic, link.from)).or_insert_with(|| self.player_link_lines(actor, link, true));
+                for &next in lines.iter() {
+                    if next == info {
+                        return Some(search.way(at));
+                    }
+                    search.visit(HireStep { line: next, topic: link.topic, before: Some(at), learned: taught(&learned, next) });
+                }
+            }
+        }
+        None
+    }
+
+    /// Before `actor`'s hire line `info` runs for a guest: the lines of the conversation
+    /// that leads there ([`Game::coop_hire_way`]) that the host's world has not said yet
+    /// run first, as the original runs them when its player talks there (their result
+    /// scripts, the topics they teach, said for Say Once). Lines a talk said before do not
+    /// run again.
+    fn coop_hire_walk(&mut self, actor: FormId, info: FormId) -> Result<(), String> {
+        let name = self.data.name(actor);
+        let way = self.coop_hire_way(actor, info).ok_or_else(|| format!("no talk with {name} leads to {info} now"))?;
+        let mut once = BTreeSet::new();
+        let unsaid: Vec<FormId> = way.into_iter().filter(|l| !self.said.contains(&(actor, *l)) && once.insert(*l)).collect();
+        if unsaid.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = unsaid.iter().map(|l| l.to_string()).collect();
+        tracing::info!("co-op companions: {name}'s talk up to {info} runs first, unsaid in the host's world: {}", list.join(", "));
+        for line in unsaid {
+            self.run_info(line, Some(actor), false)?;
+            self.mark_said(actor, line, true);
+            let added = self.dialogue_view().info(&line).map(|d| d.add_topics.clone()).unwrap_or_default();
+            for t in self.player.topics.learn(&added) {
+                self.emit(crate::trace::EventKind::TopicAdded { topic: t, by: Some(line) });
+            }
+        }
+        Ok(())
     }
 
     /// `leader` picked `info`, a line of the companion `actor` (module notes): the host
@@ -799,7 +965,18 @@ impl Game<'_> {
             _ => {}
         }
         self.coop_reach_check(leader, actor)?;
-        let ran = self.coop_with_leader(leader, |g| g.run_info(info, Some(actor), false));
+        // A Party-mode talk the host ran up to this choice said its lines already, and what
+        // they changed may have closed the way for a new talk.
+        let walked = self.party_led_to(leader, actor, info);
+        let ran = self.coop_with_leader(leader, |g| {
+            if walked && (g.is_dead(actor) || !g.can_say(actor, Some(FormId::PLAYER_REF), info)) {
+                return Err(format!("the offered hire {info} is no longer available"));
+            }
+            if line.hires && !walked {
+                g.coop_hire_walk(actor, info)?;
+            }
+            g.run_info(info, Some(actor), false)
+        });
         if let Err(why) = ran {
             return Err(Refusal::Conditions(why));
         }
@@ -815,6 +992,7 @@ impl Game<'_> {
                 return Err(Refusal::NotHired);
             }
             self.coop_party.claim(actor, leader)?;
+            self.party.hires.remove(&leader);
             tracing::info!(
                 "co-op companions: {} joins character {leader:016x}'s party",
                 self.data.name(actor)
@@ -1093,6 +1271,7 @@ impl Game<'_> {
             .last_tick
             .map_or(0.0, |t| (now - t).clamp(0.0, 5.0));
         self.coop_party.last_tick = Some(now);
+        self.party.hires.retain(|leader, _| session && present.contains_key(leader));
         if self.coop_party.is_empty() && !self.coop_party.in_session && present.is_empty() {
             return Vec::new();
         }
