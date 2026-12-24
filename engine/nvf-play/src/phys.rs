@@ -92,6 +92,11 @@ pub struct PhysState {
     /// One-frame per-axis velocity override queued for the player by scripts
     /// (`SetActorVelocity`) [design].
     pub player_script_vel: ScriptVelocity,
+    /// The physics body and pick box of the code-mod car the player sits in: the player's
+    /// own shots and swings start inside them and pass them.
+    pub seat_car: Option<[u32; 2]>,
+    /// The others seated in that car: the player's own shots and swings pass them too.
+    pub seat_mates: Vec<u32>,
     /// Where the game's own placement last put the player in this space: the start's or
     /// the save's position once its cells are in (`crate::player`'s `place_initial`), a
     /// travel's arrival ([`travel`]) or a seamless crossing's ([`PhysState::swap_place`]).
@@ -105,6 +110,8 @@ pub struct PhysState {
     /// The last move of the player by a script: what made it and the feet it asked for,
     /// for the fall-through rule's warning (#9615).
     pub script_move: Option<(String, [f32; 3])>,
+    /// Remote riders' bikes, set each frame: collision stays loaded around them too.
+    pub(crate) bike_anchors: Vec<[f32; 3]>,
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
@@ -118,6 +125,9 @@ pub struct PhysState {
     /// The cell of every reference of the loaded cells, in the world or not (so a
     /// reference the simulation brings back can get its collision again).
     pub ref_cell: HashMap<u32, PhysCell>,
+    /// Loaded outdoor squares without terrain: their ground is whatever collision
+    /// their references have at the moment.
+    landless: std::collections::HashSet<(i32, i32)>,
     /// References created at run time (dropped items) that have collision now.
     pub created: BTreeMap<u32, CreatedBody>,
     /// Ash and goo piles left without collision ([`dropped::is_static_pile`], #5909),
@@ -295,16 +305,20 @@ impl PhysState {
             placed_at: None,
             moved_within: false,
             script_move: None,
+            bike_anchors: Vec::new(),
             world: world.into(),
             sinks_owed: false,
             stepper: Stepper::default(),
             player: None,
             player_script_vel: ScriptVelocity::default(),
+            seat_car: None,
+            seat_mates: Vec::new(),
             npcs: BTreeMap::new(),
             worldspace: 0,
             space: Space::Exterior,
             cells: BTreeMap::new(),
             ref_cell: HashMap::new(),
+            landless: Default::default(),
             created: BTreeMap::new(),
             static_piles: HashSet::new(),
             pile_grounds: Vec::new(),
@@ -1091,6 +1105,12 @@ impl PhysState {
         self.stepper.alpha(self.world.params.dt)
     }
 
+    /// Where the frame is on the steps' clock, for what scripts write once per step and the
+    /// frame draws between steps ([`crate::tick_interp`]).
+    pub fn draw_clock(&self) -> crate::tick_interp::TickClock {
+        crate::tick_interp::TickClock { tick: self.world.steps(), alpha: self.draw_alpha() }
+    }
+
     /// The reference pose (position, row-major rotation) to draw reference `id` at this
     /// frame, from its body drawn between the last two steps (`fnv_phys::drawn`,
     /// [`PhysState::draw_alpha`]): for placed clutter physics has moved and dropped items
@@ -1478,7 +1498,7 @@ impl PhysState {
         self.codemod_character(ref_id).map(Character::ground_info)
     }
 
-    /// Safely toggle live actor ragdoll state, requiring a loaded actor body in `self.npcs`.
+    /// Safely toggle live actor ragdoll state, requiring a loaded player or NPC body.
     pub fn codemod_set_ragdoll(
         &self,
         sim: &SimState,
@@ -1513,7 +1533,15 @@ impl PhysState {
                 filter.exclude.push(fnv_phys::Key::Ref(rid));
             }
         }
-        self.world.queries_no_hitvol().sweep_capsule(from, to, radius, height, &filter)
+        // A mod sweeping its own rig must not hit its targeting shell.
+        let solid_rigs = self.world.has_rig_colliders();
+        let queries = self.world.queries_no_hitvol();
+        let queries = if solid_rigs {
+            queries.for_character(filter.exclude_layers, false)
+        } else {
+            queries
+        };
+        queries.sweep_capsule(from, to, radius, height, &filter)
     }
 
     /// Run the 4-stage parkour ledge probe for character `ref_id`.
@@ -1827,7 +1855,7 @@ impl PhysState {
 
     /// Prepare the centre and neighboring arrival cells concurrently [design].
     /// Travel has reset the old cells and pending requests before calling this.
-    fn load_arrival(&mut self, ctx: &LoadCtx, feet: [f32; 3]) {
+    pub(crate) fn load_arrival(&mut self, ctx: &LoadCtx, feet: [f32; 3]) {
         let centre = self.cell_at(feet);
         let PhysCell::Exterior(cx, cy) = centre else {
             self.load(ctx, centre);
@@ -1848,6 +1876,7 @@ impl PhysState {
         let t0 = Instant::now();
         let Prepared { cell, surface, terrain, refs, times } = p;
         let d = ctx.d;
+        let mut exterior = None;
         self.forget_standing_near(cell);
         // An exterior cell's water (`Cell::water_surface`, the rule the renderer draws it
         // with); not an interior's XCLW, where the game swam at a placed water object's
@@ -1857,6 +1886,7 @@ impl PhysState {
             let record = ws.and_then(|w| w.grid.get(&(x, y))).and_then(|id| d.index.cells.get(id));
             let surface = record.and_then(|c| c.water_surface(ws.and_then(|w| w.default_water_height)));
             self.world.set_water(water_area(cell), surface);
+            exterior = Some(((x, y), record.and_then(|c| c.land).is_none(), surface.is_some()));
         }
         if let Some(t) = terrain {
             self.world.insert_terrain(t);
@@ -1876,6 +1906,16 @@ impl PhysState {
             self.bump_ref_cell_or_created();
             let shapes = e.shapes;
             with_collision += self.apply(ctx, e.placement, |_| shapes.expect("prepared with its placement")) as usize;
+        }
+        if let Some((grid, no_land, water)) = exterior {
+            // Shared road pieces can already have a body in a neighbouring
+            // cell. A missing/failed LAND build is not a road-only cell.
+            let ready = no_land && (water || with_collision > 0
+                || ids.iter().any(|&id| self.world.ref_center(id).is_some()));
+            self.world.set_landless_cell_ready(grid, ready);
+            if no_land {
+                self.landless.insert(grid);
+            }
         }
         // Dropped items: the simulation's created references standing in this cell
         // (FormIDs above every placed one, so the order stays by FormID).
@@ -2026,6 +2066,8 @@ impl PhysState {
         self.forget_standing_near(cell);
         self.world.set_water(water_area(cell), None);
         if let PhysCell::Exterior(x, y) = cell {
+            self.world.set_landless_cell_ready((x, y), false);
+            self.landless.remove(&(x, y));
             self.world.remove_terrain((x, y));
         }
         for r in c.refs {
@@ -2099,6 +2141,26 @@ impl PhysState {
             // taken away: asleep they hung there and held up the tribal who drops in].
             let woken = self.world.wake_ref(form_id);
             debug!("collision of {form_id:08X} restored{}", if woken > 0 { format!(": {woken} dynamic bodies awake") } else { String::new() });
+        }
+        self.refresh_landless(form_id);
+    }
+
+    /// A road enabled or disabled in a square without terrain changes whether that
+    /// square has ground.
+    fn refresh_landless(&mut self, form_id: u32) {
+        let changed: Vec<((i32, i32), bool)> = self
+            .landless
+            .iter()
+            .filter_map(|&grid| {
+                let cell = self.cells.get(&PhysCell::Exterior(grid.0, grid.1))?;
+                cell.refs.contains(&form_id).then(|| {
+                    let ready = cell.surface.is_some() || cell.refs.iter().any(|&id| self.world.ref_center(id).is_some());
+                    (grid, ready)
+                })
+            })
+            .collect();
+        for (grid, ready) in changed {
+            self.world.set_landless_cell_ready(grid, ready);
         }
     }
 
@@ -2378,7 +2440,7 @@ impl PhysState {
             return false;
         }
         // The model it is drawn with: a missing mod-combination model leaves the plain one (#6087).
-        let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
+        let original = dropped::drawn_source(&ctx.sim.world, s.base);
         let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
         let Some(path) = dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, Some(FormId(id)), mods) else {
             *counts.entry("created_no_model").or_default() += 1;
@@ -2389,7 +2451,13 @@ impl PhysState {
             return false;
         };
         let mut times = LoadTimes::default();
-        let read = self.models.objects(data, &path, &mut times);
+        let mut read = self.models.objects(data, &path, &mut times);
+        // A code mod's own model without collision falls as the item it was cloned from.
+        if original != s.base && !read.as_ref().is_ok_and(|o| !o.is_empty()) && dropped::own_model(&ctx.sim.world, s.base).is_some() {
+            if let Some(source) = dropped::model_path(ctx.d, original, 0) {
+                read = self.models.objects(data, &source, &mut times);
+            }
+        }
         self.stats.times.add(&times);
         let objects = match read {
             Ok(o) if !o.is_empty() => o,
@@ -2461,6 +2529,12 @@ impl PhysState {
             }
             self.lift_onto_support(id);
             self.lift_out_of_terrain(id);
+        }
+        // Phase 2C marks its world references transient (including those saved
+        // separately by Phase 2D). Follow the live collision through cell reloads
+        // and replacements, without treating ordinary dropped items as obstacles.
+        if ctx.sim.world.is_transient_reference(FormId(id)) {
+            self.world.track_npc_obstacle_ref(id);
         }
         let added_at = self.world.stepped_secs();
         self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, added_at, settled: false, marks: 0, rested_at: None, sank: false });
@@ -2739,12 +2813,18 @@ impl PhysState {
             return false;
         }
         let Some(hit) = self.ground_below(feet, 48.0, 400.0) else { return false };
+        if self.world.npc_support_blocked(hit.owner) {
+            return false;
+        }
         if npc_snap_refused(feet[2], hit.point[2]) {
             debug!("actor {id:08X}: no character at ({:.0}, {:.0}, {:.0}): the ground under it is {:.0} units down, what it stands on is not in the world", feet[0], feet[1], feet[2], feet[2] - hit.point[2]);
             return false;
         }
         let params = npc_params(self.actor_heights.get(&id).copied());
         let start = [feet[0], feet[1], hit.point[2] + params.rest_gap(hit.shell)];
+        if self.world.npc_obstacles().any(|o| o.blocks(start, start, params.radius + 2.0, params.height)) {
+            return false;
+        }
         // The drawn ground is read before the character joins the world: adding it marks
         // the bodies dirty, and a ray after would rebuild the whole broad/narrow phase for
         // a ground the ray's filter leaves characters out of anyway (#5397).
@@ -2752,6 +2832,7 @@ impl PhysState {
             .ground_drawn([start[0], start[1], start[2] + 1.0], 1.0 + params.skin + DRAWN_FLOOR_WINDOW, Some(fnv_phys::Key::Character(id)))
             .map(|(_, drawn)| drawn);
         let mut ch = self.world.add_character(id, params, start);
+        ch.avoid_mod_bodies = true;
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
         ch.hold_when_stuck = true;
@@ -2794,6 +2875,9 @@ impl PhysState {
             return Err(NpcSpotRefused::NotLoaded);
         }
         let Some(b) = self.npcs.get(&id) else { return Err(NpcSpotRefused::NotLoaded) };
+        if self.world.npc_obstacles().any(|o| o.blocks(at, at, b.ch.params.radius + 2.0, b.ch.params.height)) {
+            return Err(NpcSpotRefused::NoRoom);
+        }
         self.world.character_spot(&b.ch, at).map_err(|e| match e {
             fnv_phys::SpotRefused::NoSupport => NpcSpotRefused::NoSupport,
             fnv_phys::SpotRefused::NoRoom => NpcSpotRefused::NoRoom,
@@ -2881,6 +2965,7 @@ impl PhysState {
         }
         let params = npc_params(self.actor_heights.get(&id).copied());
         let mut ch = self.world.add_character(id, params, feet);
+        ch.avoid_mod_bodies = true;
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         let standing_height = ch.params.height;
         let b = NpcBody { prev_feet: ch.feet, ch, velocity: [0.0, 0.0], script_vel: ScriptVelocity::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false };
@@ -3043,6 +3128,10 @@ impl PhysState {
         for c in all {
             self.unload(c);
         }
+        self.bike_anchors.clear();
+        if matches!(space, Space::Interior(_)) {
+            self.world.leave_exterior_stream();
+        }
         self.space = space;
     }
 
@@ -3067,7 +3156,10 @@ impl PhysState {
     fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
-        let plan = cells::plan(self.space, &known, feet);
+        let mut anchors = self.world.driven_vehicle_anchors();
+        anchors.extend_from_slice(&self.bike_anchors);
+        anchors.extend(self.world.thrown_ragdoll_anchors(fnv_sim::FormId::PLAYER_REF.0));
+        let plan = cells::plan_around(self.space, &known, feet, &anchors);
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
         for c in plan.unload {

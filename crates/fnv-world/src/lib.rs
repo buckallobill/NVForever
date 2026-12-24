@@ -40,6 +40,7 @@ pub mod placed;
 pub mod radio;
 pub mod reach;
 pub mod sky;
+pub mod footprint;
 pub mod transform;
 pub mod xrgd;
 

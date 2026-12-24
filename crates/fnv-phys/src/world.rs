@@ -10,13 +10,16 @@
 //! the order of insertion is what counts.
 
 use crate::convert::{self, arr3, vec3, ConvertError, Leaf};
+use crate::vehicles::WheelSurface;
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
 use rapier3d::math::{Pose, Vector};
 use rapier3d::parry::query::ShapeCastOptions;
 use rapier3d::parry::shape::TypedCompositeShape;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+mod obstacles;
 
 /// World parameters. The defaults are engineering choices or [hypothesis] values to be
 /// replaced by captured ones (physics.md §6 lists the capture questions).
@@ -359,10 +362,35 @@ impl PreparedRef {
 /// [`PreparedRef`]; added by [`PhysWorld::insert_terrain`]).
 pub struct PreparedTerrain {
     pub grid: (i32, i32),
+    materials: Option<Arc<LandMaterials>>,
     collider: ColliderBuilder,
 }
 
+struct LandMaterials {
+    coverage: fnv_world::grass::Coverage,
+    codes: Vec<(u32, Option<u32>, WheelSurface)>,
+}
+
 impl PreparedTerrain {
+    /// Resolve LTEX codes once during cell preparation, outside the physics step.
+    pub fn set_materials(&mut self, coverage: fnv_world::grass::Coverage, code: impl Fn(u32) -> Option<u32>) {
+        self.set_land_materials(coverage, |id| (code(id), None));
+    }
+
+    /// Cache the telemetry classification alongside the original tire material.
+    pub fn set_land_materials(
+        &mut self,
+        coverage: fnv_world::grass::Coverage,
+        resolve: impl Fn(u32) -> (Option<u32>, Option<fnv_world::land::LandTexture>),
+    ) {
+        let codes = coverage.textures().into_iter().map(|id| {
+            let (code, texture) = resolve(id);
+            let surface = texture.as_ref().map_or_else(|| WheelSurface::from_material(code), |t| WheelSurface::from_land(code, t));
+            (id, code, surface)
+        }).collect();
+        self.materials = Some(Arc::new(LandMaterials { coverage, codes }));
+    }
+
     /// The terrain of the cell at `grid` from its LAND heights, for a world with `params`.
     pub fn new(params: &PhysParams, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
         PreparedTerrain::build(1.0 / params.units_per_metre, grid, heights)
@@ -371,11 +399,11 @@ impl PreparedTerrain {
     /// The terrain of the cell at `grid` on its landscape surface (`surface`: the LAND grid
     /// as stored or smoothed, `fnv_world::land_surface`), for a world with `params`.
     pub fn from_surface(params: &PhysParams, grid: (i32, i32), surface: &fnv_world::land_surface::Surface) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre) }
+        PreparedTerrain { grid, materials: None, collider: crate::terrain::collider_surface(grid, surface, 1.0 / params.units_per_metre) }
     }
 
     fn build(k: f32, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
-        PreparedTerrain { grid, collider: crate::terrain::collider(grid, heights, k) }
+        PreparedTerrain { grid, materials: None, collider: crate::terrain::collider(grid, heights, k) }
     }
 }
 
@@ -451,12 +479,20 @@ pub struct RefreshStats {
 
 pub struct PhysWorld {
     pub params: PhysParams,
+    pub(crate) rig_bodies: Vec<crate::rig_collision::Live>,
+    /// The boxes round mod rigs by reference id ([`PhysWorld::set_rig_box`]).
+    pub(crate) rig_boxes: Vec<(u32, ColliderHandle)>,
     pub(crate) w: PhysicsWorld,
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
-    terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    pub(crate) terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    /// Outdoor streaming is active even between unloading and inserting the last LAND.
+    /// The set contains installed reference/water cells without native LAND.
+    pub(crate) landless_cells: Option<std::collections::BTreeSet<(i32, i32)>>,
+    land_materials: BTreeMap<(i32, i32), Arc<LandMaterials>>,
     terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
+    npc_obstacles: Vec<obstacles::BodyBounds>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
     pub(crate) ref_nodes: BTreeMap<u32, Vec<Option<String>>>,
     /// The keyframed bodies of each reference (a subset of `refs`), kept because they are
@@ -477,6 +513,10 @@ pub struct PhysWorld {
     /// References whose bodies pass through one actor's ragdoll, by reference FormID:
     /// that actor's ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
+    /// References each vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
+    pub(crate) pass_through: HashMap<RigidBodyHandle, BTreeSet<u32>>,
+    /// Car cabins one actor's ragdoll goes over ([`PhysWorld::set_ragdoll_roofs`]).
+    pub(crate) roofs: (u32, Vec<crate::ragdoll::RoofBox>),
     /// Gore pieces by their id (`crate::gore`).
     pub(crate) gore: BTreeMap<u32, RigidBodyHandle>,
     /// Code Mods 0.4 dynamic destructible debris chunks by monotonic id.
@@ -537,6 +577,7 @@ pub struct PhysWorld {
     pub(crate) vehicles: BTreeMap<u32, crate::vehicles::VehicleBody>,
     pub(crate) vehicle_bodies: HashMap<RigidBodyHandle, u32>,
     pub(crate) vehicle_impacts: Vec<crate::vehicles::VehicleImpact>,
+    pub(crate) vehicle_actor_hits: Vec<crate::vehicles::VehicleActorHit>,
     pub(crate) vehicle_ai_arrivals: Vec<crate::vehicles::VehicleAiArrived>,
     pub(crate) vehicle_joints: BTreeMap<u64, crate::vehicles::ActiveVehicleJoint>,
     pub(crate) vehicle_joints_broken: Vec<crate::vehicles::VehicleJointBroken>,
@@ -586,9 +627,14 @@ impl PhysWorld {
             params,
             w,
             k,
+            rig_bodies: Vec::new(),
+            rig_boxes: Vec::new(),
             terrain: BTreeMap::new(),
+            landless_cells: None,
+            land_materials: BTreeMap::new(),
             terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
+            npc_obstacles: Vec::new(),
             ref_nodes: BTreeMap::new(),
             keyframed: BTreeMap::new(),
             wind: BTreeMap::new(),
@@ -597,6 +643,8 @@ impl PhysWorld {
             ragdoll_of: HashMap::new(),
             kept_cuts: HashMap::new(),
             passes_ragdoll: HashMap::new(),
+            pass_through: HashMap::new(),
+            roofs: (0, Vec::new()),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
             next_debris_id: 1,
@@ -624,6 +672,7 @@ impl PhysWorld {
             vehicles: BTreeMap::new(),
             vehicle_bodies: HashMap::new(),
             vehicle_impacts: Vec::new(),
+            vehicle_actor_hits: Vec::new(),
             vehicle_ai_arrivals: Vec::new(),
             vehicle_joints: BTreeMap::new(),
             vehicle_joints_broken: Vec::new(),
@@ -663,11 +712,49 @@ impl PhysWorld {
         let c = t.collider.friction(self.terrain_friction).user_data(Owner::Terrain { x: grid.0, y: grid.1 }.encode()).contact_skin(TERRAIN_SHELL * self.k);
         let h = self.w.insert_collider(c, None);
         self.terrain.insert(grid, h);
+        if let Some(materials) = t.materials {
+            self.land_materials.insert(grid, materials);
+        }
         self.fit_prediction();
         self.mark_dirty(DirtyBy::Bodies);
     }
 
+    pub(crate) fn terrain_material(&self, grid: (i32, i32), point: [f32; 3]) -> (Option<u32>, WheelSurface) {
+        let Some(land) = self.land_materials.get(&grid) else {
+            return (None, WheelSurface::Road);
+        };
+        let x = point[0] - grid.0 as f32 * fnv_world::CELL_SIZE;
+        let y = point[1] - grid.1 as f32 * fnv_world::CELL_SIZE;
+        // Same dominant-layer threshold and tie order as terrain footsteps.
+        let mut best = None;
+        let mut share = 0.0;
+        // Telemetry counts all visible layers of each family together. Two
+        // dirt textures can cover most of a wheel without either reaching 50%.
+        let mut shares = [0.0; 4];
+        let mut reported = WheelSurface::Road;
+        for &(id, code, surface) in &land.codes {
+            let weight = land.coverage.at(id, x, y);
+            shares[surface as usize] += weight;
+            if shares[surface as usize] > shares[reported as usize] {
+                reported = surface;
+            }
+            if weight > share {
+                best = code;
+                share = weight;
+            }
+        }
+        // Coverage::textures omits null layers and missing BTXT. Their
+        // remaining share draws land::DEFAULT_DIFFUSE (DirtWasteland01).
+        let default_share = (1.0 - shares.iter().sum::<f32>()).max(0.0);
+        shares[WheelSurface::Dirt as usize] += default_share;
+        if shares[WheelSurface::Dirt as usize] > shares[reported as usize] {
+            reported = WheelSurface::Dirt;
+        }
+        (best.filter(|_| share >= 0.5), reported)
+    }
+
     pub fn remove_terrain(&mut self, grid: (i32, i32)) -> bool {
+        self.land_materials.remove(&grid);
         let Some(h) = self.terrain.remove(&grid) else { return false };
         self.w.remove_collider(h);
         self.fit_prediction();
@@ -699,6 +786,53 @@ impl PhysWorld {
 
     /// Add or replace a static box collider in game-space coordinates (`remove_ref(form_id)` removes it).
     pub fn add_static_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        self.insert_box(form_id, center, half_extents, false)
+    }
+
+    /// Create a position-driven box for pose_ref_object. Never replace a placed reference.
+    pub fn add_kinematic_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        !self.refs.contains_key(&form_id) && self.insert_box(form_id, center, half_extents, true)
+    }
+
+    /// Create a position-driven compound of boxes `(local_center, half_extents)` (game units)
+    /// placed at `origin` for `pose_ref_object`. Never replace a placed reference.
+    pub fn add_kinematic_boxes(
+        &mut self,
+        form_id: u32,
+        origin: [f32; 3],
+        boxes: &[([f32; 3], [f32; 3])],
+    ) -> bool {
+        if self.refs.contains_key(&form_id)
+            || boxes.is_empty()
+            || !origin.iter().all(|v| v.is_finite())
+            || !boxes.iter().all(|(c, h)| {
+                c.iter().all(|v| v.is_finite()) && h.iter().all(|v| v.is_finite() && *v > 0.0)
+            })
+        {
+            return false;
+        }
+        let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
+        let k = self.k;
+        let pose = Pose::from_translation(Vec3::new(origin[0] * k, origin[1] * k, origin[2] * k));
+        let body = self.insert_body(
+            RigidBodyBuilder::kinematic_position_based()
+                .pose(pose)
+                .user_data(owner.encode()),
+        );
+        self.keyframed.entry(form_id).or_default().push(body);
+        self.refs.entry(form_id).or_default().push(body);
+        self.ref_nodes.entry(form_id).or_default().push(None);
+        for (i, &(center, half_extents)) in boxes.iter().enumerate() {
+            let local = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
+            let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);
+            let collider = ColliderBuilder::new(shape).position(local).user_data(owner.encode_segment(i as u16));
+            self.w.insert_collider(collider, Some(body));
+        }
+        self.mark_dirty(DirtyBy::Bodies);
+        true
+    }
+
+    fn insert_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3], driven: bool) -> bool {
         if !center.iter().all(|v| v.is_finite())
             || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
         {
@@ -708,7 +842,11 @@ impl PhysWorld {
         let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
         let k = self.k;
         let pose = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
-        let body = self.insert_body(RigidBodyBuilder::fixed().pose(pose).user_data(owner.encode()));
+        let builder = if driven { RigidBodyBuilder::kinematic_position_based() } else { RigidBodyBuilder::fixed() };
+        let body = self.insert_body(builder.pose(pose).user_data(owner.encode()));
+        if driven {
+            self.keyframed.entry(form_id).or_default().push(body);
+        }
         self.refs.entry(form_id).or_default().push(body);
         self.ref_nodes.entry(form_id).or_default().push(None);
         let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);
@@ -763,6 +901,48 @@ impl PhysWorld {
         };
         self.w.remove_body(handle);
         self.mark_dirty(DirtyBy::Bodies);
+        true
+    }
+
+    /// An opted-in rig keeps its ray target, but the sampled shapes replace the
+    /// stock box for contacts. Restore the box on clear or sample loss.
+    pub fn set_rig_target(&mut self, id: u32, enabled: bool) {
+        use crate::rig_collision::TARGET;
+        // The animation bridge installs exactly one collider per rig.
+        let Some(&body) = self.refs.get(&id).and_then(|v| v.first()) else { return };
+        let Some(&handle) = self.w.bodies[body].colliders().first() else { return };
+        let c = &mut self.w.colliders[handle];
+        if (c.user_data & TARGET != 0) == enabled { return; }
+        let groups = if enabled {
+            c.user_data |= TARGET;
+            crate::actors::NO_CONTACTS
+        } else {
+            c.user_data &= !TARGET;
+            // A rig's box never makes contacts.
+            if c.user_data & crate::rig_collision::RIG_BOX != 0 { crate::actors::NO_CONTACTS } else { InteractionGroups::all() }
+        };
+        c.set_collision_groups(groups);
+        c.set_solver_groups(groups);
+        self.sync_npc_solid(body);
+        self.mark_dirty_bodies();
+    }
+
+    pub fn has_rig_colliders(&self) -> bool { !self.rig_bodies.is_empty() }
+
+    /// Like [`PhysWorld::add_static_trimesh`], but the mesh makes no contact pairs: queries
+    /// still see it (rays, VATS picks, the character controller's moves test no groups), while
+    /// no body is pushed by it. For a target shell around something that has its own physics,
+    /// such as a vehicle's VATS box, which would otherwise shove the vehicle it sits around.
+    pub fn add_query_trimesh(&mut self, form_id: u32, vertices: &[[f32; 3]], indices: &[[u32; 3]]) -> bool {
+        if !self.add_static_trimesh(form_id, vertices, indices) {
+            return false;
+        }
+        for &body in self.refs.get(&form_id).into_iter().flatten() {
+            for c in self.w.bodies[body].colliders().to_vec() {
+                self.w.colliders[c].set_collision_groups(crate::actors::NO_CONTACTS);
+                self.w.colliders[c].set_solver_groups(crate::actors::NO_CONTACTS);
+            }
+        }
         true
     }
 
@@ -851,6 +1031,11 @@ impl PhysWorld {
             }
             if o.motion == Motion::Dynamic {
                 self.set_mass(body, o.material.mass);
+                // No volume and no mass would make it stand like a wall against whatever meets it.
+                if self.w.bodies[body].mass() <= 0.0 {
+                    self.w.bodies[body].set_additional_mass(1.0, false);
+                    self.w.bodies[body].recompute_mass_properties_from_colliders(&self.w.colliders);
+                }
                 self.heavy_unpushed(body);
             }
             if o.motion == Motion::Dynamic && !blown {
@@ -987,12 +1172,18 @@ impl PhysWorld {
         self.passes_ragdoll.get(&form_id).copied()
     }
 
+    /// End any ragdoll pass-through previously set for reference `form_id`.
+    pub fn clear_ref_passes_ragdoll(&mut self, form_id: u32) -> bool {
+        self.passes_ragdoll.remove(&form_id).is_some()
+    }
+
     /// The colliders changed (the scripts' layer and collision switches, `crate::script`).
     pub(crate) fn mark_dirty_bodies(&mut self) {
         self.mark_dirty(DirtyBy::Bodies);
     }
 
     pub(crate) fn remove_body(&mut self, b: RigidBodyHandle) {
+        self.npc_obstacles.retain(|o| o.body != b);
         if let Some(body) = self.w.bodies.get(b) {
             for c in body.colliders() {
                 self.materials.remove(c);
@@ -1085,6 +1276,11 @@ impl PhysWorld {
             }
         }
         if n > 0 {
+            if !self.npc_obstacles.is_empty() {
+                for b in bodies.clone() {
+                    self.sync_npc_solid(b);
+                }
+            }
             self.mark_dirty(DirtyBy::Transform);
         }
         n
@@ -1545,6 +1741,15 @@ impl PhysWorld {
         self.refs.get(&form_id)?.iter().filter_map(|&b| self.w.bodies.get(b).filter(|x| x.is_dynamic()).map(|x| x.mass())).max_by(f32::total_cmp)
     }
 
+    /// The mass of a loose reference, one a vehicle or a bike can knock away: its heaviest
+    /// dynamic body. `None` for anything fixed and for a vehicle.
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        if self.vehicles.contains_key(&form_id) {
+            return None;
+        }
+        self.ref_mass(form_id)
+    }
+
     /// The centre of mass of a reference's first body, game units.
     pub fn ref_center(&self, form_id: u32) -> Option<[f32; 3]> {
         let b = *self.refs.get(&form_id)?.first()?;
@@ -1727,8 +1932,21 @@ impl PhysWorld {
         {
             let _span = tracing::info_span!("phys::rapier_step").entered();
             let began = crate::step_cores::begin();
+            for v in self.vehicles.values_mut() {
+                if let Some(body) = self.w.bodies.get(v.body) {
+                    v.before_solve = body.linvel();
+                }
+            }
+            self.lift_over_roofs();
+            self.open_knees();
+            self.brace_limbs();
+            let thrown = self.thrown_speeds();
+            let places = self.thrown_places(&thrown);
             self.step_world();
+            self.stop_crossings(&places);
+            self.calm_kicks(&thrown);
             self.collect_vehicle_impacts();
+            self.refresh_npc_obstacles();
             crate::step_cores::end(began, &mut self.step_cores);
             let c = &self.w.physics_pipeline.counters;
             for (a, t) in self.solver_ms.iter_mut().zip([c.solver.velocity_assembly_time, c.solver.velocity_resolution_time, c.stages.collision_detection_time, c.stages.island_construction_time, c.stages.ccd_time, c.step_time]) {
@@ -1924,7 +2142,7 @@ impl PhysWorld {
     /// Scene queries on the current state (updates the broad phase first if needed).
     pub fn queries(&mut self) -> Queries<'_> {
         self.update_queries();
-        Queries { world: self, skip_hit_volumes: false }
+        Queries { world: self, skip_hit_volumes: false, rig_boxes: false, character: None }
     }
 
     /// Scene queries for callers that ignore `Owner::Actor` hit volumes (e.g. sight rays,
@@ -1932,7 +2150,7 @@ impl PhysWorld {
     /// so actor pose writes do not trigger redundant full-world broad-phase rebuilds [design].
     pub fn queries_no_hitvol(&mut self) -> Queries<'_> {
         self.update_queries_no_hitvol();
-        Queries { world: self, skip_hit_volumes: true }
+        Queries { world: self, skip_hit_volumes: true, rig_boxes: false, character: None }
     }
 
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
@@ -2060,7 +2278,7 @@ impl PhysWorld {
     /// handles, so a cloned [`crate::Character`] drives the copy.
     pub fn snapshot(&self) -> PhysWorld {
         let w = &self.w;
-        PhysWorld {
+        let mut copy = PhysWorld {
             params: self.params,
             w: PhysicsWorld {
                 gravity: w.gravity,
@@ -2078,9 +2296,14 @@ impl PhysWorld {
                 ccd_solver: CCDSolver::new(),
             },
             k: self.k,
+            rig_bodies: Vec::new(),
+            rig_boxes: self.rig_boxes.clone(),
             terrain: self.terrain.clone(),
+            landless_cells: self.landless_cells.clone(),
+            land_materials: self.land_materials.clone(),
             terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
+            npc_obstacles: self.npc_obstacles.clone(),
             ref_nodes: self.ref_nodes.clone(),
             keyframed: self.keyframed.clone(),
             wind: self.wind.clone(),
@@ -2089,6 +2312,8 @@ impl PhysWorld {
             ragdoll_of: self.ragdoll_of.clone(),
             kept_cuts: self.kept_cuts.clone(),
             passes_ragdoll: self.passes_ragdoll.clone(),
+            pass_through: self.pass_through.clone(),
+            roofs: self.roofs.clone(),
             gore: self.gore.clone(),
             debris_bodies: self.debris_bodies.clone(),
             next_debris_id: self.next_debris_id,
@@ -2116,10 +2341,27 @@ impl PhysWorld {
             vehicles: self.vehicles.clone(),
             vehicle_bodies: self.vehicle_bodies.clone(),
             vehicle_impacts: self.vehicle_impacts.clone(),
+            vehicle_actor_hits: self.vehicle_actor_hits.clone(),
             vehicle_ai_arrivals: self.vehicle_ai_arrivals.clone(),
             vehicle_joints: self.vehicle_joints.clone(),
             vehicle_joints_broken: self.vehicle_joints_broken.clone(),
+        };
+        // A snapshot has no animation owner. Never leave untracked kinematics
+        // behind in Rapier when starting its registry empty.
+        if self.has_rig_colliders() {
+            for live in &self.rig_bodies {
+                copy.remove_body(live.body);
+            }
+            let targets: Vec<_> = self.w.colliders.iter().filter_map(|(_, c)| {
+                if c.user_data & crate::rig_collision::TARGET == 0 { return None; }
+                match Owner::decode(c.user_data) {
+                    Some(Owner::Ref { form_id, .. }) => Some(form_id),
+                    _ => None,
+                }
+            }).collect();
+            for id in targets { copy.set_rig_target(id, false); }
         }
+        copy
     }
 
     /// A digest of every body's position and velocity bits, in handle order: equal
@@ -2325,26 +2567,69 @@ pub struct SweepHit {
 pub struct Queries<'a> {
     world: &'a PhysWorld,
     skip_hit_volumes: bool,
+    rig_boxes: bool,
+    character: Option<(crate::layers::LayerSet, bool)>,
 }
 
 impl Queries<'_> {
+    /// [`PhysWorld::loose_mass`].
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        self.world.loose_mass(form_id)
+    }
+
+    /// Let rays stop on the boxes round mod rigs ([`PhysWorld::set_rig_box`]). Only for
+    /// weapon fire: every other ray passes them.
+    pub fn meeting_rig_boxes(mut self) -> Self {
+        self.rig_boxes = true;
+        self
+    }
+
+    /// The rig boxes a ray from `origin` (physics units) passes; `None` for all of them.
+    fn ray_boxes(&self, origin: Vector) -> Option<Vec<ColliderHandle>> {
+        self.rig_boxes.then(|| self.world.rig_boxes_holding(origin))
+    }
+
+    /// Apply the controller's owner rules in addition to the query filter.
+    pub fn for_character(mut self, ignore: crate::layers::LayerSet, passes: bool) -> Self {
+        self.character = Some((ignore, passes));
+        self
+    }
+
     /// The surface of the water a point is in or over ([`PhysWorld::water_surface_for`]).
     pub fn water_surface_for(&self, p: [f32; 3]) -> Option<f32> {
         self.world.water_surface_for(p)
     }
 
     fn with_filter<R>(&self, filter: &Filter, f: impl FnOnce(QueryFilter) -> R) -> R {
+        self.with_filter_boxes(filter, None, f)
+    }
+
+    /// [`Self::with_filter`] for a ray that may meet rig boxes (all but `inside`).
+    /// Without `inside` every rig box is passed.
+    fn with_filter_boxes<R>(&self, filter: &Filter, inside: Option<&[ColliderHandle]>, f: impl FnOnce(QueryFilter) -> R) -> R {
         let w = &self.world.w;
-        let pred = |_: ColliderHandle, c: &Collider| {
+        let pred = |h: ColliderHandle, c: &Collider| {
+            if c.user_data & crate::rig_collision::RIG_BOX != 0 && inside.is_none_or(|i| i.contains(&h)) {
+                return false;
+            }
             if self.skip_hit_volumes
                 && c.collision_groups() == crate::actors::NO_CONTACTS
                 && matches!(Owner::decode(c.user_data), Some(Owner::Actor { .. }))
             {
                 return false;
             }
-            filter.accepts(c, &w.bodies)
+            filter.accepts(c, &w.bodies) && self.character.is_none_or(|(ignore, passes)| {
+                crate::character::solid_owner(Owner::decode(c.user_data), ignore, passes)
+            })
         };
-        f(QueryFilter::default().exclude_sensors().predicate(&pred))
+        let base = QueryFilter::default().exclude_sensors();
+        if self.character.is_some() && self.world.has_rig_colliders() {
+            f(base.predicate(&|h, c: &Collider| {
+                c.user_data & crate::rig_collision::TARGET == 0 && pred(h, c)
+            }))
+        } else {
+            f(base.predicate(&pred))
+        }
     }
 
     /// First hit along the ray from `origin` in `direction` (normalised here) within
@@ -2353,7 +2638,8 @@ impl Queries<'_> {
         let dir = vec3(direction).try_normalize()?;
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
-        let (c, hit) = self.with_filter(filter, |f| {
+        let inside = self.ray_boxes(ray.origin);
+        let (c, hit) = self.with_filter_boxes(filter, inside.as_deref(), |f| {
             let qp = w.query_pipeline_with_filter(f);
             let found = first_hit(
                 qp.bvh,
@@ -2387,7 +2673,8 @@ impl Queries<'_> {
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
         // Ties as in `ray` (`first_hit`): owner, segment, then the hit's normal and subshape.
-        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter(filter, |f| {
+        let inside = self.ray_boxes(ray.origin);
+        let mut hits: Vec<(RayHit, u16, u32)> = self.with_filter_boxes(filter, inside.as_deref(), |f| {
             w.intersect_ray(ray, max_distance * self.world.k, true, f).map(|(c, co, hit)| (self.ray_hit(c, &ray, hit), Owner::segment(co.user_data), hit.subshape)).collect()
         });
         hits.sort_by(|(a, sa, ta), (b, sb, tb)| {
@@ -2398,7 +2685,17 @@ impl Queries<'_> {
 
     /// Sweep a convex `shape` placed at `from` along `motion`; the first contact.
     pub fn sweep(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
-        Ok(self.sweep_with_collider(shape, from, motion, filter)?.map(|(_, hit)| hit))
+        Ok(self.sweep_with_collider(shape, from, motion, filter, true, f32::INFINITY)?.map(|(_, hit)| hit))
+    }
+
+    /// Like sweep, but allow motion out of or along an initial penetration.
+    pub fn sweep_blocking(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
+        self.sweep_walls(shape, from, motion, filter, f32::INFINITY)
+    }
+
+    /// Skip walkable contacts before choosing the nearest blocking collider.
+    pub fn sweep_walls(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter, walkable_z: f32) -> Result<Option<SweepHit>, ConvertError> {
+        Ok(self.sweep_with_collider(shape, from, motion, filter, false, walkable_z)?.map(|(_, hit)| hit))
     }
 
     fn sweep_with_collider(
@@ -2407,11 +2704,13 @@ impl Queries<'_> {
         from: &Iso,
         motion: [f32; 3],
         filter: &Filter,
+        stop_at_penetration: bool,
+        walkable_z: f32,
     ) -> Result<Option<(ColliderHandle, SweepHit)>, ConvertError> {
         let k = self.world.k;
         let (pose, shape) = probe(shape, from, k)?;
         let w = &self.world.w;
-        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: true, ..Default::default() };
+        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration, compute_impact_geometry_on_penetration: true, ..Default::default() };
         let vel = vec3(motion) * k;
         let hit = self.with_filter(filter, |f| {
             let qp = w.query_pipeline_with_filter(f);
@@ -2430,6 +2729,14 @@ impl Queries<'_> {
                     qp.map_untyped_part_at(id, |part_pose, part, _| {
                         let part_pose = part_pose.expect("a collider has a pose");
                         let hit = qp.dispatcher.cast_shapes(&part_pose.inv_mul(&pose), part_pose.rotation.inverse() * vel, part, shape.as_ref(), opts).ok()??.transform1_by(part_pose);
+                        // Reject before nearest-hit selection so a separating contact
+                        // cannot mask a wall farther along the same motion.
+                        if hit.normal1.z >= walkable_z {
+                            return None;
+                        }
+                        if !stop_at_penetration && hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
+                            return None;
+                        }
                         Some((hit.time_of_impact, hit))
                     })?
                 },
@@ -2492,7 +2799,7 @@ impl Queries<'_> {
             translation: [from[0], from[1], from[2] + height * 0.5],
             rotation: Iso::IDENTITY.rotation,
         };
-        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter).ok()??;
+        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter, true, f32::INFINITY).ok()??;
         let material = self.world.collider_surface_material(handle, hit.point).or_else(|| {
             // Narrow surface follow-up along inward hit normal when hit point sits on a multi-material trimesh.
             let n = hit.normal;
@@ -2530,11 +2837,35 @@ impl Queries<'_> {
         let w = &self.world.w;
         let blocks = |co: &Collider| co.parent().and_then(|b| w.bodies.get(b)).is_none_or(|b| !b.is_dynamic() || b.mass() > crate::character::PUSH_MAX_MASS);
         let mut out: Vec<Owner> = self.with_filter(&filter, |f| {
-            w.intersect_shape(pose, c.shape.as_ref(), f).filter(|(_, co)| blocks(co)).filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            let hits = w.intersect_shape(pose, c.shape.as_ref(), f).filter(|(_, co)| blocks(co));
+            if self.world.has_rig_colliders() {
+                hits.filter(|(_, co)| co.user_data & crate::rig_collision::TARGET == 0)
+                    .filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            } else {
+                hits.filter_map(|(_, co)| Owner::decode(co.user_data)).collect()
+            }
         });
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Largest increase in steep contact depth against the same collider, in game units.
+    pub fn deeper_wall(&self, shape: &Shape, before: &Iso, after: &Iso, filter: &Filter, walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
+        let k = self.world.k;
+        let (old, _) = probe(shape, before, k)?;
+        let (new, shape) = probe(shape, after, k)?;
+        Ok(self.with_filter(filter, |f| {
+            self.world.w.intersect_shape(new, shape.as_ref(), f).filter_map(|(_, co)| {
+                let contact = |pose: &Pose| {
+                    rapier3d::parry::query::contact(co.position(), co.shape(), pose, shape.as_ref(), 0.0)
+                        .ok().flatten().filter(|c| c.normal1.z < walkable_z)
+                };
+                let hit = contact(&new)?;
+                let extra = (contact(&old).map_or(0.0, |c| c.dist.min(0.0)) - hit.dist) / k;
+                (extra > 0.01).then(|| (arr3(hit.normal1), extra))
+            }).max_by(|a, b| a.1.total_cmp(&b.1))
+        }))
     }
 
     /// Every entity whose collision overlaps a convex `shape` placed at `at`, sorted.

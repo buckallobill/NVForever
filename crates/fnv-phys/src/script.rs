@@ -179,6 +179,7 @@ impl PhysWorld {
         if actor_only.contains(was) != actor_only.contains(layer) {
             self.set_actor_only_contacts(h, layer);
         }
+        self.sync_npc_solid(h);
         self.mark_dirty_bodies();
         true
     }
@@ -198,6 +199,7 @@ impl PhysWorld {
                     }
                 }
             }
+            self.sync_npc_solid(h);
         }
         if n > 0 {
             self.mark_dirty_bodies();

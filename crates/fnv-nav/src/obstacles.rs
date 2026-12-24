@@ -63,6 +63,8 @@ use std::collections::HashMap;
 /// The header flag's name in the schema (`header_flags`).
 pub const OBSTACLE_FLAG: &str = "Obstacle";
 
+mod moving;
+
 /// A triangle this near the bounds' top or above is not cut [engine choice].
 pub const TOP_CLEAR: f32 = 32.0;
 

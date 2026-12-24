@@ -102,7 +102,7 @@ pub const WHOLE: u8 = u8::MAX;
 #[derive(Debug, Clone)]
 pub(crate) struct ActorBody {
     body: RigidBodyHandle,
-    volume: HitVolume,
+    pub(crate) volume: HitVolume,
     /// (collider, part, half segment length, radius); one with [`WHOLE`] for the single
     /// capsule.
     colliders: Vec<(ColliderHandle, u8, f32, f32)>,

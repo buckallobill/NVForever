@@ -186,26 +186,7 @@ impl InPlaceDoor {
     pub fn entry(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
         let (lo, hi) = self.bounds;
         let (p, q) = (self.local_xy(a), self.local_xy(b));
-        let d = [q[0] - p[0], q[1] - p[1]];
-        let (mut t0, mut t1) = (0.0f32, 1.0f32);
-        for k in 0..2 {
-            if d[k].abs() < 1e-6 {
-                if p[k] < lo[k] || p[k] > hi[k] {
-                    return None;
-                }
-                continue;
-            }
-            let (mut ta, mut tb) = ((lo[k] - p[k]) / d[k], (hi[k] - p[k]) / d[k]);
-            if ta > tb {
-                std::mem::swap(&mut ta, &mut tb);
-            }
-            t0 = t0.max(ta);
-            t1 = t1.min(tb);
-            if t0 > t1 {
-                return None;
-            }
-        }
-        Some(t0)
+        fnv_world::footprint::entry(p, q, [lo[0], lo[1]], [hi[0], hi[1]])
     }
 }
 

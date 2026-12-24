@@ -55,6 +55,9 @@ pub struct Follower {
     /// Held at that stop ([`Steer::OpenDoor`] given) until [`Follower::door_opened`]:
     /// a door pushing the actor about while it opens does not send it walking again.
     pub holding: bool,
+    /// Seconds before another search for a way around a still blocked stretch.
+    #[serde(skip)]
+    body_retry: f32,
     /// The doors this follower has gone through ([`Follower::door_opened`]'s stop door,
     /// [`Follower::door_used`]'s leg door) since its owner last took them
     /// (`std::mem::take`; [`Walker::update_with`] moves them to [`Walker::passed`]): the
@@ -125,12 +128,62 @@ pub fn goal_height_fits(feet: [f32; 3], goal: [f32; 3]) -> bool {
 
 impl Follower {
     pub fn new(path: Path) -> Follower {
-        Follower { path, leg: 0, next: 1, arrive_radius: 16.0, goal_radius: GOAL_RADIUS, door_radius: 48.0, stop: 0, holding: false, passed: Vec::new() }
+        Follower { path, leg: 0, next: 1, arrive_radius: 16.0, goal_radius: GOAL_RADIUS, door_radius: 48.0, stop: 0, holding: false, body_retry: 0.0, passed: Vec::new() }
     }
 
     /// The space of the leg being walked.
     pub fn space(&self) -> Option<Space> {
         self.path.legs.get(self.leg).map(|l| l.space)
+    }
+
+    /// A resident refused room on its path costs the blocked ground in A*.
+    /// Keep the trip's routing rules and the caller's arrival radius. Callers
+    /// check the resulting segments too, since triangle costs alone cannot keep
+    /// a path off a small obstruction inside a large triangle.
+    pub fn way_around(&self, nav: &NavGraph, walker: &Walker, feet: [f32; 3], avoid: impl IntoIterator<Item = ([f32; 3], f32)>) -> Option<Self> {
+        let (to, mut params) = match &walker.trip {
+            Some(t) => (t.to, t.params.clone()),
+            None => (Place { space: self.path.legs.last()?.space, pos: self.path.end()? }, PathParams::default()),
+        };
+        params.avoid.extend(avoid);
+        params.avoid_cost = params.avoid_cost.max(50.0);
+        let path = nav.find_path(Place { space: walker.space, pos: feet }, to, &params).ok()?;
+        let mut new = Self::new(path);
+        new.goal_radius = self.goal_radius;
+        Some(new)
+    }
+
+    /// Both the character controller and the navmesh walker check the current
+    /// stretch, including when a body moved onto an already planned path. None
+    /// holds the trip in place, without reporting arrival or skipping through.
+    pub fn steer_around(&mut self, nav: &NavGraph, walker: &Walker, feet: [f32; 3], dt: f32) -> Option<Steer> {
+        let steer = self.steer(feet);
+        let Steer::Walk { target, .. } = steer else { return Some(steer) };
+        let radius = walker.trip.as_ref().map_or(24.0, |t| t.params.radius);
+        let Some(body) = nav.body_between(walker.space, feet, target, radius) else {
+            self.body_retry = 0.0;
+            return Some(steer);
+        };
+        self.body_retry -= dt;
+        if self.body_retry > 0.0 {
+            return None;
+        }
+        self.body_retry = 0.5;
+        let mut center = body.center;
+        center[2] = feet[2];
+        let mut new = self.way_around(nav, walker, feet, [(center, body.half[0].hypot(body.half[1]) + radius)])?;
+        if new.path.start_snap > REPLAN_START_HEIGHT {
+            return None;
+        }
+        let next = new.steer(feet);
+        if let Steer::Walk { target, .. } = next {
+            nav.body_between(walker.space, feet, target, radius).is_none().then_some(())?;
+        } else if matches!(next, Steer::OffPath | Steer::Arrived) {
+            return None;
+        }
+        new.passed = std::mem::take(&mut self.passed);
+        *self = new;
+        Some(next)
     }
 
     /// Advance past reached corners and say where to head from `feet`.
@@ -946,7 +999,10 @@ impl Walker {
         let mut moved = false;
         // A step may pass several close corners.
         for _ in 0..8 {
-            match f.steer(self.feet) {
+            let Some(steer) = f.steer_around(nav, self, self.feet, dt) else {
+                return if moved { WalkEvent::Moved } else { WalkEvent::Idle };
+            };
+            match steer {
                 Steer::OffPath if let Some(new) = self.off_path(nav, self.feet, f) => {
                     // The doors gone through this step stay told.
                     let passed = std::mem::take(&mut f.passed);
