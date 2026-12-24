@@ -10,6 +10,12 @@ The original game has no co-op, so the rules here are NVForever's own. Code:
   (a tenth of a state's lateness, at most a fifth of a round). The round is learned, as a
   game sends at its first frame after a send interval. After half a second without a state,
   or with a number out of order, the clock starts again.
+  The times are the game's clock's: slowed (VATS), the round is shorter by as much; stopped
+  (a menu, a loading screen), states count from when they come and nothing is learned. A
+  step longer than the player's pace makes in a round is a hitch of that player's game, not
+  a late state, and takes the time it needed.
+- **Where a player is hit.** [design] On the host, from its newest state on for the time
+  since that state came, at most 0.15 s; not since the time it counts from.
 - **How far behind.** [design] 0.1 s behind its newest state, more (to 0.25 s) while the
   link makes it wait longer for the next one, reached at a fifth faster or slower than the
   player moves.

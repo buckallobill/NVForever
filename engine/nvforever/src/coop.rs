@@ -2286,13 +2286,26 @@ impl Peer {
     }
 
     /// Its state number `seq` heard at `now`, stamped by its own clock rather than when it
-    /// came (`player_clock`, #6391).
-    fn heard(&mut self, now: f32, seq: u32, state: PlayerState) {
-        let at = self.clock.stamp(now, seq, self.samples.back().map(|&(last, _)| last));
+    /// came (`player_clock`, #6391). `speed`: how fast this game's clock runs (0: stopped).
+    fn heard(&mut self, now: f32, speed: f32, seq: u32, state: PlayerState) {
+        let at = self.clock.stamp(now, speed, seq, self.samples.back().map(|&(last, _)| last), self.way_to(&state));
         self.samples.push_back((at, state));
         while self.samples.len() > 16 {
             self.samples.pop_front();
         }
+    }
+
+    /// How long the way from its newest state to `state` takes at the pace it had between its
+    /// last two (seconds); `None` when it stood or changed place.
+    fn way_to(&self, state: &PlayerState) -> Option<f32> {
+        let n = self.samples.len();
+        let ((ta, a), (tb, b)) = (*self.samples.get(n.checked_sub(2)?)?, *self.samples.back()?);
+        if tb - ta < MIN_GAP || a.place != b.place || b.place != state.place {
+            return None;
+        }
+        let level = |p: &PlayerState, q: &PlayerState| (q.feet[0] - p.feet[0]).hypot(q.feet[1] - p.feet[1]);
+        let pace = level(&a, &b) / (tb - ta);
+        (pace > MOVING_SPEED).then(|| level(&b, state) / pace)
     }
 
     /// The time of its states to draw it at `now` (`t` of [`Peer::pose`]).
@@ -2415,8 +2428,9 @@ impl Peer {
     /// Where the guest's feet are at `now` for the host's hits and collisions, apart from
     /// where its puppet is drawn (`pose`, a little behind): its newest state carried on by
     /// its velocity (from the two newest states, level only) for the time since the state
-    /// came, at most [`HIT_LEAD_MAX`]. The drawn puppet is smoothed behind the guest, and a
-    /// hit volume left there met a runner 35 to 60 units behind where it was.
+    /// came (not since the time it counts from, which can be earlier), at most
+    /// [`HIT_LEAD_MAX`]. The drawn puppet is smoothed behind the guest, and a hit volume left
+    /// there met a runner 35 to 60 units behind where it was.
     fn hit_feet(&self, now: f32, place: Place) -> Option<[f32; 3]> {
         let &(tn, newest) = self.samples.back()?;
         // The newest state may already be in the next place while the stand-in is still in the
@@ -2437,7 +2451,7 @@ impl Peer {
         if speed > HIT_LEAD_SPEED_MAX {
             vel = vel.map(|v| v * HIT_LEAD_SPEED_MAX / speed);
         }
-        let ahead = (now - tn).clamp(0.0, HIT_LEAD_MAX);
+        let ahead = (now - self.clock.came().unwrap_or(tn)).clamp(0.0, HIT_LEAD_MAX);
         Some([newest.feet[0] + vel[0] * ahead, newest.feet[1] + vel[1] * ahead, newest.feet[2]])
     }
 }
@@ -2986,7 +3000,7 @@ pub(super) fn note_bad(coop: &mut Coop) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn take_events(
     mut commands: Commands,
-    time: Res<Time>,
+    (time, virt): (Res<Time>, Res<Time<Virtual>>),
     mut coop: ResMut<Coop>,
     mut fighters: ResMut<Fighters>,
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
@@ -3092,7 +3106,7 @@ fn take_events(
                     p.reset_reload();
                 }
                 note_loading(p, state.loading(), now);
-                p.heard(now, seq, state);
+                p.heard(now, if virt.is_paused() { 0.0 } else { virt.relative_speed() }, seq, state);
             }
             Event::Lost(id) => {
                 let p = coop.peers.entry(id).or_default();
@@ -7000,29 +7014,32 @@ mod tests {
     fn seen(states: &[(f32, PlayerState)], now: f32) -> Peer {
         let mut p = Peer::default();
         for (seq, &(at, s)) in (0..).zip(states).filter(|(_, (at, _))| *at <= now) {
-            p.heard(at, seq, s);
+            p.heard(at, 1.0, seq, s);
         }
         p
     }
 
     /// What is drawn of a player whose states come as `states` says (when, number, state),
     /// frame by frame at 60 a second up to `until`, as [`draw`] does it: of the states come
-    /// since the last frame only the newest is left. For each frame: when, the feet's x,
-    /// the legs' speed (`None`: standing), in the air.
-    fn frames_of(states: &[(f32, u32, PlayerState)], until: f32) -> Vec<(f32, f32, Option<f32>, bool)> {
-        let (mut p, mut next, mut out) = (Peer::default(), 0, Vec::new());
+    /// since the last frame only the newest is left. `speed`: how fast this game's clock runs
+    /// at a time. For each frame: when, the feet's x, the legs' speed (`None`: standing), in
+    /// the air.
+    fn frames_of(states: &[(f32, u32, PlayerState)], until: f32, speed: impl Fn(f32) -> f32) -> Vec<(f32, f32, Option<f32>, bool)> {
+        let (mut p, mut next, mut now, mut out) = (Peer::default(), 0, 0.0, Vec::new());
         for frame in 0..(until * 60.0) as usize {
-            let now = frame as f32 / 60.0;
-            let come = states[next..].iter().take_while(|(at, ..)| *at <= now).count();
+            let real = frame as f32 / 60.0;
+            let speed = speed(real);
+            now += speed / 60.0;
+            let come = states[next..].iter().take_while(|(at, ..)| *at <= real).count();
             next += come;
             if come > 0 {
                 let (_, seq, s) = states[next - 1];
-                p.heard(now, seq, s);
+                p.heard(now, speed, seq, s);
             }
-            p.clock.ease(1.0 / 60.0);
+            p.clock.ease(speed / 60.0);
             let t = p.drawn_time(now);
             if let Some((_, feet, _, moving)) = p.pose(t) {
-                out.push((now, feet[0], p.motion(t).map(|v| v[0].hypot(v[1])), p.in_air(t)));
+                out.push((real, feet[0], p.motion(t).map(|v| v[0].hypot(v[1])), p.in_air(t)));
                 p.was_moving = moving;
             }
         }
@@ -7044,7 +7061,7 @@ mod tests {
         let mut lossy = numbered(came(300.0, 8.0, |_| 0.01));
         lossy.retain(|(_, seq, _)| seq % 7 != 0);
         for (name, states) in [("bunched", numbered(came(300.0, 8.0, bunched))), ("one late", numbered(came(300.0, 8.0, one_late))), ("lossy", lossy)] {
-            let frames = frames_of(&states, 7.5);
+            let frames = frames_of(&states, 7.5, |_| 1.0);
             for w in frames.windows(2).filter(|w| w[0].0 > 2.0) {
                 let pace = (w[1].1 - w[0].1) * 60.0 / 300.0;
                 assert!(pace > 0.5 && pace < 1.6, "{name}: {pace:.2} of its pace at {:.2}", w[1].0);
@@ -7053,6 +7070,50 @@ mod tests {
                 let behind = w[1].0 - w[1].1 / 300.0;
                 assert!(behind < 0.3, "{name}: {behind:.2} s behind at {:.2}", w[1].0);
             }
+        }
+    }
+
+    /// A loading screen or a menu stops this game's clock for 3 s, or VATS slows it, while the
+    /// states go on coming: afterwards the body keeps its pace again, with no holds and jumps.
+    #[test]
+    fn a_stand_in_runs_on_steadily_after_the_clock_stood_or_slowed() {
+        let states = numbered(came(300.0, 11.0, |_| 0.0));
+        for slowed in [0.0, 0.2] {
+            let frames = frames_of(&states, 10.5, |real| if (4.0..7.0).contains(&real) { slowed } else { 1.0 });
+            for w in frames.windows(2).filter(|w| w[0].0 > 7.4) {
+                let pace = (w[1].1 - w[0].1) * 60.0 / 300.0;
+                assert!(pace > 0.7 && pace < 1.4, "clock at {slowed}: {pace:.2} of its pace at {:.2}", w[1].0);
+            }
+        }
+    }
+
+    /// A runner whose own game stands still for 0.2 s now and then, its states heard through
+    /// the clock: the host's hit position is never far in front of it, and behind only while
+    /// nothing comes. Its body catches up without a leap.
+    #[test]
+    fn a_runners_hit_position_stays_with_it_after_a_hitch_of_its_game() {
+        let (speed, tick) = (300.0, 1.0 / net::SEND_HZ as f32);
+        let (mut states, mut at) = (Vec::new(), 0.0f32);
+        for i in 0..150u32 {
+            states.push((at, i, PlayerState::at(Place::Exterior(0xA001), [speed * at, 0.0, 0.0], 0.0)));
+            at += if i % 40 == 39 { tick + 0.2 } else { tick };
+        }
+        let (mut p, mut next) = (Peer::default(), 0);
+        for frame in 0..420 {
+            let now = frame as f32 / 60.0;
+            while let Some(&(_, seq, s)) = states.get(next).filter(|(at, ..)| *at <= now) {
+                p.heard(now, 1.0, seq, s);
+                next += 1;
+            }
+            if now > 1.0 {
+                let off = p.hit_feet(now, Place::Exterior(0xA001)).unwrap()[0] - speed * now;
+                assert!(off < 10.0 && off > -40.0, "{off:.0} units from the runner at {now:.2}");
+            }
+        }
+        let frames = frames_of(&states, 7.0, |_| 1.0);
+        for w in frames.windows(2).filter(|w| w[0].0 > 1.0) {
+            let pace = (w[1].1 - w[0].1) * 60.0 / speed;
+            assert!(pace > -0.01 && pace < 3.5, "{pace:.2} of its pace at {:.2}", w[1].0);
         }
     }
 
@@ -7066,7 +7127,7 @@ mod tests {
         assert!((x(1.0 + CARRY_ON) - 330.0).abs() < 0.5);
         assert!((x(3.0) - 330.0).abs() < 0.5, "then held: {}", x(3.0));
         let mut stopped = walked(300.0);
-        stopped.heard(1.05, 21, PlayerState::at(Place::Exterior(0xA001), [300.0, 0.0, 0.0], 0.0));
+        stopped.heard(1.05, 1.0, 21, PlayerState::at(Place::Exterior(0xA001), [300.0, 0.0, 0.0], 0.0));
         assert!((stopped.drawn_at(1.2).unwrap().1[0] - 300.0).abs() < 1e-3);
     }
 
@@ -7078,7 +7139,7 @@ mod tests {
         assert!(slowest < 45.0);
         let bunched = |i: usize| ((i * 37 + 11) % 10) as f32 * 0.01;
         for speed in [slowest, 25.0] {
-            let frames = frames_of(&numbered(came(speed, 6.0, bunched)), 5.5);
+            let frames = frames_of(&numbered(came(speed, 6.0, bunched)), 5.5, |_| 1.0);
             assert!(frames.iter().filter(|f| f.0 > 1.0).all(|f| f.2.is_some()), "{speed} units a second");
         }
         let mut p = walked(15.0);
@@ -7104,11 +7165,11 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(frames_of(&states(20..21, 0, true), 2.5).iter().all(|f| !f.3), "a stair");
-        let jump = frames_of(&states(30..47, 0, false), 2.9);
+        assert!(frames_of(&states(20..21, 0, true), 2.5, |_| 1.0).iter().all(|f| !f.3), "a stair");
+        let jump = frames_of(&states(30..47, 0, false), 2.9, |_| 1.0);
         let air = jump.iter().filter(|f| f.3).count() as f32 / 60.0;
         assert!((air - 0.8).abs() < 0.06, "in the air for {air:.2} s");
-        assert!(frames_of(&states(30..47, net::more_flag::SWIMMING, false), 2.9).iter().all(|f| !f.3), "a swimmer");
+        assert!(frames_of(&states(30..47, net::more_flag::SWIMMING, false), 2.9, |_| 1.0).iter().all(|f| !f.3), "a swimmer");
     }
 
     /// A peer that walked at `speed` for a second over a steady link, as the host has it then.
@@ -7129,7 +7190,7 @@ mod tests {
         let at = |x: f32| PlayerState::at(Place::Exterior(0xA001), [x, 0.0, 0.0], 0.0);
         let mut settling = Peer::default();
         for i in 0..20u32 {
-            settling.heard(i as f32 / net::SEND_HZ as f32, i, at((i % 2) as f32 * 1.5));
+            settling.heard(i as f32 / net::SEND_HZ as f32, 1.0, i, at((i % 2) as f32 * 1.5));
         }
         assert!(!settling.pose(0.8).unwrap().3, "1.5 units to and fro: settling, not walking");
         let mut hitch = Peer::default();
