@@ -31,6 +31,7 @@ checks.
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
 | `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
 | `game.read` *(0.1+)* | `water` | How high the water stands at a point |
+| `game.write` *(0.1+)* | `container-rules` | What the player may put into a mod's own container, and what the menu says when not |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
@@ -214,6 +215,39 @@ local depth = top and hit and math.max(0, top - hit.point.z) or 0
 ```
 
 Placed water counts from above it down to its own bottom. Rays go through water.
+
+## What goes into a mod's container (`container-rules`, `game.write`)
+
+`container-rules.set-rules(container, rules)`, in Luau `inventory.set_rules(ref, rules)`, says
+what the player may put into a container of the mod's own: a reference made from its
+`content.define_world_object({ kind = "container" })`. An item that may not go in never leaves
+the player: a worn one stays on, no stack asks "how many?" first, and the container menu shows
+the mod's line until the next command.
+
+```luau
+assert(inventory.set_rules(rack, {
+    only = {                                    -- left out: every item may go in
+        { item = rifle, most = 4, text = "All four hooks are taken." },
+        { item = scope },                       -- any number
+    },
+    text = "Only rifles go on this rack.",      -- for everything else
+    quest_text = "A quest needs that.",         -- given: quest items stay with the player
+    max_weight = 60,
+    weight_text = "The rack would not hold that.",
+}))
+inventory.set_rules(rack, nil)                  -- everything goes in again
+```
+
+- `most` is how many of the item the container holds in all; 0 refuses it with its own `text`.
+  A whole stack gives what still fits, and Store All leaves the rest with the player.
+- The newest rules count, also while the menu is open. So a mod can work out what still fits
+  from what is inside and set the rules again when that changes.
+- Up to 64 items, each once, and texts of one line up to 120 characters. Without a text the
+  menu says "That does not go in here."
+- Taking things out is never refused. What scripts and mods put in is not looked at.
+- Not saved, and gone with the mod: set them again after a load.
+- In co-op the rules hold on the machine they were set on, for the player there. Set them in
+  every player's game for a container that more than one of them can open.
 
 ## Item looks (`item-looks`, `content.define`)
 

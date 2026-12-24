@@ -134,6 +134,9 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
                 Phase2cCommand::SetHeldShown { actor, weapon, shown, .. } => {
                     format!("held:{actor:08x}:{weapon:08x}:{shown}")
                 }
+                Phase2cCommand::SetContainerRules { container, base, rules, .. } => {
+                    format!("rules:{container:08x}:{base:08x}:{rules:?}")
+                }
             }),
             Phase2cAction::Scope(_) => None,
         })
@@ -445,6 +448,99 @@ local ok = content.set_held_shown(0x14, coil.form_id, false)
 assert(not ok, "api 0.4 only")
 "#);
     assert_eq!(trace, [format!("define:{id:08x}:weapon:coil")]);
+}
+
+/// `inventory.set_rules` through Luau: only for a container the mod defined, with checked
+/// rules, under `game.write`.
+#[test]
+fn container_rules_reach_the_engine_for_the_mods_own_containers_only() {
+    use crate::phase2c::{ContainerItemRule, ContainerRules};
+    const PLACED: u32 = 0x109;
+    let id = CODEMOD_RUNTIME_FORM_BASE;
+    let load = |api: &str, permissions: &str, script: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("main.luau"), script).unwrap();
+        fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "p2c-rack"
+name = "Rack test"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Container rules test"
+permissions = [{permissions}]
+function-prefix = "P2cRk_"
+"#
+            ),
+        )
+        .unwrap();
+        let pkg = Package::open(dir.path()).unwrap();
+        let world = WorldFixture::placing(PLACED, id);
+        let mut game = world.game();
+        let p2c = RecordingPhase2cHost::new();
+        let mut h = host();
+        h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+        normalize_commands(&p2c.actions())
+    };
+    let define = r#"assert(content.define_world_object({ key = "rack", kind = "container", name = "Rack" }))
+"#;
+    let trace = load("0.4", "\"content.define\", \"game.write\"", &format!("{define}{}", r#"
+assert(inventory.set_rules(0x109, {
+    only = { { item = 0x4344, most = 1, text = "Full." }, { item = 0xFE7F8001 } },
+    text = "Rifles only.",
+    quest_text = "A quest needs that.",
+    max_weight = 12.5,
+    weight_text = "Too heavy.",
+}))
+assert(inventory.set_rules(0x109, { only = {} }))
+assert(inventory.set_rules(0x109, nil))
+local function refused(code, ref, rules)
+    local ok, err = inventory.set_rules(ref, rules)
+    assert(not ok and err.code == code, code .. " wanted, got " .. tostring(err and err.code))
+end
+refused("denied", 0x14, {})
+refused("denied", 0x106, {})
+refused("not-found", 0x5555, {})
+refused("invalid-arg", 0, {})
+refused("invalid-arg", 0x109, { text = "" })
+refused("invalid-arg", 0x109, { text = string.rep("a", 121) })
+refused("invalid-arg", 0x109, { text = "two\nlines" })
+refused("invalid-arg", 0x109, { max_weight = -1 })
+refused("invalid-arg", 0x109, { max_weight = 0 / 0 })
+refused("invalid-arg", 0x109, { only = { { item = 0 } } })
+refused("invalid-arg", 0x109, { only = { { most = 1 } } })
+refused("invalid-arg", 0x109, { only = { { item = 5 }, { item = 5 } } })
+local many = {}
+for i = 1, 65 do many[i] = { item = i } end
+refused("invalid-arg", 0x109, { only = many })
+many[65] = nil
+assert(inventory.set_rules(0x109, { only = many }))
+"#));
+    let rules = ContainerRules {
+        only: Some(vec![
+            ContainerItemRule { item: 0x4344, most: Some(1), text: Some("Full.".into()) },
+            ContainerItemRule { item: 0xFE7F_8001, most: None, text: None },
+        ]),
+        text: Some("Rifles only.".into()),
+        quest_text: Some("A quest needs that.".into()),
+        max_weight: Some(12.5),
+        weight_text: Some("Too heavy.".into()),
+    };
+    let sent = |rules: Option<ContainerRules>| format!("rules:{PLACED:08x}:{id:08x}:{rules:?}");
+    assert_eq!(trace[1..4], [sent(Some(rules)), sent(Some(ContainerRules { only: Some(Vec::new()), ..Default::default() })), sent(None)]);
+    assert_eq!(trace.len(), 5, "nothing refused was sent on");
+
+    let denied = format!("{define}{}", r#"
+local ok, err = inventory.set_rules(0x109, {})
+assert(not ok and err.code == "denied")
+"#);
+    assert_eq!(load("0.4", "\"content.define\"", &denied).len(), 1, "without game.write");
+    assert_eq!(load("0.2", "\"content.define\", \"game.write\"", &denied).len(), 1, "api 0.4 only");
 }
 
 #[test]

@@ -1292,6 +1292,35 @@ interface water {
     surface-at: func(point: vec3) -> result<option<f32>, error>;
 }
 
+// Gated by `game.write` (api = "0.4"), as `inventory.add`. `inventory` belongs to the 0.1
+// package, which stays as it is.
+interface container-rules {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// One item that may go in: at most `most` of it in the container, any number when none.
+    /// `text` is what the player reads when no more goes in; none uses that of the rules.
+    record item-rule { item: u32, most: option<u32>, text: option<string> }
+
+    record rules {
+        /// The only items that may go in, at most 64; none allows every item.
+        only: option<list<item-rule>>,
+        /// What the player reads for an item not in `only`. Every text: 120 characters.
+        text: option<string>,
+        /// Given: quest items stay with the player, who reads this.
+        quest-text: option<string>,
+        /// The weight the container holds in all.
+        max-weight: option<f32>,
+        weight-text: option<string>,
+    }
+
+    /// What the player may put into one of this mod's own containers (a reference made from
+    /// its `define-world-object`, kind container) through the container menu, on this
+    /// machine. What is refused never leaves the player. The newest rules count, also with
+    /// the menu open; none takes them away. Taking out is never refused, and what scripts and
+    /// mods put in is not looked at. Not saved: set them again after a load.
+    set-rules: func(container: u32, rules: option<rules>) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -1318,6 +1347,7 @@ world code-mod-host-v04 {
     import crosshair;
     import limp-bodies;
     import water;
+    import container-rules;
 }
 
 world code-mod-v04 {
@@ -1346,6 +1376,7 @@ world code-mod-v04 {
     import crosshair;
     import limp-bodies;
     import water;
+    import container-rules;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

@@ -482,6 +482,7 @@ pub fn menu_event(cmd: Command, before: &MenuBefore, after: &MenuModel, a: &Appl
         // Ok on "How many?": what asked is done now (a drop sounds when it lands).
         Command::AmountOk if !matches!(after.mode, Mode::Inventory) => act(after, before, a),
         Command::TakeAll if matches!(after.mode, Mode::Container(_)) => Some(if a.changed { UiEvent::TakeAll } else { UiEvent::Refused }),
+        Command::StoreAll if a.refused && !a.changed => Some(UiEvent::Refused),
         Command::Accept if matches!(after.mode, Mode::Barter(_)) => Some(if a.changed { UiEvent::Traded { caps: before.paid.unwrap_or(0) } } else { UiEvent::Refused }),
         _ => None,
     }
@@ -489,7 +490,8 @@ pub fn menu_event(cmd: Command, before: &MenuBefore, after: &MenuModel, a: &Appl
 
 fn act(after: &MenuModel, before: &MenuBefore, a: &Applied) -> Option<UiEvent> {
     match after.mode {
-        Mode::Container(_) => None,
+        // What moved sounds as the item it is; a refusal is the menu's own.
+        Mode::Container(_) => (a.refused && !a.changed).then_some(UiEvent::Refused),
         Mode::Barter(_) => a.changed.then_some(UiEvent::Picked),
         Mode::Inventory => {
             if let Some(item) = a.used {
@@ -791,6 +793,20 @@ impl Plugin for UiSoundsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_container_that_refuses_an_item_sounds_like_a_refusal() {
+        let m = MenuModel::empty(Mode::Container(fnv_sim::FormId(0x300)), "Synthetic box".into());
+        let before = MenuBefore::of(&m);
+        let refused = Applied { refused: true, ..Default::default() };
+        for cmd in [Command::One, Command::Stack, Command::AmountOk, Command::StoreAll] {
+            assert_eq!(menu_event(cmd, &before, &m, &refused), Some(UiEvent::Refused), "{cmd:?}");
+            // What moved is heard as the item, refused or not.
+            for refused in [false, true] {
+                assert_eq!(menu_event(cmd, &before, &m, &Applied { refused, changed: true, ..Default::default() }), None, "{cmd:?}");
+            }
+        }
+    }
 
     #[test]
     fn inventory_access_waits_for_pose_restoration_and_cancels_silently() {

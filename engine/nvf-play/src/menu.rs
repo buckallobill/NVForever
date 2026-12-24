@@ -1464,7 +1464,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (combat, coop): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>),
+    (combat, coop, codemods): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>),
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1533,6 +1533,8 @@ fn apply_input(
                     crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value(&mut rt.game, c, fnv_game::actor_values::CARRY_WEIGHT).unwrap_or(0.0)) as f32
                 });
                 m.teammate_capacity = cap;
+                // What a code mod lets into its own container, the newest rules each time.
+                m.container_rules = codemods.as_deref().and_then(|mods| mods.container_rules(c.0));
                 if matches!(cmd, Command::One | Command::Select(..)) {
                     let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
                     m.companion_carry = cap.filter(|_| tweak);
@@ -1781,6 +1783,9 @@ pub(crate) fn note(m: &MenuModel) -> Option<String> {
     // A co-op trade: the line its module keeps (where the selected item's trade stands).
     if m.coop {
         return m.status.clone();
+    }
+    if m.refusal.is_some() {
+        return m.refusal.clone();
     }
     let refused = m.status.as_deref().filter(|s| s.ends_with("enough caps.") || s.starts_with("Cannot"));
     if let Some(s) = refused {

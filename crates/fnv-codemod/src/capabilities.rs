@@ -114,7 +114,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script", "objects"],
+        &["refs", "actors", "inventory", "quests", "globals", "script", "objects", "container-rules"],
     ),
     v01(
         "events",
@@ -409,6 +409,7 @@ const V04_GATED: &[&str] = &[
     "crosshair",
     "limp-bodies",
     "water",
+    "container-rules",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -556,6 +557,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "events-v031" => Some("events"),
         "audio-3d-ext" => Some("audio.play"),
         "spatial-query-ext" | "water" => Some("game.read"),
+        "container-rules" => Some("game.write"),
         "world-sim-ext" => Some("world.sim"),
         "audio-live" => Some("audio.control"),
         "pose-control" => Some("anim.pose"),
@@ -615,6 +617,9 @@ mod tests {
         assert!(import_rule(ApiVersion::V031, (0, 4, 0), "water").is_err());
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "water").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("water", None), Some("game.read"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "container-rules").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "container-rules").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("container-rules", None), Some("game.write"));
     }
 
     #[test]

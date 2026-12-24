@@ -51,6 +51,8 @@ pub const MAX_DIALOGUE_CHOICES: usize = 16;
 pub const MAX_PROMPT_TEXT_BYTES: usize = 128;
 pub const MAX_PROMPT_VERB_BYTES: usize = 64;
 pub const MAX_PATROL_WAYPOINTS: usize = 64;
+pub const MAX_CONTAINER_RULE_ITEMS: usize = 64;
+pub const MAX_CONTAINER_RULE_TEXT_CHARS: usize = 120;
 pub const MAX_NPC_FACTIONS: usize = 16;
 pub const MAX_NPC_ITEMS: usize = 64;
 pub const MAX_FACTION_RELATIONS: usize = 32;
@@ -278,6 +280,28 @@ pub struct WorldObjectDef {
     pub model: Option<String>,
     pub light_radius: Option<f32>,
     pub light_color: Option<u32>,
+}
+
+/// One item of [`ContainerRules::only`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerItemRule {
+    pub item: u32,
+    /// How many of it the container may hold in all; any number when `None`.
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+/// What the player may put into a mod's own container (`container-rules.set-rules`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContainerRules {
+    /// The only items that may go in; every item when `None`.
+    pub only: Option<Vec<ContainerItemRule>>,
+    /// Said of an item not in `only`, or in it without a text of its own.
+    pub text: Option<String>,
+    /// Quest items stay with the player when given.
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -708,6 +732,31 @@ pub fn validate_spawn_ref_spec(spec: &SpawnRefSpec) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_container_rules(rules: &ContainerRules) -> Result<(), String> {
+    let only = rules.only.as_deref().unwrap_or_default();
+    if only.len() > MAX_CONTAINER_RULE_ITEMS {
+        return Err(format!("container rules name more than {MAX_CONTAINER_RULE_ITEMS} items"));
+    }
+    for (i, row) in only.iter().enumerate() {
+        if row.item == 0 {
+            return Err("container rules item FormID must be non-zero".to_string());
+        }
+        if only[..i].iter().any(|r| r.item == row.item) {
+            return Err(format!("container rules name {:#010x} twice", row.item));
+        }
+    }
+    let texts = [&rules.text, &rules.quest_text, &rules.weight_text];
+    for text in texts.into_iter().chain(only.iter().map(|r| &r.text)).flatten() {
+        if text.trim().is_empty() || text.chars().count() > MAX_CONTAINER_RULE_TEXT_CHARS || text.chars().any(char::is_control) {
+            return Err(format!("a container rules text is one line of 1 to {MAX_CONTAINER_RULE_TEXT_CHARS} characters"));
+        }
+    }
+    if rules.max_weight.is_some_and(|w| !w.is_finite() || w < 0.0) {
+        return Err("container rules max-weight must be 0 or more".to_string());
+    }
+    Ok(())
+}
+
 pub fn validate_form_layer_patch(patch: &FormLayerPatch) -> Result<(), String> {
     if let Some(ref name) = patch.name {
         validate_display_name(name, "name")?;
@@ -1038,6 +1087,14 @@ pub enum Phase2cCommand {
         actor: u32,
         weapon: u32,
         shown: bool,
+    },
+    /// `container-rules.set-rules`: what goes into the reference `container`, made from the
+    /// owner's runtime form `base`.
+    SetContainerRules {
+        owner: OwnerScope,
+        container: u32,
+        base: u32,
+        rules: Option<ContainerRules>,
     },
 }
 

@@ -67,7 +67,9 @@ use fnv_sim::forms::{BaseData, FormStore, Item, ItemKind};
 use fnv_sim::refs::PlacedRef;
 use fnv_sim::world::{Encumbrance, SimError};
 use fnv_sim::{FormId, Pick, RefTable, World};
+use fnv_codemod::phase2c::ContainerRules;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 mod search;
 pub use search::{SearchError, MAX_SEARCH_CHARS};
@@ -367,6 +369,14 @@ impl Row {
 /// The units [`Row::units`] names, for the simulation.
 fn units_pick(&(_, at, mods): &Units) -> Pick {
     Pick::row(at.map(f32::from_bits), mods)
+}
+
+/// How many of `want` units weighing `unit` each fit under `cap` beside `carried`. A load
+/// exactly at the cap still fits [hypothesis]; the small slack keeps a sum such as 0.1 × 10
+/// from falling a unit short.
+fn weight_fits(cap: f32, carried: f64, unit: f32, want: i32) -> i32 {
+    let room = f64::from(cap) - carried + 1e-4;
+    ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
 }
 
 /// The most of `count` units weighing `weight` each that fit in `room` (at least one, so
@@ -998,6 +1008,11 @@ pub struct MenuModel {
     /// every command that moves items, whatever the tweaks): what the player gives it stops
     /// at that weight, with its name and the load order's `sTeammateOverencumbered` (#7067).
     pub teammate_capacity: Option<f32>,
+    /// What a code mod lets the player put into this container of its own (set by
+    /// `crate::menu` before every command that moves items).
+    pub container_rules: Option<Arc<ContainerRules>>,
+    /// The mod's line for what `container_rules` just refused, drawn until the next command.
+    pub refusal: Option<String>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
     /// closing a container menu on a living actor then has him review his equipment
     /// (`fnv_game::functions::review_after_trade`, #6092).
@@ -1136,6 +1151,8 @@ pub struct Applied {
     /// World references the player bought from the merchant ([`buy_owned_loose`]): gone
     /// from the world as [`Applied::picked`], but paid for, never theft (#5913).
     pub bought: Vec<FormId>,
+    /// The container's rules kept something with the player ([`MenuModel::container_rules`]).
+    pub refused: bool,
 }
 
 /// Take a corpse's dropped weapon from its loot menu: the player picks the reference up,
@@ -1522,6 +1539,8 @@ impl MenuModel {
             sort: SortBy::Name,
             companion_carry: None,
             teammate_capacity: None,
+            container_rules: None,
+            refusal: None,
             moved_items: false,
             take_all_stays: false,
             take_all_confirm: None,
@@ -2297,6 +2316,10 @@ impl MenuModel {
     /// panics.
     pub fn apply(&mut self, world: &mut World<'_>, cmd: Command) -> Applied {
         let mut out = Applied::default();
+        // The pointer passing over the rows leaves the line up.
+        if !matches!(cmd, Command::Hover(..)) {
+            self.refusal = None;
+        }
         if self.quantity.is_some() {
             return self.apply_quantity(world, cmd);
         }
@@ -2509,10 +2532,46 @@ impl MenuModel {
             return want;
         }
         let Ok(carried) = world.carried_weight(c) else { return want };
-        // A load exactly at the Carry Weight still fits [hypothesis]; the small slack keeps
-        // a sum such as 0.1 × 10 from falling a unit short.
-        let room = f64::from(cap) - carried + 1e-4;
-        ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
+        weight_fits(cap, carried, unit, want)
+    }
+
+    /// How many of `want` units of `r` the container's rules let in, with the line for the
+    /// rest.
+    fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
+        let Some(rules) = self.container_rules.as_deref() else { return (want, None) };
+        let line = |own: &Option<String>, other: &Option<String>| {
+            // [design: our own words, for a mod that gives none]
+            Some(own.as_ref().or(other.as_ref()).cloned().unwrap_or_else(|| "That does not go in here.".into()))
+        };
+        if rules.quest_text.is_some() && world.is_quest_item(r.item) {
+            return (0, line(&rules.quest_text, &None));
+        }
+        let (mut fits, mut why) = (want, None);
+        if let Some(only) = &rules.only {
+            let Some(row) = only.iter().find(|o| o.item == r.item.0) else { return (0, line(&rules.text, &None)) };
+            if let Some(most) = row.most {
+                let has = world.inspect_inventory(c).map_or(0, |i| i.count(r.item));
+                let room = (i64::from(most) - i64::from(has)).max(0);
+                if room < i64::from(fits) {
+                    (fits, why) = (room as i32, line(&row.text, &rules.text));
+                }
+            }
+        }
+        let unit = Self::unit_weight_for(world, c, r);
+        if let (Some(cap), true) = (rules.max_weight, unit > 0.0) {
+            let room = weight_fits(cap, world.inspect_carried_weight(c).unwrap_or(0.0), unit, fits);
+            if room < fits {
+                (fits, why) = (room, line(&rules.weight_text, &None));
+            }
+        }
+        (fits, why)
+    }
+
+    /// The rules' `line` is what the menu says now.
+    fn refuse(&mut self, line: String, out: &mut Applied) -> String {
+        out.refused = true;
+        self.refusal = Some(line.clone());
+        line
     }
 
     /// The line shown when a teammate cannot take what it is given: its name and the load
@@ -2542,6 +2601,16 @@ impl MenuModel {
             && matches!((self.mode, self.focus, cmd), (Mode::Container(_), Side::Container, Command::One))
             && Self::row_is_weightless(world, r)
             && r.count > 1;
+        // What the container's rules let in; with room for one or none there is nothing to
+        // ask.
+        let ruled = match (self.mode, self.focus) {
+            (Mode::Container(c), Side::Player) if self.container_rules.is_some() => self.rules_fit(world, c, r, r.count).0,
+            _ => r.count,
+        };
+        if ruled < r.count && ruled <= 1 {
+            return None;
+        }
+        let max = max.min(ruled);
         let threshold_met = r.count > ASK_QUANTITY_ABOVE || weightless_container_pickup;
         (asks && self.amount.is_none() && threshold_met && r.folder.is_none() && !r.live && r.kind != Some(ItemKind::CaravanCard)).then_some(Quantity {
             cmd,
@@ -2649,9 +2718,13 @@ impl MenuModel {
                 // order; what is left stays with the player and the line is said once
                 // [hypothesis] (#7067).
                 let mut left = false;
+                // What the container's rules keep out stays too, with the first line of them.
+                let mut refused = None;
                 for r in &rows {
-                    let fits = self.teammate_fits(world, c, r, r.count);
-                    left |= fits < r.count;
+                    let (ruled, line) = self.rules_fit(world, c, r, r.count);
+                    refused = refused.or(line);
+                    let fits = self.teammate_fits(world, c, r, ruled);
+                    left |= fits < ruled;
                     if fits > 0 {
                         n += world.transfer_at(PLAYER, c, r.item, fits, r.pick())? as i64;
                     }
@@ -2659,6 +2732,8 @@ impl MenuModel {
                 out.changed = n > 0;
                 Ok(if left {
                     self.teammate_full_line(world)
+                } else if let Some(line) = refused {
+                    self.refuse(line, out)
                 } else if n == 0 {
                     "Nothing to store".into()
                 } else {
@@ -2694,8 +2769,18 @@ impl MenuModel {
                 // One and OneSingle (the prompt's amount too) are refused whole when they do
                 // not fit, the whole stack gives what fits [hypothesis].
                 let mut left = false;
+                // The container's rules do the same.
+                let mut refused = None;
                 let want = match self.focus {
                     Side::Player => {
+                        let (ruled, line) = self.rules_fit(world, c, &r, want);
+                        if let Some(line) = line {
+                            if cmd != Command::Stack || ruled == 0 {
+                                return Ok(self.refuse(line, out));
+                            }
+                            refused = Some(line);
+                        }
+                        let want = ruled;
                         let fits = self.teammate_fits(world, c, &r, want);
                         if fits < want && (cmd != Command::Stack || fits == 0) {
                             return Ok(self.teammate_full_line(world));
@@ -2726,6 +2811,9 @@ impl MenuModel {
                 }
                 if left {
                     return Ok(self.teammate_full_line(world));
+                }
+                if let Some(line) = refused {
+                    return Ok(self.refuse(line, out));
                 }
                 let verb = if self.focus == Side::Container { "Took" } else { "Stored" };
                 Ok(format!("{verb} {} x{n}", name(&r)))

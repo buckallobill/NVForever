@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2c::{
-    ActivatorTarget, AiOrderSpec, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
+    ActivatorTarget, AiOrderSpec, ContainerRules, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
     EncounterSpawnerSpec, EquipmentChange, FormLayerPatch, Phase2cAction, Phase2cCommand, Phase2cHost,
     RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, SpawnTarget, CODEMOD_RUNTIME_FORM_BASE,
     CODEMOD_RUNTIME_FORM_END,
@@ -66,6 +66,7 @@ pub struct ResolvedLook {
 
 /// Most (actor, weapon) pairs `set-held-shown` hides at a time [design].
 const MAX_HELD_HIDDEN: usize = 1024;
+const MAX_CONTAINER_RULES: usize = 1024;
 
 /// Active custom `[E]` activator prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +301,9 @@ struct Phase2cState {
     resolved_looks: BTreeMap<u32, ResolvedLook>,
     /// (actor, weapon) whose held model a mod hides (`item-looks.set-held-shown`).
     held_hidden: BTreeSet<(u32, u32)>,
+    /// What the player may put into a mod's container (`container-rules.set-rules`): its base
+    /// form and the rules, by reference.
+    container_rules: BTreeMap<u32, (u32, Arc<ContainerRules>)>,
     /// Visual generation counter so `codemod_content.rs` knows when visuals/swaps changed.
     visual_epoch: u64,
 }
@@ -351,6 +355,7 @@ impl Phase2cState {
             self.pending_ai_clear.push(id);
         }
         self.pending_ai_set.retain(|(actor, _, _)| *actor != id);
+        self.container_rules.remove(&id);
         self.pending_despawn_refs.push(id);
     }
 
@@ -400,6 +405,7 @@ impl Phase2cState {
         self.item_icons.remove(&form_id);
         self.resolved_looks.remove(&form_id);
         self.held_hidden.retain(|&(_, weapon)| weapon != form_id);
+        self.container_rules.retain(|_, (base, _)| *base != form_id);
         self.looks_epoch = self.looks_epoch.wrapping_add(1);
     }
 
@@ -632,6 +638,7 @@ impl Phase2cBridge {
         st.pending_voice.clear();
         st.active_voices.clear();
         st.held_hidden.clear();
+        st.container_rules.clear();
         st.visual_epoch = st.visual_epoch.wrapping_add(1);
     }
 
@@ -765,6 +772,11 @@ impl Phase2cBridge {
     /// The (actor, weapon) pairs whose held model a mod hides.
     pub fn held_hidden(&self) -> BTreeSet<(u32, u32)> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).held_hidden.clone()
+    }
+
+    /// What the player may put into the container reference `container`, when a mod says.
+    pub fn container_rules(&self, container: u32) -> Option<Arc<ContainerRules>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).container_rules.get(&container).map(|(_, rules)| Arc::clone(rules))
     }
 
     /// `actor` no longer holds `weapon`: held again later, it is shown.
@@ -1229,6 +1241,19 @@ impl Phase2cHost for Phase2cBridge {
                             st.held_hidden.remove(&(actor, *weapon));
                         } else if st.owns_form(owner, *weapon) && st.held_hidden.len() < MAX_HELD_HIDDEN {
                             st.held_hidden.insert((actor, *weapon));
+                        }
+                    }
+                    Phase2cCommand::SetContainerRules { owner, container, base, rules } => {
+                        if st.owns_form(owner, *base) {
+                            match rules {
+                                None => {
+                                    st.container_rules.remove(container);
+                                }
+                                Some(rules) if st.container_rules.contains_key(container) || st.container_rules.len() < MAX_CONTAINER_RULES => {
+                                    st.container_rules.insert(*container, (*base, Arc::new(rules.clone())));
+                                }
+                                Some(_) => warn!("code mod {}: container {container:08X} gets no rules, {MAX_CONTAINER_RULES} have some", owner.mod_id),
+                            }
                         }
                     }
                     Phase2cCommand::SpawnWorldRef {
@@ -3201,6 +3226,37 @@ mod tests {
         bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
         assert!(bridge.held_hidden().is_empty(), "undone with the mod");
         assert!(bridge.defined_looks(Some(epoch)).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn container_rules_belong_to_the_mod_that_defined_the_container() {
+        use fnv_codemod::phase2c::{WorldObjectDef, WorldObjectKind};
+        const PLACED: u32 = 0xFF00_0123;
+        let bridge = Phase2cBridge::default();
+        let (owner, other) = (test_owner("racks", 1), test_owner("other", 1));
+        let rack = bridge.allocate_runtime_form("racks", "rack", RuntimeFormKind::WorldContainer).unwrap();
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            owner: owner.clone(),
+            token: HandleToken::new(u64::from(rack)).unwrap(),
+            form_id: rack,
+            spec: RuntimeFormSpec::WorldObject(WorldObjectDef {
+                key: "rack".into(), clone_from: None, kind: WorldObjectKind::Container, name: "Rack".into(), model: None, light_radius: None, light_color: None,
+            }),
+        })]);
+        let set = |owner: &OwnerScope, text: Option<&str>| {
+            let rules = text.map(|text| ContainerRules { only: Some(Vec::new()), text: Some(text.into()), ..Default::default() });
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules { owner: owner.clone(), container: PLACED, base: rack, rules })]);
+            bridge.container_rules(PLACED).and_then(|r| r.text.clone())
+        };
+        assert_eq!(set(&other, Some("no")), None, "another mod's container");
+        assert_eq!(set(&owner, Some("Rifles only.")).as_deref(), Some("Rifles only."));
+        assert_eq!(set(&owner, Some("Full.")).as_deref(), Some("Full."), "the newest rules");
+        assert_eq!(set(&other, None).as_deref(), Some("Full."));
+        assert_eq!(set(&owner, None), None);
+        set(&owner, Some("Full."));
+        assert!(bridge.container_rules(PLACED + 1).is_none(), "another box made from the same form");
+        bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::OwnerRetired { owner: owner.clone(), reason: RetireReason::Unload, targets: Vec::new(), released: Vec::new() })]);
+        assert!(bridge.container_rules(PLACED).is_none(), "gone with the mod");
     }
 
     #[test]

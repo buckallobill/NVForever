@@ -29,6 +29,31 @@ fn inventory_peer(value: Value) -> Result<u32> {
     }
 }
 
+fn container_rules(t: &Table) -> Result<nvforever_codemod::v04::container_rules::Rules> {
+    use crate::api_v02::{opt_f32, opt_str, opt_u32};
+    use nvforever_codemod::v04::container_rules::{ItemRule, Rules};
+    let only = match t.get::<Option<Table>>("only")? {
+        None => None,
+        Some(rows) => {
+            // One more than allowed is enough for the engine to say so.
+            let mut only = Vec::new();
+            for row in rows.sequence_values::<Table>().take(65) {
+                let row = row?;
+                let item = opt_u32(&row, "item")?.ok_or_else(|| Error::runtime("missing integer item"))?;
+                only.push(ItemRule { item, most: opt_u32(&row, "most")?, text: opt_str(&row, "text")? });
+            }
+            Some(only)
+        }
+    };
+    Ok(Rules {
+        only,
+        text: opt_str(t, "text")?,
+        quest_text: opt_str(t, "quest_text")?,
+        max_weight: opt_f32(t, "max_weight")?,
+        weight_text: opt_str(t, "weight_text")?,
+    })
+}
+
 fn inventory_rows(rows: Option<Table>) -> Result<Vec<inventory::Stack>> {
     let Some(rows) = rows else { return Ok(Vec::new()) };
     let len = rows.raw_len();
@@ -491,6 +516,18 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
     inv_tbl.set("transaction_status", lua.create_function(|lua, ticket: Value| {
         let ticket = inventory_number(ticket)?;
         transaction_result(lua, inventory::transaction_status(ticket).map(|done| (!done).then_some(ticket)))
+    })?)?;
+    inv_tbl.set("set_rules", lua.create_function(|lua, (container, rules): (Value, Option<Table>)| {
+        let parse = || -> Result<_> {
+            Ok((inventory_number(container)?, rules.as_ref().map(container_rules).transpose()?))
+        };
+        let result = parse()
+            .map_err(|e| types::Error { code: types::ErrorCode::InvalidArg, message: e.to_string() })
+            .and_then(|(container, rules)| nvforever_codemod::v04::container_rules::set_rules(container, rules.as_ref()));
+        match result {
+            Ok(()) => crate::api_v02::multi_ok_unit(),
+            Err(e) => crate::api_v02::multi_err(lua, e),
+        }
     })?)?;
     env.set("inventory", inv_tbl)?;
 

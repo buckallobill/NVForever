@@ -179,7 +179,15 @@ declare actors: {
 }
 
 export type TransactionError = HostError | { code: "pending", message: string, ticket: number }
+export type ContainerRules = {
+    only: { { item: FormId, most: number?, text: string? } }?,
+    text: string?,
+    quest_text: string?,
+    max_weight: number?,
+    weight_text: string?,
+}
 declare inventory: {
+    set_rules: (container: FormId, rules: ContainerRules?) -> (boolean?, HostError?),
     count_for: (peer: number | "host", item: FormId) -> (number?, HostError?),
     transact: (request: { peer: number | "host", take: { InventoryStack | {number} }?, give: { InventoryStack | {number} }? }) -> (boolean?, TransactionError?),
     transaction_status: (ticket: number) -> (boolean?, TransactionError?),

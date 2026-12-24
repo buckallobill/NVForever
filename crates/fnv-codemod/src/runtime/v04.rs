@@ -24,6 +24,7 @@ mod wit_v04 {
     wasmtime::component::bindgen!({
         path: "../../schemas/codemod/wit-v04",
         world: "code-mod-host-v04",
+        imports: { "nvforever:api/container-rules": async },
         exports: { default: async },
         with: {
             "nvforever:api/types@0.1.0": crate::runtime::nvforever::api::types,
@@ -93,7 +94,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
-    item_looks, surface, crosshair, limp_bodies, water,
+    item_looks, surface, crosshair, limp_bodies, water, container_rules,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1395,6 +1396,41 @@ impl item_looks::Host for Data {
         let weapon = self.own_runtime_form(weapon, "weapon")?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetHeldShown { owner: owner.clone(), actor, weapon, shown });
+        Ok(())
+    }
+}
+
+impl container_rules::Host for Data {
+    async fn set_rules(&mut self, container: u32, rules: Option<container_rules::Rules>) -> Result<(), types::Error> {
+        self.v04_claim_stage("container-rules", "game.write")?;
+        crate::phase2b::validate_ref_id(container, "container").map_err(invalid_arg)?;
+        let rules = rules.map(|r| crate::phase2c::ContainerRules {
+            only: r.only.map(|rows| {
+                rows.into_iter().map(|row| crate::phase2c::ContainerItemRule { item: row.item, most: row.most, text: row.text }).collect()
+            }),
+            text: r.text,
+            quest_text: r.quest_text,
+            max_weight: r.max_weight,
+            weight_text: r.weight_text,
+        });
+        if let Some(rules) = &rules {
+            crate::phase2c::validate_container_rules(rules).map_err(invalid_arg)?;
+        }
+        let target = self.scope.state().spawn_target(&self.scope.owner, container);
+        let crate::phase2c::SpawnTarget::Live(container) = target else {
+            return Err(gameplay::error(ErrorCode::NotLoaded, "the container is not in the world yet"));
+        };
+        let base = self
+            .game("game.write", move |game| {
+                let id = fnv_sim::FormId(container);
+                let world = &game.world;
+                Ok(world.peek(id).map(|r| r.base).or_else(|| world.placed.get(id).map(|r| r.base)).map(|base| base.0))
+            })
+            .await?
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, format!("no reference {container:#010x}")))?;
+        let base = self.own_runtime_form(base, "container base")?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::SetContainerRules { owner: owner.clone(), container, base, rules });
         Ok(())
     }
 }
