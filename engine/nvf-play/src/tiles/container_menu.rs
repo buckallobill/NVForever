@@ -46,6 +46,7 @@ use super::menus::{SizesWritten, Tiled};
 use crate::menu::look;
 use crate::menu::model::{MenuModel, Mode, Side};
 use crate::pipboy::items::Info;
+use fnv_ui::expr::{Arg, Op, OpKind};
 use fnv_ui::{Ui, Value};
 
 pub use super::item_menu::{MenuTiles as ContainerTiles, MenuTile as ContainerTile, TileWheelTitle,
@@ -199,22 +200,29 @@ pub fn write(ui: &mut Ui, s: &Snapshot, st: &mut ContainerTiles) {
     set(ui, BACKGROUND, "alpha", Value::Num(BACKGROUND_ALPHA));
 }
 
-/// Raise the line under the menu into the window for a refusal, and put it back after.
+/// Raise the line under the menu into the window for a refusal, and put it back after. The file
+/// works its `y` out from the line's height [documented: container_menu.xml `CM_Subtitle`], so a
+/// plain number there lasts only until the words change it: the rise goes on the end of the file's
+/// own sum.
 fn place_note(ui: &mut Ui, refusal: bool, st: &mut ContainerTiles) {
     let (Some(menu), Some(tile)) = (ui.menu(CONTAINER_MENU), ui.find_tile(SUBTITLE)) else { return };
-    let moved = st.note_moved.filter(|(of, _)| *of == menu);
-    match (refusal, moved) {
-        (true, None) => {
-            let y = ui.tile(tile).get("y").map_or(0.0, Value::num);
-            ui.set_trait(tile, "y", Value::Num(y - REFUSAL_RISE));
-            st.note_moved = Some((menu, y));
-        }
-        (false, Some((_, y))) => {
-            ui.set_trait(tile, "y", Value::Num(y));
-            st.note_moved = None;
-        }
-        _ => {}
+    if refusal == (st.note_moved == Some(menu)) {
+        return;
     }
+    let rise = Op { kind: OpKind::Sub, arg: Arg::Const(Value::Num(REFUSAL_RISE)) };
+    let of = ui.tile(tile);
+    let y = of.trait_index("y").map(|i| &of.traits[i]);
+    let mut ops = y.and_then(|y| y.expr.clone()).unwrap_or_else(|| {
+        let plain = y.map_or(Value::Num(0.0), |y| y.value.clone());
+        vec![Op { kind: OpKind::Copy, arg: Arg::Const(plain) }]
+    });
+    if refusal {
+        ops.push(rise);
+    } else if ops.last() == Some(&rise) {
+        ops.pop();
+    }
+    ui.set_trait_expr(tile, "y", ops);
+    st.note_moved = refusal.then_some(menu);
 }
 
 /// [design] Use the shared measuring, row placement and scrolling path.
@@ -398,26 +406,33 @@ mod tests {
     }
 
     /// A refusal stands in the window; any other line, and the same menu after it, where the
-    /// file has it.
+    /// file has it. The file's sum for `y` reads the line's height, which its words change.
     #[test]
     fn a_refusal_stands_in_the_window() {
-        let mut ui = menu_changed(|xml| xml.replace(r#"<rect name="CM_Subtitle"/>"#, r#"<rect name="CM_Subtitle"><y>800</y></rect>"#));
+        let line = r#"<rect name="CM_Subtitle"><string> </string>
+            <height><copy src="child(button_text)" trait="height"/><add>20</add></height>
+            <y><copy src="me()" trait="height"/><div>2</div><add>800</add></y>
+            <text name="button_text"><string><copy src="parent()" trait="string"/></string></text></rect>"#;
+        let mut ui = menu_changed(|xml| xml.replace(r#"<rect name="CM_Subtitle"/>"#, line));
         let mut st = ContainerTiles::default();
-        let y = format!("{SUBTITLE}/y");
         let mut s = snapshot(&[(1, "9mm Pistol")], &[], Side::Player, 0);
-        s.note = Some("It comes back empty.".into());
-        frame(&mut ui, &s, &mut st);
-        assert_eq!(at(&ui, &y), 800.0);
-        (s.note, s.refusal) = (Some("Not in here.".into()), true);
-        frame(&mut ui, &s, &mut st);
-        assert_eq!(at(&ui, &y), 800.0 - REFUSAL_RISE);
+        // The line's place without what its height adds, a few frames on.
+        let mut place = |note: Option<&str>, refusal: bool| {
+            (s.note, s.refusal) = (note.map(str::to_owned), refusal);
+            for _ in 0..3 {
+                frame(&mut ui, &s, &mut st);
+                ui.update();
+            }
+            let height = at(&ui, &format!("{SUBTITLE}/height"));
+            assert_eq!(height, 20.0 + 30.0 * note.map_or(1, |n| n.split('|').count()) as f64);
+            at(&ui, &format!("{SUBTITLE}/y")) - height / 2.0
+        };
+        assert_eq!(place(Some("It comes back empty."), false), 800.0);
+        assert_eq!(place(Some("Not|in here."), true), 800.0 - REFUSAL_RISE);
         // Refused again with another line: no higher.
-        s.note = Some("One is enough.".into());
-        frame(&mut ui, &s, &mut st);
-        assert_eq!(at(&ui, &y), 800.0 - REFUSAL_RISE);
-        (s.note, s.refusal) = (None, false);
-        frame(&mut ui, &s, &mut st);
-        assert_eq!(at(&ui, &y), 800.0);
+        assert_eq!(place(Some("One is enough."), true), 800.0 - REFUSAL_RISE);
+        assert_eq!(place(None, false), 800.0);
+        assert_eq!(place(Some("Not in here."), true), 800.0 - REFUSAL_RISE);
     }
 
     #[test]

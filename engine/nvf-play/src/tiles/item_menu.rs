@@ -147,8 +147,8 @@ pub struct MenuTiles {
     views: [ListView<RowKey>; 2],
     shown: Option<Snapshot>,
     written_in: Option<TileId>,
-    /// The menu whose line under it stands in the window for a refusal, and its own `y`.
-    pub(super) note_moved: Option<(TileId, f64)>,
+    /// The menu whose line under it stands in the window for a refusal.
+    pub(super) note_moved: Option<TileId>,
     pub sizes: SizesWritten,
     text_scale:f32,
     /// A press on a marker, held.
