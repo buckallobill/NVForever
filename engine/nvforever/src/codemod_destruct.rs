@@ -55,6 +55,8 @@ pub struct CodemodDestructAssets {
     shard_material: Option<Handle<StandardMaterial>>,
     /// Active stage replacement root entities keyed by destructible handle token.
     replacements: BTreeMap<u64, Entity>,
+    /// Stage swaps of props whose model is still being read.
+    waiting_swaps: Vec<nvf_play::codemod_p4b::PendingMeshSwap>,
     /// Original `WorldRef` / `PropHandle` visual entities hidden during stage replacement,
     /// keyed by destructible handle token so they are restored on release or owner retirement.
     hidden_originals: BTreeMap<u64, Vec<Entity>>,
@@ -210,7 +212,9 @@ impl Plugin for CodemodDestructPlugin {
                 spawn_and_sync_destructibles,
                 step_debris_chunks,
             )
-                .chain(),
+                .chain()
+                // A swap asked for as its prop is spawned finds the prop.
+                .after(crate::codemod_vfx::drive_vfx),
         );
     }
 }
@@ -333,6 +337,7 @@ fn retire_owner_destructibles(
     // 1. Individual handle releases: clean up ONLY the specific released handle(s).
     for (_owner_id, _owner_gen, tok) in bridge.drain_released_destruct_handles() {
         let raw = tok.get();
+        state.waiting_swaps.retain(|s| s.handle != tok);
         if let Some(repl_entity) = state.replacements.remove(&raw) {
             if despawned_repls.insert(repl_entity) {
                 commands.entity(repl_entity).despawn();
@@ -376,6 +381,7 @@ fn retire_owner_destructibles(
     // entity despawns are deferred until command flush.
     let retired = bridge.drain_retired_owners();
     for (owner_id, owner_gen) in &retired {
+        state.waiting_swaps.retain(|s| !(s.owner_mod_id == *owner_id && s.owner_generation == *owner_gen));
         for (entity, chunk) in &debris_q {
             if chunk.owner_mod_id == *owner_id
                 && chunk.owner_generation == *owner_gen
@@ -532,6 +538,7 @@ fn spawn_and_sync_destructibles(
             let (verts, indices) = static_prop_box_trimesh(center, half);
             let collider_id = state.alloc_prop_collider_id();
             if phys_mut.world.add_static_trimesh(collider_id, &verts, &indices) {
+                phys_mut.world.track_npc_obstacle_ref(collider_id);
                 state.register_target_collider_id(target, collider_id);
                 state.allocated_prop_colliders.push(AllocatedPropCollider {
                     owner_mod_id,
@@ -545,7 +552,15 @@ fn spawn_and_sync_destructibles(
 
     // 1. Real stage replacement mesh decoding & placement at the target's full Transform,
     //    hiding the original target entity so intact and fractured meshes never overlap.
-    for swap in bridge.drain_mesh_swaps() {
+    let swaps = std::mem::take(&mut state.waiting_swaps).into_iter().chain(bridge.drain_mesh_swaps());
+    for swap in swaps {
+        if let (DestructTarget::PropHandle(prop), Some(vfx)) = (swap.target, vfx.as_deref()) {
+            // Not there yet, or spawned this frame: the swap stays.
+            if vfx.mesh_waits(prop) || vfx.mesh_root_by_token(prop).is_some_and(|e| prop_visuals.get_mut(e).is_err()) {
+                state.waiting_swaps.push(swap);
+                continue;
+            }
+        }
         let handle_raw = swap.handle.get();
         let Some((transform, hidden)) = resolve_and_hide_target_visuals(
             swap.target,

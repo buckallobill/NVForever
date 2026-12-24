@@ -377,6 +377,15 @@ impl<C> IdleSlot<C> {
 pub struct ActorIdle(pub IdleSlot<Arc<BoundClip>>);
 
 impl ActorIdle {
+    /// Show the last pose of `clip`, which something else played to its end, fading out over
+    /// what the actor does next, as an idle that ends does. An idle still playing stays.
+    pub fn fade_from(&mut self, clip: Arc<BoundClip>) {
+        if self.0.playing().is_none() {
+            let keys = IdleKeys::read(clip.clip.start, clip.clip.stop, &clip.clip.text_keys);
+            self.0.start_clip(IdleSource::Script, clip, IdlePlay::played_out(keys));
+        }
+    }
+
     /// Whether a stimpak's upper-body idle shows (`npc_stimpaks.rs`): it is laid over the
     /// fight's aim and attacks too.
     pub fn over_pose(&self) -> bool {
@@ -1080,11 +1089,49 @@ fn stops_when_fallen(source: IdleSource) -> bool {
     !matches!(source, IdleSource::Script | IdleSource::Picked)
 }
 
+/// What becomes of an idle asked for while a code mod has its actor down in its rig.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhileDown {
+    /// Under the limp body, and seen again once it is up: a script's, a quest's or scene's.
+    Plays,
+    /// Starts once it is up: its package's own.
+    Waits,
+    /// Not played: a passing one, which its actor is given again when it calls for it.
+    Drops,
+}
+
+fn while_down(source: IdleSource) -> WhileDown {
+    match source {
+        s if !stops_when_fallen(s) => WhileDown::Plays,
+        IdleSource::PackageBegin | IdleSource::PackageEnd | IdleSource::PackageChange => WhileDown::Waits,
+        _ => WhileDown::Drops,
+    }
+}
+
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
 /// The player's controls, and the arm-wrestling table (whose chairs have no fidgets).
 type PlayerInputs<'w> = (Option<Res<'w, PlayerControl>>, Option<Res<'w, nvf_play::armwrestle::ArmTable>>);
+/// Run the player's idle clips on this frame's time before the body is posed from them.
+/// Run by [`drive`], which comes after the scripts and so after the pose, each picture
+/// moved by the frame before it: a 7 ms frame moved as far as a 33 ms one.
+pub(crate) fn install_player_clock(app: &mut App) {
+    app.add_systems(Update, advance_player
+        .after(cancel_inspect)
+        .in_set(nvf_play::PlaySet::Physics)
+        .before(nvf_play::player::BodySet));
+}
+
+pub(crate) fn advance_player(time: Res<Time>, mut pi: ResMut<PlayerIdles>, script: Option<Res<ScriptState>>) {
+    let dt = time.delta_secs().min(0.1);
+    // A script's menu holds the idles, as in [`drive`]; the body at a menu played in the world goes on.
+    let held = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu.is_some() && !rt.game.world_runs_in_menu);
+    let under_menu = pi.under_menu;
+    pi.first.advance(if held { 0.0 } else { dt });
+    pi.third.advance(if held && !under_menu { 0.0 } else { dt });
+}
+
 /// Install the input-driven cancellation ahead of the same frame's body pose.
 pub(crate) fn install_inspect_cancellation(app: &mut App) {
     app.add_systems(Update, cancel_inspect
@@ -1276,6 +1323,9 @@ fn cancel_inspect(
     }
 }
 
+/// Who lies fallen, whose rig is down, and [`drive`]'s own maps.
+type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>);
+
 /// Take the idles asked for, run the collections, start and advance what plays.
 #[allow(clippy::too_many_arguments)]
 pub fn drive(
@@ -1295,7 +1345,7 @@ pub fn drive(
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     // One parameter for two: a system takes at most 16.
-    (fallen, mut scratch): (Query<(), crate::furniture::Fallen>, Local<DriveScratch>),
+    (fallen, rig_down, mut scratch): DownAndScratch,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1316,7 +1366,6 @@ pub fn drive(
     // stage that opens the trait menu starts the birth scene's last section, which
     // played out behind the menu; hypothesis: the original's menu mode stops it].
     // ... except the player's body at a menu played in the world (`PlayerIdles::under_menu`).
-    let body_dt = if pi.under_menu { dt } else if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { dt };
     let dt = if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { dt };
     // Between frames the game being played keeps its world in the simulation
     // (`nvf_play::script::with_world`); conditions are evaluated with it put back.
@@ -1496,6 +1545,12 @@ pub fn drive(
             }
         }
         busy.insert(v.0, idle.0.playing().is_some());
+    }
+    // Down in a code mod's rig: nothing new of its own is picked for it.
+    for (e, v, ..) in &actors {
+        if rig_down.contains(e) {
+            busy.insert(v.0, true);
+        }
     }
     // The player stands still with a weapon ready in third person: may fidget [design,
     // owner 2026-10-16]; a fidget playing ends otherwise.
@@ -1977,6 +2032,20 @@ pub fn drive(
                 failed(st, "the actor is not drawn");
                 continue;
             }
+            if drawn.get(&actor.0).is_some_and(|e| rig_down.contains(*e)) {
+                match while_down(source) {
+                    WhileDown::Plays => {}
+                    WhileDown::Waits => {
+                        held_up.insert(actor.0);
+                        st.waiting.push((request, std::time::Instant::now()));
+                        continue;
+                    }
+                    WhileDown::Drops => {
+                        failed(st, "a code mod's rig has the actor down");
+                        continue;
+                    }
+                }
+            }
             // Its clip read on a worker thread rather than in this frame (#1429).
             let ready = clip_ready(&mut ctx, game, actor, pov, idle);
             let waited = since.map_or(std::time::Duration::ZERO, |t| t.elapsed());
@@ -1995,7 +2064,7 @@ pub fn drive(
                 st.stats.clip_read_late += 1;
                 debug!("idle: {name}: the clip of {} was not read in {} ms: read now", game.data.name(idle), CLIP_WAIT.as_millis());
             }
-            let (clip, play, resolved_path) = match load(&mut ctx, game, actor, pov, idle, &mut st.rng, source) {
+            let (clip, mut play, resolved_path) = match load(&mut ctx, game, actor, pov, idle, &mut st.rng, source) {
                 Ok(l) => l,
                 Err(why) => {
                     st.stats.no_clip += 1;
@@ -2004,6 +2073,11 @@ pub fn drive(
                     continue;
                 }
             };
+            // The player's get-up clip begins lying where the ragdoll lay. Fading into it
+            // from the standing pose the body is given first stood them up for a moment.
+            if actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying()) {
+                play.keys.blend_in = 0.0;
+            }
             let rel_path = strip_meshes_prefix(&resolved_path);
             game.set_sequence_info(&rel_path, SequenceInfo {
                 name: clip.name.clone(),
@@ -2156,8 +2230,6 @@ pub fn drive(
             None => {}
         }
     }
-    pi.first.advance(dt);
-    pi.third.advance(body_dt);
     if let Some(p) = pi.first.playing().or(pi.third.playing()) {
         now.insert(player_ref, p.idle);
     }
@@ -2465,6 +2537,21 @@ mod tests {
         }
         for source in [IdleSource::Script, IdleSource::Picked] {
             assert!(!stops_when_fallen(source), "{source:?}");
+        }
+    }
+
+    /// Down in a code mod's rig: what it was doing ends or is not begun, its package's
+    /// idle waits until it is up, and a script's goes on.
+    #[test]
+    fn idles_asked_for_while_a_rig_has_the_actor_down() {
+        for source in [IdleSource::Script, IdleSource::Picked] {
+            assert_eq!(while_down(source), WhileDown::Plays, "{source:?}");
+        }
+        for source in [IdleSource::PackageBegin, IdleSource::PackageEnd, IdleSource::PackageChange] {
+            assert_eq!(while_down(source), WhileDown::Waits, "{source:?}");
+        }
+        for source in [IdleSource::Cower, IdleSource::Fidget, IdleSource::PackageIdles, IdleSource::MarkerIdles, IdleSource::Gesture] {
+            assert_eq!(while_down(source), WhileDown::Drops, "{source:?}");
         }
     }
 
@@ -3279,6 +3366,38 @@ mod tests {
         assert!(!p.first.playing().is_some_and(|idle| idle.holds));
         p.first.advance(0.25);
         assert!(!p.holds_camera());
+    }
+
+    #[test]
+    fn the_body_is_posed_from_this_frames_own_time() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use nvf_play::{PlaySet, player::BodySet};
+        use std::time::Duration;
+
+        #[derive(Resource, Default)]
+        struct Posed(Vec<(f32, f32)>);
+        let mut p = PlayerIdles::default();
+        p.third.start(1, IdleSource::Script, None, inspect_test_clip(), play(20.0, 0.0, None));
+        let mut app = App::new();
+        app.add_plugins(TimePlugin)
+            .insert_resource(p)
+            .init_resource::<Posed>()
+            .configure_sets(Update, BodySet.in_set(PlaySet::Physics))
+            .add_systems(Update, (|time: Res<Time>, p: Res<PlayerIdles>, mut posed: ResMut<Posed>| {
+                let at = p.third.playing().map_or(0.0, |c| c.play.time());
+                posed.0.push((time.delta_secs(), at));
+            }).in_set(BodySet));
+        install_player_clock(&mut app);
+        app.update();
+        for ms in [7, 33, 16, 7, 33] {
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(ms)));
+            app.update();
+        }
+        let posed = &app.world().resource::<Posed>().0;
+        for pair in posed.windows(2) {
+            assert!((pair[1].1 - pair[0].1 - pair[1].0).abs() < 1e-5, "{posed:?}");
+        }
+        assert!((posed[posed.len() - 1].1 - 0.096).abs() < 1e-4, "{posed:?}");
     }
 
     #[test]

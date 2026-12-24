@@ -60,6 +60,10 @@ pub mod codemod_p2c;
 pub mod codemod_p2c1;
 pub mod codemod_p2d;
 mod vehicle_prompt;
+pub mod codemod_ride;
+pub mod vehicle_hits;
+pub mod vehicle_custom;
+pub mod vehicle_damage;
 pub mod codemod_p3a;
 pub mod codemod_p3_1_assets;
 pub mod codemod_p3b;
@@ -89,6 +93,10 @@ pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
 pub mod coop_tables;
+pub mod coop_vehicle_seats;
+pub mod coop_vehicles;
+pub mod coop_surfaces;
+pub mod surface;
 pub mod coop_party;
 pub mod darts_foes;
 pub mod match_lobby;
@@ -133,6 +141,8 @@ pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;
 pub mod free_cam;
+pub mod camera_attach;
+pub mod view_ease;
 pub mod script_camera;
 pub mod camera_path;
 pub mod photo_folder;
@@ -156,6 +166,7 @@ pub mod levelup;
 pub mod hotkeys;
 pub mod hud;
 pub mod hud_readability;
+pub mod hud_widget;
 pub mod hud_breath;
 pub mod hud_limbs;
 pub mod heartbeat;
@@ -192,6 +203,7 @@ pub mod casino_hud;
 pub mod poker_tables;
 pub mod menu;
 pub mod menu_shapes;
+pub(crate) mod mod_balance;
 pub mod mod_log;
 pub mod gas_traps;
 pub mod grass_fire;
@@ -212,6 +224,7 @@ pub mod vector_menu;
 pub mod graphics_resume;
 pub mod perf_probe;
 pub mod phys;
+pub mod tick_interp;
 pub mod phys_load;
 pub mod phys_rate;
 pub mod pickpocket;
@@ -753,6 +766,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
             .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
             .add_plugins(vehicle_prompt::VehiclePromptPlugin)
+            .add_plugins(codemod_ride::CodemodRidePlugin)
+            .add_plugins(vehicle_custom::VehicleCustomPlugin)
             .add_plugins(codemod_p4b::CodemodPhase4bPlugin)
             .add_plugins(codemod_p4c_bridge::CodemodPhase4cBridgePlugin);
         test_aid::setup(app);

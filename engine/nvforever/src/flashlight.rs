@@ -306,8 +306,11 @@ pub const UNITS_PER_METRE: f32 = 70.0;
 /// in fine stripes, and the point light's cube faces showed as lighter and darker blocks
 /// (#3279) [design]. The normal bias is scaled to the map's texels by
 /// Bevy and needs no change.
-const POINT_DEPTH_BIAS: f32 = PointLight::DEFAULT_SHADOW_DEPTH_BIAS * UNITS_PER_METRE;
-const SPOT_DEPTH_BIAS: f32 = SpotLight::DEFAULT_SHADOW_DEPTH_BIAS * UNITS_PER_METRE;
+pub(crate) const POINT_DEPTH_BIAS: f32 = PointLight::DEFAULT_SHADOW_DEPTH_BIAS * UNITS_PER_METRE;
+pub(crate) const SPOT_DEPTH_BIAS: f32 = SpotLight::DEFAULT_SHADOW_DEPTH_BIAS * UNITS_PER_METRE;
+/// Shadow near plane for vehicle headlights, game units (~0.34 m), clearing the lens glass
+/// and front bumper while letting walls, terrain, and obstacles cast shadows cleanly.
+pub(crate) const VEHICLE_HEADLIGHT_NEAR: f32 = 24.0;
 
 pub struct FlashlightPlugin;
 
@@ -605,6 +608,37 @@ pub(crate) fn peer_light(commands: &mut Commands, id: u8, look: LightLook, place
         Made::Point(l) => e.insert(PointLight { shadow_map_near_z: REMOTE_NEAR, affects_lightmapped_mesh_diffuse: true, ..l }),
     };
     e.id()
+}
+
+/// Build a vehicle spot light (headlight) reusing the flashlight's exact `SpotLight`
+/// construction, display colour/lumens scaling, and game-unit shadow depth bias.
+pub(crate) fn vehicle_spot_light(
+    colour: [f32; 3],
+    range: f32,
+    brightness: f32,
+    inner_deg: f32,
+    outer_deg: f32,
+    shadows: bool,
+) -> SpotLight {
+    let beam = Beam {
+        kind: LightKind::Spot,
+        shadows,
+        colour,
+        range: range.max(1.0),
+        brightness: brightness.max(0.0),
+        outer_deg: outer_deg.clamp(1.0, 89.0),
+        inner_deg: inner_deg.clamp(0.0, outer_deg.clamp(1.0, 89.0)),
+    };
+    let color = crate::lights::display_color(beam.colour);
+    let intensity = crate::lights::lumens(beam.brightness, crate::sky::light_unit());
+    match made(&beam, color, intensity) {
+        Made::Spot(l) => SpotLight {
+            shadow_map_near_z: VEHICLE_HEADLIGHT_NEAR,
+            affects_lightmapped_mesh_diffuse: true,
+            ..l
+        },
+        Made::Point(_) => unreachable!(),
+    }
 }
 
 /// The smoke scenario `flashlight-settings` reads this line.

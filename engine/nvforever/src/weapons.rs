@@ -631,12 +631,12 @@ impl WeaponHold {
 /// [design, #2512] Hang the weapon from its draw-cycle bone and apply the current
 /// attack/reload visibility sample after `locomotion::drive` advanced it.
 /// What `reparent` reads per armed actor.
-type ReparentItem<'a> = (&'a mut WeaponHold, &'a BlendPlayer, Option<&'a crate::attack_anims::CombatPose>, Option<&'a Name>, Has<crate::alert::WeaponHidden>);
+type ReparentItem<'a> = (&'a mut WeaponHold, &'a BlendPlayer, Option<&'a crate::attack_anims::CombatPose>, Option<&'a Name>, (Has<crate::alert::WeaponHidden>, Has<crate::codemod_weapons::HeldUnseen>));
 
 /// [design, #2512] Hang the weapon from its draw-cycle bone and apply the current
 /// attack/reload visibility sample after `locomotion::drive` advanced it.
 pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>, parents: Query<&ChildOf>) {
-    for (mut w, player, pose, name, package_hidden) in &mut q {
+    for (mut w, player, pose, name, (package_hidden, mod_hidden)) in &mut q {
         for (node, shown) in w.part_visibility(pose.and_then(|p| p.weapon_visibility.as_ref())) {
             info!("npc weapon part: {} {node} {}", name.map_or("actor", |n| n.as_str()), if shown { "shown" } else { "hidden" });
         }
@@ -644,7 +644,7 @@ pub fn reparent(mut commands: Commands, mut q: Query<ReparentItem>, parents: Que
         for (e, targets, last) in shapes {
             // [design, #2512] Package hiding masks clip state without changing it;
             // back-mounted shapes do not inherit the Weapon node's visibility.
-            let shown = !package_hidden && targets.iter().all(|&i| nodes[i].1);
+            let shown = !package_hidden && !mod_hidden && targets.iter().all(|&i| nodes[i].1);
             if *last != Some(shown) {
                 commands.entity(*e).try_insert(if shown { Visibility::Inherited } else { Visibility::Hidden });
                 *last = Some(shown);
@@ -909,6 +909,27 @@ mod tests {
         app.update();
         assert_eq!(visibility(&app, back), Visibility::Inherited);
         assert_eq!(visibility(&app, covered), Visibility::Hidden);
+    }
+
+    /// `codemod_weapons::HeldUnseen` hides every shape of the weapon and gives them back.
+    #[test]
+    fn a_weapon_a_code_mod_hides_is_not_drawn_until_it_is_let_go() {
+        let mut app = App::new();
+        app.add_systems(Update, reparent);
+        let nodes: Vec<Entity> = (0..10).map(|_| app.world_mut().spawn_empty().id()).collect();
+        let shape = app.world_mut().spawn(Visibility::Inherited).id();
+        let mut w = WeaponHold::new(stance(), true, 7);
+        w.visibility.add_shape(shape, ["Body"].into_iter());
+        let actor = app.world_mut().spawn((w, BlendPlayer::new(nodes, Arc::new(vec![Transform::IDENTITY; 10])))).id();
+        let shown = |app: &mut App| {
+            app.update();
+            *app.world().get::<Visibility>(shape).unwrap() == Visibility::Inherited
+        };
+        assert!(shown(&mut app));
+        app.world_mut().entity_mut(actor).insert(crate::codemod_weapons::HeldUnseen);
+        assert!(!shown(&mut app) && !shown(&mut app));
+        app.world_mut().entity_mut(actor).remove::<crate::codemod_weapons::HeldUnseen>();
+        assert!(shown(&mut app));
     }
 
     #[test]

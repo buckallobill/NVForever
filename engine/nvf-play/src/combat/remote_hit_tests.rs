@@ -80,6 +80,42 @@ fn applied(a: &App) -> u32 {
 }
 
 #[test]
+fn guest_vehicle_hit_uses_the_live_host_handle_and_guest_actor_once() {
+    use crate::codemod_p2b::{Phase2bEvent, Phase2bEventQueue, Phase2bHook};
+    let mut a = app();
+    let bridge = crate::codemod_p4b::Phase4bBridge::new();
+    let token = fnv_codemod::owned_handles::HandleToken::new(73).unwrap();
+    let target = FormId(0x7e90_0001);
+    bridge.bind_vehicle_ref(token, target.0);
+    a.world_mut().resource_mut::<Combat>().phase4b = Some(bridge.clone());
+    let mut queue = Phase2bEventQueue::default();
+    queue.subscribe("armor", Phase2bHook::VehicleHit);
+    a.insert_resource(queue);
+    let point = [8.0, 9.0, 10.0];
+    let more = HitMore {
+        vehicle: Some((token.get(), 43, [0.0, 0.0, 1.0])),
+        hit_pos: Some(point), ..Default::default()
+    };
+    let hit = RelayedHit {
+        target, dealt: 12.0, weapon: None, location: OBJECT_LOCATION,
+        critical: false, power: false, limb: None, more,
+    };
+    let message = RemoteHit { by: SHOOTER, from_guest: true, hit };
+    a.world_mut().write_message(message);
+    a.update();
+    a.update();
+    let events = a.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+    let [Phase2bEvent::VehicleHit(73, contact)] = events.as_slice() else { panic!("{events:?}") };
+    assert_eq!(contact.point, point);
+    assert_eq!(contact.shooter, SHOOTER.0);
+    assert_eq!(contact.projectile, 43);
+    bridge.unbind_vehicle_ref(token);
+    a.world_mut().write_message(message);
+    a.update();
+    assert!(a.world().resource::<Phase2bEventQueue>().is_empty());
+}
+
+#[test]
 fn a_hit_with_the_flamer_burns_the_target_by_the_hosts_own_record() {
     let mut a = app();
     send(&mut a, FLAMER, HitMore::default());

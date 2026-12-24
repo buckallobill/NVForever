@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
@@ -541,14 +541,28 @@ impl Deref for EntriesRef<'_> {
     }
 }
 
+/// What a run-time item (Code Mods `content.define_weapon`) is drawn and falls as where it
+/// lies: it has no record to read a model from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeLook {
+    /// The authored form it was cloned from: its look, unless `model` is set, and its
+    /// collision when `model` has none.
+    pub source: Option<FormId>,
+    /// Its own model, as an archive path (`meshes\...`).
+    pub model: Option<String>,
+}
+
 #[derive(Default)]
 struct RuntimeFormOverlay {
     /// Reference-counted active runtime or layered-patched `BaseForm`s.
     /// Replacing or removing an entry drops only the overlay's `Arc`, so any
     /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
     bases: HashMap<FormId, Arc<BaseForm>>,
+    /// Additions to a runtime actor's own or templated inventory, in declaration order.
+    actor_items: HashMap<FormId, Arc<[(Entry, bool)]>>,
     sigs: HashMap<FormId, [u8; 4]>,
     edids: HashMap<String, FormId>,
+    looks: HashMap<FormId, Arc<RuntimeLook>>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
     leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
 }
@@ -575,6 +589,8 @@ pub struct FormStore {
     pub issues: Issues,
     /// Fast-path guard: `false` when no Code Mods 0.2 runtime forms/patches/injections exist.
     has_runtime_overlay: AtomicBool,
+    /// Goes up with every change of a [`RuntimeLook`].
+    runtime_look_gen: AtomicU64,
     runtime_overlay: RwLock<RuntimeFormOverlay>,
 }
 
@@ -814,10 +830,23 @@ impl FormStore {
 
     /// Register or update a runtime-defined or layered-patched `BaseForm` in the overlay.
     pub fn upsert_runtime_base(&self, form: BaseForm) {
+        self.upsert_runtime_base_with_items(form, Vec::new());
+    }
+
+    /// Each pair adds a carried entry and says whether to equip it on first outfitting.
+    pub fn upsert_runtime_base_with_items(&self, mut form: BaseForm, items: Vec<(Entry, bool)>) {
+        if let BaseData::Actor(actor) = &mut form.data {
+            actor.entries.extend(items.iter().map(|&(entry, _)| entry));
+        }
         let id = form.id;
         let sig = form.sig;
         let edid = form.edid.as_ref().map(|e| e.to_ascii_lowercase());
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            if items.is_empty() {
+                ov.actor_items.remove(&id);
+            } else {
+                ov.actor_items.insert(id, items.into());
+            }
             if ov.bases.get(&id).is_some_and(|cur| cur.as_ref() == &form) {
                 return;
             }
@@ -830,14 +859,57 @@ impl FormStore {
         }
     }
 
+    /// How the run-time item `id` is drawn on the ground; `None` takes it away.
+    pub fn set_runtime_look(&self, id: FormId, look: Option<RuntimeLook>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            if ov.looks.get(&id).map(Arc::as_ref) == look.as_ref() {
+                return;
+            }
+            match look {
+                Some(l) => {
+                    ov.looks.insert(id, Arc::new(l));
+                    self.has_runtime_overlay.store(true, Ordering::Release);
+                }
+                None => {
+                    ov.looks.remove(&id);
+                }
+            }
+            self.runtime_look_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn runtime_look(&self, id: FormId) -> Option<Arc<RuntimeLook>> {
+        if !self.has_runtime_overlay.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.looks.get(&id).cloned()
+    }
+
+    /// Goes up with every change of a [`RuntimeLook`], so what is drawn already can follow.
+    pub fn runtime_look_gen(&self) -> u64 {
+        self.runtime_look_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn runtime_actor_items(&self, id: FormId) -> Option<Arc<[(Entry, bool)]>> {
+        if !self.has_runtime_overlay.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.actor_items.get(&id).cloned()
+    }
+
     /// Remove a runtime-defined or layered-patched form from the overlay, immediately
     /// reverting to the untouched vanilla base (if any).
     pub fn remove_runtime_base(&self, id: FormId) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
             ov.bases.remove(&id);
+            ov.actor_items.remove(&id);
             ov.sigs.remove(&id);
             ov.edids.retain(|_, v| *v != id);
+            if ov.looks.remove(&id).is_some() {
+                self.runtime_look_gen.fetch_add(1, Ordering::Release);
+            }
             let active = !ov.bases.is_empty()
+                || !ov.looks.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();
             self.has_runtime_overlay.store(active, Ordering::Release);
@@ -863,6 +935,7 @@ impl FormStore {
             }
             ov.leveled_injections.retain(|_, entries| !entries.is_empty());
             let active = !ov.bases.is_empty()
+                || !ov.looks.is_empty()
                 || !ov.sigs.is_empty()
                 || !ov.leveled_injections.is_empty();
             self.has_runtime_overlay.store(active, Ordering::Release);

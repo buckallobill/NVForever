@@ -230,6 +230,7 @@ impl PendingLoad {
             runtime_forms_v1: body.runtime_forms_v1,
             codemod_world_v1: body.codemod_world_v1,
             codemod_vehicles_v1: body.codemod_vehicles_v1,
+            surfaces_v1: body.surfaces_v1,
         });
         (PendingEngine(body.engine, path, order), scripts)
     }
@@ -957,6 +958,9 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
                 .get_resource::<crate::sim::SimState>()
                 .and_then(|sim| b.build_save_section(sim))
         });
+    body.surfaces_v1 = world
+        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
+        .and_then(|b| b.build_surfaces_section());
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -1798,7 +1802,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // position can exceed u64, and optional mod sections must stay isolated from
     // whole-body `serde_json::Value` parsing. Both `codemods` and the optional
     // sections were decoded/captured directly from `&f.body` above.
-    let (runtime_forms_v1, codemod_world_v1, codemod_vehicles_v1) = split.decode_optional_sections();
+    let (runtime_forms_v1, codemod_world_v1, codemod_vehicles_v1, surfaces_v1) = split.decode_optional_sections();
     let code_mods = split.codemods;
     let mut fields = serde_json::Map::with_capacity(3);
     fields.insert("format".into(), serde_json::Value::String(split.format));
@@ -1818,6 +1822,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     body.runtime_forms_v1 = runtime_forms_v1;
     body.codemod_world_v1 = codemod_world_v1;
     body.codemod_vehicles_v1 = codemod_vehicles_v1;
+    body.surfaces_v1 = surfaces_v1;
     let gone = |id: fnv_sim::FormId| fnv_save::is_gone(id.0);
     let dropped_game = body.game.drop_gone(gone);
     let retired_note = retired.map(|r| {

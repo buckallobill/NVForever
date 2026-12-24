@@ -995,7 +995,7 @@ impl Console {
             "AdvancePCLevel", "AdvLevel", "back", "bat", "CenterOnWorld",
             "clear", "cls", "clr", "coc", "cow", "delhome", "editor",
             "help", "home", "load", "poker", "prid", "rbat", "repl", "save",
-            "saves", "scof", "SetConsoleOuputFile", "sethome", "tcg",
+            "saves", "scof", "SetConsoleOuputFile", "sethome", "bike", "tmr", "ToggleModRide", "tcg",
             "tgm", "ToggleCollisionGeometry",
         ];
         let cycle = if let Some(cycle) = &mut self.completion {
@@ -1849,7 +1849,7 @@ fn typing(
     (mut index, play, mut poker, location): (ResMut<SearchIndex>, Res<PlayWorld>, MessageWriter<crate::poker::OpenPoker>, Option<Res<crate::Location>>),
     (mut saves, mut loads, save_cfg, mut save_log): (MessageWriter<crate::save::SaveRequest>, MessageWriter<crate::save::LoadRequest>, Res<crate::save::SaveConfig>, ResMut<crate::save::SaveLog>),
     (pipboy, data, player): (Option<Res<crate::pipboy::data::DataState>>, Option<Res<nvf_assets::GameData>>, Option<Res<crate::player::Player>>),
-    (mut view, mut editor, mut phys): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>, Option<ResMut<PhysState>>),
+    (mut view, mut editor, mut phys, mut ride): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>, Option<ResMut<PhysState>>, Option<ResMut<crate::codemod_ride::RideToggle>>),
 ) {
     let typed: Vec<_> = typed.read().collect();
     // Where the scripts this system runs reach the world (`crate::script::with_script_world`).
@@ -2150,6 +2150,17 @@ fn typing(
                 crate::combat::set_god_mode(on);
                 c.print(format!("God mode {}", if on { "on" } else { "off" }));
             }
+            "bike" => {
+                let args = rest.to_string();
+                commands.queue(move |world: &mut World| {
+                    let reply = crate::codemod_ride::console_reply(world, args);
+                    world.resource_mut::<Console>().print(reply);
+                });
+            }
+            "tmr" | "togglemodride" => match ride.as_deref_mut() {
+                Some(ride) => c.print(if ride.toggle(&mut commands) { "mod ride: on" } else { "mod ride: off" }),
+                None => c.print("mod ride unavailable"),
+            },
             // ToggleCollisionGeometry: the collision view (`crate::collision_view`); with a
             // radius, on within that many units of the camera.
             "tcg" | "togglecollisiongeometry" => match rest.split_whitespace().next().map(str::parse::<f32>) {
@@ -2234,7 +2245,7 @@ fn overlay_command(word: &str, homes_on: bool) -> bool {
         "sethome" | "delhome" | "home" | "back" => homes_on,
         "cls" | "clear" | "clr" | "repl" | "coop.presence" | "coop.ledger" | "rbat" | "setconsoleouputfile"
         | "scof" | "help" | "close" | "editor" | "bat" | "save" | "load" | "saves" | "tcg"
-        | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
+        | "bike" | "tmr" | "togglemodride" | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
         | "coe" | "centeronexterior" => true,
         _ => false,
     }

@@ -298,3 +298,22 @@ fn dehydration_stage_clears_on_the_next_game_mode_frame() {
         });
     }
 }
+
+#[test]
+fn photo_mode_holds_the_scripts_frame_alone_and_not_in_co_op() {
+    let mut app = app();
+    let frame = |app: &mut App| game(app, |g| g.frame);
+    let start = frame(&mut app);
+    app.insert_resource(crate::photo_mode::open_for_test(false));
+    for _ in 0..5 {
+        app.update();
+    }
+    assert_eq!(frame(&mut app), start, "no script or mod frame while the world is held");
+    app.insert_resource(crate::photo_mode::open_for_test(true));
+    app.update();
+    assert!(frame(&mut app) > start, "in co-op the world goes on, and the mods with it");
+    let coop = frame(&mut app);
+    app.insert_resource(crate::photo_mode::PhotoMode::default());
+    app.update();
+    assert!(frame(&mut app) > coop);
+}

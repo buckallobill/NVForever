@@ -46,6 +46,31 @@ pub fn hold_seconds(gmst: Option<f32>) -> f32 {
     }
 }
 
+/// Pending vehicle headlight toggle presses triggered by the flashlight key while the
+/// local player is seated as driver of a mod vehicle (`codemod_p2d` or `codemod_ride`).
+/// The resources the light key reads to switch a ridden vehicle's lights instead of the
+/// flashlight: the vehicle bridge, the ride state, and the toggle request it writes.
+pub(crate) type VehicleLightParams<'w> = (
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+    Option<Res<'w, crate::codemod_ride::RideToggle>>,
+    Option<ResMut<'w, VehicleLightToggle>>,
+);
+
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct VehicleLightToggle {
+    pub pending: u32,
+}
+
+impl VehicleLightToggle {
+    pub fn trigger(&mut self) {
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    pub fn take(&mut self) -> u32 {
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// Whether the flashlight is on.
 #[derive(Resource, Debug, Default, Clone, Copy)]
 pub struct Flashlight {
@@ -134,6 +159,7 @@ pub struct FlashlightPlugin;
 impl Plugin for FlashlightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Flashlight>()
+            .init_resource::<VehicleLightToggle>()
             .init_resource::<MenuKeyHold>()
             .add_systems(Update, menu_key.in_set(PlaySet::Input))
             .add_systems(Update, script_light.after(PlaySet::Scripts).before(PlaySet::Ui));
@@ -165,16 +191,24 @@ pub(crate) fn menu_key(
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
+    (phase2d, ride, mut vehicle_toggle): VehicleLightParams,
 ) {
     // The player's Night Vision Toggle tweak: with a night-vision scope up, the light's
     // key switches its night vision instead [design: docs/design/tweaks.md].
     let nv = tweaks.as_ref().filter(|t| t.night_vision_toggle && crate::aim_zoom::night_scope_up()).map(|t| t.night_vision_off_first);
-    let toggle = |light: &mut Flashlight| match nv {
-        Some(off_first) => {
+    let driving_vehicle = phase2d.as_deref().is_some_and(|b| b.player_is_driver())
+        || ride.as_deref().and_then(|r| r.lamp_driver_root()).is_some();
+    let mut toggle = |light: &mut Flashlight| {
+        if driving_vehicle {
+            if let Some(vt) = vehicle_toggle.as_deref_mut() {
+                vt.trigger();
+            }
+        } else if let Some(off_first) = nv {
             let on = crate::aim_zoom::switch_night_vision(off_first);
             info!("scope: night vision switched {} (tweak)", if on { "on" } else { "off" });
+        } else {
+            light.toggle();
         }
-        None => light.toggle(),
     };
     let playing = *state.get() == PlayState::Playing
         && !phase3f.is_some_and(|b| b.has_modal_open())
@@ -309,5 +343,15 @@ mod tests {
         assert_eq!(hold_for_threshold(0.35, HOLD_SECONDS), vec![KeyOutcome::OpenInventory]);
         // At 0.0s, the first held frame toggles immediately.
         assert_eq!(hold_for_threshold(0.02, 0.0), vec![KeyOutcome::ToggleLight]);
+    }
+
+    #[test]
+    fn vehicle_light_toggle_accumulates_and_drains() {
+        let mut vt = VehicleLightToggle::default();
+        assert_eq!(vt.take(), 0);
+        vt.trigger();
+        vt.trigger();
+        assert_eq!(vt.take(), 2);
+        assert_eq!(vt.take(), 0);
     }
 }

@@ -60,6 +60,7 @@
 //!   between shots of one still view; to three decimals, so a scenario's comparison of the
 //!   printed values is not decided by rounding (#8049). Only in tests, debug builds and builds with the `dev-aids`
 //!   feature (nvforever dev_aids.rs).
+//! - `NVF_PLAY_TEST_DENSE_SHOTS=start,end`: one frame-numbered image per draw in this interval.
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
 //!   (default: the current folder).
@@ -71,7 +72,8 @@
 //!   and back. Not a game behaviour.
 //! - `NVF_PLAY_TEST_LOOK=<seconds>:<heading deg>:<pitch deg>[,...]` turns the view (the
 //!   compass heading, 0 north, 90 east; the pitch, negative looks down) at those times,
-//!   as if the mouse had moved there (ignored, as the mouse is, while an animation
+//!   as if the mouse had moved there: a detached camera turns without the body, as under
+//!   the mouse (ignored, as the mouse is, while an animation
 //!   drives the view, `player::ViewDriven`; and while a zoomed conversation locks the view,
 //!   `dialogue_look::view_locked`).
 //! - `NVF_PLAY_TEST_GOTO=<seconds>:<x>:<y>:<z>[,...]` puts the player's feet on whatever
@@ -120,7 +122,8 @@
 //!   through Bevy's input state, so the game's bindings (`crate::bindings`) are what
 //!   read it: `ctrl` (left Ctrl), `shift`, `space`, `tab`, `esc`, `enter`, a letter or
 //!   digit (`e`, `2`), `f1`..`f12`, an arrow (`up`, `down`, `left`, `right`), `mouse-left` /
-//!   `mouse-right` / `mouse-middle`, or a notch of the wheel (`wheel-up`, `wheel-down`).
+//!   `lmb`, `mouse-right` / `rmb`, `mouse-middle` / `mmb`, or a notch of the wheel (`wheel-up`,
+//!   `wheel-down`).
 //!   `pad-X` (or another button named by `crate::pad::parse_pad`) presses a synthetic
 //!   controller's button through `pad::menu_keys`; automatic switching consumes its
 //!   first press when it changes Input Device [design, #2200; `pad::device`].
@@ -425,9 +428,9 @@ pub fn real_input(rest: &str) -> Result<(RealInput, f32), String> {
         "bracketright" => RealInput::Key(KeyCode::BracketRight),
         "wheel-up" => RealInput::Wheel(1.0),
         "wheel-down" => RealInput::Wheel(-1.0),
-        "mouse-left" => RealInput::Mouse(MouseButton::Left),
-        "mouse-right" => RealInput::Mouse(MouseButton::Right),
-        "mouse-middle" => RealInput::Mouse(MouseButton::Middle),
+        "mouse-left" | "lmb" => RealInput::Mouse(MouseButton::Left),
+        "mouse-right" | "rmb" => RealInput::Mouse(MouseButton::Right),
+        "mouse-middle" | "mmb" => RealInput::Mouse(MouseButton::Middle),
         l if l.starts_with("pad-") => match crate::pad::parse_pad(&l[4..]) {
             Some(crate::pad::PadInput::Button(b)) => RealInput::Pad(b),
             Some(crate::pad::PadInput::Stick(d)) => RealInput::Stick(d),
@@ -920,6 +923,7 @@ pub(crate) fn wait_crossings(
 /// Scheduled actions.
 #[derive(Resource, Default)]
 struct Aids {
+    dense: Option<(f32, f32, PathBuf)>,
     shots: Vec<(f32, PathBuf)>,
     face: Vec<(f32, FormId)>,
     looks: Vec<(f32, (f32, f32))>,
@@ -1005,6 +1009,14 @@ pub(crate) fn setup(app: &mut App) {
         }
     }
     let mut aids = Aids::default();
+    if let Some(v) = var("NVF_PLAY_TEST_DENSE_SHOTS") {
+        if let Some((start, end)) = v.split_once(',').and_then(|(s, e)| Some((s.parse::<f32>().ok()?, e.parse::<f32>().ok()?))) {
+            if start >= 0.0 && end > start && end - start <= 5.0 {
+                let dir = std::env::var_os("NVF_PLAY_TEST_SHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
+                aids.dense = Some((start, end, dir));
+            }
+        }
+    }
     if let Some(v) = var("NVF_PLAY_TEST_SHOTS") {
         let dir = std::env::var_os("NVF_PLAY_TEST_SHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from);
         aids.shots = shots(&v, &dir);
@@ -1036,7 +1048,7 @@ pub(crate) fn setup(app: &mut App) {
             Err(e) => warn!("NVF_PLAY_TEST_CONTROL: {e}"),
         }
     }
-    if aids.shots.is_empty() && aids.face.is_empty() && aids.looks.is_empty() && aids.gotos.is_empty() && aids.moves.is_empty() && aids.presses.is_empty() {
+    if aids.dense.is_none() && aids.shots.is_empty() && aids.face.is_empty() && aids.looks.is_empty() && aids.gotos.is_empty() && aids.moves.is_empty() && aids.presses.is_empty() {
         return;
     }
     app.insert_resource(aids).add_systems(
@@ -1058,6 +1070,7 @@ fn keys_and_controls(
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
     (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
+    (phase2d, ride, mut vehicle_toggle): crate::flashlight::VehicleLightParams,
     cams: Query<&Transform, With<crate::PlayerCamera>>,
 ) {
     let Some(now) = time.world_secs() else { return };
@@ -1099,7 +1112,17 @@ fn keys_and_controls(
             Press::Reload => control.reload = true,
             Press::Lower => control.lowered = !control.lowered,
             Press::Swap => control.ammo_swap = true,
-            Press::Flashlight => flashlight.toggle(),
+            Press::Flashlight => {
+                let driving_vehicle = phase2d.as_deref().is_some_and(|b| b.player_is_driver())
+                    || ride.as_deref().is_some_and(|r| r.is_mounted());
+                if driving_vehicle {
+                    if let Some(vt) = vehicle_toggle.as_deref_mut() {
+                        vt.trigger();
+                    }
+                } else {
+                    flashlight.toggle();
+                }
+            }
             Press::AimActor => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |_| true, None),
             Press::AimFlat => {
                 aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |_| true, None);
@@ -1254,9 +1277,16 @@ fn aim_at_nearest_mate(mates: &[crate::coop_mates::Mate], player: &mut Player, c
     info!("test aid: aiming at player {} ({}{}) at ({:.0}, {:.0}, {:.0}), {d:.0} units away, from the eye at ({:.0}, {:.0}, {:.0})", m.id, m.name, if m.down { ", down" } else { "" }, c[0], c[1], c[2], eye[0], eye[1], eye[2]);
 }
 
-fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands: Commands) {
+fn take_shots(time: crate::pause::AidTime, frame: Option<Res<bevy::diagnostic::FrameCount>>,  mut aids: ResMut<Aids>, mut commands: Commands) {
     let Some(now) = time.world_secs() else { return };
-    for path in take_due(&mut aids.shots, now) {
+    let mut paths = take_due(&mut aids.shots, now);
+    if let (Some((start, end, dir)), Some(frame)) = (&aids.dense, frame) {
+        if (*start..*end).contains(&now) {
+            info!("dense-shot frame={} time={now:.6}", frame.0);
+            paths.push(dir.join(format!("play-frame-{:09}.png", frame.0)));
+        }
+    }
+    for path in paths {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -1416,6 +1446,12 @@ fn face_reference(time: crate::pause::AidTime, mut aids: ResMut<Aids>, sim: Res<
     }
 }
 
+/// The camera's turn away from the body that makes a detached camera look at compass heading
+/// `to`; `None` while the camera is not detached and a look turns the body.
+fn detached_yaw(control: &PlayerControl, heading: f32, to: f32) -> Option<f32> {
+    (control.orbit.free && control.talk_camera == 0.0).then(|| crate::control::wrap_angle(to - heading))
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn goto_and_look(
     time: crate::pause::AidTime,
@@ -1426,7 +1462,7 @@ fn goto_and_look(
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
-    mut turned: Option<ResMut<crate::player::LookTurn>>,
+    (mut turned, mut control): (Option<ResMut<crate::player::LookTurn>>, Option<ResMut<PlayerControl>>),
 ) {
     let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
@@ -1479,6 +1515,14 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        // As the mouse with the camera detached (`crate::control::detach_camera`).
+        if let Some(yaw) = control.as_deref().and_then(|c| detached_yaw(c, player.heading, h)) {
+            if let Some(c) = control.as_deref_mut() {
+                c.orbit.yaw = yaw;
+            }
+            player.pitch = p;
+            continue;
+        }
         let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
         // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
@@ -1501,6 +1545,20 @@ mod tests {
         assert_eq!(start_settings("seamless-doors,seamless-door-transition=Fade, door opens a little"), vec![on("seamless-doors"), pick("seamless-door-transition", "Fade, door opens a little")]);
         assert_eq!(start_settings("seamless-door-transition=\"Fade, door opens a little\""), vec![pick("seamless-door-transition", "Fade, door opens a little")]);
         assert_eq!(start_settings(""), Vec::<(String, Option<String>)>::new());
+    }
+
+    #[test]
+    fn a_look_turns_a_detached_camera_and_not_the_body() {
+        let mut c = super::PlayerControl { pov: super::Pov::Third, ..Default::default() };
+        assert_eq!(super::detached_yaw(&c, 1.0, 2.0), None, "the body turns as before");
+        c.orbit.free = true;
+        // Past north as well, the short way.
+        for (heading, to) in [(1.0f32, 2.0f32), (6.0, 0.3), (0.3, 6.0)] {
+            let yaw = super::detached_yaw(&c, heading, to).expect("detached");
+            assert!(yaw.abs() <= std::f32::consts::PI, "{yaw}");
+            c.orbit.yaw = yaw;
+            assert!(crate::control::wrap_angle(c.view_heading(heading) - to).abs() < 1e-4, "{heading} to {to}: {yaw}");
+        }
     }
 
     #[test]
@@ -1574,6 +1632,9 @@ mod tests {
         assert_eq!(real_input("wheel-down"), Ok((RealInput::Wheel(-1.0), 0.0)));
         assert_eq!(real_input("wheel-up"), Ok((RealInput::Wheel(1.0), 0.0)));
         assert_eq!(real_input("e"), Ok((RealInput::Key(KeyCode::KeyE), 0.0)));
+        assert_eq!(real_input("lmb:0.5"), Ok((RealInput::Mouse(MouseButton::Left), 0.5)));
+        assert_eq!(real_input("rmb:0.3"), Ok((RealInput::Mouse(MouseButton::Right), 0.3)));
+        assert_eq!(real_input("mmb"), Ok((RealInput::Mouse(MouseButton::Middle), 0.0)));
         assert_eq!(real_input("pad-X:0.2"), Ok((RealInput::Pad(GamepadButton::West), 0.2)));
         assert_eq!(real_input("pad-A"), Ok((RealInput::Pad(GamepadButton::South), 0.0)));
         assert!(real_input("pad-unknown").is_err());
