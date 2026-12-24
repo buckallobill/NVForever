@@ -1022,6 +1022,11 @@ impl PhysWorld {
             }
             if o.motion == Motion::Dynamic {
                 self.set_mass(body, o.material.mass);
+                // No volume and no mass would make it stand like a wall against whatever meets it.
+                if self.w.bodies[body].mass() <= 0.0 {
+                    self.w.bodies[body].set_additional_mass(1.0, false);
+                    self.w.bodies[body].recompute_mass_properties_from_colliders(&self.w.colliders);
+                }
                 self.heavy_unpushed(body);
             }
             if o.motion == Motion::Dynamic && !blown {
@@ -1707,6 +1712,15 @@ impl PhysWorld {
     /// The mass of a reference's heaviest dynamic body; `None` without one.
     pub fn ref_mass(&self, form_id: u32) -> Option<f32> {
         self.refs.get(&form_id)?.iter().filter_map(|&b| self.w.bodies.get(b).filter(|x| x.is_dynamic()).map(|x| x.mass())).max_by(f32::total_cmp)
+    }
+
+    /// The mass of a loose reference, one a vehicle or a bike can knock away: its heaviest
+    /// dynamic body. `None` for anything fixed and for a vehicle.
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        if self.vehicles.contains_key(&form_id) {
+            return None;
+        }
+        self.ref_mass(form_id)
     }
 
     /// The centre of mass of a reference's first body, game units.
@@ -2522,6 +2536,11 @@ pub struct Queries<'a> {
 }
 
 impl Queries<'_> {
+    /// [`PhysWorld::loose_mass`].
+    pub fn loose_mass(&self, form_id: u32) -> Option<f32> {
+        self.world.loose_mass(form_id)
+    }
+
     /// Let rays stop on the boxes round mod rigs ([`PhysWorld::set_rig_box`]). Only for
     /// weapon fire: every other ray passes them.
     pub fn meeting_rig_boxes(mut self) -> Self {
