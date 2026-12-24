@@ -229,6 +229,10 @@ impl Game<'_> {
         if name == "holsterweapon" {
             return crate::nvse_hud::call(self, &name, subject, args);
         }
+        // Takes the player's weapon out where the player could, once: not a script's hold.
+        if name == "setweaponout" {
+            return Some(self.code_mod_weapon_out(subject, args));
+        }
         // Ends the actor's special idle, as PlayIdle (callable already) starts one.
         if name == "stopidle" {
             let Some(actor) = subject else {

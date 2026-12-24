@@ -593,7 +593,7 @@ impl Plugin for PlayerPlugin {
                     .after(PlaySet::Input)
                     .before(PlaySet::Physics),
             )
-            .add_systems(Update, crate::control::tell_scripts.after(MoveStep::Scripts).before(PlaySet::Scripts))
+            .add_systems(Update, (crate::control::tell_scripts, crate::control::take_mod_draw).chain().after(MoveStep::Scripts).before(PlaySet::Scripts))
             .add_systems(Last, crate::control::report_locks)
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             // `interior_net` reads a seamless crossing (#5771), also in apps without its plugin.

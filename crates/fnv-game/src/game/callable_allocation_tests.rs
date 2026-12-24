@@ -403,3 +403,67 @@ fn code_mod_holster_puts_the_local_players_weapon_away() {
         assert_eq!(g.hud.weapon_asks, [(FormId::PLAYER_REF, false)], "guest: {guest}");
     }
 }
+
+/// A code mod's SetWeaponOut files one draw for the local player, on the host and on a
+/// co-op guest, without a script's lasting hold; 0 and a later HolsterWeapon take it back.
+#[test]
+fn code_mod_weapon_out_asks_for_one_draw() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    for guest in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = guest;
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        assert!(!g.take_draw_ask(), "nothing without a call");
+        assert_eq!(g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+        assert!(g.hud.forced_out.is_empty() && g.hud.weapon_due.is_empty() && g.hud.weapon_asks.is_empty(), "guest: {guest}");
+        assert!(g.take_draw_ask(), "guest: {guest}");
+        assert!(!g.take_draw_ask(), "one call, one draw");
+        for (name, args) in [("HolsterWeapon", vec![]), ("SetWeaponOut", vec![XVal::Num(0.0)])] {
+            g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+            assert_eq!(g.invoke_gameplay_extender(name, &ctx, &args), Some(Ok(XVal::Num(0.0))));
+            assert!(!g.take_draw_ask(), "{name}");
+            assert_eq!(std::mem::take(&mut g.hud.weapon_asks), [(FormId::PLAYER_REF, false)], "{name}");
+        }
+    }
+}
+
+/// It is an error for anybody but the player, and files nothing.
+#[test]
+fn code_mod_weapon_out_is_for_the_player_only() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    for on in [Some(FormId(0x7A01)), None] {
+        let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        for out in [1.0, 0.0] {
+            assert!(matches!(g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(out)]), Some(Err(_))), "{on:?} {out}");
+        }
+    }
+    assert!(!g.hud.draw_ask && g.hud.weapon_asks.is_empty() && g.hud.forced_out.is_empty());
+}
+
+/// Restrained, unconscious, dead or in a menu the player cannot draw, so a mod's ask is
+/// dropped, not kept until it could be done.
+#[test]
+fn code_mod_weapon_out_is_dropped_where_the_player_cannot_draw() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    let set: [(&str, fn(&mut Game, bool)); 4] = [
+        ("restrained", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().restrained = on),
+        ("unconscious", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().unconscious = on),
+        ("dead", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().dead = on),
+        ("menu", |g, on| g.menu = on.then_some(1002)),
+    ];
+    for (what, set) in set {
+        set(&mut g, true);
+        g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+        assert!(!g.take_draw_ask(), "{what}");
+        set(&mut g, false);
+        assert!(!g.take_draw_ask(), "{what}: not kept");
+        g.invoke_gameplay_extender("SetWeaponOut", &ctx, &[XVal::Num(1.0)]).unwrap().unwrap();
+        assert!(g.take_draw_ask(), "{what}: over");
+    }
+}

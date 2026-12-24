@@ -51,6 +51,9 @@ pub struct HudState {
     pub weapon_due: BTreeMap<FormId, (bool, u64, bool)>,
     /// Draws (true) and holsters for the engine to take.
     pub weapon_asks: Vec<(FormId, bool)>,
+    /// A code mod asks for the player's weapon to come out as by the player's own key
+    /// ([`Game::take_draw_ask`]).
+    pub draw_ask: bool,
 }
 
 impl Default for HudState {
@@ -66,6 +69,7 @@ impl Default for HudState {
             forced_out: BTreeSet::new(),
             weapon_due: BTreeMap::new(),
             weapon_asks: Vec::new(),
+            draw_ask: false,
         }
     }
 }
@@ -162,6 +166,31 @@ impl Game<'_> {
                 self.hud.weapon_asks.push((a, out));
             }
         }
+    }
+
+    /// A code mod's `SetWeaponOut` (`script.call`), for this machine's player only. 1 files
+    /// one draw as by the player's own key: unlike a script's it holds nothing drawn, and
+    /// it is dropped where the player could not draw ([`Game::take_draw_ask`]). 0 is
+    /// HolsterWeapon [design].
+    pub(crate) fn code_mod_weapon_out(&mut self, subject: Option<FormId>, args: &[XVal]) -> Result<XVal, String> {
+        if subject != Some(FormId::PLAYER_REF) {
+            return Err("SetWeaponOut from a code mod works on the player only".to_string());
+        }
+        if num(args, 0, 1.0) == 0.0 {
+            return call(self, "holsterweapon", subject, &[]).unwrap_or(Ok(XVal::Num(0.0)));
+        }
+        self.hud.draw_ask = true;
+        Ok(XVal::Num(0.0))
+    }
+
+    /// Take the code mods' ask to draw the player's weapon: true when one is filed and the
+    /// player is alive, conscious, unrestrained and in no menu or conversation. A refused
+    /// ask is gone, not kept for later. The engine checks what only it knows (controls
+    /// off, seats, mounts, V.A.T.S.).
+    pub fn take_draw_ask(&mut self) -> bool {
+        std::mem::take(&mut self.hud.draw_ask)
+            && !self.in_menu()
+            && !self.extra.get(&FormId::PLAYER_REF).is_some_and(|e| e.dead || e.restrained || e.out_cold())
     }
 
     /// The actors fighting the player that the compass shows, nearest first, with their
@@ -289,6 +318,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.extra.entry(who).or_default().weapon_out = false;
             g.showoff.unholster_pending.remove(&who);
             g.hud.weapon_due.remove(&who);
+            if who == FormId::PLAYER_REF {
+                g.hud.draw_ask = false;
+            }
             g.hud.weapon_asks.push((who, false));
             if g.hud.forced_out.contains(&who) {
                 g.weapon_change(who, true, true);

@@ -252,6 +252,17 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   and on a co-op guest alike. It locks nothing: the player can draw again at once. It needs
   `script.functions` and `game.write`. `DisablePlayerControls` does nothing on a guest, so
   use this instead.
+- **Take the weapon out (`SetWeaponOut`, Luau, through `script.call`):**
+  `script.call("SetWeaponOut", 0x14, { 1 })` draws the local player's weapon at the next
+  frame, on the host and on a co-op guest alike, as if they had pressed Ready Item.
+  Anybody but the player is an error. Where the player could not draw, it does nothing and
+  the ask is not kept for later: in a menu or a conversation, on furniture, in a vehicle,
+  in V.A.T.S., restrained, unconscious or dead, or with the fighting controls off. (On a
+  mount a mod attached the player to it draws.) Unlike a script's `SetWeaponOut 1`
+  it holds nothing drawn, so the player and `HolsterWeapon` can put the weapon away for
+  good; `{ 0 }` is `HolsterWeapon`. Read the outcome with `IsWeaponOut` once the draw has
+  played. It needs `script.functions` and `game.write`, and raises a Luau error when refused
+  or on a build without it: wrap it in `pcall`.
 - **End an idle (`StopIdle`, Luau, through `script.call`):**
   `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
   package's or a script's) at the next frame. The game may start another right after: an

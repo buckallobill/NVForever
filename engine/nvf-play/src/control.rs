@@ -805,6 +805,43 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     }
 }
 
+/// A code mod's SetWeaponOut ([`fnv_game::game::Game::take_draw_ask`]): the player's weapon
+/// comes out as by Ready Item, and only where that key would draw it and it would stay out:
+/// not in a menu, on furniture, on an engine ride, in V.A.T.S. or with the fighting controls
+/// off. After [`tell_scripts`], so a holster asked for before it in the same frame does not
+/// undo it.
+pub fn take_mod_draw(
+    mut control: ResMut<PlayerControl>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+    state: Res<State<PlayState>>,
+    locks: Option<Res<ControlLocks>>,
+    (seat, ride): (Option<Res<crate::furniture::PlayerSeat>>, Option<Res<crate::codemod_ride::RideToggle>>),
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
+    (phase3f, phase3g): (Option<Res<crate::codemod_p3f::Phase3fBridge>>, Option<Res<crate::codemod_p3g::Phase3gBridge>>),
+) {
+    let Some(mut script) = script else { return };
+    // Read first: the script state counts as changed only in a frame with an ask.
+    if !script.rt.as_ref().is_some_and(|rt| rt.game.hud.draw_ask) {
+        return;
+    }
+    let willing = script.rt.as_mut().is_some_and(|rt| rt.game.take_draw_ask());
+    let refused = !willing
+        || *state.get() != PlayState::Playing
+        || locks.as_deref().is_some_and(|l| l.fighting)
+        // A seat a mod attached the player to keeps the weapon usable.
+        || seat.as_deref().is_some_and(|s| s.hold.is_some() && !s.attached)
+        || ride.as_deref().and_then(crate::codemod_ride::RideToggle::pose).is_some()
+        || vats.as_deref().is_some_and(crate::vats_mode::VatsMode::holds_input)
+        || phase3f.as_deref().is_some_and(crate::codemod_p3f::Phase3fBridge::has_modal_open)
+        || phase3g.as_deref().is_some_and(crate::codemod_p3g::Phase3gBridge::is_devtools_open);
+    if refused {
+        info!("a mod asked for the player's weapon: not drawn, the player could not draw now");
+    } else if !control.weapon_out {
+        control.weapon_out = true;
+        info!("a mod asked for the player's weapon: drawn");
+    }
+}
+
 pub fn report_locks(mut exit: MessageReader<AppExit>, locks: Res<ControlLocks>, stats: Res<LockStats>) {
     if exit.read().next().is_none() || stats.changes == 0 {
         return;
@@ -2285,6 +2322,9 @@ pub fn place_camera(
         }
     }
 }
+
+#[cfg(test)]
+mod mod_draw_tests;
 
 #[cfg(test)]
 mod tests {

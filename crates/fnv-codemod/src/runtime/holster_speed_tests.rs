@@ -109,3 +109,52 @@ end
         );
     }
 }
+
+#[test]
+fn a_luau_mod_takes_the_players_weapon_out_on_a_guest_too() {
+    for guest in [false, true] {
+        let dir = tempdir().unwrap();
+        let pkg = package(
+            dir.path(),
+            "weapon-out",
+            "0.3",
+            r#""script.functions", "game.write""#,
+            r#"
+function on_init()
+    assert(not pcall(script.call, "SetWeaponOut", nil, { 1 }))
+    script.call("SetWeaponOut", 0x14, { 1 })
+end
+"#,
+        );
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        let fixture = WorldFixture::new();
+        let mut game = fixture.game();
+        game.coop_guest = guest;
+        host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+        assert!(game.hud.forced_out.is_empty(), "guest: {guest}");
+        assert!(game.take_draw_ask(), "guest: {guest}");
+    }
+}
+
+#[test]
+fn taking_the_weapon_out_without_game_write_is_refused() {
+    let dir = tempdir().unwrap();
+    let pkg = package(
+        dir.path(),
+        "weapon-out-denied",
+        "0.3",
+        r#""script.functions""#,
+        r#"
+function on_init()
+    assert(not pcall(script.call, "SetWeaponOut", 0x14, { 1 }))
+end
+"#,
+    );
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    host.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(!game.hud.draw_ask, "nothing was filed");
+}
