@@ -26,6 +26,13 @@ checks.
 | Capability token | WIT interface (`nvforever:api@0.4.0`) | Purpose |
 | --- | --- | --- |
 | `audio.radio` | `radio-audio` | Zero-ESP Pip-Boy radio stations, DJ queues, and adaptive multi-stem music |
+| `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
+| `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
+| `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
+| `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
+| `game.read` *(0.1+)* | `water` | How high the water stands at a point |
+| `game.write` *(0.1+)* | `container-rules` | What the player may put into a mod's own container, and what the menu says when not |
+| `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
 | `world.destruct` | `world-destruct` | Destructible props, glTF fracture stages, Rapier debris, collision/navmesh breach |
@@ -50,6 +57,11 @@ motion tier design and budgets.
 | `physics.rig` | `physical-rig` | Powered physical rigs on living actors |
 | `debug.draw` | `motion-debug` | Motion-tier debug shapes (development only) |
 | `anim.assets` | `anim-assets` | Read package animation assets and engine clip data |
+
+Rig commands are taken whatever the actor is doing, one `suspended` by the engine's idle or
+on furniture too: with its root body powered or limp the idle ends and it leaves the
+furniture, as when knocked out. A command the engine cannot take returns an error: `denied`
+for an actor dead, out cold or in a conversation, `not-found` while no rig is built.
 
 All API `0.1`–`0.3.1` tokens (including `net.sync` and consent-gated
 `render.shader`) remain available under `api = "0.4"`.
@@ -245,3 +257,352 @@ are Wasm-only.
   `close-dialogue-scene`.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
+
+## Balance ring (`balance-game`, `ui.menus`)
+
+`ui_menus.balance_start(spec)` puts a ring on the screen with a small circle the
+player keeps inside it while it is pushed about, with the mouse, the left stick
+or the movement keys. The field's radius is `1`; `ring` (`0.05..1`) is the ring,
+`ball` (default `0.14`) the circle, `push` and `push_gap` how hard and how often
+it is thrown, `hold_secs` the time inside that wins, `out_secs` the time outside
+in one go that loses. Tab or the pad's B gives up. The player's movement, view
+and attack are held while it runs. It runs on the calling machine only, one at a
+time; poll `balance_state()` for `countdown`, `running`, `won` or `lost`, and
+call `balance_stop()` when done. See `examples/codemods/balance-ring`.
+
+## Holding the shot and the crosshair (`input.bind`, `crosshair`)
+
+For a mod whose player cannot always line a shot up: firing over the back of a mount or out of a
+vehicle's window, a two-handed act, a scripted moment. The holds are names of
+`consume-control`, like `stance` and `ride`, so they last one frame and a mod that stops,
+reloads or fails lets go at once. Call them each frame.
+
+- `consume-control("gunfire")`, in Luau `input.hold_fire()`: no shot or throw starts, so no
+  ammo, sound or recoil, also for automatic weapons; what was winding up stays in. The
+  trigger itself stands: a button still held fires once the mod lets go (a semi-automatic
+  weapon its one shot). Melee and VATS mode's shots are not held. `consume-control("attack")`
+  is the other choice: it takes the pull away, and the player has to press again.
+- `consume-control("crosshair")`, in Luau `hud_overlay.hide_crosshair()`: the crosshair is off
+  for that frame and the prompt under it stays, so a mod can draw a mark of its own there
+  with `hud-overlay`.
+- `consume-control("sights")`: a gun is not aimed, so no sights or scope come up and the
+  view does not zoom; an aim already up goes down, and a toggled one is dropped. A melee
+  block is left alone. For a shot the mod holds, so the player is not left looking down
+  sights that will not fire.
+- `crosshair.visible()`, in Luau `hud_overlay.crosshair().visible` (`ui.overlay`): whether the
+  engine's crosshair shows, as last drawn. False in menus, down true iron sights or a scope,
+  and when the player has it off; a mod's own hold does not count. Draw a mark in the
+  crosshair's place only while it is true.
+
+See `examples/codemods/hold-fire`.
+
+A mod camera that stands for the player's own eye (a layer with a position and `hide-head`)
+can see a gun as on foot. While it calls `input.consume_control("first-person-arms")` each
+frame (`input.bind`) and a gun is drawn, the first-person arms and gun are drawn at that camera
+and the body's own arms and weapon are not, so the hip hold and the sights are the usual ones.
+Holstered, with a melee or thrown weapon, and without the call, the view shows the body's arms.
+Only this screen's picture changes: other players see the whole body as before.
+
+## Added lines on the game's prompt
+
+A mod's own actions can stand in the prompt the game draws under the crosshair, in its font,
+size, colour and place:
+
+```
+E) Ride
+G) Actions
+Shedwin
+```
+
+No new call: the action word the mod already gives carries them, split by U+2063
+(`"\u{2063}"`, M below), three parts for each line: word, keyboard or mouse key, controller
+button. The engine shows the key of the device in use and adds the ")".
+
+- A vehicle (`vehicles.set_use_prompt`, label of 1..=160 bytes):
+  `verb M name M word M key M pad_key`. An empty name keeps the vehicle's own. A ride mesh
+  takes no name part: `verb M word M key M pad_key`.
+- An interactable or activator prompt (`world_builder.register_interactable`, `action` of up to
+  96 bytes): `verb M word M key M pad_key`.
+
+The lines appear and go with the prompt and stay under "E)" at its left edge. Past two lines the block grows upward from the name, so it stays in the view. With an empty
+verb they show alone, the first one where "E)" would be. The mod still reads its own key and
+does the action. Engines without this draw the first added action on the "E)" line.
+
+## The player's HUD colour (`crosshair`, `ui.overlay`)
+
+`crosshair.hud-color()`, in Luau `hud_overlay.color()`, gives `{ r, g, b }`, 0 to 1 each: the
+colour the player has the HUD and the menus in (the `hud-colour` setting, a custom one too), at
+full brightness. A mod's own prompts and signs drawn in it match the game's. The player may
+change it at any time, so ask again when drawing instead of keeping the first answer:
+
+```lua
+local c = hud_overlay.color() or { r = 1, g = 1, b = 1 }
+hud_overlay.update_text(label, { text = "Ride", x = 0.5, y = 0.6, color = { r = c.r, g = c.g, b = c.b, a = 1 } })
+```
+
+## Other players (`coop-players`, `net.sync`)
+
+`coop_net.peer_actor(peer_id)` gives the actor standing for another player in
+this world, for calls that take a reference (bone positions, ropes, effects).
+`coop_net.friendly_fire()` is whether the host lets players hurt each other
+(true outside co-op). See `examples/codemods/coop-players`.
+
+## How high the water stands (`water`, `game.read`)
+
+`water.surface-at(point)`, in Luau `spatial.water_height(pos)`, gives the height of the surface of
+the water a point is in or over: the one the player swims at, for lakes and rivers and for placed
+pools. It is `nil` where there is no water. A cell with water has one height for all of its ground,
+the dry ground too, so compare it with the ground:
+
+```lua
+local top = spatial.water_height(pos)
+local hit = spatial.raycast({ x = pos.x, y = pos.y, z = pos.z + 100 }, { x = pos.x, y = pos.y, z = pos.z - 2000 })
+local depth = top and hit and math.max(0, top - hit.point.z) or 0
+```
+
+Placed water counts from above it down to its own bottom. Rays go through water.
+
+## What goes into a mod's container (`container-rules`, `game.write`)
+
+`container-rules.set-rules(container, rules)`, in Luau `inventory.set_rules(ref, rules)`, says
+what the player may put into a container of the mod's own: a reference made from its
+`content.define_world_object({ kind = "container" })`. An item that may not go in never leaves
+the player: a worn one stays on, no stack asks "how many?" first, and the container menu shows
+the mod's line until the next command.
+
+```luau
+assert(inventory.set_rules(rack, {
+    only = {                                    -- left out: every item may go in
+        { item = rifle, most = 4, text = "All four hooks are taken." },
+        { item = scope },                       -- any number
+    },
+    text = "Only rifles go on this rack.",      -- for everything else
+    quest_text = "A quest needs that.",         -- given: quest items stay with the player
+    max_weight = 60,
+    weight_text = "The rack would not hold that.",
+}))
+inventory.set_rules(rack, nil)                  -- everything goes in again
+```
+
+- `most` is how many of the item the container holds in all; 0 refuses it with its own `text`.
+  A whole stack gives what still fits, and Store All leaves the rest with the player.
+- The newest rules count, also while the menu is open. So a mod can work out what still fits
+  from what is inside and set the rules again when that changes.
+- Up to 64 items, each once, and texts of one line up to 120 characters. Without a text the
+  menu says "That does not go in here."
+- Taking things out is never refused. What scripts and mods put in is not looked at.
+- Not saved, and gone with the mod: set them again after a load.
+- In co-op the rules hold on the machine they were set on, for the player there. Set them in
+  every player's game for a container that more than one of them can open.
+
+## Item looks (`item-looks`, `content.define`)
+
+These two calls extend `content.define_weapon`, whose `clone_from` and `model` say how the weapon
+is held and drawn. They are an interface of their own because the `weapon-def` record of
+API 0.2 is fixed, and no earlier call hides the weapon an actor holds: `body-visibility` hides the
+player's whole body, and `put-weapon-away` holsters.
+
+- `set-item-icon(item, icon)` gives an item this mod defined a picture for the
+  menus, an `assets/....png` or `.dds` of the mod; `none` takes it away. In Luau
+  it is the `icon` of `content.define_weapon`.
+- `set-held-shown(actor, weapon, shown)` hides or shows the model of a weapon
+  this mod defined while `actor` holds it, in the hand and on the hip. In Luau
+  `content.set_held_shown(actor, weapon, shown)`. Use it while the mod draws the
+  weapon itself, such as a thrown one in the air. The actor keeps its stance.
+  - The player (`0x14`) needs only `content.define`; any other actor also needs
+    `game.write`.
+  - Another weapon the actor takes is never hidden. Hiding ends when the actor
+    puts the weapon away for another, and when the mod ends. A weapon may be
+    hidden up to 2 seconds before it reaches the hand.
+  - It changes only what this machine draws. In co-op each player's own copy of
+    the mod hides it there.
+
+What a weapon looks like in the first place is under
+[Weapons](README.md#weapons).
+
+## Surfaces (`surface`, `render.material`)
+
+A rig, mesh instance or vehicle of the mod can look other than its model file says:
+its named materials get layers (dirt, frost, a second paint), the layers can be wiped
+off, and small marks can be put on it. The target of a call is a handle, or the
+`persist_id` of a persistent object, drawn or not. Rust guests use
+`nvforever_codemod::v04::surface`; Luau has the `surface` table.
+
+```lua
+surface.set(handle, { materials = { Body = { layers = {
+    { name = "dust", mask = "up", color = {0.5, 0.4, 0.3}, strength = 0.6, wipe = 1 },
+    { name = "damp", mask = { height = {0.0, 0.4} }, color = {0.3, 0.3, 0.3}, blend = "multiply" },
+} } } })
+surface.set(handle, { layers = { damp = 0.2 } })                              -- strengths by name
+surface.set(handle, { layers = { dust = { cutoff = 0.3, roughness = 0.9 } } })  -- and cutoff, color, roughness
+surface.wipe(handle, { at = hit, radius = 12, layers = {"dust"}, amount = 0.3 }) -- one stroke
+surface.wipe(handle, { layers = {"damp"}, amount = 0.3 })                     -- the whole object
+local id = surface.add(handle, { sheet = "assets/marks.png", grid = {4, 4}, cell = {2, 1},
+    at = hit, normal = normal, size = 8 })
+surface.add(handle, { sheet = "textures/signs/sign01.dds", area = {0.1, 0.2, 0.6, 0.9}, background = "dark",
+    tint = {0.8, 0.5, 0.1}, painted = true, part = "lid", space = "rest", at = {0.4, 0.7, 1.1}, normal = {1, 0, 0}, size = 0.5 })
+surface.set_mark(handle, id, { strength = 0.5 })
+surface.remove(handle, "all")                                                 -- or an id, {near, radius} or {part = "lid"}
+surface.set(handle, nil)                                                      -- the file's own look
+```
+
+- **Layers** lie on each other in order. `mask` is a picture's channel, a height range,
+  `"up"`, or nothing for everywhere. `strength` is only where a layer starts: an object that
+  already has a layer of that name keeps its own, so a mod can give the same look at every start.
+  `layers` beside `materials` changes a layer's strength, cutoff, color and roughness in place. It is cheap
+  enough for a fade over many frames, and co-op sends only those values. Cutoff, color and roughness
+  come from the look again when the look is given again; put `layers` in the same call to avoid a step.
+- **Base.** `base_map` takes the place of the file's own base colour picture, alpha too, on its texture layout.
+  With a `color_map` or `base_color` the colour is 2 x base x `color_map` x `base_color`, so a mid-grey base
+  shows them as they are.
+- **Wiping** takes `amount` off (negative puts it back). With `at` it works in a spot and
+  needs a layer with a wipe group (`wipe = 1..4`); layers of one group are wiped together. Without
+  `at` it is the whole object. A new full layer over a wiped one: `amount = -1`.
+- **Marks** can have relief (`normal_map`, green up as in glTF) and shade, roughness and metal (`orm`), pictures with the same cells
+  as `sheet`. A mark put on at a world point keeps the names of the model's nodes it lies on, so
+  `surface.remove(handle, { part = "lid" })` takes off all on that node and on the nodes under it. With `at` in rest
+  space give the name yourself (`part = "lid"`): when the model has a node of that name the mark goes on it,
+  and turns with it.
+- **Signs.** `sheet` may also be a `textures/....dds` of the player's own game or of a mod it has loaded; it is
+  read there and never copied, and a player without the file sees nothing there (one line in the log).
+  `area` is the part of the picture to use, as fractions {left, top, right, bottom}; it keeps its shape and
+  `size` is its longer side. `background` says what to leave out: `"alpha"` (the usual), `"dark"`, `"light"` or a
+  colour, or `{ of = ..., low = ..., high = ... }` with own limits: at `low` or under it a point is left out, at
+  `high` or over it it stays whole. The values are 0 to 1 of the picture as stored: alpha, how light, how dark,
+  how far from the colour. `tint` gives it one colour, and
+  `brightness` (0 to 4, usually 1) makes a dull picture clearer. All of these work on the mod's own pictures too, without
+  `normal_map` and `orm`.
+- **Painted marks** (`painted = true`) are part of the paint: vehicle paint's wear, the layers and wiping go over
+  them as beside them, and they are the last to go when an object has more than 40 marks. On one part a later picture goes over an
+  earlier one, and bullet holes go over both. `remove` with `"all"` or a place takes them
+  too: to clear bullet holes only, remove those by id or part. On a look with a
+  `base_map`, that picture's alpha says where paint is left (1) and where the mark is missing with it (0).
+- **Spaces.** `at` is in game units (`space = "world"`, the default) or in the model file's
+  own space in its rest pose (`"rest"`); radius and size go with it. A world point may lie
+  up to 7 units off the drawn model. A mark's may lie farther, as a hit on the simple shape round
+  a body does: it goes on the first surface facing it within 140 units along its normal, behind the
+  point or else in front of it. A point with no such surface is dropped, and the log says how far
+  off the nearest is. `add` gives an id before that is known: a mark that `list` still does not show
+  some frames later was dropped. What is kept, and what `list` tells, is in rest space.
+- **Saves.** The look of a persistent object is saved with it, wiping and marks included, and
+  goes when the object goes. While its mod is missing, object and look are kept and not drawn.
+  A handle without a `persist_id` has its look for as long as the handle lives.
+- **Co-op.** The host's looks are everyone's. A guest may only `wipe`: the host does it, if the
+  guest stands by the object, and it comes back to all. Any other write to a host's object is
+  `denied` on a guest. For a guest's own copy of a host's object, `surface.mirror(handle, persist_id)`
+  makes the handle show it.
+- **Limits.** 8 materials, 16 layers each and 64 in all, 4 with tiles and 4 mask pictures per
+  material, 40 marks (the oldest goes) per object; 128 objects and 128 writes a frame per mod;
+  128 objects in a save. Pictures are `assets/` paths. A spot is as fine as the model's box
+  cut into 32 parts each way.
+
+`{ reference = id }` and `{ item = id }` are reserved for placed objects and items and fail.
+
+## What a rig or vehicle is struck as
+
+A shot, a blow or a blast shows the game's own effect, sound and debris for the
+material it meets. A mod's rigs and vehicles have none unless the mod names one, and
+are struck as dirt.
+
+```luau
+-- A rig, under `anim.rig` (`rig-joints@0.4.0`)
+assert(anim_ik.set_rig_hit_material(rig, "organic"))
+-- Every vehicle of a key this mod has defined, under `vehicles.control` (`vehicle-motion@0.4.0`)
+assert(vehicles.set_hit_material("crawler", "metal"))
+```
+
+The names are the game's impact materials: `stone`, `dirt`, `grass`, `glass`, `metal`,
+`wood`, `organic`, `cloth`, `water`, `hollow_metal`, `organic_bug` and `organic_glow`.
+Any other gives `nil` and an error that lists them. `nil` takes the material away.
+
+- With a material the game leaves no decal of its own on the body: that would hang in
+  the air once the body moves. Draw your own marks with the `surface` calls.
+- A rig has one material. Weapon fire meets the box round the whole rig, not the shapes
+  of `rig_collision.set_rig_colliders`, so a part cannot have another. A blast beside a
+  rig shows the ground's.
+- The effect starts where the shot met that box, which can be a little off the model.
+- In co-op, set it in every player's game, as the rig is spawned or the vehicle defined.
+  Whoever shoots sends the others the effect their own game chose.
+- The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
+  game's collision material nearest to the name.
+
+## Rigs drawn between writes, and joints held at a bone
+
+A mod writes its rig once a movement step; the screen draws more often than that,
+or less. `rig-joints@0.4.0` has two options for what happens in between, both for
+any rig from `anim_ik.spawn_skinned_rig`, under `anim.rig`. Neither changes what
+the mod, the physics or other players read.
+
+**`anim_ik.set_rig_drawing(rig, drawing)`** is for the rig's place, its joints and
+the IK targets on it:
+
+| `drawing` | Between two writes | While the next write is not there yet |
+|---|---|---|
+| `"ahead"` (the default) | blended | goes on along the last movement, for at most two steps |
+| `"between"` | blended | stays at the newest write, never past it |
+| `"written"` | the newest write | the newest write |
+
+Leave `"ahead"` for whatever keeps moving as it did: a vehicle, a mount. Take
+`"between"` for a rig that may change its shape at any step, such as a rope: going
+on from a sudden change draws a shape the mod never wrote. It costs time instead.
+A mod that hears of a frame's steps in the next frame is drawn that many steps
+later, at most two, so beside an `"ahead"` rig it trails a little.
+
+**`anim_ik.tie_rig_joint(rig, joint, tie)`** holds a joint at the bone of a living
+actor. The bone is taken as this very frame draws it, with animation, IK, the view's
+swing and the first-person arms' own field of view in it. A bone from
+`anim_ik.actor_bone` is a frame old by the time a rig written to it is drawn.
+
+```luau
+assert(anim_ik.set_rig_drawing(rope, "between"))
+assert(anim_ik.tie_rig_joint(rope, "Ring0", {
+    actor = 0x14, bone = "Bip01 R Hand",
+    pos = {x = 6, y = 1.9, z = -3.2},      -- on the hand's own axes, in game units
+    follow = {"Ring1", "Ring2", "Ring3"},  -- nearest first
+}))
+-- When the hand lets go
+assert(anim_ik.untie_rig_joint(rope, "Ring0"))
+```
+
+- `first_person`: for the player, `true` is their own arms and `false` the whole
+  body. Left out, it is whichever of the two is in view. Other actors have one body.
+- `rot`: turns the joint with the bone, as the rotation from the joint's axes to the
+  bone's. Left out, the joint keeps the turn the mod wrote.
+- `weight`: 0 as written, 1 (the default) at the bone. Raise it over a few steps to
+  bring a joint to a hand without a jump.
+- A joint has one tie. A new one replaces it; destroying the rig drops them all. A
+  tie to an actor or a bone that is not there leaves the joint as written.
+
+**How the rest moves along.** The tied joint is shifted from where it was written to
+the bone. Each joint in `follow` gets a share of that shift: `1 - way / length`, where
+`way` is the distance to it along the listed joints and `length` the distance to the
+last one. So the first gets nearly all of it and the **last one listed none**: it is
+where the untouched part begins. No gap between two neighbours grows by more than
+`shift / length` of itself, so list enough joints for the shifts you expect: 15 units
+over a list 150 units long stretch it by a tenth. A joint that hangs from a tied or
+following one in the skeleton and is not listed goes along with it whole. Followers
+keep their own turn. A joint two ties list gets both shares, so a rope can be held at
+both ends. At most 64 joints follow one tie.
+
+Keep writing the rig as before: the tie only closes what is left between the last
+write and the frame. The arms are drawn over the world, so a rope behind the hand
+does not cover it. See the [held rope example](../../examples/codemods/held-rope/main.luau).
+
+## Seats and mounts: in the air, waiting, fast travel
+
+A player in a vehicle's seat, on a ride or attached to a mount counts as in the air only while
+that is: a car or bike by its own wheels, a mount the engine only carries the player on by what
+its mod says. Waiting, fast travel, scripts and falls all go by this, so a parked car is on the
+ground and a long drive downhill is no fall.
+
+A mod tells the engine about its own mount with `script.call`, while the player is on it; both are
+forgotten when the player gets off.
+
+| Call | What it says |
+| --- | --- |
+| `script.call("SetRideAirborne", nil, { 1 })` | The mount is off the ground (a jump); `{ 0 }` when it lands. |
+| `script.call("SetRideWaitText", nil, { text })` | What the Wait key answers on this mount, up to 160 characters; `""` for the engine's own "You cannot wait while in a vehicle." |
+
+Waiting is always refused in a seat or on a mount (the Wait Anywhere tweak excepted). Fast travel
+from one is allowed on the ground and at no more than a little over a running player's speed.
+A car stays where it is when the player fast travels out of it.

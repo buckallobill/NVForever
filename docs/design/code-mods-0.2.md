@@ -305,9 +305,33 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
   - Dynamic namespaced action registry (`register-action`, `is-pressed`, `just-pressed`,
     `just-released`, `axis`) sitting beside vanilla `Bindings` without stealing vanilla binds,
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
-    pause/menu/focus loss or owner retirement.
+    menu/focus loss or owner retirement (the event alone: `is-pressed` goes false and
+    `just-released` stays false, as the player did not let go). The pause menu and photo mode (outside co-op) hold the
+    actions instead (`DynamicInputRegistry::hold`): no edge while held, and after it a button let
+    go of meanwhile is up with a `Released` event but no `just-released` [design: a queued
+    release threw a swinging lasso as photo mode opened; a mod that keeps a button by its events
+    would stay stuck without one].
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
-    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`.
+    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. Consuming `vats` every
+    frame keeps V.A.T.S. shut by any key, pad button or touch button, and closes its target
+    screen if it is open (a shot already playing finishes). The name `stance` is not a key:
+    consuming it every frame holds the player standing, as being mounted does, for a mount
+    the engine cannot see (a rider moved by velocity, a climb not yet attached). Two more
+    names are not keys and work the same way, frame by frame. `turn` keeps the player's body
+    turned as it is in third person while looking around turns the camera alone, for steps the
+    body must finish first (climbing out of a vehicle); when no mod asks any more the body
+    comes round to where the camera looks. In first person the view is the body, so nothing is
+    held. `ride` holds the bike the player rides: no gas, reverse, steering or lean, and its
+    handbrake is on. A co-op guest's bike is held by the guest's own game, which sends the
+    host those controls. Neither takes a key from anyone.
+  - `consume-control("pause")` is not a control: asked every frame while a mod's own menu is
+    open, it keeps Esc (and a controller's Start) from the pause menu. A press is held by what
+    was asked the frame before, so a menu that closes on it still keeps it; `register-action`
+    takes `Escape` so the mod hears the press. It lets go the frame after the mod stops asking,
+    when the mod is unloaded, reloaded or stopped by an error, and on leaving the world. No mod
+    can lock the player out: two presses in a row (within 3 s of each other) are held, the third
+    opens the pause menu [design]. A controller's Menu Mode (B) is held with the `pipboy` name.
+    Engines without it refuse the name and `Escape`, and Esc pauses as before.
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying
@@ -417,6 +441,11 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
+  - A defined weapon has its own entry in the renderer's weapon table, copied from its
+    `clone-from`: stance, grip, holster place and clips for the player, NPCs and other
+    players. Its `model` replaces the cloned one in the hand, on the hip and on the ground
+    (`engine/nvforever/src/codemod_weapons.rs`); a `.glb` is turned into a `.nif` in memory
+    (`codemod_weapon_model.rs`) and served to the ordinary loaders by `fnv_vfs::Vfs::provide`.
   - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
     game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
     when it is playable and its least level is 1 or more, the Pip-Boy lists it once
@@ -500,6 +529,11 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     thrust/rudder), and `vtol-aircraft` (collective lift, cyclic pitch/roll/yaw, aerodynamic drag).
   - Bounded `apply-force` / `apply-torque` (converted via `PhysParams::units_per_metre`) and
     per-frame collision impulse draining into `events-v02::vehicle-impact`.
+- **[Rig collision](rig-collision.md)** uses `world.collide` to bind kinematic
+  primitives to an owned skinned rig. The host excludes attached actors.
+- **General actor seats** use the [attachments interface](actor-anchors.md) with
+  `actors.attach`. A mod can use a world reference or an owned vehicle slot, and
+  API 0.3 adds owned skinned rigs as a source of joint transforms.
 - **Reciprocal Seat Occupancy & Articulated `.glb` Rendering:**
   - `mount-actor` / `dismount-actor` suspend player walking/fall/inertia bookkeeping via
     `PlayerSeat` (`hold` + `game = true`), lock actors to authoritative seat poses, and dismount
@@ -508,6 +542,42 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
   - Named child nodes inside sandboxed `.glb`/`.gltf` vehicle models are tracked per vehicle
     so `set-part-transform` animates spinning wheels, steering wheels, rotors, and turrets in
     real time atop upright `view_rotation` chassis poses.
+  - [documented] `vehicles.control` also gates `vehicles.attach_prop(vehicle, spec)`,
+    `vehicles.update_prop(handle, local_transform, visible)` and `vehicles.detach_prop(handle)`
+    (schemas/codemod/wit-v02/world.wit, crates/fnv-codemod/assets/nvforever.d.luau).
+    Supply an `assets/` GLB or glTF path in `asset`, an optional named `part` (default chassis),
+    `local_transform`, optional `visible` (default true) and optional RGB `tint`.
+    The transform replaces the entire offset in the parent's glTF axes and units.
+    Omitted translation, XYZW rotation and scalar or XYZ scale default to identity.
+    Each scale component must be in 0.001..100. Each car allows 128 props.
+  - [documented] The returned mesh instance belongs to the vehicle. Release or detach removes
+    it. Recreate visuals on each peer from replicated mod state. Missing nodes or load errors
+    are logged at render time and require a new attachment to retry
+    (engine/nvforever/src/codemod_vehicles.rs, engine/nvf-play/src/codemod_p2d.rs).
+- **Use prompt:** [documented] `vehicles.set_use_prompt(handle, prompt)` (`vehicles.control`)
+  sets what the `[E]` prompt offers on one of the mod's vehicles: `"default"` (the nearest free
+  seat or the trunk, as before), `"none"` (no prompt: a loose part or prop that only needs a
+  seat to be defined) or `{ label = text }` (1..=160 bytes in place of the seat or trunk verb;
+  it may add lines of the mod's own, see api-0.4.md, "Added lines on the game's prompt").
+  The prompt only labels; the mod still decides what E does
+  (engine/nvf-play/src/vehicle_prompt.rs). `define-vehicle` also takes `seats = {}` for a body
+  nobody rides; with no seats and no trunk it offers no prompt either.
+  The handle of one of the mod's ride meshes is taken too: `"none"` removes that ride's prompt
+  and Activate leaves it alone (a wreck), `{ label = text }` replaces "Ride", `"default"` gives
+  the engine's own back (engine/nvf-play/src/codemod_p2d/ride_use.rs).
+- **Model transform:** `set-model-transform(vehicle-key, { model-scale, model-forward })`
+  (Luau `vehicles.set_model_transform(key, { scale = 70, forward = "+x" })`) says how a defined
+  vehicle's model maps to game space: game units per model unit and the model axis (`+x`, `-x`,
+  `+z`, `-z`, glTF axes) that points to its front. A field left out keeps the guess from the
+  model's `wheel_fl` / `wheel_rl` nodes, so a model without wheel nodes needs no marker nodes.
+  Set it before spawning; a vehicle's model is placed once, when it first draws
+  (engine/nvforever/src/codemod_vehicles.rs).
+  - [documented] `vehicles.set_dent_limits(handle, limits)` sets how deep and wide one of the
+    mod's vehicles dents: optional `max_depth` (up to 70 game units, 1 m), `max_radius`
+    (17.5..=210, 25 cm to 3 m) and `depth_per_kmh` (up to 5). A field left out keeps the engine
+    default (9 cm, 60 cm, 0.2 per km/h), so vehicles of mods that never call it are unchanged.
+    The host's limits make the dents; saved dents and the dents co-op guests take from the host
+    are held only to the API maximums (engine/nvf-play/src/vehicle_damage.rs).
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose

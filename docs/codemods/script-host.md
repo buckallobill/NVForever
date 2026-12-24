@@ -18,7 +18,7 @@ Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts.
 Set `runtime = "luau"` or `runtime = "script-host"` (both select the bundled
 Luau host). List additional scripts in the order they
 should load. Use forward slashes for paths within the package. A package can list 32 scripts
-with up to 128 KiB per file and 512 KiB total. IDE type declarations ship alongside the
+with up to 128 KiB per file and 1 MiB total. IDE type declarations ship alongside the
 bundled host (`crates/fnv-codemod/assets/nvforever.d.luau`), and
 `fnvtool codemod init <id> --runtime luau` (or `--api <VERSION>` for `0.1`,
 `0.2`, `0.3`, or `0.3.1`, defaulting to the latest supported version `0.3.1`
@@ -65,6 +65,45 @@ list order before `on_init()`. Put registrations and subscriptions in
   `vendor`, `item`, and `buying`. Return a number for the next hook or
   `nil` to keep the current value.
 - `on_config_changed(key)` receives the key changed by NVForever.
+
+### When the game stands still
+
+Under the pause menu, and in photo mode outside co-op, a mod is held where it is:
+
+- No callback runs: no tick, frame, timer, event, visual, audio or motion callback. The next
+  tick after it has an ordinary frame's `dt`; there is no catching up. Events the game raises
+  meanwhile wait and come first, in order.
+- What the mod drew stays: poses, rigs, IK, particles, lights, props. Its sounds stand still
+  and go on. A vehicle in the air hangs there and flies on.
+- A button still down goes on being pressed. One let go of meanwhile is up afterwards: an
+  `"input-action"` event with `pressed = false` says so, so what the button held can end, but
+  `input.just_released` stays false, as nobody let go in play. For something letting go sets off
+  (a throw, a shot), act on `just_released`; if the button is up without it, put the action away.
+  A press that began meanwhile, such as the one that closed photo mode, counts only once the
+  button was up again.
+- In photo mode the photo camera has the view. Camera layers, FOV, roll and hidden bodies have no
+  say until it closes, and are then back as they were. Do not clear them for it.
+
+What still runs answers a question of the game's own: a hook, a registered function, how a
+menu's sound starts, a changed setting. The mod's own menu pages work in the pause menu as in any
+other menu; photo mode hides them.
+
+In co-op the world goes on under one player's menu or photo mode, and so do the mods, on every
+machine.
+
+### When the player loses the controls
+
+A menu, photo mode in co-op and the window losing its focus take the controls while the game may
+go on. For a button held then, at once:
+
+- `input.is_pressed` goes false.
+- The `"input-action"` event comes with `pressed = false`.
+- `input.just_released` stays false: the player didn't let go.
+
+So a throw or a shot on `just_released` isn't set off by opening photo mode. Never wait for
+`just_released` alone: when `is_pressed` is false without it, end the charge without the throw.
+
+### The sandbox
 
 Luau runs in sandbox mode (`table`, `string`, `math`, `bit32`, `utf8`, `buffer`, `pairs`,
 `ipairs`, `next`, `pcall`, `xpcall`, `select`, `unpack`, `assert`, `error`, `type`, `typeof`,
@@ -125,7 +164,9 @@ Wasm link-time import completeness).
   combat or erase grudges.
 - Request `game.read` for read operations on `globals`, `quests`,
   `actors`, and `inventory`, and for `forms.resolve(plugin, local_id)`
-  and `forms.by_editor_id(name)`. Request `game.write` for operations
+  and `forms.by_editor_id(name)`. `forms.name(id)`, `forms.weight(id)` and
+  `forms.keywords_or_flags(id)` tell what a form is; an item a quest needs
+  has the flag `"Quest Item"`. Request `game.write` for operations
   such as `globals.set(id, value)`, `quests.set_stage(id, stage)`,
   `actors.set_av(id, av, value)`, or `inventory.add(holder, item, count)`.
   Member names follow the [WIT interfaces](../../schemas/codemod/wit/world.wit)

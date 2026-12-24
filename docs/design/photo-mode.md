@@ -121,6 +121,16 @@ chooses a folder as the picker would.
 While photo mode is open the game pauses as under a menu (`PlayState::Menu`), and so does
 the picture (the virtual clock, as `tfc 1` does).
 
+The scripts and the code mods stand still with it, as under the pause menu: one condition,
+`pause::GameHold`, holds the scripts' frame, the code mod host (`Host::set_held`: no tick, frame,
+event, visual, audio or motion callback on any tier), a mod's input, its camera and its sounds.
+What a mod drew stays as it was. The photo camera decides the view: a mod's camera layers, FOV,
+roll, shake and hidden body have no say while photo mode is open, and are back after it as they
+were. A mod's menus are hidden and take no input. The few frames between the pause menu's Photo
+Mode entry and photo mode opening are held too. In co-op the world goes on, so the scripts and
+the mods do as well, on every machine; only this player's view is held. What a mod can rely on:
+[Script Host authoring](../codemods/script-host.md#when-the-game-stands-still).
+
 ## Controls [design]
 
 Photo mode's keys and buttons are its own and fixed, but for opening it: Photo Mode is the
