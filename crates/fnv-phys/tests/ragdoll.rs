@@ -1752,6 +1752,7 @@ fn arm_angle(w: &PhysWorld, rag: &Ragdoll) -> f32 {
 #[test]
 fn a_soft_stop_slows_the_joint_and_does_not_hold_it_up() {
     let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.0, 0.4]) };
+    let mut failed = Vec::new();
     for hz in RATES {
         let run = |soft: f32| {
             let (mut w, rag) = arm_world(hinge, hz);
@@ -1771,10 +1772,12 @@ fn a_soft_stop_slows_the_joint_and_does_not_hold_it_up() {
         };
         let (hard, soft) = (run(0.0), run(0.3));
         eprintln!("{hz} Hz: hard {hard:?}, soft {soft:?}");
-        assert!(soft.0 < 0.5 * hard.0, "{hz} Hz: {soft:?} against {hard:?}");
-        assert!((soft.2 + 1.0).abs() < 0.05, "{hz} Hz: it hangs at its stop: {soft:?}");
-        assert!(soft.1 > -1.06 && soft.1 >= hard.1 - 0.01, "{hz} Hz: past the stop: {soft:?}");
+        // Slower, hanging at its stop in the end, and never past it.
+        if soft.0 >= 0.5 * hard.0 || (soft.2 + 1.0).abs() >= 0.05 || soft.1 <= -1.06 || soft.1 < hard.1 - 0.01 {
+            failed.push(format!("{hz} Hz: {soft:?} against {hard:?}"));
+        }
     }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// With gravity the pull lifts no limb; without it the same pull brings the joint to its relaxed place.
@@ -1809,13 +1812,14 @@ fn the_pull_loses_to_gravity_and_finds_its_place_without_it() {
 #[test]
 fn a_soft_body_keeps_its_limits() {
     let rag = person();
+    let mut failed = Vec::new();
     for hz in RATES {
         for k in 0..4 {
             let run = |f: Option<LimpFeel>| {
                 let mut w = ground_at(hz, 686.7);
                 w.set_limp_feel(0x10, f);
                 w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 4.0)));
-                let (mut out, mut last) = (0.0f32, 0.0);
+                let (mut out, mut last) = (0.0f32, (0.0, 0));
                 for i in 0..(5.0 * hz) as usize {
                     if i == hz as usize {
                         let n = nodes(&w, 0x10);
@@ -1824,23 +1828,26 @@ fn a_soft_body_keeps_its_limits() {
                         w.push_ragdoll(0x10, n[8].translation, [-700.0 * dy, 700.0 * dx, 0.0]);
                     }
                     w.step();
-                    last = worst_violation(&rag, &nodes(&w, 0x10), &[]).0;
-                    out = out.max(last);
+                    last = worst_violation(&rag, &nodes(&w, 0x10), &[]);
+                    out = out.max(last.0);
                 }
-                (out.to_degrees(), last.to_degrees())
+                (out.to_degrees(), last.0.to_degrees(), last.1)
             };
             let (off, on) = (run(None), run(Some(feel(0.25, 0.2, 1.0))));
-            eprintln!("{hz} Hz, {k}: most past a limit off {off:.1?}, on {on:.1?} degrees (moving, at the end)");
-            assert!(on.0 < off.0.max(20.0) * 1.25, "{hz} Hz, {k}: {on:?} against {off:?}");
-            assert!(on.1 < 7.0, "{hz} Hz, {k}: {on:?}");
+            eprintln!("{hz} Hz, {k}: most past a limit off {off:.1?}, on {on:.1?} degrees (moving, at the end, which joint then)");
+            if on.0 >= off.0.max(20.0) * 1.25 || on.1 >= 7.0 {
+                failed.push(format!("{hz} Hz, {k}: {on:?} against {off:?}"));
+            }
         }
     }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// A soft body comes to rest at least as well as the original's, and shivers no more once it lies.
 #[test]
 fn a_soft_body_comes_to_rest() {
     let rag = person();
+    let mut failed = Vec::new();
     for hz in RATES {
         let count = |f: Option<LimpFeel>| {
             let mut times = Vec::new();
@@ -1856,8 +1863,11 @@ fn a_soft_body_comes_to_rest() {
         };
         let (off, on) = (count(None), count(Some(feel(0.25, 0.2, 1.0))));
         eprintln!("{hz} Hz: calm by 3 s and 5 s, and the fastest spin then: off {off:?}, on {on:?}");
-        assert!(on.0 + 2 >= off.0 && on.1 + 1 >= off.1 && on.2 < off.2.max(0.6) * 1.5, "{hz} Hz: {on:?} against {off:?}");
+        if on.0 + 2 < off.0 || on.1 + 1 < off.1 || on.2 >= off.2.max(0.6) * 1.5 {
+            failed.push(format!("{hz} Hz: {on:?} against {off:?}"));
+        }
     }
+    assert!(failed.is_empty(), "{failed:?}");
 }
 
 /// Neither the brakes nor the pull drive a body: in the air, where nothing else can, its energy does not grow.
