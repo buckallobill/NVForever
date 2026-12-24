@@ -3142,6 +3142,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_guest_quest_passes_leave_placed_enables_to_the_host() {
+        let r = FormId(0x800);
+        let mut table = fnv_sim::RefTable::default();
+        table.refs.insert(r, placed_in(r.0, 0x0010_0200, true, None));
+        let world = fnv_sim::World::new(Box::leak(Box::default()), Box::leak(Box::new(table)), Default::default());
+        let mut game = crate::outfits::tests::game(world);
+        let ctx = fnv_game::game::RunCtx { self_ref: Some(r), ..Default::default() };
+
+        // Dispatch the same commands inside and outside the guest's periodic quest pass.
+        game.coop_game = true;
+        game.coop_guest = true;
+        game.guest_quest_pass = true;
+        game.run_console_line("Enable", ctx).unwrap();
+        assert!(!game.world.is_enabled(r).unwrap());
+        game.guest_quest_pass = false;
+        game.run_console_line("Enable", ctx).unwrap();
+        assert!(game.world.is_enabled(r).unwrap());
+        game.guest_quest_pass = true;
+        game.run_console_line("Disable", ctx).unwrap();
+        assert!(game.world.is_enabled(r).unwrap());
+
+        // Even with the pass flag set, neither host nor solo is a guest.
+        game.coop_guest = false;
+        for coop in [true, false] {
+            game.coop_game = coop;
+            game.run_console_line("Disable", ctx).unwrap();
+            assert!(!game.world.is_enabled(r).unwrap());
+            game.run_console_line("Enable", ctx).unwrap();
+            assert!(game.world.is_enabled(r).unwrap());
+        }
+    }
+
     /// Issue #7743: Wild Wasteland's items follow one enabler, Initially Disabled and placed
     /// far from them, that the trait's quest script enables [documented:
     /// docs/spec-notes/dead-on-spawn.md §5.3]. The host has the trait, the guest has not:
