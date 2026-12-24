@@ -7138,6 +7138,8 @@ impl Bikes<'_, '_> {
         }
         seat.hold = Some(player.feet);
         seat.seated = true;
+        seat.aloft = m.suspension.airborne();
+        seat.speed = m.speed.abs();
         seat.game = true;
         seat.leave = false;
         seat.look = [0.0; 2];

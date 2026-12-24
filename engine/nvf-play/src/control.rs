@@ -738,7 +738,17 @@ pub fn enforce_locks(
 /// (IsSneaking) every frame; movement is told by detection (`nvforever` `detection.rs`).
 /// First JIP's ToggleFirstPerson and TogglePlayerSneaking take effect
 /// (`fnv_game::nvse_gaps`), and the scripted draws and holsters (`fnv_game::nvse_hud`).
-pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>), mut ease: Option<ResMut<crate::view_ease::ViewEase>>, mut ride: Option<ResMut<crate::codemod_ride::RideToggle>>) {
+#[allow(clippy::too_many_arguments)]
+pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMut<crate::script::ScriptState>>, mut held_sneak: Option<ResMut<HeldSneakInput>>, mut weapon: Option<ResMut<crate::combat::WeaponAnim>>, (pip, layers): (Option<Res<crate::pipboy::PipBoy>>, Option<Res<crate::codemod_p2b::CameraLayerState>>), mut ease: Option<ResMut<crate::view_ease::ViewEase>>, mut ride: Option<ResMut<crate::codemod_ride::RideToggle>>, (mut seat, mut refusals): (Option<ResMut<crate::furniture::PlayerSeat>>, Option<ResMut<crate::wait::model::RefusalWords>>)) {
+    // What a mod told of its seat or mount goes when the player gets off.
+    if let Some(seat) = seat.as_mut() {
+        let got_off = seat.bypass_change_detection().forget_told();
+        if got_off {
+            if let Some(words) = refusals.as_deref_mut() {
+                words.own_vehicle = None;
+            }
+        }
+    }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let g = &mut rt.game;
     if let Some(first) = g.gaps.view_request.take() {
@@ -752,6 +762,16 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     if let Some(seconds) = g.gaps.view_key_ease_request.take() {
         if let Some(ease) = ease.as_deref_mut() {
             ease.keep(seconds);
+        }
+    }
+    if let Some(aloft) = g.gaps.ride_airborne_request.take() {
+        if let Some(seat) = seat.as_deref_mut() {
+            seat.told_aloft = aloft && seat.riding();
+        }
+    }
+    if let Some(text) = g.gaps.ride_wait_text_request.take() {
+        if let Some(words) = refusals.as_deref_mut() {
+            words.own_vehicle = (!text.is_empty()).then_some(text);
         }
     }
     if let Some(limits) = g.gaps.ride_lean_request.take() {

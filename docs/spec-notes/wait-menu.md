@@ -364,16 +364,19 @@ screen instead of the menu, in this order [engineering choice: the order]:
 
 1. **A script turned waiting off** (`EnableFastTravel` with `canWait` 0): the
    `sNoWaitInCell` line, for a sleep too [documented].
-2. **Swimming**: the `sNoWaitUnderWater` line [hypothesis: "under water" is the
+2. **In a vehicle or mounted** (a mod's car, ride or mount; not furniture): an NVForever
+   line, or the mod's own for its mount. Whether such a ride is itself in the air is its
+   own affair (`PlayerSeat::off_ground`).
+3. **Swimming**: the `sNoWaitUnderWater` line [hypothesis: "under water" is the
    character's swimming state].
-3. **In the air** (jumping or falling: the character controller is not on the ground,
+4. **In the air** (jumping or falling: the character controller is not on the ground,
    not swimming, and no furniture holds the player) [owner request 2026-10-17]: an
    NVForever line, no setting being known for it.
-4. **Taking radiation damage** [owner request 2026-10-17]: the player takes rads from
+5. **Taking radiation damage** [owner request 2026-10-17]: the player takes rads from
    the world now (radiation markers, irradiated water, explosions' zones: rads a second
    after Rad Resistance above 0, [radiation](radiation.md) §4); rads from aid items do
    not count. Its line is NVForever's.
-5. **A hostile actor near**: the enemies-near line for waiting or for sleeping
+6. **A hostile actor near**: the enemies-near line for waiting or for sleeping
    (the two texts FalloutNV.esm has). An actor is hostile when it is drawn, alive,
    enabled, not a teammate, not unconscious or restrained, and, by its Aggression:
    Aggressive and the player is an enemy of its factions; Very Aggressive and the
@@ -384,10 +387,10 @@ screen instead of the menu, in this order [engineering choice: the order]:
    sets `fHostileActorExteriorDistance` or `fHostileActorInteriorDistance` is followed.
    NVForever's actors do not fight on their own yet, so this is "would attack", not "is
    attacking".
-6. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
+7. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
    public, that is not theirs (`fnv_game::crime`'s trespass cell, the one owners warn
    the player in): an NVForever line, no setting being known for it.
-7. **Someone else's bed** (sleeping only): the bed reference has an owner that is an
+8. **Someone else's bed** (sleeping only): the bed reference has an owner that is an
    actor other than the player, or a faction the player is not in: the
    `sNoSleepInOwnedBed` line [hypothesis: the reference's own owner, as `IsOwner` reads
    it; the cell's owner is not looked at]. The player still lies down on it.

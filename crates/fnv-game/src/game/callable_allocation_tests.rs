@@ -365,6 +365,12 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert_eq!(g.invoke_gameplay_extender("SetRideLean", &ctx, &lean), Some(Ok(XVal::Num(0.0))));
     assert_eq!(g.gaps.ride_lean_request, Some([100.0, 122.0, 145.0, 1600.0]));
     assert!(matches!(g.invoke_gameplay_extender("SetRideLean", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideAirborne", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_airborne_request, Some(true));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideAirborne", &ctx, &[]), Some(Err(_))));
+    assert_eq!(g.invoke_gameplay_extender("SetRideWaitText", &ctx, &[XVal::Str("You cannot wait while riding.".into())]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_wait_text_request.as_deref(), Some("You cannot wait while riding."));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideWaitText", &ctx, &[XVal::Num(1.0)]), Some(Err(_))));
     assert_eq!(g.invoke_gameplay_extender("SetRideRebound", &ctx, &[XVal::Num(0.6)]), Some(Ok(XVal::Num(0.0))));
     let handling = [0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0].map(XVal::Num);
     assert_eq!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &handling), Some(Ok(XVal::Num(0.0))));

@@ -116,6 +116,11 @@ pub struct GapsState {
     pub view_key_ease_request: Option<f32>,
     /// SetRideLean's ask: the lean's rate limits, degrees a second, and its acceleration limit.
     pub ride_lean_request: Option<[f32; 4]>,
+    /// SetRideAirborne's word: the mount the player is on is off the ground (or back on it).
+    pub ride_airborne_request: Option<bool>,
+    /// SetRideWaitText's words for waiting in this seat or on this mount; empty for the
+    /// engine's own.
+    pub ride_wait_text_request: Option<String>,
     /// SetRideHandling's ask: acceleration share, turn g, its speed, fall angle, lift rate, air
     /// share and landing angle, 0 for the engine's own.
     pub ride_handling_request: Option<[f32; 12]>,

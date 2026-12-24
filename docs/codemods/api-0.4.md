@@ -492,3 +492,22 @@ both ends. At most 64 joints follow one tie.
 Keep writing the rig as before: the tie only closes what is left between the last
 write and the frame. The arms are drawn over the world, so a rope behind the hand
 does not cover it. See the [held rope example](../../examples/codemods/held-rope/main.luau).
+
+## Seats and mounts: in the air, waiting, fast travel
+
+A player in a vehicle's seat, on a ride or attached to a mount counts as in the air only while
+that is: a car or bike by its own wheels, a mount the engine only carries the player on by what
+its mod says. Waiting, fast travel, scripts and falls all go by this, so a parked car is on the
+ground and a long drive downhill is no fall.
+
+A mod tells the engine about its own mount with `script.call`, while the player is on it; both are
+forgotten when the player gets off.
+
+| Call | What it says |
+| --- | --- |
+| `script.call("SetRideAirborne", 1)` | The mount is off the ground (a jump); `0` when it lands. |
+| `script.call("SetRideWaitText", text)` | What the Wait key answers on this mount, up to 160 characters; `""` for the engine's own "You cannot wait while in a vehicle." |
+
+Waiting is always refused in a seat or on a mount (the Wait Anywhere tweak excepted). Fast travel
+from one is allowed on the ground and at no more than a little over a running player's speed.
+A car stays where it is when the player fast travels out of it.

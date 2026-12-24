@@ -2001,9 +2001,9 @@ fn step(
             if let Some(f) = falls.as_deref_mut() {
                 f.forget(c.id);
             }
-            // Held up by the furniture: not in the air (the body's fall and landing).
-            c.grounded = true;
-            c.ground_gap = Some(0.0);
+            // Held up by the furniture: not in the air (the body's fall and landing). A car,
+            // bike or mount off the ground is in the air with its rider.
+            seat.ground(c);
             p.prev_feet = at;
         }
         p.prev_feet = at;
