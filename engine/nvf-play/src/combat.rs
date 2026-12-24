@@ -6386,7 +6386,8 @@ fn remote_hits(
             _ => 0.0,
         };
         let mut info = HitInfo {
-            attacker: Some(by),
+            // 0: nobody dealt it (the host's word for a trap's hit or an unowned blast).
+            attacker: Some(by).filter(|b| b.0 != 0),
             weapon: hit.weapon,
             location: hit.location,
             critical: hit.critical,

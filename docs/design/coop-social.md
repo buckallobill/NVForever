@@ -253,6 +253,11 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 - Not carried [design]: the hit's projectile, the base weapon damage the scripts' getter
   reads, and an unarmed effect that needs a power attack. Those hits still land with their
   damage and their other effects.
+- [design] The host tells a guest who hit it: a player by its puppet's reference (its id,
+  the host's 0, added to 0xFE00C000; `attacker_out`), since the host's own number for a player, or for a
+  stand-in, means another or nobody in the guest's game; anyone else by reference; 0 for
+  nobody. The guest takes its own id for itself, and 0x14, which a host from before this sends
+  for its own player, for the host's puppet (`hit_on_me`). The message's layout is the same.
 - Single player is unchanged: the new fields are set on every hit (`HitInfo.ammo`, `blast`) but read only by co-op.
 - Smoke: none yet (the test guest has no window); the pieces are unit-tested (the codec, the
   guard's checks, the host's checks, the effects, the push).

@@ -1634,8 +1634,9 @@ impl Session {
         self.world.hit_copies = pending;
     }
 
-    /// The host's NPC `by`'s hit on guest `id`'s player (0: none dealt it), for that
-    /// guest to take (as [`Session::send_hit`]; host only).
+    /// The hit of `by` on guest `id`'s player, for that guest to take (as
+    /// [`Session::send_hit`]; host only). `by` is an NPC's reference, a player as
+    /// [`LineView::HOST`] or [`LineView::guest`] names it, or 0: none dealt it.
     pub fn send_hit_to(&mut self, id: u8, by: u32, hit: HitView) {
         if !self.is_host() {
             return;

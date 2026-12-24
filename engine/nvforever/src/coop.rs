@@ -2928,6 +2928,30 @@ fn relayed_hit(h: &HitView) -> RelayedHit {
     }
 }
 
+/// Who hit a guest's player, as the host tells it: a player by its puppet's reference
+/// (the host's own is [`PUPPET_REF`], a guest's stand-in, `player`, that + its id; as
+/// [`lines_out`] names them), for a player's number in this world is another's, or
+/// nobody's, in a guest's. Anyone else by its reference, 0 for nobody.
+fn attacker_out(by: Option<FormId>, player: impl Fn(FormId) -> Option<u8>) -> u32 {
+    match by {
+        None => 0,
+        Some(FormId::PLAYER_REF) => PUPPET_REF,
+        Some(r) => player(r).map_or(r.0, |id| PUPPET_REF + id as u32),
+    }
+}
+
+/// The host's hit on this player (`me`), to apply here: `by` as [`attacker_out`] told it,
+/// with this player's own puppet reference for itself. A host from before it names its own
+/// player `PLAYER_REF`, and never this one so.
+fn hit_on_me(by: u32, hit: &HitView, me: Option<u8>) -> RemoteHit {
+    let by = match FormId(by) {
+        FormId::PLAYER_REF => FormId(PUPPET_REF),
+        r if me.is_some_and(|m| r.0 == PUPPET_REF + m as u32) => FormId::PLAYER_REF,
+        r => r,
+    };
+    RemoteHit { from_guest: false, by, hit: RelayedHit { target: FormId::PLAYER_REF, ..relayed_hit(hit) } }
+}
+
 /// A guest's hit as the host applies it: the limb takes no more than `cap` (the guest's
 /// number is taken only so far; `checks::limb_cap`). Condition points are not a share of
 /// the damage.
@@ -3326,9 +3350,9 @@ fn take_events(
             }
             // One of the host's actors hit this player there.
             Event::Hit { by, hit, .. } => {
-                let h = relayed_hit(&hit);
-                info!("co-op: {} hit this player for {:.1} in the host's world", if by == 0 { "something".to_string() } else { FormId(by).to_string() }, h.dealt);
-                remote_hits.write(RemoteHit { from_guest: false, by: FormId(by), hit: RelayedHit { target: FormId::PLAYER_REF, ..h } });
+                let h = hit_on_me(by, &hit, coop.link.as_ref().and_then(|l| l.id()));
+                info!("co-op: {} hit this player for {:.1} in the host's world", if by == 0 { "something".to_string() } else { h.by.to_string() }, h.hit.dealt);
+                remote_hits.write(h);
             }
             // A guest's revive of another guest, on the host: checked against the
             // target's actor here (down, the reviver at its body), then passed on to it.
@@ -3928,7 +3952,8 @@ fn stand_ins(
                 continue;
             }
             info!("co-op: {} hit player {} for {:.1}", by.map_or("something".to_string(), |b| b.to_string()), id + 1, h.dealt);
-            link.send_hit_to(id, by.map_or(0, |b| b.0), hit_view(&h));
+            let attacker = attacker_out(by, |r| coop.peers.iter().find(|(_, p)| p.actor == Some(r)).map(|(&id, _)| id));
+            link.send_hit_to(id, attacker, hit_view(&h));
         }
     }
     let Some(loc) = loc.filter(|_| !at_main_menu(main_menu.as_deref())) else { return };
@@ -8195,6 +8220,34 @@ mod tests {
         // Into another space: no blend across.
         let door = track((0.0, 0.0, 7), (0.1, 10.0, 8));
         assert_eq!(door.pose(0.05, NPC_JUMP_SPEED).unwrap().0[0], 0.0);
+    }
+
+    /// Who hit a guest's player, from the host's world to the guest's: the host's player
+    /// and another guest are their puppets there, the guest's own stand-in is the guest
+    /// itself, an NPC (a companion too) keeps its reference, and nobody stays nobody.
+    #[test]
+    fn a_guest_is_told_which_player_hit_it() {
+        let (first, second, npc) = (FormId(0xFF00_0000), FormId(0xFF00_0001), FormId(0x0010_4C1D));
+        // The host's stand-ins of guests 1 and 2.
+        let player = |r: FormId| if r == first { Some(1) } else { (r == second).then_some(2) };
+        let hit = hit_view(&RelayedHit { target: first, dealt: 12.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() });
+        let told = |by: Option<FormId>, me: u8| hit_on_me(attacker_out(by, player), &hit, Some(me));
+        assert_eq!(told(Some(FormId::PLAYER_REF), 1).by, FormId(PUPPET_REF), "the host's player, not this one");
+        assert_eq!(told(Some(second), 1).by, FormId(PUPPET_REF + 2), "another guest");
+        assert_eq!(told(Some(first), 2).by, FormId(PUPPET_REF + 1), "and the other way round");
+        assert_eq!(told(Some(first), 1).by, FormId::PLAYER_REF, "its own blast");
+        assert_eq!(told(Some(npc), 1).by, npc);
+        assert_eq!(told(None, 1).by, FormId(0));
+        let h = told(Some(npc), 1);
+        assert_eq!((h.from_guest, h.hit.target, h.hit.dealt), (false, FormId::PLAYER_REF, 12.0));
+    }
+
+    /// A host from before [`attacker_out`] names its player by its own number, which is
+    /// this player's here: still the host's player.
+    #[test]
+    fn an_older_hosts_player_is_not_taken_for_this_one() {
+        let hit = hit_view(&RelayedHit { target: FormId(0xFF00_0000), dealt: 12.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() });
+        assert_eq!(hit_on_me(FormId::PLAYER_REF.0, &hit, Some(1)).by, FormId(PUPPET_REF));
     }
 
     /// The host's lines reach a guest as the host says them: its player is the host's
