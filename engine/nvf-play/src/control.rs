@@ -1347,7 +1347,9 @@ pub fn read_controls(
     // was no gun's aim to drop.
     let before = std::mem::replace(&mut *aim_weapon, weapon);
     let swapped = before.is_some() && before != weapon;
-    let can_hold = out && !swapping && !swapped && !c.sprint_held && !c.wheel && !vats.as_deref().is_some_and(crate::vats_mode::VatsMode::holds_input);
+    let can_hold = out && !swapping && !swapped && !c.sprint_held && !c.wheel && !vats.as_deref().is_some_and(crate::vats_mode::VatsMode::holds_input)
+        // A code mod keeps the gun from being aimed; a melee block is left alone.
+        && !(gun && input.sights_held_by_mod());
     let was_latched = c.aim_latched;
     (c.aiming, c.aim_latched) = aim_step(mode, held, c.aim_held, c.aim_latched, gun, can_hold);
     c.aim_held = held;

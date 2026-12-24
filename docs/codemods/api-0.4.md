@@ -128,7 +128,7 @@ call `balance_stop()` when done. See `examples/codemods/balance-ring`.
 ## Holding the shot and the crosshair (`input.bind`, `crosshair`)
 
 For a mod whose player cannot always line a shot up: firing over the back of a mount or out of a
-vehicle's window, a two-handed act, a scripted moment. Both holds are names of
+vehicle's window, a two-handed act, a scripted moment. The holds are names of
 `consume-control`, like `stance` and `ride`, so they last one frame and a mod that stops,
 reloads or fails lets go at once. Call them each frame.
 
@@ -140,12 +140,20 @@ reloads or fails lets go at once. Call them each frame.
 - `consume-control("crosshair")`, in Luau `hud_overlay.hide_crosshair()`: the crosshair is off
   for that frame and the prompt under it stays, so a mod can draw a mark of its own there
   with `hud-overlay`.
+- `consume-control("sights")`: a gun is not aimed, so no sights or scope come up and the
+  view does not zoom; an aim already up goes down, and a toggled one is dropped. A melee
+  block is left alone. For a shot the mod holds, so the player is not left looking down
+  sights that will not fire.
 - `crosshair.visible()`, in Luau `hud_overlay.crosshair().visible` (`ui.overlay`): whether the
   engine's crosshair shows, as last drawn. False in menus, down true iron sights or a scope,
   and when the player has it off; a mod's own hold does not count. Draw a mark in the
   crosshair's place only while it is true.
 
 See `examples/codemods/hold-fire`.
+
+A mod camera that stands for the player's own eye (a layer with a position and `hide-head`)
+takes the first-person sights with it: as the gun comes up, the arms move to that camera, so the
+sights lie on the middle of the picture. The hip hold stays where the body has it.
 
 ## The player's HUD colour (`crosshair`, `ui.overlay`)
 

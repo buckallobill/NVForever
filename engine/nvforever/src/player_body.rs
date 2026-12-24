@@ -1402,12 +1402,21 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
 /// first-person arms with it, game units: a chase or fly-by view leaves them on the body.
 const ARMS_FOLLOW_REACH: f32 = 100.0;
 
+/// How far the arms go from the body's eye to the camera of a mod that stands for that eye:
+/// all the way with the gun on the sights, not at all at the hip, `share` of it between.
+/// Without this the sights lie on the body's eye, beside or behind the camera.
+fn sights_to_camera(camera: Vec3, eye: Vec3, share: f32) -> Option<Affine3A> {
+    (share > 0.0).then(|| Affine3A::from_translation((camera - eye) * share.min(1.0)))
+}
+
 /// An attached camera is placed in `PostUpdate` (`nvf_play::camera_attach`), and the
 /// first-person arms were posed under the player's own: they go where this one went. Arms
-/// posed on a seat stay on it.
+/// posed on a seat stay on it. A code mod's own eye takes them by the sights' share
+/// ([`sights_to_camera`]).
 fn carry_arms_with_camera(
     state: Res<PlayerBody>,
     (attached, ease): (Option<Res<AttachedCamera>>, Option<Res<ViewEase>>),
+    layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
     player: Option<Res<Player>>,
     cameras: Query<Entity, With<nvf_play::PlayerCamera>>,
     mut transforms: Query<&mut Transform>,
@@ -1417,12 +1426,20 @@ fn carry_arms_with_camera(
     let carried = (|| {
         // The attachment's move, then the view change's.
         let moves = [attached.as_ref().and_then(|a| a.shift()), ease.as_ref().and_then(|e| e.shift())];
-        let shift = moves.into_iter().flatten().reduce(|first, then| then * first).filter(|_| !state.seat_arms)?;
+        let shift = moves.into_iter().flatten().reduce(|first, then| then * first);
         let camera = transforms.get(cameras.single().ok()?).ok()?.compute_affine();
         let eye = nvf_play::space::to_bevy(player.as_deref()?.eye());
-        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH {
+        if Vec3::from(camera.translation).distance(eye) > ARMS_FOLLOW_REACH || state.seat_arms {
             return None;
         }
+        let own_eye = layers.as_deref().is_some_and(|l| l.places_own_eye());
+        // Where the attachment's or the view change's move has the arms' eye already.
+        let moved = shift.map_or(eye, |s| s.transform_point3(eye));
+        let to_eye = if own_eye { sights_to_camera(camera.translation.into(), moved, state.motion.sights_eased) } else { None };
+        let shift = match (shift, to_eye) {
+            (None, None) => return None,
+            (shift, to_eye) => to_eye.unwrap_or(Affine3A::IDENTITY) * shift.unwrap_or(Affine3A::IDENTITY),
+        };
         let f = state.body.as_ref()?.first.as_ref()?;
         let outer = f.lens.map_or(f.root, |[outer, _]| outer);
         let mut arms = transforms.get_mut(outer).ok()?;
@@ -5172,6 +5189,15 @@ mod upper_body_tests {
         let head = turn(&a, HEAD);
         turn_upper_body(&mut a, &pose, 0.0);
         assert!(same(pose.root_rotation * turn(&a, HEAD), Quat::from_rotation_z(aside) * Quat::from_rotation_x(up) * head));
+    }
+
+    #[test]
+    fn the_arms_go_to_a_mods_eye_only_with_the_sights() {
+        let (eye, camera) = (Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 104.0, -10.0));
+        assert!(sights_to_camera(camera, eye, 0.0).is_none(), "the hip hold stays where it is");
+        let at = |share| sights_to_camera(camera, eye, share).unwrap().transform_point3(eye);
+        assert!(at(1.0).abs_diff_eq(camera, 1e-4));
+        assert!(at(0.5).abs_diff_eq(eye.lerp(camera, 0.5), 1e-4));
     }
 
     #[test]

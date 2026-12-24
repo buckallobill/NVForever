@@ -1142,6 +1142,12 @@ impl CameraLayerState {
             .map(|(_, at)| at)
     }
 
+    /// A mod's camera stands for the player's own eye now: a drawn hide-head layer with a
+    /// position. The first-person sights are lined up on the camera then, not on the body's eye.
+    pub fn places_own_eye(&self) -> bool {
+        self.pose_layers.values().any(|l| l.body_visibility == BodyVisibility::HideHead && l.override_pos.is_some() && l.weight > 0.0)
+    }
+
     /// Keep the eye from the feet, so it rides along.
     pub(crate) fn note_eye(&mut self, feet: [f32; 3]) {
         // An attached camera's eye is noted where it is placed (`note_attached_eye`).
@@ -2437,6 +2443,8 @@ pub struct ControlConsumeState {
     gunfire: Vec<String>,
     /// The mods keeping the crosshair off this frame ([`Self::holds_crosshair_off`]).
     crosshair: Vec<String>,
+    /// The mods keeping the player's gun from being aimed this frame ([`Self::holds_sights`]).
+    sights: Vec<String>,
     pause: PauseHold,
 }
 
@@ -2463,7 +2471,7 @@ pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty()
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.sights.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty()
     }
 
     /// Whether this Esc press, at `now` real seconds, is a mod's and opens no pause menu.
@@ -2498,6 +2506,8 @@ impl ControlConsumeState {
             Some(&mut self.gunfire)
         } else if name.eq_ignore_ascii_case("crosshair") {
             Some(&mut self.crosshair)
+        } else if name.eq_ignore_ascii_case("sights") {
+            Some(&mut self.sights)
         } else {
             None
         }
@@ -2575,6 +2585,11 @@ impl ControlConsumeState {
         !self.crosshair.is_empty()
     }
 
+    /// A mod keeps the player's gun from being aimed this frame: no sights, scope or aim zoom.
+    pub fn holds_sights(&self) -> bool {
+        !self.sights.is_empty()
+    }
+
     /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
     pub fn clear_frame(&mut self) {
         self.entries.clear();
@@ -2583,6 +2598,7 @@ impl ControlConsumeState {
         self.ride.clear();
         self.gunfire.clear();
         self.crosshair.clear();
+        self.sights.clear();
         self.pause.held = std::mem::take(&mut self.pause.asked);
     }
 
@@ -2596,7 +2612,7 @@ impl ControlConsumeState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair] {
+        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.sights] {
             holders.retain(|o| o != owner);
         }
         self.pause.asked.retain(|o| o != owner);
@@ -5332,6 +5348,19 @@ mod tests {
         assert!(c.consume_control("aim", "gunfire") && c.consume_control("other", "crosshair"));
         c.retire_owner("aim");
         assert!(!c.holds_gunfire() && c.holds_crosshair_off());
+    }
+
+    #[test]
+    fn the_sights_are_held_for_one_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "sights") && !c.holds_sights());
+        assert!(c.consume_control("aim", " Sights ") && c.holds_sights() && !c.is_empty());
+        assert!(!c.is_consumed(Control::Block), "aiming itself stands");
+        c.clear_frame();
+        assert!(!c.holds_sights() && c.is_empty());
+        assert!(c.consume_control("aim", "sights"));
+        c.retire_owner("aim");
+        assert!(!c.holds_sights());
     }
 
     #[test]
