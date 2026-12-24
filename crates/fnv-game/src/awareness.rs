@@ -2636,7 +2636,7 @@ impl Game<'_> {
 pub fn start_combat(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let mut target = a.form(0)?;
-    if target == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
+    if target == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.any_player_is_the_player(s)) {
         if let Some((p, _)) = g.nearest_player(r) {
             target = p;
         }

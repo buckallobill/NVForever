@@ -9,7 +9,7 @@
 
 use crate::data::{Compiled, GameData, InfoDef};
 use crate::game::{ActiveEffect, Game, PlayerState, RefExtra};
-use fnv_script::ir::{Arg, Expr, Op, RefIndex, Stmt, Token, VarSlot};
+use fnv_script::ir::{Arg, Call, Expr, Op, RefIndex, Stmt, Token, VarSlot};
 use fnv_script::unit::RefSlot;
 use fnv_sim::world::RefState;
 use fnv_sim::FormId;
@@ -194,8 +194,11 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 // - `OnTriggerEnter player`, `OnHit player`, `OnDeath player`: any player's.
 //
 // The encounter still runs once, in the host's world (a guest's game runs no world
-// scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
-// the host's.
+// scripts), so each fires once per world. A trigger volume of one is set off by a guest
+// under the rules for triggers that only set the world up (below), so its message and sound
+// are the player's who walked in (#8260), as is `player.HasPerk` in that run; in an
+// encounter's other blocks, which nobody walks into, they stay the host's.
+// `player.GetItemCount` is the host's everywhere.
 //
 // ---- triggers that ask the player's perks -------------------------------------------
 //
@@ -227,6 +230,21 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 // creature reacts to a guest as it does to the host. Without it the creature sat still
 // beside a guest while the host was far off, and it was still there when the guest walked
 // up to it [design, #6205].
+//
+// ---- triggers that only set the world up ----------------------------------------------
+//
+// A guest who came to a place before the host set off none of its trigger volumes, so what
+// a place brings in for the player's step was missing until the host came too (#6200). A
+// placed trigger whose script does nothing but set the world up ([`find_coop_shared_triggers`],
+// docs/spec-notes/coop-guest-first-triggers.md) is set off by any player [design]:
+// - it runs in the host's world, `player` in its trigger blocks being whoever walked in;
+//   the action reference stays that player's own actor, so nothing the script does to
+//   whoever walked in reaches the host's player;
+// - what it shows or plays for "the player" goes to the player who walked in
+//   ([`Game::coop_acting`]);
+// - a random encounter's trigger is one of them where its script passes the same tests;
+// - the players are one side: it runs for the first of them in and the last one out
+//   ([`Game::another_player_in`]).
 //
 // Which scripts are encounters is read from the load order's scripts themselves
 // ([`find_coop_encounters`]), so a mod's encounters built the same way count too:
@@ -261,6 +279,60 @@ const GET_DISTANCE: u16 = 0x1001;
 const START_QUEST: u16 = 0x1036;
 /// HasPerk (`crate::functions::player`).
 const HAS_PERK: u16 = 0x11C1;
+/// GetLinkedRef and IsActionRef (`crate::functions::refs`).
+const GET_LINKED_REF: u16 = 0x116B;
+const IS_ACTION_REF: u16 = 0x1069;
+/// What a script may call and still only set the world up ([`EncounterFacts::world_only`]),
+/// besides the functions conditions may use, which only read [documented: GECK wiki,
+/// Condition Functions]. By name, a list of what is known to act on the reference it is
+/// called on alone: a function not named here (the player's controls and view, the map, the
+/// music, the weather, saves, notes, reputation, faction relations, any extender's) leaves
+/// the trigger to the host's own player. Nor speech (Say, SayTo, StartConversation), whose
+/// lines have result scripts that may move a quest; nor Activate, which runs another
+/// script; nor GetActionRef, after which a script acts on whoever walked in [design].
+const WORLD_CALLS: [&str; 41] = [
+    "AddItem",
+    "AddScriptPackage",
+    "AddToFaction",
+    "DamageObject",
+    "Disable",
+    "Enable",
+    "EquipItem",
+    "EvaluatePackage",
+    "FireWeapon",
+    "GetLinkedRef",
+    "GetSelf",
+    "IsActionRef",
+    "IsAnimPlaying",
+    "KillActor",
+    "Lock",
+    "MarkForDelete",
+    "MoveTo",
+    "PlaceAtMe",
+    "PlayGroup",
+    "PlayIdle",
+    "PlaySound",
+    "PlaySound3D",
+    "RemoveFromFaction",
+    "RemoveItem",
+    "RemoveScriptPackage",
+    "Reset3DState",
+    "ResetAI",
+    "ResurrectActor",
+    "SetActorValue",
+    "SetAlert",
+    "SetAngle",
+    "SetDestroyed",
+    "SetGhost",
+    "SetOpenState",
+    "SetPos",
+    "SetRestrained",
+    "SetUnconscious",
+    "ShowMessage",
+    "StartCombat",
+    "StopCombat",
+    "Unlock",
+];
 /// The functions that read or move a quest's story: SetStage, GetStage, GetStageDone,
 /// SetObjectiveDisplayed, SetObjectiveCompleted, CompleteQuest, GetQuestRunning and
 /// GetQuestCompleted (`crate::functions`).
@@ -286,6 +358,16 @@ struct EncounterFacts {
     perk_trigger: bool,
     /// A GameMode block asks the player's distance.
     near: bool,
+    /// All it does, in every block, is read, keep variables of its own and of other
+    /// references, and call [`WORLD_CALLS`], and nothing it does names the player but a
+    /// fight started with it: the script only sets the world up.
+    world_only: bool,
+    /// It calls GetLinkedRef.
+    linked: bool,
+    /// The references it calls more than a read on.
+    acts_on: BTreeSet<FormId>,
+    /// The packages it gives.
+    packages: BTreeSet<FormId>,
 }
 
 /// One block's calls and its use of GameDaysPassed.
@@ -296,6 +378,12 @@ struct BlockScan {
     days_tested: bool,
     days_stored: bool,
     sets_on: Vec<FormId>,
+    /// The functions called with the player among their arguments.
+    given_player: Vec<u16>,
+    /// It holds something this scan does not follow (an extended statement or expression,
+    /// undecoded bytes, a variable of a reference held in a variable), sets a global, or
+    /// keeps the player in a variable.
+    opaque: bool,
 }
 
 fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> EncounterFacts {
@@ -305,9 +393,18 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         _ => None,
     };
     let is_days = |t: &Token| matches!(t, Token::Var { var } if var.on.is_none() && matches!(var.var, VarSlot::Global { global } if days.is_some() && form(global) == days));
+    let is_player = |r: &RefIndex| form(*r) == Some(FormId::PLAYER_REF);
+    let note_args = |call: &Call, b: &mut BlockScan| {
+        if call.args.iter().any(|a| matches!(a, Arg::Ref(r) if is_player(r))) {
+            b.given_player.push(call.opcode);
+        }
+        b.opaque |= call.args.iter().any(|a| matches!(a, Arg::Raw(_)));
+    };
     let scan_expr = |e: &Expr, b: &mut BlockScan| {
         for t in &e.0 {
+            b.opaque |= matches!(t, Token::X { .. } | Token::Raw { .. });
             if let Token::Call { call } = t {
+                note_args(call, b);
                 let arg = match call.args.first() {
                     Some(Arg::Ref(r)) => form(*r),
                     _ => None,
@@ -317,11 +414,14 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         }
         e.0.iter().any(&is_days)
     };
-    fn rec(s: &[Stmt], b: &mut BlockScan, scan: &dyn Fn(&Expr, &mut BlockScan) -> bool, form: &dyn Fn(RefIndex) -> Option<FormId>) {
+    fn rec(s: &[Stmt], b: &mut BlockScan, scan: &dyn Fn(&Expr, &mut BlockScan) -> bool, note_args: &dyn Fn(&Call, &mut BlockScan), form: &dyn Fn(RefIndex) -> Option<FormId>) {
         for st in s {
             match st {
                 Stmt::Set { target, expr } => {
                     let days = scan(expr, b);
+                    b.opaque |= matches!(target.var, VarSlot::Global { .. })
+                        || target.on.is_some_and(|r| form(r).is_none())
+                        || expr.0.iter().any(|t| matches!(t, Token::Ref { r } if form(*r) == Some(FormId::PLAYER_REF)));
                     match target.on {
                         Some(r) => b.sets_on.extend(form(r)),
                         None => b.days_stored |= days && matches!(target.var, VarSlot::Local { .. }),
@@ -332,13 +432,14 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
                         let days = scan(&a.cond, b);
                         let has = |op: Op| a.cond.0.iter().any(|t| matches!(t, Token::Op { op: o } if *o == op));
                         b.days_tested |= days && has(Op::Add) && has(Op::Ge);
-                        rec(&a.body, b, scan, form);
+                        rec(&a.body, b, scan, note_args, form);
                     }
                     if let Some(o) = otherwise {
-                        rec(o, b, scan, form);
+                        rec(o, b, scan, note_args, form);
                     }
                 }
                 Stmt::Call { call } => {
+                    note_args(call, b);
                     let arg = match call.args.first() {
                         Some(Arg::Ref(r)) => form(*r),
                         _ => None,
@@ -348,18 +449,31 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
                 Stmt::Unmatched { cond: Some(c), .. } => {
                     scan(c, b);
                 }
-                Stmt::While { body, .. } | Stmt::ForEach { body, .. } => rec(body, b, scan, form),
+                Stmt::While { body, .. } | Stmt::ForEach { body, .. } => {
+                    b.opaque = true;
+                    rec(body, b, scan, note_args, form);
+                }
+                Stmt::Let { .. } | Stmt::Eval { .. } | Stmt::GoToExpr { .. } | Stmt::Raw { .. } => b.opaque = true,
                 _ => {}
             }
         }
     }
     let actor = |r: &FormId| g.world.placed.get(*r).is_some_and(|p| &p.sig == b"ACHR" || &p.sig == b"ACRE");
     let player = Some(FormId::PLAYER_REF);
-    let mut f = EncounterFacts { quests: unit.unit.refs.iter().filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).filter(|q| data.quests.contains_key(q)).collect(), ..Default::default() };
+    // Whether a function only reads, and whether it only reads or acts on the world.
+    let reads = |op: u16| data.table.functions.get(&op).is_some_and(|f| f.condition_index.is_some());
+    let world_call = |op: u16| reads(op) || data.table.functions.get(&op).is_some_and(|f| WORLD_CALLS.contains(&f.name.as_str()));
+    let mut f = EncounterFacts { world_only: true, quests: unit.unit.refs.iter().filter_map(|s| if let RefSlot::Form(x) = s { Some(FormId(*x)) } else { None }).filter(|q| data.quests.contains_key(q)).collect(), ..Default::default() };
     let tops = std::iter::once((None, None, &unit.program.top)).chain(unit.program.blocks.iter().map(|b| (Some(b.event), b.params.as_ref(), &b.body)));
     for (event, params, body) in tops {
         let mut b = BlockScan::default();
-        rec(body, &mut b, &scan_expr, &form);
+        rec(body, &mut b, &scan_expr, &note_args, &form);
+        f.world_only &= !b.opaque
+            && b.calls.iter().all(|c| world_call(c.0) && (c.1 != player || reads(c.0)))
+            && b.given_player.iter().all(|&op| reads(op) || matches!(op, START_COMBAT | IS_ACTION_REF));
+        f.linked |= b.calls.iter().any(|c| c.0 == GET_LINKED_REF);
+        f.acts_on.extend(b.calls.iter().filter(|c| c.1 != player && !reads(c.0)).filter_map(|c| c.1));
+        f.packages.extend(b.calls.iter().filter(|c| c.0 == ADD_SCRIPT_PACKAGE).filter_map(|c| c.2));
         let on_of = |op: u16| b.calls.iter().filter(move |c| c.0 == op).filter_map(|c| c.1);
         let enabled: BTreeSet<FormId> = on_of(ENABLE).filter(|r| actor(r)).collect();
         let dead: BTreeSet<FormId> = on_of(GET_DEAD).filter(|r| actor(r)).collect();
@@ -490,6 +604,64 @@ fn find_coop_encounters(g: &Game) -> BTreeSet<FormId> {
         }
     }
     out
+}
+
+/// The placed triggers that only set the world up, which any player sets off (the notes
+/// above, "triggers that only set the world up"): a trigger block's script that is
+/// - **the world's**: [`EncounterFacts::world_only`];
+/// - **no story's**: it names no quest, calls none of [`STORY_CALLS`], and the story (a
+///   quest's script or stage result, a dialogue line's result script) names none of the
+///   references it acts on or sets variables of, nor the trigger's linked reference where it
+///   asks for that; it gives nobody a Dialogue package (a talk is the host's to have);
+/// - **the same one step on**: a reference it sets variables of has no script, or one that
+///   passes these tests too.
+///
+/// A random encounter's script ([`find_coop_encounters`]) may name the encounters' own quests,
+/// where their scripts are the world's as well, and what those quests name is not the story's
+/// to it. Not a trigger that asks the player's perks ([`find_coop_perk_triggers`]: each
+/// player's own).
+fn find_coop_shared_triggers(g: &Game) -> BTreeSet<FormId> {
+    use crate::game::event::{ON_TRIGGER, ON_TRIGGER_ENTER, ON_TRIGGER_LEAVE};
+    let data = g.data;
+    let days = data.by_edid("GameDaysPassed");
+    let placed: BTreeMap<FormId, FormId> = data.scripted_by_cell.values().chain(data.template_scripted_by_cell.values()).flatten().filter_map(|&r| Some((r, g.ref_script(r)?))).collect();
+    let scripts: BTreeSet<FormId> = placed.values().copied().collect();
+    let facts: BTreeMap<FormId, EncounterFacts> = scripts.into_iter().filter_map(|s| Some((s, encounter_facts(g, data.enabled_script(s)?, days)))).collect();
+    let none = BTreeSet::new();
+    let named = story_named(g, &none);
+    // The encounters' own quests, and the story's names without theirs.
+    let encounters = g.coop_encounters();
+    let world_quest = |q: &FormId| data.quests.get(q).and_then(|d| d.script).and_then(|s| data.enabled_script(s)).is_none_or(|u| encounter_facts(g, u, days).world_only);
+    let own_quests: BTreeSet<FormId> = facts.iter().filter(|(s, _)| encounters.contains(*s)).flat_map(|(_, f)| f.quests.iter().copied()).filter(world_quest).collect();
+    let named_but_theirs = story_named(g, &own_quests);
+    let named_for = |s: &FormId| if encounters.contains(s) { &named_but_theirs } else { &named };
+    let quests_for = |s: &FormId| if encounters.contains(s) { &own_quests } else { &none };
+    let talk = |p: &FormId| g.package_def(p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue);
+    let mut setup: BTreeSet<FormId> = facts
+        .iter()
+        .filter(|(s, f)| f.world_only && !f.story && f.quests.is_subset(quests_for(s)))
+        .filter(|(s, f)| [&f.controls, &f.acts_on, &f.sets_on].into_iter().all(|r| r.is_disjoint(named_for(s))) && !f.packages.iter().any(talk))
+        .map(|(s, _)| *s)
+        .collect();
+    // A script that sets a variable for one that fails the tests fails them itself, and so
+    // on back until none is left.
+    loop {
+        let fails = |s: &FormId| facts.get(s).is_some_and(|f| f.sets_on.iter().any(|r| g.ref_script(*r).is_some_and(|t| !setup.contains(&t))));
+        let out: Vec<FormId> = setup.iter().copied().filter(fails).collect();
+        if out.is_empty() {
+            break;
+        }
+        for s in out {
+            setup.remove(&s);
+        }
+    }
+    let has_trigger = |s: FormId| data.enabled_script(s).is_some_and(|u| [ON_TRIGGER_ENTER, ON_TRIGGER, ON_TRIGGER_LEAVE].iter().any(|&b| u.has_block(b)));
+    let link_free = |r: FormId, s: &FormId| !facts.get(s).is_some_and(|f| f.linked) || g.linked_ref(r).is_none_or(|l| !named_for(s).contains(&l));
+    placed
+        .into_iter()
+        .filter(|(r, s)| setup.contains(s) && has_trigger(*s) && !g.coop_perk_triggers().contains(s) && link_free(*r, s))
+        .map(|(r, _)| r)
+        .collect()
 }
 
 /// What a co-op guest's quest list shows: the host's active quest ([`Game::coop_host_quest`]).
@@ -1247,6 +1419,44 @@ impl Game<'_> {
     /// ([`Game::coop_perk_triggers`]), with other players in the game.
     pub fn coop_perk_trigger(&self, r: FormId) -> bool {
         !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
+    }
+
+    /// The load order's placed triggers that every player sets off as one side
+    /// ([`find_coop_shared_triggers`]), found once.
+    pub fn coop_shared_triggers(&self) -> &BTreeSet<FormId> {
+        self.coop_shared_triggers.get_or_init(|| find_coop_shared_triggers(self))
+    }
+
+    /// `r` is a trigger every player sets off as one side ([`Game::coop_shared_triggers`]),
+    /// with other players in the game.
+    pub fn coop_shared_trigger(&self, r: FormId) -> bool {
+        !self.coop_actors.is_empty() && self.coop_shared_triggers().contains(&r)
+    }
+
+    /// Whether `actor` can set off trigger `t`: any actor but another player's does.
+    /// Another player's sets off a trigger that asks the player's perks, for itself
+    /// ([`Game::coop_perk_trigger`]), and one that only sets the world up, a random
+    /// encounter's among them, for all ([`Game::coop_shared_trigger`]) unless its volume is
+    /// its model's (`from_model`: a trap, which that player's own game springs). Every other
+    /// trigger waits for the host's own player.
+    pub fn trigger_admits(&self, t: FormId, actor: FormId, from_model: bool) -> bool {
+        !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && self.coop_shared_trigger(t))
+    }
+
+    /// Whether a player other than `player` is among the (trigger, actor) pairs `inside`
+    /// for `t`, a trigger the players set off as one side ([`Game::coop_shared_triggers`]):
+    /// it ran for the first of them in and runs again for the last one out, so a host who
+    /// comes to where a guest already stands does not set it off again [design].
+    pub fn another_player_in<'p>(&self, t: FormId, player: FormId, inside: impl IntoIterator<Item = &'p (FormId, FormId)>) -> bool {
+        inside.into_iter().any(|&(x, a)| x == t && a != player && self.is_coop_player(a)) && self.coop_shared_triggers().contains(&t)
+    }
+
+    /// Whether in `r`'s script "the player" is any of the players where it asks the
+    /// player's distance or cell, or starts a fight with the player: a random encounter
+    /// ([`Game::coop_encounter`]) or a trigger that every player sets off
+    /// ([`Game::coop_shared_trigger`]).
+    pub fn any_player_is_the_player(&self, r: FormId) -> bool {
+        self.coop_encounter(r) || self.coop_shared_trigger(r)
     }
 
     /// A perk trigger's script (`Game::coop_trigger_run`) disables or deletes the trigger
