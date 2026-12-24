@@ -6749,6 +6749,19 @@ fn sync_third_layers(
     }
 }
 
+/// Test aid, for finding a device loss: `NVF_WARM_BODY_OFF=layer`, `twins` or `layer,twins` leaves
+/// out [`warm_third_body`], [`warm_new_body_shapes`] or both.
+fn warm_off(what: &str) -> bool {
+    static OFF: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        let off = std::env::var("NVF_WARM_BODY_OFF").unwrap_or_default();
+        info!("player body: warming left out: [{off}] (NVF_WARM_BODY_OFF)");
+        off
+    })
+    .split(',')
+    .any(|o| o.trim() == what)
+}
+
 /// Under a warming loading screen, the whole third-person body on the camera's layer, and
 /// afterwards back as the view has it. Bevy makes a mesh's colour pipelines only for a view
 /// that sees it, and in first person the body is shadow only: the first switch to third person
@@ -6761,6 +6774,9 @@ fn warm_third_body(
     mut commands: Commands,
     attached: Query<Entity, With<PlayerThirdLayer>>,
 ) {
+    if warm_off("layer") {
+        return;
+    }
     let on = warming.is_some_and(|w| w.0);
     if !on && !*was {
         return;
@@ -6813,6 +6829,9 @@ fn warm_new_body_shapes(
     mut twins: Local<WarmTwins>,
     mut commands: Commands,
 ) {
+    if warm_off("twins") {
+        return;
+    }
     // Under a warming screen they stay: the screen waits for their pipelines.
     let held = warming.is_some_and(|w| w.0);
     twins.live.retain_mut(|(twin, left)| {
