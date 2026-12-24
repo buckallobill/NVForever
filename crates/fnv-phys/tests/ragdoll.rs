@@ -1986,6 +1986,56 @@ fn a_scattered_throw_is_no_bigger_and_never_twice_alike() {
     }
 }
 
+/// In the air a soft body is the original's bit for bit; the brakes and the pull wait until it has come down.
+#[test]
+fn a_soft_body_falls_as_before_until_it_lands() {
+    let rag = person();
+    let after = |f: Option<LimpFeel>, steps: usize| {
+        let mut w = ground();
+        w.set_limp_feel(0x10, f);
+        w.add_ragdoll(&RagdollStart { velocity: [150.0, 0.0, 200.0], ..start(0x10, &rag, &leaning(&rag, 3, 40.0)) });
+        for _ in 0..steps {
+            w.step();
+        }
+        nodes(&w, 0x10)
+    };
+    let soft = || Some(feel(0.25, 0.2, 1.0));
+    assert_eq!(after(None, 30), after(soft(), 30), "in the air, past the top of the throw");
+    assert_ne!(after(None, 240), after(soft(), 240), "landed");
+}
+
+/// Somebody who drops where they stand is down as soon as the original's: people sank to the ground before.
+#[test]
+fn a_soft_body_drops_as_fast_as_before() {
+    let rag = person();
+    let mut failed = Vec::new();
+    for hz in RATES {
+        let down = |f: &Option<LimpFeel>| {
+            let falls = (0..64).map(|k| {
+                let mut w = ground_at(hz, 686.7);
+                w.set_limp_feel(0x10, f.clone());
+                w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, k, 1.0)));
+                let high = |w: &PhysWorld| w.ragdoll_mass_center(0x10).unwrap().0[2];
+                let from = high(&w);
+                let mut steps = 0;
+                while high(&w) > 0.4 * from && steps < (4.0 * hz) as usize {
+                    w.step();
+                    steps += 1;
+                }
+                steps as f32 / hz
+            });
+            falls.sum::<f32>() / 64.0
+        };
+        let (off, on, setting) = (down(&None), down(&Some(feel(0.25, 0.2, 1.0))), down(&Some(LimpFeel::natural())));
+        let line = format!("{hz} Hz: down after {off:.2} s off, {on:.2} s on, {setting:.2} s with the setting");
+        eprintln!("{line}");
+        if on > off * 1.1 || setting > off * 1.1 {
+            failed.push(line);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// Somebody only shoved over is not scattered: every body starts with the shove's speed and no turn of its own.
 #[test]
 fn a_shove_scatters_nobody() {

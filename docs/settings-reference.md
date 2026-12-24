@@ -632,11 +632,12 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 
 ### `experimental-ragdolls`: Experimental ragdolls
 
-- On the page: Experimental. On: bodies fall heavier: joints slow before they lock, limbs
-  come to rest in a natural pose, blasts swing each limb its own way. Off: as before. In
-  co-op the host decides.
+- On the page: Experimental. On: blasts throw those they kill and swing each limb its own
+  way, and a body on the ground settles in a natural pose. Off: as before. In co-op the host
+  decides.
 - In full: Off by default. On: everybody limp falls the new way, the dead, the knocked down,
-  the thrown and the player. A joint slows down as it nears its limit instead of meeting it
+  the thrown and the player. The fall itself is as before, but a blast throws whom it kills.
+  Once a body is down, a joint slows as it nears its limit instead of meeting it
   at full speed (the limits stay the skeleton's own); a weak pull, never enough to lift a
   limb, brings limbs to a relaxed pose; a body thrown by a blast or a hard hit swings each
   arm and leg its own way, somebody standing with the feet behind, and is thrown no further.
