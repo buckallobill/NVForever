@@ -12284,23 +12284,61 @@ mod tests {
         }
     }
 
+    /// A bike at `speed` u/s and `fps` on a flat road that breaks down into a `deg` descent,
+    /// ridden to `end`: how far its nose rose above the road past the break, and whether it was
+    /// left in a wheelie.
+    fn down_the_break(speed: f32, deg: f32, fps: f32, end: f32, input: PitchInput) -> (f32, bool) {
+        let mut s = Suspension { wheelbase_m: 1.512, comp: SAG, handling: handling(), ..default() };
+        s.feel.rough_absorption = 0.7;
+        let (mut x, mut z, dt) = (-200.0_f32, 0.0_f32, 1.0 / fps);
+        let road_h = |px: f32| -px.max(0.0) * deg.to_radians().tan();
+        let mut worst = 0.0_f32;
+        while x < end {
+            x += speed * dt;
+            let dx = s.half_wheelbase_u() * s.pitch.cos();
+            let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
+            s.step_with_pitch(&mut z, road, PitchInput { speed, top_speed: 1960.0, ..input }, 686.0, dt);
+            // Half a second past the break the nose has had time to settle.
+            if x > 0.5 * speed {
+                worst = worst.max(s.pitch.to_degrees() + deg);
+            }
+        }
+        (worst, s.is_wheelie())
+    }
+
     #[test]
     fn the_nose_follows_a_falling_road_under_a_bike_that_soaks_up_rough_ground() {
-        for (fps, gas) in [(60.0_f32, 0.0_f32), (60.0, 1.0), (144.0, 0.0), (144.0, 1.0)] {
-            let mut s = Suspension { wheelbase_m: 1.512, comp: SAG, ..default() };
-            s.feel.rough_absorption = 0.7;
-            let (mut x, mut z, dt) = (-200.0_f32, 0.0_f32, 1.0 / fps);
-            let road_h = |px: f32| -px.max(0.0) * 25_f32.to_radians().tan();
-            while x < 1500.0 {
-                x += 1500.0 * dt;
-                let dx = s.half_wheelbase_u() * s.pitch.cos();
-                let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
-                let input = PitchInput { gas, speed: 1500.0, top_speed: 1960.0, ..default() };
-                s.step_with_pitch(&mut z, road, input, 686.0, dt);
+        // 80 km/h is 1556 u/s; full gas must not hold the front wheel up.
+        for fps in [60.0_f32, 144.0, 240.0] {
+            for gas in [0.0_f32, 1.0] {
+                for deg in [20.0_f32, 27.0] {
+                    let input = PitchInput { gas, ..default() };
+                    let (worst, wheelie) = down_the_break(1556.0, deg, fps, 2500.0, input);
+                    assert!(worst < 4.0 && !wheelie, "nose {worst} up: {deg} deg, {fps} fps, gas {gas}");
+                }
             }
-            let nose = s.pitch.to_degrees();
-            assert!((nose + 25.0).abs() < 4.0, "nose {nose} at {fps} fps, gas {gas}");
         }
+    }
+
+    #[test]
+    fn a_wheelie_asked_for_on_a_falling_road_still_lifts_the_front_wheel() {
+        for fps in [60.0_f32, 144.0] {
+            let input = PitchInput { gas: 1.0, weight_shift: -1.0, ..default() };
+            let (worst, wheelie) = down_the_break(600.0, 20.0, fps, 1000.0, input);
+            assert!(wheelie && worst > 10.0, "nose {worst}, wheelie {wheelie} at {fps} fps");
+        }
+    }
+
+    #[test]
+    fn a_drop_in_the_road_still_throws_a_bike_that_soaks_up_rough_ground() {
+        let mut s = Suspension { wheelbase_m: 1.512, comp: SAG, handling: handling(), ..default() };
+        s.feel.rough_absorption = 0.7;
+        let mut z = 0.0;
+        let input = PitchInput { speed: 1556.0, top_speed: 1960.0, ..default() };
+        s.step_with_pitch(&mut z, [Some(0.0); 2], input, 686.0, 1.0 / 60.0);
+        s.step_with_pitch(&mut z, [Some(-200.0); 2], input, 686.0, 1.0 / 60.0);
+        assert!(s.airborne(), "a ledge is left, not followed");
+        assert!(z > -20.0, "not set down on the road below: {z}");
     }
 
     #[test]
