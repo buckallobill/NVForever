@@ -4838,10 +4838,12 @@ fn constrain_with_pillion(
     let shape = fnv_collide::Shape::Box {
         half_extents: [length, width, height],
     };
-    // Climbing, the box lies along the road. Held level its nose runs under a steep road and
-    // meets the end faces buried where a mod's road blocks join. Only nose-up: a box tipped
-    // down would catch the flat ground at the foot of a descent.
-    let climb = Quat::from_rotation_y(-grade.clamp(0.0, MAX_GRADE_ANGLE));
+    // Going up, forwards or backing, the box lies along the road. Held level its leading end
+    // runs under a steep road and meets the end faces buried where a mod's road blocks join.
+    // Never on the way down: a box tipped at the ground would catch the flat at the foot.
+    let up = grade * speed.signum() > 0.0;
+    let tilt = if up { grade.clamp(-MAX_GRADE_ANGLE, MAX_GRADE_ANGLE) } else { 0.0 };
+    let climb = Quat::from_rotation_y(-tilt);
     let pose = |at: Vec3, angle| {
         let turn = Quat::from_rotation_z(angle) * climb;
         fnv_collide::Iso {
@@ -9374,17 +9376,20 @@ mod tests {
                     [2.0, 100.0, 60.0]
                 ));
                 // Long enough for the tilted box, whose front sits further back, to reach the face.
-                let (mut pos, mut yaw, mut speed) = (Vec3::X * 60.0, 0.0, MAX_SPEED);
-                let sweep = constrain_with_pillion(
-                    &mut phys,
-                    (Vec3::ZERO, 0.0),
-                    &mut pos,
-                    &mut yaw,
-                    &mut speed,
-                    ([None, None], clearance, climbing),
-                    &mut 0.0,
-                );
-                assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{degrees} {top} {climbing}: {sweep:?}");
+                // Forwards up the road, then backing up it, facing down.
+                for (facing, way) in [(0.0, 1.0), (std::f32::consts::PI, -1.0)] {
+                    let (mut pos, mut yaw, mut speed) = (Vec3::X * 60.0, facing, MAX_SPEED * way);
+                    let sweep = constrain_with_pillion(
+                        &mut phys,
+                        (Vec3::ZERO, facing),
+                        &mut pos,
+                        &mut yaw,
+                        &mut speed,
+                        ([None, None], clearance, climbing * way),
+                        &mut 0.0,
+                    );
+                    assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{degrees} {top} {climbing} {way}: {sweep:?}");
+                }
             }
         }
     }
