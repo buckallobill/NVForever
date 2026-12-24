@@ -167,6 +167,7 @@ fn the_hosts_quest_items_reach_a_fresh_guest_and_not_one_that_played_them() {
     let (mut a_last, mut b_last) = (None, None);
     let mut handed = 0;
     let mut gun_and_rounds = Vec::new();
+    let mut refused: Vec<Gift> = Vec::new();
     for (name, q) in &quests {
         let gifts = &by_quest[q];
         let list: Vec<String> = gifts.iter().map(|g| format!("{} x{}{}", l.data.name(g.item), g.count, g.stage.map_or(String::new(), |s| format!(" (stage {s})")))).collect();
@@ -184,6 +185,12 @@ fn the_hosts_quest_items_reach_a_fresh_guest_and_not_one_that_played_them() {
             if checkpoint == CheckpointGear::Out {
                 // Dead Money's gear: guest A is not in the Sierra Madre.
                 assert_eq!((n, held(&mut a, gift.item)), (0, before), "{name}: guest A outside gets no {}", l.data.name(gift.item));
+            } else if !a.coop_unique_allowed(gift.item) {
+                // A unique reward, and guest A claimed no stage of its quest
+                // (coop-shared-progress.md §4.1).
+                assert_eq!((n, held(&mut a, gift.item)), (0, before), "{name}: guest A gets no unique {}", l.data.name(gift.item));
+                assert!(!a.player.notes.contains(&gift.item), "{name}: nor its note");
+                refused.push(*gift);
             } else if card {
                 assert!(n > 0 || !a.player.caravan.cards.is_empty(), "{name}: guest A gets the deck");
             } else if k == Some(ItemKind::Note) {
@@ -217,6 +224,16 @@ fn the_hosts_quest_items_reach_a_fresh_guest_and_not_one_that_played_them() {
     eprintln!("{handed} hand-outs over {} quests; gun and rounds together: {gun_and_rounds:?}", quests.len());
     assert!(handed > 0, "the matrix hands out items");
     assert!(!gun_and_rounds.is_empty(), "Sunny's varmint rifle and its rounds come as one batch");
+
+    // A guest that claimed a stage of the quest gets its unique: Yes Man's bunker note
+    // (Ring-a-Ding-Ding!).
+    let note = l.data.by_edid("vYesManBunkerNote").expect("vYesManBunkerNote");
+    let gift = refused.iter().copied().find(|g| g.item == note).expect("the note is a unique the fresh guest is refused");
+    let mut claimer = game(&l);
+    let claim = fnv_game::coop_joint::ClaimedStage { stage: 0, line: None };
+    claimer.player.claims.stages.entry(gift.quest.expect("its quest")).or_default().push(claim);
+    assert!(claimer.take_coop_gift(&gift, &mut None).unwrap() > 0);
+    assert!(claimer.player.notes.contains(&note), "the claimer has the note");
 }
 
 /// Quest items are hand-outs now [design] (they were the host's before): a
@@ -572,12 +589,12 @@ fn the_hosts_failed_quest_is_kept_for_the_guests() {
     assert!(guest.coop_host_ended.is_empty() && guest.coop_host_objectives.is_empty());
 }
 
-/// A quest completed and failed in the same frame (in one sync tick) reaches the guests
-/// as both, in that order, though its completion pays nothing (I FORGOT TO REMEMBER TO FORGET, VMS39, completes at
-/// stage 70 and fails at stage 80 a second later [observed: buckallobill, in game, FNV 1.4.0.525];
-/// the guest showed neither line [design: a found bug]).
+/// A quest completed reaches the guests though its completion pays nothing, and a Fail
+/// Quest stage in the same frame adds no failure: a completed quest stays completed
+/// (docs/spec-notes/scripts.md, "A Fail Quest stage on a quest already completed"). I
+/// FORGOT TO REMEMBER TO FORGET (VMS39) completes at stage 70 and has its fail stage at 80.
 #[test]
-fn a_quest_completed_then_failed_in_one_tick_reaches_the_guest_as_both() {
+fn a_quest_completed_then_given_its_fail_stage_reaches_the_guest_as_completed() {
     let Some(dir) = data_dir() else { return };
     let l = load(&dir);
     let q = l.data.by_edid("VMS39").expect("VMS39");
@@ -594,18 +611,19 @@ fn a_quest_completed_then_failed_in_one_tick_reaches_the_guest_as_both() {
     // Both stages in one frame: the host's sync takes them together.
     host.set_stage(q, complete);
     host.set_stage(q, fail);
-    assert_eq!(host.coop_rewards.ended, vec![(q, false), (q, true)], "both, completed first");
+    assert!(host.quests[&q].completed && !host.quests[&q].failed, "it stays completed");
+    assert_eq!(host.coop_rewards.ended, vec![(q, false)], "the completion only");
     let mut guest = game(&l);
     guest.coop_guest = true;
     let told: Vec<bool> = std::mem::take(&mut host.coop_rewards.ended).into_iter().map(|(q, failed)| guest.coop_host_quest_ended(q, failed)).collect();
-    assert_eq!(told, [true, true], "the guest tells both");
-    assert_eq!(guest.coop_host_ended, vec![(q, true)], "and lists it as failed");
+    assert_eq!(told, [true], "the guest tells it once");
+    assert_eq!(guest.coop_host_ended, vec![(q, false)], "and lists it as completed");
     // The host's story, which every guest's quest list reads (a guest that joins later
-    // too), carries it as failed with its objectives (design: the guest listed
+    // too), carries it as ended with its objectives (design: the guest listed
     // only the host's active quest).
     let view = host.story_view();
     let s = &view.quests[&q];
-    assert!(s.ended && s.failed, "ended and failed in the story");
+    assert!(s.ended && !s.failed, "ended, not failed, in the story");
     assert!(!s.objectives.is_empty(), "with the objectives the host was shown");
     let shown: Vec<i32> = host.quests[&q].objectives.iter().filter(|(_, o)| o.displayed || o.completed).map(|(i, _)| *i).collect();
     assert_eq!(s.objectives.keys().copied().collect::<Vec<_>>(), shown);

@@ -125,6 +125,7 @@ fn a_turned_in_quest_is_not_failed_by_a_later_fail_stage() {
     let f = fixture();
     let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     let (turned_in, open, next) = (FormId(TURNED_IN), FormId(OPEN), FormId(NEXT));
+    g.coop_rewards.on = true;
     g.set_stage(turned_in, 10);
     g.set_stage(turned_in, 100);
     g.set_stage(open, 10);
@@ -145,6 +146,11 @@ fn a_turned_in_quest_is_not_failed_by_a_later_fail_stage() {
     let s = g.quest_state(open);
     assert!(s.completed && s.failed && !s.running);
     assert_eq!(failed_events(&g, OPEN), 1);
+    // Co-op guests are told the same: a completion for the turned-in quest and no
+    // failure after it, a failure for the open one.
+    let told = |q: FormId| -> Vec<bool> { g.coop_rewards.ended.iter().filter(|e| e.0 == q).map(|e| e.1).collect() };
+    assert_eq!(told(turned_in), [false], "completed, not failed");
+    assert_eq!(told(open), [true], "failed");
 }
 
 /// A quest failed stays failed whatever comes after, and a fail stage that is the first
