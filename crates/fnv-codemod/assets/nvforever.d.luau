@@ -536,6 +536,9 @@ declare input: {
     -- pressed. One let go of meanwhile is up: an "input-action" event says so, to end what the
     -- button held, but just_released stays false. For what letting go sets off (a throw, a
     -- shot) act on just_released. A press that began meanwhile counts once the button was up.
+    -- Losing the controls while the game goes on (a menu, photo mode in co-op, the window's
+    -- focus) is the same at once: is_pressed false, the event, no just_released. A mod that
+    -- waits for just_released must also end when is_pressed is false.
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,

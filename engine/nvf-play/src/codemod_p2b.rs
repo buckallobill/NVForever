@@ -470,12 +470,13 @@ impl DynamicInputRegistry {
             // Back from a hold: a button still down goes on. One let go of meanwhile is up: the
             // event says so, for a mod that keeps the button by its events, and `just_released`
             // does not, as nobody let go in play. One that went down meanwhile (the press that
-            // closed the menu) is no press.
+            // closed the menu) is no press. Losing the controls (a menu, photo mode in co-op, the
+            // window's focus) is no letting go either: up, with the event alone.
             action.waits_up = down && (action.waits_up || back && !action.pressed);
             let now_pressed = down && !action.waits_up;
             action.just_pressed = now_pressed && !action.pressed;
             let up = !now_pressed && action.pressed;
-            action.just_released = up && !back;
+            action.just_released = up && active && !back;
             action.pressed = now_pressed;
             if action.just_pressed {
                 pending_events.push(DynamicInputEvent {
@@ -4851,13 +4852,13 @@ mod tests {
         assert!(!reg.just_pressed("web_mod", "shoot_web"));
         assert!(reg.peek_events().is_empty());
 
-        // Focus loss releases held actions and zeros axes cleanly.
+        // Focus loss ends held actions and zeros axes cleanly: the event comes, but nobody let go.
         reg.set_window_focused(false);
         reg.snapshot_with(true, AxisSnapshot { move_x: 1.0, move_y: 1.0, look_x: 3.0, look_y: 3.0 }, |b| {
             b.key == Some(jump_key)
         });
         assert!(!reg.is_pressed("web_mod", "shoot_web"));
-        assert!(reg.just_released("web_mod", "shoot_web"));
+        assert!(!reg.just_released("web_mod", "shoot_web"));
         assert_eq!(reg.axis(InputAxis::MoveX), 0.0);
         assert_eq!(reg.peek_events().len(), 1);
         assert_eq!(reg.peek_events()[0].edge, InputEdge::Released);
@@ -4917,7 +4918,8 @@ mod tests {
         assert_eq!(state(&reg, "swing"), (true, true, false));
     }
 
-    /// The input system under photo mode and the pause menu: held alone, not in co-op.
+    /// The input system under photo mode and the pause menu: held alone; in co-op, where the
+    /// world goes on, up and told of by the event, but not let go of in play.
     #[test]
     fn photo_mode_and_the_pause_menu_hold_a_mods_input_alone_and_not_in_co_op() {
         let app = |photo: Option<bool>, paused: bool, others: bool| {
@@ -4941,6 +4943,9 @@ mod tests {
             if let Some(coop) = photo {
                 app.insert_resource(crate::photo_mode::open_for_test(coop));
             }
+            if paused {
+                app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Menu);
+            }
             app.insert_resource(crate::pause::Paused(paused))
                 .insert_resource(crate::coop_hold::CoopHold { active: others, others_in_play: others, me_in_menu: true });
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
@@ -4948,13 +4953,14 @@ mod tests {
             keys.release(KeyCode::KeyG);
             app.update();
             let reg = app.world().resource::<DynamicInputRegistry>();
-            (reg.is_pressed("m", "throw"), reg.just_released("m", "throw"))
+            let told = reg.peek_events().iter().any(|e| e.edge == InputEdge::Released);
+            (reg.is_pressed("m", "throw"), reg.just_released("m", "throw"), told)
         };
-        assert_eq!(app(None, false, false), (false, true), "in play a release is one");
-        assert_eq!(app(Some(false), false, false), (true, false), "photo mode alone");
-        assert_eq!(app(None, true, false), (true, false), "the pause menu alone");
-        assert_eq!(app(Some(true), false, true), (false, true), "photo mode in co-op: the world goes on");
-        assert_eq!(app(None, true, true), (false, true), "the pause menu in co-op");
+        assert_eq!(app(None, false, false), (false, true, true), "in play a release is one");
+        assert_eq!(app(Some(false), false, false), (true, false, false), "photo mode alone");
+        assert_eq!(app(None, true, false), (true, false, false), "the pause menu alone");
+        assert_eq!(app(Some(true), false, true), (false, false, true), "photo mode in co-op: the world goes on");
+        assert_eq!(app(None, true, true), (false, false, true), "the pause menu in co-op");
     }
 
     #[test]

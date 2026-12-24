@@ -89,7 +89,21 @@ menu's sound starts, a changed setting. The mod's own menu pages work in the pau
 other menu; photo mode hides them.
 
 In co-op the world goes on under one player's menu or photo mode, and so do the mods, on every
-machine. There, opening photo mode lets go of that player's buttons with an ordinary release.
+machine.
+
+### When the player loses the controls
+
+A menu, photo mode in co-op and the window losing its focus take the controls while the game may
+go on. For a button held then, at once:
+
+- `input.is_pressed` goes false.
+- The `"input-action"` event comes with `pressed = false`.
+- `input.just_released` stays false: the player didn't let go.
+
+So a throw or a shot on `just_released` isn't set off by opening photo mode. Never wait for
+`just_released` alone: when `is_pressed` is false without it, end the charge without the throw.
+
+### The sandbox
 
 Luau runs in sandbox mode (`table`, `string`, `math`, `bit32`, `utf8`, `buffer`, `pairs`,
 `ipairs`, `next`, `pcall`, `xpcall`, `select`, `unpack`, `assert`, `error`, `type`, `typeof`,

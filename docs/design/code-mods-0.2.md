@@ -305,7 +305,8 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
   - Dynamic namespaced action registry (`register-action`, `is-pressed`, `just-pressed`,
     `just-released`, `axis`) sitting beside vanilla `Bindings` without stealing vanilla binds,
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
-    menu/focus loss or owner retirement. The pause menu and photo mode (outside co-op) hold the
+    menu/focus loss or owner retirement (the event alone: `is-pressed` goes false and
+    `just-released` stays false, as the player did not let go). The pause menu and photo mode (outside co-op) hold the
     actions instead (`DynamicInputRegistry::hold`): no edge while held, and after it a button let
     go of meanwhile is up with a `Released` event but no `just-released` [design: a queued
     release threw a swinging lasso as photo mode opened; a mod that keeps a button by its events
