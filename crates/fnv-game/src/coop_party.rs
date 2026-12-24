@@ -1222,7 +1222,7 @@ impl Game<'_> {
         if built {
             tracing::info!("party mode: guest {guest}'s choices with {} are built again", self.data.name(actor));
         }
-        let then = self.party_then(guest, conv, talk.speaker);
+        let then = self.party_then(guest, at, conv, talk.speaker);
         Reply { lines: Vec::new(), then, items: items_after }
     }
 

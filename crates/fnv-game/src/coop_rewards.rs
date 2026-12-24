@@ -268,6 +268,7 @@ impl Default for RewardLedger {
             batch: 0,
             last_award: 0,
             scripted: None,
+            choice: ChoicePay::default(),
         }
     }
 }
