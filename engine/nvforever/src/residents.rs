@@ -6203,7 +6203,6 @@ pub(crate) mod tests {
     /// door loop). Its parts are read at once (`at_once`), so a body hand-over spawns the
     /// new body in the same frame.
     mod bodies {
-        use bevy::ecs::system::RunSystemOnce;
         use bevy::prelude::*;
         use nvf_play::RefVisual;
 
@@ -6222,26 +6221,40 @@ pub(crate) mod tests {
             frame_of(app, world_root, state, door, who(reference), pose, dt)
         }
 
+        /// One frame's call of [`drive_frame`].
+        struct Frame {
+            world_root: Entity,
+            state: (bool, Option<Entity>),
+            door: bool,
+            who: crate::nav::Who,
+            pose: ([f32; 3], f32),
+            dt: f32,
+        }
+
+        /// The drawing of one actor for one frame, as `residents::drive` does it.
+        fn drive_frame(
+            In(frame): In<Frame>,
+            mut commands: Commands,
+            aw: Res<crate::actors::ActorWorld>,
+            (mut ahead, mut parts): (ResMut<crate::readahead::ReadAhead>, ResMut<nvf_assets::actor::ActorParts>),
+            mut models: nvf_assets::model::ModelCtx,
+            roots: Query<(Entity, &RefVisual, &ChildOf)>,
+            mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>,
+        ) -> (bool, Option<Entity>) {
+            let Frame { world_root, state: (mut spawned, mut root), door, who, pose, dt } = frame;
+            if door {
+                super::super::hand_off_body(&mut commands, (&mut spawned, &mut root), 1.0);
+            }
+            let mut stats = crate::actors::ActorStats::default();
+            crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), pose, false, dt).unwrap();
+            (spawned, root)
+        }
+
+        /// One lasting system over all of an app's frames, as in the game: to a system
+        /// made anew each frame (`run_system_once`) every body is one just spawned
+        /// (`is_added`), which is placed even while it lies.
         pub(super) fn frame_of(app: &mut App, world_root: Entity, state: (bool, Option<Entity>), door: bool, who: crate::nav::Who, pose: ([f32; 3], f32), dt: f32) -> (bool, Option<Entity>) {
-            app.world_mut()
-                .run_system_once(
-                    move |mut commands: Commands,
-                          aw: Res<crate::actors::ActorWorld>,
-                          mut ahead: ResMut<crate::readahead::ReadAhead>,
-                          mut parts: ResMut<nvf_assets::actor::ActorParts>,
-                          mut models: nvf_assets::model::ModelCtx,
-                          roots: Query<(Entity, &RefVisual, &ChildOf)>,
-                          mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>| {
-                        let (mut spawned, mut root) = state;
-                        if door {
-                            super::super::hand_off_body(&mut commands, (&mut spawned, &mut root), 1.0);
-                        }
-                        let mut stats = crate::actors::ActorStats::default();
-                        crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), pose, false, dt).unwrap();
-                        (spawned, root)
-                    },
-                )
-                .unwrap()
+            app.world_mut().run_system_cached_with(drive_frame, Frame { world_root, state, door, who, pose, dt }).unwrap()
         }
 
         /// The app with the actor fixture (`outfits::tests::asset_fixture`) and a world root.
