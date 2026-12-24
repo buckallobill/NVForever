@@ -688,6 +688,9 @@ declare hud_overlay: {
     -- menus, down true iron sights or a scope, and when the player has it off. A mod's own
     -- hide_crosshair does not count.
     crosshair: () -> ({ visible: boolean }?, HostError?),
+    -- The colour the player has the HUD and the menus in now, 0 to 1 each (api 0.4,
+    -- ui.overlay). The player may change it at any time: ask again when drawing.
+    color: () -> (Rgb?, HostError?),
     -- Call it each frame the crosshair is to stay off, for a mark of the mod's own; the
     -- prompt stays. The same as input.consume_control("crosshair"), so it needs input.bind.
     hide_crosshair: () -> (boolean?, HostError?),

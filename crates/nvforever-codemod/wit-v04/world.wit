@@ -1211,14 +1211,20 @@ interface item-looks {
 // Gated by `ui.overlay` (api = "0.4"). No 0.4 interface covered the HUD, and `hud-overlay`
 // belongs to the 0.2 package, which stays as it is. To keep the crosshair off, or to hold
 // the player's shot, a mod calls `input-camera.consume-control` with "crosshair" or
-// "gunfire" each frame.
+// "gunfire" each frame. What else of the HUD a mod may read goes here too.
 interface crosshair {
     use nvforever:api/types@0.1.0.{error};
+
+    /// 0 to 1 each, as `hud-overlay` takes them.
+    record rgb { r: f32, g: f32, b: f32 }
 
     /// Whether the engine's crosshair shows on this machine's screen, as last drawn: false
     /// in menus, down true iron sights or a scope, and when the player has it off. What
     /// mods hold with `consume-control("crosshair")` does not count.
     visible: func() -> result<bool, error>;
+    /// The colour the player has the HUD and the menus in now, at full brightness. The
+    /// player may change it at any time: ask again when drawing.
+    hud-color: func() -> result<rgb, error>;
 }
 
 world code-mod-host-v04 {

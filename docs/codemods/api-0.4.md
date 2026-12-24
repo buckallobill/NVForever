@@ -29,7 +29,7 @@ checks.
 | `ui.menus` *(0.3+)* | `balance-game` | A balance ring the player steers (`ui_menus.balance_start`) |
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
-| `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows |
+| `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
@@ -146,6 +146,18 @@ reloads or fails lets go at once. Call them each frame.
   crosshair's place only while it is true.
 
 See `examples/codemods/hold-fire`.
+
+## The player's HUD colour (`crosshair`, `ui.overlay`)
+
+`crosshair.hud-color()`, in Luau `hud_overlay.color()`, gives `{ r, g, b }`, 0 to 1 each: the
+colour the player has the HUD and the menus in (the `hud-colour` setting, a custom one too), at
+full brightness. A mod's own prompts and signs drawn in it match the game's. The player may
+change it at any time, so ask again when drawing instead of keeping the first answer:
+
+```lua
+local c = hud_overlay.color() or { r = 1, g = 1, b = 1 }
+hud_overlay.update_text(label, { text = "Ride", x = 0.5, y = 0.6, color = { r = c.r, g = c.g, b = c.b, a = 1 } })
+```
 
 ## Other players (`coop-players`, `net.sync`)
 

@@ -1326,6 +1326,13 @@ impl crosshair::Host for Data {
         self.v04_read_stage("crosshair", "ui.overlay")?;
         Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
     }
+
+    fn hud_color(&mut self) -> Result<crosshair::Rgb, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        let host = self.phase2b1_host().ok_or_else(|| failed("no HUD to read"))?;
+        let [r, g, b] = host.hud_color();
+        Ok(crosshair::Rgb { r, g, b })
+    }
 }
 
 impl Data {

@@ -2133,6 +2133,19 @@ fn install_hud_overlay(lua: &Lua) -> Result<()> {
             Err(e) => multi_err(lua, e),
         })?,
     )?;
+    lib.set(
+        "color",
+        lua.create_function(|lua, ()| match nvforever_codemod::v04::crosshair::hud_color() {
+            Ok(c) => {
+                let t = lua.create_table()?;
+                t.set("r", c.r)?;
+                t.set("g", c.g)?;
+                t.set("b", c.b)?;
+                Ok(MultiValue::from_iter([Value::Table(t)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
     // `consume_control("crosshair")` under a name of its own: call it each frame.
     lib.set(
         "hide_crosshair",

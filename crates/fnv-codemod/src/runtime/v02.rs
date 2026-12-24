@@ -2620,7 +2620,7 @@ pub(super) fn from_wit_damage_decision(
 }
 
 impl Data {
-    fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
+    pub(super) fn phase2b1_host(&self) -> Option<std::sync::Arc<dyn Phase2b1Host>> {
         self.scope.state().phase2b1()
     }
 

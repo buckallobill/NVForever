@@ -437,3 +437,38 @@ end
     // Unload triggers `on_shutdown` which verifies `wrong-stage` guard.
     assert!(h.unload("p2b1-lifecycle").unwrap());
 }
+
+#[test]
+fn a_mod_reads_the_hud_colour_as_it_is_now() {
+    const SRC: &str = r#"
+function on_init()
+    assert(events.subscribe("tick"))
+end
+
+function on_event()
+    local c, err = hud_overlay.color()
+    storage.set("seen", c and string.format("%g %g %g", c.r, c.g, c.b) or err.code)
+end
+"#;
+    let seen = |id: &str, api: &str, permissions: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, api, "luau", "luau", permissions, SRC);
+        let hud = Arc::new(RecordingPhase2b1Host::default());
+        let mut h = host();
+        h.set_phase2b1_host(Arc::clone(&hud) as Arc<dyn crate::phase2b1::Phase2b1Host>)
+            .unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        [[1.0, 0.75, 0.25], [0.0, 1.0, 0.5]].map(|color| {
+            hud.set_hud_color(color);
+            h.gameplay_stage(&mut game, Some(0.016));
+            String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap()
+        })
+    };
+    // The second answer is the colour the player changed to in between.
+    let all = r#""ui.overlay", "events", "save""#;
+    assert_eq!(seen("hud-colour", "0.4", all), ["1 0.75 0.25", "0 1 0.5"]);
+    assert_eq!(seen("hud-colour-denied", "0.4", r#""events", "save""#), ["denied", "denied"]);
+}

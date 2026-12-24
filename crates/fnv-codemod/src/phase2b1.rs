@@ -612,6 +612,9 @@ pub trait Phase2b1Host: Send + Sync {
     /// Project a game world position (Z-up) into normalized `0.0..=1.0` screen space.
     fn world_to_screen(&self, pos: [f32; 3]) -> Option<ScreenPoint>;
 
+    /// The colour the player has the HUD in now, 0 to 1 a channel.
+    fn hud_color(&self) -> [f32; 3];
+
     /// Apply a committed Phase 2B.1 command or scope teardown event.
     fn apply_action(&self, action: Phase2b1Action);
 
@@ -637,6 +640,7 @@ pub struct RecordingPhase2b1Host {
 struct RecordingInner {
     actions: Vec<Phase2b1Action>,
     screen_point: Option<ScreenPoint>,
+    hud_color: [f32; 3],
     finished_handles: Vec<(OwnerScope, HandleToken)>,
     radial_events: Vec<(String, u64, String)>,
 }
@@ -647,6 +651,13 @@ impl RecordingPhase2b1Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .screen_point = point;
+    }
+
+    pub fn set_hud_color(&self, color: [f32; 3]) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hud_color = color;
     }
 
     pub fn push_finished_handle(&self, owner: OwnerScope, token: HandleToken) {
@@ -706,6 +717,13 @@ impl Phase2b1Host for RecordingPhase2b1Host {
             depth: 100.0,
             on_screen: true,
         }))
+    }
+
+    fn hud_color(&self) -> [f32; 3] {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hud_color
     }
 
     fn apply_action(&self, action: Phase2b1Action) {
