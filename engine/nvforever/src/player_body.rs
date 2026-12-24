@@ -84,7 +84,7 @@
 
 use crate::actors::{part_uses, ActorWorld};
 use crate::idles::{IdleSlot, PlayerIdles};
-use crate::sky::{Sun, ARMS_LAYER, BODY_LAYER, SHADOW_LAYER};
+use crate::sky::{Sun, ARMS_LAYER, BODY_LAYER, MIRRORED_LAYER, SHADOW_LAYER};
 use crate::world::WorldRoot;
 use crate::view_sway::{SwayInput, SwayPose, ViewSway};
 use crate::weapon_lower::{LowerInput, WeaponLower};
@@ -5226,6 +5226,16 @@ mod upper_body_tests {
     }
 
     #[test]
+    fn a_mirror_keeps_the_arms_a_mods_eye_does_not_see() {
+        let seen = Seen { mirrored: true, ..Seen::upright(true, true, false) };
+        assert_eq!(seen.layers(false, true), RenderLayers::from_layers(&[SHADOW_LAYER, MIRRORED_LAYER]), "the sun and the mirror");
+        assert_eq!(seen.layers(false, false), Seen::layer(false), "a head stays unseen there as before");
+        assert_eq!(seen.layers(true, true), Seen::layer(true));
+        assert_eq!(Seen { body: false, ..seen }.layers(false, true), Seen::layer(false), "a hidden body is hidden everywhere");
+        assert_eq!(Seen { mirrored: false, ..seen }.layers(false, true), Seen::layer(false));
+    }
+
+    #[test]
     fn arms_at_a_mods_camera_move_in_game_space() {
         let posed = Transform::from_xyz(10.0, 20.0, 30.0);
         // The eye the arms were posed about, and a camera 5 units north of it and 68 below.
@@ -5629,6 +5639,8 @@ struct Seen {
     head: bool,
     arms: bool,
     weapon: bool,
+    /// Its unseen arms and weapon are still shown by a water mirror ([`Seen::layers`]).
+    mirrored: bool,
 }
 
 /// [design: show_rigs] The independently hidden parts of the third-person body.
@@ -5655,7 +5667,7 @@ fn effect_bone_part(skel: &PreparedSkeleton, mut bone: usize) -> EffectPart {
 }
 
 impl Seen {
-    const HEADLESS: Self = Self { body: true, head: false, arms: true, weapon: true };
+    const HEADLESS: Self = Self { body: true, head: false, arms: true, weapon: true, mirrored: false };
 
     fn effect_part(self, part: EffectPart) -> bool {
         self.body && match part {
@@ -5673,7 +5685,7 @@ impl Seen {
     /// weapon is hidden while the arms rig holds it.
     fn upright(in_hand: bool, weapon_moving: bool, pipboy_up: bool) -> Self {
         let arms_up = in_hand || weapon_moving || pipboy_up;
-        Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand }
+        Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand, mirrored: false }
     }
 
     /// Seen on furniture: in third person all of it, in first person all but the head
@@ -5682,7 +5694,7 @@ impl Seen {
     /// hand by the face (`DynamicIdle_Sleep`, docs/spec-notes/furniture.md §7), and with
     /// the eye at the posed head that hand hung in front of the view (#6956) [design].
     fn on_furniture(third_view: bool, drawn: bool, out_of_view: bool, lying: bool) -> Self {
-        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true }
+        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true, mirrored: false }
     }
 
     /// The render layer of a drawn entity: the seen body's when the camera sees it, else
@@ -5690,6 +5702,16 @@ impl Seen {
     /// flashlight casts no shadow from the player (`flashlight.rs`).
     fn layer(on: bool) -> RenderLayers {
         RenderLayers::layer(if on { BODY_LAYER } else { SHADOW_LAYER })
+    }
+
+    /// The layers of a part of the rig: `on`, the camera sees it. `limb`: an arm, or the
+    /// weapon in its hand, which a mirror keeps where `mirrored` says the view alone has lost it.
+    fn layers(self, on: bool, limb: bool) -> RenderLayers {
+        if !on && limb && self.mirrored && self.body {
+            RenderLayers::from_layers(&[SHADOW_LAYER, MIRRORED_LAYER])
+        } else {
+            Self::layer(on)
+        }
     }
 
     fn part(self, d: &Drawn) -> bool {
@@ -5848,14 +5870,14 @@ fn fade_own_body(
 ///
 /// `hidden` (photo mode's Hide Player): neither is seen, whatever the view.
 fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&mut Visibility>, seen: Seen, first: bool, hidden: bool) {
-    let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false }, false) } else { (seen, first) };
+    let (seen, first) = if hidden { (Seen { body: false, head: false, arms: false, weapon: false, mirrored: false }, false) } else { (seen, first) };
     let third = &mut body.third;
     if third.seen != Some(seen) {
         for d in &third.drawn {
-            commands.entity(d.entity).insert(Seen::layer(seen.part(d)));
+            commands.entity(d.entity).insert(seen.layers(seen.part(d), d.arm && !d.head));
         }
         for p in &third.weapon_parts {
-            commands.entity(p.entity).insert(Seen::layer(seen.weapon_part(p)));
+            commands.entity(p.entity).insert(seen.layers(seen.weapon_part(p), true));
         }
         third.seen = Some(seen);
         debug!("player body: the camera sees {seen:?} of the body");
@@ -6268,15 +6290,15 @@ fn warm_third_body(
     let Some(third) = state.body.as_ref().map(|b| &b.third) else { return };
     *was = on;
     for d in &third.drawn {
-        let seen = if on { Some(true) } else { third.seen.map(|s| s.part(d)) };
-        if let Some(seen) = seen {
-            commands.entity(d.entity).try_insert(Seen::layer(seen));
+        let layers = if on { Some(Seen::layer(true)) } else { third.seen.map(|s| s.layers(s.part(d), d.arm && !d.head)) };
+        if let Some(layers) = layers {
+            commands.entity(d.entity).try_insert(layers);
         }
     }
     for p in &third.weapon_parts {
-        let seen = if on { Some(true) } else { third.seen.map(|s| s.weapon_part(p)) };
-        if let Some(seen) = seen {
-            commands.entity(p.entity).try_insert(Seen::layer(seen));
+        let layers = if on { Some(Seen::layer(true)) } else { third.seen.map(|s| s.layers(s.weapon_part(p), true)) };
+        if let Some(layers) = layers {
+            commands.entity(p.entity).try_insert(layers);
         }
     }
     let layer = if on { Seen::layer(true) } else { state.third_person_layer() };
@@ -6568,7 +6590,7 @@ fn drive_body(
         state.weapon_aim = None;
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled() && !(headless && knock.lends_view()), arms: true, weapon: true }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled() && !(headless && knock.lends_view()), arms: true, weapon: true, mirrored: false }, false, hidden);
         forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
         state.motion.settle = SETTLE;
         return;
@@ -6794,7 +6816,7 @@ fn drive_body(
         // On a bike the gun stays on the rider's back all the way: hidden while riding, it was gone
         // the moment they got on and back the moment they got off. A car's seat and roof would cut it.
         let slung = third && bike_ride.is_some();
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: slung }, first, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: slung, mirrored: false }, first, hidden);
         return;
     }
     if let Some(o) = furniture.0.as_ref() {
@@ -7757,8 +7779,10 @@ fn drive_body(
         Seen::upright(m.hands.in_hand, m.hands.phase != WeaponPhase::Holstered, pipboy.is_some())
     } else {
         // The glance checked: the weapon in the hand is not seen (`pipboy_check.rs`).
-        Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
+        Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()), mirrored: false }
     };
+    // The body's arms stand back for the first-person ones in this view alone: a mirror keeps them.
+    let seen = Seen { mirrored: eye_gun, ..seen };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
     // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
     // drawable shapes (no 2D mask drawn, e.g. scripted 3D PiP scopes) [design].
@@ -7777,7 +7801,7 @@ fn drive_body(
     // A passenger, until the camera is placed: last frame's says which is drawn.
     let walk = (seen, first_shown);
     let (seen, first_shown) = match passenger {
-        Some((_, _, None)) => (Seen { body: true, head: true, arms: true, weapon: false }, false),
+        Some((_, _, None)) => (Seen { body: true, head: true, arms: true, weapon: false, mirrored: false }, false),
         _ => walk,
     };
     // Getting off: the arms stay on the seat's grips while the view leaves them, and give way to the body as the
@@ -8919,7 +8943,7 @@ mod tests {
         world.insert_resource(pb);
         for outside in [true, false] {
             world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
-                let seen = Seen { body: outside, head: true, arms: true, weapon: true };
+                let seen = Seen { body: outside, head: true, arms: true, weapon: true, mirrored: false };
                 show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, !outside, false);
             }).unwrap();
         }
@@ -8962,7 +8986,7 @@ mod tests {
             ..Default::default()
         };
         world.insert_resource(pb);
-        let seen = Seen { body: false, head: true, arms: true, weapon: true };
+        let seen = Seen { body: false, head: true, arms: true, weapon: true, mirrored: false };
         world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
             show_rigs(pb.body.as_mut().unwrap(), &mut commands, &mut vis, seen, true, false);
         }).unwrap();
@@ -8987,7 +9011,7 @@ mod tests {
         let mut pb = PlayerBody::for_extra_camera_test(third_root, first_root, true);
         let third = &mut pb.body.as_mut().unwrap().third;
         third.drawn.push(Drawn { entity: part, head: false, arm: false });
-        third.seen = Some(Seen { body: false, head: false, arms: false, weapon: false });
+        third.seen = Some(Seen { body: false, head: false, arms: false, weapon: false, mirrored: false });
         world.insert_resource(pb);
         world.insert_resource(Warming(true));
         let mut schedule = Schedule::default();
@@ -9161,9 +9185,9 @@ mod tests {
         // Weapon away, Pip-Boy down: the body's own arms are seen.
         assert!(Seen::upright(false, false, false).arms);
         // Weapon away, Pip-Boy up: the arms rig's raised arm stands in for them (#1523).
-        assert_eq!(Seen::upright(false, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::upright(false, false, true), Seen { body: true, head: false, arms: false, weapon: true, mirrored: false });
         // Weapon out or moving, as before.
-        assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false });
+        assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false, mirrored: false });
         assert!(!Seen::upright(false, true, false).arms);
     }
 
@@ -9171,11 +9195,11 @@ mod tests {
     fn on_a_bed_the_bodys_arms_are_hidden_from_the_first_person_view() {
         // #6956: first person with the body drawn, on a bed (getting on, lying, getting
         // off): the body but neither its head nor its arms.
-        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true, mirrored: false });
         // On a seat the arms stay seen, as before.
-        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true, mirrored: false });
         // Third person on a bed: all of it.
-        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true });
+        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true, mirrored: false });
         // First person, body not drawn (or out of view): nothing of it, bed or not.
         for lying in [false, true] {
             assert!(!Seen::on_furniture(false, false, false, lying).body);
@@ -9223,11 +9247,11 @@ mod tests {
     #[test]
     fn effect_addons_follow_first_person_headless_and_third_person_parts() {
         let parts = [EffectPart::Body, EffectPart::Head, EffectPart::Arms];
-        let first = Seen { body: false, head: true, arms: true, weapon: true };
+        let first = Seen { body: false, head: true, arms: true, weapon: true, mirrored: false };
         assert_eq!(parts.map(|p| first.effect_part(p)), [false, false, false]);
-        let headless = Seen { body: true, head: false, arms: false, weapon: false };
+        let headless = Seen { body: true, head: false, arms: false, weapon: false, mirrored: false };
         assert_eq!(parts.map(|p| headless.effect_part(p)), [true, false, false]);
-        let third = Seen { body: true, head: true, arms: true, weapon: true };
+        let third = Seen { body: true, head: true, arms: true, weapon: true, mirrored: false };
         assert_eq!(parts.map(|p| third.effect_part(p)), [true, true, true]);
         assert!(!PlayerBody::default().sees_effect(EffectPart::Body));
     }
