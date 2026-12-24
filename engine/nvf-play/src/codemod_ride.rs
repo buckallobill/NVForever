@@ -1508,10 +1508,18 @@ impl RideToggle {
         static ON: std::sync::Once = std::sync::Once::new();
         ON.call_once(|| info!("mod ride: camera on"));
         if !third {
-            // Coming back from third person in the air is a cut: start on the bike's pitch.
-            if m.chase.take().is_some() && m.suspension.airborne() {
-                m.fp_air_pitch = m.drawn_pitch();
-                m.fp_air_limit = 0.0;
+            // [design] On the ground the view lies along the hill with the bike, so the road
+            // ahead stays in it, up or down.
+            let hill = m.suspension.grade;
+            // Coming back from third person is a cut: start on the bike's pitch in the air, on
+            // the hill otherwise.
+            if m.chase.take().is_some() {
+                if m.suspension.airborne() {
+                    m.fp_air_pitch = m.drawn_pitch();
+                    m.fp_air_limit = 0.0;
+                } else {
+                    m.fp_air_pitch = hill;
+                }
             }
             m.motion = default();
             let dt = dt.clamp(0.0, MAX_DT);
@@ -1520,22 +1528,19 @@ impl RideToggle {
                 m.fp_air_pitch = follow_air_pitch(m.fp_air_pitch, &mut m.fp_air_limit, pitch, dt);
                 (m.fp_flown, m.fp_landing) = (Some(pitch), None);
             } else if let Some(pitch) = m.fp_flown.take() {
-                m.fp_landing = Some(Landing::after(m.fp_air_pitch, pitch));
+                m.fp_landing = Some(Landing::after(m.fp_air_pitch - hill, pitch - hill));
             }
-            // Coming down, the view turns with the bike as it is drawn, then comes level.
+            // Coming down, the view turns with the bike as it is drawn, then comes to the hill.
             let drawn = m.drawn_pitch();
             if let Some(landing) = m.fp_landing.as_mut() {
-                m.fp_air_pitch = landing.pitch(drawn, dt);
+                m.fp_air_pitch = hill + landing.pitch(drawn - hill, dt);
                 if landing.over() {
                     m.fp_landing = None;
-                    m.fp_air_pitch = 0.0;
+                    m.fp_air_pitch = hill;
                 }
-            } else if !m.suspension.airborne() && m.fp_air_pitch.abs() > 1e-5 {
-                m.fp_air_pitch = wrap_angle(m.fp_air_pitch);
-                m.fp_air_pitch *= (-dt / CHASE_AIR_LEVEL_TAU).exp();
-                if m.fp_air_pitch.abs() < 1e-4 {
-                    m.fp_air_pitch = 0.0;
-                }
+            } else if !m.suspension.airborne() && (m.fp_air_pitch - hill).abs() > 1e-5 {
+                let off = wrap_angle(m.fp_air_pitch - hill) * (-dt / CHASE_AIR_LEVEL_TAU).exp();
+                m.fp_air_pitch = hill + if off.abs() < 1e-4 { 0.0 } else { off };
             }
             // The next takeoff takes its own limit, wherever the view is then.
             if !m.suspension.airborne() {
@@ -1546,8 +1551,13 @@ impl RideToggle {
             let lean = m.drawn_lean();
             let roll = if m.suspension.airborne() { lean.sin() / 3.0 } else { lean / 3.0 };
             let pitch = if m.look_stale { REST_PITCH } else { player.pitch };
-            t.rotation = space::look_rotation(player.heading, pitch)
+            // The bike's pitch turns the view about the bike's own side axis, so a look to the
+            // side on a hill leans with the bike and does not point at the sky.
+            let bike = space::look_rotation(std::f32::consts::FRAC_PI_2 - m.drawn_yaw(), 0.0);
+            t.rotation = bike
                 * Quat::from_rotation_x(m.fp_air_pitch)
+                * bike.inverse()
+                * space::look_rotation(player.heading, pitch)
                 * Quat::from_rotation_z(roll);
             self.finish_ride_view(phys, third, t);
             return;
@@ -13369,6 +13379,25 @@ mod tests {
             let m = ride.mounted.as_ref().expect("still mounted");
             (m.fp_air_pitch, m.drawn_pitch())
         })
+    }
+
+    #[test]
+    fn the_first_person_view_lies_along_a_hill_with_the_bike() {
+        let (mut app, _) = air_test_scene();
+        let w = app.world_mut();
+        for _ in 0..30 {
+            step_air_scene(w, RideControls::default());
+        }
+        // Up, down, then flat again.
+        for grade in [0.4_f32, -0.3, 0.0] {
+            w.resource_mut::<RideToggle>().mounted.as_mut().unwrap().suspension.grade = grade;
+            let (mut view, _) = first_person_frame(w, 0.016);
+            assert!((view - grade).abs() > 0.05, "{grade}: it snapped to {view}");
+            for _ in 0..150 {
+                (view, _) = first_person_frame(w, 0.016);
+            }
+            assert!((view - grade).abs() < 0.001, "{grade}: {view}");
+        }
     }
 
     #[test]
