@@ -45,8 +45,8 @@
 //!   and its result scripts change the host's. A companion perk is the host's alone
 //!   (`crate::coop_uniques`): one a guest's line gives goes to the host.
 //! - **Trade, Caravan and chips stay on the guest's own game** ([`Game::guest_lines`]): the
-//!   barter menu is the player's own screen. Choosing such a line runs it there as it always
-//!   has and the same choices come back.
+//!   barter menu is the player's own screen. Choosing such a line runs it there. A Goodbye
+//!   ends the talk and any other line brings the same choices back.
 //! - **A superset of the default** ([`Game::party_add_services`]): what a guest is offered
 //!   without Party mode (trade, Caravan, chips: [`Game::guest_lines`]) stays offered next to
 //!   the host's own choices, and a greeting of the host's that opens no conversation (it takes
@@ -1456,8 +1456,8 @@ impl Game<'_> {
     }
 
     /// A line of the talk is over (the engine's `finish_line`, a guest in party mode): its
-    /// own (trade, Caravan, chips) runs its end script here and offers the same choices
-    /// again; the host's lines run none, and the next goes on.
+    /// own (trade, Caravan, chips) runs its end script here, then ends on Goodbye or restores
+    /// the same choices. The host's lines run no scripts here and the next goes on.
     pub(crate) fn party_line_over(&mut self, actor: FormId, topic: FormId, info: FormId) {
         let local = self.party.guest.as_ref().and_then(|t| t.local.clone());
         if let Some(c) = self.dialogue.as_mut() {
@@ -1468,27 +1468,36 @@ impl Game<'_> {
             self.party_next();
             return;
         };
-        let _ = topic;
-        let data = self.data;
-        if let Some(def) = data.infos.get(&info) {
+        let dv = self.dialogue_view();
+        let leaves = if let Some(def) = dv.info(&info) {
             if !def.has(crate::data::info_flag::RUN_IMMEDIATELY) {
                 self.run_line_result(actor, def, info, true);
             }
+            // A trade its begin script asked for opens now (#9764), before the talk may end.
+            self.open_held_barter();
+            self.ends_conversation(actor, topic, def)
+        } else {
+            false
+        };
+        if let Some(t) = self.party.guest.as_mut() {
+            t.local = None;
         }
-        self.open_held_barter();
+        // A Goodbye ends the talk after its result runs, leaving any menu it opened up.
+        if leaves {
+            // The host still holds this guest's talk: ending it here tells the host (Leave).
+            self.end_dialogue_as(ended::GOODBYE);
+            return;
+        }
         if let Some(c) = self.dialogue.as_mut().filter(|c| c.actor == actor) {
             c.choices = choices;
             c.ending = false;
-        }
-        if let Some(t) = self.party.guest.as_mut() {
-            t.local = None;
         }
         self.dialogue_transition();
     }
 
     /// The player picks entry `index` in a talk the host runs: a line of this game's own
-    /// (trade, Caravan, chips; not a Goodbye) is said here and its choices come back after;
-    /// any other is asked of the host.
+    /// (trade, Caravan, chips) is said here even if it ends the talk. Any other line is
+    /// asked of the host.
     pub(crate) fn party_choose(&mut self, index: usize) -> Result<FormId, String> {
         let c = self.dialogue.as_ref().ok_or("no conversation is running")?;
         if self.party.guest.as_ref().is_some_and(|t| t.waiting.is_some()) {
@@ -1513,7 +1522,7 @@ impl Game<'_> {
             self.end_dialogue_as(ended::GOODBYE);
             return Ok(choice.info);
         }
-        if !choice.goodbye && self.guest_lines().contains(&choice.info) {
+        if self.guest_lines().contains(&choice.info) {
             if let Some(t) = self.party.guest.as_mut() {
                 t.local = Some(all);
             }
