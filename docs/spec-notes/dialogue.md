@@ -1168,6 +1168,32 @@ stage +1), and only Tom's answer from that topic (INFO 0A0574FE, Goodbye, at atr
 stage 1) sets the stage 3 his CG04TomHoldenDeathRun needs; before, Tom never answered
 and never ran].
 
+**A self-targeted `StartConversation` is a speech in NVForever** [design, observer check
+8646-self-targeted-start-conversation]. The speaker says the topic aloud and follows its
+links and follow-ups. Line selection keeps the speaker as the conditions' target and
+uses the existing Conversation-line and HELLO rules. A disabled, dead, absent or busy
+speaker, or one with no eligible line, still refuses. The script wrapper logs non-player
+refusals at debug level. The speech holds and turns nobody, and sets no movement
+permission for a later conversation. A Dialogue package whose target is its own actor
+lasts until that speech ends [design].
+
+The package `JasonBrightRocketExodusPACKAGE` (PACK `0x0008D407`) starts
+`JasonBrightSpeech1` with Jason Bright as both speaker and target. FalloutNV.esm has
+eleven such calls [observed: `fnvtool script decompile --schema schemas/fnv <Data>
+FalloutNV.esm`, the `startconversation` lines whose first argument is the reference they
+are called on]. The PACK records are
+`0x0008D407`, `0x00129689`, `0x00127D99`, and `0x000DA4F5`. The SCPT records are
+`0x0017A848` and `0x00105960` (two calls each), plus `0x001009F2`, `0x0008D41A`, and
+`0x0008D40F`. The Festus case uses the reference `0x00104893` and topic `0x0010592B`.
+
+The exodus route and trigger are described in [packages.md §11](packages.md#11-package-places-no-walk-reaches-the-five-actors-of-issue-2405).
+Jason Bright (reference `JasonBright` `0x000834C0`, base `GhoulJasonBright`
+`0x001428ED`) has No Low Level Processing [observed: `fnvtool esm decode --schema
+schemas/fnv --formid 001428ED <Data>/FalloutNV.esm`, the ACBS flags].
+An unloaded actor with that flag does not advance its package here [hypothesis,
+packages.md §3]. The original game's behaviour when the player goes down ahead of
+Jason Bright remains open in observer check 8646-jason-bright-player-below.
+
 - **The player's talk ends the AI's conversations** [hypothesis, #9090]: a conversation
   between actors that the AI started (a Dialogue package's, `Game::start_ai_conversation`
   or `say_package_line`; a chat, §5.2) ends when the player talks to either side: the line

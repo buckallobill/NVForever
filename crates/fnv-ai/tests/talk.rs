@@ -1207,6 +1207,27 @@ fn a_conversation_between_two_actors_is_carried_out() {
     assert!(s.game.dialogue.is_none());
 }
 
+/// A Dialogue package whose target is its own actor lasts while the speech does (#8646):
+/// its goal is met when the line ends, not on the update after it starts.
+#[test]
+fn a_package_that_talks_to_its_own_actor_is_done_when_the_speech_ends() {
+    let mut f = fixture();
+    let actor = FormId(R_TO_NPC);
+    f.data.package_defs.get_mut(&FormId(P_TO_NPC)).unwrap().target.as_mut().unwrap().kind = fnv_game::package::TargetKind::Reference(Some(actor));
+    let mut s = sim(&f, R_TO_NPC, [300.0, 100.0, 0.0]);
+    let speaks = |s: &Sim| s.game.speech.iter().any(|l| l.speaker == actor && l.info == FormId(I_TALK));
+    s.run(0.5);
+    assert!(speaks(&s), "{:?}", s.events());
+    while speaks(&s) {
+        assert_eq!(s.agent(R_TO_NPC).talk, Some(Talking::Speaking));
+        assert!(!s.game.extra[&actor].package_goal_met);
+        s.run(0.25);
+        assert!(s.game.time < 30.0, "the line outlasts its length");
+    }
+    assert_eq!(s.agent(R_TO_NPC).talk, Some(Talking::Done));
+    assert!(s.game.extra[&actor].package_goal_met);
+}
+
 /// An actor with no line to say does not try for ever: its package is done.
 #[test]
 fn an_actor_with_nothing_to_say_is_done_with_its_package() {

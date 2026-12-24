@@ -2812,11 +2812,14 @@ impl Ai {
                 // too. The conversation a Say To line to an actor leads on to
                 // (`Game::say_package_line`) is the package's as well: it lasts until
                 // that is over (`Game::package_talks_on`) [hypothesis, #9508].
+                // A speech to itself (the target is the actor) holds nobody
+                // (`Game::in_actor_conversation`), but the package lasts as long [design] (#8646).
                 let speaking = if talk.say_to {
                     says_package_line(game, actor, talk.topic) || game.package_talks_on(actor)
                 } else {
                     let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
-                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor
+                    let to_itself = talk.target == actor && game.speech.iter().any(|s| s.conversation.is_some() && s.speaker == actor);
+                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor || to_itself
                 };
                 if speaking {
                     // It turns to the one it talks to [documented: unless No
