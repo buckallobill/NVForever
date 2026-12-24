@@ -54,7 +54,7 @@ use nvf_play::DrawOnly;
 
 use crate::limbs::{ActorRig, LimbRig};
 use crate::player_body::PlayerBody;
-use crate::ragdoll::{body_parts, game_iso, worn_templates, write_bones, Corpse, Ragdolls};
+use crate::ragdoll::{body_parts, game_iso, worn_templates, write_bones_under, Corpse, Ragdolls};
 
 pub struct CodemodRigPlugin;
 
@@ -517,7 +517,7 @@ fn stand_up(phys: &mut PhysState, player: Option<&mut Player>, residents: Option
 
 /// Bones of bodies that are not kinematic, where the bodies are drawn; bones
 /// of bodies just set kinematic eased from there into the pose ([`EASE_BACK`]).
-pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Res<PhysState>, globals: Query<&GlobalTransform>, mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
+pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Res<PhysState>, mut transforms: Query<&mut Transform>, parents: Query<&ChildOf>) {
     let dt = time.delta_secs();
     for (&id, p) in &mut rigs.rigs {
         ease_back(p, dt, &mut transforms, &parents);
@@ -530,7 +530,8 @@ pub(crate) fn pose_rigs(mut rigs: ResMut<PoweredRigs>, time: Res<Time>, phys: Re
                 *b = None;
             }
         }
-        write_bones(&p.rig, &p.corpse, &bodies, &globals, &mut transforms);
+        let root = world_now(p.rig.nodes[0], &transforms, &parents);
+        write_bones_under(root, &p.rig, &p.corpse, &bodies, &mut transforms);
         // Where physics drew each bone, in the world: an ease back starts there.
         p.ease.resize(p.modes.len(), (0.0, None));
         let world = rig_world(&p.rig, &transforms, &parents);
@@ -657,6 +658,50 @@ mod tests {
         let half = ease_weight(EASE_BACK * 0.5);
         assert!((half - 0.5).abs() < 1e-6, "{half}");
         assert!(ease_weight(EASE_BACK * 0.9) > ease_weight(EASE_BACK * 0.1));
+    }
+
+    /// The mod turns and moves an actor's root while its bones lie as physics has them.
+    #[test]
+    fn a_limp_body_is_drawn_where_it_lies_in_the_frame_its_root_turns() {
+        use crate::ragdoll::tests::{killed, run_start, KILLED};
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut world, e) = killed(false, false, false);
+        run_start(&mut world);
+        let rig = world.get::<ActorRig>(e).unwrap().clone();
+        let corpse = world.entity_mut(e).take::<Corpse>().unwrap();
+        let (root, pelvis) = (rig.nodes[0], rig.nodes[1]);
+        let phys = world.resource::<PhysState>();
+        let lies = phys.world.drawn_ragdoll_nodes(KILLED, phys.draw_alpha()).expect("built")[0].expect("its pelvis");
+        let lies = nvf_play::space::to_bevy(lies.translation);
+        // The world root turns game space into the engine's.
+        let place = world.spawn(Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))).id();
+        world.entity_mut(root).insert((Transform::from_xyz(40.0, -25.0, 0.0), ChildOf(place)));
+        world.entity_mut(pelvis).insert((Transform::default(), ChildOf(root)));
+        let powered = Powered { rig, corpse, modes: vec![BodyMode::Limp], root: 0, engine_reactions: true, death_hold: 0.0, last_root_vel: None, motors_told: false, ease: Vec::new(), since_stunned: 0.0 };
+        world.insert_resource(PoweredRigs { rigs: HashMap::from([(KILLED, powered)]), ..Default::default() });
+        world.insert_resource(Time::<()>::default());
+        let at = |world: &World, node: Entity| -> bevy::math::Affine3A {
+            let mut entity = Some(node);
+            let mut all = bevy::math::Affine3A::IDENTITY;
+            while let Some(e) = entity {
+                all = world.get::<Transform>(e).unwrap().compute_affine() * all;
+                entity = world.get::<ChildOf>(e).map(ChildOf::parent);
+            }
+            all
+        };
+        let mut first = None;
+        for (turn, step) in [(0.0, 0.0), (0.05, 1.0), (2.6, 0.0), (-3.0, 60.0)] {
+            // Propagated at the end of the last frame.
+            let old = at(&world, root);
+            world.entity_mut(root).insert(GlobalTransform::from(old));
+            let mut t = world.get_mut::<Transform>(root).unwrap();
+            t.rotate_z(turn);
+            t.translation.x += step;
+            world.run_system_once(pose_rigs).unwrap();
+            let drawn = at(&world, pelvis);
+            assert!(Vec3::from(drawn.translation).distance(lies) < 0.01, "turned {turn}: {drawn:?}, it lies at {lies:?}");
+            assert!(drawn.abs_diff_eq(*first.get_or_insert(drawn), 1e-2), "turned {turn}: {drawn:?}");
+        }
     }
 
     #[test]
