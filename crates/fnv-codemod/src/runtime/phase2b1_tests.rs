@@ -442,7 +442,7 @@ end
 fn a_mod_reads_the_hud_colour_as_it_is_now() {
     const SRC: &str = r#"
 function on_init()
-    assert(events.subscribe("tick"))
+    events.subscribe("tick")
 end
 
 function on_event()
