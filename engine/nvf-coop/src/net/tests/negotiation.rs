@@ -83,6 +83,66 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
     }
 }
 
+/// A game from before the shared vehicles, or with another revision of them, joins and plays
+/// as ever, and each side knows not to send it any (#8855).
+#[test]
+fn mixed_builds_share_state_and_negotiate_shared_vehicles() {
+    for (host_has, guest_has, other_revision) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_feature(features::VEHICLES);
+        }
+        if !guest_has {
+            guest.offer.without_feature(features::VEHICLES);
+        }
+        if other_revision {
+            guest.offer.bump_revision(features::VEHICLES);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_has && guest_has && !other_revision;
+        assert_eq!((host.supports_peer(1, VEHICLES_FEATURE), guest.supports_peer(0, VEHICLES_FEATURE)), (both, both));
+    }
+}
+
+/// Both lanes carry the vehicles' messages, past the guard, to the other side's game.
+#[test]
+fn vehicle_messages_cross_both_lanes() {
+    use crate::vehicle_net::{Controls, Motion, VehicleMsg};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut guest = guest(&hub, 2);
+    let mut clock = Instant::now();
+    run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| seen[1].iter().any(|e| matches!(e, Event::Welcomed(_))));
+    let list = VehicleMsg::List { nets: vec![1] };
+    let motion = VehicleMsg::Motion(Motion { net: 1, rot: [0.0, 0.0, 0.0, 1.0], ..Motion::default() });
+    let seat = VehicleMsg::Seat { net: 1, seat: 0 };
+    let controls = VehicleMsg::Controls { net: 1, seq: 1, controls: Controls::default() };
+    assert!(host.send_reliable(Some(1), list.encode().unwrap()));
+    assert!(host.send_codemod_unreliable(Some(1), motion.encode().unwrap()));
+    assert!(guest.send_reliable(None, seat.encode().unwrap()));
+    assert!(guest.send_codemod_unreliable(None, controls.encode().unwrap()));
+    let heard = |events: &[Event]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reliable { item, .. } => VehicleMsg::decode(item),
+                Event::CodemodUnreliable { payload, .. } => VehicleMsg::decode(payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| heard(&seen[0]).len() >= 2 && heard(&seen[1]).len() >= 2);
+    let (at_host, at_guest) = (heard(&seen[0]), heard(&seen[1]));
+    assert!(at_host.contains(&seat) && at_host.contains(&controls), "{at_host:?}");
+    assert!(at_guest.contains(&list) && at_guest.contains(&motion), "{at_guest:?}");
+}
+
 /// A power attack of the host's NPC reaches the guest that agreed to the lane and not the one
 /// that did not; both hear the pose that counts it. A guest's own swing goes through the host
 /// to the others, and never back to it.

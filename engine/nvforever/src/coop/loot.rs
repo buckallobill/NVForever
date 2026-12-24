@@ -75,7 +75,7 @@ impl State {
 }
 
 /// The host's inventories as the arbiter's [`Holder`].
-struct Inventories<'a>(&'a mut fnv_sim::World<'static>);
+pub(super) struct Inventories<'a>(pub &'a mut fnv_sim::World<'static>);
 
 impl Holder for Inventories<'_> {
     fn items(&mut self, reference: u32) -> Option<BTreeMap<u32, i32>> {
@@ -98,7 +98,7 @@ impl Holder for Inventories<'_> {
 }
 
 /// What this game's copy of `reference` holds, by item.
-fn local_items(world: &mut fnv_sim::World<'static>, reference: u32) -> BTreeMap<u32, i32> {
+pub(super) fn local_items(world: &mut fnv_sim::World<'static>, reference: u32) -> BTreeMap<u32, i32> {
     Inventories(world).items(reference).unwrap_or_default()
 }
 
@@ -287,8 +287,39 @@ fn note_moves(st: &mut State, sim: &nvf_play::sim::SimState, id: u8, reference: 
     }
 }
 
+/// Whether `rf` is the trunk of a mod's vehicle.
+fn is_trunk(world: &fnv_sim::World<'static>, rf: FormId) -> bool {
+    use nvf_play::codemods::host_api::phase2d::{CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END};
+    world.peek(rf).is_some_and(|s| (CODEMOD_VEHICLE_TRUNK_FORM_BASE..CODEMOD_VEHICLE_TRUNK_FORM_END).contains(&s.base.0))
+}
+
 /// Apply guest-side container/player fixes to `sim.world` and refresh an open container menu.
-fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, fixes: &[Fix]) {
+fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, fixes: &[Fix]) {
+    fix(&mut st.guest, |r| Some(FormId(r)), sim, active, fixes);
+}
+
+/// The container whose menu is open (none: no container menu, or one being robbed).
+pub(super) fn open_container(active: &ActiveMenu) -> Option<FormId> {
+    active.0.as_ref().and_then(|m| match m.mode {
+        Mode::Container(rf) if m.steal.is_none() => Some(rf),
+        _ => None,
+    })
+}
+
+/// The open container menu lists its container again, when `which` says it changed.
+pub(super) fn list_again(active: Option<&mut ActiveMenu>, world: &mut fnv_sim::World<'static>, which: impl Fn(FormId) -> bool) {
+    let Some(m) = active.and_then(|a| a.0.as_mut()) else { return };
+    let Mode::Container(rf) = m.mode else { return };
+    if which(rf) {
+        if let Err(e) = m.refresh(world) {
+            warn!("replication: the open container {rf} cannot be listed again: {e}");
+        }
+    }
+}
+
+/// [`apply_fixes`] for `guest`'s containers, `of` giving the reference here of the one the
+/// messages name (none: it is gone).
+pub(super) fn fix(guest: &mut wire::Guest, of: impl Fn(u32) -> Option<FormId>, sim: &mut nvf_play::sim::SimState, active: Option<&mut ActiveMenu>, fixes: &[Fix]) {
     if fixes.is_empty() {
         return;
     }
@@ -297,7 +328,7 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
         match *f {
             Fix::Container { base, .. } | Fix::Player { base, .. } if is_clone_alias(FormId(base)) => continue,
             Fix::Container { reference, base, to } => {
-                let (rf, b) = (FormId(reference), FormId(base));
+                let (Some(rf), b) = (of(reference), FormId(base)) else { continue };
                 let have = sim.world.item_count(rf, b).unwrap_or(0);
                 if to > have {
                     let _ = sim.world.add_item(rf, b, to - have);
@@ -319,15 +350,14 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
             }
         }
     }
+    let mut changed: Vec<FormId> = Vec::new();
     for reference in touched {
-        let local = local_items(&mut sim.world, reference);
-        st.guest.wrote(reference, &local);
-        if let Some(m) = active.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
-            if let Err(e) = m.refresh(&mut sim.world) {
-                warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
-            }
-        }
+        let Some(rf) = of(reference) else { continue };
+        let local = local_items(&mut sim.world, rf.0);
+        guest.wrote(reference, &local);
+        changed.push(rf);
     }
+    list_again(active, &mut sim.world, |rf| changed.contains(&rf));
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
@@ -349,11 +379,8 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         let revert = st.guest.revert_refused(reference, &local);
         apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
-    // Which container's menu is open.
-    let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
-        Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
-        _ => None,
-    });
+    // Which container's menu is open. A vehicle's trunk goes its own way (`vehicles`).
+    let current = active.as_deref().and_then(open_container).filter(|&rf| !is_trunk(&sim.world, rf)).map(|rf| rf.0);
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
     }

@@ -200,6 +200,7 @@ mod tables;
 mod matches;
 pub(crate) mod voice;
 mod traps;
+mod vehicles;
 
 pub use connect::set_load_order;
 pub use edition::LoadOrderEntry;
@@ -617,6 +618,7 @@ pub(crate) struct Coop {
     story: story::Shared,
     /// Code Mods 0.3 Pillar 1 (`coop-net`) sync state (`codemod_sync`).
     codemod: codemod_sync::CodemodSync,
+    vehicles: vehicles::State,
 }
 
 impl Coop {
@@ -730,6 +732,7 @@ impl Coop {
             progress: Default::default(),
             story: Default::default(),
             codemod: Default::default(),
+            vehicles: Default::default(),
         }
     }
 }
@@ -902,7 +905,9 @@ impl Plugin for CoopPlugin {
             // `progress` always: it empties `nvf_play::coop_progress`'s outbox and keeps its
             // role current, in single player too. `codemod_sync::pump` always: it dispatches
             // the code mods' local events in single player too.
-            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events));
+            .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events))
+            // Always: a guest's own vehicles come back when its session ends.
+            .add_systems(Update, vehicles::vehicles.after(take_events).after(nvf_play::PlaySet::Scripts).before(stand_ins).before(draw));
         error_dialog::add(app);
     }
 }
@@ -2129,6 +2134,8 @@ struct Peer {
     body: Option<[f32; 3]>,
     /// Revived: its puppet getting up from where the body lay ([`revive`]).
     rising: Option<revive::Rising>,
+    /// Where it sits, when it is in a mod's vehicle here ([`vehicles`]).
+    seat: Option<[f32; 3]>,
 }
 
 impl Peer {
@@ -2223,7 +2230,13 @@ impl Peer {
     /// Where the stand-in is drawn at `t` (place, feet, yaw): blended between the states
     /// either side of it; before the first state, the first; past the newest (none newer
     /// came yet), the newest; across a change of place, the new place's.
+    /// Seated in a vehicle: at its seat, where this game has the vehicle.
     fn drawn_at(&self, t: f32) -> Option<(Place, [f32; 3], f32)> {
+        let (place, feet, yaw) = self.stood_at(t)?;
+        Some((place, self.seat.unwrap_or(feet), yaw))
+    }
+
+    fn stood_at(&self, t: f32) -> Option<(Place, [f32; 3], f32)> {
         let last = self.samples.back()?.1;
         let i = self.samples.iter().position(|(at, _)| *at > t);
         let (a, b, f) = match i {
@@ -2261,7 +2274,7 @@ impl Peer {
     /// stop stills them within the window; a player standing still, who shifts a unit or
     /// two between states (a slope, the body settling), stays under [`MOVING_SPEED`].
     fn motion(&self, t: f32) -> Option<[f32; 2]> {
-        if self.lost {
+        if self.lost || self.seat.is_some() {
             return None;
         }
         let (place, to, _) = self.drawn_at(t)?;
@@ -3335,6 +3348,9 @@ fn take_events(
             Event::Reliable { id, item } if nvf_coop::progress::is_progress_item(&item) => coop.progress.heard.push((id, item)),
             // Code Mods 0.3 Pillar 1 (`coop-net`).
             Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.inbound_rel.push((id, item)),
+            // Code-mod vehicles (`vehicles`), over both lanes.
+            Event::Reliable { id, item } if nvf_coop::vehicle_net::is_vehicle_msg(&item) => coop.vehicles.inbound.push((id, item)),
+            Event::CodemodUnreliable { id, payload } if nvf_coop::vehicle_net::is_vehicle_msg(&payload) => coop.vehicles.inbound.push((id, payload)),
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
             // For `replication::replicate`; a stream started again also sends the host's
             // progress views again from the start.
@@ -3342,6 +3358,7 @@ fn take_events(
                 if let Event::RelReset { id } = &e {
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
+                    coop.vehicles.resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
                         coop.progress.places.started_again(*id);

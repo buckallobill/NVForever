@@ -165,6 +165,8 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
         Kind::Item(crate::codemod_net::CODEMOD_REL) => r(128.0, 96.0),
+        // Seats and a trunk's opens, closes and requests, as shared loot's [design].
+        Kind::Item(crate::vehicle_net::VEHICLE_REL) => r(20.0, 10.0),
         Kind::CodemodUnreliable => r(96.0, 64.0),
         Kind::Item(_) => None,
     }
@@ -179,7 +181,7 @@ pub const WORLD_XY: f32 = 1_000_000.0;
 pub const WORLD_Z: f32 = 100_000.0;
 /// The highest reliable item kind (an item's first byte, the `crate::repl` kind): any other
 /// is refused, as is any between that no part here uses ([`item_kind_known`]).
-pub const ITEM_KIND_MAX: u8 = crate::codemod_net::CODEMOD_REL;
+pub const ITEM_KIND_MAX: u8 = crate::vehicle_net::VEHICLE_REL;
 
 /// A reliable item kind this build uses [design: piece 1's 0x00-0x0F, the world's 0x10-0x2F,
 /// shared progress's 0x30-0x3F (`crate::progress::kind`) and the social layer's actions,
@@ -188,7 +190,7 @@ pub const ITEM_KIND_MAX: u8 = crate::codemod_net::CODEMOD_REL;
 /// through to the game side, whose `crate::repl` and `crate::progress` unpackers read only
 /// their own kinds and ignore the rest].
 pub fn item_kind_known(kind: u8) -> bool {
-    kind <= 0x3F || kind == crate::action::ACTION || kind == crate::codemod_net::CODEMOD_REL
+    kind <= 0x3F || kind == crate::action::ACTION || kind == crate::codemod_net::CODEMOD_REL || kind == crate::vehicle_net::VEHICLE_REL
 }
 /// The longest an emote's clip time can be, seconds [design].
 pub const EMOTE_T_MAX: f32 = 3600.0;

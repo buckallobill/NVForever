@@ -3067,7 +3067,7 @@ impl PhysState {
     fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
-        let plan = cells::plan(self.space, &known, feet);
+        let plan = cells::plan_around(self.space, &known, feet, &self.world.driven_vehicle_anchors());
         crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
         crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
         for c in plan.unload {

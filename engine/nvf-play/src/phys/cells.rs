@@ -66,26 +66,40 @@ pub struct Plan {
 }
 
 pub fn plan(space: Space, loaded: &[PhysCell], feet: [f32; 3]) -> Plan {
+    plan_around(space, loaded, feet, &[])
+}
+
+/// [`plan`], outdoors also keeping the squares around each of `anchors` (vehicles other
+/// players drive far from this one), after the player's own.
+pub fn plan_around(space: Space, loaded: &[PhysCell], feet: [f32; 3], anchors: &[[f32; 3]]) -> Plan {
     match space {
         Space::Interior(id) => Plan {
             unload: loaded.iter().copied().filter(|&c| c != PhysCell::Interior(id)).collect(),
             load: if loaded.contains(&PhysCell::Interior(id)) { vec![] } else { vec![PhysCell::Interior(id)] },
         },
         Space::Exterior => {
-            let centre = cell_of(feet[0], feet[1]);
+            let mut centres = vec![cell_of(feet[0], feet[1])];
+            for a in anchors {
+                let c = cell_of(a[0], a[1]);
+                if !centres.contains(&c) {
+                    centres.push(c);
+                }
+            }
             let unload = loaded
                 .iter()
                 .copied()
                 .filter(|&c| match c {
-                    PhysCell::Exterior(x, y) => ring((x, y), centre) > RADIUS + HYSTERESIS,
+                    PhysCell::Exterior(x, y) => centres.iter().all(|&c| ring((x, y), c) > RADIUS + HYSTERESIS),
                     PhysCell::Interior(_) => true,
                 })
                 .collect();
-            let load = wanted(centre)
-                .into_iter()
-                .map(|(x, y)| PhysCell::Exterior(x, y))
-                .filter(|c| !loaded.contains(c))
-                .collect();
+            let mut load = Vec::new();
+            for (x, y) in centres.iter().copied().flat_map(wanted) {
+                let c = PhysCell::Exterior(x, y);
+                if !loaded.contains(&c) && !load.contains(&c) {
+                    load.push(c);
+                }
+            }
             Plan { unload, load }
         }
     }
@@ -98,6 +112,17 @@ mod tests {
 
     fn at(gx: i32, gy: i32) -> [f32; 3] {
         [(gx as f32 + 0.5) * CELL_SIZE, (gy as f32 + 0.5) * CELL_SIZE, 0.0]
+    }
+
+    #[test]
+    fn a_far_vehicle_keeps_its_own_squares_after_the_players() {
+        let far = [at(10, 0), at(10, 0)];
+        let p = plan_around(Space::Exterior, &[], at(0, 0), &far);
+        assert_eq!(p.load.len(), 18, "each square once");
+        assert_eq!(p.load[..9], plan(Space::Exterior, &[], at(0, 0)).load[..]);
+        assert_eq!(plan_around(Space::Exterior, &p.load, at(0, 0), &far), Plan::default());
+        assert_eq!(plan(Space::Exterior, &p.load, at(0, 0)).unload.len(), 9, "nobody drives it any more");
+        assert_eq!(plan_around(Space::Interior(1), &[], at(0, 0), &far), plan(Space::Interior(1), &[], at(0, 0)));
     }
 
     #[test]

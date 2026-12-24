@@ -40,6 +40,7 @@ pub mod signal_io;
 pub mod sockets;
 pub mod stack;
 pub mod story;
+pub mod vehicle_net;
 pub mod voice;
 pub mod world;
 

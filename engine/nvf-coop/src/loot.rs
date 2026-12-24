@@ -515,6 +515,18 @@ impl Guest {
         self.seen.clear();
     }
 
+    /// [`Guest::clear`] for a guest that will not hear the answers to what it asked: every take
+    /// the host has not answered leaves the player's pockets, and nothing it put comes back.
+    /// Whichever way the host decided, no item is there twice; one may be lost. [design]
+    pub fn abandon(&mut self) -> Vec<Fix> {
+        std::mem::take(&mut self.seen)
+            .into_values()
+            .flat_map(|s| s.pending)
+            .filter(|&(_, d)| d < 0)
+            .map(|(base, delta)| Fix::Player { base, delta })
+            .collect()
+    }
+
     /// The copy of `reference` now holds `copy`: what the guest did with it since the last
     /// look goes to the host as a request (its takes and puts), in requests of at most
     /// [`MOVES_MAX`] moves each. Moves larger than [`COUNT_MAX`] are split into wire-valid

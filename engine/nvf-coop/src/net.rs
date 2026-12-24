@@ -128,6 +128,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Code-mod vehicles shared between players ([`crate::vehicle_net`], #8855).
+pub const VEHICLES_FEATURE: u32 = features::VEHICLES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

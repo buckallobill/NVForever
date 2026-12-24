@@ -73,6 +73,9 @@ fn check_item(item: &[u8], guard: &mut Guard, now: Instant) -> Result<(), TestCa
     if let Some(l) = crate::loot::unpack_loot(item) {
         prop_assert_eq!(crate::loot::unpack_loot(&crate::loot::pack_loot(&l)), Some(l));
     }
+    if let Some(v) = crate::vehicle_net::VehicleMsg::decode(item) {
+        prop_assert_eq!(v.encode().and_then(|b| crate::vehicle_net::VehicleMsg::decode(&b)), Some(v));
+    }
     if let Some(b) = repl::unpack_blast(item) {
         prop_assert_eq!(repl::unpack_blast(&repl::pack_blast(&b)), Some(b));
     }

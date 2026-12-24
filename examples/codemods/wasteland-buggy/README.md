@@ -16,6 +16,8 @@ Zero-ESP drivable 4-wheel Mojave Desert Buggy built on NVForever Code Mods `0.2`
 - **Persistent Vehicle Trunk:** Press `T` (or call `Buggy_Trunk`) to open the
   vehicle's persistent trunk container; pose and trunk contents persist across
   `.nvfsave` save/load and clean up completely on unload/reload.
+- **Co-op:** With the mod installed for every player there is one buggy: anyone can
+  drive or ride along, and the trunk is shared.
 
 ## Generating Local Audio Asset
 Repository guard rules forbid tracking binary `.wav` files in git. Generate the
@@ -25,7 +27,8 @@ python examples/codemods/wasteland-buggy/make_audio.py
 ```
 
 ## Controls
-- **`E`** — Enter / exit driver seat (when nearby or seated)
+- **`B`** — Bring the buggy (in co-op the host brings it, a guest's `B` takes up the host's)
+- **`E`** — Enter / exit the driver's seat, or the passenger's when someone drives
 - **`W` / `S` / `A` / `D`** — Throttle, brake/reverse, and steer
 - **`Space`** — Handbrake
 - **`T`** — Open vehicle trunk container

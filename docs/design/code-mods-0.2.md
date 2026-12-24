@@ -513,6 +513,31 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose
     and trunk item stacks in `.nvfsave` (`codemod_vehicles_v1`, streaming-bounded serde with
     inert tombstones when a mod is uninstalled).
+- **Co-op (#8855; `nvf_coop::vehicle_net`, `codemod_p2d/coop.rs`, `coop/vehicles.rs`):**
+  - The host runs every vehicle and decides every seat, the controls and the trunk. All
+    players need the mod. The calls are the same for a mod on either side.
+  - On a guest `spawn-vehicle` makes no second vehicle: its handle stands for the host's
+    vehicle of the same mod, key and definition (model, box, wheels, seats, trunk; the tuning
+    is the host's). Until the host has one in the guest's space, `get-vehicle-state` is an
+    error and nothing is drawn. A host's vehicle the guest's mod has not spawned is drawn and
+    solid.
+  - On a guest `mount-actor` and `dismount-actor` count for the player only. A mount is asked
+    of the host, within 400 units of the vehicle, and may be refused: the player is in the
+    seat once they are at it. `set-controls` counts from the driver's seat. `apply-force`,
+    `apply-torque`, `ai-drive-to` and the joints do nothing to the host's vehicles there, and
+    `vehicle-impact` comes to the host's mod only.
+  - While a guest drives, the host's mod's `set-controls` and `ai-drive-to` wait. A guest
+    driver unheard for 0.5 s, or gone, leaves the handbrake on; a guest that leaves or loses
+    the connection leaves its seat free.
+  - The trunk is one container for everybody, whatever the Shared loot row says.
+  - `set-part-transform` stays each game's own: a mod sets the parts from the state's wheels
+    on every machine. So do lights and sounds; what a mod switches on or off it shares itself
+    (`net.sync`).
+  - Both sides negotiate it (`shared-vehicles`): with a player whose game does not have it,
+    each has its own vehicles, as before.
+  - Limits: a vehicle stands still while the host is in another space; other riders are drawn
+    standing in their seats (#9798); a guest's own vehicle and trunk are put aside during the
+    session, saved as they were, and come back after it.
 
 ---
 

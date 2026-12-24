@@ -17,6 +17,16 @@ local hud_speed = nil
 local hud_rpm_bar = nil
 local hud_hint = nil
 local last_steer = 0.0
+-- Seat 0 drives, seat 1 rides along. `seated` is what the game says: in co-op the host decides
+-- who gets a seat, a moment after it was asked for.
+local seat = 0
+local seated = false
+local standing_for = 0.0
+local SEATS = {
+    { x = -16.0, y = -6.0, z = 16.0 },
+    { x = 16.0, y = -6.0, z = 16.0 },
+}
+local WHEELBASE = 140.0
 local spawned = false
 
 local fn_drive_demo = nil
@@ -60,7 +70,7 @@ local function clear_hud()
 end
 
 local function update_hud(speed_kmh, rpm)
-    if not mounted then
+    if not seated then
         clear_hud()
         return
     end
@@ -132,6 +142,13 @@ local function spawn_buggy_near_player()
     buggy = h
     spawned = true
 
+    ui.show_message("Mojave Desert Buggy parked nearby! Press [E] to drive or [T] for trunk.")
+    log.info("wasteland-buggy: spawned mojave-buggy in Goodsprings")
+end
+
+-- Made where the buggy is: in co-op that is where the host has it, not where this game asked.
+local function make_effects(at)
+    local bx, by, bz = at.x, at.y, at.z
     -- Warm headlights & additive tire dust emitter (daylight-balanced intensity).
     headlight_l = vfx.spawn_dynamic_light({
         kind = "point",
@@ -168,26 +185,38 @@ local function spawn_buggy_near_player()
         { x = bx, y = by, z = bz },
         0.35, 0.85, 120.0, 1400.0
     )
-    ui.show_message("Mojave Desert Buggy parked nearby! Press [E] to drive or [T] for trunk.")
-    log.info("wasteland-buggy: spawned mojave-buggy in Goodsprings")
+end
+
+local function left_seat()
+    mounted = false
+    seated = false
+    demo_drive = false
+    camera.clear_layer("buggy-chase")
+    clear_hud()
 end
 
 local function toggle_mount()
     if buggy == nil then return end
     if not mounted then
+        -- The driver's seat, or beside whoever has it.
+        seat = 0
         local ok = vehicles.mount_actor(buggy, 0, PLAYER)
+        if not ok then
+            seat = 1
+            ok = vehicles.mount_actor(buggy, 1, PLAYER)
+        end
         if ok then
             mounted = true
+            standing_for = 0.0
             ui.show_message("Entered Mojave Desert Buggy (WASD to drive, [E] to exit)")
-            log.info("wasteland-buggy: player mounted driver seat")
+            log.info("wasteland-buggy: player mounted seat " .. seat)
         end
     else
-        mounted = false
-        demo_drive = false
-        vehicles.set_controls(buggy, { throttle = 0.0, steer = 0.0, brake = 1.0, handbrake = true })
+        if seat == 0 then
+            vehicles.set_controls(buggy, { throttle = 0.0, steer = 0.0, brake = 1.0, handbrake = true })
+        end
         vehicles.dismount_actor(buggy, PLAYER)
-        camera.clear_layer("buggy-chase")
-        clear_hud()
+        left_seat()
         ui.show_message("Exited Mojave Desert Buggy")
         log.info("wasteland-buggy: player dismounted")
     end
@@ -276,15 +305,30 @@ function on_call(id, args, ctx)
     return 0
 end
 
-local function tick_buggy()
+local function tick_buggy(feet, dt)
     if buggy == nil then return end
 
+    -- nil in co-op while the host has no buggy, or is somewhere else with it.
     local st = vehicles.get_vehicle_state(buggy)
-    if st == nil then return end
+    if st == nil then
+        if mounted then left_seat() end
+        return
+    end
+    if headlight_l == nil then make_effects(st.pos) end
+
+    -- In the seat, or still (or again) on foot: refused, or put out by the host.
+    if mounted then
+        local s = SEATS[seat + 1]
+        local at = rotate_vec(st.rot, s.x, s.y, s.z)
+        local dx, dy, dz = feet.x - st.pos.x - at.x, feet.y - st.pos.y - at.y, feet.z - st.pos.z - at.z
+        seated = dx * dx + dy * dy + dz * dz < 40.0 * 40.0
+        standing_for = seated and 0.0 or standing_for + dt
+        if standing_for > 1.0 then left_seat() end
+    end
 
     -- Driving controls when mounted.
     local steer_in = 0.0
-    if mounted then
+    if seated and seat == 0 then
         local throttle = 0.0
         local brake = 0.0
         local handbrake = input.is_pressed("buggy.handbrake") or false
@@ -311,7 +355,17 @@ local function tick_buggy()
             handbrake = handbrake,
         })
         last_steer = steer_in
-
+    else
+        -- Somebody else drives, or nobody: the front wheels as far round as the buggy turns.
+        local fwd = rotate_vec(st.rot, 0.0, 1.0, 0.0)
+        local speed = fwd.x * st.linear_vel.x + fwd.y * st.linear_vel.y + fwd.z * st.linear_vel.z
+        local steer = 0.0
+        if math.abs(speed) > 40.0 then
+            steer = math.max(-1.0, math.min(1.0, -math.atan(WHEELBASE * st.angular_vel.z / speed) / 0.55))
+        end
+        last_steer = last_steer + (steer - last_steer) * math.min(1.0, dt * 10.0)
+    end
+    if seated then
         -- Smooth chase camera trailing behind & above the buggy.
         local back = rotate_vec(st.rot, 0.0, -310.0, 128.0)
         local aim = rotate_vec(st.rot, 0.0, 120.0, 32.0)
@@ -323,8 +377,6 @@ local function tick_buggy()
                 fov_offset = math.min(14.0, st.speed_kmh * 0.25),
             }
         )
-    else
-        last_steer = last_steer * 0.85
     end
 
     -- Articulated multi-node .glb wheels & steering wheel!
@@ -392,7 +444,7 @@ local function tick_buggy()
     end
     if engine_sound ~= nil then
         local pitch = math.max(0.7, math.min(2.2, 0.75 + (st.rpm - 800.0) / 3600.0))
-        local vol = mounted and 0.65 or 0.25
+        local vol = seated and 0.65 or 0.25
         audio.update_sound(engine_sound, vol, pitch, st.pos)
     end
 
@@ -402,7 +454,7 @@ end
 function on_event_v02(kind, data)
     if kind == "movement-tick" then
         if data.actor == PLAYER then
-            tick_buggy()
+            tick_buggy(data.feet, data.dt)
         end
     elseif kind == "input-action" and data.pressed then
         if data.name == "buggy.spawn" then

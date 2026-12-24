@@ -28,6 +28,8 @@ pub const MAX_AI_WAYPOINTS: usize = 64;
 pub const MAX_VEHICLE_JOINTS_IN_WORLD: usize = 128;
 pub const MAX_AI_EVENTS_PER_WORLD: usize = 64;
 pub const MAX_JOINT_EVENTS_PER_WORLD: usize = 64;
+/// How far ahead of a driven vehicle its ground is asked for, seconds [design].
+const GROUND_AHEAD: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
@@ -286,6 +288,8 @@ pub(crate) struct VehicleBody {
     pub submerged: f32,
     pending_forces: Vec<PendingForce>,
     pending_torques: Vec<[f32; 3]>,
+    /// A co-op guest's stand-in for the host's vehicle ([`PhysWorld::set_vehicle_proxy_pose`]).
+    proxy: bool,
 }
 
 fn finite3(v: [f32; 3]) -> bool {
@@ -442,9 +446,73 @@ impl PhysWorld {
                 submerged: 0.0,
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
+                proxy: false,
             },
         );
         Ok(())
+    }
+
+    /// Make `vehicle_id` a stand-in for a vehicle another game runs, at `position` (game
+    /// units) and `rotation`: from then on its body is kinematic, solid to everything else,
+    /// moved only by these calls, never driven, and makes no impacts. The first call places it
+    /// at once, later ones move it there by the next step. False: no such vehicle, or a pose
+    /// that is not finite.
+    pub fn set_vehicle_proxy_pose(&mut self, vehicle_id: u32, position: [f32; 3], rotation: [f32; 4]) -> bool {
+        let Some(rot) = sanitize_quat(rotation).filter(|_| finite3(position)) else {
+            return false;
+        };
+        let k = self.k;
+        let pose = Pose::from_parts(Vector::new(position[0] * k, position[1] * k, position[2] * k), rot);
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        let Some(b) = self.w.bodies.get_mut(v.body) else {
+            return false;
+        };
+        let first = !v.proxy;
+        if first {
+            v.proxy = true;
+            v.controls = VehicleControls::default();
+            v.ai_drive = None;
+            v.pending_forces.clear();
+            v.pending_torques.clear();
+            b.set_body_type(RigidBodyType::KinematicPositionBased, true);
+            b.set_position(pose, true);
+        }
+        b.set_next_kinematic_position(pose);
+        if first {
+            self.mark_dirty(crate::world::DirtyBy::Other);
+        }
+        true
+    }
+
+    /// Hold a vehicle where it is, out of the simulation, or let it go on as it was: for one
+    /// whose ground is not loaded, which would fall through the world. False: no such vehicle.
+    pub fn hold_vehicle(&mut self, vehicle_id: u32, hold: bool) -> bool {
+        let Some(b) = self.vehicles.get(&vehicle_id).and_then(|v| self.w.bodies.get_mut(v.body)) else {
+            return false;
+        };
+        if b.is_enabled() == hold {
+            b.set_enabled(!hold);
+            self.mark_dirty(crate::world::DirtyBy::Other);
+        }
+        true
+    }
+
+    /// Where the ground must stay loaded for vehicles somebody sits in: each one's place, and
+    /// where its speed takes it in [`GROUND_AHEAD`] seconds (game units).
+    pub fn driven_vehicle_anchors(&self) -> Vec<[f32; 3]> {
+        let k = self.k;
+        self.vehicles
+            .values()
+            .filter(|v| !v.proxy && !v.occupants.is_empty())
+            .filter_map(|v| self.w.bodies.get(v.body))
+            .flat_map(|b| {
+                let (p, ahead) = (b.position().translation, b.position().translation + b.linvel() * GROUND_AHEAD);
+                [p, ahead].map(|p| [p.x / k, p.y / k, p.z / k])
+            })
+            .filter(|p| finite3(*p))
+            .collect()
     }
 
     /// Remove a vehicle rigid body and collider from the physics world.
@@ -812,6 +880,9 @@ impl PhysWorld {
         let vehicle_ids: Vec<u32> = self.vehicles.keys().copied().collect();
 
         for vid in vehicle_ids {
+            if self.vehicles.get(&vid).is_some_and(|v| v.proxy) {
+                continue;
+            }
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
@@ -1516,7 +1587,7 @@ impl PhysWorld {
         }
         let k = self.k;
         let mut events = Vec::new();
-        for (&vid, v) in &self.vehicles {
+        for (&vid, v) in self.vehicles.iter().filter(|(_, v)| !v.proxy) {
             let threshold = v.spec.tuning.impact_threshold.max(10.0);
             for pair in self.w.contact_pairs_with(v.collider) {
                 let other_c = if pair.collider1 == v.collider {
@@ -1690,6 +1761,63 @@ mod tests {
         assert!(braked.speed_kmh < driving.speed_kmh * 0.4, "braking should slow buggy: {} vs {}", braked.speed_kmh, driving.speed_kmh);
         assert!(braked.pos.iter().all(|v| v.is_finite()));
         assert!(braked.rot.iter().all(|v| v.is_finite()));
+    }
+
+    fn parked(at: [f32; 3]) -> VehicleSpawnSpec {
+        VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [42.0, 84.0, 14.0],
+            com_offset: [0.0, 0.0, -10.0],
+            wheels: buggy_wheels(),
+            tuning: VehicleTuning::default(),
+            position: at,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn a_stand_in_goes_only_where_it_is_put() {
+        let mut w = flat_ground_world();
+        w.add_vehicle(9, parked([0.0, 0.0, 300.0])).unwrap();
+        assert!(w.set_vehicle_proxy_pose(9, [0.0, 0.0, 300.0], [0.0, 0.0, 0.0, 1.0]));
+        w.set_vehicle_controls(9, VehicleControls { throttle: 1.0, ..Default::default() });
+        for _ in 0..60 {
+            w.step();
+        }
+        let at = w.vehicle_state(9).unwrap().pos;
+        assert!((at[2] - 300.0).abs() < 0.5 && at[1].abs() < 0.5, "it neither fell nor drove: {at:?}");
+        assert!(w.set_vehicle_proxy_pose(9, [50.0, 0.0, 300.0], [0.0, 0.0, 0.0, 1.0]));
+        w.step();
+        assert!((w.vehicle_state(9).unwrap().pos[0] - 50.0).abs() < 0.5);
+        assert!(!w.set_vehicle_proxy_pose(9, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+        assert!(!w.set_vehicle_proxy_pose(10, [0.0; 3], [0.0, 0.0, 0.0, 1.0]), "no such vehicle");
+    }
+
+    #[test]
+    fn a_held_vehicle_stays_and_then_falls_on() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        w.add_vehicle(9, parked([0.0, 0.0, 300.0])).unwrap();
+        assert!(w.hold_vehicle(9, true));
+        for _ in 0..60 {
+            w.step();
+        }
+        assert!((w.vehicle_state(9).unwrap().pos[2] - 300.0).abs() < 0.5);
+        w.hold_vehicle(9, false);
+        for _ in 0..60 {
+            w.step();
+        }
+        assert!(w.vehicle_state(9).unwrap().pos[2] < 250.0);
+    }
+
+    #[test]
+    fn ground_is_asked_for_only_under_vehicles_somebody_drives() {
+        let mut w = flat_ground_world();
+        w.add_vehicle(9, parked([700.0, 0.0, 40.0])).unwrap();
+        assert!(w.driven_vehicle_anchors().is_empty());
+        w.set_vehicle_occupants(9, [5]);
+        assert!(w.driven_vehicle_anchors().iter().all(|a| (a[0] - 700.0).abs() < 1.0));
+        assert_eq!(w.driven_vehicle_anchors().len(), 2);
     }
 
     #[test]
