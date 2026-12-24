@@ -451,7 +451,8 @@ fn code_mod_weapon_out_is_dropped_where_the_player_cannot_draw() {
     let (forms, refs, data) = fixture();
     let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
     let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
-    let set: [(&str, fn(&mut Game, bool)); 4] = [
+    type Set = fn(&mut Game, bool);
+    let set: [(&str, Set); 4] = [
         ("restrained", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().restrained = on),
         ("unconscious", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().unconscious = on),
         ("dead", |g, on| g.extra.entry(FormId::PLAYER_REF).or_default().dead = on),

@@ -52,7 +52,8 @@ fn a_draw_asked_after_a_holster_in_one_frame_wins() {
 #[test]
 fn a_mod_draws_nothing_where_the_player_cannot() {
     let held = |attached| PlayerSeat { hold: Some([0.0; 3]), attached, seated: true, ..Default::default() };
-    let cases: [(&str, Box<dyn Fn(&mut App)>); 6] = [
+    type Set = Box<dyn Fn(&mut App)>;
+    let cases: [(&str, Set); 6] = [
         ("a menu", Box::new(|a| { a.insert_resource(State::new(PlayState::Menu)); })),
         ("a conversation", Box::new(|a| { a.insert_resource(State::new(PlayState::Dialogue)); })),
         ("fighting controls off", Box::new(|a| a.world_mut().resource_mut::<ControlLocks>().fighting = true)),
@@ -72,7 +73,7 @@ fn a_mod_draws_nothing_where_the_player_cannot() {
         // Dropped: it does not come out later.
         app.insert_resource(State::new(PlayState::Playing)).insert_resource(PlayerSeat::default()).insert_resource(ControlLocks::default());
         app.insert_resource(VatsMode::default());
-        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.extra.clear();
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.extra.entry(fnv_sim::FormId::PLAYER_REF).or_default().restrained = false;
         app.update();
         assert!(!out(&app), "{what}: not kept");
     }
