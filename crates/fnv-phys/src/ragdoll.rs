@@ -784,6 +784,7 @@ impl PhysWorld {
         // Once, from the skeleton: fitted again on every rouse, a corpse's joints would drift by what the solver left open.
         let data = if s.asleep { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
         let report = self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false);
+        self.limp_falls(s.form_id);
         self.scatter_limbs(s.form_id);
         report
     }
