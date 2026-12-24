@@ -30,6 +30,7 @@ checks.
 | `render.material` *(0.3+)* | `surface` | Layers, wiping and marks on a mod's own rigs, meshes and vehicles |
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
 | `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
+| `game.read` *(0.1+)* | `water` | How high the water stands at a point |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
@@ -198,6 +199,21 @@ hud_overlay.update_text(label, { text = "Ride", x = 0.5, y = 0.6, color = { r = 
 this world, for calls that take a reference (bone positions, ropes, effects).
 `coop_net.friendly_fire()` is whether the host lets players hurt each other
 (true outside co-op). See `examples/codemods/coop-players`.
+
+## How high the water stands (`water`, `game.read`)
+
+`water.surface-at(point)`, in Luau `spatial.water_height(pos)`, gives the height of the surface of
+the water a point is in or over: the one the player swims at, for lakes and rivers and for placed
+pools. It is `nil` where there is no water. A cell with water has one height for all of its ground,
+the dry ground too, so compare it with the ground:
+
+```lua
+local top = spatial.water_height(pos)
+local hit = spatial.raycast({ x = pos.x, y = pos.y, z = pos.z + 100 }, { x = pos.x, y = pos.y, z = pos.z - 2000 })
+local depth = top and hit and math.max(0, top - hit.point.z) or 0
+```
+
+Placed water counts from above it down to its own bottom. Rays go through water.
 
 ## Item looks (`item-looks`, `content.define`)
 

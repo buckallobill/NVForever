@@ -1281,6 +1281,17 @@ interface crosshair {
     hud-color: func() -> result<rgb, error>;
 }
 
+// Gated by `game.read` (api = "0.4"). `spatial-query` belongs to the 0.2 package, which stays
+// as it is, and `world-query.water-height-at` answers the visual tier only.
+interface water {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    /// The height of the surface of the water a point is in or over, the one characters swim
+    /// at; none where there is no water. Dry ground in a cell that has water gets an answer
+    /// too: compare it with the ground. Placed water counts down to its own bottom.
+    surface-at: func(point: vec3) -> result<option<f32>, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -1306,6 +1317,7 @@ world code-mod-host-v04 {
     import item-looks;
     import crosshair;
     import limp-bodies;
+    import water;
 }
 
 world code-mod-v04 {
@@ -1333,6 +1345,7 @@ world code-mod-v04 {
     import item-looks;
     import crosshair;
     import limp-bodies;
+    import water;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

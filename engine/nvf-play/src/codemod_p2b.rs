@@ -3205,6 +3205,9 @@ pub trait LivePhase2bQueries {
         max_count: u32,
     ) -> Vec<u32>;
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32>;
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
+        None
+    }
     fn get_biome(&self, pos: [f32; 3]) -> Option<String>;
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit>;
     fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
@@ -3406,6 +3409,10 @@ impl LivePhase2bQueries for AudioDecidePhase2bQueries<'_> {
         sample_terrain_height(&self.phys.borrow(), x, y)
     }
 
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        self.phys.borrow().world.water_surface_for(point)
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
     }
@@ -3547,6 +3554,10 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
 
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
         sample_terrain_height(&self.phys.borrow(), x, y)
+    }
+
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        self.phys.borrow().world.water_surface_for(point)
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -3855,6 +3866,10 @@ impl Phase2bHost for Phase2bBridge {
             Some(f) => f(x, y, base_z),
             None => base_z,
         })
+    }
+
+    fn water_surface_at(&self, point: [f32; 3]) -> Option<f32> {
+        with_lent_queries(|q| q.water_surface_at(point)).flatten()
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -6084,6 +6099,17 @@ mod tests {
             cam.pose_layers.is_empty(),
             "body-only pose layers must be removed cleanly on travel/exit clear"
         );
+    }
+
+    #[test]
+    fn the_water_surface_is_the_one_characters_swim_at() {
+        let mut phys = PhysState::default();
+        phys.world.set_water(fnv_phys::WaterArea::Exterior(0, 0), Some(64.0));
+        let phys = std::cell::RefCell::new(&mut phys);
+        let queries = ScriptTickPhase2bQueries::new(&phys, &[], 0, None);
+        assert_eq!(queries.water_surface_at([512.0, 512.0, -300.0]), Some(64.0));
+        assert_eq!(queries.water_surface_at([512.0, 512.0, 900.0]), Some(64.0));
+        assert_eq!(queries.water_surface_at([-512.0, 512.0, 0.0]), None);
     }
 
     #[test]

@@ -652,6 +652,10 @@ declare spatial: {
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
     raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
+    -- The height of the surface of the water a point is in or over, nil where there is none
+    -- (api 0.4, game.read). Dry ground in a cell that has water gets an answer too: compare it
+    -- with the ground. Rays go through water.
+    water_height: (pos: Vec3) -> (number?, HostError?),
 }
 
 declare events_v02: {

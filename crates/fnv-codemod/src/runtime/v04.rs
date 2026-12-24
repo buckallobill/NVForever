@@ -93,7 +93,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
-    item_looks, surface, crosshair, limp_bodies,
+    item_looks, surface, crosshair, limp_bodies, water,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1334,6 +1334,15 @@ impl limp_bodies::Host for Data {
         let owner = self.scope.owner.clone();
         self.scope.state().record_phase4a_command(&owner, Phase4aCommand::SetLimpFeel { actor, feel });
         Ok(())
+    }
+}
+
+impl water::Host for Data {
+    fn surface_at(&mut self, point: types::Vec3) -> Result<Option<f32>, types::Error> {
+        self.v04_read_stage("water", "game.read")?;
+        let point = [point.x, point.y, point.z];
+        crate::phase2a::validate_vec3(point, "point").map_err(invalid_arg)?;
+        Ok(self.phase2b_host().and_then(|h| h.water_surface_at(point)))
     }
 }
 

@@ -801,6 +801,11 @@ pub trait Phase2bHost: Send + Sync {
         None
     }
 
+    /// The surface of the water a point is in or over.
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
+        None
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
     }
@@ -867,6 +872,7 @@ struct RecordingState {
     refs_in_radius: Vec<u32>,
     navmesh_path: Vec<[f32; 3]>,
     terrain_height: Option<f32>,
+    water_surface: Option<f32>,
     biome: Option<String>,
     ray_hit: Option<RayHit>,
     actions: Vec<Phase2bAction>,
@@ -937,6 +943,13 @@ impl RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height = h;
+    }
+
+    pub fn set_water_surface(&self, h: Option<f32>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface = h;
     }
 
     pub fn set_biome(&self, biome: Option<String>) {
@@ -1133,6 +1146,13 @@ impl Phase2bHost for RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height
+    }
+
+    fn water_surface_at(&self, _point: [f32; 3]) -> Option<f32> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface
     }
 
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {

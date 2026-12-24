@@ -472,3 +472,34 @@ end
     assert_eq!(seen("hud-colour", "0.4", all), ["1 0.75 0.25", "0 1 0.5"]);
     assert_eq!(seen("hud-colour-denied", "0.4", r#""events", "save""#), ["denied", "denied"]);
 }
+
+#[test]
+fn a_mod_asks_how_high_the_water_stands() {
+    const SRC: &str = r#"
+function on_init()
+    assert(events.subscribe("tick"))
+end
+
+function on_event()
+    local z, err = spatial.water_height({ x = 1, y = 2, z = 3 })
+    storage.set("seen", z and string.format("%g", z) or err and err.code or "dry")
+end
+"#;
+    let seen = |id: &str, permissions: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, "0.4", "luau", "luau", permissions, SRC);
+        let p2b = Arc::new(crate::phase2b::RecordingPhase2bHost::default());
+        let mut h = host();
+        h.set_phase2b_host(Arc::clone(&p2b) as Arc<dyn crate::phase2b::Phase2bHost>).unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+        [Some(64.5), None].map(|surface| {
+            p2b.set_water_surface(surface);
+            h.gameplay_stage(&mut game, Some(0.016));
+            String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap()
+        })
+    };
+    assert_eq!(seen("water-height", r#""game.read", "events", "save""#), ["64.5", "dry"]);
+    assert_eq!(seen("water-height-denied", r#""events", "save""#), ["denied", "denied"]);
+}
