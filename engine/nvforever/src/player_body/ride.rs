@@ -69,7 +69,8 @@ pub(crate) fn show_drawn_car_view(
         return;
     }
     let third = view.third && (!seated || view.crossing);
-    let seen = Seen { body: third, head: third, arms: third, weapon: false };
+    // A car's view moves no arms to a mod's eye: nothing for a mirror to keep.
+    let seen = Seen { body: third, head: third, arms: third, weapon: false, mirrored: false };
     show_rigs(rigs, &mut commands, &mut visibility, seen, view.first && (seated || view.crossing), view.hidden);
 }
 
