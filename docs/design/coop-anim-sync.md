@@ -105,10 +105,15 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   as before (`corpses_out`).
 - A guest moves a body that died in sight to the host's place only while nobody there sees it
   (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
-  for half a second, and the body not carried or looted. A piece shot off on the guest stays
-  where it lies, and a body in other pieces than the host's stays as it fell. One drawn dead
-  is put in the host's pose at once.
-- A death with no blow (a script's, a poison's) is told nothing more of.
+  for half a second, and the body not being looted. One the guest carried stays where it was
+  put down until the host's body moves: the host is not told of a carried body, so each game
+  has it in its own place then. A piece shot off on the guest stays where it lies, and a body
+  in other pieces than the host's stays as it fell. One drawn dead, or drawn alive for less
+  than a second, is put in the host's pose at once.
+- A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
+  of. A blast strikes no one part of the body, and this engine does not throw somebody the
+  blast itself kills, on the host either, so the body drops where it stood in both games. An
+  NPC that a blast knocks down and does not kill is #9904.
 
 ## Knockdowns that throw
 

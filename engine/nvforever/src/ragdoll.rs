@@ -501,6 +501,12 @@ impl Corpse {
     pub fn body_bones(&self) -> &[usize] {
         &self.bones
     }
+
+    /// One of `n` ragdoll bodies, not in the physics world.
+    #[cfg(test)]
+    pub(crate) fn with_bones(n: usize) -> Corpse {
+        Corpse { bones: vec![0; n], ..Default::default() }
+    }
 }
 
 pub struct RagdollPlugin;

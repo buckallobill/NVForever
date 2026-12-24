@@ -431,6 +431,10 @@ pub(super) struct Repl {
     /// before ([`corpses_in`]).
     rest_to_lay: HashMap<u32, RestToLay>,
     laid_here: HashSet<u32>,
+    /// A guest's: the host's last word of where each body rests, and the bodies this player
+    /// has carried since that word ([`corpses_in`]).
+    rest_told: HashMap<u32, Vec<Option<fnv_collide::Iso>>>,
+    carried: HashSet<u32>,
     /// References changed by replication on either side, for
     /// their visuals and collision to follow ([`nvf_play::RefChanged`]).
     refreshed: Vec<u32>,
@@ -3827,7 +3831,7 @@ const JOINED_GAP: f32 = 15.0;
 /// A guest's: a host's body at rest, not laid down here yet.
 struct RestToLay {
     pose: Vec<Option<fnv_collide::Iso>>,
-    /// It lies in sight here: moved only while nobody here sees or holds it.
+    /// It lies in sight here: moved only while nobody here sees it or looks through it.
     waits: bool,
     /// Since when no camera here has seen it, seconds.
     unseen: Option<f32>,
@@ -3856,17 +3860,16 @@ fn pose_over_cuts(joints: &[(usize, usize)], cut: &[usize], here: &[Option<fnv_c
 }
 
 /// Whether a body may be moved now, and since when nobody has seen it: out of every camera's
-/// view for [`UNSEEN_FOR`], and not in this player's hands (carried, or its things looked
-/// through).
-fn may_lay(seen: bool, in_hand: bool, unseen: Option<f32>, now: f32) -> (bool, Option<f32>) {
+/// view for [`UNSEEN_FOR`], and its things not being looked through.
+fn may_lay(seen: bool, looted: bool, unseen: Option<f32>, now: f32) -> (bool, Option<f32>) {
     if seen {
         return (false, None);
     }
     let since = unseen.unwrap_or(now);
-    (!in_hand && now - since >= UNSEEN_FOR, Some(since))
+    (!looted && now - since >= UNSEEN_FOR, Some(since))
 }
 
-/// What this player looks through or holds, and what the cameras see ([`corpses_in`]).
+/// What this player looks through, who is dead, and what the cameras see ([`corpses_in`]).
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct AboutBodies<'w, 's> {
     time: Res<'w, Time>,
@@ -3886,6 +3889,11 @@ impl AboutBodies<'_, '_> {
     fn dead(&self, id: u32) -> bool {
         self.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(id)))
     }
+
+    /// Whether a camera may see a body with bones at `spots` (game space).
+    fn seen(&self, frame: &crate::particles::FrameViews, spots: impl IntoIterator<Item = Vec3>) -> bool {
+        self.root.iter().next().is_none_or(|e| frame.may_see_any(spots.into_iter().map(|p| (p, BODY_ROOM)), e, &self.views))
+    }
 }
 
 /// A guest's: the host's bodies at rest, laid down here in the host's pose and at rest
@@ -3894,6 +3902,12 @@ impl AboutBodies<'_, '_> {
 /// buckallobill, in game, FNV 1.4.0.525]. One that died in sight here, or was laid down
 /// before, fell a little otherwise here: it is moved while nobody here sees it ([`may_lay`]),
 /// not before this player's eyes [design].
+///
+/// One this player carried stays where it was put down: the host hears nothing of a carried
+/// body (`send_carry`), so its place for it is the old one, and is not used, whether it was
+/// told before, during or after the carrying. It is told again when the guest comes back to
+/// the area. Another place than that is the host's body moved since, and starts a new wait
+/// [design].
 pub(super) fn corpses_in(
     mut coop: ResMut<Coop>,
     mut ragdolls: ResMut<crate::ragdoll::Ragdolls>,
@@ -3902,23 +3916,51 @@ pub(super) fn corpses_in(
     about: AboutBodies,
 ) {
     let r = &mut coop.repl;
+    // One that got up since is not where it was put down any more.
+    r.carried.retain(|&id| about.dead(id) || corpses.iter().any(|(rig, ..)| rig.reference == id));
     // The host's last word of a body counts; how long it has been out of view does not change.
     for (id, bones) in std::mem::take(&mut r.poses_in) {
+        let pose: Vec<Option<fnv_collide::Iso>> = bones.iter().map(|b| b.as_ref().map(iso_of_bone)).collect();
+        // The first word of a body is where it fell on the host.
+        let old = r.rest_told.insert(id, pose.clone()).is_none_or(|told| told == pose);
+        let lies_here = ragdolls.rest.contains_key(&id) || phys.as_deref().is_some_and(|p| p.world.has_ragdoll(id));
+        if old && lies_here && r.carried.contains(&id) {
+            continue;
+        }
+        r.carried.remove(&id);
         let unseen = r.rest_to_lay.get(&id).and_then(|w| w.unseen);
-        r.rest_to_lay.insert(id, RestToLay { pose: bones.iter().map(|b| b.as_ref().map(iso_of_bone)).collect(), waits: false, unseen });
+        r.rest_to_lay.insert(id, RestToLay { pose, waits: false, unseen });
+    }
+    let held = phys.as_deref().and_then(|p| p.world.holding()).and_then(|g| match g.on {
+        fnv_phys::GripOn::Ragdoll(id) => Some(id),
+        fnv_phys::GripOn::Ref(_) => None,
+    });
+    if let Some(id) = held {
+        let waited = r.rest_to_lay.remove(&id).is_some();
+        if r.carried.insert(id) || waited {
+            info!("replication: this player carries the body {id:#010X}: it stays where it is put down, until the host's body moves");
+        }
     }
     if r.rest_to_lay.is_empty() {
         return;
     }
     let now = about.time.elapsed_secs();
     let frame = about.views.frame();
-    let root = about.root.iter().next();
     let mut left = std::mem::take(&mut r.rest_to_lay);
     for (rig, mut c, at) in &mut corpses {
         let id = rig.reference;
         let Some(mut lay) = left.remove(&id) else { continue };
         if c.body_bones().len() != lay.pose.len() {
             warn!("replication: the host's body {id:#010X} has {} ragdoll bodies, {} here: its pose is not used", lay.pose.len(), c.body_bones().len());
+            continue;
+        }
+        let waits_here = c.fell_here || r.laid_here.contains(&id);
+        let stands = Vec3::from_array(nvf_play::space::to_game(at.translation()));
+        // A waiting one is most often in view: its trunk, which goes where the host's lies, and
+        // its own place answer for the rest, before its poses are built.
+        if waits_here && lay.waits && about.seen(&frame, lay.pose.first().copied().flatten().map(|i| Vec3::from_array(i.translation)).into_iter().chain([stands])) {
+            lay.unseen = None;
+            r.rest_to_lay.insert(id, lay);
             continue;
         }
         let here: Vec<Option<fnv_collide::Iso>> = phys
@@ -3930,7 +3972,7 @@ pub(super) fn corpses_in(
         let cut = phys.as_deref().map(|p| p.world.ragdoll_cut(id)).unwrap_or_default();
         let joints: Vec<(usize, usize)> = c.data.joints.iter().map(|j| (j.a, j.b)).collect();
         let pose = pose_over_cuts(&joints, &cut, &here, &lay.pose);
-        if c.fell_here || r.laid_here.contains(&id) {
+        if waits_here {
             if !lay.waits {
                 lay.waits = true;
                 let p = here.iter().flatten().next().map_or(nvf_play::space::to_game(at.translation()), |i| i.translation);
@@ -3942,10 +3984,8 @@ pub(super) fn corpses_in(
                 continue;
             }
             // Where it lies and where it goes: neither may be in view.
-            let spots = here.iter().chain(&pose).flatten().map(|i| Vec3::from_array(i.translation)).chain([Vec3::from_array(nvf_play::space::to_game(at.translation()))]);
-            let seen = root.is_none_or(|e| frame.may_see_any(spots.map(|p| (p, BODY_ROOM)), e, &about.views));
-            let in_hand = about.looted(id) || phys.as_deref().is_some_and(|p| p.world.ragdoll_held(id));
-            let (now_ok, unseen) = may_lay(seen, in_hand, lay.unseen, now);
+            let seen = about.seen(&frame, here.iter().chain(&pose).flatten().map(|i| Vec3::from_array(i.translation)).chain([stands]));
+            let (now_ok, unseen) = may_lay(seen, about.looted(id), lay.unseen, now);
             lay.unseen = unseen;
             if !now_ok {
                 r.rest_to_lay.insert(id, lay);
@@ -6743,9 +6783,9 @@ mod tests {
         assert!(back.rotation.iter().zip(&i.rotation).all(|(a, b)| (a - b).abs() < 2e-4), "{:?}", back.rotation);
     }
 
-    /// A body in sight, or in this player's hands, is not moved; out of view long enough, it is.
+    /// A body in sight, or being looted, is not moved; out of view long enough, it is.
     #[test]
-    fn a_body_in_sight_is_moved_only_once_nobody_sees_or_holds_it() {
+    fn a_body_in_sight_is_moved_only_once_nobody_sees_or_loots_it() {
         assert_eq!(may_lay(true, false, None, 10.0), (false, None));
         // Looked away from just now: not yet, and a look back starts it over.
         let (ok, since) = may_lay(false, false, None, 10.0);
@@ -6753,39 +6793,51 @@ mod tests {
         assert!(!may_lay(false, false, since, 10.0 + UNSEEN_FOR * 0.9).0);
         assert_eq!(may_lay(true, false, since, 10.4), (false, None));
         assert!(may_lay(false, false, since, 10.0 + UNSEEN_FOR).0);
-        // Carried or looted out of view (the third-person camera): left alone.
+        // Looted out of view (the third-person camera): left alone.
         assert!(!may_lay(false, true, since, 60.0).0);
+    }
+
+    const BODY: u32 = 0x0010_4C79;
+
+    /// A guest whose camera is at the world's origin and looks along -Z, and a body of `bones`
+    /// ragdoll bodies `z` units along Z from it.
+    fn guest_by_a_body(fell_here: bool, bones: usize, z: f32) -> (World, Entity) {
+        use bevy::camera::primitives::Frustum;
+        let mut world = World::new();
+        world.insert_resource(Coop::new("Guest".into()));
+        world.init_resource::<crate::ragdoll::Ragdolls>();
+        world.insert_resource(Time::<()>::default());
+        let to_bevy = crate::world::game_to_bevy();
+        world.spawn((crate::world::WorldRoot, to_bevy, GlobalTransform::from(to_bevy)));
+        let projection = Projection::Perspective(PerspectiveProjection { fov: 75f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 5.0, ..default() });
+        let f: Frustum = projection.compute_frustum(&GlobalTransform::IDENTITY);
+        world.spawn((Camera3d::default(), Camera::default(), projection, Transform::IDENTITY, GlobalTransform::IDENTITY, f));
+        let rig = crate::limbs::ActorRig { reference: BODY, base: 1, body: 1, skeleton: String::new(), skel: Default::default(), nodes: Vec::new(), base_scale: 1.0 };
+        let mut corpse = crate::ragdoll::Corpse::with_bones(bones);
+        corpse.fell_here = fell_here;
+        let body = world.spawn((rig, corpse, GlobalTransform::from_xyz(0.0, 0.0, z))).id();
+        (world, body)
+    }
+
+    /// [`corpses_in`] `secs` later: whether the body has a resting pose then.
+    fn corpses_frame(w: &mut World, secs: f32) -> bool {
+        use bevy::ecs::system::RunSystemOnce;
+        w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(secs));
+        w.run_system_once(corpses_in).unwrap();
+        w.resource::<crate::ragdoll::Ragdolls>().rest.contains_key(&BODY)
     }
 
     /// The host's pose reaches a body in sight only once the camera has turned from it for a
     /// while; a body drawn dead takes it at once; one revived meanwhile never.
     #[test]
     fn the_hosts_resting_pose_waits_for_the_camera_to_turn_away() {
-        use bevy::camera::primitives::Frustum;
-        use bevy::ecs::system::RunSystemOnce;
-        const BODY: u32 = 0x0010_4C79;
-        // The camera at the world's origin; the body 300 units before it, or behind.
+        // The body 300 units before the camera, or behind.
         let setup = |fell_here: bool| {
-            let mut world = World::new();
-            world.insert_resource(Coop::new("Guest".into()));
-            world.init_resource::<crate::ragdoll::Ragdolls>();
-            world.insert_resource(Time::<()>::default());
-            let to_bevy = crate::world::game_to_bevy();
-            world.spawn((crate::world::WorldRoot, to_bevy, GlobalTransform::from(to_bevy)));
-            let projection = Projection::Perspective(PerspectiveProjection { fov: 75f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 5.0, ..default() });
-            let f: Frustum = projection.compute_frustum(&GlobalTransform::IDENTITY);
-            world.spawn((Camera3d::default(), Camera::default(), projection, Transform::IDENTITY, GlobalTransform::IDENTITY, f));
-            let rig = crate::limbs::ActorRig { reference: BODY, base: 1, body: 1, skeleton: String::new(), skel: Default::default(), nodes: Vec::new(), base_scale: 1.0 };
-            let body = world.spawn((rig, crate::ragdoll::Corpse::default(), GlobalTransform::from_xyz(0.0, 0.0, -300.0))).id();
-            world.get_mut::<crate::ragdoll::Corpse>(body).unwrap().fell_here = fell_here;
+            let (mut world, body) = guest_by_a_body(fell_here, 0, -300.0);
             world.resource_mut::<Coop>().repl.poses_in.push((BODY, Vec::new()));
             (world, body)
         };
-        let frame = |w: &mut World, secs: f32| {
-            w.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(secs));
-            w.run_system_once(corpses_in).unwrap();
-            w.resource::<crate::ragdoll::Ragdolls>().rest.contains_key(&BODY)
-        };
+        let frame = corpses_frame;
         let (mut w, _) = setup(false);
         assert!(frame(&mut w, 0.1), "drawn dead: at once, in view too");
         let (mut w, body) = setup(true);
@@ -6802,6 +6854,96 @@ mod tests {
         w.despawn(body);
         assert!(!frame(&mut w, 60.0));
         assert!(w.resource::<Coop>().repl.rest_to_lay.is_empty());
+    }
+
+    /// A body this player carried is not put back at the host's old place, whether that was told
+    /// before, during or after the carrying, nor when it is told again; a new place of the
+    /// host's is used.
+    #[test]
+    fn a_body_the_guest_carried_stays_where_it_was_put_down() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use nvf_play::phys::PhysState;
+        // All of it behind the camera, so that nothing but the carrying holds the move back.
+        let place = |z: f32| nvf_play::space::to_game(Vec3::new(0.0, 0.0, z));
+        let iso = |z: f32| Iso { translation: place(z), rotation: Iso::IDENTITY.rotation };
+        let setup = || {
+            let object = CollisionObject {
+                node: Some("Bip01".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 10.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 8.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            };
+            let body = RagdollBody { object, linear_damping: 0.1, angular_damping: 0.05, stored: Iso::IDENTITY, unit: 7.0, inertia: None };
+            let ragdoll = std::sync::Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+            let mut phys = PhysState::default();
+            phys.world.add_ragdoll(&fnv_phys::RagdollStart { form_id: BODY, ragdoll: &ragdoll, scale: 1.0, nodes: &[iso(300.0)], velocity: [0.0; 3], parts: &[0], asleep: true });
+            let (mut w, body) = guest_by_a_body(true, 1, 300.0);
+            w.insert_resource(phys);
+            (w, body)
+        };
+        let told = |w: &mut World, z: f32| w.resource_mut::<Coop>().repl.poses_in.push((BODY, vec![Some(pose_bone(&iso(z)))]));
+        let pick_up = |w: &mut World| assert!(w.resource_mut::<PhysState>().world.grab(fnv_phys::GripOn::Ragdoll(BODY), place(300.0), fnv_phys::HoldParams::default()).is_some());
+        let put_down = |w: &mut World| {
+            w.resource_mut::<PhysState>().world.release_grip(None);
+        };
+        let moved = |w: &mut World| corpses_frame(w, 0.1) || corpses_frame(w, 60.0);
+
+        let (mut w, _) = setup();
+        told(&mut w, 400.0);
+        assert!(moved(&mut w), "never carried: moved out of view");
+
+        // Told before it is picked up.
+        let (mut w, body) = setup();
+        told(&mut w, 400.0);
+        assert!(!corpses_frame(&mut w, 0.1));
+        pick_up(&mut w);
+        assert!(!moved(&mut w), "held");
+        put_down(&mut w);
+        assert!(!moved(&mut w), "put down");
+        // The same place again (the guest left and came back).
+        told(&mut w, 400.0);
+        assert!(!moved(&mut w), "told again");
+        // The host's body was moved since.
+        told(&mut w, 500.0);
+        assert!(!corpses_frame(&mut w, 0.1), "a new wait");
+        assert!(corpses_frame(&mut w, UNSEEN_FOR + 0.1), "the host's new place");
+        let z = w.resource::<crate::ragdoll::Ragdolls>().rest[&BODY][0].unwrap().translation;
+        assert!(Vec3::from_array(z).distance(Vec3::from_array(place(500.0))) < 0.5, "{z:?}");
+        // It gets up: nothing is kept of the carrying.
+        pick_up(&mut w);
+        corpses_frame(&mut w, 0.1);
+        put_down(&mut w);
+        assert!(w.resource::<Coop>().repl.carried.contains(&BODY));
+        w.despawn(body);
+        corpses_frame(&mut w, 0.1);
+        assert!(w.resource::<Coop>().repl.carried.is_empty());
+
+        // Told while it is held.
+        let (mut w, _) = setup();
+        pick_up(&mut w);
+        assert!(!corpses_frame(&mut w, 0.1));
+        told(&mut w, 400.0);
+        assert!(!moved(&mut w), "held");
+        put_down(&mut w);
+        assert!(!moved(&mut w), "put down");
+
+        // Put down before the host's body has come to rest.
+        let (mut w, _) = setup();
+        pick_up(&mut w);
+        assert!(!corpses_frame(&mut w, 0.1));
+        put_down(&mut w);
+        told(&mut w, 400.0);
+        assert!(!moved(&mut w), "where it fell on the host is the old place");
     }
 
     /// A sprawled body close behind the player is out of view, though one box round all of it
