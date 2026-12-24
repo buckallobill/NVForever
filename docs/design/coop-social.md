@@ -307,7 +307,7 @@ with three tabs; Back closes it to the pause menu. The Co-op screen has no Lobby
   each frame, and the player's own choice returns when the lock is Off or the session ends (single player is never locked). While the lock is Custom, the host's own three Custom rows (shown while its own level is Custom) stay editable: they are the numbers it sends; a guest's stay greyed.
   The V.A.T.S. style lock (`vats-style-lock`: Off, Classic, Mark and Fire or Real Time; Off by default) is the same for
   the V.A.T.S. key: while a session is open, every player's V.A.T.S. key starts the locked style, the host's too, and every
-  player's own "V.A.T.S. style" row is greyed ("The lobby's V.A.T.S. style lock is on."); the player's own choice is kept and
+  player's own "V.A.T.S. style" row is greyed ("Set by the host."); the player's own choice is kept and
   counts again when the lock is Off or the session ends (`nvf_play::vats_classic::in_use`) [design: the fork owner
   2026-12-11]. The row uses the negotiated required wire feature `vats-style-lock`
   (issue #5257, revision 1, `engine/nvf-coop/features/vats-style-lock.wire`).

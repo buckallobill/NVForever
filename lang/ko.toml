@@ -3218,7 +3218,6 @@ name = "한국어"
 "The lobby's difficulty lock is on." = "로비의 난이도가 고정되어 있습니다."
 "Lock V.A.T.S. style" = "V.A.T.S. 방식 고정"
 "Off: each player keeps their own V.A.T.S. style. Any other style is what the V.A.T.S. key starts for every player in the lobby, the host too; their own rows are greyed." = "끄기: 각 플레이어가 자신의 V.A.T.S. 방식을 유지합니다. 방식을 지정하면 호스트를 포함한 로비의 모든 플레이어가 V.A.T.S. 키를 눌렀을 때 지정한 방식으로 시작되며, 개인 V.A.T.S. 방식 설정을 변경할 수 없습니다."
-"The lobby's V.A.T.S. style lock is on." = "로비의 V.A.T.S. 방식이 고정되어 있습니다."
 "Too far away to talk." = "너무 멀어서 대화할 수 없습니다."
 
 # Co-op voice chat

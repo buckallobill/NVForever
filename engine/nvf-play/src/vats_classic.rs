@@ -288,7 +288,8 @@ fn from_env() -> (Option<VatsStyle>, Option<f32>) {
 }
 
 /// Why the player's own "V.A.T.S. style" row cannot be changed while the host's lock is on.
-const LOCKED: &str = "The lobby's V.A.T.S. style lock is on.";
+/// Short, as it follows the row's own note, which fills most of the page's lines.
+const LOCKED: &str = "Set by the host.";
 
 /// The style the V.A.T.S. key starts: the host's lock in a co-op session
 /// (`LobbySettings::vats_style_lock`), else the player's own `chosen`, which is kept as it
