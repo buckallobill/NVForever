@@ -36,6 +36,7 @@ mod bindings {
             import nvforever:api/item-looks@0.4.0;
             import nvforever:api/crosshair@0.4.0;
             import nvforever:api/limp-bodies@0.4.0;
+            import nvforever:api/water@0.4.0;
             import nvforever:api/movement-control@0.4.0;
             import nvforever:api/rig-chains@0.4.0;
             import nvforever:api/surface@0.4.0;
@@ -112,6 +113,7 @@ mod bindings {
             "nvforever:api/item-looks@0.4.0": nvforever_codemod::v04::item_looks,
             "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/limp-bodies@0.4.0": nvforever_codemod::v04::limp_bodies,
+            "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
@@ -191,6 +193,7 @@ impl ScriptHost {
         }
         if api_version_tuple() >= (0, 4, 0) {
             cloth::install(&lua).map_err(|e| e.to_string())?;
+            api_v031::install_spatial_v04(&lua).map_err(|e| e.to_string())?;
             api_v02::surface::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running

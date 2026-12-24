@@ -108,6 +108,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "spatial-query",
             "spatial-query-ext",
             "objects",
+            "water",
         ],
     ),
     v01(
@@ -407,6 +408,7 @@ const V04_GATED: &[&str] = &[
     "item-looks",
     "crosshair",
     "limp-bodies",
+    "water",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -553,7 +555,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "assets" => Some("assets.preload"),
         "events-v031" => Some("events"),
         "audio-3d-ext" => Some("audio.play"),
-        "spatial-query-ext" => Some("game.read"),
+        "spatial-query-ext" | "water" => Some("game.read"),
         "world-sim-ext" => Some("world.sim"),
         "audio-live" => Some("audio.control"),
         "pose-control" => Some("anim.pose"),
@@ -610,6 +612,9 @@ mod tests {
         assert!(import_rule(ApiVersion::V031, (0, 4, 0), "limp-bodies").is_err());
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "limp-bodies").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("limp-bodies", None), Some("physics.write"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "water").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "water").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("water", None), Some("game.read"));
     }
 
     #[test]
