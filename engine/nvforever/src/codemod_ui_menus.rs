@@ -331,6 +331,17 @@ impl CodemodUiMenusState {
         self.panels.values().any(|p| p.spec.modal && p.visible)
     }
 
+    /// End every drag without its drop.
+    fn end_drags(&mut self) {
+        self.slider_drag = None;
+        self.orbit_drag = None;
+        if let Some(drag) = self.grid_drag.take() {
+            if let Some(panel) = self.panels.get_mut(&(drag.owner, drag.token)) {
+                panel.dirty = true;
+            }
+        }
+    }
+
     fn clear_panel_interaction(&mut self, owner: &OwnerScope, token: HandleToken) {
         if self.focused.as_ref().is_some_and(|f| f.owner == *owner && f.token == token) {
             self.focused = None;
@@ -3225,6 +3236,14 @@ fn ui_menus_mouse_input_system(
     preview_q: Query<(&PointerState, &PreviewViewportMarker)>,
 ) {
     let Some(bridge) = bridge else { return };
+    // Photo mode hides the panels and has the mouse. A drag ends where it is: its release would
+    // go unseen, and a later click would drop the item.
+    if photo.is_some_and(|p| p.on) {
+        mouse_motion.clear();
+        wheel_events.clear();
+        state.end_drags();
+        return;
+    }
     if state.panels.is_empty() {
         mouse_motion.clear();
         wheel_events.clear();
@@ -4710,6 +4729,54 @@ mod tests {
         assert!(!app.world().resource::<CodemodUiMenusState>().has_modal_open());
         assert!(!bridge.has_modal_open());
         assert_eq!(app.world().resource::<CodemodUiMenusState>().active_preview_count(), 0);
+    }
+
+    #[test]
+    fn photo_mode_has_the_mouse_and_ends_a_drag_without_its_drop() {
+        let own = owner("alpha");
+        let tok = HandleToken::new(1).unwrap();
+        let key = (own.clone(), tok);
+        let mut state = CodemodUiMenusState::default();
+        let mut panel = LivePanel::new(sample_panel_spec(true));
+        panel.dirty = false;
+        state.panels.insert(key.clone(), panel);
+        state.slider_drag = Some(SliderDragState { owner: own.clone(), token: tok, widget_id: "voltage".into() });
+        state.orbit_drag = Some(PreviewOrbitDrag { owner: own.clone(), token: tok, widget_id: "preview".into() });
+        state.grid_drag = Some(GridDragState {
+            owner: own.clone(),
+            token: tok,
+            widget_id: "inv".into(),
+            from_slot: 0,
+            item_id: "stim".into(),
+        });
+        let bridge = Phase3fBridge::default();
+        let mut app = App::new();
+        app.insert_resource(state)
+            .insert_resource(bridge.clone())
+            .init_resource::<nvf_play::photo_mode::PhotoMode>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, ui_menus_mouse_input_system);
+        let button = app.world_mut().spawn((PointerState::Pressed, CloseButtonMarker { owner: own, token: tok })).id();
+
+        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = true;
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.update();
+        let state = app.world().resource::<CodemodUiMenusState>();
+        assert!(state.panels[&key].visible, "a click in photo mode is not the panel's");
+        assert!(state.panels[&key].dirty, "drawn again without the dragged item");
+        assert!(state.slider_drag.is_none() && state.orbit_drag.is_none() && state.grid_drag.is_none());
+
+        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = false;
+        app.update();
+        assert!(app.world().resource::<CodemodUiMenusState>().panels[&key].visible, "nor is it after photo mode");
+        assert!(bridge.drain_pending_events().is_empty());
+
+        *app.world_mut().get_mut::<PointerState>(button).unwrap() = PointerState::Pressed;
+        app.update();
+        assert!(!app.world().resource::<CodemodUiMenusState>().panels[&key].visible, "a click after it is");
+        assert_eq!(bridge.drain_pending_events().len(), 1);
     }
 
     #[test]
