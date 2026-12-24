@@ -1714,7 +1714,7 @@ impl Session {
             return;
         }
         let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return };
-        for chunk in acts.chunks(acts::PER_PACKET) {
+        for chunk in acts.chunks(acts::SENT) {
             let msg = Msg::Acts(chunk.to_vec());
             for _ in 0..COPIES {
                 self.sock_send(&msg, addr);
@@ -1722,12 +1722,12 @@ impl Session {
         }
     }
 
-    /// This player's own newest attack, its state's `count`th: to the host, or from the host
-    /// to every guest that negotiated the lane ([`COPIES`] times). Sent before the state
-    /// that counts it.
-    pub fn send_own_attack(&self, count: u16, attack: acts::Attack) {
+    /// What this player did, its `count`th of that kind: to the host, or from the host to
+    /// every guest that negotiated the lane ([`COPIES`] times). An attack goes before the
+    /// state that counts it, with that state's count.
+    pub fn send_own_act(&self, count: u16, what: acts::What) {
         let Some(id) = self.id() else { return };
-        self.to_all_copies(&Msg::Acts(vec![Act { who: Who::Player(id), count, what: acts::What::Attack(attack) }]));
+        self.to_all_copies(&Msg::Acts(vec![Act { who: Who::Player(id), count, what }]));
     }
 
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
@@ -3351,9 +3351,9 @@ impl Link {
         self.with(|s| s.send_npc_acts(to, acts));
     }
 
-    /// [`Session::send_own_attack`].
-    pub fn send_own_attack(&self, count: u16, attack: acts::Attack) {
-        self.with(|s| s.send_own_attack(count, attack));
+    /// [`Session::send_own_act`].
+    pub fn send_own_act(&self, count: u16, what: acts::What) {
+        self.with(|s| s.send_own_act(count, what));
     }
 
 

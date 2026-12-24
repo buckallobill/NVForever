@@ -400,8 +400,8 @@ pub struct Corpse {
     pub(crate) body_of: Vec<Option<usize>>,
     /// The ragdoll is in the physics world.
     pub live: bool,
-    /// It died in sight here and its ragdoll took the pose as it was (`deaths.rs`): a co-op
-    /// guest keeps its own fall, not the host's resting pose (`coop::replication`).
+    /// It died in sight here (`deaths.rs`): a co-op guest moves it to where the host's lies
+    /// only while nobody here sees it (`coop::replication::corpses_in`).
     pub fell_here: bool,
     /// The velocity its bodies start with (game units a second, game space): a knockdown's
     /// shove (`knockouts.rs`); used once.

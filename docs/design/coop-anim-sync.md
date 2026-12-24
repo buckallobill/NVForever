@@ -71,6 +71,45 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
   `flag::AIR`).
 
+## Hit reactions and a limp (#6408)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 4 | reacts | A hit reaction began, and its hit location (the torso's for a broken guard) |
+| 5 | limps | Whether the actor limps on a crippled leg from now on |
+
+- The host decides which hits stagger (`deaths.rs`): it knows the limbs and the guard. It tells
+  each reaction it began, its NPCs' to the guests near them and a player's stand-in's to every
+  other guest. The copy plays it as a forced one, so the stagger rule is not asked twice; one whose body is
+  still loading waits for it, a second at most. A
+  player's own body is left to that player's game.
+- A limp is a state, told as swimming is. The host tells its NPCs', and each player's game its
+  own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
+  game's own limb conditions for those actors; one nothing was told of is left to them, as
+  before the lane.
+- A copy is not slowed by its leg here: it moves as fast as its pose does.
+
+## A killed NPC (#6406)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 6 | dies | A blow killed it: its hit location, and the shove its body took (point and change of velocity, whole game units) |
+
+- That it is dead goes on the reliable stream as before. This says of what: the copy's death is
+  given the blow's hit location, and its body the shove once it falls as a ragdoll, waiting up
+  to two seconds for it. The shoves of one frame (a shotgun's pellets) go as one, at
+  the middle of where they struck. The kill is told once more 0.15 s later, for a burst of
+  loss, and a body the guest's own shot shoved as it lay is not shoved for it again.
+- The two games' ragdolls still fall by their own physics from slightly different poses, so
+  the body lands about the same way and not in the same spot; where it comes to rest is told
+  as before (`corpses_out`).
+- A guest moves a body that died in sight to the host's place only while nobody there sees it
+  (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
+  for half a second, and the body not carried or looted. A piece shot off on the guest stays
+  where it lies, and a body in other pieces than the host's stays as it fell. One drawn dead
+  is put in the host's pose at once.
+- A death with no blow (a script's, a poison's) is told nothing more of.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on

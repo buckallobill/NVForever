@@ -87,7 +87,7 @@
 //!   puts them; gravity strength keys from the first sequence only.
 
 use bevy::asset::AssetEventSystems;
-use bevy::camera::primitives::{Aabb, Frustum};
+use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers, VisibilitySystems};
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
@@ -1544,6 +1544,24 @@ impl FrameViews {
         let Ok((g, layers)) = views.placed.get(e) else { return true };
         let layers = layers.unwrap_or(&self.layer0);
         layers.intersects(&self.unset_layers) || !outside_every_view(&b, &g.affine(), layers, &self.views)
+    }
+
+    /// Whether some camera may see any of `spheres` (centre in game space, radius) under `e`,
+    /// each on its own and against the near plane too. [`FrameViews::may_see`]'s one box round
+    /// them all, wide and close behind a camera, crosses all four of the sides it looks at and
+    /// counts as seen. True when in doubt, as there.
+    pub fn may_see_any(&self, spheres: impl IntoIterator<Item = (Vec3, f32)>, e: Entity, views: &ParticleViews) -> bool {
+        let Ok((g, layers)) = views.placed.get(e) else { return true };
+        let layers = layers.unwrap_or(&self.layer0);
+        if self.unsure || layers.intersects(&self.unset_layers) {
+            return true;
+        }
+        let to_world = g.affine();
+        let scale = frame_scale(&to_world);
+        spheres.into_iter().any(|(at, radius)| {
+            let sphere = Sphere { center: to_world.transform_point3(at).into(), radius: radius * scale };
+            !at.is_finite() || self.views.iter().any(|(f, l)| l.intersects(layers) && f.intersects_sphere(&sphere, false))
+        })
     }
 }
 
