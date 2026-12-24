@@ -74,7 +74,9 @@ Two ways of choosing:
   chooses; even a Must Complete package is dropped [documented].
 - **`update_package`** (the game's own periodic choice): leaves the current package
   alone while it is **held**: Must Complete or Must Reach Location and its goal not
-  met, or Continue If PC Near with the player in the actor's cell [documented]. The
+  met, or Continue If PC Near with the player in the actor's cell [documented]. With
+  nothing valid it also keeps an unfinished package whose own begin script made its
+  conditions fail [hypothesis; packages.md §1, #9863]. The
   goal is reported by the layer that carries the package out (`package_goal_met`).
 
 **How long a package runs** (2026-10-13, playtest list 4 item 18; only with

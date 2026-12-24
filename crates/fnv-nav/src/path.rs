@@ -12,34 +12,33 @@ use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-/// Path searches ([`NavGraph::find_path`]) since [`probe::enable`], for attributing
-/// their cost (diagnostics only: never read by the searches; a reader takes differences
-/// between two reads). Nothing is counted until it is enabled.
+/// Path searches ([`NavGraph::find_path`]) since the start and their time, for attributing
+/// their cost (diagnostics and a player report's long frames, #3043: never read by the
+/// searches; a reader takes differences between two reads).
 pub mod probe {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
 
-    static ON: AtomicBool = AtomicBool::new(false);
     static SEARCHES: AtomicU64 = AtomicU64::new(0);
     static FOUND: AtomicU64 = AtomicU64::new(0);
+    static NS: AtomicU64 = AtomicU64::new(0);
 
-    pub(crate) fn searched(found: bool) {
-        if !ON.load(Relaxed) {
-            return;
-        }
+    pub(crate) fn searched(found: bool, took: Duration) {
+        NS.fetch_add(took.as_nanos() as u64, Relaxed);
         SEARCHES.fetch_add(1, Relaxed);
         if found {
             FOUND.fetch_add(1, Relaxed);
         }
     }
 
-    /// Count from now on (the engine's `NVF_PLAY_TEST_PROFILE_COUNTS`).
-    pub fn enable() {
-        ON.store(true, Relaxed);
-    }
-
     /// (searches, searches that found a path) so far.
     pub fn searches() -> (u64, u64) {
         (SEARCHES.load(Relaxed), FOUND.load(Relaxed))
+    }
+
+    /// The time in them so far, of all threads together.
+    pub fn time() -> Duration {
+        Duration::from_nanos(NS.load(Relaxed))
     }
 }
 
@@ -719,11 +718,12 @@ impl NavGraph {
             Err(PathError::Unreachable { .. }) if self.minimal_use_fallback(p) => self.search_path(from, to, &PathParams { through_minimal_use: true, ..p.clone() }),
             found => found,
         };
-        probe::searched(found.is_ok());
+        let took = t0.elapsed();
+        probe::searched(found.is_ok(), took);
         // A slow search (one that ran to its limit, or searched a whole area for an
         // unreachable place) is said at debug level with its ends and outcome, so a caller
         // repeating one can be found (#3785).
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let ms = took.as_secs_f64() * 1e3;
         if ms >= SLOW_SEARCH_MS {
             let outcome = match &found {
                 Ok(path) => format!("found, {:.0} units, {} triangles searched", path.length, path.expanded),

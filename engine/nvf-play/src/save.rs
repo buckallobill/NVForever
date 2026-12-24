@@ -1717,6 +1717,19 @@ fn extender_gaps_said(path: &std::path::Path, gaps: &[String]) {
     }
 }
 
+/// Capture optional aid membership directly from the raw game object. Its instance IDs
+/// are opaque to the FormID walker, and malformed optional data must not refuse the load.
+#[derive(serde::Deserialize)]
+struct RemappableGame {
+    #[serde(
+        default,
+        deserialize_with = "fnv_game::game::deserialize_aid_ingestions"
+    )]
+    aid_ingestions_v1: Vec<(u32, u32)>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1754,17 +1767,24 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
     }
-    let mut split: fnv_save::RemappableSaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    let mut split: fnv_save::RemappableSaveBody<RemappableGame> =
+        null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    let game = serde_json::Value::Object(std::mem::take(&mut split.game.fields));
+    let aid_ingestions =
+        fnv_game::game::aid_ingestions_before_remap(&game, &split.game.aid_ingestions_v1);
     // The extender sections, read before the remap, which can drop a section's entries of a
     // missing plugin and leave it empty on purpose.
-    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&split.game));
+    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&game));
     // Lambda handles and their saved `ref` tokens all have index FE. The walker keeps
     // those numbers unless the save had a plugin at FE that now sits elsewhere; then it
     // would move the tokens but not the handles, and cannot tell a lambda token from that
     // plugin's record. Refuse that case (explicit or legacy positional handles).
     let lambda = fnv_game::game::LAMBDA_BASE;
     if matches!(remap.form(lambda), fnv_save::Remapped::Kept(n) if n != lambda)
-        && split.game.get("lambdas").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
+        && game
+            .get("lambdas")
+            .and_then(|v| v.as_array())
+            .is_some_and(|l| !l.is_empty())
     {
         return Err(format!("{} contains runtime lambda definitions and cannot be loaded while its plugin at index FE moves", path.display()));
     }
@@ -1782,7 +1802,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     let code_mods = split.codemods;
     let mut fields = serde_json::Map::with_capacity(3);
     fields.insert("format".into(), serde_json::Value::String(split.format));
-    fields.insert("game".into(), split.game);
+    fields.insert("game".into(), game);
     fields.insert("engine".into(), split.engine);
     let mut raw = serde_json::Value::Object(fields);
     // Retired scene aliases are runtime identities (index FE or the local 00 range), not
@@ -1790,6 +1810,9 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     let retired = take_retired_scenes(&mut raw, &remap).map_err(|e| format!("{}: {e}", path.display()))?;
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
     let mut body: SaveBody = null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?;
+    // Effect IDs are not FormIDs. Put the decoded claims back before drop_gone
+    // so it can reject invalid or affected groups against the full effect list.
+    body.game.aid_ingestions_v1 = aid_ingestions;
     said(&repaired);
     body.codemods = code_mods;
     body.runtime_forms_v1 = runtime_forms_v1;
@@ -2372,6 +2395,92 @@ mod tests {
         assert!(order.is_some());
         assert_eq!(loaded.engine.chosen_ammo, BTreeMap::from([(0x0000_1001, 0x0100_2002)]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aid_membership_is_opaque_to_plugin_remapping() {
+        let st = ScriptState::over_no_plugins();
+        let mut game = st.rt.as_ref().unwrap().game.snapshot();
+        game.time = 123.0;
+        game.next_effect = 5;
+        game.effects = (1..=3)
+            .map(|id| {
+                let (target, source, effect, index) = if id == 1 {
+                    ("0x01000800", "0x01000801", "0x01000802", 0)
+                } else {
+                    ("0x00000800", "0x02000801", "0x02000802", id - 2)
+                };
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "target": target, "caster": target, "source": source, "effect": effect,
+                    "index": index, "magnitude": 10, "duration": 30.0, "elapsed": 2.0
+                }))
+                .unwrap()
+            })
+            .collect();
+        let body = SaveBody::new(
+            game,
+            EngineSnapshot {
+                format: ENGINE_FORMAT.into(),
+                ..default()
+            },
+        );
+        let mut raw = serde_json::to_value(body).unwrap();
+        raw["game"]["aid_ingestions_v1"] = serde_json::json!("membership-fixture");
+        let template = serde_json::to_string(&raw).unwrap();
+        let plugin = |name: &str| PluginEntry {
+            name: name.into(),
+            size: 1,
+        };
+        let plugins = [plugin("Base.esm"), plugin("Missing.esp"), plugin("Aid.esp")];
+        let reordered = [plugins[0].clone(), plugins[2].clone(), plugins[1].clone()];
+        let path = std::env::temp_dir().join(format!(
+            "nvf-aid-membership-remap-{}.nvfsave",
+            std::process::id()
+        ));
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = plugins.to_vec();
+        for (membership, identity, remapped) in [
+            (
+                "[[2,2],[3,2]]",
+                &[(2, 2), (3, 2)][..],
+                &[(2, 2), (3, 2)][..],
+            ),
+            (r#"[[2,2],[3,2],["0x01000001",2]]"#, &[][..], &[][..]),
+            ("[[2,2],[3,2],[1e400,2]]", &[][..], &[][..]),
+            // Neither a dangling claim nor an unrelated anchor is valid evidence.
+            (
+                "[[2,2],[3,2],[4,2]]",
+                &[(2, 2), (3, 2), (4, 2)][..],
+                &[][..],
+            ),
+            ("[[2,1],[3,1]]", &[(2, 1), (3, 1)][..], &[][..]),
+        ] {
+            let bytes = template.replace("\"membership-fixture\"", membership);
+            fnv_save::write(&path, &header, &[], bytes.as_bytes(), false).unwrap();
+            for current in [&plugins[..], &reordered[..], &reordered[..2]] {
+                let (_, loaded, order) = read_for_load(&path, current).unwrap();
+                let unchanged = current == plugins;
+                assert_eq!(order.is_none(), unchanged);
+                assert_eq!(
+                    loaded.game.aid_ingestions_v1,
+                    if unchanged { identity } else { remapped },
+                    "load order {current:?}"
+                );
+                assert_eq!(loaded.game.time, 123.0);
+                assert_eq!(
+                    loaded.game.effects.len(),
+                    if current.len() == 2 { 2 } else { 3 }
+                );
+                let source = if unchanged { 0x02000801 } else { 0x01000801 };
+                assert!(loaded
+                    .game
+                    .effects
+                    .iter()
+                    .filter(|effect| effect.id != 1)
+                    .all(|effect| effect.source.0 == source));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

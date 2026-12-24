@@ -682,6 +682,43 @@ fn a_travel_package_walks_through_the_door_and_meets_its_goal() {
     assert_eq!(s.game.package_held(actor), None);
 }
 
+/// #9863: an actor whose first choice found nothing, its package's hour not come, sets off
+/// for that package's place when the periodic choice takes it up in its hour: the choice is
+/// noticed, named by an event and carried out, from standing without any package. The same
+/// actor rooted chooses it too, and neither walks nor logs, which is how the nightkin of
+/// Novac stood through its hour.
+#[test]
+fn a_package_taken_up_after_a_first_choice_that_found_nothing_is_walked_to() {
+    let mut f = fixture();
+    let actor = FormId(R_TRAVEL);
+    f.data.actors.get_mut(&FormId(N_TRAVEL)).unwrap().packages = vec![FormId(P_TRAVEL_B)];
+    let schedule = &mut f.data.package_defs.get_mut(&FormId(P_TRAVEL_B)).unwrap().schedule;
+    (schedule.hour, schedule.duration) = (0, 0);
+    for rooted in [false, true] {
+        let mut s = sim(&f, &[R_TRAVEL]);
+        let hour = s.game.world.calendar().unwrap().hour;
+        s.game.world.advance_hours(f64::from(23.5 - hour).rem_euclid(24.0)).unwrap();
+        if rooted {
+            s.ai.root(&s.game, actor);
+        }
+        s.run(15.0);
+        assert_eq!(s.game.current_package(actor), None, "before its hour");
+        assert!(s.events(R_TRAVEL).is_empty(), "{:?}", s.events(R_TRAVEL));
+        s.game.world.advance_hours(0.6).unwrap();
+        s.run(12.0);
+        assert_eq!(s.game.current_package(actor), Some(FormId(P_TRAVEL_B)), "in its hour");
+        if rooted {
+            assert!(s.events(R_TRAVEL).is_empty(), "{:?}", s.events(R_TRAVEL));
+            continue;
+        }
+        let ev = s.events(R_TRAVEL);
+        assert!(matches!(ev[0], AiEvent::Package { package: Some(p) } if p.0 == P_TRAVEL_B), "{ev:?}");
+        assert!(matches!(ev[1], AiEvent::Trip { space: B, .. }), "{ev:?}");
+        s.run(30.0);
+        assert_eq!(s.ai.agents[&actor].activity, Activity::There);
+    }
+}
+
 /// #2123: the extender's OnActivate hears an actor the AI walks through a door once a
 /// crossing. Asked on every short step as it comes up to DoorA (no script), it is heard
 /// once; put back before the door and sent through it again with no game time gone (so

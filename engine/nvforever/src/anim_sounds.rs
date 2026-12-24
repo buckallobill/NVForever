@@ -180,6 +180,7 @@ struct Counts {
 pub struct AnimSounds {
     by_edid: HashMap<String, FormId>,
     built: bool,
+    pub(crate) surface: Option<Box<crate::surface_weather::Footfalls>>,
     /// Clip time last frame, by clip playing.
     last: HashMap<Playing, f32>,
     /// Armour sounds by the worn list (player) or the reference (actors).
@@ -220,6 +221,7 @@ impl Default for AnimSounds {
         AnimSounds {
             by_edid: HashMap::new(),
             built: false,
+            surface: None,
             last: HashMap::new(),
             worn: HashMap::new(),
             actor_worn: HashMap::new(),
@@ -328,7 +330,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
 
 /// The Havok material of the landscape texture showing most at `p` in exterior cell
 /// (`x`, `y`); `None` for the default texture.
-fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
+pub(crate) fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
     let cover = s
         .land
         .entry((world, x, y))
@@ -429,6 +431,11 @@ fn sound_heard(
                 (true, _) => ("Water", false),
                 (false, Some(p)) => ground(s, p, d, world, feet, exclude),
                 (false, None) => ("Dirt", false),
+            };
+            let family = if let Some(field) = s.surface.as_mut().filter(|_| !swimming) {
+                field.contact(feet, family)
+            } else {
+                family
             };
             let Some(sound) = footstep_candidates(family, stairs, gait, side).iter().find_map(|n| s.by_edid.get(&n.to_ascii_lowercase()).copied()) else {
                 s.counts.unknown_keys += 1;

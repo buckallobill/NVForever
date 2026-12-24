@@ -32,7 +32,8 @@
 //!   counted as one).
 //! - An arm that cannot be used (its limb crippled to 0, the caller's rule) is left out;
 //!   with none left there is no choice. A combat style's Ranged Only leaves the melee
-//!   arms out while a gun can be used ([`restrict_ranged`]).
+//!   arms out while a gun can be used ([`restrict_ranged`]). Its Melee Only leaves out the
+//!   guns or the melee arms, by the distance and the last shot ([`restrict_melee_first`]).
 
 /// One arm as the choice sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +129,54 @@ pub fn restrict_ranged(arms: &mut [Arm]) {
     }
 }
 
+/// Within this distance of a target it can reach, a creature that goes for its own attack
+/// first ([`restrict_melee_first`]) starts no shot, units [observed: the original's
+/// lakelurk and its king, centaur and evolved centaur and suicide roboscorpion, 2026-12-24,
+/// one or two trials a distance: the nearest shots began at 690 to 740 units, one of a
+/// lakelurk's at 573, and none came in a fight begun at 750 or nearer; combat-ai.md §19,
+/// #9851]. All had nearly the same limit with different weapon records, so it is one number
+/// for all, 700 a round one among those shots [hypothesis]; no documented setting or field
+/// gives it.
+pub const MELEE_FIRST_WITHIN: f32 = 700.0;
+
+/// Whether a gun is a flame ("Flame" projectile) for a target out of reach only: its
+/// bearer never gets a shot off on the way to one it can reach. By the weapon's Max Range
+/// alone (`max_range`, times the combat style's multiplier; 0: no limit), not its
+/// projectile's [observed, 2026-12-24: the fire gecko never flamed a player it could
+/// reach, Gojira, whose weapon's Max Range is far longer and whose projectile's is not, did
+/// and never struck, #9836; that the Max Range tells them apart is a hypothesis: their
+/// weapon lists differ too].
+pub fn short_flame(flame: bool, max_range: f32) -> bool {
+    flame && max_range > 0.0 && max_range <= MELEE_FIRST_WITHIN
+}
+
+/// Seconds from such a creature's last shot to its change of weapon [observed: 2.2 to 2.7,
+/// the same trials].
+pub const MELEE_FIRST_AFTER_SHOT: f32 = 2.5;
+
+/// A creature with a body gun and an attack of its own whose combat style is Melee Only, or
+/// whose guns are [`short_flame`]s (not a Ranged Only one; the caller's rule): which of the two kinds
+/// it may use of its target `d` units away, the other left out (made unusable). The gun
+/// beyond [`MELEE_FIRST_WITHIN`], until [`MELEE_FIRST_AFTER_SHOT`] is over (`since_shot`,
+/// its last shot in this fight) and while no way reaches its target (`out_of_reach`)
+/// [observed: with the player on a roof they took it up again]; else its own attack
+/// [hypothesis, #9851]. A target that moves off is shot at again beyond the limit widened by
+/// [`KEEP_SLACK`] [design: the trials' player stood still]. With only one kind to use,
+/// nothing is left out.
+pub fn restrict_melee_first(arms: &mut [Arm], d: f32, current: Option<usize>, since_shot: Option<f32>, out_of_reach: bool) {
+    let has = |melee: bool| arms.iter().any(|a| a.usable && a.melee == melee);
+    if !has(true) || !has(false) {
+        return;
+    }
+    let striking = current.and_then(|i| arms.get(i)).map(|a| a.melee);
+    let limit = MELEE_FIRST_WITHIN * if striking == Some(true) { 1.0 + KEEP_SLACK } else { 1.0 };
+    let settling = striking == Some(false) && since_shot.is_some_and(|t| t < MELEE_FIRST_AFTER_SHOT);
+    let shoots = out_of_reach || d > limit || settling;
+    for a in arms.iter_mut().filter(|a| a.melee == shoots) {
+        a.usable = false;
+    }
+}
+
 /// The gun arm to take up when the gun in use (`current`) has spent its magazine, its
 /// target `d` units away: the usable gun other than it that suits the distance with the
 /// most damage per second; none when there is no such arm (it reloads instead). It is
@@ -205,6 +254,43 @@ mod tests {
         assert_eq!(next_turn(&arms, 600.0, Some(0)), None, "the launcher's blast");
         assert!(!takes_turns(&[gatling, blade()]));
         assert!(!takes_turns(&[gatling, Arm { usable: false, ..launcher }]));
+    }
+
+    #[test]
+    fn a_flame_is_short_by_its_weapons_max_range() {
+        assert!(short_flame(true, 600.0));
+        assert!(!short_flame(true, 5000.0));
+        assert!(!short_flame(true, 0.0), "no limit");
+        assert!(!short_flame(false, 600.0), "not a flame");
+    }
+
+    #[test]
+    fn melee_first_shoots_from_afar_and_at_a_target_out_of_reach() {
+        // A made-up gun that reaches less far than the limit, and an attack of its own.
+        let arms = [gun(100.0, 500.0, 10.0), Arm { strike: 150.0, ..blade() }];
+        let pick = |d: f32, current: Option<usize>, since_shot: Option<f32>, out: bool| {
+            let mut a = arms;
+            restrict_melee_first(&mut a, d, current, since_shot, out);
+            choose(&a, d, current)
+        };
+        let (fires, strikes) = (Some(0), Some(1));
+        // From afar the gun, whatever its Max Range; within the limit its own attack.
+        assert_eq!(pick(2000.0, None, None, false), fires);
+        assert_eq!(pick(710.0, fires, None, false), fires);
+        assert_eq!(pick(690.0, fires, None, false), strikes);
+        // Not before its last shot is over.
+        assert_eq!(pick(690.0, fires, Some(1.0), false), fires);
+        assert_eq!(pick(400.0, fires, Some(MELEE_FIRST_AFTER_SHOT), false), strikes);
+        // A target that moves off: only well beyond the limit.
+        assert_eq!(pick(800.0, strikes, Some(9.0), false), strikes);
+        assert_eq!(pick(900.0, strikes, Some(9.0), false), fires);
+        // One it cannot get to, at any distance.
+        assert_eq!(pick(600.0, strikes, None, true), fires);
+        assert_eq!(pick(60.0, strikes, None, true), fires);
+        // Its gun lost: its own attack at any distance.
+        let mut lame = [Arm { usable: false, ..arms[0] }, arms[1]];
+        restrict_melee_first(&mut lame, 2000.0, None, None, false);
+        assert_eq!(choose(&lame, 2000.0, None), strikes);
     }
 
     /// Mister Handy (CrMisterHandy): MisterHandyBuzzsaw (melee) and MisterHandyFlamer2HL

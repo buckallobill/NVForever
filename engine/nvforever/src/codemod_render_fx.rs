@@ -1728,7 +1728,9 @@ impl Plugin for CodemodRenderFxPlugin {
         app.init_resource::<CodemodRenderFxState>()
             .add_plugins(ExtractComponentPlugin::<CodemodPostShaders>::default())
             .init_resource::<bevy::render::globals::SurfaceWeather>()
-            .add_systems(PostUpdate, surface_weather)
+            .init_resource::<bevy::render::globals::SurfaceField>()
+            .init_resource::<crate::surface_weather::WeatherField>()
+            .add_systems(PostUpdate, (surface_weather, crate::surface_weather::update).chain())
             .add_systems(PostUpdate, (
                 (warm_world_rtt, sync_render_fx),
                 (sync_world_rtt_views, sync_scope_surface),

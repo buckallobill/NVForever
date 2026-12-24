@@ -3481,6 +3481,7 @@ pub(crate) fn run_scripts(
     (paused, hold, (mut seamless, staged_phys, real), (mut player, mut seat)): HoldAndPlayer,
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active, native_mcm_cfg): ScreenAndMenus,
 ) {
+    let _timed = crate::waits::SCRIPTS.enter();
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
     let st = &mut *script;

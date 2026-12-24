@@ -1232,8 +1232,8 @@ impl Game<'_> {
     /// Stats Tab for Creatures, Immobile; AI Data, Aggression "Unaggressive: will not
     /// initiate combat", Assistance "Helps Nobody"; observed: in FalloutNV.esm these are
     /// the placed MrHouse and MrHouseOFFLINE (his screens), NVCRMrHouse (his life-support
-    /// chamber) and NVCRFestus (a ghosted robot), YesManMainframe too though it is placed
-    /// nowhere; the turrets, also Immobile and Unaggressive, carry their guns (CNTO), and
+    /// chamber) and NVCRFestus (a ghosted robot), and YesManMainframe (Yes Man's screen, placed
+    /// disabled where House's is, #9900); the turrets, also Immobile and Unaggressive, carry their guns (CNTO), and
     /// no other placed actor of the masters is one (tests/fixtures_data.rs); hypothesis: that the original lets such an actor take no part in a
     /// fight, as the owner ruled for the screens and the chamber, issue #2431.] The
     /// screens are Invulnerable by their records ([`Game::is_immune`]); the chamber is a

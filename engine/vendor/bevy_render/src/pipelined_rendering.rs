@@ -200,9 +200,12 @@ impl Plugin for PipelinedRenderingPlugin {
                         #[cfg(feature = "trace")]
                         let _sub_app_span =
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
+                        use crate::nvf_waits::{render_stage, RENDER_PART};
+                        RENDER_PART.set(render_stage::PREPARE);
                         crate::nvf_waits::RENDER.begin_frame();
                         render_app.update();
                         crate::nvf_waits::RENDER.end_frame();
+                        RENDER_PART.set(render_stage::IDLE);
                     }
 
                     if render_to_app_sender.send_blocking(render_app).is_err() {

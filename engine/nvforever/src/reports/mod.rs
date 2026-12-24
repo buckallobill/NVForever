@@ -645,6 +645,7 @@ impl Plugin for ReportsPlugin {
                 away_until: 0.0,
                 detectors: Default::default(),
             })
+            .add_plugins(crate::frame_parts::plugin)
             .add_systems(Startup, (read_gpu, read_window))
             .add_systems(Update, (track_away, collect, track_loads, list_model_sources, detect.after(nvf_play::control::enforce_locks)).chain())
             // After Bevy's window-closed exit (AppExit in Last): else a window closed by the
@@ -1045,7 +1046,9 @@ fn track_away(
 ) {
     let changed = focus.read().count() + occluded.read().count() + life.read().count() > 0;
     let unfocused = windows.single().is_ok_and(|w| !w.focused);
-    if changed || unfocused {
+    // A test run's window need not have the focus: the aid's long frame counts all the same.
+    let aid = crate::stall_watch::test_stall().is_some();
+    if (changed || unfocused) && !aid {
         c.away_until = real.elapsed_secs_f64() + AWAY_SETTLE_SECS;
     }
 }
@@ -1061,7 +1064,7 @@ fn list_model_sources(world: Option<Res<crate::world::WorldData>>) {
 /// The anomaly detectors that read the game's state each frame (anomaly.rs), and the ones
 /// the log lines found since the last frame, given where the player is.
 fn detect(
-    real: Res<Time<Real>>,
+    (real, frame): (Res<Time<Real>>, Res<crate::frame_parts::LastFrame>),
     loading: Option<Res<nvf_play::loading::Loading>>,
     intent: Option<Res<nvf_play::player::MoveIntent>>,
     (locks, seat): (Option<Res<nvf_play::control::ControlLocks>>, Option<Res<nvf_play::furniture::PlayerSeat>>),
@@ -1084,11 +1087,17 @@ fn detect(
     };
     c.detectors.drain_log(&mut c.summary, &c.here, t_s);
     // A hitch: a frame over the limit while the world runs (not behind a loading screen).
-    let ms = real.delta_secs() * 1000.0;
+    // Its length and its parts are of the same frame, from one `First` to the next
+    // (frame_parts.rs); `Time<Real>`'s can be the render thread's frame before.
+    let ms = frame.0.ms();
     let settled = real.elapsed_secs_f64() - c.load_ended > anomaly::HITCH_SETTLE_SECS && t_s > 20;
-    let away = c.away(real.elapsed_secs_f64(), real.delta_secs_f64());
+    let away = c.away(real.elapsed_secs_f64(), f64::from(ms) / 1000.0);
     if ms > anomaly::HITCH_MS && !loading_now && settled && !away && matches!(c.here.state, "playing" | "viewer") {
-        c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", serde_json::json!({ "ms": ms.round() }));
+        let parts = frame.0.detail();
+        let line = format!("reports: the long frame's parts: {parts}");
+        if c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", parts) {
+            info!("{line}");
+        }
     }
     // Movement keys held count only when the player could move: not while scripts lock
     // movement (the opening in Doc Mitchell's house: 3 of 49 installs' only player_stuck,

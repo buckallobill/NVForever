@@ -260,6 +260,21 @@ masters loads with `--plugins FalloutNV.esm GunRunnersArsenal.esm DeadMoney.esm`
 [observed 2026-10-21: 455 FormIDs remapped, 536 entries of Honest Hearts, Old World Blues
 and Lonesome Road dropped, 36 more by the game layer; the base game's changes back].
 
+[design] `game.aid_ingestions_v1` is an optional native-save field containing
+`[effect ID, historical ingestion ID]` rows, not FormIDs. The load-order walker
+never transforms this field; the same typed decoder sees it on identity and
+remapped loads, so a dropped plugin cannot erase a malformed row and validate
+the remainder. An absent or rejected field does not prevent a legacy load and
+does not infer proof. Check claim and anchor relationships before rewriting
+FormIDs and again before pruning the remapped effects, then discard whole groups
+with lost members. The retired-scene loader still remaps originals, keeps aliases
+and tombstones, and downgrades the retired-scene format when none remain (#7411).
+If cleanup
+removes an applied temporary Health or Endurance modifier, discard saved proof
+for its actor as well. This survives serializing the remapped snapshot again;
+other actors retain eligible groups. This does not reconcile stale modifier totals or
+restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-release.md#native-checkpoints).
+
 ## 5. Decisions (owner 2026-10-15: the recommendations below)
 
 1. **When saving is allowed**: in the world, from the pause menu and from the console.

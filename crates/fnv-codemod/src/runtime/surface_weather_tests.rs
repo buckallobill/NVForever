@@ -11,6 +11,111 @@ use crate::{
 use std::fs;
 
 #[test]
+fn surface_weather_demo_activates_outdoors_and_splashes_once() {
+    use crate::phase2a::{RecordingPhase2aHost, WeatherStateSnapshot};
+    use fnv_sim::FormId;
+    use std::{path::Path, sync::Arc};
+
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/codemods/surface-weather-demo");
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["codemod.toml", "main.luau"] {
+        fs::copy(example.join(file), dir.path().join(file)).unwrap();
+    }
+    // Change only the opt-in flag in the test copy. Keep flash flooding off.
+    let config = fs::read_to_string(example.join("config.toml")).unwrap();
+    let config = config.replace("\r\n", "\n");
+    let disabled = "[enabled]\ntype = \"bool\"\ndefault = false";
+    assert!(config.contains(disabled));
+    fs::write(
+        dir.path().join("config.toml"),
+        config.replacen(disabled, "[enabled]\ntype = \"bool\"\ndefault = true", 1),
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    assert_eq!(pkg.manifest.permissions, pkg.manifest.script_permissions);
+
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let pos = [113., -17., 32.];
+    game.world.get(FormId::PLAYER_REF).unwrap().pos = pos;
+    let sky = Arc::new(RecordingPhase2aHost::default());
+    let indoors = WeatherStateSnapshot {
+        is_interior: true,
+        ..Default::default()
+    };
+    sky.set_weather_state(indoors);
+    let weather = SurfaceWeather::default();
+    let mut h = host();
+    h.set_phase2a_host(sky.clone()).unwrap();
+    h.set_surface_weather(weather.clone()).unwrap();
+    h.check(&pkg).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    game.queue_code_mod_event(fnv_game::code_mod::Event::GameLoaded);
+    let mut tick = || {
+        game.frame += 1;
+        h.gameplay_stage(&mut game, Some(1. / 60.));
+        assert!(h.gameplay_active("surface-weather-demo"));
+    };
+    tick();
+    assert!(weather.layers().is_empty());
+    sky.set_weather_state(WeatherStateSnapshot::default());
+    tick();
+    let layers = weather.layers();
+    assert_eq!(
+        layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        [
+            "01-front",
+            "02-dirt",
+            "03-metal",
+            "05-snow",
+            "06-dust",
+            "07-no-pool"
+        ]
+    );
+    assert!(layers.iter().all(|l| l.owner == "surface-weather-demo"));
+    assert_eq!(layers[0].center, Some([-432., -48.]));
+    assert_eq!(layers[5].center, Some([432., -48.]));
+    assert_eq!(
+        layers[5].mask.as_deref(),
+        Some(concat!(
+            "ffffffff", "ff8448ff", "f400004f", "f400004f", "f400004f", "f400004f", "ff8448ff",
+            "ffffffff"
+        ))
+    );
+    weather.advance(12.);
+    assert_eq!(weather.layers()[0].center, Some([144., -48.]));
+
+    assert!(weather.set_samples(
+        [pos[0], pos[1]],
+        96.,
+        1,
+        vec![SurfaceWeatherSample {
+            pool: 0.2,
+            ..Default::default()
+        }]
+    ));
+    for _ in 0..29 {
+        tick();
+    }
+    assert!(weather.drain_impulses().is_empty());
+    tick();
+    let impulses = weather.drain_impulses();
+    assert_eq!(impulses.len(), 1);
+    assert_eq!(impulses[0].position, pos);
+    assert_eq!(impulses[0].radius, 72.);
+    assert_eq!(impulses[0].strength, 0.8);
+    for _ in 0..30 {
+        tick();
+    }
+    assert!(weather.drain_impulses().is_empty());
+    sky.set_weather_state(indoors);
+    tick();
+    assert!(weather.layers().is_empty());
+}
+
+#[test]
 fn surface_weather_luau_round_trip() {
     for api in ["0.3", "0.3.1"] {
         exercise_surface_weather(api);

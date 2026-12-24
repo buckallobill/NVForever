@@ -1,30 +1,39 @@
 //! NVForever (#9254): where the main and the render thread are, and which of the calls that
 //! can hold a frame up are under way, for the stall watch (nvforever `stall_watch.rs`), which
-//! reads them from a thread of its own when no frame has been drawn for a while. Tested there:
-//! this crate's own tests are not run.
+//! reads them from a thread of its own when no frame has been drawn for a while; and how long
+//! each took so far, for a long frame's parts (#3043, nvforever `frame_parts.rs`), which takes
+//! the difference between two frames. Tested there: this crate's own tests are not run.
 //!
-//! A [`Stage`] is one store, a set of [`Sets`] two atomic ors, a [`Spot`] two atomic additions; nothing is read, timed or
-//! kept while frames come. The names are fixed texts, so nothing of the player's is in them.
+//! A [`Stage`] is a store, a clock read and a lock nobody else waits for, a set of [`Sets`] two
+//! atomic ors, a [`Spot`] a few atomic additions and two clock reads. The names are fixed
+//! texts, so nothing of the player's is in them.
 
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use core::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
-/// A call that can take long, and how many threads are in it now.
+/// A call that can take long: how many threads are in it now, how often it was entered and
+/// the time in the calls that ended, of all threads together.
 pub struct Spot {
     name: &'static str,
     inside: AtomicU32,
+    entered: AtomicU32,
+    ns: AtomicU64,
 }
 
 impl Spot {
     pub const fn new(name: &'static str) -> Self {
-        Self { name, inside: AtomicU32::new(0) }
+        Self { name, inside: AtomicU32::new(0), entered: AtomicU32::new(0), ns: AtomicU64::new(0) }
     }
 
     /// In it until the guard is dropped, by a panic too.
     #[must_use]
     pub fn enter(&'static self) -> Inside {
         self.inside.fetch_add(1, Relaxed);
-        Inside(self)
+        self.entered.fetch_add(1, Relaxed);
+        Inside(self, Instant::now())
     }
 
     pub fn name(&self) -> &'static str {
@@ -34,30 +43,71 @@ impl Spot {
     pub fn inside(&self) -> u32 {
         self.inside.load(Relaxed)
     }
+
+    /// Entries since the start (it wraps).
+    pub fn entered(&self) -> u32 {
+        self.entered.load(Relaxed)
+    }
+
+    /// Time in the calls that ended, since the start.
+    pub fn spent(&self) -> Duration {
+        Duration::from_nanos(self.ns.load(Relaxed))
+    }
 }
 
 /// See [`Spot::enter`].
-pub struct Inside(&'static Spot);
+pub struct Inside(&'static Spot, Instant);
 
 impl Drop for Inside {
     fn drop(&mut self) {
+        self.0.ns.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
         self.0.inside.fetch_sub(1, Relaxed);
     }
 }
 
-/// The part of its frame a thread entered last, one of `names`.
+/// The part of its frame a thread entered last, one of `names` (at most [`STAGES`]), and the
+/// time in each since the start. One thread at a time enters them.
 pub struct Stage {
     names: &'static [&'static str],
     at: AtomicU8,
+    spent: Mutex<Spent>,
+}
+
+pub const STAGES: usize = 11;
+
+#[derive(Clone, Copy)]
+struct Spent {
+    at: usize,
+    since: Option<Instant>,
+    ended: [Duration; STAGES],
 }
 
 impl Stage {
     pub const fn new(names: &'static [&'static str]) -> Self {
-        Self { names, at: AtomicU8::new(0) }
+        assert!(names.len() <= STAGES);
+        Self { names, at: AtomicU8::new(0), spent: Mutex::new(Spent { at: 0, since: None, ended: [Duration::ZERO; STAGES] }) }
     }
 
     pub fn set(&self, at: u8) {
         self.at.store(at, Relaxed);
+        let mut spent = self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if let Some(since) = spent.since.replace(now) {
+            let was = spent.at;
+            spent.ended[was] += now - since;
+        }
+        spent.at = usize::from(at).min(STAGES - 1);
+    }
+
+    /// The time in each stage up to now, the one it is in included; nothing before the first
+    /// [`Stage::set`].
+    pub fn spent(&self) -> [Duration; STAGES] {
+        let spent = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut times = spent.ended;
+        if let Some(since) = spent.since {
+            times[spent.at] += since.elapsed();
+        }
+        times
     }
 
     pub fn names(&self) -> &'static [&'static str] {
@@ -150,6 +200,18 @@ pub static MAIN: Stage = Stage::new(&[
     "extract",
     "the window's events",
 ]);
+
+/// The render thread's stages ([`RENDER_PART`]), with pipelined rendering.
+pub mod render_stage {
+    pub const IDLE: u8 = 0;
+    pub const PREPARE: u8 = 1;
+    pub const RECORD: u8 = 2;
+    pub const CLEANUP: u8 = 3;
+}
+
+/// Where the render thread is: the render graph runs alone, so what comes before and after it
+/// is told apart for certain, which the sets of [`RENDER`] are not.
+pub static RENDER_PART: Stage = Stage::new(&["waiting for the main thread", "before the frame is recorded", "recording the frame", "after the frame is recorded"]);
 
 /// The sets of `RenderSystems` that are marked, in order (nvforever `stall_watch.rs` adds the
 /// marks): the names say what they do.

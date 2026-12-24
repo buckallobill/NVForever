@@ -332,7 +332,7 @@ pub fn plugin(app: &mut App) {
 }
 
 /// The test aid's (seconds, length, whether the render thread sleeps).
-fn test_stall() -> Option<(f32, f32, bool)> {
+pub(crate) fn test_stall() -> Option<(f32, f32, bool)> {
     parse_stall(&std::env::var("NVF_PLAY_TEST_STALL").ok()?)
 }
 

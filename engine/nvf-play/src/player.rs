@@ -2071,6 +2071,7 @@ fn step(
     (tweaks, mut control, hold, off_chain): StepSettings,
     mut jump_events: jump_event::JumpEvents,
 ) {
+    let _timed = crate::waits::PHYSICS.enter();
     // Owed by the last frame's step off the chain and not settled since (an app without
     // `crate::phys::settle_created`): before anything moves.
     if phys.sinks_owed {

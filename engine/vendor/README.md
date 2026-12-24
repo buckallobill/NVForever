@@ -2258,6 +2258,9 @@ Marks for the stall watch (marked `NVForever (#9254)` or by `crate::nvf_waits`; 
 swapchain's take and present, the frame's submissions, a screenshot's readback) and where the
 main and the render thread are in their frame (`pipelined_rendering.rs`). Relaxed atomics
 only, read by nvforever's `stall_watch.rs` from a thread of its own; nothing else changes.
+Since #3043 each call and each stage also adds up its time (two clock reads a call, one and an
+uncontended lock a stage), and the render thread's stages are marked too (`RENDER_PART`: before,
+in and after `render_system`), for a long frame's parts (nvforever `frame_parts.rs`).
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 

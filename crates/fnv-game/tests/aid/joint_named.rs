@@ -252,7 +252,8 @@ fn serialized_restore_preserves_pools_and_timers_but_cannot_prove_ingestion() {
     let ids = g.ingest(r, FormId(DUAL_BUFF)).effects;
     damage(&mut g, r, 140.);
     g.advance_effects(1.);
-    let snapshot = g.checked_snapshot().unwrap();
+    let mut snapshot = g.checked_snapshot().unwrap();
+    snapshot.aid_ingestions_v1.clear(); // Legacy checkpoint fixture.
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     let saved: fnv_game::game::GameSnapshot = serde_json::from_slice(&bytes).unwrap();
     let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();

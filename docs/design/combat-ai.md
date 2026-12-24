@@ -394,8 +394,8 @@ among the tab's fields, AI Data Tab has none; Template Data, "Use Traits: Use th
 of the ActorBase"; #2138], else `DefaultCombatstyle` (0x3D) [hypothesis]. Used now (nvforever `npc_combat`):
 
 - **Weapon Restrictions** Melee Only: a gun held is not fired; the actor fights with
-  its fists (in the original two Melee Only creatures do shoot their body weapons
-  [observed: §19, #9851]). Ranged Only ("will always use ranged weapons as their primary weapon"
+  its fists, a creature with its own attack. A creature with a body gun and an attack of
+  its own does fire that gun from afar (§19, #9851). Ranged Only ("will always use ranged weapons as their primary weapon"
   [documented: GECK wiki Combat Style]): people take up a ranged weapon by it (§22); a
   creature takes up none of its melee body arms while one of its guns can be used, and
   so steps back from a target too near instead of striking (§19, #2351).
@@ -2200,22 +2200,85 @@ bloatfly and protectron folders also keep stance clips there.
   plasma gun beyond 600, and between the two the one in use.
 - **Its own attack first, once in reach** (#9836): a creature's own attack goes before the
   gun in use once its target is within the distance it strikes from
-  (`body_weapon::Arm::strike`, `npc_combat::creature_spacing`), and a creature with a flame
-  and an attack of its own closes in to that distance as it breathes fire
-  (`npc_combat::flame_close_in`), instead of standing at half the flame's reach
-  [observed: the original's fire gecko used its own attack only on a standing player,
-  combat-rules.md §10.2; hypothesis: that it breathes fire on its way in, and that
-  others with a flame do the same: observer check
-  9836-fire-gecko-attack-by-distance]. Before, it stood outside the 192 units and only
-  breathed fire, and a flame in use was kept wherever it suited. Guns that are no flame
-  keep their distance. A Ranged Only style (`CSFireAntSoldier` 0x0014F436:
-  the fire ant soldier stays at its flame's distance) or SetPreventWeaponSwitch leaves it
-  as it was.
+  (`body_weapon::Arm::strike`, `npc_combat::creature_spacing`). Not for:
+  - a Ranged Only style (`CSFireAntSoldier` 0x0014F436: the fire ant soldier stays at its
+    flame's distance, as the original's does, which flamed from about 430 to 200 units and
+    never changed weapon [observed: observer batch #9874, 2026-12-24]);
+  - a long flame, below: Gojira's;
+  - a creature held to its weapon by SetPreventWeaponSwitch.
+
   A creature that has put its body weapons away (`body_weapons::BodyWeaponsAway`: its own
   attack in use, or every arm's limb crippled) gets no embedded gun from `npc_combat`,
   which gives one to any other creature with nothing drawn and the gun's node in its
   skeleton. Before, the choice of its own attack was made and then undone there each
   frame, so such a creature went on firing.
+- **On the way in** (#9851, #9836; `body_weapon::restrict_melee_first`). For a creature with
+  a body gun and an attack of its own, and either
+  - a **Melee Only** style (the lakelurk's 0x0014F451, the centaur's 0x0003A37D):
+    "melee/hand-to-hand as their primary weapon" [documented: GECK wiki Combat Style], not
+    the only one. Before, a gun taken up at a distance became fists: 0 shots; or
+  - no gun but **flames whose weapon's Max Range is no more than 700 units**, and not a
+    Ranged Only style (`body_weapon::short_flame`: the fire gecko, whose `CSNVFireGecko` 0x00113247 restricts
+    nothing). Before, it breathed fire on its way in.
+
+  The rule:
+  - Within 700 units of a target it can reach it starts no shot, so a short flame gets none
+    off on the way in.
+  - It takes up its own attack at once if it has not fired, else 2.5 s after its last shot,
+    wherever it is by then.
+  - A target no way reaches (§24) is shot at from any distance its gun reaches. Whether it
+    hides from such a target is judged by that gun also while its own attack is still in
+    hand; before, it ran to a hiding place first and never fired.
+  - It closes in all the time and takes no cover, whatever its style's Take Cover Chance
+    [design: the original's centaur kept coming on open ground; cover to be had was not
+    tried].
+  - A target that moves off is shot at again beyond the limit plus 15 % [design; a player
+    backing away from the fire gecko was not flamed].
+
+  What the original did [observed: captures `p52g_melee_only_9851`,
+  `p53c_lurk_centaur_9836` (one trial a distance), `p53a_fire_gecko_9836` (two) and
+  `p53b_gecko_backing_9836` (four runs), 2026-12-24, on open ground]:
+
+  | | Lakelurk, centaur | Fire gecko |
+  |---|---|---|
+  | Player in reach, standing | Begun at 750 units or nearer: no shot; at 850: one and none; at 950 or further: 1 to 6. The nearest shots began at 738 to 788, one at 573 | No flame, from 300 to 2,000 |
+  | Change to the own attack | 2.2 to 2.7 s after the last shot, 363 to 689 units off: no fixed distance | Within 1 s from 300 and 600, on arrival (203 to 211) from 1,000 and 2,000 |
+  | Own attack | | From about 200 to 245; at a player backing away begun from up to 490 |
+  | Player on a roof | Own attack first, the ranged one again after about 5 s, then firing on | The same, the first flame at 11.6 s from 627 units; from 438 nothing for 22 s, not copied |
+
+  And others, one or two runs each [observed: capture `p53k_roboscorpions_9851`,
+  2026-12-24]:
+
+  | From 1,000 or 2,000 units | On the way in | Change to the own attack |
+  |---|---|---|
+  | Suicide roboscorpion | fires at about 1,470, 1,220, 950 and 690; from 1,000 once, begun at 713 and 739; no stop | at 139 to 215 |
+  | Melee roboscorpion | fires only when its loot list gave it cells (below); in these four runs never | none: it has another weapon in hand from the start |
+  | Evolved centaur | one shot, begun at 822 | 2.7 s after it, at 440 |
+  | Lakelurk king | two, begun at 932 and 719 | 2.2 s after the last, at 543 |
+  | Gojira | no flame before 319; stops at 317 | never: flames on for 26 s |
+
+  - **The limit** is a round number among the nearest shots seen (690 to 740 units); one of
+    a lakelurk's began at 573, nearer than it allows. That one limit serves all is a
+    [hypothesis]: they have nearly the same one with different Min and Max Ranges, and the
+    lakelurk's lies above its weapon's Max Range. No documented field or setting fits: the
+    only one near by name, `fCombatDistanceMin`, is unused and much shorter [documented:
+    GECK wiki Unused Game Settings; Complete List of GameSettings].
+  - **Gojira** carries a flame whose Max Range is far longer than the gecko's and whose
+    projectile reaches no further than the gecko's. It keeps to its flame, near its target
+    too, and stands off by its flame's reach (§16: the shorter of the two, by half). That
+    the weapon's Max Range makes the difference is a [hypothesis]; their weapon lists (CREA
+    LNAM) differ too.
+- **A Melee Only creature's gun without rounds is none** (#9851,
+  `fnv_combat::data::CombatForms::has_rounds`): with an attack of its own, it does not use a
+  body gun while it carries no ammunition the gun accepts (WEAP NAM0), looked at through the
+  fight. So do the original's two roboscorpions [observed: capture `p53n_stinger_ammo_9851`,
+  2026-12-24, two fights each, begun at 1,500 units]: the melee one without cells fired no
+  shot, with cells (50 given, or some from its loot list) it fired twice a fight, at about
+  1,100 and 900, running on, and changed to its own attack at 490 to 505; the suicide one
+  with its cells taken fired none. The cells were not used up, nor are they here. That it
+  holds for every Melee Only creature is a [hypothesis]. Other styles are left out:
+  Securitrons and holograms (Ranged Only) can never carry rounds for their guns, and do
+  fire them.
 - **A gun suits no target within its own blast** [design, #1621]: a gun whose projectile
   explodes counts its explosion radius as one more Min Range (a fresh choice wants the
   target 15 % beyond it, the arm in use keeps to the radius itself), unless the
@@ -2258,7 +2321,8 @@ bloatfly and protectron folders also keep stance clips there.
   sentry bot's missile launcher fired every 0.63 s; now every 0.967 s (`2hlattackleft.kf`
   `a:R`), still without reloads (its folder has no reload clip).
 
-**What the original does under Melee Only** [observed: capture job
+**What the original does under Melee Only** (the first runs; the rule built on these and
+the later ones: "On the way in", above) [observed: capture job
 `p52g_melee_only_9851`, 2026-12-24, save nvfairport, one creature at a time on open
 ground, the player standing in god mode, one run each; #9851]: `NVCrLakelurk` and
 `VCrTier2CentaurMed`, whose combat styles (0x0014F451, 0x0003A37D) are Melee Only, **do use

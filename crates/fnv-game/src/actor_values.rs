@@ -421,13 +421,17 @@ impl<'a> Game<'a> {
     }
 
     /// Whether `r` is a creature flagged "Immobile", "prevents movement" [documented: GECK
-    /// wiki Animation Tab], from the definition supplying its base data, a leveled list's
-    /// pick included, as [`Game::is_fixture`] reads it [hypothesis: the flag goes with
-    /// "Use Base Data"; `can_knock_down` reads the actor's own record and GetIsImmobile
-    /// the spawned base, and those are left as they are] (#7069).
+    /// wiki Animation Tab]: its own record's flag, never an actor template's; a leveled
+    /// list, placed or supplying its base data, stands for its pick (#7069), as for Is
+    /// Ghost and Invulnerable (`Game::own_flags_source`). Yes Man's screen is flagged
+    /// Immobile itself and takes its base data from the walking Securitron [observed:
+    /// FalloutNV.esm, YesManMainframe 0x0016A21D and VMQTopsYesMan 0x001164F9];
+    /// [hypothesis: that the own flag counts, which a template that overruled it would
+    /// leave without effect; the owner's rule is that the screen never turns, #2150]
+    /// (#9900, actor-flags.md §11).
     pub fn is_immobile(&self, r: FormId) -> bool {
         r != FormId::PLAYER_REF
-            && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
+            && base_of(self, r).and_then(|b| self.own_flags_source(b, r)).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
     }
 
     /// `r`'s Energy level (AIDT Energy, 0 to 100) as its AI reads it now: the value
