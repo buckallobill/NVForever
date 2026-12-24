@@ -4274,7 +4274,7 @@ const LOOSE_FELT: f32 = 20.0;
 const LOOSE_BOUNCE: f32 = 0.3;
 const LOOSE_LIFT: f32 = 0.25;
 const LOOSE_MOST_SPEED: f32 = 2600.0;
-const LOOSE_HITS: usize = 8;
+const LOOSE_HITS: usize = 32;
 
 /// A bike closing at `closing` u/s on a loose thing of `mass`: the speed the bike loses
 /// (momentum) and the speed the thing gets.
@@ -4946,8 +4946,11 @@ fn constrain_with_pillion(
     };
     let (mut lost, mut heaviest) = (0.0, None::<(f32, fnv_phys::SweepHit)>);
     for (form_id, mass, hit) in loose {
+        // No mass, or none that makes sense: light.
+        let mass = if mass.is_finite() { mass.max(0.0) } else { 0.0 };
         let theirs = phys.world.ref_velocity(form_id).map_or(Vec3::ZERO, Vec3::from_array);
-        let (loss, gain) = loose_hit(closing - theirs.dot(heading), mass);
+        // Each is met at the speed the ones before it left, so several never add up to a wall.
+        let (loss, gain) = loose_hit(closing - lost - theirs.dot(heading), mass);
         let push = (heading + Vec3::Z * LOOSE_LIFT).normalize_or_zero() * (gain * mass);
         phys.world.push_ref(form_id, hit.point, push.to_array(), LOOSE_MOST_SPEED);
         lost += loss;
@@ -9519,37 +9522,43 @@ mod tests {
         assert!(v.x < 0.0 && v.y > 560.0 && v.length() < MAX_SPEED);
     }
 
-    /// A bike at `speed` u/s running into a loose box of `mass` at `fps`: the speed it ends at,
-    /// the speed the box got, and whether it was felt and whether it hit as a wall.
-    fn into_loose(mass: f32, speed: f32, fps: f32) -> (f32, f32, bool, bool) {
+    /// A bike at `speed` u/s running at `fps` into loose boxes of `masses`, one behind the other,
+    /// with a wall behind them when `wall`: the speed it ends at, the speed the first box got,
+    /// and whether something was felt and whether it hit as a wall.
+    fn into_loose(masses: &[f32], wall: bool, speed: f32, fps: f32) -> (f32, f32, bool, bool) {
         use fnv_collide::{CollisionObject, Iso, Motion, Shape};
         let mut phys = PhysState::default();
-        let thing = CollisionObject {
-            node: None,
-            node_block: 0,
-            node_transform: Iso::IDENTITY,
-            body_transform: Iso::IDENTITY,
-            motion: Motion::Dynamic,
-            layer: fnv_phys::layers::CLUTTER,
-            mass,
-            friction: 0.5,
-            restitution: 0.0,
-            shape: Shape::Box { half_extents: [8.0, 8.0, 8.0] }.into(),
-            shell: 0.0,
-            material: None,
-            wind: false,
-        };
-        let pose = fnv_phys::RefPose {
-            form_id: 902,
-            position: [200.0, 0.0, 50.0],
-            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            scale: 1.0,
-        };
-        assert_eq!(phys.world.add_ref(&pose, &[thing]).colliders, 1);
+        for (i, &mass) in masses.iter().enumerate() {
+            let thing = CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::CLUTTER,
+                mass,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Box { half_extents: [8.0, 8.0, 8.0] }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            };
+            let pose = fnv_phys::RefPose {
+                form_id: 902 + i as u32,
+                position: [200.0 + 30.0 * i as f32, 0.0, 50.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            };
+            assert_eq!(phys.world.add_ref(&pose, &[thing]).colliders, 1);
+        }
+        if wall {
+            assert!(phys.world.add_static_box(500, [600.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        }
         let (mut pos, mut yaw, mut now) = (Vec3::ZERO, 0.0_f32, speed);
         let (mut felt, mut walled) = (false, false);
-        for _ in 0..(2.0 * fps) as u32 {
-            if pos.x > 400.0 {
+        for _ in 0..(3.0 * fps) as u32 {
+            if pos.x > 600.0 || walled {
                 break;
             }
             let from = (pos, yaw);
@@ -9566,17 +9575,31 @@ mod tests {
 
     #[test]
     fn a_loose_thing_costs_the_bike_its_momentum_and_no_more() {
+        let kept = |speed: f32, masses: &[f32]| masses.iter().fold(speed, |v, m| v * (1.0 - m / (BIKE_MASS + m)));
         // 30 and 100 km/h, at 144, 60 and 30 steps a second.
         for speed in [583.0_f32, 1944.0] {
             for fps in [144.0_f32, 60.0, 30.0] {
-                for mass in [1.0_f32, 10.0, 60.0, 300.0] {
-                    let (ends, theirs, felt, walled) = into_loose(mass, speed, fps);
+                for mass in [1.0_f32, 2.5, 10.0, 60.0, 300.0] {
+                    let (ends, theirs, felt, walled) = into_loose(&[mass], false, speed, fps);
                     let what = format!("{mass} at {speed} u/s, {fps} fps: bike {ends}, thing {theirs}");
                     assert!(!walled, "{what}");
-                    assert!((ends - speed * (1.0 - mass / (BIKE_MASS + mass))).abs() < 1.0, "{what}");
+                    assert!((ends - kept(speed, &[mass])).abs() < 1.0, "{what}");
                     assert!(theirs > ends, "it gets out of the way: {what}");
                     assert_eq!(felt, mass >= LOOSE_FELT, "{what}");
                 }
+                // A tumbleweed costs less than 1 km/h (19 u/s).
+                assert!(speed - into_loose(&[2.5], false, speed, fps).0 < 19.0);
+                // Eight tumbleweeds, or eight cans, are no wall.
+                for mass in [2.5_f32, 10.0] {
+                    let (ends, _, _, walled) = into_loose(&[mass; 8], false, speed, fps);
+                    assert!(!walled && (ends - kept(speed, &[mass; 8])).abs() < 2.0, "eight of {mass}: {ends}");
+                }
+                // No mass: light.
+                let (ends, _, felt, walled) = into_loose(&[0.0], false, speed, fps);
+                assert!(!walled && !felt && ends > 0.99 * speed, "no mass: {ends}");
+                // A wall behind a tumbleweed is still a wall.
+                let (ends, _, _, walled) = into_loose(&[2.5], true, speed, fps);
+                assert!(walled && ends < 0.5 * speed, "wall: {ends}");
             }
         }
         // Only the heavy one takes enough speed to throw, and only when fast.

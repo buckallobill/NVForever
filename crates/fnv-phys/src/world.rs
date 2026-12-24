@@ -1022,6 +1022,11 @@ impl PhysWorld {
             }
             if o.motion == Motion::Dynamic {
                 self.set_mass(body, o.material.mass);
+                // No volume and no mass would make it stand like a wall against whatever meets it.
+                if self.w.bodies[body].mass() <= 0.0 {
+                    self.w.bodies[body].set_additional_mass(1.0, false);
+                    self.w.bodies[body].recompute_mass_properties_from_colliders(&self.w.colliders);
+                }
                 self.heavy_unpushed(body);
             }
             if o.motion == Motion::Dynamic && !blown {
