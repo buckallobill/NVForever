@@ -6509,7 +6509,7 @@ fn drive_body(
     if death.down() || knock.ragdolled() {
         // Dead or knocked down: the clips stop and the ragdoll has the body
         // (`death_cam.rs`, `player_knockdown.rs`). The whole body is drawn, but for its
-        // head while the view is inside it (a knockdown's view is outside).
+        // head while the view is inside it (a knockdown's view is outside, unless a mod has put it in the head).
         if let Some((pose, root)) = knock.take_crash_pose() {
             let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
             let scale = body.scale * script_scale;
@@ -6525,7 +6525,7 @@ fn drive_body(
         state.weapon_aim = None;
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled(), arms: true, weapon: true }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled() && !(headless && knock.lends_view()), arms: true, weapon: true }, false, hidden);
         forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
         state.motion.settle = SETTLE;
         return;
