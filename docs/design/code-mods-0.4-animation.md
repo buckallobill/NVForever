@@ -811,8 +811,9 @@ sees the host's NPC leave its furniture and stand where it went down, then where
   `NVF_PLAY_TEST_MOTION_CAPTURE=<seconds>` starts one at the first motion call. While it
   runs, every `on-motion-prepare` and `on-pose-finalize` call of every mod is kept with
   its input, the answers the engine gave the mod's host calls during it (ray and sweep
-  batches, rig layout and body states) and a digest of its checked result (keys and rig
-  commands included). Skeletons are sent again when it starts, so the capture holds them.
+  batches, rig layout and body states, whether each rig command was taken) and a digest of
+  its checked result (keys and rig commands included). Skeletons are sent again when it
+  starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
   `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 2).
   [design]

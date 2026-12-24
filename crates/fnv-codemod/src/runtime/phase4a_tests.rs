@@ -577,6 +577,8 @@ fn a_rig_command_the_engine_cannot_take_is_an_error_to_the_mod() {
 
 #[test]
 fn a_capture_replays_on_a_fresh_instance_without_a_game() {
+    use crate::motion_capture::Answer;
+    use crate::phase4a::RigRefusal;
     let tmp = tempfile::tempdir().unwrap();
     let pkg = write_m1_package(tmp.path(), "m1-replay", "0.4", ALL_PERMS);
     // The file the fixture reads at init, as the test host gives it.
@@ -611,7 +613,12 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     let capture = host.finish_motion_capture().unwrap();
     assert!(!host.motion_capturing());
     assert_eq!(capture.calls.len(), 3);
-    assert!(capture.calls[0].answers.is_empty(), "the fixture asks the host nothing while preparing");
+    // Whether each rig command is taken is the engine's answer, given while the mod can
+    // still act on it: on the tape for the fixture's four (the last, no rotation, is
+    // refused by the host after that). It asks nothing else, and nothing in finalize.
+    let asked = capture.calls.iter().map(|c| c.answers.clone()).collect::<Vec<_>>();
+    let taken = vec![Answer::RigRefusal(None); 4];
+    assert_eq!(asked, [taken.clone(), taken, Vec::new()]);
     let capture = crate::motion_capture::Capture::from_bytes(&capture.to_bytes().unwrap()).unwrap();
 
     let replay = |capture: &crate::motion_capture::Capture| {
@@ -638,6 +645,14 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     let report = replay(&changed);
     assert_eq!(report.differed, vec![0], "{report:?}");
     assert!(!report.reproduced());
+
+    // A taped refusal reaches the mod in a replay: it stops at its first command, so
+    // that call's result has none. The replay's own host refuses nothing.
+    let mut refused = capture.clone();
+    refused.calls[0].answers = vec![Answer::RigRefusal(Some(RigRefusal::Dead))];
+    let report = replay(&refused);
+    assert_eq!(report.differed, vec![0], "{report:?}");
+    assert_eq!((report.missed_answers, report.unused_answers), (0, 0), "{report:?}");
 }
 
 #[test]
