@@ -3161,7 +3161,7 @@ mod tests {
 
     fn define_weapon(bridge: &Phase2cBridge, owner: &OwnerScope, key: &str, model: Option<&str>) -> u32 {
         use fnv_codemod::phase2c::WeaponDef;
-        let form_id = bridge.allocate_runtime_form(&owner.mod_id.to_string(), key, RuntimeFormKind::Weapon).unwrap();
+        let form_id = bridge.allocate_runtime_form(owner.mod_id.as_ref(), key, RuntimeFormKind::Weapon).unwrap();
         bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
             owner: owner.clone(),
             token: HandleToken::new(u64::from(form_id)).unwrap(),
