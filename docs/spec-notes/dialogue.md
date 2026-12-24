@@ -1236,7 +1236,8 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   [design: owner's playtest, #2156: NPCs "way too talkative", everyone in the Legion's
   Fort saying the same line, idle lines through walls, "the proximity cut down 33%"]:
   after one, nobody in the loaded area says another for 20 s and the same actor none
-  for 60 s; an actor the player comes up to during the area's wait has missed its hello;
+  for 60 s; an actor the player comes up to during the area's wait has missed its hello,
+  and so has one in a combat state with the player that close, whoever it fights;
   and a line said within the last 180 s is not said again by anyone
   (`Game::say_hello_fresh`): a Random pool picks among its other lines, and an actor
   whose plain line, or whose whole pool, was said of late says nothing rather than a
