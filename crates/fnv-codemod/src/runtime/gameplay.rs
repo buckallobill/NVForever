@@ -886,6 +886,27 @@ fn param_kind(kind: script::ParamType) -> ParamKind {
     }
 }
 
+/// `SetInteractionDisabled` on a reference with 1 or 0, for the calling mod's instance.
+fn set_interaction_disabled(
+    game: &mut Game<'_>,
+    instance_id: u64,
+    on: Option<u32>,
+    args: &[types::Value],
+) -> GuestResult<types::Value> {
+    let invalid = |message: &str| error(ErrorCode::InvalidArg, message);
+    let target = on
+        .filter(|&id| id != 0)
+        .ok_or_else(|| invalid("SetInteractionDisabled needs a reference"))?;
+    let off = match args {
+        [types::Value::Int(n)] => *n != 0,
+        [types::Value::Number(n)] if n.is_finite() => *n != 0.0,
+        _ => return Err(invalid("SetInteractionDisabled takes 1 or 0")),
+    };
+    game.code_mod_set_interaction_disabled(instance_id, FormId(target), off)
+        .map_err(|message| error(ErrorCode::InvalidArg, message))?;
+    Ok(types::Value::Number(0.0))
+}
+
 impl script::Host for Data {
     async fn register(
         &mut self,
@@ -945,11 +966,16 @@ impl script::Host for Data {
             return Ok(Err(e));
         }
         let ctx = context(format!("codemod[{}]", self.id), on);
+        let instance_id = self.instance_id;
         Ok(self
             .bridge
             .request(move |host, game| {
                 let game = game
                     .ok_or_else(|| error(ErrorCode::NotLoaded, "no game attached to this call"))?;
+                // Held for this instance, so that it ends with it.
+                if name.eq_ignore_ascii_case("SetInteractionDisabled") {
+                    return set_interaction_disabled(game, instance_id, on, &args);
+                }
                 let args = args.into_iter().map(bridge::from_wit).collect();
                 let kind = match host.registry.by_name(&game.data.table, &name) {
                     Some(Kind::CodeMod { sig, .. }) => host

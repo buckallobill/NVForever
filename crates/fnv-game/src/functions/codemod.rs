@@ -237,6 +237,14 @@ impl Game<'_> {
             self.stop_idle(actor);
             return Some(Ok(XVal::from_value(Value::ZERO)));
         }
+        // Whether the player's interaction with the reference is turned off, by a script or
+        // a mod. The setter needs the calling mod's instance and is answered in the host.
+        if name == "getinteractiondisabled" {
+            let Some(target) = subject else {
+                return Some(Err("GetInteractionDisabled needs a reference".to_string()));
+            };
+            return Some(Ok(XVal::Num(f64::from(u8::from(self.gaps.interaction_off(target))))));
+        }
         crate::nvse_actor_queries::call(self, &name, subject, args)
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))

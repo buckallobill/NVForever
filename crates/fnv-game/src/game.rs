@@ -8168,8 +8168,32 @@ impl<'a> Game<'a> {
         Some(id)
     }
 
-    /// Discard an instance's pending boxes and replies without choosing a button.
+    /// SetInteractionDisabled for a code mod's instance: the player on this machine gets no
+    /// prompt on `target` and cannot activate it by hand. Each instance holds its own, so
+    /// turning it back on leaves a script's or another mod's in place. The game state is new
+    /// after a load and no save holds this; [`Game::code_mod_purge_boxes`] ends it with the
+    /// instance.
+    pub fn code_mod_set_interaction_disabled(&mut self, instance_id: u64, target: FormId, off: bool) -> Result<(), String> {
+        let held = &mut self.gaps.mod_interaction_disabled;
+        if off {
+            let mine = held.entry(instance_id).or_default();
+            if mine.len() >= crate::nvse_gaps::MAX_MOD_INTERACTION_DISABLED && !mine.contains(&target) {
+                return Err("SetInteractionDisabled: too many references held by this mod".to_string());
+            }
+            mine.insert(target);
+        } else if let Some(mine) = held.get_mut(&instance_id) {
+            mine.remove(&target);
+            if mine.is_empty() {
+                held.remove(&instance_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Discard an instance's pending boxes and replies without choosing a button, and turn
+    /// back on what it had the player's interaction turned off for.
     pub fn code_mod_purge_boxes(&mut self, instance_id: u64) {
+        self.gaps.mod_interaction_disabled.remove(&instance_id);
         let Some(state) = &mut self.code_mod_events else {
             return;
         };
