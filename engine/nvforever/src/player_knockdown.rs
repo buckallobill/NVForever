@@ -1183,11 +1183,15 @@ type CrashCars<'w, 's> = (
     Query<'w, 's, (&'static GlobalTransform, &'static bevy::camera::primitives::Aabb)>,
 );
 
+/// Who has the view: the player, the easing between views, and the code mods' camera layers.
+type ViewOwners<'w> =
+    (Option<Res<'w, Player>>, Option<ResMut<'w, nvf_play::view_ease::ViewEase>>, Option<Res<'w, nvf_play::codemod_p2b::CameraLayerState>>);
+
 /// While the body lies, hold the camera where it was when the player fell, and while the
 /// player gets up leave it to the third-person camera; a co-op revive is followed
 /// throughout (see the module notes).
 pub(crate) fn follow(real: Res<Time<Real>>, mut kd: ResMut<PlayerKnockdown>, mut phys: ResMut<PhysState>, globals: Query<&GlobalTransform>, mut cams: Query<&mut Transform, With<PlayerCamera>>,
-    (cars, children, meshes): CrashCars, (player, mut ease, layers): (Option<Res<Player>>, Option<ResMut<nvf_play::view_ease::ViewEase>>, Option<Res<nvf_play::codemod_p2b::CameraLayerState>>),
+    (cars, children, meshes): CrashCars, (player, mut ease, layers): ViewOwners,
 ) {
     if kd.lends_view {
         let placed = layers.is_some_and(|l| l.places_camera());

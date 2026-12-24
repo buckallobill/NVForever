@@ -1047,6 +1047,9 @@ type LivingActorRigQuery<'w, 's> = Query<
     (With<LiveSkeleton>, Without<DrawOnly>, Without<Corpse>),
 >;
 
+/// Everyone with a skeleton of their own, those who lie as a ragdoll too.
+type ActorRigQuery<'w, 's> = Query<'w, 's, (Entity, &'static ActorRig), (With<LiveSkeleton>, Without<DrawOnly>)>;
+
 fn resolve_actor_entity(
     actor_ref: u32,
     p2c: Option<&Phase2cBridge>,
@@ -2009,7 +2012,7 @@ fn apply_anim_ik_actor_overrides(
 fn sample_actor_bones(
     bridge: Option<Res<Phase3eBridge>>,
     p2c: Option<Res<Phase2cBridge>>,
-    rigs: Query<(Entity, &ActorRig), (With<LiveSkeleton>, Without<DrawOnly>)>,
+    rigs: ActorRigQuery,
     player: Option<Res<PlayerBody>>,
     live: Query<&LiveSkeleton>,
     globals: Query<&GlobalTransform>,
