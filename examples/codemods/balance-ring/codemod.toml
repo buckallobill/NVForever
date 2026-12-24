@@ -1,0 +1,10 @@
+id = "balance-ring"
+name = "Balance Ring"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever Examples"]
+license = "MIT OR Apache-2.0"
+description = "Press K and keep the circle inside the ring until the bar is full."
+permissions = ["events", "input.bind", "ui", "ui.menus"]

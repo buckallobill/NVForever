@@ -29,14 +29,14 @@
 //! Poses in and out are those of the bodies' **bones** (nodes), game units.
 
 use crate::convert::{self, arr3, vec3, ConvertError};
-use crate::world::{body_state, BodyState, Owner, PhysWorld};
+use crate::world::{body_state, BodyState, Owner, PhysWorld, SweepHit};
 use crate::layers;
 use fnv_collide::ragdoll::{cross, dot, unit, JointKind, Ragdoll, RagdollJoint};
 use fnv_collide::Iso;
 use rapier3d::math::{Matrix, Pose, Rotation};
 use rapier3d::parry::query;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub mod calm;
@@ -46,6 +46,10 @@ pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
 pub const MAX_FRICTION: f32 = 1.0;
+
+/// The bend of a knee (radians) from which [`PhysWorld::open_knees`] pushes it open, and from which in full [design].
+const KNEE_OPEN_FROM: f32 = 1.2;
+const KNEE_OPEN_FULL: f32 = 1.5;
 
 /// How fast a joint's relative turning dies out, per second, on a joint that has no
 /// stored friction ([`joint_friction`] is 0: an object's joints, a constraint without
@@ -235,6 +239,8 @@ pub(crate) struct RagdollBodies {
     through: Vec<(u16, u32)>,
     /// The joints it last found parted (by stored index).
     parted: Vec<usize>,
+    /// Thrown from a ride ([`PhysWorld::brace_limbs`]); kept when done, so it happens once.
+    brace: Option<Brace>,
 }
 
 /// A joint whose two pivots are farther apart than this, game units, is held open by what
@@ -265,12 +271,128 @@ fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
     steps
 }
 
+/// A thrown rider's muscles while in the air [design]: how long since the throw, how long nothing has touched them,
+/// whether they got clear, and when they came down.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Brace {
+    age: f32,
+    free: f32,
+    flew: bool,
+    landed: Option<f32>,
+    done: bool,
+}
+
+/// Nothing touching for this long: they are flying, and the next touch is the landing. Never that in [`BRACE_GIVE_UP`]:
+/// they did not fly.
+const BRACE_FLIGHT: f32 = 0.2;
+const BRACE_GIVE_UP: f32 = 0.6;
+/// The muscles come in and go out over these, seconds.
+const BRACE_IN: f32 = 0.1;
+const BRACE_OUT: f32 = 0.25;
+/// How fast a limb follows its pose, rad/s of a critically damped pull.
+const BRACE_RATE: f32 = 10.0;
+/// The fastest turning of the whole body the muscles hold against, rad/s.
+const BRACE_SPIN_MAX: f32 = 10.0;
+/// How short of a joint's stops the muscles stay, rad.
+const BRACE_STOP_SHORT: f32 = 0.12;
+
+/// The slowest push that tumbles a body, game units a second, and the fastest it then turns over, rad/s [design].
+const TUMBLE_FROM: f32 = 200.0;
+const TUMBLE_SPIN: f32 = 2.5;
+
+/// The pose a thrown rider pulls toward, by the limb's bone: the knee's or elbow's bend, or how far the thigh or upper
+/// arm swings forward of hanging and how far out to its side, radians. Left and right differ.
+const BRACE_POSE: [(&str, f32, f32); 8] = [
+    ("L Calf", 1.15, 0.0),
+    ("R Calf", 0.85, 0.0),
+    ("L Forearm", 1.0, 0.0),
+    ("R Forearm", 1.5, 0.0),
+    ("L Thigh", 0.8, 0.2),
+    ("R Thigh", 0.4, 0.15),
+    ("L UpperArm", 1.15, 0.5),
+    ("R UpperArm", 0.9, 0.7),
+];
+
+/// A hinge's bend from straight and the way its body `a` turns to bend it further. Straight is the bind pose's angle,
+/// not zero (a man's knee: 1.22 in -0.87..1.52, ragdoll.md §3), and it bends to the side with the more room.
+fn hinge_bend(j: &RagdollJoint, bind: (&Iso, &Iso), a: Rotation, b: Rotation) -> Option<(f32, Vector)> {
+    let JointKind::Hinge { axis_b, perp_a, perp_b, limits: Some([lo, hi]), .. } = j.kind else { return None };
+    let straight = j.angles(bind.0, bind.1).twist;
+    let (a1, axis, b1) = (a * vec3(perp_a), b * vec3(axis_b), b * vec3(perp_b));
+    let side = if straight - lo > hi - straight { -1.0 } else { 1.0 };
+    let bend = (a1.dot(axis.cross(b1)).atan2(a1.dot(b1)) - straight) * side;
+    Some((bend, axis.normalize_or_zero() * side))
+}
+
+/// `way`, where a limb is asked to point, brought within its joint's stops: its lean toward `side`
+/// within `lean`, and no further than `cone` from `axis` (unit vectors, `side` square to `axis`), never
+/// past square to it.
+fn within_stops(way: Vector, axis: Vector, side: Vector, lean: [f32; 2], cone: f32) -> Vector {
+    // The cone first: coming back to it turns a limb asked up and over further toward `side`, past
+    // `lean`. Held to `lean` after it, a limb on the axis's side of square only comes nearer the axis.
+    let cone = (cone - BRACE_STOP_SHORT).clamp(0.0, std::f32::consts::FRAC_PI_2);
+    let way = if way.dot(axis).clamp(-1.0, 1.0).acos() <= cone {
+        way
+    } else {
+        axis * cone.cos() + (way - axis * way.dot(axis)).normalize_or_zero() * cone.sin()
+    };
+    let short = BRACE_STOP_SHORT.min((lean[1] - lean[0]) / 4.0).max(0.0);
+    let (low, high) = (lean[0] + short, lean[1] - short);
+    // A broken file's limits the wrong way round must not stop the game.
+    let held = way.dot(side).clamp(-1.0, 1.0).asin().clamp(low.min(high), high.max(low));
+    let flat = (way - side * way.dot(side)).try_normalize().unwrap_or(axis);
+    flat * held.cos() + side * held.sin()
+}
+
+/// A car's cabin over its physics body, which a thrown ragdoll goes over: a box turned by `yaw` about game z, in game
+/// units. The car's own body ends under its roof, and a rider thrown at it went into the cabin.
+#[derive(Clone, Copy, Debug)]
+pub struct RoofBox {
+    pub center: [f32; 3],
+    pub yaw: f32,
+    /// Half sizes along the turned x and y, and up.
+    pub half: [f32; 3],
+}
+
+/// How far a ragdoll's body reaches from its middle.
+const ROOF_BODY: f32 = 8.0;
+/// The fastest a ragdoll is lifted onto a roof, and how fast it flies to count as thrown, in game units a second.
+const ROOF_LIFT_SPEED: f32 = 700.0;
+const ROOF_THROWN_SPEED: f32 = 300.0;
+
+impl RoofBox {
+    /// `p` along the box's own x and y, from its middle.
+    fn across(&self, p: [f32; 3]) -> [f32; 2] {
+        let (sin, cos) = self.yaw.sin_cos();
+        let (dx, dy) = (p[0] - self.center[0], p[1] - self.center[1]);
+        [dx * cos + dy * sin, dy * cos - dx * sin]
+    }
+
+    fn over(&self, p: [f32; 3], reach: f32) -> bool {
+        let [x, y] = self.across(p);
+        x.abs() < self.half[0] + reach && y.abs() < self.half[1] + reach
+    }
+
+    /// How far a body at `p` must rise to clear this cabin; nothing outside it.
+    fn lift(&self, p: [f32; 3]) -> f32 {
+        let up = p[2] - self.center[2];
+        let inside = self.over(p, ROOF_BODY) && up.abs() < self.half[2] + ROOF_BODY;
+        if inside {
+            self.half[2] + ROOF_BODY - up
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Contact filtering for ragdoll colliders (see the module notes).
 pub(crate) struct RagdollHooks<'a> {
     pub ragdolls: &'a BTreeMap<u32, RagdollBodies>,
     pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
+    /// References a vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
+    pub through: &'a HashMap<RigidBodyHandle, BTreeSet<u32>>,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
@@ -295,7 +417,12 @@ impl PhysicsHooks for RagdollHooks<'_> {
             }
             (Some(a), None) => self.meets(a, owner(c.collider2)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
             (None, Some(b)) => self.meets(b, owner(c.collider1)).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES),
-            (None, None) => Some(SolverFlags::COMPUTE_RIGID_IMPULSES),
+            (None, None) => {
+                let through = |body: Option<RigidBodyHandle>, other: Option<Owner>| matches!(other,
+                    Some(Owner::Ref { form_id, .. }) if body.and_then(|b| self.through.get(&b)).is_some_and(|s| s.contains(&form_id)));
+                let missed = through(c.rigid_body1, o2) || through(c.rigid_body2, o1);
+                (!missed).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES)
+            }
         }
     }
 }
@@ -305,16 +432,48 @@ impl RagdollHooks<'_> {
     /// not with characters or actor hit volumes, nor with a reference set to pass through
     /// it, nor with one that holds the body off its joint.
     fn meets(&self, (rag, i): (u32, u16), other: Option<Owner>) -> bool {
-        match other {
-            Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
-            Some(Owner::Ref { form_id, .. }) => self.passes.get(&form_id) != Some(&rag) && !self.ragdolls.get(&rag).is_some_and(|r| r.through.contains(&(i, form_id))),
-            _ => true,
-        }
+        let held = matches!(other, Some(Owner::Ref { form_id, .. })
+            if self.ragdolls.get(&rag).is_some_and(|r| r.through.contains(&(i, form_id))));
+        !held && meets(self.passes, rag, other)
+    }
+}
+
+/// Whether actor `rag`'s ragdoll as a whole has contacts with a collider of `other`.
+fn meets(passes: &HashMap<u32, u32>, rag: u32, other: Option<Owner>) -> bool {
+    match other {
+        Some(Owner::Character { .. } | Owner::Actor { .. }) => false,
+        Some(Owner::Ref { form_id, .. }) => passes.get(&form_id) != Some(&rag),
+        _ => true,
     }
 }
 
 /// A bone or body pose whose rotation may have drifted from orthonormal (it comes from
 /// an animated skeleton): the nearest rotation is used.
+/// An actor's joints as its own skeleton holds them [design]: where the pose it is built in puts a child's anchor apart
+/// from its parent's (a man's elbows: 2.4 units along the upper arm), the parent's anchor moves to the child's, so that
+/// no bone is drawn longer or shorter than the skeleton's. Far apart is a pose gone wrong and is left to the joint.
+fn fit_anchors(data: &Arc<Ragdoll>, nodes: &[Option<Iso>], cut: &[usize], f: f32, k: f32) -> Arc<Ragdoll> {
+    let pose = |i: usize| {
+        let mut local = data.bodies.get(i)?.object.body_transform;
+        local.translation = local.translation.map(|v| v * f);
+        loose_pose(&nodes.get(i).copied().flatten()?.compose(&local), k)
+    };
+    let mut fitted: Option<Ragdoll> = None;
+    for (ji, j) in data.joints.iter().enumerate() {
+        let Some((a, b)) = pose(j.a).zip(pose(j.b)) else { continue };
+        let child = a.rotation * (vec3(j.pivot_a) * (f * k)) + a.translation;
+        let apart = (child - (b.rotation * (vec3(j.pivot_b) * (f * k)) + b.translation)).length() / k;
+        if cut.contains(&ji) || !(apart > 0.25 && apart < 8.0) {
+            continue;
+        }
+        let seat = b.rotation.inverse() * (child - b.translation) / (f * k);
+        if let Some(joint) = fitted.get_or_insert_with(|| (**data).clone()).joints.get_mut(ji) {
+            joint.pivot_b = [seat.x, seat.y, seat.z];
+        }
+    }
+    fitted.map_or_else(|| data.clone(), Arc::new)
+}
+
 fn loose_pose(iso: &Iso, k: f32) -> Option<Pose> {
     let m = Matrix::from_cols_array(&iso.rotation).transpose();
     let q = Rotation::from_mat3(&m).normalize();
@@ -347,6 +506,100 @@ fn limit(j: &mut GenericJoint, axis: JointAxis, mask: JointAxesMask, lo: f32, hi
         j.set_limits(axis, [lo, hi]);
     }
 }
+
+/// Exact signed surface gap in metres between two convex shapes at world poses
+/// `pos1`, `pos2` (negative = overlapping, positive = separation gap).
+fn signed_gap_m(
+    pos1: &Pose,
+    s1: &dyn rapier3d::parry::shape::Shape,
+    pos2: &Pose,
+    s2: &dyn rapier3d::parry::shape::Shape,
+) -> Option<f32> {
+    if let Ok(Some(ct)) = query::contact(pos1, s1, pos2, s2, 0.0) {
+        if ct.dist.is_finite() {
+            return Some(ct.dist);
+        }
+    }
+    query::distance(pos1, s1, pos2, s2)
+        .ok()
+        .map(|d| d.distance)
+        .filter(|d| d.is_finite())
+}
+
+/// Minimum distance `t >= 0` (metres) along unit `dir` to move `(pose_m, shape_m)`
+/// clear of `(pose_s, shape_s)` with at least `margin_m` surface clearance. Returns
+/// `0.0` when already separated by at least `margin_m`.
+fn exit_distance_along_dir_m(
+    pose_s: &Pose,
+    shape_s: &dyn rapier3d::parry::shape::Shape,
+    pose_m: &Pose,
+    shape_m: &dyn rapier3d::parry::shape::Shape,
+    dir: Vector,
+    margin_m: f32,
+) -> f32 {
+    let margin = margin_m.max(0.0);
+    let Some(gap) = signed_gap_m(pose_s, shape_s, pose_m, shape_m) else {
+        return 0.0;
+    };
+    if gap >= margin {
+        return 0.0;
+    }
+    let a_s = shape_s.compute_aabb(pose_s);
+    let a_m = shape_m.compute_aabb(pose_m);
+    let span = ((a_s.maxs - a_s.mins).length()
+        + (a_m.maxs - a_m.mins).length()
+        + (a_s.center() - a_m.center()).length()
+        + margin
+        + 1.0)
+        .max(2.0);
+    let far_pose = Pose::from_parts(pose_m.translation + dir * span, pose_m.rotation);
+    let vel = -dir * span;
+    let opts = query::ShapeCastOptions {
+        max_time_of_impact: 1.0,
+        target_distance: margin,
+        stop_at_penetration: true,
+        compute_impact_geometry_on_penetration: false,
+    };
+    let dispatcher = query::DefaultQueryDispatcher;
+    let rel_pose = pose_s.inv_mul(&far_pose);
+    let rel_vel = pose_s.rotation.inverse() * vel;
+    let mut dist = match query::QueryDispatcher::cast_shapes(
+        &dispatcher,
+        &rel_pose,
+        rel_vel,
+        shape_s,
+        shape_m,
+        opts,
+    ) {
+        Ok(Some(hit)) if hit.time_of_impact.is_finite() => {
+            ((1.0 - hit.time_of_impact.clamp(0.0, 1.0)) * span).max(0.0)
+        }
+        _ => (margin - gap).max(0.0),
+    };
+    for _ in 0..4 {
+        let candidate = Pose::from_parts(pose_m.translation + dir * dist, pose_m.rotation);
+        let Some(g) = signed_gap_m(pose_s, shape_s, &candidate, shape_m) else {
+            break;
+        };
+        if g >= margin - 1e-4 {
+            break;
+        }
+        dist += (margin - g).max(1e-3);
+    }
+    dist
+}
+
+/// A ragdoll body faster than this is thrown: one step may not send it on much faster. Slower
+/// ones are left to be flung by whatever hits them (game units a second).
+const KICK_FROM: f32 = 600.0;
+/// What one step may add to a thrown ragdoll's speed: gravity's share and a limb's swing.
+const KICK_SLACK: f32 = 60.0;
+/// The most of its speed a thrown body gets back upward off what it lands on.
+const KICK_BOUNCE: f32 = 0.35;
+/// A thrown body moving less than this in a step is left to the solver's contacts (game units).
+const CROSS_FROM: f32 = 3.0;
+/// How far short of what it was going through a body is put (game units).
+const CROSS_SHORT: f32 = 2.0;
 
 /// A damping coefficient kept to `[0, 10]`; a non-finite one (a broken file) is 0.
 fn damping(v: f32) -> f32 {
@@ -535,6 +788,22 @@ pub fn cone_joints(j: &RagdollJoint, s: f32) -> Vec<GenericJoint> {
     out
 }
 
+/// The longest lever arm [`PhysWorld::set_ragdoll_rigid_velocity`] gives a body about its
+/// pivot (game units): all of a person's bones are within this of their seat.
+pub const RIGID_ARM_MAX: f32 = 150.0;
+
+/// The most a thrown ragdoll's loose part starts swinging, rad/s.
+pub const FLAIL_MAX: f32 = 7.0;
+
+/// The swing loose part `i` of a thrown ragdoll starts with, rad/s: a different way for
+/// each, more the faster the throw (`speed` in metres a second).
+fn flail(i: usize, speed: f32) -> [f32; 3] {
+    let n = i as f32 + 1.0;
+    let way = [(n * 2.4).sin(), (n * 1.7).cos(), (n * 3.1).sin()];
+    let length = way[0].hypot(way[1]).hypot(way[2]).max(1e-3);
+    way.map(|x| x / length * (0.5 * speed).min(FLAIL_MAX))
+}
+
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
     /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
@@ -543,8 +812,10 @@ impl PhysWorld {
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
         let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
-        let cut = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
-        self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
+        let cut: Vec<usize> = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
+        // Once, from the skeleton: fitted again on every rouse, a corpse's joints would drift by what the solver left open.
+        let data = if s.asleep { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
+        self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false)
     }
 
     /// Take actor `form_id`'s ragdoll out of the world to build it again later (its ground
@@ -583,7 +854,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new(), brace: None};
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -1155,6 +1426,31 @@ impl PhysWorld {
         Some(arr3((pose.rotation * b.local_center_of_mass() + pose.translation) / self.k))
     }
 
+    /// Where the ragdolls that need ground are, and will be a second on, game units: the
+    /// player's, and any thrown or sliding fast. Physics keeps the cells there loaded, so a
+    /// body thrown far from the player flies on and lands instead of stopping in the air at
+    /// the edge of what is loaded.
+    pub fn thrown_ragdoll_anchors(&self, player: u32) -> Vec<[f32; 3]> {
+        const THROWN_SPEED: f32 = 500.0;
+        // One cell: a body kicked absurdly fast does not load ground far away.
+        const AHEAD_MOST: f32 = 4096.0;
+        let mut out = Vec::new();
+        for &id in self.ragdolls.keys() {
+            let fast = || self.ragdoll_speed(id).is_some_and(|(speed, _)| speed > THROWN_SPEED);
+            if id != player && (self.ragdoll_asleep(id) || !fast()) {
+                continue;
+            }
+            let Some(body) = self.ragdoll_nodes(id).and_then(|n| n.into_iter().flatten().next()) else {
+                continue;
+            };
+            let (at, speed) = (body.translation, body.linvel);
+            let ahead = AHEAD_MOST / speed[0].hypot(speed[1]).max(AHEAD_MOST);
+            out.push(at);
+            out.push([at[0] + speed[0] * ahead, at[1] + speed[1] * ahead, at[2]]);
+        }
+        out
+    }
+
     /// A sphere holding an actor's ragdoll, game units: its centre its heaviest body's (the
     /// trunk of a person), its radius out to the far side of every one of its colliders'
     /// bounds. What a blast reaches a corpse by, as it reaches a living actor by its hit
@@ -1223,6 +1519,329 @@ impl PhysWorld {
         true
     }
 
+    /// Give every dynamic body of actor `form_id`'s ragdoll the rigid-body velocity field
+    /// `linvel + angvel × (body_com - pivot)` (game units per second, radians per second,
+    /// pivot in game units) and angular velocity `angvel`. Used when launching a ragdoll
+    /// from a moving, turning frame so linear and angular momentum carry without clamping.
+    pub fn set_ragdoll_rigid_velocity(&mut self, form_id: u32, pivot: [f32; 3], linvel: [f32; 3], angvel: [f32; 3]) -> bool {
+        let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest) else { return false };
+        let k = self.k;
+        let v0 = vec3(linvel) * k;
+        let w = vec3(angvel);
+        let p0 = vec3(pivot) * k;
+        if !(v0.is_finite() && w.is_finite() && p0.is_finite()) {
+            return false;
+        }
+        let heaviest = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h).map(|b| b.mass())).fold(0.0, f32::max);
+        let speed = v0.length();
+        let mut any = false;
+        // A shin swings with its thigh and a forearm with its upper arm, foot and hand too: swung apart, the spin drove
+        // knees and elbows straight against their stops.
+        let swings_with = |mut i: usize| {
+            for _ in 0..r.data.bodies.len() {
+                let below = r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).is_some_and(|n| ["Calf", "Foot", "Forearm", "Hand"].iter().any(|p| n.ends_with(p)));
+                let Some(above) = r.data.joints.iter().find(|j| below && j.a == i).map(|j| j.b) else { break };
+                i = above;
+            }
+            i
+        };
+        let held: Vec<Option<(f32, Vector)>> = r.bodies.iter().map(|h| h.and_then(|h| self.w.bodies.get(h)).map(|b| (b.mass(), b.center_of_mass()))).collect();
+        for (i, h) in r.bodies.iter().enumerate() {
+            let Some(body) = h.and_then(|h| self.w.bodies.get_mut(h)) else { continue };
+            if !body.is_dynamic() {
+                continue;
+            }
+            // A bone far from the pivot is a pose left behind, not a long lever.
+            let r_arm = (body.center_of_mass() - p0).clamp_length_max(RIGID_ARM_MAX * k);
+            // Head and limbs swing on their joints: launched exactly alike, a thrown
+            // rider holds the riding pose all the way down. The trunk goes as thrown.
+            let root = swings_with(i);
+            let (mass, about) = held.get(root).copied().flatten().unwrap_or((body.mass(), body.center_of_mass()));
+            let swing = if mass < 0.5 * heaviest { vec3(flail(root, speed)) } else { Vector::ZERO };
+            body.set_linvel(v0 + w.cross(r_arm) + swing.cross(body.center_of_mass() - about), true);
+            body.set_angvel(w + swing, true);
+            any = true;
+        }
+        if let Some(r) = self.ragdolls.get_mut(&form_id).filter(|_| any) {
+            r.brace.get_or_insert_with(Brace::default);
+        }
+        any
+    }
+
+    /// A pushed or blown off player [design]: given only a speed, the body flew upright as a statue until its feet caught.
+    /// It turns over the way it is pushed, and braces ([`PhysWorld::brace_limbs`]).
+    pub fn tumble_ragdoll(&mut self, form_id: u32, velocity: [f32; 3]) -> bool {
+        let Some(r) = self.ragdolls.get(&form_id) else { return false };
+        let (mut at, mut mass) = (Vector::ZERO, 0.0);
+        for b in r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)) {
+            at += b.center_of_mass() * b.mass();
+            mass += b.mass();
+        }
+        let v = vec3(velocity);
+        if !(mass > 0.0 && v.length() > TUMBLE_FROM) {
+            return false;
+        }
+        let over = Vector::Z.cross(v).normalize_or_zero() * ((v.x.hypot(v.y) / TUMBLE_FROM - 1.0).clamp(0.0, 1.0) * TUMBLE_SPIN);
+        let pivot = at / (mass * self.k);
+        self.set_ragdoll_rigid_velocity(form_id, [pivot.x, pivot.y, pivot.z], velocity, [over.x, over.y, over.z])
+    }
+
+    /// World pose of collider `c`, computed from its parent rigid body so newly posed
+    /// bodies are seen immediately even before a broad-phase refresh.
+    fn collider_world_pose(&self, c: ColliderHandle) -> Option<Pose> {
+        let co = self.w.colliders.get(c)?;
+        if let (Some(parent), Some(rel)) = (co.parent(), co.position_wrt_parent()) {
+            if let Some(body) = self.w.bodies.get(parent) {
+                return Some(*body.position() * *rel);
+            }
+        }
+        Some(*co.position())
+    }
+
+    /// Minimum signed surface separation in metres between any collider of actor
+    /// `ragdoll_id`'s ragdoll and any collider of reference `ref_id` (negative =
+    /// overlapping). Returns `None` if either is absent or has no colliders.
+    pub fn ragdoll_ref_min_gap(&self, ragdoll_id: u32, ref_id: u32) -> Option<f32> {
+        let rag = self.ragdolls.get(&ragdoll_id)?;
+        let ref_bodies = self.refs.get(&ref_id)?;
+        let mut min_gap = f32::INFINITY;
+        for &rb in rag.bodies.iter().flatten() {
+            let Some(rbody) = self.w.bodies.get(rb) else { continue };
+            for &rc in rbody.colliders() {
+                let Some(rco) = self.w.colliders.get(rc) else { continue };
+                let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                for &fb in ref_bodies {
+                    let Some(fbody) = self.w.bodies.get(fb) else { continue };
+                    for &fc in fbody.colliders() {
+                        let Some(fco) = self.w.colliders.get(fc) else { continue };
+                        let Some(fpose) = self.collider_world_pose(fc) else { continue };
+                        if let Some(gap) = signed_gap_m(&fpose, fco.shape(), &rpose, rco.shape()) {
+                            min_gap = min_gap.min(gap);
+                        }
+                    }
+                }
+            }
+        }
+        min_gap.is_finite().then_some(min_gap)
+    }
+
+    /// Push actor `ragdoll_id`'s ragdoll clear of reference or vehicle `ref_id`'s collision shapes
+    /// along `dir` (game space; defaults to `+Z` if zero/non-finite) until every body has
+    /// at least `margin_m` metres of surface clearance. Shifts all bodies rigidly so
+    /// joints remain intact. Returns the game-space displacement applied, or `None` if
+    /// already clear or either entity is absent.
+    pub fn push_ragdoll_out_of_ref(
+        &mut self,
+        ragdoll_id: u32,
+        ref_id: u32,
+        dir: [f32; 3],
+        margin_m: f32,
+    ) -> Option<[f32; 3]> {
+        let unit_dir = vec3(dir).try_normalize().unwrap_or(Vector::Z);
+        let margin = if margin_m.is_finite() { margin_m.max(0.0) } else { 0.0 };
+        let total_shift_m = {
+            let rag = self.ragdolls.get(&ragdoll_id)?;
+            let vehicle = self.vehicles.get(&ref_id).map(|v| v.body);
+            let ref_bodies = match &vehicle {
+                Some(body) => std::slice::from_ref(body),
+                None => self.refs.get(&ref_id)?.as_slice(),
+            };
+            let mut total = 0.0_f32;
+            for _ in 0..8 {
+                let mut step = 0.0_f32;
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(base_pose) = self.collider_world_pose(rc) else { continue };
+                        let rpose = Pose::from_parts(
+                            base_pose.translation + unit_dir * total,
+                            base_pose.rotation,
+                        );
+                        for &fb in ref_bodies {
+                            let Some(fbody) = self.w.bodies.get(fb) else { continue };
+                            for &fc in fbody.colliders() {
+                                let Some(fco) = self.w.colliders.get(fc) else { continue };
+                                let Some(fpose) = self.collider_world_pose(fc) else { continue };
+                                let need = exit_distance_along_dir_m(
+                                    &fpose,
+                                    fco.shape(),
+                                    &rpose,
+                                    rco.shape(),
+                                    unit_dir,
+                                    margin,
+                                );
+                                step = step.max(need);
+                            }
+                        }
+                    }
+                }
+                if step <= 1e-5 {
+                    break;
+                }
+                total += step;
+            }
+            total
+        };
+        if total_shift_m <= 0.0 {
+            return None;
+        }
+        let rag_bodies: Vec<RigidBodyHandle> = self
+            .ragdolls
+            .get(&ragdoll_id)?
+            .bodies
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let shift_m = unit_dir * total_shift_m;
+        for rb in rag_bodies {
+            let Some(body) = self.w.bodies.get_mut(rb) else { continue };
+            let mut p = *body.position();
+            p.translation += shift_m;
+            body.set_position(p, true);
+            for &c in body.colliders() {
+                if let Some(co) = self.w.colliders.get_mut(c) {
+                    if let Some(rel) = co.position_wrt_parent().copied() {
+                        co.set_position(p * rel);
+                    }
+                }
+            }
+            self.body_placed(rb);
+        }
+        Some(arr3(shift_m / self.k))
+    }
+
+    /// Sweep a compound of oriented boxes `(world_iso, half_extents)` (game units) along
+    /// `motion` (game units) against every actor ragdoll in the world. Allows motion away
+    /// from an initial contact; returns the earliest blocking `(actor_form_id, SweepHit)`.
+    pub fn sweep_boxes_against_ragdolls(
+        &self,
+        boxes: &[(Iso, [f32; 3])],
+        motion: [f32; 3],
+    ) -> Option<(u32, SweepHit)> {
+        if boxes.is_empty() || self.ragdolls.is_empty() {
+            return None;
+        }
+        let k = self.k;
+        let vel = vec3(motion) * k;
+        if !vel.is_finite() || vel.length_squared() <= 1e-12 {
+            return None;
+        }
+        let opts = query::ShapeCastOptions {
+            max_time_of_impact: 1.0,
+            target_distance: 0.0,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+        };
+        let dispatcher = query::DefaultQueryDispatcher;
+        let mut best: Option<(u32, SweepHit)> = None;
+        for (iso, half) in boxes {
+            if !half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                continue;
+            }
+            let Ok(bpose) = convert::pose(iso, k) else { continue };
+            let cuboid = SharedShape::cuboid(half[0] * k, half[1] * k, half[2] * k);
+            for (&actor_id, rag) in &self.ragdolls {
+                if rag.object {
+                    continue;
+                }
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                        let Some(owner) = Owner::decode(rco.user_data) else { continue };
+                        let rel_pose = rpose.inv_mul(&bpose);
+                        let rel_vel = rpose.rotation.inverse() * vel;
+                        let Ok(Some(hit)) = query::QueryDispatcher::cast_shapes(
+                            &dispatcher,
+                            &rel_pose,
+                            rel_vel,
+                            rco.shape(),
+                            cuboid.as_ref(),
+                            opts,
+                        ) else {
+                            continue;
+                        };
+                        let hit = hit.transform1_by(&rpose);
+                        if hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, b)| hit.time_of_impact < b.fraction) {
+                            best = Some((
+                                actor_id,
+                                SweepHit {
+                                    owner,
+                                    fraction: hit.time_of_impact,
+                                    point: arr3(hit.witness1 / k),
+                                    normal: arr3(hit.normal1),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Whether moving/rotating a compound of boxes from `before` to `after` (game units)
+    /// enters or penetrates deeper into any actor ragdoll collider. Returns the deepest
+    /// `(actor_form_id, normal_out_of_ragdoll, extra_depth_game_units)`.
+    pub fn boxes_deeper_into_ragdolls(
+        &self,
+        before: &[(Iso, [f32; 3])],
+        after: &[(Iso, [f32; 3])],
+    ) -> Option<(u32, [f32; 3], f32)> {
+        if before.len() != after.len() || before.is_empty() || self.ragdolls.is_empty() {
+            return None;
+        }
+        let k = self.k;
+        let mut worst: Option<(u32, [f32; 3], f32)> = None;
+        for ((b_iso, half), (a_iso, _)) in before.iter().zip(after) {
+            if !half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                continue;
+            }
+            let (Ok(bpose), Ok(apose)) = (convert::pose(b_iso, k), convert::pose(a_iso, k)) else {
+                continue;
+            };
+            let cuboid = SharedShape::cuboid(half[0] * k, half[1] * k, half[2] * k);
+            for (&actor_id, rag) in &self.ragdolls {
+                if rag.object {
+                    continue;
+                }
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                        let Some(ct_after) =
+                            query::contact(&rpose, rco.shape(), &apose, cuboid.as_ref(), 0.0)
+                                .ok()
+                                .flatten()
+                        else {
+                            continue;
+                        };
+                        let before_depth =
+                            query::contact(&rpose, rco.shape(), &bpose, cuboid.as_ref(), 0.0)
+                                .ok()
+                                .flatten()
+                                .map_or(0.0, |c| c.dist.min(0.0));
+                        let extra_m = before_depth - ct_after.dist;
+                        if extra_m > 1e-4 {
+                            let extra_u = extra_m / k;
+                            if worst.is_none_or(|(_, _, d)| extra_u > d) {
+                                worst = Some((actor_id, arr3(ct_after.normal1), extra_u));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        worst
+    }
+
     /// Slow every body of actor `form_id`'s ragdoll moving faster than `max` game units a
     /// second down to `max`, and its spin to `max_spin` radians a second. Returns how many
     /// bodies were slowed (0 without a ragdoll, or one held at rest).
@@ -1243,12 +1862,346 @@ impl PhysWorld {
         slowed
     }
 
+    /// The thrown ragdolls and how fast their fastest bodies go, along and upward, before a
+    /// step (solver units).
+    pub(crate) fn thrown_speeds(&self) -> Vec<(u32, f32, f32)> {
+        let from = KICK_FROM * self.k;
+        self.ragdolls
+            .iter()
+            .filter(|(_, r)| !r.object && !r.living && !r.at_rest)
+            .filter_map(|(&id, r)| {
+                let bodies = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h));
+                let (speed, up) = bodies.fold((0.0f32, 0.0f32), |most, b| {
+                    (most.0.max(b.linvel().length()), most.1.max(b.linvel().z))
+                });
+                (speed > from).then_some((id, speed, up))
+            })
+            .collect()
+    }
+
+    /// Take back what a step added to the ragdolls of `before`: digging a body out of the
+    /// ground it met, the solver can send it on many times faster than it came down.
+    pub(crate) fn calm_kicks(&mut self, before: &[(u32, f32, f32)]) {
+        let slack = KICK_SLACK * self.k;
+        for &(id, speed, up) in before {
+            let Some(r) = self.ragdolls.get(&id) else { continue };
+            let (most, most_up) = (speed + slack, up.max(KICK_BOUNCE * speed) + slack);
+            for &h in r.bodies.iter().flatten() {
+                let Some(body) = self.w.bodies.get_mut(h) else { continue };
+                let v = body.linvel();
+                let mut held = v.clamp_length_max(most);
+                held.z = held.z.min(most_up);
+                if held != v {
+                    body.set_linvel(held, false);
+                }
+            }
+        }
+    }
+
+    /// Where the bodies of the thrown ragdolls in `thrown` are before a step (solver units).
+    pub(crate) fn thrown_places(&self, thrown: &[(u32, f32, f32)]) -> Vec<(u32, RigidBodyHandle, Vector)> {
+        let mut places = Vec::new();
+        for &(id, ..) in thrown {
+            let Some(r) = self.ragdolls.get(&id) else { continue };
+            for &h in r.bodies.iter().flatten() {
+                if let Some(body) = self.w.bodies.get(h) {
+                    places.push((id, h, body.center_of_mass()));
+                }
+            }
+        }
+        places
+    }
+
+    /// Put back any body a step took through ground or a thin wall. Rapier stops a fast body
+    /// short of what it would hit, but not one already touching it as the step starts: a foot
+    /// on the ground or a hand on a fence goes on through. One ray a moving body.
+    pub(crate) fn stop_crossings(&mut self, places: &[(u32, RigidBodyHandle, Vector)]) {
+        let (least, short) = (CROSS_FROM * self.k, CROSS_SHORT * self.k);
+        for &(id, h, from) in places {
+            let Some(to) = self.w.bodies.get(h).map(|b| b.center_of_mass()) else { continue };
+            let length = (to - from).length();
+            if length.is_nan() || length <= least {
+                continue;
+            }
+            let dir = (to - from) / length;
+            let passes = &self.passes_ragdoll;
+            let solid = |_: ColliderHandle, c: &Collider| {
+                let owner = Owner::decode(c.user_data);
+                // The ground stops what goes down into it, not what comes back up out of it.
+                meets(passes, id, owner) && !(dir.z > 0.0 && matches!(owner, Some(Owner::Terrain { .. })))
+            };
+            let filter = QueryFilter::only_fixed().exclude_sensors().groups(InteractionGroups::all()).predicate(&solid);
+            let hit = self.w.query_pipeline_with_filter(filter).cast_ray_and_get_normal(&Ray::new(from, dir), length, true);
+            // At no distance the body started inside the thing: nothing was crossed.
+            let Some((_, hit)) = hit.filter(|(_, hit)| hit.time_of_impact > 0.0) else { continue };
+            let normal = if hit.normal.dot(dir) > 0.0 { -hit.normal } else { hit.normal };
+            let stop = from + dir * (hit.time_of_impact - short).max(0.0);
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            body.set_translation(body.translation() + (stop - to), true);
+            let v = body.linvel();
+            body.set_linvel(v - normal * v.dot(normal).min(0.0), true);
+        }
+    }
+
+    /// Car cabins the ragdoll of `actor` goes over (see [`RoofBox`]); an empty list clears them.
+    pub fn set_ragdoll_roofs(&mut self, actor: u32, roofs: Vec<RoofBox>) {
+        self.roofs = (actor, roofs);
+    }
+
+    /// Lift a ragdoll that is thrown into a cabin, or lies on top of one, to its roof: all its bodies together, so
+    /// that no joint is strained. One beside a car with a limb reaching in is left alone.
+    pub(crate) fn lift_over_roofs(&mut self) {
+        let (actor, roofs) = &self.roofs;
+        let (k, dt) = (self.k, self.w.integration_parameters.dt);
+        let Some(r) = self.ragdolls.get(actor).filter(|r| !r.at_rest && !roofs.is_empty() && dt > 0.0) else { return };
+        let bodies: Vec<([f32; 3], [f32; 3])> = r
+            .bodies
+            .iter()
+            .flatten()
+            .filter_map(|&h| self.w.bodies.get(h))
+            .map(|b| (arr3(b.center_of_mass() / k), arr3(b.linvel() / k)))
+            .collect();
+        let count = bodies.len().max(1) as f32;
+        let middle = [0, 1, 2].map(|i| bodies.iter().map(|b| b.0[i]).sum::<f32>() / count);
+        let thrown = bodies.iter().any(|(_, v)| v[0].hypot(v[1]) > ROOF_THROWN_SPEED);
+        let mut lift = 0.0f32;
+        for roof in roofs.iter().filter(|roof| thrown || roof.over(middle, 0.0)) {
+            for (p, v) in &bodies {
+                let next = [0, 1, 2].map(|i| p[i] + v[i] * dt);
+                lift = lift.max(roof.lift(*p)).max(roof.lift(next));
+            }
+        }
+        if lift <= 0.0 {
+            return;
+        }
+        let up = Vector::new(0.0, 0.0, lift.min(ROOF_LIFT_SPEED * dt) * k);
+        for &h in r.bodies.iter().flatten() {
+            let Some(b) = self.w.bodies.get_mut(h) else { continue };
+            b.set_translation(b.translation() + up, true);
+            let v = b.linvel();
+            if v.z < 0.0 {
+                b.set_linvel(Vector::new(v.x, v.y, 0.0), true);
+            }
+        }
+    }
+
+    /// The pull a ragdoll's knee lacks [design]. A rider landed face down with the shins folded past upright, where
+    /// gravity holds them against the knee's stop, and there they stayed: a shin folded over a thigh that rests on
+    /// something is pushed open until it falls back. The skeleton's limits are kept, and a knee in the air is left alone.
+    pub(crate) fn open_knees(&mut self) {
+        let (k, dt, gravity) = (self.k, self.w.integration_parameters.dt, self.w.gravity);
+        if dt <= 0.0 {
+            return;
+        }
+        let mut pushes = Vec::new();
+        for (&id, r) in self.ragdolls.iter().filter(|(_, r)| !r.object && !r.living && !r.at_rest) {
+            let named = |i: usize, part: &str| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).is_some_and(|n| n.ends_with(part));
+            let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
+            for (ji, j) in r.data.joints.iter().enumerate() {
+                let calf_is_a = named(j.a, "Calf") && named(j.b, "Thigh");
+                if r.cut.contains(&ji) || !(calf_is_a || (named(j.b, "Calf") && named(j.a, "Thigh"))) {
+                    continue;
+                }
+                let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
+                let Some((bind_a, bind_b)) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)) else { continue };
+                let Some((bend, bends)) = hinge_bend(j, (&bind_a.rest(), &bind_b.rest()), a.position().rotation, b.position().rotation) else { continue };
+                let (calf_h, calf, pivot, calf_i) = if calf_is_a { (ha, a, j.pivot_a, j.a) } else { (hb, b, j.pivot_b, j.b) };
+                let (thigh_h, thigh) = if calf_is_a { (hb, b) } else { (ha, a) };
+                if bend <= KNEE_OPEN_FROM || (calf.is_sleeping() && thigh.is_sleeping()) {
+                    continue;
+                }
+                let own = |c: ColliderHandle| self.w.colliders.get(c).and_then(|c| c.parent()).and_then(|p| self.ragdoll_of.get(&p)).is_some_and(|o| o.0 == id);
+                let rests = |body: &RigidBody| body.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })));
+                // The shin and what hangs from it: its weight's turn about the knee.
+                let mut mass = calf.mass();
+                let mut moment = calf.center_of_mass() * calf.mass();
+                for below in r.data.joints.iter().enumerate().filter(|&(other, _)| other != ji && !r.cut.contains(&other)).map(|(_, o)| o) {
+                    let next = if below.a == calf_i { below.b } else if below.b == calf_i { below.a } else { continue };
+                    let Some((_, foot)) = body(next) else { continue };
+                    mass += foot.mass();
+                    moment += foot.center_of_mass() * foot.mass();
+                }
+                if !(mass > 0.0 && mass.is_finite()) {
+                    continue;
+                }
+                let knee = calf.position().rotation * (vec3(pivot) * (r.scale.max(1e-3) * k)) + calf.position().translation;
+                let lever = moment / mass - knee;
+                // The way the calf turns to fold further.
+                let folding = if calf_is_a { bends } else { -bends };
+                // On its side a leg's knee turns about the upright, where its weight neither folds nor opens it.
+                if folding.dot(gravity.normalize_or_zero()).abs() > 0.7 {
+                    continue;
+                }
+                let pull = lever.cross(gravity * mass).dot(folding);
+                let full = mass * gravity.length() * lever.length();
+                // It lies: on the thigh, or on the calf by the knee with gravity still folding it. And gravity does not
+                // open it well enough by itself.
+                if !(rests(thigh) || (pull > 0.0 && rests(calf))) || pull <= -0.25 * full {
+                    continue;
+                }
+                let ramp = ((bend - KNEE_OPEN_FROM) / (KNEE_OPEN_FULL - KNEE_OPEN_FROM)).clamp(0.0, 1.0);
+                let rate = (calf.angvel() - thigh.angvel()).dot(folding);
+                let open = (ramp * (1.5 * pull.max(0.0) + 0.3 * full) + 0.1 * full * rate).max(0.0);
+                pushes.push((calf_h, thigh_h, folding * (open * dt)));
+            }
+        }
+        for (calf, thigh, turn) in pushes {
+            if let Some(b) = self.w.bodies.get_mut(calf) {
+                b.apply_torque_impulse(-turn, false);
+            }
+            if let Some(b) = self.w.bodies.get_mut(thigh) {
+                b.apply_torque_impulse(turn, false);
+            }
+        }
+    }
+
+    /// A rider thrown through the air is not a rag [design]: while nothing touches them their muscles pull softly
+    /// toward a bent, uneven pose ([`BRACE_POSE`]), slowly working, and let go as they come down. Every pull is a pair,
+    /// on a limb and on what it hangs from, so their flight is not changed and tucking speeds their turning.
+    pub(crate) fn brace_limbs(&mut self) {
+        let (k, dt) = (self.k, self.w.integration_parameters.dt);
+        if dt <= 0.0 {
+            return;
+        }
+        let mut pushes = Vec::new();
+        for (&id, r) in self.ragdolls.iter_mut() {
+            let Some(mut brace) = r.brace.filter(|b| !b.done) else { continue };
+            if r.object || r.living || r.at_rest {
+                continue;
+            }
+            let own = |c: ColliderHandle| self.w.colliders.get(c).and_then(|c| c.parent()).and_then(|p| self.ragdoll_of.get(&p)).is_some_and(|o| o.0 == id);
+            let touching = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).any(|body| {
+                body.colliders().iter().any(|&c| self.w.contact_pairs_with(c).any(|p| p.has_any_active_contact() && !own(if p.collider1 == c { p.collider2 } else { p.collider1 })))
+            });
+            brace.age += dt;
+            if brace.landed.is_none() {
+                if touching {
+                    brace.landed = brace.flew.then_some(brace.age);
+                    brace.free = 0.0;
+                } else {
+                    brace.free += dt;
+                    brace.flew |= brace.free >= BRACE_FLIGHT;
+                }
+            }
+            let fade = brace.landed.map_or(1.0, |at| 1.0 - (brace.age - at) / BRACE_OUT);
+            brace.done = fade <= 0.0 || (!brace.flew && brace.age > BRACE_GIVE_UP);
+            r.brace = Some(brace);
+            if brace.done {
+                continue;
+            }
+            let share = fade * (brace.age / BRACE_IN).min(1.0);
+            let s = r.scale.max(1e-3) * k;
+            let bone = |i: usize| r.data.bodies.get(i).and_then(|b| b.object.node.as_deref()).unwrap_or_default();
+            let rest = |i: usize| r.data.bodies.get(i).and_then(|b| loose_pose(&b.rest(), s));
+            let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
+            let index = |part: &str| (0..r.data.bodies.len()).find(|&i| bone(i).ends_with(part));
+            // The whole body's turning (its heaviest part's) and middle: what flings limbs straight in a fast flip.
+            let parts: Vec<(f32, Vector, Vector)> = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).map(|b| (b.mass(), b.center_of_mass(), b.angvel())).collect();
+            // Not once they come down: the blow's own spin would kick the limbs out.
+            let whole = parts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).filter(|_| brace.landed.is_none()).map_or(Vector::ZERO, |p| p.2).clamp_length_max(BRACE_SPIN_MAX);
+            let total: f32 = parts.iter().map(|p| p.0).sum();
+            let middle = parts.iter().fold(Vector::ZERO, |sum, p| sum + p.1 * p.0) / total.max(1e-6);
+            // The body's own up and forward in the bind pose: forward is the way a shin does not fold.
+            let lateral = r.data.joints.iter().filter(|j| bone(j.a).ends_with("L Calf")).find_map(|j| {
+                let (a, b) = (r.data.bodies.get(j.a)?, r.data.bodies.get(j.b)?);
+                hinge_bend(j, (&a.rest(), &b.rest()), rest(j.a)?.rotation, rest(j.b)?.rotation).map(|h| h.1)
+            });
+            // A person's pelvis body is named "Bip01 NonAccum".
+            let pelvis = index("Pelvis").or_else(|| index("NonAccum"));
+            let up = index("Spine2").zip(pelvis).and_then(|(c, p)| Some((rest(c)?.translation - rest(p)?.translation).normalize_or_zero()));
+            for (ji, j) in r.data.joints.iter().enumerate() {
+                if r.cut.contains(&ji) {
+                    continue;
+                }
+                let Some((n, &(_, angle, out))) = BRACE_POSE.iter().enumerate().find(|(_, p)| bone(j.a).ends_with(p.0)) else { continue };
+                let (Some((ha, a)), Some((hb, b))) = (body(j.a), body(j.b)) else { continue };
+                let anchor = a.position().rotation * (vec3(j.pivot_a) * s) + a.position().translation;
+                // Never quite still.
+                let angle = angle + 0.15 * (brace.age * 3.5 + n as f32 * 2.1).sin();
+                // How far to turn, and the turning already going on about those ways (a limb's twist is left alone).
+                let spin = a.angvel() - b.angvel();
+                let (turn, spin, along) = if let Some(bind) = r.data.bodies.get(j.a).zip(r.data.bodies.get(j.b)).and_then(|(x, y)| hinge_bend(j, (&x.rest(), &y.rest()), a.position().rotation, b.position().rotation)) {
+                    (bind.1 * (angle - bind.0), bind.1 * spin.dot(bind.1), Some(bind.1))
+                } else {
+                    let (Some(lateral), Some(up), Some(parent), Some(child)) = (lateral, up, rest(j.b), rest(j.a)) else { continue };
+                    let lateral = lateral.normalize_or_zero();
+                    let joint = child.rotation * (vec3(j.pivot_a) * s) + child.translation;
+                    let side = if (joint - parent.translation).dot(lateral) < 0.0 { -lateral } else { lateral };
+                    let forward = (-up).cross(lateral);
+                    let target = (forward * angle.sin() - up * angle.cos()) * out.cos() + side * out.sin();
+                    let target = b.position().rotation * (parent.rotation.inverse() * target);
+                    let limb = (a.center_of_mass() - anchor).normalize_or_zero();
+                    // Never asked past a stop: a shoulder swings 75° forward and no further.
+                    let target = match j.kind {
+                        JointKind::Ragdoll { twist_a, twist_b, plane_b, cone_max, plane_min, plane_max, .. } => {
+                            let bone = a.position().rotation * vec3(twist_a);
+                            let asked = Rotation::from_rotation_arc(limb, target) * bone;
+                            let (axis, side) = (b.position().rotation * vec3(twist_b), b.position().rotation * vec3(plane_b));
+                            let held = within_stops(asked, axis.normalize_or_zero(), side.normalize_or_zero(), [plane_min, plane_max], cone_max);
+                            Rotation::from_rotation_arc(asked.normalize_or_zero(), held.normalize_or_zero()) * target
+                        }
+                        _ => target,
+                    };
+                    let way = limb.cross(target);
+                    let turn = way.normalize_or_zero() * way.length().atan2(limb.dot(target));
+                    (turn, spin - limb * spin.dot(limb), None)
+                };
+                // The limb and all that hangs from it, about the joint, against what it hangs from.
+                let mut limb = vec![j.a];
+                let mut at = 0;
+                while let Some(&from) = limb.get(at) {
+                    for (other, o) in r.data.joints.iter().enumerate() {
+                        if other != ji && !r.cut.contains(&other) && o.b == from && !limb.contains(&o.a) {
+                            limb.push(o.a);
+                        }
+                    }
+                    at += 1;
+                }
+                let moving: f32 = limb.iter().filter_map(|&i| body(i)).map(|(_, x)| x.mass() * (x.center_of_mass() - anchor).length_squared()).sum();
+                let held = b.mass() * 0.03;
+                if !(moving > 0.0 && held > 0.0 && (moving + held).is_finite()) {
+                    continue;
+                }
+                let inertia = moving * held / (moving + held);
+                // What the body's turning flings the limb with, about the joint; the muscles hold against it.
+                let flung = limb.iter().filter_map(|&i| body(i)).fold(Vector::ZERO, |sum, (_, x)| {
+                    let out = -whole.cross(whole.cross(x.center_of_mass() - middle)) * x.mass();
+                    sum + (x.center_of_mass() - anchor).cross(out)
+                });
+                let flung = match along {
+                    Some(axis) => axis * flung.dot(axis),
+                    None => {
+                        let line = (a.center_of_mass() - anchor).normalize_or_zero();
+                        flung - line * flung.dot(line)
+                    }
+                };
+                let pull = ((turn * (BRACE_RATE * BRACE_RATE) - spin * (2.0 * BRACE_RATE)) * inertia - flung) * share;
+                if pull.is_finite() {
+                    pushes.push((ha, hb, pull * dt));
+                }
+            }
+        }
+        for (limb, from, turn) in pushes {
+            if let Some(b) = self.w.bodies.get_mut(limb) {
+                b.apply_torque_impulse(turn, true);
+            }
+            if let Some(b) = self.w.bodies.get_mut(from) {
+                b.apply_torque_impulse(-turn, true);
+            }
+        }
+    }
+
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
-        if self.ragdolls.is_empty() && self.gore.is_empty() {
+        if self.ragdolls.is_empty() && self.gore.is_empty() && self.pass_through.is_empty() {
             self.w.step();
         } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
+            let hooks = RagdollHooks {
+                ragdolls: &self.ragdolls,
+                of_body: &self.ragdoll_of,
+                passes: &self.passes_ragdoll,
+                through: &self.pass_through,
+            };
             self.w.step_with_events(&hooks, &());
         }
     }
@@ -1299,6 +2252,18 @@ mod query_refresh_lifecycle_tests {
     }
 
     #[test]
+    fn a_thrown_riders_limbs_swing_each_their_own_way() {
+        let size = |v: [f32; 3]| v[0].hypot(v[1]).hypot(v[2]);
+        assert_eq!(size(flail(3, 0.0)), 0.0);
+        assert!((size(flail(3, 4.0)) - 2.0).abs() < 1e-3);
+        assert!((size(flail(3, 40.0)) - FLAIL_MAX).abs() < 1e-3);
+        for i in 0..18 {
+            let (a, b) = (flail(i, 20.0), flail(i + 1, 20.0));
+            assert!(size([a[0] - b[0], a[1] - b[1], a[2] - b[2]]) > 1.0, "parts {i} and the next swing alike");
+        }
+    }
+
+    #[test]
     fn zero_dt_refresh_keeps_persistent_dt_pose_velocity_and_pending_user_force() {
         let (mut world,handle)=one_body();
         world.w.bodies[handle].add_force(rapier3d::math::Vector::new(3.,4.,5.),true);
@@ -1322,5 +2287,203 @@ mod query_refresh_lifecycle_tests {
         world.w.bodies[handle].set_enabled(true);world.mark_dirty_bodies();world.update_queries();
         assert!(world.w.bodies[handle].is_enabled());assert_eq!(world.steps(),steps);
         assert_eq!(world.ref_bodies(99)[0],body);assert_eq!(world.stats().bodies_awake,1);
+    }
+
+    #[test]
+    fn rigid_velocity_carries_linear_and_angular_momentum_per_body() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let make = |name: &str| RagdollBody {
+            object: CollisionObject {
+                node: Some(name.into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 10.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 8.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![make("pelvis"), make("head")], joints: vec![], problems: vec![] });
+        let pelvis = Iso { translation: [0.0, 0.0, 50.0], rotation: Iso::IDENTITY.rotation };
+        let head = Iso { translation: [0.0, 0.0, 85.0], rotation: Iso::IDENTITY.rotation };
+        let report = world.add_ragdoll(&RagdollStart { form_id: 0x14, ragdoll: &rag, scale: 1.0, nodes: &[pelvis, head], velocity: [0.0; 3], parts: &[], asleep: false });
+        assert_eq!(report.bodies, 2);
+        // High speed (2000 u/s) + forward pitch-over spin (6 rad/s about +Y): no clamp under 3000 u/s.
+        assert!(world.set_ragdoll_rigid_velocity(0x14, [0.0, 0.0, 50.0], [2000.0, 0.0, 200.0], [0.0, 6.0, 0.0]));
+        let nodes = world.ragdoll_nodes(0x14).unwrap();
+        let vp = nodes[0].unwrap().linvel;
+        let vh = nodes[1].unwrap().linvel;
+        let head_body = world.ragdolls[&0x14].bodies[1].unwrap();
+        let wh = world.w.bodies[head_body].angvel();
+        assert!((vp[0] - 2000.0).abs() < 0.1 && (vp[2] - 200.0).abs() < 0.1, "{vp:?}");
+        // Head is 35 units above pivot: +6 * 35 = +210 u/s forward.
+        assert!((vh[0] - 2210.0).abs() < 0.5 && (vh[2] - 200.0).abs() < 0.1, "{vh:?}");
+        assert!((wh.y - 6.0).abs() < 1e-4, "{wh:?}");
+    }
+
+    #[test]
+    fn ragdoll_capsule_inside_bike_box_separates_after_one_push_out() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let bike_id = 0xFE7F_F000;
+        // Bike box: 2.3 x 0.8 x 1.1 m (top at z = 77.0 game units = 1.10 m).
+        assert!(world.add_kinematic_box(bike_id, [0.0, 0.0, 38.5], [80.5, 28.0, 38.5]));
+        // Vertical capsule: half-segment 7.0 u (0.10 m), radius 7.0 u (0.10 m) -> bottom is 14.0 u (0.20 m) below center.
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 15.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Capsule { a: [0.0, 0.0, -7.0], b: [0.0, 0.0, 7.0], radius: 7.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        // Center at z = 84.0 u (1.20 m) puts capsule bottom at z = 70.0 u (1.00 m): 0.10 m inside the bike box.
+        let pelvis = Iso { translation: [0.0, 0.0, 84.0], rotation: Iso::IDENTITY.rotation };
+        let report = world.add_ragdoll(&RagdollStart {
+            form_id: 0x14,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &[pelvis],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        assert_eq!(report.bodies, 1);
+        let gap_before = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap before");
+        assert!((gap_before + 0.1).abs() < 1e-3, "expected -0.1 m overlap, got {gap_before}");
+        // Single push-out along forward/up throw direction clears the overlap.
+        let shift = world
+            .push_ragdoll_out_of_ref(0x14, bike_id, [0.5, 0.0, 1.0], 0.02)
+            .expect("push-out displacement");
+        assert!(shift[0] > 0.0 && shift[2] > 0.0, "{shift:?}");
+        let gap_after = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap after");
+        assert!(gap_after >= 0.02 - 1e-3, "expected separated after one push-out, got {gap_after}");
+        // Clearing pass-through restores rider<->bike collision so the capsule rests on the box.
+        world.set_ref_passes_ragdoll(bike_id, 0x14);
+        assert_eq!(world.ref_passes_ragdoll(bike_id), Some(0x14));
+        assert!(world.clear_ref_passes_ragdoll(bike_id));
+        assert_eq!(world.ref_passes_ragdoll(bike_id), None);
+        for _ in 0..30 {
+            world.step();
+        }
+        let gap_settled = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap settled");
+        assert!(gap_settled >= -0.02, "capsule must rest on bike box, not pass through: {gap_settled}");
+    }
+
+    #[test]
+    fn box_sweep_and_tip_detect_ragdoll_bodies() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 15.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 10.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        let node = Iso { translation: [120.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation };
+        world.add_ragdoll(&RagdollStart {
+            form_id: 0x14,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &[node],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        let bike_box = [(Iso { translation: [0.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation }, [50.0, 15.0, 20.0])];
+        // Motion toward the ragdoll (at x=120, r=10 -> front at x=110; box front at x=50 -> 60 u gap).
+        let (actor, hit) = world
+            .sweep_boxes_against_ragdolls(&bike_box, [100.0, 0.0, 0.0])
+            .expect("ragdoll hit");
+        assert_eq!(actor, 0x14);
+        assert!((hit.fraction - 0.6).abs() < 1e-2, "{hit:?}");
+        // Motion away from the ragdoll does not block.
+        assert!(world.sweep_boxes_against_ragdolls(&bike_box, [-100.0, 0.0, 0.0]).is_none());
+        // Entering the ragdoll is flagged by boxes_deeper_into_ragdolls.
+        let entered = [(Iso { translation: [70.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation }, [50.0, 15.0, 20.0])];
+        let (actor, _, extra) = world
+            .boxes_deeper_into_ragdolls(&bike_box, &entered)
+            .expect("overlap detected");
+        assert_eq!(actor, 0x14);
+        assert!((extra - 10.0).abs() < 0.2, "{extra}");
+    }
+}
+
+#[cfg(test)]
+mod brace_tests {
+    use super::*;
+
+    #[test]
+    fn a_shoulder_is_not_asked_past_its_stop() {
+        // A hanging upper arm: its stops let it 1.31 forward (−y here) and 0.09 back.
+        let (down, back) = (-Vector::Z, Vector::Y);
+        let asked = down * 1.9_f32.cos() - back * 1.9_f32.sin();
+        let held = within_stops(asked, down, back, [-1.31, 0.09], 1.5);
+        let lean = held.dot(back).asin();
+        assert!((-1.31..-1.1).contains(&lean), "{lean}");
+        assert!(held.dot(down) > 0.0, "{held:?}");
+        // Well inside the stops: left as asked.
+        let easy = down * 0.6_f32.cos() - back * 0.6_f32.sin();
+        assert!(within_stops(easy, down, back, [-1.31, 0.09], 1.5).distance(easy) < 1e-3);
+    }
+}
+
+#[cfg(test)]
+mod roof_tests {
+    use super::*;
+
+    #[test]
+    fn a_body_in_a_cabin_rises_to_its_roof() {
+        // A car lying along x: the box turned a quarter, its y axis along the car.
+        let roof = RoofBox { center: [100.0, 0.0, 80.0], yaw: std::f32::consts::FRAC_PI_2, half: [40.0, 90.0, 20.0] };
+        assert!((roof.lift([100.0, 0.0, 80.0]) - 28.0).abs() < 0.01);
+        assert!(roof.lift([180.0, 0.0, 95.0]) > 0.0, "along the car");
+        assert_eq!(roof.lift([100.0, 80.0, 95.0]), 0.0, "beside the car");
+        assert_eq!(roof.lift([100.0, 0.0, 110.0]), 0.0, "over the roof");
+        assert_eq!(roof.lift([100.0, 0.0, 40.0]), 0.0, "under the cabin");
     }
 }
