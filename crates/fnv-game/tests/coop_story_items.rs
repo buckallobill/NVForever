@@ -109,8 +109,8 @@ fn plugin_bytes() -> Vec<u8> {
     acbs.extend([0u8; 20]);
     let person = |fid: u32, edid: &str| record(b"NPC_", 0, fid, &[sub(b"EDID", z(edid)), sub(b"ACBS", acbs.clone()), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
     let npc = [person(0x7, "Player"), person(GUARD, "TestGuard")].concat();
-    // Stage 10's result script shows the message.
-    let stage = st(0x1059, &[le16(1), var(b'r', 1)].concat());
+    // Stage 10's result script shows the message (after it no format variables, a count of 0, and a duration of 0).
+    let stage = st(0x1059, &[le16(1), var(b'r', 1), le16(0), 0i32.to_le_bytes().to_vec()].concat());
     let quest = record(
         b"QUST",
         0,
