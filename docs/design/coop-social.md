@@ -429,8 +429,9 @@ Each game moves only its own player's caps, so every seat has to settle alike.
 - **A new host run.** A host that crashed and hosts again numbers its streams from a new random
   start, while a running one counts up by one for each Hello; so a guest finds it by itself
   (`Event::HostNewRun`). Every staked match still open is then off, the ones between guests too:
-  what the old run was passing on is lost, and the new one may number the players anew. About
-  one new run in 250 starts near the old number and is not noticed.
+  what the old run was passing on is lost, and the new one may number the players anew. A
+  number within 1024 of the old one, either way, is taken for the same run (a late frame, or
+  Hellos the host heard meanwhile), so about one new run in 32 is not noticed.
 - **The owner gone.** The seats then go by what the host passed on: the owner said it left (its
   stake is shared), its game started again or it is out of the session (every stake goes back).
 - **The session over.** Every game takes its own stake back at once, and a guest's autosave

@@ -209,10 +209,11 @@ const RESTARTED: u32 = 200;
 /// A reliable frame of a stream this few behind the guest's is one late on the way (each
 /// Hello the host hears starts one more); any other number is a new stream [design].
 const EPOCHS_LATE: u16 = 8;
-/// How far a running host's number for a guest's stream can go on between two streams the
-/// guest hears: one for each Hello of a whole [`GRACE`], and some. A host game started again
-/// begins at a random number, and only one in about 250 of those falls in this range.
-const EPOCHS_SAME_RUN: u16 = 256;
+/// How far apart two numbers of a running host's streams with a guest can be: it counts up by
+/// one for each Hello, at most 240 in a whole [`GRACE`], and a frame of an old stream can come
+/// late. A host game started again begins at a random number; about one in 32 of those falls
+/// this near the old one, either way, and is not told from a running host.
+const EPOCHS_SAME_RUN: u16 = 1024;
 /// Worn items sent with a state, at most.
 pub const MAX_WORN: usize = 10;
 
@@ -3614,10 +3615,10 @@ fn newer(a: u32, b: u32) -> bool {
 }
 
 /// Whether the host's stream `epoch`, after `before`, is a host game started again: one still
-/// running counts up by one for each Hello it hears ([`EPOCHS_SAME_RUN`]); a frame of a stream
-/// just before is only late.
+/// running counts up by one for each Hello it hears, and a frame of a stream before is only
+/// late, so the number is far from the last one both ways ([`EPOCHS_SAME_RUN`]).
 fn new_host_run(before: u16, epoch: u16) -> bool {
-    epoch.wrapping_sub(before) > EPOCHS_SAME_RUN && before.wrapping_sub(epoch) > EPOCHS_LATE
+    epoch.wrapping_sub(before) > EPOCHS_SAME_RUN && before.wrapping_sub(epoch) > EPOCHS_SAME_RUN
 }
 
 /// A state to take after `last`: newer, or so much older that its game started again
@@ -6015,7 +6016,13 @@ mod tests {
     fn a_guest_tells_a_new_host_run_from_a_quiet_host() {
         assert!(!new_host_run(9, 9) && !new_host_run(9, 10) && !new_host_run(u16::MAX, 2) && !new_host_run(9, 249), "it went on");
         assert!(!new_host_run(9, 8) && !new_host_run(2, u16::MAX), "a late frame of the stream before");
-        assert!(new_host_run(9, 5000) && new_host_run(5000, 9));
+        for now in [5_000u16, 3] {
+            for behind in [9, 300, 1_000] {
+                assert!(!new_host_run(now, now.wrapping_sub(behind)), "a late frame {behind} streams behind {now}");
+            }
+            assert!(!new_host_run(now, now.wrapping_add(240)), "a Hello every half second of a whole wait");
+        }
+        assert!(new_host_run(9, 5_000) && new_host_run(5_000, 9) && new_host_run(9, 1_034) && new_host_run(1_034, 9));
         for restart in [false, true] {
             let (mut host, mut g, addr) = host_and(1);
             let mut a = g.pop().unwrap();
