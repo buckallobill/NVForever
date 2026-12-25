@@ -103,13 +103,113 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The two games' ragdolls still fall by their own physics from slightly different poses, so
   the body lands about the same way and not in the same spot; where it comes to rest is told
   as before (`corpses_out`).
+- A guest moves a body that died in sight to the host's place only while nobody there sees it
+  (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
+  for half a second, and the body not being looted. One the guest carried stays where it was
+  put down until the host's body moves: the host is not told of a carried body, so each game
+  has it in its own place then. A piece shot off on the guest stays where it lies, and a body
+  in other pieces than the host's stays as it fell. One drawn dead, or drawn alive for less
+  than a second, is put in the host's pose at once.
 - A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
   of. A blast strikes no one part of the body, and this engine does not throw somebody the
   blast itself kills, on the host either, so the body drops where it stood in both games. An
   NPC that a blast knocks down and does not kill is #9904.
 
+## Knockdowns that throw
+
+| Tag | Act | What it says |
+|---|---|---|
+| 7 | thrown | The velocity a knockdown gave the NPC's body, in whole game units a second along each axis |
+
+- Whether an NPC lies is its pose's to say (`npc_flag::KNOCKED`), and each game lets the
+  body fall itself. Without the velocity the copy fell where it stood and slid to the host's
+  place as it got up.
+- The host notes each velocity where the rules lay an actor down (`Game::take_throws`), so a
+  blast, `PushActorAway`, a swinging trap and a perk's knockdown all go the same way, and a
+  push on one that lies already too. It notes nothing without a guest. The players' own bodies
+  are left out.
+- The throw and the lying state come in either order. Told first, the throw waits up to a
+  second for the fall and goes with it. Told after the fall began, it is given to the whole
+  body. A copy whose fall had its throw, or that has lain longer than that second, is pushed
+  as the host pushes a body that lies. A throw still waiting when the NPC is seen to get up
+  is dropped: it was of the fall that is over.
+- A throw knocks nobody down, and is not for the dead: an actor that one script pushes and
+  kills (`PushActorAway`, then `KillActor`) is thrown as it dies on the host only, as before
+  there was a throw to tell. Lost, or told by nobody (a host without
+  the tag), the copy falls where it stands and gets up at the host's place, as before. The two
+  falls may differ a little even so; the next section brings them together.
+- This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
+  is none to tell.
+
+## Where it lies (#9971)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 8 | lies | Where the knocked-down NPC's body is now: the place of its ragdoll's first body, a person's pelvis (three `f32`), how that is turned and how the chest is (a quaternion of four `i16` each, as in `repl::PoseBone`), and a byte of flags: at rest (1), it has a chest (2), lies face up or down (4, 8), left side up or down (16, 32) |
+
+29 bytes, 38 with the act's head. A place that is not finite or past 4,000,000 units, a turn
+that is no unit quaternion, both sides of a pair, a set bit nobody uses or a chest that is not
+said to be there makes the packet invalid. Packets are cut at the lane's 1,024 bytes, so 26 of
+these go in one.
+
+Both games run a ragdoll of their own, and the same throw gives similar falls, not the same.
+
+- **Told.** While the body moves, ten times a second with a new count each time, one copy: the
+  next replaces a lost one. At rest it is a state like swimming: one count for as long as
+  nothing changes, told three times at once and again every second, so a guest that comes later
+  has it too. Once more as it gets up, from where. The dead are told by their whole pose
+  (`replication::corpses_out`).
+- **Steered.** A guest pulls its own falling ragdoll there ([ragdoll](../spec-notes/ragdoll.md),
+  "Steering"), from the moment it has its throw, or 0.1 s into a fall without one. What is told
+  is a little old, so it is compared with where the guest's own body was 0.1 s ago, and that gap
+  is added to where the body is now: two equal falls have no gap. Told nothing for 0.2 s, it
+  falls on by itself; one told to be at rest stays so for 4 s.
+- **Lying in sight it is left as it lies.** Out of every camera's view for half a second, and
+  not looked through, a body more than 10 units or 15° from the host's is moved there as one
+  piece. One that lay before the guest came is moved at once. The host's whole pose of a body at
+  rest goes before both.
+- **Getting up** it starts where it lies here and on the side it lies on here: the clip has to
+  fit the body on the screen. The way to the host's place and heading goes over the last 60 % of
+  the clip, when it rises. More than 256 units off, it is at the host's
+  place as soon as it rises.
+- The log of a guest says at each get-up how far off the body lay, how it was turned, and which
+  side was up in both games.
+- **A peer without the tag** skips it, one without the lane is sent nothing. The copy then lies
+  where its own fall took it, and gets up from there.
+
+## A player's fall
+
+[design] Feature 5983 revision 1 is optional on each link. Its kind-32 body holds
+one player act. Tags 7 and 8 on 6398 remain the host's NPCs'. The host checks
+the sender, drops copies and relays to the other subscribers, even when it
+cannot see the player. The usual act rate and packet limits apply.
+The host counts accepted acts per slot and tag on relay, so other guests
+can follow a player whose own game started counting from zero again.
+
+| Tag | After the player and wrapping count |
+|---|---|
+| 9 | Place as in player state, then 0 for a launch or 1 for another push, then three signed 16-bit velocities in whole game units per second |
+| 10 | Place, then the tag 8 body at rest |
+
+[design] The player's game tells each shove it takes once, whatever caused it.
+Skip a zero or non-finite shove. Limit each axis to 4096 units/s and reject
+larger values on receipt. A shove can precede the lying state or the local
+body by up to one second. Launch the whole body from the pose on this screen,
+even if it has just started falling. Push an already fallen body at its pelvis.
+Only the ordinary lying flag starts and ends the fall. Death wins over it.
+With a lost packet or no agreement, the ordinary fall still works.
+
+[design] While lying still, tell the resting pose again for late arrivals.
+Move a copy as one piece only if it lay before it was drawn here or out of
+sight, within 4096 units of its player's feet. A resting pose never launches
+a body. Discard pending work on departure, loading, loss or a change of place.
+Start the get-up over the local body and close the gap to the player's feet
+and heading during the rising part of the clip.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
 the host, so there is no clip to tell and its copy plays its own; and the timing within an
-automatic weapon's burst.
+automatic weapon's burst. A knocked-down body's limbs lie as they fell in each game until it is
+at rest and out of sight, and one that lies on its other side on a guest stays on it while it
+is seen.

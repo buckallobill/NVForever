@@ -269,6 +269,17 @@ the ragdoll body nearest the hit point gets an impulse there along the shot (140
 per second for a shot, 220 for a blow, × 1.6 for a power attack). The killing hit's shove
 is the ragdoll's first.
 
+**Steering** [design] (`crates/fnv-phys/src/ragdoll/steer.rs`; a co-op guest's knocked-down
+NPCs, [coop-anim-sync](../design/coop-anim-sync.md) "Where it lies"). Two games of one co-op session each run the ragdoll of an actor knocked down in
+both, and the same throw gives similar falls, not the same one. A falling ragdoll can be
+steered to where the other game's was at the same moment (`PhysWorld::steer_ragdoll`).
+Before each physics step every body gets the same level change of velocity, from the gap of
+the first body (the pelvis), and the chest and the pelvis are turned, the chest first; speed,
+force, spin and torque are capped (`SteerParams`) and the bodies stay dynamic, so walls stop
+them. The height is left to gravity. Once the pelvis or the chest touches something only
+small corrections are made, one lying on the wrong side is left so, and after half a second
+of lying the steering ends, since setting a velocity keeps a body awake.
+
 **Bones.** Every frame the bodies' poses are written to their bones: while the ragdoll
 moves, each body drawn between its poses before and after the last physics step, by the
 share of a step the clock has gone since (physics.md §5.2; the pose before the step is

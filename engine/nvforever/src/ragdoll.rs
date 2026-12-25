@@ -397,8 +397,8 @@ pub struct Corpse {
     pub(crate) body_of: Vec<Option<usize>>,
     /// The ragdoll is in the physics world.
     pub live: bool,
-    /// It died in sight here and its ragdoll took the pose as it was (`deaths.rs`): a co-op
-    /// guest keeps its own fall, not the host's resting pose (`coop::replication`).
+    /// It died in sight here (`deaths.rs`): a co-op guest moves it to where the host's lies
+    /// only while nobody here sees it (`coop::replication::corpses_in`).
     pub fell_here: bool,
     /// The velocity its bodies start with (game units a second, game space): a knockdown's
     /// shove (`knockouts.rs`); used once.
@@ -500,6 +500,12 @@ impl Corpse {
     /// Per ragdoll body, its bone's index in the skeleton (`crate::dismember` cuts by it).
     pub fn body_bones(&self) -> &[usize] {
         &self.bones
+    }
+
+    /// One of `n` ragdoll bodies, not in the physics world.
+    #[cfg(test)]
+    pub(crate) fn with_bones(n: usize) -> Corpse {
+        Corpse { bones: vec![0; n], ..Default::default() }
     }
 }
 
@@ -634,7 +640,7 @@ type Waiting = (
 
 /// Put waiting corpses' ragdolls in the world where the ground is loaded, and pass on
 /// the frame's shoves.
-fn start(
+pub(crate) fn start(
     mut phys: ResMut<PhysState>,
     mut ragdolls: ResMut<Ragdolls>,
     mut pushes: MessageReader<ActorPush>,
@@ -788,14 +794,22 @@ fn start(
         }
     }
     for p in pushes.read() {
+        ragdolls.push(&mut phys, p);
+    }
+}
+
+impl Ragdolls {
+    pub(crate) fn push(&mut self, phys: &mut PhysState, p: &ActorPush) -> bool {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
-        if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
-            ragdolls.pushes += 1;
-            ragdolls.shoved.insert(p.form_id);
-            if at_rest {
-                ragdolls.shoved_at_rest.insert(p.form_id);
-            }
+        if !phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
+            return false;
         }
+        self.pushes += 1;
+        self.shoved.insert(p.form_id);
+        if at_rest {
+            self.shoved_at_rest.insert(p.form_id);
+        }
+        true
     }
 }
 
@@ -1388,7 +1402,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1471,7 +1485,7 @@ mod tests {
     }
 
     /// A clip of no tracks, one second long.
-    fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
+    pub(crate) fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
         Arc::new(nvf_assets::anim_play::BoundClip {
             clip: Arc::new(nvf_assets::anim_play::Clip {
                 name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
@@ -1491,7 +1505,7 @@ mod tests {
     /// its root upright at the origin) on a loaded cell. Its ragdoll is one sphere on its
     /// pelvis: of radius -1 when `empty` (it converts to no body: a build of no bodies),
     /// else 8. `death`: its clips have a death pose; `refused`: the failing-build aid names it.
-    fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
+    pub(crate) fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
         use fnv_collide::ragdoll::RagdollBody;
         use fnv_collide::{CollisionObject, Motion, Shape};
         let mut world = World::new();
@@ -1536,7 +1550,7 @@ mod tests {
         (world, e)
     }
 
-    fn run_start(world: &mut World) {
+    pub(crate) fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
     }

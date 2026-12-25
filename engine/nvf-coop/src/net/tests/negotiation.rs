@@ -135,6 +135,98 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     assert!(swung.is_some() && swung < counted, "{swung:?} {counted:?}");
 }
 
+/// Where the host's knocked-down NPCs lie goes to the guest that agreed to the lane, one copy
+/// while they fall, however many there are; one that did not is sent nothing. A guest's own
+/// word on it goes nowhere.
+#[test]
+fn lying_bodies_reach_only_the_guests_that_agreed_to_the_lane() {
+    use crate::acts::{Lie, What};
+    use crate::repl::PoseBone;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::ACTS);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let ids = [&new, &old].map(|g| g.id().unwrap());
+    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
+    let lie = Lie { pelvis: PoseBone::new([10.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: false, face_up: None, left_up: None };
+    let down: Vec<Act> = (0..40).map(|n| Act { who: Who::Npc(n), count: 1, what: What::Lies(lie) }).collect();
+    let before = host.sent.borrow().clone();
+    for id in ids {
+        host.send_npc_acts_once(id, &down);
+    }
+    assert_eq!(host.sent.borrow().get(&addr(3)), before.get(&addr(3)), "nothing it did not agree to");
+    assert_ne!(host.sent.borrow().get(&addr(2)), before.get(&addr(2)));
+    for g in [&mut new, &mut old] {
+        g.tick(clock);
+    }
+    assert_eq!((heard(&mut new), heard(&mut old)), (down.clone(), vec![]));
+    // A guest cannot place the host's bodies.
+    new.send_npc_acts_once(0, &down);
+    new.send_own_act(1, What::Lies(lie));
+    host.tick(clock);
+    assert_eq!(heard(&mut host), vec![]);
+}
+
+#[test]
+fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut a, mut b, mut old) = (guest(&hub, 2), guest(&hub, 3), guest(&hub, 4));
+    old.offer.without_feature(features::PLAYER_THROW);
+    let mut now = Instant::now();
+    run(&mut [&mut host, &mut a, &mut b, &mut old], &mut now, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| s.iter().any(|e| matches!(e, Event::Welcomed(_)))));
+    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
+    let what = acts::player_throw(state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
+    let own = |id| Act { who: Who::Player(id), count: 1, what };
+    let id = a.id().unwrap();
+    let msg = Msg::Acts(vec![own(id)]);
+    let mut packet = encode(&msg);
+    assert_eq!(decode(&packet), Some(msg));
+    assert_eq!(extension(&packet).unwrap().0, features::PLAYER_THROW);
+    packet[MAGIC.len() + 1..][..4].copy_from_slice(&features::ACTS.to_le_bytes());
+    assert!(decode(&packet).is_none(), "an older lane cannot carry this act");
+    // A forged player id, and a guest that agreed only to ordinary acts.
+    host.handle(&encode(&Msg::Acts(vec![own(0)])), addr(2), now);
+    host.handle(&encode(&Msg::Acts(vec![own(old.id().unwrap())])), addr(4), now);
+    assert!(heard(&mut host).is_empty());
+    let before = host.sent.borrow().get(&addr(4)).copied();
+    a.send_own_act(1, what);
+    host.receive(now);
+    assert_eq!(heard(&mut host), [own(id)]);
+    host.send_own_act(1, what);
+    assert_eq!(host.sent.borrow().get(&addr(4)).copied(), before);
+    for g in [&mut a, &mut b, &mut old] {
+        g.receive(now);
+    }
+    assert_eq!(heard(&mut a), [own(0)]);
+    assert_eq!(heard(&mut b), [own(id), own(0)]);
+    assert!(heard(&mut old).is_empty());
+    old.send_own_act(1, what);
+    host.receive(now);
+    assert!(heard(&mut host).is_empty());
+    // Its game restarts in the same slot. Only the host knows the sender started over.
+    host.acts_in.forget(id);
+    a.send_own_act(1, what);
+    host.receive(now);
+    b.receive(now);
+    assert_eq!(heard(&mut b), [Act { count: 2, ..own(id) }]);
+    // A late subscriber gets the ordinary lying state and no old impulse.
+    let mut late = guest(&hub, 5);
+    host.set_state(PlayerState { flags: flag::LYING, ..state(1.0) });
+    run(&mut [&mut host, &mut late], &mut now, Duration::from_millis(10), |seen| {
+        assert!(!seen[1].iter().any(|e| matches!(e, Event::Acts { .. })));
+        seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state } if state.has(flag::LYING)))
+    });
+    let lie = acts::Lie { pelvis: crate::repl::PoseBone::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: None, left_up: None };
+    let rest = acts::What::PlayerRest { place: state(1.0).place, lie };
+    host.send_own_act(1, rest);
+    late.receive(now);
+    assert_eq!(heard(&mut late), [Act { what: rest, ..own(0) }]);
+}
+
 #[test]
 fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     let hub = Hub::new();
