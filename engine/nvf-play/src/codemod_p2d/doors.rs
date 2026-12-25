@@ -77,6 +77,8 @@ pub(super) struct State {
     bounds: BTreeMap<HandleToken, super::rig_box::RigBounds>,
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
     pending: Option<Trip>,
+    /// The owner is being told its mount is down.
+    landing: bool,
     target: Option<(HandleToken, aim::Pick)>,
     held: Option<(HandleToken, u32, f32)>,
     tap: bool,
@@ -236,6 +238,12 @@ impl State {
     }
     pub(super) fn frozen(&self, t: HandleToken) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mount.token == t)
+    }
+    /// A trip keeps the mod from moving or turning the mount, except while the mod is told
+    /// the mount is down: the engine set it to the door's heading and does not know which way
+    /// a rig's model faces, so a pose written then is the one to draw.
+    pub(super) fn pose_frozen(&self, t: HandleToken) -> bool {
+        !self.landing && self.frozen(t)
     }
     pub(super) fn rider_frozen(&self, id: u32) -> bool {
         self.pending
@@ -1400,8 +1408,13 @@ impl Phase2dBridge {
                 }
             });
         }
-        notify(script, sim, &trip, "placed");
+        self.notify_placed(script, sim, &trip);
         None
+    }
+    fn notify_placed(&self, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, trip: &Trip) {
+        self.lock().doors.landing = true;
+        notify(script, sim, trip, "placed");
+        self.lock().doors.landing = false;
     }
 }
 
@@ -1769,7 +1782,7 @@ pub(crate) fn remote_doors(
             b.lock()
                 .doors
                 .replicate(&trip.mount, trip.event.door, world, pos, rot);
-            notify(script.as_deref_mut(), sim, &trip, "placed");
+            b.notify_placed(script.as_deref_mut(), sim, &trip);
             notify(script.as_deref_mut(), sim, &trip, "done");
         }
     }
@@ -1834,6 +1847,10 @@ pub(crate) mod tests {
         assert_eq!(state.arrival_hold(token), Some(to(9000.).feet));
         state.pending.as_mut().unwrap().event.phase = "placed";
         assert_eq!(state.arrival_hold(token), None, "the seat holds them again once it is down");
+        assert!(state.pose_frozen(token), "the mod's own ticks do not move it until the trip is done");
+        state.landing = true;
+        assert!(!state.pose_frozen(token), "the pose written while it is told counts");
+        assert!(state.frozen(token), "and nothing else");
     }
 
     #[test]
