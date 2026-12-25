@@ -69,8 +69,8 @@ pub(super) struct State {
     dismount: bool,
     policies: BTreeMap<HandleToken, Policy>,
     any_enabled: bool,
-    /// A load door within reach of the car the player rides in while someone else drives it.
-    passenger_door: Option<u32>,
+    /// The passenger can hold Activate to leave this vehicle at a load door.
+    passenger_exit: Option<HandleToken>,
     /// What the passenger's door check last logged: (car found, door in reach).
     passenger_seen: Option<(bool, Option<u32>)>,
     colliders: BTreeMap<HandleToken, u32>,
@@ -78,7 +78,8 @@ pub(super) struct State {
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
     pending: Option<Trip>,
     target: Option<(HandleToken, aim::Pick)>,
-    held: Option<(HandleToken, u32, f32)>,
+    /// Only a driver holds on a particular door. A passenger holds on their seat.
+    held: Option<(HandleToken, Option<u32>, f32)>,
     tap: bool,
     mounted: bool,
     project: Option<Projection>,
@@ -297,9 +298,7 @@ impl Phase2dState {
         let p = self.doors.policies.get(&t).filter(|p| p.enabled)?;
         self.mount_under(p, t, actor)
     }
-    /// The car the player rides in while someone else drives it, as a door trip would take it:
-    /// for asking what its driver's activate would open. It needs no door policy of this game's
-    /// own, which a guest's copy of the car may not have.
+    /// Check reach even on a guest's copy without a local door policy.
     fn passenger_mount(&self) -> Option<Mount> {
         let (&t, v) = self.vehicles.iter().find(|(_, v)| someone_else_drives(v))?;
         let p = Policy {
@@ -591,7 +590,7 @@ pub(crate) fn pick(
     let mut st = b.lock();
     // Skip even the bike marker queries without an enabled policy. Let the
     // normal cleanup run once on dismount or when a policy is withdrawn.
-    st.doors.passenger_door = None;
+    st.doors.passenger_exit = None;
     let aboard = st.rides_with_a_driver();
     if !aboard {
         st.doors.passenger_seen = None;
@@ -624,11 +623,11 @@ pub(crate) fn pick(
         st.doors.policies.keys().find_map(|&t| st.mount_for(t, PLAYER_REF))
     };
     st.doors.mounted = mount.is_some();
-    // A passenger keeps their own activate while the car is at a load door. Any door in its
+    // Reserve a passenger's tap while the car is at a load door. Any door in its
     // reach counts: this game's copy of the driver is not asked where they look, and no line of
     // sight is taken past the other people aboard.
     let riding = aboard.then(|| st.passenger_mount()).flatten();
-    st.doors.passenger_door = riding.as_ref().and_then(|m| {
+    let passenger_door = riding.as_ref().and_then(|m| {
         let sim = sim.as_deref()?;
         let here = loc.as_deref()?;
         if here.interior.is_some() {
@@ -645,7 +644,14 @@ pub(crate) fn pick(
             m.reaches(near).then_some(r.0)
         })
     });
-    let seen = aboard.then(|| (riding.is_some(), st.doors.passenger_door));
+    if passenger_door.is_some()
+        && *state.get() == crate::PlayState::Playing
+        && st.doors.pending.is_none()
+    {
+        st.doors.passenger_exit = riding.as_ref().map(|m| m.token);
+        st.doors.mounted = true;
+    }
+    let seen = aboard.then(|| (riding.is_some(), passenger_door));
     if seen != st.doors.passenger_seen {
         if let Some((car, door)) = seen {
             info!("vehicle door: riding as a passenger, car found {car}, door in reach {door:08X?}");
@@ -721,7 +727,7 @@ pub(crate) fn pick(
     })();
     activate_mount(
         &mut st,
-        mount,
+        riding.or(mount),
         input.just_pressed(Control::Activate),
         input.pressed(Control::Activate),
         time.delta_secs(),
@@ -737,7 +743,9 @@ fn activate_mount(
 ) {
     st.doors.dismount = false;
     st.doors.tap = false;
-    let Some((t, aim::Pick { form_id: id, .. })) = st.doors.target else {
+    let target = st.doors.passenger_exit.map(|t| (t, None))
+        .or_else(|| st.doors.target.map(|(t, pick)| (t, Some(pick.form_id))));
+    let Some((t, id)) = target else {
         st.doors.held = None;
         return;
     };
@@ -748,14 +756,14 @@ fn activate_mount(
         if old != t || door != id {
             st.doors.held = None;
         } else if !down {
-            st.doors.tap = secs < crate::activate::HOLD_ACTIVATE;
+            st.doors.tap = id.is_some() && secs < crate::activate::HOLD_ACTIVATE;
             st.doors.held = None;
         } else {
             let elapsed = secs + dt;
             if secs < crate::activate::HOLD_ACTIVATE && elapsed >= crate::activate::HOLD_ACTIVATE {
-                if let Some(m) =
-                    mount.filter(|m| matches!(m.riders.get(&PLAYER_REF), Some(Attachment::Seat(_))))
-                {
+                if let Some(m) = mount.filter(|m| {
+                    m.token == t && matches!(m.riders.get(&PLAYER_REF), Some(Attachment::Seat(_)))
+                }) {
                     if m.mesh.is_some() {
                         st.doors.dismount = true;
                     } else {
@@ -848,7 +856,7 @@ impl Phase2dBridge {
     }
     pub fn reserve_activate(&self) -> bool {
         let st = self.lock();
-        st.doors.pending.is_some() || st.doors.target.is_some() || st.doors.passenger_door.is_some()
+        st.doors.pending.is_some() || st.doors.target.is_some() || st.doors.passenger_exit.is_some()
     }
     pub(crate) fn door_target(
         &self,
@@ -859,7 +867,9 @@ impl Phase2dBridge {
         let st = self.lock();
         // A passenger has no door to open: the way through is the driver's.
         if st.rides_with_a_driver() {
-            if st.doors.mounted || new.as_ref().is_some_and(|t| matches!(t.action, Action::Travel { .. })) {
+            if st.doors.passenger_exit.is_some() {
+                *new = st.passenger_exit_prompt();
+            } else if st.doors.mounted || new.as_ref().is_some_and(|t| matches!(t.action, Action::Travel { .. })) {
                 *new = None;
             }
             return;
@@ -1481,6 +1491,22 @@ fn someone_else_drives(v: &LiveVehicle) -> bool {
 impl Phase2dState {
     fn rides_with_a_driver(&self) -> bool {
         self.vehicles.values().any(someone_else_drives)
+    }
+    fn passenger_exit_prompt(&self) -> Option<Targeted> {
+        let v = self.vehicles.get(&self.doors.passenger_exit?)?;
+        if !someone_else_drives(v) || v.use_prompt == VehicleUsePrompt::None {
+            return None;
+        }
+        Some(Targeted {
+            form_id: 0,
+            name: v.spec.name.clone(),
+            action: Action::Custom("Hold to Get Out".into()),
+            distance: 0.,
+            source: aim::Source::Bounds,
+            crime: false,
+            empty: false,
+            through: None,
+        })
     }
 }
 fn valid_intent(
@@ -2173,8 +2199,7 @@ pub(crate) mod tests {
             assert!(Vec3::from_array(p).distance(Vec3::new(13., 2., 35.)) < 0.001);
         }
     }
-    #[test]
-    fn only_someone_else_at_the_wheel_makes_a_passenger() {
+    fn seated_player() -> (Phase2dBridge, HandleToken) {
         use fnv_codemod::phase2d::{SeatRole, SeatSpec};
         let b = Phase2dBridge::new();
         let t = HandleToken::new(5).unwrap();
@@ -2202,6 +2227,12 @@ pub(crate) mod tests {
             st.reconcile_objects(SavedObjectSpace::Exterior(1), |_| true);
         }
         b.engine_mount_actor(t, 1, PLAYER_REF).unwrap();
+        (b, t)
+    }
+
+    #[test]
+    fn only_someone_else_at_the_wheel_makes_a_passenger() {
+        let (b, t) = seated_player();
         assert!(!b.passenger_in_car(), "nobody drives");
         b.engine_mount_actor(t, 0, 99).unwrap();
         assert!(b.passenger_in_car());
@@ -2212,6 +2243,69 @@ pub(crate) mod tests {
         b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
         assert!(!b.passenger_in_car(), "the driver opens doors");
         assert!(b.lock().passenger_mount().is_none());
+    }
+
+    #[test]
+    fn passenger_at_gate_taps_do_nothing_and_holds_request_one_exit() {
+        for guest in [false, true] {
+            let (b, t) = seated_player();
+            b.engine_mount_actor(t, 0, 99).unwrap();
+            {
+                let mut st = b.lock();
+                st.coop_guest_mode = guest;
+                if guest {
+                    st.vehicles.get_mut(&t).unwrap().coop_net = Some(42);
+                }
+                st.doors.passenger_exit = Some(t);
+                st.doors.mounted = true;
+                let prompt = st.passenger_exit_prompt().unwrap();
+                assert_eq!(prompt.form_id, 0);
+                assert_eq!(prompt.action, Action::Custom("Hold to Get Out".into()));
+            }
+            let input = |pressed, down, dt| {
+                let mut st = b.lock();
+                let mount = st.passenger_mount();
+                activate_mount(&mut st, mount, pressed, down, dt);
+            };
+            assert!(b.reserve_activate());
+            input(true, true, 0.1);
+            input(false, false, 0.);
+            assert_eq!(b.mounted_tap(), Some(false));
+            assert!(b.lock().pending_dismount.is_empty());
+            assert!(b.take_guest_seat_requests().is_empty());
+
+            input(true, true, 0.1);
+            input(false, true, crate::activate::HOLD_ACTIVATE);
+            input(false, true, 1.);
+            input(false, false, 0.);
+            assert_eq!(b.mounted_tap(), Some(false));
+            assert!(b.take_door_intent().is_none());
+            if guest {
+                assert_eq!(b.take_guest_seat_requests(), [GuestSeatRequest::Leave { token: t }]);
+                assert!(b.lock().pending_dismount.is_empty());
+            } else {
+                let st = b.lock();
+                assert_eq!(st.pending_dismount.len(), 1);
+                let (_, token, actor) = &st.pending_dismount[0];
+                assert_eq!((*token, *actor), (t, PLAYER_REF));
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_gate_reach_cancels_a_passenger_hold() {
+        let (b, t) = seated_player();
+        b.engine_mount_actor(t, 0, 99).unwrap();
+        let mut st = b.lock();
+        let mount = st.passenger_mount();
+        st.doors.passenger_exit = Some(t);
+        activate_mount(&mut st, mount.clone(), true, true, 0.1);
+        st.doors.passenger_exit = None;
+        activate_mount(&mut st, mount.clone(), false, true, 0.1);
+        assert!(st.passenger_exit_prompt().is_none());
+        st.doors.passenger_exit = Some(t);
+        activate_mount(&mut st, mount, false, true, 1.);
+        assert!(st.pending_dismount.is_empty());
     }
 
     #[test]
