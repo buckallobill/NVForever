@@ -103,8 +103,6 @@ player's items of a form type into a container (`RemoveAllTypedItems`).
 - [design] The gear below follows the strip's own rules on leave and load. Any other locked
   hand-out is unlocked and taken off in the guest's own save. If the guest claimed the stage,
   the replay equips it again as its own story does.
-- [design] Hidden Valley's strip is not told to guests. The player empties that container by
-  hand, so no script gives a guest's gear back.
 - [observed: DeadMoney.esm SCPT 0x01001D1D, fnvtool script decompile, 2026-12-24] A lost ending puts the player's weapons into the
   bunker's container by type. [design] That does not make the bunker a place with a weapon
   check at its door.
@@ -121,8 +119,45 @@ player's items of a form type into a container (`RemoveAllTypedItems`).
   Dead Money's own strip when the character claimed NVDLC01MQ01 stage 5 and has not
   claimed NVDLC01MQ03 stage 100. On solo load require shared bunker progress and
   those stages done and undone respectively in the restored world. Hidden Valley
-  always returns on leave or solo load and cannot itself cause Villa arrival.
+  always returns on a leave, has its own rule on a solo load (below) and cannot itself
+  cause Villa arrival.
 - [design] With the strip kept, the collar stays, replay of the bunker stage brings
   the stripped character to the Villa, and its own way out removes the collar and
   restores its items. Otherwise remove the loaned gear before returning inventory.
   See `coop_joint.rs`, `functions/items.rs` and `coop/checkpoint.rs`.
+
+## Hidden Valley's strip
+
+- [observed: FalloutNV.esm SCPT 0x0015E57A, INFO 0x000E2849, fnvtool script decompile,
+  2026-12-24] The bunker's box, or the capture line, takes the player's gear into
+  HVStripContainer (0x000E3669).
+- [observed: FalloutNV.esm INFO 0x0016329B, SCPT 0x00176982, fnvtool script decompile,
+  2026-12-24] Either the line that makes the deal with the Elder or the arrival script after
+  the capture enables the footlocker, and the player loots it.
+- [observed: all script units of FalloutNV.esm, fnvtool script decompile, 2026-12-24] No script
+  gives the gear back: only those four records name the container, and none of them moves
+  anything out of it.
+- [design, owner 2026-12-11] With shared progression a guest is stripped with the host. The
+  strip takes only the agreeing guests in the host's place that share quest progress and do not
+  sit out the Brotherhood of Steel questline. The others keep their gear. No gear is handed out
+  here, so nothing is lent, unlike in Dead Money, whose strip takes everyone there.
+- [observed: FalloutNV.esm SCPT 0x0015E57A, fnvtool script decompile, 2026-12-24] The box takes the gear and moves the player to the floor below in
+  one script run. [design] So the party is counted where the host's player stood before the
+  frame.
+- [design] Each guest gets its own back when the host's player opens the footlocker, or when it
+  opens the footlocker itself, so a guest whose host never opens it is not stuck. The gear is
+  back before the container menu lists the player's items.
+- [design] When a guest takes its place in the host's run, or its stream starts again, the host
+  looks at the strip once for it. The host counts as stripped when this run saw the strip, or
+  when VMS55 stage 1 or 2 is done and the container holds something. Then the guest gets its own
+  back with the host's. Otherwise it comes back at once, so a host that loaded a save from
+  before the strip leaves nobody without gear. Dead Money's strip does not go by this rule but
+  by the host's story and place (above).
+- [design] The host tells its guests of a strip only after its own items moved, and only into a
+  container the scripts strip the player into.
+- [design] A guest's own copy of the strip script uses the same hold as the host's word, so the
+  second of the two takes nothing. It is not counted as the host's story.
+- [design, owner 2026-12-09] A solo load of a guest's save keeps the strip only when the
+  character shared progress in Still in the Dark (VMS55), its own world is past the strip
+  (stage 1 or 2 done), and the footlocker is enabled or stage 10, whose line enables it, is
+  still ahead. Otherwise the load gives the gear back. Each strip is decided on its own.

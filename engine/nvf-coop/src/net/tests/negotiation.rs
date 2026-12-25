@@ -329,6 +329,8 @@ fn only_the_agreeing_guest_gets_weapon_checks_and_only_the_host_sees_joining() {
     let checks = [
         Effect::DoorCheck { container: 3, cell: 4 },
         Effect::Checkpoint { container: 3, code: 40, except: 0, back: false },
+        Effect::Checkpoint { container: 5, code: -1, except: 0, back: false },
+        Effect::Checkpoint { container: 5, code: -1, except: 0, back: true },
         Effect::Checkpoint { container: 3, code: -1, except: 0, back: true },
     ];
     let item = pack_effects(&checks, crate::rel::ITEM_MAX).remove(0);
