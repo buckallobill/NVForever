@@ -327,6 +327,14 @@ type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVis
 /// character's key).
 type Todo = (Entity, ActorRig, bool, Option<Key>);
 
+/// What else poses legs, which [`place`] then leaves alone: code mods, the stand-ins of
+/// riding players, and the player's own ragdoll.
+type PosedElsewhere<'w> = (
+    Option<Res<'w, nvf_play::codemod_p4a::Phase4aBridge>>,
+    Option<Res<'w, crate::rider_pose::RiderPuppets>>,
+    Option<Res<'w, crate::player_knockdown::PlayerKnockdown>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place(
     time: Res<Time>,
@@ -344,7 +352,7 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
-    (bridge, riders, knock): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::rider_pose::RiderPuppets>>, Option<Res<crate::player_knockdown::PlayerKnockdown>>),
+    (bridge, riders, knock): PosedElsewhere<'_>,
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
