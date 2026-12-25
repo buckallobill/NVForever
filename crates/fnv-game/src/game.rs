@@ -2790,8 +2790,9 @@ pub struct Game<'a> {
     /// A co-op host's: the weapon each other player's actor has in hand, as its player last
     /// told it (none: bare hands). Its inventory in this world does not hold it. Not saved.
     pub coop_weapons: BTreeMap<FormId, FormId>,
-    /// A co-op host's: the player a perk-trigger script run is on behalf of, while it runs
-    /// (another player's actor that walked into a perk trigger): the script's `player` is
+    /// A co-op host's: the player a trigger's script run is on behalf of, while it runs
+    /// (another player's actor that walked into a perk trigger or a trigger that only sets
+    /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
     /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
     /// player alone ([`Game::coop_notices`]). Not set for random encounters.
     pub coop_acting: Option<FormId>,
@@ -2911,6 +2912,9 @@ pub struct Game<'a> {
     pub(crate) coop_encounters: std::sync::OnceLock<BTreeSet<FormId>>,
     /// The load order's perk-gated player triggers, found once ([`Game::coop_perk_triggers`]).
     pub(crate) coop_perk_triggers: std::sync::OnceLock<BTreeSet<FormId>>,
+    /// The load order's placed triggers every player sets off, found once
+    /// ([`Game::coop_shared_triggers`]).
+    pub(crate) coop_shared_triggers: std::sync::OnceLock<BTreeSet<FormId>>,
     /// A co-op host's connected guests with their characters and join choice
     /// (`crate::coop_joint`), by actor. Not saved: the link refills it.
     pub coop_joint_guests: BTreeMap<FormId, crate::coop_joint::JointGuest>,
@@ -4808,6 +4812,7 @@ impl<'a> Game<'a> {
             guest_lines: std::sync::OnceLock::new(),
             coop_encounters: std::sync::OnceLock::new(),
             coop_perk_triggers: std::sync::OnceLock::new(),
+            coop_shared_triggers: std::sync::OnceLock::new(),
             coop_story_wait: None,
             script_talks: Vec::new(),
             story_speakers: None,
@@ -7685,25 +7690,31 @@ impl<'a> Game<'a> {
         // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
         // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
         // `HasPerk` and what it shows or plays for the player are that player's
-        // ([`Game::coop_acting`]).
+        // ([`Game::coop_acting`]). So does one stepping into or out of a trigger that only
+        // sets the world up (`Game::coop_shared_trigger`, #6200). In both the action
+        // reference stays the guest's own actor: a script that hurts or moves whoever
+        // walked in must not do it to the host's player.
         let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
         let perk_trigger = trigger_event && self.coop_perk_trigger(r);
+        let shared_trigger = (trigger_event || event == crate::game::event::ON_TRIGGER_LEAVE) && self.coop_shared_trigger(r);
+        let for_guest = perk_trigger || shared_trigger;
         let mut acting = None;
         // In Party mode a guest's hit or kill counts as the player's on any world actor.
-        if self.coop_encounter(r) || perk_trigger || self.party_hit_counts(event) {
+        if self.coop_encounter(r) || for_guest || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
-                    if perk_trigger {
+                    if for_guest {
                         acting = Some(FormId(a));
                     }
                     subject = Some(Value::Ref(FormId::PLAYER_REF.0));
                 }
             }
             if let Some(a) = action_ref.filter(|a| self.is_coop_actor(*a)) {
-                if perk_trigger {
+                if for_guest {
                     acting = acting.or(Some(a));
+                } else {
+                    action_ref = Some(FormId::PLAYER_REF);
                 }
-                action_ref = Some(FormId::PLAYER_REF);
             }
         }
         if event == event::ON_LOAD {
