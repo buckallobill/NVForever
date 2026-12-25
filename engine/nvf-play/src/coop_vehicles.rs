@@ -6,8 +6,10 @@
 //!   its look changes, whole to a guest that joins, then [`Msg::Gone`] when it despawns, and
 //!   its dents ([`Msg::Dents`]) when they change. A guest's game stands each one up from its
 //!   own copy of the mod (`Phase2dBridge::coop_apply_host_vehicle`): the local mod's own
-//!   vehicle of that mod and key if it spawned one (so the mod's handle, its E key and its
-//!   trunk keep working), else an engine proxy made from the guest's definition. A guest
+//!   nameless vehicle of that mod and key if it spawned one (so the mod's handle, its E key
+//!   and its trunk keep working), else an engine proxy made from the guest's definition,
+//!   which the mod takes over by spawning the host's ID. An object with an ID that the guest
+//!   had itself is never the host's: it is out of the world until the guest leaves. A guest
 //!   simulates none of them: each is a kinematic body where the host's pose stream
 //!   (`crate::coop_vehicle_seats::Msg::VehiclePose`) puts it. A vehicle a guest's mod spawns
 //!   that the host has no counterpart for is ignored: neither drawn, seated nor simulated

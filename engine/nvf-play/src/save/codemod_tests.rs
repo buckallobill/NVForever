@@ -594,9 +594,8 @@ fn a_guests_saves_keep_its_own_code_mod_objects_and_looks() {
                 paint: None,
             });
             match bound {
-                CoopBind::Bound(_) => assert!(id == "own" && !link_first),
-                CoopBind::Proxy(_) => assert!(id == "theirs" || link_first),
-                _ => panic!("the guest shows the host's {id}"),
+                CoopBind::Proxy(_) => {}
+                _ => panic!("the guest shows the host's {id} beside its own"),
             }
             let key = SurfaceKey::Object(MOD.into(), id.into());
             bridge.receive_surface(key, Some(Arc::new(a_look(1.0))), Dirty::ALL);

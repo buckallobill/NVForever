@@ -6,8 +6,43 @@ pub(super) struct OwnObjects {
     /// Records no mod has claimed.
     pub saved: Vec<SavedCodemodVehicle>,
     pub bound: Vec<SavedCodemodVehicle>,
-    /// Vehicles, whose trunks are read when a save is made.
+    /// Vehicles, whose trunks are read by [`Phase2dBridge::keep_own_trunks`], or when a save
+    /// is made before that.
     pub live: Vec<LiveVehicle>,
+}
+
+/// What `v`'s trunk holds, for a save.
+pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<SavedVehicleTrunkItem> {
+    if v.trunk_base.is_none() {
+        return Vec::new();
+    }
+    if !v.trunk_initialized {
+        return v.restored_trunk_items.iter().take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS).cloned().collect();
+    }
+    let Some(Ok(inv)) = v.trunk_id.map(|id| sim.world.inspect_inventory(FormId(id))) else { return Vec::new() };
+    inv.iter()
+        .filter(|(item, count)| item.0 != 0 && *count > 0)
+        .take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS)
+        .map(|(item, count)| SavedVehicleTrunkItem { item: item.0, count: count as u32 })
+        .collect()
+}
+
+impl Phase2dBridge {
+    /// Read the trunks of a co-op guest's own vehicles while they are there: before those of
+    /// the vehicles its mods let go of are cleaned up.
+    pub(super) fn keep_own_trunks(&self, sim: &crate::sim::SimState) {
+        let mut st = self.lock();
+        let here = Some(sim.world.instance_id());
+        for v in st.own_at_join.iter_mut().flat_map(|own| &mut own.live) {
+            if v.trunk_initialized && v.trunk_world == here {
+                v.restored_trunk_items = trunk_items(v, sim);
+                v.trunk_initialized = false;
+            }
+        }
+        for v in std::mem::take(&mut st.returning) {
+            st.saved_vehicles.push(objects::vehicle_snapshot(&v, trunk_items(&v, sim)));
+        }
+    }
 }
 
 impl OwnObjects {
@@ -26,8 +61,51 @@ impl Phase2dState {
         OwnObjects {
             saved: self.saved_vehicles.clone(),
             bound: self.bindings.values().map(objects::Binding::save).collect(),
-            live: self.vehicles.values().cloned().collect(),
+            live: self.vehicles.values().chain(&self.returning).cloned().collect(),
         }
+    }
+
+    /// Co-op guest: a mod let go of `b`, one of the guest's own; it is back among the saved
+    /// ones, as it was when the guest joined.
+    pub(super) fn put_back(&mut self, b: &objects::Binding) {
+        let joined = self.own_at_join.as_ref().and_then(|own| own.bound.iter().find(|s| b.is(s)).cloned());
+        self.saved_vehicles.push(joined.unwrap_or_else(|| b.save()));
+    }
+
+    /// Co-op is over and the host's objects are gone: the guest's `own` are as they were.
+    pub(super) fn bring_back(&mut self, own: Option<OwnObjects>) {
+        for (token, mut v) in std::mem::take(&mut self.local_objects) {
+            if let Some(shown) = self.vehicles.get(&token) {
+                // The props are handles of the mod's, which it made and let go of meanwhile.
+                v.props = shown.props.clone();
+                if v.damage.dents != shown.damage.dents {
+                    v.damage.revision = shown.damage.revision.wrapping_add(1);
+                }
+            }
+            self.vehicles.insert(token, v);
+        }
+        for saved in own.iter().flat_map(|own| &own.bound) {
+            if let Some(b) = self.bindings.values_mut().find(|b| b.is(saved)) {
+                if b.save() != *saved && b.reclaim(saved) {
+                    b.replace = b.loaded;
+                }
+            }
+        }
+    }
+
+    /// Co-op guest: whether the host has a vehicle `id` of this mod.
+    pub(super) fn host_vehicle(&self, owner: &OwnerScope, id: &str) -> bool {
+        self.vehicles.values().any(|v| &v.owner == owner && v.coop_net.is_some()
+            && v.host_object.as_ref().is_some_and(|(key, _)| key == id))
+    }
+
+    /// Co-op guest: whether a mod of it holds a copy of the host's object `id`.
+    fn holds_copy(&self, owner: &OwnerScope, id: &str) -> bool {
+        self.guest_copies.iter().any(|token| {
+            let b = self.bindings.get(token).map(|b| (&b.owner, &b.object));
+            b.or_else(|| self.vehicles.get(token).and_then(|v| Some((&v.owner, v.object.as_ref()?))))
+                .is_some_and(|(o, object)| o.mod_id == owner.mod_id && object.persist_id == id)
+        })
     }
 
     pub(super) fn spawn_vehicle(
@@ -82,6 +160,7 @@ impl Phase2dState {
                 .position(|saved| same(saved) && saved.pos.iter().zip(v.last_state.pos).all(|(a, b)| (a - b).abs() < 1.0))
                 .or_else(|| self.saved_vehicles.iter().position(same))
         };
+        let claimed = saved_index.is_some();
         if let Some(idx) = saved_index {
             let saved = self.saved_vehicles.remove(idx);
             v.power_limit = saved
@@ -123,17 +202,27 @@ impl Phase2dState {
                 }
             }
         }
+        if self.coop_guest_mode && claimed {
+            // One of its own, which may stand for a vehicle of the host's from here on.
+            self.local_objects.insert(token, v.clone());
+        }
         self.phys_to_token.insert(phys_id, token);
         self.vehicles.insert(token, v);
     }
 
+    /// Whether a mod may make the object `id`. A co-op guest's own do not count: its mods make
+    /// copies of the host's.
     pub(super) fn check_spawn(&self, owner: &OwnerScope, id: &str) -> Result<(), String> {
-        if self.coop_guest_mode
-            && !self.guest_data.contains_key(&(owner.mod_id.to_string(), id.to_owned()))
-            && !self.vehicles.values().any(|v| v.coop_proxy && &v.owner == owner
-                && v.host_object.as_ref().is_some_and(|(key,_)| key == id))
-        {
-            return Err("no host object to mirror".into());
+        if self.coop_guest_mode {
+            return if self.holds_copy(owner, id) {
+                Err("duplicate persist_id".into())
+            } else if !self.guest_data.contains_key(&(owner.mod_id.to_string(), id.to_owned())) && !self.host_vehicle(owner, id) {
+                Err("no host object to mirror".into())
+            } else if self.guest_copies.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+                Err("persistent object limit reached".into())
+            } else {
+                Ok(())
+            };
         }
         if self
             .bindings

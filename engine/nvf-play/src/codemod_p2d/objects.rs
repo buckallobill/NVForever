@@ -136,6 +136,12 @@ impl Adapter for ObjectSpec {
 }
 
 impl Binding {
+    /// Whether `saved` is this object's record.
+    pub fn is(&self, saved: &SavedCodemodVehicle) -> bool {
+        saved.mod_id == self.owner.mod_id.as_ref()
+            && saved.object.as_ref().is_some_and(|o| o.persist_id == self.object.persist_id)
+    }
+
     pub fn save(&self) -> SavedCodemodVehicle {
         let mut saved = self.spec.capture(&self.owner, &self.object);
         if self.gameplay_owner != crate::vehicle_custom::VehicleOwner::None {
@@ -146,7 +152,7 @@ impl Binding {
         saved
     }
 
-    fn reclaim(&mut self, saved: &SavedCodemodVehicle) -> bool {
+    pub(super) fn reclaim(&mut self, saved: &SavedCodemodVehicle) -> bool {
         let Some(o) = &saved.object else { return false };
         let valid = match (&mut self.spec, &o.kind) {
             (ObjectSpec::Rig(r), Kind::SkinnedRig { asset_path, scale }) => {
@@ -334,11 +340,13 @@ impl Phase2dState {
         let mut changes = Vec::new();
         for (&token, b) in &mut self.bindings {
             if self.doors.frozen(token) { continue; }
-            let home = *b.object.space.get_or_insert(space);
+            // A guest's own object is out of the host's world, but for a rig the player rides.
+            let own = self.coop_guest_mode && !self.guest_copies.contains(&token);
+            let home = if own { b.object.space.unwrap_or(space) } else { *b.object.space.get_or_insert(space) };
             // The seat channel needs a local root before it can assign a guest passenger.
             let guest_mount = match &b.spec {
                 ObjectSpec::Rig(_) => self.doors.local_rider(token),
-                ObjectSpec::Mesh(_) => self.doors.policy(token).0
+                ObjectSpec::Mesh(_) => !own && self.doors.policy(token).0
                     && self.guest_data.contains_key(&(b.owner.mod_id.to_string(), b.object.persist_id.clone())),
                 ObjectSpec::WorldRef { .. } => false,
             };
@@ -405,17 +413,19 @@ impl Phase2dState {
 
     pub(super) fn retire_bindings(&mut self, owner: &OwnerScope, reload: bool) {
         self.object_events.retain(|(o, _)| o != owner);
-        self.bindings.retain(|token, b| {
-            if &b.owner != owner {
-                return true;
-            }
-            self.guest_positions.remove(token);
-            self.guest_copies.remove(token);
-            if reload && !self.coop_guest_mode {
+        let gone: Vec<HandleToken> = self.bindings.iter().filter(|(_, b)| &b.owner == owner).map(|(&t, _)| t).collect();
+        for token in gone {
+            let Some(b) = self.bindings.remove(&token) else { continue };
+            self.guest_positions.remove(&token);
+            let copy = self.guest_copies.remove(&token);
+            if self.coop_guest_mode {
+                if !copy {
+                    self.put_back(&b);
+                }
+            } else if reload {
                 self.saved_vehicles.push(b.save());
             }
-            false
-        });
+        }
         if reload && !self.coop_guest_mode {
             for v in self.vehicles.values().filter(|v| &v.owner == owner) {
                 if let Some(object) = &v.object {

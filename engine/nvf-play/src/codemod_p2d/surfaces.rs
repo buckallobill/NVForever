@@ -59,7 +59,8 @@ impl Phase2dState {
     /// The persistent object `token` is; on a guest, the host's that it shows.
     fn surface_key(&self, token: HandleToken) -> Option<SurfaceKey> {
         if let Some(b) = self.bindings.get(&token) {
-            return Some(object_key(&b.owner.mod_id, &b.object.persist_id));
+            let shown = !self.coop_guest_mode || self.guest_copies.contains(&token);
+            return shown.then(|| object_key(&b.owner.mod_id, &b.object.persist_id));
         }
         let v = self.vehicles.get(&token)?;
         let id = if self.coop_guest_mode {
@@ -77,7 +78,8 @@ impl Phase2dState {
     /// Every persistent object of this game, drawn or parked, its mod loaded or not.
     fn surface_objects(&self) -> BTreeSet<SurfaceKey> {
         self.bindings.values().map(|b| object_key(&b.owner.mod_id, &b.object.persist_id))
-            .chain(self.vehicles.values().filter_map(|v| Some(object_key(&v.owner.mod_id, &v.object.as_ref()?.persist_id))))
+            .chain(self.vehicles.values().chain(&self.returning)
+                .filter_map(|v| Some(object_key(&v.owner.mod_id, &v.object.as_ref()?.persist_id))))
             .chain(self.saved_vehicles.iter().filter_map(|s| Some(object_key(&s.mod_id, &s.object.as_ref()?.persist_id))))
             .collect()
     }
