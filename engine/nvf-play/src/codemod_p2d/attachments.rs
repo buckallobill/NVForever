@@ -93,6 +93,12 @@ impl Live {
     }
 }
 
+/// Whether somebody put down at `feet` arrives at the seat at `seat`: within 256 game units
+/// (3.7 m) [design].
+pub(super) fn arrives_at(seat: [f32; 3], feet: [f32; 3]) -> bool {
+    Vec3::from_array(seat).distance(Vec3::from_array(feet)) < 256.
+}
+
 #[derive(Default)]
 pub(super) struct Seats {
     live: BTreeMap<HandleToken, Live>,
@@ -176,6 +182,20 @@ impl Seats {
             }
         }
     }
+    /// A travel put the player down at `feet`: their seat ends there, whatever else was to end
+    /// it. Whether there was one.
+    pub(super) fn player_travels(&mut self, feet: [f32; 3]) -> bool {
+        let mut left = false;
+        for a in self.live.values_mut().filter(|a| a.actor == PLAYER_REF) {
+            if a.last.is_some_and(|f| arrives_at(f.pos, feet)) {
+                continue;
+            }
+            a.origin = Some(feet);
+            a.exit = Some(("travel", DROP));
+            left = true;
+        }
+        left
+    }
     pub(super) fn retire(&mut self, owner: &OwnerScope) {
         self.events.remove(owner);
         for a in self.live.values_mut().filter(|a| &a.owner == owner) {
@@ -196,7 +216,8 @@ impl Seats {
     ) -> Option<([f32; 3], [f32; 3], bool)> {
         let mut player = None;
         for a in self.live.values() {
-            if matches!(a.spec.anchor, ActorAnchor::Vehicle(..)) {
+            // The player who travelled away is not at the seat any more.
+            if matches!(a.spec.anchor, ActorAnchor::Vehicle(..)) || matches!(a.exit, Some(("travel", _))) {
                 continue;
             }
             let Some(pose) = a.pose() else { continue };
