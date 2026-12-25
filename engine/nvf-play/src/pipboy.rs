@@ -982,7 +982,7 @@ fn at_the_controls(ride: Option<&crate::codemod_ride::RideToggle>, seats: Option
 
 /// The Pip-Boy is up while the player's inventory is open, and in first person (on the
 /// arm; the screen menu leaves the view alone).
-fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, ride: Option<Res<crate::codemod_ride::RideToggle>>, seats: Option<Res<crate::codemod_p2d::Phase2dBridge>>) {
+fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, (ride, seats): (Option<Res<crate::codemod_ride::RideToggle>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>)) {
     if pip.manual_pose { return; }
     let inventory = active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory);
     if inventory && !matches!(pip.phase, Phase::Raising | Phase::Up) {
