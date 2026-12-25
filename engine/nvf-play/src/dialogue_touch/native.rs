@@ -180,7 +180,7 @@ fn draw(
     let caption = touch.confirm.then_some((if key.armed {"Confirm selection"}else{"Select a choice first"},48.0*units));
     {
         let _units = crate::interface::original_units();
-        crate::dialogue_menu::spawn_touch_menu(&mut commands,&key.view,&geometry,&adapted,
+        crate::dialogue_menu::spawn_touch_menu(&mut commands,&key.view,&geometry,&adapted,&Default::default(),
             menu.selected,menu.list.as_ref(),&glyphs,caption,key.camera);
     }
     reveal.0 = true;

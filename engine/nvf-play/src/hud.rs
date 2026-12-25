@@ -623,6 +623,9 @@ fn gather(
     } else {
         None
     };
+    // Nor while this player listens to another's conversation (`crate::coop_listen`), as in
+    // a conversation of its own.
+    let hidden = hidden.or_else(|| crate::coop_listen::holds_input().then_some("listening to another player's conversation"));
     let mut now = HudView { shown: hidden.is_none(), kill_cam: killcam, hidden, ..view.clone() };
     let mut sneak_who: Option<String> = None;
     // [design, #2659] Only the classic enemy piece survives playback, including its

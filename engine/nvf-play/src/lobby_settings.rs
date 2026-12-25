@@ -61,8 +61,11 @@
 //!   is a whole number kept within `min..=max` (a value outside is clamped, never refused; the
 //!   file takes any value in range, `10,000` too); a press steps through `steps`. Read it with
 //!   [`LobbySettings::number`] (the host's while a guest).
-//! - `own_switch` is a player's own row (a guest edits it, and the host does not send it).
+//! - `own_switch` is a player's own row (a guest edits it, and the host does not send it)
+//!   that only a guest's game uses: greyed for the host of an open lobby ([`GUEST_ONLY`]).
 //!   Only the progression switch is one: a guest's other rows are the host's.
+//! - `player_switch` is a player's own row every game uses, the host's too (a guest edits
+//!   it, and the host does not send it): Listen to Conversations (#5218).
 //! - Nothing else: the file, the tab, the guests' copy and the migration follow the table.
 //!
 //! Notes keep to the settings notes' budget ([`crate::settings::NOTE_BUDGET`]); a test checks
@@ -109,8 +112,11 @@ pub struct RowSpec {
     pub requires: &'static [(&'static str, &'static str)],
     pub kind: Kind,
     /// Each player's own, not the host's: a guest edits it and the host does not send it
-    /// (the quest sharing answer).
+    /// (the quest sharing answer, listening in).
     pub personal: bool,
+    /// A player's own row only a guest's game uses: greyed for the host of an open lobby
+    /// ([`GUEST_ONLY`]; the quest sharing answer). Not a personal row the host uses too.
+    pub guest_only: bool,
 }
 
 impl RowSpec {
@@ -169,19 +175,22 @@ fn switch_text(on: bool) -> &'static str {
 /// [`register`] (module notes: adding a row).
 macro_rules! lobby_rows {
     (@spec switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: false, guest_only: false }
     };
     (@spec own_switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true, guest_only: true }
+    };
+    (@spec player_switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true, guest_only: false }
     };
     (@spec own_text $sec:literal $key:literal $label:literal $note:literal max: $m:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Text { max: $m }, personal: true }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Text { max: $m }, personal: true, guest_only: false }
     };
     (@spec number $sec:literal $key:literal $label:literal $note:literal min: $mi:tt max: $ma:tt default: $d:tt steps: $st:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Number { min: $mi, max: $ma, default: $d, steps: &$st }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Number { min: $mi, max: $ma, default: $d, steps: &$st }, personal: false, guest_only: false }
     };
     (@spec choice $sec:literal $key:literal $label:literal $note:literal names: $n:tt default: $d:tt requires: $r:tt) => {
-        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Choice { names: &$n, default: $d }, personal: false }
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Choice { names: &$n, default: $d }, personal: false, guest_only: false }
     };
     ($( $sec:literal { $( $kind:ident $key:literal { label: $label:literal, note: $note:literal, $($f:ident : $v:tt),* $(,)? } ),* $(,)? } )*) => {
         /// Every row, in page order.
@@ -280,6 +289,18 @@ lobby_rows! {
             label: "Party mode",
             note: "Everyone plays as equals: any player can talk to anyone and move the shared quests on.",
             default: false,
+            requires: []
+        },
+        player_switch "listen" {
+            label: "Listen to Conversations",
+            note: "On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you.",
+            default: true,
+            requires: []
+        },
+        switch "listen-skills" {
+            label: "Listeners' skills count in conversations",
+            note: "On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all.",
+            default: true,
             requires: []
         },
         number "chat-limit" {
@@ -624,7 +645,7 @@ pub fn status_of(settings: &LobbySettings, hosting: bool, key: &str) -> Option<&
         return Some(USERNAME_LOCKED);
     }
     // The quest sharing answer is a guest's: it does nothing for the host of an open lobby.
-    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal && !matches!(r.kind, Kind::Text { .. })) {
+    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.guest_only) {
         return Some(GUEST_ONLY);
     }
     settings.status_in(ROWS, key)
@@ -732,9 +753,9 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
 
-    const A: RowSpec = RowSpec { key: "a", section: "S", label: "A", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false };
-    const B: RowSpec = RowSpec { key: "b", section: "S", label: "B", note: "n", requires: &[("a", "Needs A.")], kind: Kind::Switch { default: true }, personal: false };
-    const C: RowSpec = RowSpec { key: "c", section: "S", label: "C", note: "n", requires: &[("b", "Needs B.")], kind: Kind::Switch { default: true }, personal: false };
+    const A: RowSpec = RowSpec { key: "a", section: "S", label: "A", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false, guest_only: false };
+    const B: RowSpec = RowSpec { key: "b", section: "S", label: "B", note: "n", requires: &[("a", "Needs A.")], kind: Kind::Switch { default: true }, personal: false, guest_only: false };
+    const C: RowSpec = RowSpec { key: "c", section: "S", label: "C", note: "n", requires: &[("b", "Needs B.")], kind: Kind::Switch { default: true }, personal: false, guest_only: false };
 
     fn set(rows: &[RowSpec], s: &mut LobbySettings, key: &str, text: &str) {
         let v = LobbySettings::spec(rows, key).and_then(|r| r.normalize(text)).unwrap();
@@ -898,7 +919,7 @@ mod tests {
 
     #[test]
     fn a_choice_is_kept_by_its_name() {
-        const D: RowSpec = RowSpec { key: "level", section: "S", label: "Level", note: "n", requires: &[], kind: Kind::Choice { names: &["Off", "Easy", "Normal", "Hard"], default: "Off" }, personal: false };
+        const D: RowSpec = RowSpec { key: "level", section: "S", label: "Level", note: "n", requires: &[], kind: Kind::Choice { names: &["Off", "Easy", "Normal", "Hard"], default: "Off" }, personal: false, guest_only: false };
         assert_eq!(D.normalize(" hard "), Some("Hard".to_string()));
         assert_eq!(D.normalize("Insane"), None);
         let rows = [D];
@@ -956,14 +977,14 @@ mod tests {
         let keys = |h: &str| SECTIONS.iter().find(|(s, _)| *s == h).map(|(_, k)| k.to_vec()).unwrap();
         assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "vats-style-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
         assert_eq!(keys("Progression"), ["quest-sync"]);
-        assert_eq!(keys("Social"), ["username", "extra-coop-games", "party-mode", "chat-limit"]);
+        assert_eq!(keys("Social"), ["username", "extra-coop-games", "party-mode", "listen", "listen-skills", "chat-limit"]);
         for r in ROWS {
             assert!(SECTIONS.iter().any(|(h, k)| *h == r.section && k.contains(&r.key)), "{} is under its own section", r.key);
         }
     }
 
     #[test]
-    fn a_guest_changes_only_its_progression_switch() {
+    fn a_guest_changes_only_its_own_switches() {
         let mut app = app_with_file(None);
         let host: Vec<(String, String)> = ROWS.iter().filter(|r| !r.personal).map(|r| (r.key.to_string(), "1".to_string())).collect();
         app.world_mut().resource_mut::<LobbySettings>().set_host(Some(host));
@@ -985,6 +1006,10 @@ mod tests {
         }
         assert!(set_text(app.world_mut(), "quest-sync", "1"));
         assert!(is_on(app.world(), "quest-sync"));
+        // Listening in is each player's own too (#5218): on by default, a guest turns it off.
+        assert!(is_on(app.world(), "listen"));
+        assert!(set_text(app.world_mut(), "listen", "0"));
+        assert!(!is_on(app.world(), "listen"));
     }
 
     #[test]
@@ -994,12 +1019,15 @@ mod tests {
             let r = &ROWS[v.row];
             let lock = match r.key {
                 "username" => Some(USERNAME_LOCKED),
-                _ if r.personal => Some(GUEST_ONLY),
+                _ if r.guest_only => Some(GUEST_ONLY),
                 _ => None,
             };
             assert_eq!(v.locked, lock, "{}", r.key);
         }
         assert!(views(&s, false).iter().all(|v| v.locked.is_none()), "before a lobby is open every row is editable");
+        // A player's own row the host uses too is the host's to change (#5218).
+        let listen = views(&s, true).into_iter().find(|v| ROWS[v.row].key == "listen").expect("the listen row");
+        assert_eq!(listen.locked, None);
     }
 
     #[test]
@@ -1119,8 +1147,8 @@ mod tests {
 
     #[test]
     fn party_mode_does_not_need_shared_progression() {
-        const SHARED: RowSpec = RowSpec { key: "shared", section: "Progression", label: "Shared", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: true };
-        const PARTY: RowSpec = RowSpec { key: "party", section: "Progression", label: "Party", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false };
+        const SHARED: RowSpec = RowSpec { key: "shared", section: "Progression", label: "Shared", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: true, guest_only: true };
+        const PARTY: RowSpec = RowSpec { key: "party", section: "Progression", label: "Party", note: "n", requires: &[], kind: Kind::Switch { default: false }, personal: false, guest_only: false };
         let rows = [SHARED, PARTY];
         let mut s = LobbySettings::default();
         set(&rows, &mut s, "party", "1");
