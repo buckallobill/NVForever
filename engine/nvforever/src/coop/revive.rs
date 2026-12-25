@@ -254,7 +254,7 @@ pub(super) fn bodies(
             Rising::Up { start, length, turn, shift } => {
                 // Toward where its player stands now (as the puppet will be drawn when
                 // the clip ends), the lay-over taken off as the body rises.
-                if let Some((_, feet, yaw, _)) = p.pose(now - super::DELAY) {
+                if let Some((_, feet, yaw, _)) = p.pose(p.drawn_time(now)) {
                     let k = left(now - start, length);
                     t.rotation = (Quat::IDENTITY.slerp(turn, k) * Quat::from_rotation_z(-yaw)).normalize();
                     t.translation = Vec3::from_array(feet) + shift * k;
