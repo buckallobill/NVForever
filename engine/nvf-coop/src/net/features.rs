@@ -17,6 +17,7 @@ pub(super) const CHAT: u32 = 8124;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 const LIMIT: usize = 128;
@@ -56,6 +57,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8167 => Some("Party Host Busy"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         _ => None,
     }
 }
