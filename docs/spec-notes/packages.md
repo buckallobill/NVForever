@@ -1411,6 +1411,13 @@ listed record data the engine ignored. What each piece means, and what is built:
     (§3); a creature with none of the three flags is left as it was.
   - No Combat in Water: the creature holds its shots and blows while its character swims
     (nvforever `npc_combat`, the `ready` gate).
+    Without the flag, a swimmer still strikes no blow in close combat, person or creature,
+    until it wades or stands (`fnv_combat::swim_melee`, #7535) [observed: captures
+    p55b_swim_ghoul_7535, p55b_swim_coyote_7535, p55b_swim_lakelurk_7535,
+    p55b_swim_fiend_7535, 2026-12-24, an open lake: two blows in 11 trials of about 36 s,
+    both 250 to 300 units before the attacker had reached the player; 20 to 25 a trial on
+    dry land, and about the same pace standing in shallow water]. Not watched: a person
+    with a melee weapon in hand, and indoor pools [hypothesis: the same].
   - Immobile: the AI keeps the creature where it is, as one without movement clips
     (nvforever `residents`, log `ai: <name> cannot move (no movement animations, or
     flagged Immobile)`).

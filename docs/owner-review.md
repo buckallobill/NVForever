@@ -180,7 +180,8 @@ the bullet and note the ruling in the spec it links to.
     at once, unhurt, whatever the odds; before, it fled only once hurt and its threat
     ratios said so, and it still fought whoever attacked it. The GECK wiki says a coward
     "will always flee from combat"; from the very start is our reading, not seen in the
-    original (observer check 180 asks about the Silver Rush customer this was found on).
+    original (observer check 180: the Silver Rush customer this was found on leaves his
+    fight by the package his script gives him, which does not settle it).
     It changes every Cowardly actor in every fight. Should cowards still fight back when
     cornered, or wait until hurt? ([combat-ai §12](design/combat-ai.md))
 85. **Faction allies of the player take up fights against the player (#2794).** An actor

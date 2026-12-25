@@ -2647,6 +2647,16 @@ already talking takes over at once, same topic or another; nothing is queued or 
      player, what stage is VMS29a afterwards (`GetStage VMS29a`), and does the customer
      (00124121) run out without swinging? Then again, hitting the customer once as he
      runs: do the Van Graffs turn on the player then?
+     **Answered 2026-12-24** (#9901; captures obs_silver_rush_intro_01_alone, p55k, p55l,
+     p55o, p55p, p55q, p55r; the player stood still) [observed]: they do, once the actor has
+     detected the player, and not before. The customer does only 0.8 to 1.3 s after his
+     fight, which the package his script gives him ends after about 0.1 s: nobody draws, VMS29a stays at 0
+     and he is gone 3 to 5 s later (6 runs, 3 of them with a companion). A thug given
+     the same order notices the player within 0.3 s and the others join from 0.4 s on, VMS29a
+     200 (2 runs); the volunteer made brave after 7.5 to 7.7 s, and they join 0.1 to 0.3 s
+     later (2 runs); the volunteer as he is, cowardly, not in 5.7 s, and nobody joins (1 run).
+     Ours does the same now (combat-ai.md §10.3). Hitting the customer as he runs was not
+     tried.
 
 ## Added 2026-11-14 (Mr. House's screens after his death, #2431)
 

@@ -1843,6 +1843,198 @@ fn allies_stay_out_of_a_scripted_fight_the_player_did_not_provoke() {
     assert!(g.would_attack(helper, player));
 }
 
+/// The fighter `own` measured the player at `at` once more: `band`.
+fn measured(g: &mut Game, own: FormId, band: Band) {
+    let value = if band == Band::Detected { 50.0 } else { -50.0 };
+    let det = Detection { value, band, ..Default::default() };
+    g.detection.pairs.insert((own, FormId::PLAYER_REF), (det, g.time));
+    g.observe_threat(own, FormId::PLAYER_REF, &det, [500.0, 0.0, 0.0]);
+}
+
+/// One round after the measurements, as the engine runs it: allies, states, alarms.
+/// How many joined or were alarmed.
+fn round(g: &mut Game) -> usize {
+    let near: std::collections::BTreeMap<FormId, [f32; 3]> =
+        [(FormId(OWN_REF), [0.0; 3]), (FormId(HELPER_REF), [300.0, 0.0, 0.0]), (FormId::PLAYER_REF, [500.0, 0.0, 0.0])].into_iter().collect();
+    let joined = g.call_allies();
+    g.settle_awareness();
+    let alarmed = g.raise_alarms(&near);
+    g.awareness.take_changes();
+    joined + alarmed
+}
+
+/// `own` given StartCombat on the player, its ally `helper` watching it (or, not
+/// `watched`, only near it).
+fn scripted_fight(g: &mut Game, watched: bool) -> (FormId, FormId) {
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    only_near(g, &[OWN_REF, HELPER_REF]);
+    g.start_combat(own, FormId::PLAYER_REF);
+    if watched {
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    }
+    (own, helper)
+}
+
+#[test]
+fn allies_join_a_scripted_fight_once_the_fighter_detects_the_player() {
+    // #9901, the thug's row: he notices the player at once and the others join. Whether
+    // they saw him (call_allies) or only stood near him (his alarm, held back till then).
+    for watched in [true, false] {
+        let f = fixture();
+        let mut g = game(&f);
+        let (own, helper) = scripted_fight(&mut g, watched);
+        // His OnStartCombat blocks have not run: nobody joins, whatever he detects.
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 0, "watched {watched}");
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        measured(&mut g, own, Band::Detected);
+        assert!(!g.unprovoked_scripted_fight(own, FormId::PLAYER_REF));
+        assert_eq!(round(&mut g), 1, "watched {watched}");
+        assert!(g.would_attack(helper, FormId::PLAYER_REF));
+        // His alarm goes out once.
+        assert_eq!(round(&mut g), 0);
+    }
+}
+
+#[test]
+fn allies_wait_as_long_as_the_scripted_fighter_does_not_detect_the_player() {
+    // #9901, the volunteer's rows: made brave, he noticed the player after 7.5 s, and
+    // nobody joined before; as he is, he never did, and nobody joined at all. The
+    // Detected band StartCombat writes itself is no detection.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let player = FormId::PLAYER_REF;
+    g.tick();
+    for _ in 0..15 {
+        assert_eq!(round(&mut g), 0);
+        assert!(g.unprovoked_scripted_fight(own, player) && !g.would_attack(helper, player));
+        g.time += 0.5;
+        g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+        measured(&mut g, own, Band::Hidden);
+    }
+    // The order given again in the same fight is no detection either.
+    g.start_combat(own, player);
+    assert_eq!(round(&mut g), 0);
+    measured(&mut g, own, Band::Detected);
+    g.tick();
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+    // A fight begun anew starts from nothing.
+    g.stop_combat(own);
+    g.start_combat(own, player);
+    assert!(g.unprovoked_scripted_fight(own, player));
+}
+
+#[test]
+fn a_scripted_fighter_sent_off_by_its_script_leaves_the_fight_at_once() {
+    // #9901, the customer's row (the Silver Rush intro): his OnStartCombat gives him a
+    // Travel package that goes on during combat, and his fight ends about 0.1 s in. Ours
+    // may detect the player in that time: nobody joins all the same.
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const OUT_PACK: u32 = 0x8F6;
+    let pack = |ty, flags| PackageDef { ty, flags, ..Default::default() };
+    let player = FormId::PLAYER_REF;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(OUT_PACK), pack(PackageType::Travel, flags::CONTINUE_DURING_COMBAT));
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 0);
+    g.time += 0.11;
+    g.tick();
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert!(!g.would_attack(own, player) && !g.fighting.contains(&own));
+    assert!(g.provocations.take_notes().iter().any(|n| matches!(n, Note::RunsOut { actor, after } if *actor == own && *after < 0.5)));
+    // He notices the player a second after his fight has ended, as in the original (0.8 to
+    // 1.3 s): no ally joins and no fight starts again.
+    g.time += 1.0;
+    g.detection.pairs.insert((helper, own), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    measured(&mut g, own, Band::Detected);
+    let sees = |n: &Note| matches!(n, Note::RunawaySees { actor, after } if *actor == own && (0.9..1.5).contains(after));
+    assert_eq!(g.provocations.take_notes().iter().filter(|n| sees(n)).count(), 1);
+    assert_eq!(round(&mut g), 0);
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    assert_eq!(g.awareness.state(own), State::Normal);
+    assert!(!g.would_attack(helper, player));
+
+    // Hit by the player he stays in the fight, and his allies help him.
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    g.tick();
+    call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+    g.attacked_by(own, player);
+    assert!(g.hurt_by(own, player, [500.0, 0.0, 0.0]));
+    g.time += 0.11;
+    g.tick();
+    assert!(g.awareness.state(own).in_combat());
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, player));
+
+    // Without the flag his fight goes on, and so it does on a script package that fights.
+    for def in [pack(PackageType::Travel, 0), pack(PackageType::Guard, flags::CONTINUE_DURING_COMBAT)] {
+        let mut f = fixture();
+        f.data.package_defs.insert(FormId(OUT_PACK), def);
+        let mut g = game(&f);
+        let (own, helper) = scripted_fight(&mut g, true);
+        g.tick();
+        call(&mut g, ADD_SCRIPT_PACKAGE, OWN_REF, &[form(OUT_PACK)]);
+        g.time += 0.11;
+        g.tick();
+        assert!(g.awareness.state(own).in_combat());
+        measured(&mut g, own, Band::Detected);
+        assert_eq!(round(&mut g), 1);
+        assert!(g.would_attack(helper, player));
+    }
+}
+
+#[test]
+fn an_ordinary_package_that_goes_on_during_combat_ends_no_scripted_fight() {
+    // #9901: only the package a script put on the fighter takes it out of its fight. One of
+    // its own schedule with the same type and flag is for an actor that fights on its way.
+    use fnv_game::package::{flags, PackageDef, PackageType};
+    const ROUTE_PACK: u32 = 0x8F6;
+    let mut f = fixture();
+    f.data.package_defs.insert(FormId(ROUTE_PACK), PackageDef { ty: PackageType::Travel, flags: flags::CONTINUE_DURING_COMBAT, ..Default::default() });
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let on_route = |g: &mut Game| g.extra.entry(own).or_default().current_package = Some(FormId(ROUTE_PACK));
+    g.tick();
+    on_route(&mut g);
+    g.time += 0.11;
+    g.tick();
+    on_route(&mut g);
+    assert!(g.continues_during_combat(own) && g.awareness.state(own).in_combat());
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.would_attack(helper, FormId::PLAYER_REF));
+}
+
+#[test]
+fn a_companion_is_not_taken_for_the_attacker_in_a_scripted_fight() {
+    // #9901: the fighter a script set on the player is after the player's companion only
+    // by that order, so its allies stay out of that side of it too, until it detects the
+    // player or the companion hits it.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, helper) = scripted_fight(&mut g, true);
+    let mate = FormId(LOAFER_REF);
+    g.world.get(mate).unwrap().pos = [100.0, 0.0, 0.0];
+    g.extra.entry(mate).or_default().teammate = true;
+    g.tick();
+    let seen = Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    g.observe_threat(own, mate, &seen, [100.0, 0.0, 0.0]);
+    assert!(g.would_attack(own, mate) && g.unprovoked_scripted_fight(own, mate));
+    assert_eq!(round(&mut g), 0);
+    assert!(!g.would_attack(helper, mate) && !g.would_attack(helper, FormId::PLAYER_REF));
+    g.hurt_by(own, mate, [100.0, 0.0, 0.0]);
+    assert!(!g.unprovoked_scripted_fight(own, mate));
+}
+
 #[test]
 fn allies_do_not_take_up_a_disabled_actors_scripted_fight() {
     // #2520's smoke: the Silver Rush customer flees his scripted fight to a trigger that
