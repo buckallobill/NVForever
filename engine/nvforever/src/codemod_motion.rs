@@ -9,6 +9,9 @@
 //!   bones as local overrides, keyed `<mod id>#motion` so they never clash with
 //!   the same mod's visual-tier overrides. Higher claim priority takes a bone
 //!   first.
+//! - An actor that falls (knocked down, or killed) while a mod poses it stays in
+//!   the pose the mod wrote last until its ragdoll has the bones, so the ragdoll
+//!   starts from what was drawn ([`hold_fallen`]).
 //!
 //! `nvf_play::codemod_p4a` holds the claims and runs `on-motion-prepare`.
 
@@ -46,13 +49,16 @@ impl Plugin for CodemodMotionPlugin {
         app.init_resource::<MotionActors>()
             .add_systems(
                 PostUpdate,
-                track_claimed
+                (hold_fallen, track_claimed)
+                    .chain()
                     .after(crate::nif_mirror::MirrorSystems)
                     .in_set(BoneOverrideSystems::BeforeRecord),
             )
             .add_systems(
                 PostUpdate,
-                pose_finalize.in_set(BoneOverrideSystems::Visual),
+                (pose_finalize, pose_fallen)
+                    .chain()
+                    .in_set(BoneOverrideSystems::Visual),
             )
             .add_systems(Last, (write_capture, report))
             .add_systems(
@@ -241,6 +247,118 @@ struct MotionActors {
     /// claim so adding, removing, or reassigning another claim only
     /// invalidates the affected bones.
     last_writes: HashMap<u32, Vec<Write>>,
+    /// Actors that fell while a mod posed them, in the pose it wrote last
+    /// ([`hold_fallen`]).
+    fallen: HashMap<u32, FallenPose>,
+}
+
+/// The pose a mod had a fallen actor in, kept until its ragdoll has the bones.
+struct FallenPose {
+    writes: Vec<Write>,
+    root: Entity,
+    /// Frames of game time it has been kept.
+    frames: u32,
+}
+
+/// The override key of [`FallenPose`]s: the engine's own, no mod's.
+const FALLEN_KEY: &str = "engine#fallen";
+/// Frames a fallen actor may be without a [`crate::ragdoll::Corpse`]: it is given one the
+/// frame after the fall at the latest, one whose skeleton has no ragdoll never [design].
+const FALLEN_WITHOUT_BODY: u32 = 2;
+/// Frames its ragdoll may take to start: one not built by then is the engine's to show
+/// [design].
+const FALLEN_WAITS: u32 = 10;
+
+/// Whether a fallen actor stays in its mod's last pose, `frames` after it fell: until its
+/// ragdoll is live (the ragdoll has the bones) or the engine shows it without one.
+/// `body`: its corpse's `(live, laid_out)`, when it has one.
+fn keeps_fallen_pose(body: Option<(bool, bool)>, frames: u32) -> bool {
+    match body {
+        Some((live, laid_out)) => !live && !laid_out && frames < FALLEN_WAITS,
+        None => frames < FALLEN_WITHOUT_BODY,
+    }
+}
+
+/// Take over the last pose of each actor that fell while a mod posed it. From the frame the
+/// engine owns a fallen actor its mod's pose is dropped, and its ragdoll starts from the
+/// bones after that: without this it stood up in the game's own pose for a frame and fell
+/// from there (a rider standing on the horse's back). It holds too when the mod lets its
+/// claim go in the same step as the fall. A mod still posing the actor this frame, or
+/// playing its death on its rig (`set-death-hold`), goes on doing so. A rig's bodies are
+/// written over this pose (`codemod_rig::pose_rigs`).
+fn hold_fallen(
+    bridge: Option<Res<Phase4aBridge>>,
+    script: Option<Res<ScriptState>>,
+    frame: Option<Res<MotionFrame>>,
+    bodies: Query<Option<&crate::ragdoll::Corpse>, With<LiveSkeleton>>,
+    mut actors: ResMut<MotionActors>,
+    mut overrides: ResMut<BoneOverrides>,
+) {
+    if actors.last_writes.is_empty() && actors.fallen.is_empty() {
+        return;
+    }
+    let MotionActors {
+        last_writes,
+        fallen,
+        ..
+    } = &mut *actors;
+    let (Some(frame), Some(rt)) = (frame, script.as_deref().and_then(|s| s.rt.as_ref())) else {
+        fallen.clear();
+        return;
+    };
+    let fell = |actor: u32| {
+        let r = fnv_sim::FormId(actor);
+        !frame.death_held.contains(&actor)
+            && (rt.game.is_dead(r) || rt.game.knockout(r).is_some_and(|k| k.lying()))
+    };
+    let keeps = |root: Entity, frames: u32| {
+        bodies
+            .get(root)
+            .is_ok_and(|c| keeps_fallen_pose(c.map(|c| (c.live, c.laid_out)), frames))
+    };
+    // No game time passes in a menu: no ragdoll starts meanwhile either.
+    let passed = u32::from(frame.dt > 0.0);
+    fallen.retain(|&actor, f| {
+        f.frames += passed;
+        fell(actor) && keeps(f.root, f.frames)
+    });
+    let new: Vec<u32> = last_writes.keys().copied().filter(|&a| fell(a)).collect();
+    if new.is_empty() {
+        return;
+    }
+    let claimed: HashSet<u32> = bridge
+        .as_deref()
+        .map(|b| b.pose_claims().iter().map(|c| c.actor).collect())
+        .unwrap_or_default();
+    for actor in new {
+        // Its mod still poses it this frame: it fell after the mods were asked.
+        if claimed.contains(&actor)
+            && frame.prepared_root.contains_key(&actor)
+            && !frame.suspended.contains(&actor)
+        {
+            continue;
+        }
+        let writes = last_writes.remove(&actor).unwrap_or_default();
+        let Some(root) = writes.first().map(|w| w.root) else {
+            continue;
+        };
+        if fallen.contains_key(&actor) || !keeps(root, 0) {
+            continue;
+        }
+        info!("codemod motion: actor {actor:08X} falls from the pose its mod drew last ({} bones)", writes.len());
+        overrides.track_actor(root);
+        fallen.insert(actor, FallenPose { writes, root, frames: 0 });
+    }
+}
+
+/// Draw the fallen actors in their kept poses ([`hold_fallen`]).
+fn pose_fallen(actors: Res<MotionActors>, mut overrides: ResMut<BoneOverrides>, mut drawn: Local<bool>) {
+    if std::mem::replace(&mut *drawn, !actors.fallen.is_empty()) {
+        overrides.clear_mod(FALLEN_KEY);
+    }
+    for w in actors.fallen.values().flat_map(|f| &f.writes) {
+        overrides.set_local_override(FALLEN_KEY, w.load_order, w.root, w.bone, w.local);
+    }
 }
 
 /// One bone override written for an actor.
@@ -586,6 +704,7 @@ fn pose_finalize(
             written,
             last_writes,
             roots,
+            ..
         } = &mut *actors;
         prune_last_writes(last_writes, roots, &claims, None);
         replay_last_writes(last_writes, written, &mut overrides, &frame.suspended, None);
@@ -654,7 +773,10 @@ fn pose_finalize(
         written,
         last_writes,
         roots,
+        ..
     } = &mut *actors;
+    // The engine draws a suspended one: a pose from before that is not what it falls from.
+    last_writes.retain(|actor, _| !frame.suspended.contains(actor));
     prune_last_writes(last_writes, roots, &claims, Some((&posed, &frame.held)));
     replay_last_writes(
         last_writes,
@@ -1060,8 +1182,8 @@ mod tests {
             .add_systems(
                 PostUpdate,
                 (
-                    track_claimed.in_set(BoneOverrideSystems::BeforeRecord),
-                    pose_finalize.in_set(BoneOverrideSystems::Visual),
+                    (hold_fallen, track_claimed).chain().in_set(BoneOverrideSystems::BeforeRecord),
+                    (pose_finalize, pose_fallen).chain().in_set(BoneOverrideSystems::Visual),
                 ),
             );
         fixtures::insert_codemod_save_fixture(&mut app, &launch);
@@ -1110,6 +1232,86 @@ mod tests {
             bones,
             priority,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_fallen_actor_keeps_its_mods_pose_until_its_ragdoll_is_live() {
+        assert!(keeps_fallen_pose(None, 0), "its corpse comes in the next frame");
+        assert!(!keeps_fallen_pose(None, FALLEN_WITHOUT_BODY), "no ragdoll for its skeleton");
+        assert!(keeps_fallen_pose(Some((false, false)), 1), "waiting to start");
+        assert!(!keeps_fallen_pose(Some((true, false)), 1), "the ragdoll has the bones");
+        assert!(!keeps_fallen_pose(Some((false, true)), 1), "shown without a ragdoll");
+        assert!(!keeps_fallen_pose(Some((false, false)), FALLEN_WAITS), "never built");
+    }
+
+    /// A rider knocked down fell from standing: the mod's pose was dropped in the frame the
+    /// ragdoll took the bones.
+    #[test]
+    fn a_knocked_down_actor_falls_from_the_pose_its_mod_drew_last() {
+        use nvf_play::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let npc = 0x0010_2030u32;
+        let standing = Transform::from_xyz(0.0, 0.0, 10.0);
+        let seated = Transform::from_xyz(3.0, 4.0, 5.0);
+        // The mod keeps its claim, or lets it go in the step of the fall; or the engine only
+        // takes the actor for a conversation, which is no fall.
+        for (released, knocked) in [(false, true), (true, true), (false, false)] {
+            let (mut app, root, nodes, _d, _p) =
+                motion_test_app(npc, &[("Bip01", Transform::IDENTITY), ("Bip01 Spine1", standing)]);
+            let at = |app: &App| app.world().get::<GlobalTransform>(nodes[1]).unwrap().translation();
+            let (rider, token) = (owner("rider"), HandleToken::new(1).unwrap());
+            let bridge = app.world().resource::<Phase4aBridge>().clone();
+            bridge.apply_actions(&[Phase4aAction::Command {
+                owner: rider.clone(),
+                command: Phase4aCommand::ClaimPose { token, actor: npc, spec: ClaimSpec::default() },
+            }]);
+            app.world_mut().resource_mut::<MotionActors>().last_writes.insert(
+                npc,
+                vec![Write {
+                    key: motion_key("rider"),
+                    load_order: 0,
+                    root,
+                    bone: 1,
+                    bone_name: "Bip01 Spine1".into(),
+                    claim: PoseClaimInfo {
+                        owner: rider.clone(),
+                        token,
+                        actor: npc,
+                        spec: ClaimSpec::default(),
+                    },
+                    higher_covering: Vec::new(),
+                    local: seated,
+                }],
+            );
+            if released {
+                bridge.apply_actions(&[Phase4aAction::Command {
+                    owner: rider,
+                    command: Phase4aCommand::ReleasePose { token },
+                }]);
+            }
+            if knocked {
+                let mut script = app.world_mut().resource_mut::<ScriptState>();
+                let game = &mut script.rt.as_mut().unwrap().game;
+                assert!(game.knock_out(fnv_sim::FormId(npc), fnv_game::unconscious::Cause::Pushed, None));
+            }
+            app.world_mut().resource_mut::<MotionFrame>().suspended.insert(npc);
+            app.update();
+            let want = if knocked { seated } else { standing };
+            assert_eq!(at(&app), want.translation, "released {released}, knocked {knocked}: the first frame");
+            if !knocked {
+                continue;
+            }
+            // Its corpse waits for its ragdoll, then the ragdoll has the bones.
+            app.world_mut().entity_mut(root).insert(crate::ragdoll::Corpse::default());
+            app.update();
+            assert_eq!(at(&app), seated.translation, "what its ragdoll starts from");
+            app.world_mut().get_mut::<crate::ragdoll::Corpse>(root).unwrap().live = true;
+            app.update();
+            assert_eq!(at(&app), standing.translation, "nothing is written over the ragdoll");
+            assert!(app.world().resource::<MotionActors>().fallen.is_empty());
         }
     }
 
