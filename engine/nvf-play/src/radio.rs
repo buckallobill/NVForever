@@ -2141,6 +2141,45 @@ mod tests {
         assert_eq!(host_says(Some(&host), 0x30), Some(false), "the host has it off");
     }
 
+    /// A guest's Pip-Boy lists what the host's world has enabled, received where the guest
+    /// stands (#6188). Its own world never hears of a station placed in a cell it does not
+    /// enter: every reference here stays there as the plugin places it.
+    #[test]
+    fn a_guests_pipboy_lists_the_hosts_enabled_stations_in_its_own_range() {
+        use fnv_world::radio::{station_flags, BroadcastRange, Station};
+        // Base, placed reference, name, range, starts disabled.
+        let (near, far) = ([1000.0, 0.0, 0.0], [90_000.0, 0.0, 0.0]);
+        let world = 0x500;
+        let rows = [
+            (0x10, 0x110, "Always On", BroadcastRange::Everywhere, false),
+            (0x20, 0x120, "Everywhere", BroadcastRange::Everywhere, true),
+            (0x30, 0x130, "Short Range", BroadcastRange::Radius, true),
+        ];
+        let mut sim = SimState::over_placed(rows.map(|(base, r, ..)| crate::activate::tests::placed(r, base, 0x100)));
+        let mut places = RadioPlaces::default();
+        for (base, r, name, range, off) in rows {
+            sim.world.set_enabled(FormId(r), !off).unwrap();
+            places.station_ref.insert(base, r);
+            // In an interior nobody here enters, heard from a point outdoors.
+            let broadcast = Broadcast { range, radius: 5000.0, static_percent: 0.0, cell: 0x100, world: None, exterior: Some((world, [0.0; 3])) };
+            places.sites.insert(r, Site { base, initially_disabled: off, broadcast: Some(broadcast) });
+            places.forms.stations.insert(base, Station { form_id: base, name: Some(name.into()), flags: station_flags::RADIO_STATION, ..Default::default() });
+        }
+        let at = |position| Listener { world, interior: None, position, parent: None };
+        let set = |refs: &[u32]| refs.iter().copied().collect::<BTreeSet<u32>>();
+
+        assert_eq!(pipboy_list(&sim, &places, None, &at(near), None), [0x10], "its own world: as the plugins place them");
+        // The start of the game: the host has not enabled the others either.
+        let start = set(&[0x110]);
+        assert_eq!(pipboy_list(&sim, &places, Some(&start), &at(near), None), [0x10]);
+        // The host's scripts enabled the other two.
+        let later = set(&[0x110, 0x120, 0x130]);
+        assert_eq!(pipboy_list(&sim, &places, Some(&later), &at(near), None), [0x10, 0x20, 0x30]);
+        assert_eq!(pipboy_list(&sim, &places, Some(&later), &at(far), None), [0x10, 0x20], "the range is measured from the guest");
+        // One the host's world has off is not listed, whatever this world says.
+        assert_eq!(pipboy_list(&sim, &places, Some(&set(&[0x120])), &at(near), None), [0x20]);
+    }
+
     /// Play Music off silences a station's songs and leaves its talk; on changes
     /// nothing (#8455).
     #[test]
