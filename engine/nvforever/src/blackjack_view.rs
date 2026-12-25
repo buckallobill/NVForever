@@ -356,7 +356,7 @@ fn show(
         table_camera.set_if_neq(crate::roulette_view::TableCamera(Some((at, FOV_DEG))));
     }
     let now = time.elapsed_secs();
-    pose(&drawn.models, &s.shown, s.discard.as_ref(), s.reveal, now, model_of, &mut transforms, &mut visibility);
+    pose(&drawn.models, &s.shown, s.discard.as_ref(), s.reveal, now, s.speed, model_of, &mut transforms, &mut visibility);
     // The arrow at the hand being played, after a split.
     let split = s.table.hands.len() == 2 && s.table.phase == fnv_game::blackjack::Phase::Playing;
     for (i, a) in drawn.arrows.iter().enumerate() {
@@ -527,6 +527,7 @@ fn pose(
     discard: Option<&(f32, Vec<Shown>)>,
     reveal: Option<f32>,
     now: f32,
+    speed: nvf_play::casino_speed::CasinoSpeed,
     slot: fn(Seat) -> usize,
     transforms: &mut Query<&mut Transform>,
     visibility: &mut Query<&mut Visibility>,
@@ -536,13 +537,13 @@ fn pose(
     if let Some((since, cards)) = discard {
         for c in cards {
             if let Some(m) = on_table.get_mut(slot(c.seat)).filter(|_| c.index < 7) {
-                m[c.index] = Some((-1.0, Some(now - since)));
+                m[c.index] = Some((-1.0, Some(speed.clock(now - since))));
             }
         }
     }
     for c in shown {
         if let Some(m) = on_table.get_mut(slot(c.seat)).filter(|_| c.index < 7 && now >= c.since) {
-            m[c.index] = Some((now - c.since, None));
+            m[c.index] = Some((speed.clock(now - c.since), None));
         }
     }
     for (m, slots) in models.iter().zip(&on_table) {
@@ -567,7 +568,7 @@ fn pose(
                     //, so the pause after it is the logic's.
                     let clip = m.clip("Dealer_Reveal");
                     let own = clip.map_or(1.0, |c| (c.stop - c.start) / c.frequency.max(1e-3));
-                    let t = (now - reveal.unwrap_or(now)) * own / nvf_play::blackjack::REVEAL_SECONDS;
+                    let t = (now - reveal.unwrap_or(now)) * own / speed.scale(nvf_play::blackjack::REVEAL_SECONDS);
                     let mut tr = sampled(&m.rig, clip, card.node, clip_time(clip, t));
                     tr.translation += card.spread;
                     tr
