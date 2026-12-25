@@ -167,7 +167,9 @@ impl Seats {
             .find_map(|at| crate::codemod_p2b::attachment_spot(a.actor, at))
     }
     pub(super) fn detach(&mut self, owner: &OwnerScope, token: HandleToken, exit: AttachmentExit) {
-        if let Some(a) = self.live.get_mut(&token).filter(|a| &a.owner == owner) {
+        // A travel has ended it already: the player is not put back beside the seat.
+        let travelled = |a: &Live| matches!(a.exit, Some(("travel", _)));
+        if let Some(a) = self.live.get_mut(&token).filter(|a| &a.owner == owner && !travelled(a)) {
             a.exit = Some(("explicit", exit));
         }
     }
