@@ -250,6 +250,14 @@ pub fn needle_angle(rads: f64) -> f32 {
     (rads.clamp(0.0, NEEDLE_MAX_RADS) - NEEDLE_BIND_RADS) as f32 * NEEDLE_DEGREES_PER_RAD
 }
 
+/// The tab the knob stands for: the page's tab, but the DATA page's co-op Social tab
+/// (`nvf_play::pipboy::Page::SOCIAL_TAB`, NVForever's own, past the dial's five marks) keeps
+/// Quests' mark, the tab it follows on the line [design, #6648].
+fn knob_tab(pip: &nvf_play::pipboy::PipBoy) -> usize {
+    use nvf_play::pipboy::Page;
+    if pip.page == Page::Data && pip.tab() == Page::SOCIAL_TAB { 2 } else { pip.tab() }
+}
+
 /// Where the tab knob turns to for tab `tab`, degrees about its shaft from its bind pose.
 pub fn knob_angle(tab: usize) -> f32 {
     (KNOB_BIND_TAB - tab as i32) as f32 * KNOB_DEGREES_PER_TAB + KNOB_BIND_OFFSET
@@ -500,7 +508,7 @@ pub(crate) fn turn_controls(
     mut shapes: ControlShapes,
 ) {
     let readings = if pip.on_arm() {
-        Readings { rads: rads(script.map(Into::into)), tab: Some(pip.tab()), row: list_row(&pip, stats.as_deref(), data.as_deref(), &active, inventory.as_deref(), map.as_deref(), items.as_deref()) }
+        Readings { rads: rads(script.map(Into::into)), tab: Some(knob_tab(&pip)), row: list_row(&pip, stats.as_deref(), data.as_deref(), &active, inventory.as_deref(), map.as_deref(), items.as_deref()) }
     } else {
         Readings::default()
     };

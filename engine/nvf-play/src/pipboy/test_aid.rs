@@ -4,7 +4,7 @@
 //! - `open`: press Tab (the inventory opens and the Pip-Boy comes up);
 //! - `close`: put it away;
 //! - `page=stats|items|data`: show a page;
-//! - `tab=<0-4>`: show a tab of the page shown;
+//! - `tab=<0-5>`: show a tab of the page shown (5: the DATA page's co-op Social tab, in a session);
 //! - `key=<down|up|use|drop|pgdn|back>`: a key of the ITEMS list (`back`: Backspace,
 //!   out of a Misc folder);
 //! - `point=<x>:<y>`: put the pointer on that point of the canvas (1024 x 768 from its
@@ -134,7 +134,7 @@ fn step(s: &str) -> Option<Step> {
             }),
             ("hotkey", "off") => Step::Hotkey(None),
             ("hotkey", n) => Step::Hotkey(Some(n.trim().parse::<usize>().ok().filter(|n| (1..=8).contains(n))? - 1)),
-            ("tab", t) => Step::Tab(t.trim().parse().ok().filter(|t| *t < 5)?),
+            ("tab", t) => Step::Tab(t.trim().parse().ok().filter(|t| *t <= super::Page::SOCIAL_TAB)?),
             ("key", k) => Step::Key(match k.trim() {
                 "down" => Command::Down,
                 "up" => Command::Up,

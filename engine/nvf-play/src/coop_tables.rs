@@ -104,6 +104,8 @@ pub struct Tables {
     pub listen: bool,
     /// The host: players in the session that negotiated Listen to Conversation (the host too).
     pub listen_peers: Vec<u8>,
+    /// The host: chat positions for peers that are connected and out of loading screens.
+    pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

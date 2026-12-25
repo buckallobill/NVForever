@@ -43,6 +43,7 @@
 //!
 //! Test aid `NVF_PLAY_TEST_CHAT=<seconds>:<step>[,…]` (on the world aids' clock,
 //! `crate::pause::AidTime::world_secs`): `say=<text>` sends a message as if typed and sent;
+//! `whisper=<player id>=<text>` whispers to that player;
 //! `type=<text>` opens the line showing that text (for a shot); `close` closes it. The text
 //! cannot hold a comma.
 //!
@@ -299,8 +300,19 @@ pub struct Delivery {
 pub struct Room {
     /// Every player in the session that negotiated chat (the host's id too).
     pub players: Vec<u8>,
-    /// The players near the sender who may overhear a whisper: the host decides, by position.
-    pub near_sender: Vec<u8>,
+    /// Places and feet as known by the host.
+    pub spots: HashMap<u8, (u32, [f32; 3])>,
+}
+
+/// [design] About three metres from either end of a whisper, in game units.
+pub const OVERHEAR_RANGE: f32 = 210.0;
+const _: () = assert!(OVERHEAR_RANGE > 100.0 && OVERHEAR_RANGE < 400.0);
+
+impl Room {
+    fn near(&self, listener: u8, speaker: u8) -> bool {
+        let (Some(&(place, at)), Some(&(other, feet))) = (self.spots.get(&listener), self.spots.get(&speaker)) else { return false };
+        place == other && Vec3::from(at).distance_squared(Vec3::from(feet)) <= OVERHEAR_RANGE * OVERHEAR_RANGE
+    }
 }
 
 /// The host's side of chat: puts a guest's parts together, checks them, and says who gets
@@ -350,7 +362,7 @@ impl HostChat {
                 if room.players.contains(&from) {
                     out.push(self.delivery(from, from, Kind::Whisper, msg.other, &text));
                 }
-                for &near in room.near_sender.iter().filter(|&&n| n != from && n != msg.other && room.players.contains(&n)) {
+                for &near in room.players.iter().filter(|&&n| n != from && n != msg.other && (room.near(n, from) || room.near(n, msg.other))) {
                     out.push(self.delivery(near, from, Kind::Overheard, msg.other, &text));
                 }
                 out
@@ -553,7 +565,7 @@ impl Chat {
 
 // ---- in the game ----------------------------------------------------------------------
 
-/// The most messages kept for the chat line's look back (and later the Social tab's list)
+/// The most messages kept for the chat line and the Social tab
 /// [design: a long evening's talk; the log file keeps every one].
 pub const HISTORY_MAX: usize = 1000;
 /// The messages shown over the chat line while it is open [design].
@@ -566,8 +578,23 @@ pub struct ChatLine {
     pub text: String,
     /// The most characters the line takes: the host's limit, as the lobby says it.
     pub limit: usize,
-    /// Lines sent since [`net`] last ran.
-    sent: Vec<String>,
+    /// The Chat control's key as bound (for the Pip-Boy Social tab's hint).
+    pub key: Option<KeyCode>,
+    /// The Chat control's mouse binding, used for the Social hint if no key is assigned.
+    pub mouse: Option<MouseButton>,
+    /// The Pip-Boy Social tab's Chat hint was clicked: the line opens there.
+    pub ask_open: bool,
+    /// The line is open on the Pip-Boy's Social tab, drawn in its pane (not at the screen's foot).
+    pub in_pipboy: bool,
+    /// The player the line whispers to; none: for everyone.
+    pub to: Option<u8>,
+    /// The Pip-Boy Social tab's Whisper asked for this player: the line opens as a whisper.
+    pub(crate) ask_whisper: Option<(u8, String)>,
+    /// The recipient's name as the session listed it when the whisper was opened: another
+    /// name under that id is another player, and the draft is dropped.
+    whisper_name: Option<String>,
+    /// Lines sent since [`net`] last ran, each with its whisper's target.
+    sent: Vec<(String, Option<u8>, Option<String>)>,
 }
 
 impl ChatLine {
@@ -585,11 +612,16 @@ impl ChatLine {
 
     fn close(&mut self) {
         self.open = false;
+        self.ask_open = false;
+        self.ask_whisper = None;
+        self.to = None;
+        self.whisper_name = None;
+        self.in_pipboy = false;
         self.text.clear();
     }
 
     fn has_pending(&self) -> bool {
-        self.open || !self.text.is_empty() || !self.sent.is_empty()
+        self.ask_open || self.ask_whisper.is_some() || self.open || !self.text.is_empty() || !self.sent.is_empty()
     }
 
     fn clear_pending(&mut self) {
@@ -623,12 +655,19 @@ fn social_busy(social: Option<&crate::coop_social::Social>) -> bool {
 
 /// What can keep the chat line shut: an open menu, a social question on screen, another text box.
 type LineGates<'w> = (Option<Res<'w, crate::menu::ActiveMenu>>, Option<Res<'w, crate::coop_social::Social>>, Option<Res<'w, crate::bindings::KeyboardCapture>>);
+/// What can sit over the Pip-Boy: the pause menu, a message box (a script's, the stats tiles', the held-key flag).
+type PipCovers<'w> = (Option<Res<'w, crate::pause::Paused>>, Option<Res<'w, crate::script::ScriptState>>, Option<Res<'w, crate::tiles::stats_menu::StatsTiles>>, Option<Res<'w, crate::pipboy::KeysTaken>>);
+
+/// Whether the Social tab is the page the keys reach: the Pip-Boy up on its DATA page's Social
+/// tab, with nothing over it (the pause menu, a message box).
+fn social_tab_live(p: &crate::pipboy::PipBoy, paused: bool, covered: bool) -> bool {
+    p.open() && p.social && p.page == crate::pipboy::Page::Data && p.tab() == crate::pipboy::Page::SOCIAL_TAB && !paused && !covered
+}
 /// What the chat band's words are drawn with: the game's font and its image store.
 type FontParams<'w> = (Option<Res<'w, nvf_assets::GameData>>, Option<Res<'w, bevy::image::CompressedImageFormatSupport>>, ResMut<'w, Assets<Image>>);
 
-/// The Chat control opens the line (in a negotiated session, playing, no menu or question up);
-/// while it is open the typed text is its own, Enter sends, Escape drops, Backspace takes a
-/// letter back, and no key press this frame reaches the game.
+/// Open the chat line in play or on the Social tab. While typing, consume the keys
+/// before the game or the Pip-Boy sees them.
 #[allow(clippy::too_many_arguments)]
 fn type_line(
     mut typed: MessageReader<bevy::input::keyboard::KeyboardInput>,
@@ -638,22 +677,46 @@ fn type_line(
     tables: Option<Res<crate::coop_tables::Tables>>,
     state: Option<Res<State<crate::PlayState>>>,
     (active, social, capture): LineGates,
+    (pip, covers): (Option<Res<crate::pipboy::PipBoy>>, PipCovers),
 ) {
     use bevy::input::keyboard::Key;
     let events: Vec<_> = typed.read().filter(|k| k.state.is_pressed()).cloned().collect();
     let in_session = crate::coop_tables::Tables::in_session(tables.as_deref()) && tables.as_deref().is_some_and(|t| t.chat);
     let playing = state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Playing);
+    let binding = bindings.as_deref().map(|b| b.get(crate::bindings::Control::Chat)).unwrap_or_default();
+    if (line.key, line.mouse) != (binding.key, binding.mouse) {
+        line.key = binding.key;
+        line.mouse = binding.mouse;
+    }
+    // The Pip-Boy up on its DATA page's Social tab (`crate::pipboy::Page::SOCIAL_TAB`).
+    let (paused, script, tiles, taken) = covers;
+    let covered = taken.as_deref().is_some_and(|t| t.held_for_message())
+        || crate::pipboy::box_holds_keys(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), tiles.as_deref());
+    let loading = state.as_deref().is_some_and(|s| *s.get() == crate::PlayState::Loading);
+    let social_tab = !loading && pip.as_deref().is_some_and(|p| social_tab_live(p, paused.as_deref().is_some_and(|p| p.0), covered));
+    let same_recipient = |id: u8, label: &str| tables.as_deref().is_some_and(|t| t.names.contains_key(&id) && t.name(id) == label);
+    // Only taken when set: an idle frame must not mark the line changed.
+    let asked = line.ask_open && std::mem::take(&mut line.ask_open);
+    let whisper = if line.ask_whisper.is_some() { line.ask_whisper.take() } else { None };
+    let whisper = whisper.filter(|(id, label)| same_recipient(*id, label));
     if !line.open {
-        let free = in_session && playing && active.as_deref().is_none_or(|a| a.0.is_none()) && !capture.as_deref().is_some_and(|c| c.0) && !social_busy(social.as_deref());
-        if free && crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Chat, |k| keys.just_pressed(k), |m| mouse.just_pressed(m)) {
+        let free = playing && active.as_deref().is_none_or(|a| a.0.is_none());
+        let pressed = crate::bindings::binding_just_pressed(bindings.as_deref(), crate::bindings::Control::Chat, |k| keys.just_pressed(k), |m| mouse.just_pressed(m));
+        if in_session && !capture.as_deref().is_some_and(|c| c.0) && !social_busy(social.as_deref())
+            && ((free && pressed) || (social_tab && (pressed || asked || whisper.is_some()))) {
             line.open = true;
+            line.in_pipboy = social_tab;
+            let target = whisper.filter(|_| social_tab);
+            line.to = target.as_ref().map(|(id, _)| *id);
+            line.whisper_name = target.map(|(_, label)| label);
             line.text.clear();
-            info!("co-op chat: line open");
+            info!("co-op chat: line open{}", if social_tab { " (Pip-Boy Social tab)" } else { "" });
             keys.clear();
         }
         return;
     }
-    if !in_session || !playing {
+    let recipient_changed = line.to.zip(line.whisper_name.as_deref()).is_some_and(|(id, label)| !same_recipient(id, label));
+    if !in_session || recipient_changed || if line.in_pipboy { !social_tab } else { !playing } {
         line.close();
         return;
     }
@@ -667,7 +730,9 @@ fn type_line(
             Key::Enter => {
                 let text = std::mem::take(&mut line.text);
                 if !text.trim().is_empty() {
-                    line.sent.push(text);
+                    let to = line.to;
+                    let label = line.whisper_name.take();
+                    line.sent.push((text, to, label));
                 }
                 line.close();
                 break;
@@ -702,27 +767,98 @@ fn chat_aid(time: crate::pause::AidTime, mut steps: Local<Option<Vec<(f32, Strin
         let (_, step) = steps.remove(0);
         info!("test aid NVF_PLAY_TEST_CHAT: {step}");
         match step.split_once('=') {
-            Some(("say", text)) => line.sent.push(text.to_string()),
+            Some(("say", text)) => line.sent.push((text.to_string(), None, None)),
+            // `whisper=<player id>=<text>`: a whisper to that player.
+            Some(("whisper", rest)) => match rest.split_once('=').and_then(|(to, text)| Some((to.trim().parse::<u8>().ok()?, text))) {
+                Some((to, text)) => line.sent.push((text.to_string(), Some(to), None)),
+                None => warn!("test aid NVF_PLAY_TEST_CHAT: {step:?}: expected whisper=<player id>=<text>"),
+            },
             Some(("type", text)) => {
                 line.open = true;
                 line.text = text.to_string();
             }
             _ if step == "close" => line.close(),
-            _ => warn!("test aid NVF_PLAY_TEST_CHAT: {step:?} is not a step (say=, type=, close)"),
+            _ => warn!("test aid NVF_PLAY_TEST_CHAT: {step:?} is not a step (say=, whisper=, type=, close)"),
         }
     }
 }
 
 /// The players a message reaches as the host sees the room: every player that negotiated chat.
-fn room_of(tables: &crate::coop_tables::Tables) -> Room {
+fn room_of(tables: &crate::coop_tables::Tables, own: Option<(u32, [f32; 3])>) -> Room {
     if !tables.chat {
         return Room::default();
     }
     let mut players = tables.chat_peers.clone();
     players.sort_unstable();
     players.dedup();
-    Room { players, near_sender: Vec::new() }
+    let mut spots = tables.chat_spots.clone();
+    if let Some((me, spot)) = tables.me.zip(own) {
+        spots.insert(me, spot);
+    }
+    Room { players, spots }
 }
+
+/// The chat log's file for a day: `<home>/logs/chat-YYYY-MM-DD.txt` [design, #6648: one
+/// file a day, never deleted].
+pub fn log_path(home: &std::path::Path, date: &str) -> std::path::PathBuf {
+    home.join("logs").join(format!("chat-{date}.txt"))
+}
+
+/// One message as the log writes it: the time, then the sender and how this player got it,
+/// then the text, on one line (the text is cleaned already: no line break can be in it).
+/// `[21:04:09] Ann: hello`, `[21:04:12] Ann (whisper to Bo): psst`,
+/// `[21:04:15] Ann (overheard, whisper to Bo): psst`.
+pub fn log_line(time: &str, from: &str, kind: Kind, other: &str, text: &str) -> String {
+    let on_one_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let from = from.replace(on_one_line, " ");
+    let other = other.replace(on_one_line, " ");
+    match kind {
+        Kind::Public => format!("[{time}] {from}: {text}"),
+        Kind::Whisper => format!("[{time}] {from} (whisper to {other}): {text}"),
+        Kind::Overheard => format!("[{time}] {from} (overheard, whisper to {other}): {text}"),
+    }
+}
+
+/// Add `line` to the log of `date` under `home`, making the folder and file as needed.
+pub fn append_log(home: &std::path::Path, date: &str, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = log_path(home, date);
+    fnv_install::guard_write(&path, None).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")
+}
+
+/// The time and date now, on this computer's clock (UTC when its zone can't be read): the log's
+/// line time ("21:04:09") and its file's day ("2026-12-12").
+fn local_now() -> (String, String) {
+    let zone = jiff::tz::TimeZone::try_system().unwrap_or_else(|_| jiff::tz::TimeZone::unknown());
+    let now = jiff::Timestamp::now().to_zoned_datetime(zone);
+    (now.strftime("%H:%M:%S").to_string(), now.strftime("%Y-%m-%d").to_string())
+}
+
+/// What this player saw goes into the day's chat log under the NVForever home ([`log_path`]);
+/// a log that cannot be written is said once in the game's log and the game goes on.
+fn log_seen(m: &Message, tables: &crate::coop_tables::Tables, failed: &mut bool) {
+    if cfg!(test) {
+        return; // App tests must never append to the player's real log.
+    }
+    let Some(home) = fnv_install::EngineHome::default_root() else { return };
+    let (time, date) = local_now();
+    let line = log_line(&time, &tables.name(m.from), m.kind, &tables.name(m.other), &m.text);
+    match append_log(&home, &date, &line) {
+        Ok(()) => *failed = false,
+        Err(e) if !*failed => {
+            warn!("co-op chat: the chat log {} cannot be written: {e}", log_path(&home, &date).display());
+            *failed = true;
+        }
+        Err(_) => {}
+    }
+}
+
+type ChatLocation<'w> = (Option<Res<'w, crate::Location>>, Option<Res<'w, crate::player::Player>>, Option<Res<'w, State<crate::PlayState>>>);
 
 /// Each frame in a session: this player's lines out, the others' messages in; on the host,
 /// every message checked, cut and sent on to whoever negotiated chat (module notes).
@@ -734,6 +870,8 @@ fn net(
     mut line: ResMut<ChatLine>,
     lobby: Option<Res<crate::lobby_settings::LobbySettings>>,
     real: Res<Time<Real>>,
+    (loc, player, state): ChatLocation,
+    mut log_failed: Local<bool>,
     mut was_active: Local<bool>,
 ) {
     let active = tables.as_deref().is_some_and(|t| t.on && t.chat);
@@ -767,11 +905,29 @@ fn net(
         line.limit = limit;
     }
     let me = tables.me;
-    let room = room_of(&tables);
+    let incoming = if tables.actions_in.iter().any(|(_, _, g, _)| *g == crate::coop_tables::game::CHAT) {
+        tables.take_actions(crate::coop_tables::game::CHAT)
+    } else {
+        Vec::new()
+    };
+    let own = loc.as_deref().zip(player.as_deref())
+        .filter(|_| state.as_deref().is_none_or(|s| *s.get() != crate::PlayState::Loading))
+        .map(|(l, p)| (l.interior.unwrap_or(l.world), p.feet));
+    let room = if tables.host && (!line.sent.is_empty() || !incoming.is_empty()) {
+        room_of(&tables, own)
+    } else {
+        Room::default()
+    };
     let mut deliveries = Vec::new();
     if !line.sent.is_empty() {
-        for text in std::mem::take(&mut line.sent) {
-            let parts = chat.say(&text, Kind::Public, None, limit);
+        for (text, to, label) in std::mem::take(&mut line.sent) {
+            if let Some((id, expected)) = to.zip(label) {
+                if !tables.names.contains_key(&id) || tables.name(id) != expected {
+                    continue;
+                }
+            }
+            let kind = if to.is_some() { Kind::Whisper } else { Kind::Public };
+            let parts = chat.say(&text, kind, to, limit);
             info!("co-op chat: sent a message ({} characters)", text.chars().count().min(limit));
             for (table, blob) in parts {
                 if tables.host {
@@ -782,16 +938,12 @@ fn net(
             }
         }
     }
-    let incoming = if tables.actions_in.iter().any(|(_, _, g, _)| *g == crate::coop_tables::game::CHAT) {
-        tables.take_actions(crate::coop_tables::game::CHAT)
-    } else {
-        Vec::new()
-    };
     for (from, _, blob) in incoming {
         if tables.host {
             deliveries.extend(host.0.take(from, &blob, now, limit, &room));
         } else if let Some(m) = chat.receive(&blob, now) {
             info!("co-op chat: a message from player {} ({} characters)", m.from as u32 + 1, m.text.chars().count());
+            log_seen(&m, &tables, &mut log_failed);
         }
     }
     for d in deliveries {
@@ -799,6 +951,7 @@ fn net(
             for b in &d.blobs {
                 if let Some(m) = chat.receive(b, now) {
                     info!("co-op chat: a message from player {} ({} characters)", m.from as u32 + 1, m.text.chars().count());
+                    log_seen(&m, &tables, &mut log_failed);
                 }
             }
         } else {
@@ -809,6 +962,16 @@ fn net(
     }
     if chat.has_expired_bubbles(now) {
         chat.expire(now);
+    }
+}
+
+/// A message as the chat's lists show it, the players named by `name`: "Ann: text", a
+/// whisper "Ann (whisper to Bo): text", one overheard "Ann (overheard, to Bo): text".
+pub fn shown_text(m: &Message, name: &dyn Fn(u8) -> String) -> String {
+    match m.kind {
+        Kind::Public => format!("{}: {}", name(m.from), m.text),
+        Kind::Whisper => fnv_util::words::trf("{from} (whisper to {to}): {text}", &[("from", &name(m.from)), ("to", &name(m.other)), ("text", &m.text)]),
+        Kind::Overheard => fnv_util::words::trf("{from} (overheard, to {to}): {text}", &[("from", &name(m.from)), ("to", &name(m.other)), ("text", &m.text)]),
     }
 }
 
@@ -830,8 +993,9 @@ fn draw_line(
     mut last: Local<Option<(Vec<String>, Entity)>>,
 ) {
     use crate::interface::{amber, at, face as make_face, plain_font, set_line, FONT_FILES};
-    let want: Option<Vec<String>> = line.open.then(|| {
-        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| format!("{}: {}", tables.as_deref().map_or_else(|| m.from.to_string(), |t| t.name(m.from)), m.text)).collect();
+    // On the Pip-Boy's Social tab its pane draws the line (`crate::pipboy::data`).
+    let want: Option<Vec<String>> = (line.open && !line.in_pipboy).then(|| {
+        let mut rows: Vec<String> = chat.history().iter().rev().take(LINE_HISTORY).rev().map(|m| shown_text(m, &|id| tables.as_deref().map_or_else(|| id.to_string(), |t| t.name(id)))).collect();
         rows.push(format!("{} {}_", fnv_util::words::tr("Say:"), line.text));
         rows
     });
@@ -875,6 +1039,24 @@ fn draw_line(
 
 #[cfg(test)]
 mod tests {
+
+    fn social_pip() -> crate::pipboy::PipBoy {
+        let mut p = crate::pipboy::PipBoy::default();
+        p.phase = crate::pipboy::Phase::Up;
+        p.page = crate::pipboy::Page::Data;
+        p.social = true;
+        p.tabs[crate::pipboy::Page::Data.index()] = crate::pipboy::Page::SOCIAL_TAB;
+        p
+    }
+
+    /// The Chat key only reaches the Social tab when nothing sits over the Pip-Boy.
+    #[test]
+    fn social_tab_gives_way_to_pause_and_message_boxes() {
+        let p = social_pip();
+        assert!(social_tab_live(&p, false, false));
+        assert!(!social_tab_live(&p, true, false), "the pause menu is over the tab");
+        assert!(!social_tab_live(&p, false, true), "a message box is over the tab");
+    }
     use super::*;
 
     /// `blob` as the host sends it on: its sender written in.
@@ -883,7 +1065,7 @@ mod tests {
     }
 
     fn room() -> Room {
-        Room { players: vec![0, 1, 2], near_sender: Vec::new() }
+        Room { players: vec![0, 1, 2], spots: HashMap::new() }
     }
 
     #[test]
@@ -1053,7 +1235,7 @@ mod tests {
     #[test]
     fn a_player_near_the_sender_hears_a_whisper_marked_as_overheard() {
         let mut host = HostChat::default();
-        let room = Room { players: vec![0, 1, 2, 3], near_sender: vec![0, 1, 2] };
+        let room = Room { players: vec![0, 1, 2, 3], spots: [(0, (7, [0.0; 3])), (1, (7, [0.0; 3])), (2, (7, [0.0; 3]))].into() };
         let blob = split("psst", Kind::Whisper, 2, NO_ONE, 1).remove(0);
         let out = host.take(1, &blob, 0.0, 256, &room);
         let by = |to| out.iter().find(|d| d.to == to).map(|d| (d.kind, d.other));
@@ -1163,7 +1345,7 @@ mod tests {
         let mut app = net_app(true, 0);
         // Guest 2 unpatched (excluded from chat_peers): only guest 1 receives deliveries.
         app.world_mut().resource_mut::<Tables>().chat_peers = vec![0, 1];
-        app.world_mut().resource_mut::<ChatLine>().sent.push("hi all".into());
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("hi all".into(), None, None));
         app.update();
         let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
         assert_eq!(out.iter().map(|(t, _, _)| *t).collect::<Vec<_>>(), [1]);
@@ -1174,7 +1356,7 @@ mod tests {
     #[test]
     fn a_guest_sends_its_line_to_the_host_and_takes_what_the_host_sends_back() {
         let mut app = net_app(false, 1);
-        app.world_mut().resource_mut::<ChatLine>().sent.push("  hey  ".into());
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("  hey  ".into(), None, None));
         app.update();
         let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
         assert_eq!(out.len(), 1);
@@ -1191,7 +1373,7 @@ mod tests {
     fn unnegotiated_session_drops_outbound_and_inbound_chat() {
         let mut app = net_app(false, 1);
         app.world_mut().resource_mut::<Tables>().chat = false;
-        app.world_mut().resource_mut::<ChatLine>().sent.push("blocked".into());
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("blocked".into(), None, None));
         let unsolicited = from(0, &split("unsolicited", Kind::Public, NO_ONE, NO_ONE, 1).remove(0));
         app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::CHAT, unsolicited));
         app.update();
@@ -1287,7 +1469,7 @@ mod tests {
             let mut line = app.world_mut().resource_mut::<ChatLine>();
             line.open = true;
             line.text = "draft".into();
-            line.sent.push("queued".into());
+            line.sent.push(("queued".into(), None, None));
         }
         // Lose chat negotiation while still in session (`on = true`, `chat = false`).
         app.world_mut().resource_mut::<Tables>().chat = false;
@@ -1372,7 +1554,28 @@ mod tests {
         app.update();
         let line = app.world().resource::<ChatLine>();
         assert!(!line.open);
-        assert_eq!(line.sent, ["hi"]);
+        assert_eq!(line.sent, [("hi".to_string(), None, None)]);
+    }
+
+    /// The typing system itself, with the Social tab up: the Chat key opens the line in the
+    /// pane, and does nothing (and stays the cover's) under the pause menu or a message box.
+    #[test]
+    fn the_chat_key_on_the_social_tab_is_left_to_what_covers_it() {
+        let press = |paused: bool, boxed: bool| {
+            let mut app = line_app(true, true);
+            let mut taken = crate::pipboy::KeysTaken::default();
+            if boxed {
+                taken.hold_for_message();
+            }
+            app.insert_resource(State::new(crate::PlayState::Menu)).insert_resource(social_pip()).insert_resource(crate::pause::Paused(paused)).insert_resource(taken);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+            app.update();
+            let line = app.world().resource::<ChatLine>();
+            (line.open && line.in_pipboy, app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::KeyY))
+        };
+        assert_eq!(press(false, false), (true, false), "the line opens and takes the key");
+        assert_eq!(press(true, false), (false, true), "the pause menu keeps its key");
+        assert_eq!(press(false, true), (false, true), "the message box keeps its key");
     }
 
     #[test]
@@ -1404,5 +1607,113 @@ mod tests {
         assert_eq!(line.text, "abc");
         line.type_text(&"z".repeat(50));
         assert_eq!(line.text.chars().count(), 10);
+    }
+
+    // ---- whispers overheard, and the log -------------------------------------------------
+
+    #[test]
+    fn a_player_overhears_a_whisper_only_within_a_few_feet_in_the_same_place() {
+        let mut room = room();
+        room.spots = [(1, (7, [0.0; 3])), (2, (7, [OVERHEAR_RANGE, 0.0, 0.0])), (3, (7, [OVERHEAR_RANGE + 1.0, 0.0, 0.0])), (4, (8, [0.0; 3]))].into();
+        assert!(room.near(2, 1));
+        assert!(!room.near(3, 1));
+        assert!(!room.near(4, 1));
+        assert!(!room.near(2, 9));
+    }
+
+    #[test]
+    fn only_negotiated_players_near_either_end_overhear() {
+        let mut app = net_app(true, 0);
+        {
+            let mut t = app.world_mut().resource_mut::<Tables>();
+            t.names.insert(3, "Cy".into());
+            t.chat_peers.extend([3, 4]);
+            t.chat_spots.insert(4, (7, [5000.0, 0.0, OVERHEAR_RANGE]));
+            t.chat_spots.insert(5, (7, [0.0; 3])); // Unnegotiated.
+            // Ann (1) whispers to Bo (2); Cy (3) stands beside Ann, the host has no position.
+            t.chat_spots.insert(1, (7, [0.0, 0.0, 0.0]));
+            t.chat_spots.insert(2, (7, [5000.0, 0.0, 0.0]));
+            t.chat_spots.insert(3, (7, [60.0, 0.0, 0.0]));
+            t.chat_peers.push(6);
+            t.spots.insert(6, (7, [0.0; 3])); // Loading: a place, and no ears.
+        }
+        let blob = split("psst", Kind::Whisper, 2, NO_ONE, 1).remove(0);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((1, 2, game::CHAT, blob));
+        app.update();
+        let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        let mut got: Vec<(u32, Kind)> = out.iter().map(|(t, _, b)| (*t, Part::decode(b).unwrap().kind)).collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(got, [(1, Kind::Whisper), (2, Kind::Whisper), (3, Kind::Overheard), (4, Kind::Overheard)]);
+        assert!(app.world().resource::<Chat>().history().is_empty(), "the host only relayed the whisper");
+    }
+
+    #[test]
+    fn the_hosts_whisper_goes_to_the_target_and_its_own_history() {
+        let mut app = net_app(true, 0);
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2), None));
+        app.update();
+        let out = &app.world().resource::<Tables>().actions_out;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 2);
+        let part = Part::decode(&out[0].2).unwrap();
+        assert_eq!((part.sender, part.kind, part.other), (0, Kind::Whisper, 2));
+        assert_eq!(app.world().resource::<Chat>().history(), &[Message { from: 0, kind: Kind::Whisper, other: 2, text: "psst".into() }]);
+    }
+
+    /// A whisper opened from the Social tab for Bo is not sent to whoever takes Bo's id.
+    #[test]
+    fn a_whispers_draft_goes_when_its_recipient_does() {
+        let mut app = line_app(true, true);
+        app.insert_resource(State::new(crate::PlayState::Menu)).insert_resource(social_pip());
+        app.world_mut().resource_mut::<Tables>().names = [(1, "Ann".to_string()), (2, "Bo".to_string())].into();
+        app.world_mut().resource_mut::<ChatLine>().ask_whisper = Some((2, "Bo".into()));
+        app.update();
+        assert_eq!(app.world().resource::<ChatLine>().to, Some(2), "the draft is for Bo");
+        app.update();
+        assert!(app.world().resource::<ChatLine>().open, "and stays while Bo does");
+        app.world_mut().resource_mut::<Tables>().names.insert(2, "Cy".into());
+        app.world_mut().write_message(key(KeyCode::KeyA, Key::Character("a".into()), Some("a")));
+        app.world_mut().write_message(key(KeyCode::Enter, Key::Enter, None));
+        app.update();
+        let line = app.world().resource::<ChatLine>();
+        assert!(!line.open && line.to.is_none() && line.sent.is_empty(), "Cy took the id: nothing is sent");
+        app.world_mut().resource_mut::<ChatLine>().ask_whisper = Some((2, "Bo".into()));
+        app.update();
+        assert!(!app.world().resource::<ChatLine>().open, "nor opened for a player who has gone");
+    }
+
+    #[test]
+    fn a_whisper_on_the_line_goes_to_its_target() {
+        let mut app = net_app(false, 1);
+        app.world_mut().resource_mut::<ChatLine>().sent.push(("psst".into(), Some(2), None));
+        app.update();
+        let out = std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        assert_eq!(out[0].0, 2, "its table the target");
+        let p = Part::decode(&out[0].2).unwrap();
+        assert_eq!((p.kind, p.other), (Kind::Whisper, 2));
+    }
+
+    #[test]
+    fn the_log_writes_one_line_a_message_in_a_file_a_day() {
+        assert_eq!(log_line("21:04:09", "Ann", Kind::Public, "", "hello"), "[21:04:09] Ann: hello");
+        assert_eq!(log_line("21:04:12", "Ann", Kind::Whisper, "Bo", "psst"), "[21:04:12] Ann (whisper to Bo): psst");
+        assert_eq!(log_line("21:04:12", "A\nn", Kind::Whisper, "B\u{2028}o", "psst"), "[21:04:12] A n (whisper to B o): psst", "a name keeps to the line");
+        assert_eq!(log_line("21:04:15", "Ann", Kind::Overheard, "Bo", "psst"), "[21:04:15] Ann (overheard, whisper to Bo): psst");
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(log_path(home.path(), "2026-12-12"), home.path().join("logs").join("chat-2026-12-12.txt"));
+        append_log(home.path(), "2026-12-12", "[1] a: b").unwrap();
+        append_log(home.path(), "2026-12-12", "[2] c: d").unwrap();
+        append_log(home.path(), "2026-12-13", "[3] e: f").unwrap();
+        assert_eq!(std::fs::read_to_string(log_path(home.path(), "2026-12-12")).unwrap(), "[1] a: b\n[2] c: d\n", "appended, never cut");
+        assert_eq!(std::fs::read_to_string(log_path(home.path(), "2026-12-13")).unwrap(), "[3] e: f\n", "a new day, a new file");
+    }
+
+    #[test]
+    fn the_lists_say_whose_whisper_it_was_and_that_it_was_overheard() {
+        let name = |id: u8| ["Host", "Ann", "Bo"][id as usize].to_string();
+        let m = |kind| Message { from: 1, kind, other: 2, text: "psst".into() };
+        assert_eq!(shown_text(&Message { other: NO_ONE, ..m(Kind::Public) }, &|id| if id == NO_ONE { "?".into() } else { name(id) }), "Ann: psst");
+        assert_eq!(shown_text(&m(Kind::Whisper), &name), "Ann (whisper to Bo): psst");
+        assert_eq!(shown_text(&m(Kind::Overheard), &name), "Ann (overheard, to Bo): psst");
     }
 }

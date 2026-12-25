@@ -112,6 +112,8 @@ pub(crate) const WORLD: usize = 1;
 pub(crate) const QUESTS: usize = 2;
 pub(crate) const NOTES: usize = 3;
 pub(crate) const RADIO: usize = 4;
+/// Hand-built co-op player list and chat after Quests [design].
+pub(crate) const SOCIAL: usize = super::Page::SOCIAL_TAB;
 
 // ---- the menu file's places, inside the menus' rectangle [documented: map_menu.xml] ------
 
@@ -376,6 +378,9 @@ pub(crate) enum ButtonKind {
     MakeActive,
     PlayAudio,
     Tune,
+    /// The Social tab's chat line (the Chat control's key): opens it.
+    Chat,
+    Whisper,
 }
 
 impl ButtonKind {
@@ -415,11 +420,13 @@ type TargetDoors = (Option<FormId>, Option<FormId>);
 #[derive(Resource, Default)]
 pub struct DataState {
     /// Each tab's selected row and first row shown, and how many rows fit when last drawn.
-    sel: [usize; 5],
-    first: [usize; 5],
+    sel: [usize; 6],
+    /// The selected player ID, which survives rows shifting in the Social roster.
+    social_peer: Option<(u8, String)>,
+    first: [usize; 6],
     /// Direct scrollbar view movement, independent of the selected gameplay row.
     manual_list: Option<(usize, usize)>,
-    fit: [usize; 5],
+    fit: [usize; 6],
     /// The selected row is boxed (the pointer is on it, or a key moved it).
     boxed: bool,
     /// How far the right pane (a note's text, a quest's objectives) is scrolled, and how
@@ -674,6 +681,9 @@ pub(crate) enum Right {
     /// (thousandths); the note not playing: none left, the marker at the right end.
     Audio { left: u32, played: u16 },
     Wave { on: bool },
+    /// The Social tab's chat: the messages as shown, oldest first, and the line while it is
+    /// open there.
+    Chat { lines: Vec<String>, line: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -879,6 +889,9 @@ pub(crate) struct Prepared {
 /// The game the page reads.
 #[derive(SystemParam)]
 pub struct Game<'w> {
+    chat: Option<Res<'w, crate::coop_chat::Chat>>,
+    line: Option<ResMut<'w, crate::coop_chat::ChatLine>>,
+    tables: Option<Res<'w, crate::coop_tables::Tables>>,
     script: Option<ResMut<'w, ScriptState>>,
     sim: Option<Res<'w, SimState>>,
     world: Option<Res<'w, PlayWorld>>,
@@ -1156,6 +1169,16 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.follow_local_space(loc);
     }
     let lists = lists(st, game);
+    if tab == SOCIAL {
+        if let Some(selected) = &st.social_peer {
+            if let Some(row) = lists.players.iter().position(|peer| peer == selected) {
+                st.sel[SOCIAL] = row;
+            } else {
+                st.sel[SOCIAL] = 0;
+                st.boxed = false;
+            }
+        }
+    }
     // The custom marker is the game's (scripts set it too, and the save keeps it); the
     // page keeps its own only while no game runs.
     if let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) {
@@ -1174,6 +1197,9 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         hold_input(st, tab, &lists, input);
     } else {
         take_input(st, tab, &lists, game, input, pointer, e.tiles_list);
+    }
+    if tab == SOCIAL {
+        st.social_peer = lists.players.get(st.sel[SOCIAL]).cloned();
     }
     if tab == NOTES && lists.challenges.is_none() {
         mark_read(st, &lists, game);
@@ -1204,7 +1230,7 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
     let last = if early.is_some() { st.last_view.as_ref() } else { st.shown.as_ref() };
     if last.is_none_or(|s| s.tab != view.tab || s.buttons != view.buttons) {
         let line = super::frame::hints_line(view.buttons.iter().map(|b| &b.hint));
-        info!("pipboy hints: data {}: {}", TAB_NAMES[view.tab.min(RADIO)], if line.is_empty() { "none" } else { &line });
+        info!("pipboy hints: data {}: {}", TAB_NAMES[view.tab.min(SOCIAL)], if line.is_empty() { "none" } else { &line });
     }
     if early.is_some() {
         st.last_view = Some(view.clone());
@@ -1929,10 +1955,34 @@ struct Lists {
     playing: Option<u32>,
     /// The Notes tab lists these instead of the notes.
     challenges: Option<Vec<crate::challenges::Row>>,
+    /// Other players by name, and the Social pane's chat.
+    players: Vec<(u8, String)>,
+    chat: Vec<String>,
+    line: Option<String>,
+    chat_key: Option<KeyCode>,
+    chat_mouse: Option<MouseButton>,
 }
 
 fn lists(st: &mut DataState, game: &Game) -> Lists {
     let mut out = Lists::default();
+    if let Some(t) = game.tables.as_deref().filter(|t| st.last_tab == Some(SOCIAL) && t.on && t.chat) {
+        let mut peers: Vec<u8> = t.names.keys().copied().filter(|&id| Some(id) != t.me).collect();
+        peers.sort_unstable();
+        out.players = peers.into_iter().map(|id| (id, t.name(id))).collect();
+        let name = |id| t.name(id);
+        if let Some(c) = game.chat.as_deref() {
+            // Each message occupies at least one row, even before wrapping.
+            out.chat = c.history().iter().rev().take(TEXT_H.ceil() as usize).rev().map(|m| crate::coop_chat::shown_text(m, &name)).collect();
+        }
+        if let Some(l) = game.line.as_deref() {
+            out.line = (l.open && l.in_pipboy).then(|| {
+                let prompt = l.to.map_or_else(|| fnv_util::words::tr("Say:").to_string(), |to| fnv_util::words::trf("Whisper to {name}:", &[("name", &name(to))]));
+                format!("{prompt} {}_", l.text)
+            });
+            out.chat_key = l.key;
+            out.chat_mouse = l.mouse;
+        }
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let g = &rt.game;
     if g.coop_guest {
@@ -2085,6 +2135,7 @@ fn list_len(tab: usize, l: &Lists) -> usize {
         QUESTS => l.quests.len(),
         NOTES => l.challenges.as_ref().map_or(l.notes.len(), Vec::len),
         RADIO => l.stations.len(),
+        SOCIAL => l.players.len(),
         _ => 0,
     }
 }
@@ -2102,7 +2153,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
     if aid_place {
         match tab {
             LOCAL | WORLD => st.acts.push(Act::Button(ButtonKind::PlaceMarker)),
-            _ => info!("pipboy data: placemarker is for the maps; tab {} shown", TAB_NAMES[tab.min(RADIO)]),
+            _ => info!("pipboy data: placemarker is for the maps; tab {} shown", TAB_NAMES[tab.min(SOCIAL)]),
         }
     }
     let len = list_len(tab, l);
@@ -2157,6 +2208,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             QUESTS if !l.quests.is_empty() && show_location => st.acts.push(Act::Button(ButtonKind::ShowLocation)),
             NOTES if l.challenges.is_none() => st.acts.push(Act::Button(ButtonKind::NotesFilter)),
             NOTES => st.acts.push(Act::Button(ButtonKind::NextChallenge)),
+            SOCIAL if !l.players.is_empty() => st.acts.push(Act::Button(ButtonKind::Whisper)),
             _ => {}
         }
     }
@@ -2249,6 +2301,17 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             // The A button's hints do what Enter does on the tab.
             Act::Button(k) if k.is_a() => use_it = true,
             Act::Button(ButtonKind::PlaceMarker) => place_marker(st, tab, game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
+            Act::Button(ButtonKind::Whisper) if tab == SOCIAL => {
+                let selection_survived = st.social_peer.as_ref().is_none_or(|peer| l.players.contains(peer));
+                if let Some(line) = game.line.as_deref_mut().filter(|l| !l.open && selection_survived) {
+                    line.ask_whisper = l.players.get(st.sel[SOCIAL]).cloned();
+                }
+            }
+            Act::Button(ButtonKind::Chat) if tab == SOCIAL => {
+                if let Some(line) = game.line.as_deref_mut().filter(|l| !l.open) {
+                    line.ask_open = true;
+                }
+            }
             Act::Button(ButtonKind::ShowLocation) => show_location(st, tab, l, input),
             Act::Button(k) => button(st, k),
             Act::Bar(b) if tab == QUESTS || tab == NOTES => bar_act(st, b, pointer, &mut pane),
@@ -2785,6 +2848,7 @@ fn button(st: &mut DataState, k: ButtonKind) {
         // With the game, in the acts' loop ([`place_marker`]).
         ButtonKind::PlaceMarker => {}
         ButtonKind::NextChallenge => info!("pipboy data: {k:?} is not built"),
+        ButtonKind::Chat | ButtonKind::Whisper => {}
         // Taken as Enter in `take_input`.
         ButtonKind::Travel | ButtonKind::MakeActive | ButtonKind::PlayAudio | ButtonKind::Tune => {}
     }
@@ -2903,6 +2967,11 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
             };
             Body::List { rows, first: st.first[NOTES], boxed: st.boxed.then_some(st.sel[NOTES]), right }
         }
+        SOCIAL => {
+            // [design] Travel to a player comes with #5393/#7774.
+            let rows = l.players.iter().map(|(_, name)| Row { text: name.clone(), mark: Mark::None, done: false }).collect();
+            Body::List { rows, first: st.first[SOCIAL], boxed: st.boxed.then_some(st.sel[SOCIAL]), right: Right::Chat { lines: l.chat.clone(), line: l.line.clone() } }
+        }
         _ => {
             let rows = l.stations.iter().map(|(b, n)| Row { text: n.clone(), mark: if l.playing == Some(*b) { Mark::Filled } else { Mark::None }, done: false }).collect();
             Body::List { rows, first: st.first[RADIO], boxed: st.boxed.then_some(st.sel[RADIO]), right: Right::Wave { on: l.playing.is_some() } }
@@ -2924,6 +2993,10 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
         audio,
         challenges: l.challenges.is_some(),
         stations: !l.stations.is_empty(),
+        players: !l.players.is_empty(),
+        chat_key: l.chat_key,
+        chat_mouse: l.chat_mouse,
+        typing: l.line.is_some(),
     };
     let buttons = tab_buttons(tab, &facts);
     View { tab, place, when, buttons, body, popup: st.popup.clone() }
@@ -2949,6 +3022,11 @@ const NOTE_VOICE: u8 = 3;
 /// What a tab's hints depend on ([`tab_buttons`]).
 #[derive(Debug, Default, Clone, Copy)]
 struct HintFacts {
+    players: bool,
+    /// The Social tab: the Chat control's key; the line is open.
+    chat_key: Option<KeyCode>,
+    chat_mouse: Option<MouseButton>,
+    typing: bool,
     /// The hints are a controller's (`crate::pad::labels`, the Input Device), not the
     /// keyboard and mouse's.
     pad: bool,
@@ -2973,7 +3051,7 @@ struct HintFacts {
 }
 
 /// The names of the tabs, for the log.
-const TAB_NAMES: [&str; 5] = ["local map", "world map", "quests", "misc", "radio"];
+const TAB_NAMES: [&str; 6] = ["local map", "world map", "quests", "misc", "radio", "social"];
 
 /// The A button's key: Enter, with a controller A (the shared menu buttons,
 /// `crate::pad`).
@@ -3024,6 +3102,7 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
         // target, "Place Marker" at the top right with no key; capture 2026-11-10].
         LOCAL | WORLD => Some(b(built_in_label("sPlaceMarker"), if f.pad { x_key() } else { String::new() }, false, ButtonKind::PlaceMarker)),
         QUESTS if f.quests && !f.no_show_location => Some(b(built_in_label("sShowLocation"), x_key(), false, ButtonKind::ShowLocation)),
+        SOCIAL if f.players && !f.typing => Some(b(fnv_util::words::tr("Whisper"), x_key(), false, ButtonKind::Whisper)),
         NOTES if f.notes && f.challenges => Some(b(built_in_label("sNextChallenge"), x_key(), true, ButtonKind::NextChallenge)),
         NOTES if f.notes => {
             let filter = built_in_label(if f.notes_of_active { "sShowAllNotes" } else { "sShowActiveNotes" });
@@ -3031,7 +3110,19 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
         }
         _ => None,
     };
-    let y = (tab == NOTES).then(|| b(word("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges));
+    let y = match tab {
+        NOTES => Some(b(word("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges)),
+        // The chat line, by the Chat control's key (a click opens it too).
+        SOCIAL if !f.typing => {
+            let hint = if let Some(k) = f.chat_key {
+                crate::pad::hint(&[k], crate::pad::at_menu(fnv_game::game::menus::MAP))
+            } else {
+                f.chat_mouse.map_or_else(String::new, |m| format!("{})", crate::bindings::mouse_name(m)))
+            };
+            Some(b(fnv_util::words::tr("Chat"), hint, false, ButtonKind::Chat))
+        }
+        _ => None,
+    };
     a.filter(|_| f.pad).into_iter().chain(x).chain(y).collect()
 }
 
@@ -4659,6 +4750,7 @@ fn show(p: &mut ChildSpawnerCommands, c: &mut Ctx, st: &mut DataState, v: &View)
                 }
                 Right::Audio { left, played } => audio_meter(p, c, data + Vec2::new(0.0, TEXT_AT.y), *left, *played),
                 Right::Wave { on } => wave(p, c, *on),
+                Right::Chat { lines, line } => chat_pane(p, c, data + TEXT_AT, lines, line.as_deref()),
             }
         }
     }
@@ -5002,6 +5094,30 @@ fn note_text(p: &mut ChildSpawnerCommands, c: &mut Ctx, origin: Vec2, text: &str
         bar_hits(p, note_arrows(origin));
     }
     (total - TEXT_H).max(0.0)
+}
+
+/// The Social tab's chat in the note text's window at `origin` (canvas): the newest messages
+/// that fit, oldest at the top, and under them the line while it is open ("Say:" and what is
+/// typed, at most its last two lines). Plain text only (`crate::coop_chat::sanitize`).
+fn chat_pane(p: &mut ChildSpawnerCommands, c: &mut Ctx, origin: Vec2, lines: &[String], line: Option<&str>) {
+    let bright = c.bright();
+    let pitch = c.line_height(1).max(1.0);
+    let rows = ((TEXT_H / pitch).floor() as usize).max(2);
+    let mut typed = line.map_or_else(Vec::new, |t| c.lines(1, t, Some(DATA_W)));
+    if typed.len() > 2 {
+        typed.drain(..typed.len() - 2);
+    }
+    let room = rows - typed.len();
+    let mut said: Vec<_> = lines.iter().rev().flat_map(|l| c.lines(1, l, Some(DATA_W)).into_iter().rev()).take(room).collect();
+    said.reverse();
+    p.spawn((Node { overflow: Overflow::clip(), ..at(origin.x, origin.y - TEXT_PAD, DATA_W, TEXT_H + TEXT_PAD) }, Pickable::IGNORE)).with_children(|p| {
+        for (i, l) in said.iter().enumerate() {
+            c.set(p, 1, l, 0.0, pitch * i as f32 + TEXT_PAD, Align::Left, bright);
+        }
+        for (i, l) in typed.iter().enumerate() {
+            c.set(p, 1, l, 0.0, pitch * (rows - typed.len() + i) as f32 + TEXT_PAD, Align::Left, bright);
+        }
+    });
 }
 
 /// A note's arrows, at the right of its text window at `origin` (canvas), where
@@ -6336,6 +6452,21 @@ mod tests {
         assert!(shown(QUESTS, &none).is_empty());
         assert_eq!(shown(NOTES, &none), [hint("Challenges R)", false)]);
         assert_eq!(shown(NOTES, &HintFacts { challenges: true, ..none }), [hint("Challenges R)", false)]);
+    }
+
+    #[test]
+    fn social_offers_chat_until_typing() {
+        crate::pad::set_labels(crate::pad::Labels::Keys);
+        let f = HintFacts { chat_key: Some(KeyCode::KeyY), ..HintFacts::default() };
+        assert_eq!(shown(SOCIAL, &f), [hint("Chat Y)", false)]);
+        let f = HintFacts { players: true, ..f };
+        assert_eq!(shown(SOCIAL, &f), [hint("Whisper X)", false), hint("Chat Y)", false)]);
+        assert!(shown(SOCIAL, &HintFacts { typing: true, ..f }).is_empty());
+        let by_mouse = HintFacts { chat_mouse: Some(MouseButton::Back), ..HintFacts::default() };
+        assert_eq!(shown(SOCIAL, &by_mouse), [hint("Chat Mouse 4)", false)], "no key bound: the mouse button is named");
+        crate::pad::set_labels(crate::pad::Labels::Xbox);
+        let pad = shown(SOCIAL, &HintFacts { pad: true, ..f });
+        assert_eq!(pad.len(), 2, "{pad:?}");
     }
 
     /// With a controller the original's column (#1897, the issue's screenshots): Local
