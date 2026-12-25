@@ -533,7 +533,7 @@ impl Guard {
                 Some(Ok(())) | None => Ok(None),
                 Some(Err(_)) => Err(Reason::Bounds),
             },
-            // Its own player's attacks only: the NPCs are the host's (`crate::acts::check`).
+            // Only this player's attacks, limp and falls. NPCs belong to the host.
             Msg::Acts(acts) => bounded(peer.is_none_or(|id| crate::acts::check(id, acts))),
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
             Msg::CodemodUnreliable { payload } => {

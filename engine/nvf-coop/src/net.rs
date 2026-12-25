@@ -1168,6 +1168,9 @@ pub struct Session {
     reward_early_in: RewardEarlyReceiver,
     /// The optional lane of acts: each act heard is taken once.
     acts_in: ActsReceiver,
+    /// Other guests keep hearing this slot through a restart of its game.
+    /// Count accepted pushes and rests separately for them across that restart.
+    fall_counts: [[u16; 2]; MAX_GUESTS + 1],
 }
 
 impl Session {
@@ -1235,6 +1238,7 @@ impl Session {
             item_use_in: ItemUseReceiver::default(),
             reward_early_in: RewardEarlyReceiver::default(),
             acts_in: ActsReceiver::default(),
+            fall_counts: [[0; 2]; MAX_GUESTS + 1],
         }
     }
 
@@ -2063,7 +2067,7 @@ impl Session {
         if matches!(msg, Msg::RewardEarly(_)) && !self.supports(to, features::REWARD_EARLY) {
             return;
         }
-        if matches!(msg, Msg::Acts(_)) && !self.supports(to, features::ACTS) {
+        if matches!(msg, Msg::Acts(a) if !self.supports(to, act_feature(a))) {
             return;
         }
         let bytes = encode(msg);
@@ -2497,7 +2501,15 @@ impl Session {
             // state would get there first.
             Msg::Acts(acts) => {
                 if let Some(from) = peer {
-                    let acts = self.acts_in.take(acts, now);
+                    let mut acts = self.acts_in.take(acts, now);
+                    if let [a] = acts.as_mut_slice() {
+                        if a.player_fall() {
+                            let rest = matches!(a.what, acts::What::PlayerRest { .. });
+                            let count = &mut self.fall_counts[usize::from(from)][usize::from(rest)];
+                            *count = count.wrapping_add(1);
+                            a.count = *count;
+                        }
+                    }
                     if !acts.is_empty() {
                         self.relay_from(from, &Msg::Acts(acts.clone()));
                         self.push_event(Event::Acts { from, acts });
@@ -3741,7 +3753,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Acts(acts) => {
             if let Some(body) = acts::encode(acts) {
                 b.push(32);
-                b.extend_from_slice(&features::ACTS.to_le_bytes());
+                b.extend_from_slice(&act_feature(acts).to_le_bytes());
                 b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
@@ -3764,6 +3776,11 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         }
     }
     b
+}
+
+/// A player's knockdown travels alone. Never accept one smuggled over the older lane.
+fn act_feature(acts: &[Act]) -> u32 {
+    if acts.iter().any(Act::player_fall) { features::PLAYER_THROW } else { features::ACTS }
 }
 
 /// [design] One optional feature payload per datagram, with no trailing bytes.
@@ -4012,7 +4029,13 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 (features::RESTART, []) => Msg::Restarting,
                 (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
                 (features::REWARD_EARLY, body) => Msg::RewardEarly(reward_early::decode(body)?),
-                (features::ACTS, body) => Msg::Acts(acts::decode(body)?),
+                (id @ (features::ACTS | features::PLAYER_THROW), body) => {
+                    let acts = acts::decode(body)?;
+                    if act_feature(&acts) != id {
+                        return None;
+                    }
+                    Msg::Acts(acts)
+                }
                 _ => return None,
             };
             r.0 = &[];

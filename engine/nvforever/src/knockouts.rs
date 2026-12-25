@@ -66,6 +66,10 @@ pub struct KnockedOut {
 }
 
 impl KnockedOut {
+    pub(crate) fn down(stood: Transform) -> Self {
+        Self { stood, face_up: None, left_up: None, phase: Phase::Down }
+    }
+
     /// It lies, or is not yet laid over its ragdoll to get up: nothing but a script's move
     /// may put its root elsewhere, or turn it.
     pub(crate) fn stays_put(&self) -> bool {
@@ -242,9 +246,15 @@ fn show_knockouts(
             shows.fell += 1;
             shows.ragdolls += usize::from(falls);
             let mut ec = commands.entity(e);
-            ec.insert((Dying { clip, t: 0.0 }, KnockedOut { stood, face_up: None, left_up: None, phase: Phase::Down }));
+            ec.insert((Dying { clip, t: 0.0 }, KnockedOut::down(stood)));
             ec.remove::<Flinch>();
             if let Some(mut c) = body {
+                // A player slot can return from another place, or belong to a new
+                // guest. Start with the bones on screen, never a previous visit's.
+                if crate::coop::is_puppet(r.0) || rt.game.coop_actors.contains_key(&id) {
+                    ragdolls.rest.remove(&r.0);
+                    ragdolls.falling.remove(&r.0);
+                }
                 // Not falling, it lies without its ragdoll already (`ragdoll::unbuilt`).
                 c.laid_out = !falls;
                 // One that lay before this player came is laid where the host's lies there and

@@ -640,7 +640,7 @@ type Waiting = (
 
 /// Put waiting corpses' ragdolls in the world where the ground is loaded, and pass on
 /// the frame's shoves.
-fn start(
+pub(crate) fn start(
     mut phys: ResMut<PhysState>,
     mut ragdolls: ResMut<Ragdolls>,
     mut pushes: MessageReader<ActorPush>,
@@ -794,14 +794,22 @@ fn start(
         }
     }
     for p in pushes.read() {
+        ragdolls.push(&mut phys, p);
+    }
+}
+
+impl Ragdolls {
+    pub(crate) fn push(&mut self, phys: &mut PhysState, p: &ActorPush) -> bool {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
-        if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
-            ragdolls.pushes += 1;
-            ragdolls.shoved.insert(p.form_id);
-            if at_rest {
-                ragdolls.shoved_at_rest.insert(p.form_id);
-            }
+        if !phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
+            return false;
         }
+        self.pushes += 1;
+        self.shoved.insert(p.form_id);
+        if at_rest {
+            self.shoved_at_rest.insert(p.form_id);
+        }
+        true
     }
 }
 
@@ -1497,7 +1505,7 @@ pub(crate) mod tests {
     /// its root upright at the origin) on a loaded cell. Its ragdoll is one sphere on its
     /// pelvis: of radius -1 when `empty` (it converts to no body: a build of no bodies),
     /// else 8. `death`: its clips have a death pose; `refused`: the failing-build aid names it.
-    fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
+    pub(crate) fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
         use fnv_collide::ragdoll::RagdollBody;
         use fnv_collide::{CollisionObject, Motion, Shape};
         let mut world = World::new();
@@ -1542,7 +1550,7 @@ pub(crate) mod tests {
         (world, e)
     }
 
-    fn run_start(world: &mut World) {
+    pub(crate) fn run_start(world: &mut World) {
         use bevy::ecs::system::RunSystemOnce;
         world.run_system_once(start).expect("start runs");
     }

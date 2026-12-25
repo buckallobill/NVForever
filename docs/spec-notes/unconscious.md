@@ -446,6 +446,13 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    the view are the player's again. Without a ragdoll the player stays where they are
    until the knockdown's time is over.
 7. **Death while down**: the death camera takes over (its own ragdoll drop).
+8. **Co-op** [design]. Each player tells the shove taken by their own fall and
+   each further push while lying, in either view. A fall without a shove and a
+   revive send no launch. Each copy falls from its own drawn pose and starts
+   getting up when the player's lying flag clears, reaching that player's feet
+   and heading as it rises. Death interrupts this. A duel follows the loser's
+   body from the winner's side on the loser's screen until the old view returns.
+   See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
 
 Log lines: `player knockdown: the player falls (<cause>, <first|third> person[, the view
 leaves first person]): ragdoll thrown at (x, y, z) units/s`, `player knockdown: the player
