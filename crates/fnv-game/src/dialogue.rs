@@ -805,7 +805,7 @@ impl<'a> Game<'a> {
                 // Blues' Think Tank, #7518) goes on from a guest's seat too [design].
                 if self.party.remote {
                     tracing::info!("party mode: {}'s force greet is asked of the host", data.name(actor));
-                    return self.party_ask_open_topic(actor, Some(topic).filter(|t| Some(*t) != data.greeting));
+                    return self.party_ask_open_topic(actor, through, Some(topic).filter(|t| Some(*t) != data.greeting));
                 }
                 // Without it the talk is the host's: the host's game runs the same script
                 // with the host's player. E on the actor says to wait for the host
@@ -815,7 +815,7 @@ impl<'a> Game<'a> {
             }
             // Party mode: the host's world runs the conversation (`crate::coop_party`).
             if self.party.remote {
-                return self.party_ask_open(actor);
+                return self.party_ask_open(actor, through);
             }
             let choices = self.guest_opening(actor, topic);
             if !choices.iter().any(|c| self.guest_offers(c)) {

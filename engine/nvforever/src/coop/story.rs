@@ -404,6 +404,7 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
     }
     let heard = std::mem::take(&mut coop.story.heard);
     let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), heard, |q| g.data.quests.get(&q));
+    g.coop_host_story_heard();
     for (on, texture) in swapped {
         info!("co-op: the host's texture swap: {texture} on {on:#010X}");
     }

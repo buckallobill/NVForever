@@ -1113,6 +1113,54 @@ fn a_talking_activator_is_served_and_picked_through_where_the_guest_stands() {
     assert!(choices(&r).contains(&FormId(I_TRADE)), "the trade is still on offer after a pick");
 }
 
+/// Gives the intercom the clerk's voice in this game, as its script's OnLoad does, and puts
+/// the clerk far from it.
+fn wire_intercom(g: &mut Game) {
+    g.world.get(FormId(TACT_REF)).unwrap().cell = Some(FormId(CELL));
+    g.world.get(clerk()).unwrap().pos = [5000.0, 0.0, 0.0];
+    let e = g.extra.entry(FormId(TACT_REF)).or_default();
+    e.talking_actor = Some(clerk());
+    e.talking_actor_set = true;
+}
+
+/// A guest's request names the actor that speaks through the activator, the only reference a
+/// host takes (#9917). The host finds the activator the guest stands at; the guest's own
+/// talk is held there; the host's screen shows nothing.
+#[test]
+fn a_guest_at_a_talking_activator_asks_for_its_far_speaker_and_gets_the_talk() {
+    let f = fixture_opts(Opts { trade: true, intercom: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    guest.party.remote = true;
+    wire_intercom(&mut guest);
+    guest.start_dialogue(FormId(TACT_REF), None).unwrap();
+    assert_eq!(guest.party.out, vec![Request::Open { actor: clerk(), topic: None }], "the message is as it was");
+
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    wire_intercom(&mut host);
+    let r = host.party_open(1, Some(stand_in), &items(&[]), clerk());
+    assert_ne!(r.then, Then::Refused(Refusal::OutOfReach), "the speaker is far, its intercom is not");
+    assert!(choices(&r).contains(&FormId(I_CHAT)));
+    assert_eq!(host.party.talks[&1].conv.through, Some(FormId(TACT_REF)));
+    assert!(host.dialogue.is_none(), "nothing on the host's screen");
+
+    guest.party_reply(r);
+    assert_eq!(guest.dialogue.as_ref().map(|c| (c.actor, c.through)), Some((clerk(), Some(FormId(TACT_REF)))));
+    assert_eq!(guest.dialogue_place(), Some(FormId(TACT_REF)), "looked at and heard at the intercom");
+}
+
+#[test]
+fn a_far_speaker_is_still_out_of_reach_away_from_its_activator() {
+    let f = fixture_opts(Opts { trade: true, intercom: true, ..Opts::default() });
+    let (mut host, stand_in) = host_with_guest(&f, 2000.0);
+    wire_intercom(&mut host);
+    assert_eq!(open(&mut host, stand_in, &[]).then, Then::Refused(Refusal::OutOfReach));
+    // Beside an intercom that speaks for nobody.
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    wire_intercom(&mut host);
+    host.extra.entry(FormId(TACT_REF)).or_default().talking_actor = None;
+    assert_eq!(open(&mut host, stand_in, &[]).then, Then::Refused(Refusal::OutOfReach));
+}
+
 /// Ticks the host until no line is left on it (at most a minute of game time).
 fn until_quiet(g: &mut Game) {
     for _ in 0..2000 {
