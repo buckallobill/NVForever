@@ -1480,7 +1480,11 @@ pub fn drive_passengers(
                         motion.ragdoll, actor_p.sim.as_deref(),
                         actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
                     ) {
-                        let _ = phys.codemod_set_ragdoll(sim, &mut rt.game, FormId::PLAYER_REF, enabled);
+                        let changed = phys.codemod_set_ragdoll(sim, &mut rt.game, FormId::PLAYER_REF, enabled);
+                        // The host told the others of this launch as well.
+                        if let Some(t) = world_p.tables.as_deref_mut().filter(|_| enabled && changed == Ok(true)) {
+                            t.own_throw_told = true;
+                        }
                     }
                 }
             }
@@ -1492,16 +1496,21 @@ pub fn drive_passengers(
     if let Some(tables) = world_p.tables.as_deref_mut() {
         let rt = actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut());
         let mut game = rt.map(|rt| &mut rt.game);
-        tables.replica_shoves.retain(|&actor, (velocity, ttl)| {
-            *ttl -= dt;
-            if let Some(k) = game.as_deref_mut()
+        let mut phys = world_p.phys.as_deref_mut();
+        give_told_throws(&mut tables.replica_shoves, dt, state.coop_connected, |actor, velocity| {
+            let Some(k) = game.as_deref_mut()
                 .and_then(|g| g.extra.get_mut(&FormId(actor)))
                 .and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying())
-            {
-                k.shove = Some(*velocity);
+            else {
                 return false;
+            };
+            // The body falls already: the whole of it is thrown, as if it had started so.
+            if phys.as_deref_mut().is_some_and(|p| p.world.throw_ragdoll(actor, velocity)) {
+                info!("co-op: {actor:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s as it falls", velocity[0], velocity[1], velocity[2]);
+            } else {
+                k.shove = Some(velocity);
             }
-            state.coop_connected && *ttl > 0.0
+            true
         });
     }
 
@@ -1527,6 +1536,23 @@ pub fn drive_passengers(
     let now = time.elapsed_secs();
     apply_seated_actor_poses(&mut state, &mut world_p, &mut actor_p, &mut q, &vehicles, dt, now);
     state.motion.collect(&vehicles, world_p.vehicles2d.as_deref());
+}
+
+/// Hand each throw the others told of ([`Tables::replica_shoves`]) to its body, once. `give`
+/// says whether the body lay to take it; one whose body does not lie in time is dropped.
+fn give_told_throws(told: &mut HashMap<u32, ([f32; 3], f32)>, dt: f32, connected: bool, mut give: impl FnMut(u32, [f32; 3]) -> bool) {
+    told.retain(|&actor, (velocity, ttl)| {
+        *ttl -= dt;
+        !give(actor, *velocity) && connected && *ttl > 0.0
+    });
+}
+
+/// The host's word to everyone of how guest `peer` says its own body is thrown: about that
+/// guest's stand-in, whomever the guest named. Its own game has no such stand-in.
+fn guests_throw(peer: u8, velocity: [f32; 3]) -> Option<([f32; 3], SeatWireMsg)> {
+    use fnv_phys::movement_mod::{clamp_vec3_length, MAX_CHAR_SPEED};
+    let velocity = clamp_vec3_length(velocity, MAX_CHAR_SPEED)?;
+    Some((velocity, SeatWireMsg::Shove { actor: nvf_play::coop_downed::PUPPET_BASE + u32::from(peer), velocity }))
 }
 
 fn handle_host_coop_messages(
@@ -1599,6 +1625,13 @@ fn handle_host_coop_messages(
             SeatWireMsg::CancelMotion { peer, vehicle, slot } => {
                 if from_peer != 0 && peer == from_peer && state.peer_refs.contains_key(&peer) {
                     state.motion.cancel.insert(peer, (vehicle, slot));
+                }
+            }
+            SeatWireMsg::Shove { velocity, .. } => {
+                if let (Some((velocity, msg)), Some(t)) = (guests_throw(from_peer, velocity).filter(|_| from_peer != 0), world_p.tables.as_deref_mut()) {
+                    let actor = t.actors.get(&from_peer).copied().unwrap_or(guest_actor);
+                    t.replica_shoves.insert(actor, (velocity, 2.0));
+                    t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
                 }
             }
             SeatWireMsg::Enter { vehicle_id, pos } => {
@@ -3316,6 +3349,39 @@ fn align_seated_root(root: &mut Transform, hip: Vec3, marker: Vec3, frame: Quat)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_told_throw_is_given_once_whichever_comes_first_and_knocks_nobody_down() {
+        let v = [0.0, 224.0, 155.0];
+        let (mut told, mut given) = (HashMap::from([(7, (v, 2.0))]), Vec::new());
+        // The word is here before the body lies: it waits.
+        super::give_told_throws(&mut told, 0.1, true, |_, _| false);
+        assert_eq!(told.len(), 1);
+        for _ in 0..3 {
+            super::give_told_throws(&mut told, 0.1, true, |actor, v| {
+                given.push((actor, v));
+                true
+            });
+        }
+        assert_eq!(given, [(7, v)], "once");
+        // Its body never lies: gone after its time, or with the session.
+        told.insert(7, (v, 2.0));
+        for _ in 0..21 {
+            super::give_told_throws(&mut told, 0.1, true, |_, _| false);
+        }
+        assert!(told.is_empty());
+        told.insert(7, (v, 2.0));
+        super::give_told_throws(&mut told, 0.1, false, |_, _| false);
+        assert!(told.is_empty());
+    }
+
+    #[test]
+    fn a_guests_throw_goes_on_as_its_own_stand_ins_and_no_faster_than_a_character() {
+        let (v, msg) = super::guests_throw(2, [0.0, 0.0, 1.0e6]).unwrap();
+        assert!(v[2] <= fnv_phys::movement_mod::MAX_CHAR_SPEED + 1.0);
+        assert_eq!(msg, super::SeatWireMsg::Shove { actor: nvf_play::coop_downed::PUPPET_BASE + 2, velocity: v });
+        assert!(super::guests_throw(2, [f32::NAN, 0.0, 0.0]).is_none());
+    }
+
     use super::*;
     use nvf_coop::net::{Place, PlayerState};
 

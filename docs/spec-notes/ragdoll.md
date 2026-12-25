@@ -779,3 +779,11 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   host works it out, for a guest's blast too (the hit brings where it went off), and tells the
   others (`coop_vehicle_seats::Msg::Shove`): each game drops the body itself, with the same throw,
   also when the word comes after the death (`late_throws`). Where it comes to rest is the host's.
+- **A player's knockdown is thrown on every screen**, whatever threw them and with the Settings
+  row on or off. The state the others get says only that the body lies, so their copy dropped where
+  it stood. The game of the player who falls now tells the throw in the same message
+  (`player_knockdown::tell_throw`), a guest's by way of the host, which names that guest's stand-in
+  and passes it on. It knocks nobody down, waits up to 2 s for the lying body, and is used once,
+  before the body falls or as it falls. A throw the others were told of already (a mod's launch, a
+  way out of a moving vehicle) is not told again (`Tables::own_throw_told`). A host without this
+  drops a guest's word, and that copy falls as before.

@@ -272,7 +272,7 @@ const FALLEN_WAITS: u32 = 10;
 /// Whether a fallen actor stays in its mod's last pose, `frames` after it fell: until its
 /// ragdoll is live (the ragdoll has the bones) or the engine shows it without one.
 /// `body`: its corpse's `(live, laid_out)`, when it has one.
-fn keeps_fallen_pose(body: Option<(bool, bool)>, frames: u32) -> bool {
+pub(crate) fn keeps_fallen_pose(body: Option<(bool, bool)>, frames: u32) -> bool {
     match body {
         Some((live, laid_out)) => !live && !laid_out && frames < FALLEN_WAITS,
         None => frames < FALLEN_WITHOUT_BODY,

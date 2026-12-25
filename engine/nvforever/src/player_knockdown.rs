@@ -50,6 +50,8 @@ use fnv_sim::FormId;
 use nvf_assets::data::GameData;
 use nvf_play::codemod_ride::{CameraBlock, CrashCamera, RidePose, RideToggle};
 use nvf_play::control::{PlayerControl, Pov};
+use nvf_play::coop_tables::{game, Tables};
+use nvf_play::coop_vehicle_seats::Msg as SeatMsg;
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
@@ -955,6 +957,17 @@ fn stand_clear(p: &mut PhysState, player: &mut Player, from: Option<[f32; 3]>) -
     None
 }
 
+/// Tell the other players' games how this player's body is thrown as it falls, whatever
+/// threw it: their copies of it get only its lying from the player's state, and dropped
+/// where they stood. Not when what threw it told them already. The body itself stays each
+/// game's own.
+fn tell_throw(tables: &mut Tables, shove: Option<[f32; 3]>) {
+    let told = std::mem::take(&mut tables.own_throw_told);
+    let Some(velocity) = shove.filter(|v| !told && Vec3::from(*v).is_finite() && Vec3::from(*v).length() >= 1.0) else { return };
+    let to = if tables.host { game::EVERYONE } else { 0 };
+    tables.send(to, game::VEHICLE_SEATS, SeatMsg::Shove { actor: FormId::PLAYER_REF.0, velocity }.encode());
+}
+
 /// Start, carry on and end the player's knockdown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn watch(
@@ -970,7 +983,7 @@ pub(crate) fn watch(
     mut kd: ResMut<PlayerKnockdown>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
-    (idles, mut ride): (Option<Res<crate::idles::PlayerIdles>>, Option<ResMut<RideToggle>>),
+    (idles, mut ride, mut tables): (Option<Res<crate::idles::PlayerIdles>>, Option<ResMut<RideToggle>>, Option<ResMut<Tables>>),
 ) {
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -1038,6 +1051,9 @@ pub(crate) fn watch(
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
         let crash = ride.as_deref_mut().and_then(RideToggle::take_crash);
         let shove = rt.game.take_shove(me);
+        if let Some(t) = tables.as_deref_mut().filter(|t| t.on) {
+            tell_throw(t, shove);
+        }
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
             c.velocity = v;
         }
@@ -1425,6 +1441,32 @@ fn report(mut exit: MessageReader<AppExit>, kd: Res<PlayerKnockdown>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_others_are_told_once_how_the_player_is_thrown() {
+        let v = [0.0, 224.0, 155.0];
+        let mut t = Tables { on: true, host: true, ..Default::default() };
+        tell_throw(&mut t, Some(v));
+        assert_eq!(t.actions_out.len(), 1);
+        let (to, table, blob) = t.actions_out.remove(0);
+        assert_eq!((to, table), (game::EVERYONE, game::VEHICLE_SEATS));
+        assert_eq!(SeatMsg::decode(&blob), Some(SeatMsg::Shove { actor: 0x14, velocity: v }));
+        // A guest tells the host, who passes it on.
+        t.host = false;
+        tell_throw(&mut t, Some(v));
+        assert_eq!(t.actions_out.remove(0).0, 0);
+        // What threw the player told them: not again, and only for this fall.
+        t.own_throw_told = true;
+        tell_throw(&mut t, Some(v));
+        assert!(t.actions_out.is_empty());
+        tell_throw(&mut t, Some(v));
+        assert_eq!(t.actions_out.len(), 1);
+        // Nothing threw them (a revive lays them down as they lie).
+        t.actions_out.clear();
+        tell_throw(&mut t, Some([0.0; 3]));
+        tell_throw(&mut t, None);
+        assert!(t.actions_out.is_empty());
+    }
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         (0..2).all(|i| (a[i] - b[i]).abs() < 1e-3)

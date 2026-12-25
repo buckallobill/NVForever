@@ -167,6 +167,7 @@ impl ThrowWorld<'_, '_> {
             }
             let peer = peer.unwrap_or(if actor == PLAYER_REF { 0 } else { NO_PEER });
             let msg = SeatWireMsg::Throw { vehicle_id, peer, actor, velocity: lane.velocity, spin, out };
+            t.own_throw_told |= actor == PLAYER_REF;
             t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
         }
     }
@@ -188,6 +189,9 @@ impl ThrowWorld<'_, '_> {
         // Not knocked down, the emptied seat puts them beside the vehicle.
         if !self.knock_down(PLAYER_REF, velocity) {
             return;
+        }
+        if let Some(t) = self.tables.as_deref_mut() {
+            t.own_throw_told = true;
         }
         let seated = self.state.seated.take();
         bridge.engine_dismount_actor(token, PLAYER_REF);

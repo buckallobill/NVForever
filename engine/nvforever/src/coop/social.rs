@@ -448,7 +448,7 @@ impl GameRule for Skip {
 
 /// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
 /// only to the host (table 0): Enter, Leave, DriveInput, a door or a cut-short door animation
-/// of their own; the vehicles' poses and parts are host-only, and the reserved RiderWeight is
+/// of their own, how their own body is thrown as it falls; the vehicles' poses and parts are host-only, and the reserved RiderWeight is
 /// refused until a host uses it.
 struct VehicleSeats;
 
@@ -462,6 +462,8 @@ impl GameRule for VehicleSeats {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
                 | V::CancelMotion { .. } | V::Throw { .. }) => Verdict::Accept,
+            // How its own body is thrown as it falls: the host passes it on.
+            Some(V::Shove { actor, .. }) if actor == fnv_sim::FormId::PLAYER_REF.0 => Verdict::Accept,
             Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
                 | V::Parts { .. } | V::RiderWeight { .. }) => Verdict::Drop(Reason::HostOnly),
         }
@@ -1513,6 +1515,14 @@ mod tests {
         assert_eq!(
             check_forms(&acts, 1, game::VEHICLE_SEATS, 0, launch.encode(), now),
             Verdict::Drop(Reason::HostOnly),
+        );
+        let own = SeatMsg::Shove { actor: 0x14, velocity: [0.0, 200.0, 150.0] };
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, own.encode(), now), Verdict::Accept, "its own throw");
+        let others = SeatMsg::Shove { actor: 0xFE00_C002, velocity: [0.0, 200.0, 150.0] };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, others.encode(), now),
+            Verdict::Drop(Reason::HostOnly),
+            "another's throw"
         );
         let parts = SeatMsg::Parts { vehicle_id: 0x1234_5678, stamp_ms: 0, parts: Default::default() };
         let weight = SeatMsg::RiderWeight { vehicle_id: 0x1234_5678, shift: 40 };

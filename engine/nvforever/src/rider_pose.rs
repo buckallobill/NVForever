@@ -8,8 +8,12 @@
 //! the same bone-override path a mod's pose uses, with the stand-in's own walking legs, foot
 //! placement and head turning set aside while it rides ([`RiderPuppets`]). Nothing here knows
 //! what a mount is: a car or a bike claim goes the same way.
+//!
+//! A player who falls from such a pose stops sending it as it falls. Their copy keeps the pose
+//! drawn last until its ragdoll has the bones ([`Kept`]), as this game's own bodies do
+//! (`codemod_motion::hold_fallen`): else it stood up for a frame and fell from there.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use nvf_assets::actor::LiveSkeleton;
@@ -42,6 +46,47 @@ pub(crate) struct RiderPuppets {
     pub heads: HashSet<u32>,
     pub arms: HashSet<u32>,
     active: bool,
+}
+
+/// The pose drawn last on a copy, for the fall that may come next.
+struct Kept {
+    root: Entity,
+    pose: RiderPose,
+    laid: Vec<(u32, Transform)>,
+    /// Seconds since it was drawn, while the copy has not fallen.
+    idle: f32,
+    /// Frames of game time it has been drawn on the fallen copy.
+    frames: u32,
+}
+
+/// Seconds after the last pose in which a fall still starts from it: the end of the pose and
+/// the fall can come in two states [design].
+const FALL_COMES_WITHIN: f32 = 0.1;
+
+/// What becomes of a [`Kept`] pose its player no longer sends.
+#[derive(Debug, PartialEq, Eq)]
+enum After {
+    /// The copy fell and its ragdoll has not started: drawn on.
+    Draw,
+    /// Not fallen (yet).
+    Wait,
+    Drop,
+}
+
+impl Kept {
+    /// `body`: the copy's corpse, `(live, laid_out)`, when it has one.
+    fn after(&mut self, fell: bool, body: Option<(bool, bool)>, dt: f32) -> After {
+        if !fell {
+            self.idle += dt;
+            return if self.frames == 0 && self.idle <= FALL_COMES_WITHIN { After::Wait } else { After::Drop };
+        }
+        if !crate::codemod_motion::keeps_fallen_pose(body, self.frames) {
+            return After::Drop;
+        }
+        // No game time passes in a menu: no ragdoll starts meanwhile either.
+        self.frames += u32::from(dt > 0.0);
+        After::Draw
+    }
 }
 
 /// One bone of a body: its index, name and rest transform.
@@ -160,16 +205,35 @@ fn trace_line(frame: u32, at: f32, peer: impl std::fmt::Display, pose: &RiderPos
     line
 }
 
+/// Draw `laid` on the body `root` of `actor`, whose own legs, head and arms leave the bones
+/// `pose` holds alone.
+fn lay(overrides: &mut BoneOverrides, riding: &mut RiderPuppets, actor: u32, root: Entity, pose: &RiderPose, laid: &[(u32, Transform)]) {
+    for &(bone, local) in laid {
+        overrides.set_local_override(KEY, 0, root, bone, local);
+    }
+    riding.active = true;
+    if pose.controls_legs() { riding.legs.insert(actor); }
+    if pose.bones().iter().any(|b| pose_bone_name(b.bone) == Some("Bip01 Head")) {
+        riding.heads.insert(actor);
+    }
+    if pose.bones().iter().any(|b| matches!(pose_bone_name(b.bone), Some("Bip01 L UpperArm" | "Bip01 R UpperArm"))) {
+        riding.arms.insert(actor);
+    }
+}
+
 /// Lay each riding stand-in's pose on its body, after the engine's own animation and before
 /// the overrides are applied, through the bone-override path a mod's pose uses.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_rider_poses(
     time: Res<Time>,
     coop: Option<Res<crate::coop::Coop>>,
-    skeletons: Query<&LiveSkeleton>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
+    (skeletons, corpses): (Query<&LiveSkeleton>, Query<&crate::ragdoll::Corpse>),
     overrides: Option<ResMut<BoneOverrides>>,
     mut riders: ResMut<RiderPuppets>,
     frame: Option<Res<bevy::diagnostic::FrameCount>>,
     mut tracing: Local<Option<bool>>,
+    mut kept: Local<HashMap<u32, Kept>>,
 ) {
     let Some(mut overrides) = overrides else { return };
     if !riders.active && !coop.as_deref().is_some_and(crate::coop::Coop::pose_linked) { return; }
@@ -177,27 +241,49 @@ pub(crate) fn apply_rider_poses(
     let mut riding = RiderPuppets::default();
     if let Some(coop) = coop.filter(|c| c.pose_linked()) {
         let now = time.elapsed_secs();
+        let mut now_laid = HashSet::new();
         for (&id, root, pose) in coop.riding_poses(now) {
             let Ok(skeleton) = skeletons.get(root) else { continue };
+            // Fallen already: its ragdoll has the bones.
+            if corpses.get(root).is_ok_and(|c| c.live) { continue; }
             let body = skeleton.bones().filter_map(|(i, b)| Some((i, b.name.as_deref()?, b.bind)));
             overrides.track_actor(root);
             if *tracing.get_or_insert_with(|| std::env::var_os("NVF_INTERP_TRACE").is_some_and(|v| v == "1")) {
                 info!("{}", trace_line(frame.as_deref().map_or(0, |f| f.0), now, id, &pose));
             }
             let laid = locals_to_lay(&pose, body, |i| overrides.local_transform(root, i));
-            for (bone, local) in laid {
-                overrides.set_local_override(KEY, 0, root, bone, local);
-            }
-            riding.active = true;
             let actor = coop.puppet_reference(id);
-            if pose.controls_legs() { riding.legs.insert(actor); }
-            if pose.bones().iter().any(|b| pose_bone_name(b.bone) == Some("Bip01 Head")) {
-                riding.heads.insert(actor);
-            }
-            if pose.bones().iter().any(|b| matches!(pose_bone_name(b.bone), Some("Bip01 L UpperArm" | "Bip01 R UpperArm"))) {
-                riding.arms.insert(actor);
-            }
+            lay(&mut overrides, &mut riding, actor, root, &pose, &laid);
+            now_laid.insert(actor);
+            kept.insert(actor, Kept { root, pose, laid, idle: 0.0, frames: 0 });
         }
+        let rt = script.as_deref().and_then(|s| s.rt.as_ref());
+        let dt = time.delta_secs();
+        kept.retain(|&actor, k| {
+            if now_laid.contains(&actor) { return true; }
+            let r = fnv_sim::FormId(actor);
+            let fell = rt.is_some_and(|rt| rt.game.is_dead(r) || rt.game.knockout(r).is_some_and(|k| k.lying()));
+            let body = corpses.get(k.root).ok().map(|c| (c.live, c.laid_out));
+            if !skeletons.contains(k.root) { return false; }
+            let first = k.frames == 0;
+            match k.after(fell, body, dt) {
+                After::Draw => {
+                    if first {
+                        info!("co-op: {actor:08X} falls from the pose drawn last ({} bones)", k.laid.len());
+                    }
+                    overrides.track_actor(k.root);
+                    lay(&mut overrides, &mut riding, actor, k.root, &k.pose, &k.laid);
+                    true
+                }
+                After::Wait => {
+                    riding.active = true;
+                    true
+                }
+                After::Drop => false,
+            }
+        });
+    } else {
+        kept.clear();
     }
     if *riders != riding {
         *riders = riding;
@@ -224,6 +310,33 @@ mod tests {
             .enumerate()
             .map(|(i, n)| (n.to_string(), Transform::from_translation(Vec3::new(0.0, i as f32, 3.0 + i as f32))))
             .collect()
+    }
+
+    #[test]
+    fn a_copy_that_falls_keeps_the_pose_drawn_last_until_its_ragdoll_starts() {
+        let kept = || Kept {
+            root: Entity::PLACEHOLDER,
+            pose: RiderPose::new([0.0; 3], 0.0, &[(pose_bone_id("Bip01 Head").unwrap(), [0.0, 0.0, 0.0, 1.0])]).unwrap(),
+            laid: Vec::new(),
+            idle: 0.0,
+            frames: 0,
+        };
+        let dt = 1.0 / 60.0;
+        let mut k = kept();
+        assert_eq!(k.after(true, None, dt), After::Draw, "its body comes the frame after");
+        assert_eq!(k.after(true, Some((false, false)), dt), After::Draw);
+        assert_eq!(k.after(true, Some((true, false)), dt), After::Drop, "the ragdoll has the bones");
+        // The pose ends a state before the fall.
+        let mut k = kept();
+        assert_eq!(k.after(false, None, dt), After::Wait);
+        assert_eq!(k.after(true, Some((false, false)), dt), After::Draw);
+        // Got off and on their own feet: a later fall is from there.
+        let mut k = kept();
+        assert_eq!(k.after(false, None, 0.2), After::Drop);
+        // Shown lying without a ragdoll, or one that never starts.
+        assert_eq!(kept().after(true, Some((false, true)), dt), After::Drop);
+        let mut k = kept();
+        assert!((0..60).any(|_| k.after(true, Some((false, false)), dt) == After::Drop));
     }
 
     fn body(rest: &[(String, Transform)]) -> Vec<BodyBone<'_>> {
