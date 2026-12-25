@@ -406,6 +406,35 @@ fn a_travel_ends_the_seat_and_leaves_the_player_where_it_put_them() {
     }
 }
 
+/// A guest's seat is the host's to end: the travel is kept for it, from any seat, but not a trip
+/// with the vehicle or one that ends at it.
+#[test]
+fn a_guests_own_travel_is_kept_for_the_host() {
+    let to = |x: f32| crate::Travel { world: None, interior: None, feet: [x, 200., 50.], heading_deg: 0., pitch_deg: None };
+    let b = Phase2dBridge::new();
+    let own = owner("sample");
+    define(&b, &own, false);
+    let car = spawn(&b, &own, 1);
+    b.sync_remote_seats(car, &[Some(PLAYER_REF)]);
+    assert!(b.player_travels(&to(9000.)));
+    assert_eq!(b.take_guest_travel(), None, "not a guest");
+
+    b.lock().coop_guest_mode = true;
+    b.lock().vehicles.get_mut(&car).unwrap().seats = vec![None; 2];
+    for (seat, taken) in [[Some(PLAYER_REF), None], [None, Some(PLAYER_REF)]].into_iter().enumerate() {
+        b.sync_remote_seats(car, &taken);
+        assert!(!b.player_travels(&to(120.)));
+        assert_eq!(b.take_guest_travel(), None, "seat {seat}: put down at the car");
+        b.lock().doors.follow_for_test(to(5000.));
+        b.player_travels(&to(5000.));
+        assert_eq!(b.take_guest_travel(), None, "seat {seat}: with the car through a door");
+        b.sync_remote_seats(car, &taken);
+        assert!(b.player_travels(&to(9000.)));
+        assert_eq!(b.take_guest_travel(), Some(to(9000.).feet), "seat {seat}");
+        assert_eq!(b.take_guest_travel(), None, "told once");
+    }
+}
+
 /// The mount's rig released before the travel, or the mod getting the player off after it:
 /// neither puts them back.
 #[test]

@@ -78,6 +78,8 @@ pub(super) struct State {
     outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
     remote: Option<(HandleToken, u32, u8, u32)>,
     follow: Option<Travel>,
+    /// Co-op guest: the last trip asked for to stay with the host's vehicle.
+    followed: Option<Travel>,
     replica: Option<(Mount, u32, [f32; 3], [f32; 4])>,
     pub(super) here: Option<SavedObjectSpace>,
     pub(super) worlds: BTreeMap<HandleToken, u32>,
@@ -149,6 +151,14 @@ impl State {
         self.pending
             .as_ref()
             .is_some_and(|p| p.travel == *to && p.mount.riders.contains_key(&PLAYER_REF))
+    }
+    #[cfg(test)]
+    pub(super) fn follow_for_test(&mut self, to: Travel) {
+        self.followed = Some(to);
+    }
+    /// `to` takes a co-op guest after the vehicle they sit in, through the host's door.
+    pub(super) fn follows_vehicle(&self, to: &Travel) -> bool {
+        self.followed.as_ref() == Some(to)
     }
     pub(super) fn frozen(&self, t: HandleToken) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mount.token == t)
@@ -1339,6 +1349,7 @@ pub(crate) fn remote_doors(
         let mut st = b.lock();
         if st.coop_guest_mode {
             if let Some(t) = st.doors.follow.take() {
+                st.doors.followed = Some(t);
                 if let Some((mount, door, pos, rot)) = st.doors.replica.take() {
                     if let Some((from_cell, to_cell, to_worldspace)) = link(sim, door, here.world) {
                         let event = DoorEvent {

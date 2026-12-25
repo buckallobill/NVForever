@@ -599,6 +599,8 @@ struct Phase2dState {
     coop_guest_mode: bool,
     guest_seat_requests: Vec<GuestSeatRequest>,
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
+    /// Co-op guest: where a travel of their own put the player ([`Phase2dBridge::take_guest_travel`]).
+    guest_travel: Option<[f32; 3]>,
     /// The owner that defined each mod's vehicles, for the guest's co-op proxies.
     def_owners: BTreeMap<String, OwnerScope>,
     /// How each `(mod_id, vehicle_key)` model maps to game space, as its mod set it.
@@ -1652,6 +1654,7 @@ impl Phase2dBridge {
             st.guest_owners.clear();
             st.guest_seat_requests.clear();
             st.guest_driver_controls = None;
+            st.guest_travel = None;
             st.guest_trunk_requests.clear();
             st.guest_repair_requests.clear();
             if !guest {
@@ -1855,9 +1858,23 @@ impl Phase2dBridge {
             if st.doors.carries_player(to) || st.vehicles.values().any(at_seat) {
                 return false;
             }
+            if st.coop_guest_mode && !st.doors.follows_vehicle(to) {
+                st.guest_travel = Some(to.feet);
+            }
             st.attachments.player_travels(to.feet)
         };
         self.leave_seat_for_travel() || left
+    }
+
+    /// Where a co-op guest's own travel put them since the last call. The host has the seats, so
+    /// it must hear that they left theirs. Not for a trip with the vehicle, or back to its seat.
+    pub fn take_guest_travel(&self) -> Option<[f32; 3]> {
+        self.lock().guest_travel.take()
+    }
+
+    /// Whether somebody a travel puts down at `feet` arrives at the vehicle at `vehicle`.
+    pub fn travel_arrives_at(vehicle: [f32; 3], feet: [f32; 3]) -> bool {
+        attachments::arrives_at(vehicle, feet)
     }
 
     /// Take the player out of a vehicle's seat without putting it beside the vehicle: a fast

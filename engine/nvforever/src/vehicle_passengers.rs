@@ -538,6 +538,9 @@ pub struct VehiclePassengersState {
     /// Guest only: the vehicle the player was just thrown from, and how long the host's seat table
     /// may still show them in it.
     thrown_out: Option<(u32, f32)>,
+    /// Guest only: the vehicle the player travelled out of, until the host's seat table has them
+    /// out of it too.
+    travelled_out: Option<u32>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
     camera_seat: Option<([f32; 3], [f32; 3])>,
     /// Last logged local/host seat assignments so enter/leave logs fire cleanly once.
@@ -702,6 +705,7 @@ impl VehiclePassengersState {
         if was_guest && (!connected || is_host) {
             self.replicas.clear();
             self.newest_pose = None;
+            self.travelled_out = None;
             self.attachment_clock = 0.0;
             self.replica_clock = 0.0;
             self.contact_frame = None;
@@ -800,6 +804,32 @@ impl VehiclePassengersState {
             }
         }
         self.seats = next;
+        if self.travelled_out.is_some_and(|from| !self.keep_out_of(from)) {
+            self.travelled_out = None;
+        }
+    }
+
+    /// Take the local player out of `vehicle` in this copy of the seat table. Whether it had them there.
+    fn keep_out_of(&mut self, vehicle: u32) -> bool {
+        let me = VehicleOccupant::Player(self.local_peer_id);
+        let before = self.seats.len();
+        self.seats.retain(|&(vid, _), occ| vid != vehicle || *occ != me);
+        self.seats.len() != before
+    }
+
+    /// Guest: a travel put the player down at `feet`. The vehicle they left by it, for the host to
+    /// hear; `None` when they sat in none or arrive at it. `place` is where a vehicle is.
+    fn travel_out(&mut self, feet: [f32; 3], place: impl Fn(u32) -> Option<[f32; 3]>) -> Option<u32> {
+        let me = VehicleOccupant::Player(self.local_peer_id);
+        let seated = self.seats.iter().find_map(|(&(vid, _), &occ)| (occ == me).then_some(vid));
+        let from = seated.or(self.guest_local_seat.map(|(vid, _)| vid))?;
+        if place(from).is_some_and(|at| Phase2dBridge::travel_arrives_at(at, feet)) {
+            return None;
+        }
+        self.keep_out_of(from);
+        self.guest_local_seat = None;
+        self.travelled_out = Some(from);
+        Some(from)
     }
 
     /// Return the current seat table (for tests).
@@ -2247,6 +2277,7 @@ fn handle_guest_coop_sync(
                         }
                         .encode();
                         tables.send(0, game::VEHICLE_SEATS, blob);
+                        state.travelled_out = state.travelled_out.filter(|&from| from != v.vehicle_id);
                     }
                 }
             }
@@ -2286,6 +2317,7 @@ fn handle_guest_coop_sync(
                     }
                     .encode()
                 } else {
+                    state.travelled_out = state.travelled_out.filter(|&from| from != v.vehicle_id);
                     SeatWireMsg::Enter {
                         vehicle_id: v.vehicle_id,
                         pos: player_feet,
@@ -2294,6 +2326,24 @@ fn handle_guest_coop_sync(
                 };
                 tables.send(0, game::VEHICLE_SEATS, blob);
             }
+        }
+    }
+
+    // A travel of the player's own ends their seat. It has put them down already: they are not
+    // placed beside the vehicle, as when they get off.
+    let travelled = world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_guest_travel);
+    let place = |id: u32| vehicles.iter().find(|v| v.vehicle_id == id).map(|v| v.pos_game);
+    if let Some(vehicle_id) = travelled.and_then(|feet| state.travel_out(feet, place)) {
+        info!("vehicle seat: Player {} left by a travel", state.local_peer_id + 1);
+        if let Some(tables) = world_p.tables.as_deref_mut() {
+            tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id }.encode());
+        }
+        if let Some(ride) = world_p.ride.as_deref_mut() {
+            ride.set_local_pillion(None, None);
+        }
+        if let Some(ps) = world_p.player_seat.as_deref_mut() {
+            ps.hold = None;
+            ps.seated = false;
         }
     }
 
@@ -3874,6 +3924,46 @@ mod tests {
         late_joiner.set_coop_role::<true>(true, false, 3);
         late_joiner.guest_apply_host_seats(decoded.vehicle_seats());
         assert_eq!(late_joiner.seat_assignments(), host.seat_assignments());
+    }
+
+    #[test]
+    fn a_guest_who_travels_stays_out_until_the_host_has_them_out() {
+        let table = |mine: Option<u8>| {
+            let mut host = VehiclePassengersState::default();
+            host.set_coop_role::<true>(true, true, 0);
+            // The other seat is somebody else's.
+            host.seats.insert((7, 2), VehicleOccupant::Player(1));
+            if let Some(seat) = mine {
+                host.seats.insert((7, usize::from(seat)), VehicleOccupant::Player(3));
+            }
+            host.wire_seat_entries()
+        };
+        let at = |_: u32| Some([100.0, 0.0, 0.0]);
+        let far = [90_000.0, 0.0, 0.0];
+        // Driving, and beside the driver.
+        for seat in [0u8, 1] {
+            let mine = (7, usize::from(seat));
+            let mut guest = VehiclePassengersState::default();
+            guest.set_coop_role::<true>(true, false, 3);
+            guest.guest_apply_host_seats(&table(None));
+            assert_eq!(guest.travel_out(far, at), None, "on foot");
+            guest.guest_apply_host_seats(&table(Some(seat)));
+            guest.guest_local_seat = Some(mine);
+            assert_eq!(guest.travel_out([150.0, 0.0, 0.0], at), None, "put down at the car");
+            assert!(guest.seats.contains_key(&mine));
+
+            assert_eq!(guest.travel_out(far, at), Some(7));
+            assert_eq!(guest.guest_local_seat, None);
+            for _ in 0..3 {
+                // Sent before the host heard of it.
+                guest.guest_apply_host_seats(&table(Some(seat)));
+                assert!(!guest.seats.contains_key(&mine), "seat {seat}: back in the car");
+                assert_eq!(guest.seats.get(&(7, 2)), Some(&VehicleOccupant::Player(1)));
+            }
+            guest.guest_apply_host_seats(&table(None));
+            guest.guest_apply_host_seats(&table(Some(seat)));
+            assert!(guest.seats.contains_key(&mine), "seat {seat}: got in again");
+        }
     }
 
     #[test]
