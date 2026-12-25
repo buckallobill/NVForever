@@ -32,6 +32,10 @@ pub struct OutboundPacket {
     pub wire: CodemodWireMsg,
 }
 
+/// An update farther than this from where a guest draws the entity is a move, not motion:
+/// it is shown there at once. A car at 100 mph whose update is half a second late is 22 m on.
+const SNAP_DISTANCE: f32 = 30.0 * crate::vehicle_hits::UNITS_PER_METRE;
+
 #[derive(Clone, Debug)]
 struct InterpolatedEntity {
     owner_mod: String,
@@ -909,6 +913,11 @@ impl Phase3aBridge {
                     existing.kind = kind;
                     existing.target_pos = pos;
                     existing.target_rot = rot;
+                    let gap: f32 = (0..3).map(|i| (pos[i] - existing.current_pos[i]).powi(2)).sum();
+                    if gap > SNAP_DISTANCE * SNAP_DISTANCE {
+                        existing.current_pos = pos;
+                        existing.current_rot = rot;
+                    }
                     existing.vel = vel;
                     existing.meta = meta;
                     existing.seq = seq;
@@ -2135,5 +2144,53 @@ mod tests {
             after_buckets <= before_buckets + 1,
             "unknown mod_ids must not allocate per-id inbound_limiter entries (before={before_buckets}, after={after_buckets})"
         );
+    }
+
+    /// A horse taken through a gate slid to the other side for half a second on a guest,
+    /// who sat behind its rider looking at empty sky.
+    #[test]
+    fn a_guest_shows_a_far_move_at_once_and_slides_through_a_fast_drive() {
+        let m = crate::vehicle_hits::UNITS_PER_METRE;
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(),
+            version: "1".into(),
+            api: "0.3".into(),
+            sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        guest.lock().peer_manifests.insert(
+            0,
+            vec![ModManifestWire { mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32] }],
+        );
+        let send = |seq: u32, pos: [f32; 3], rot: [f32; 4]| {
+            guest.ingest_wire(0, true, CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(),
+                entity_key: "horse".into(),
+                kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos,
+                rot,
+                vel: [0.0; 3],
+                meta: Vec::new(),
+                seq,
+            });
+        };
+        let drawn = || guest.get_replicated_entity("ride", "horse").expect("the entity is there");
+        let turned = [0.0, 0.0, 1.0, 0.0];
+        send(1, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+
+        // 100 mph and half a second without an update: the drawing still slides.
+        send(2, [22.4 * m, 0.0, 0.0], turned);
+        assert_eq!(drawn().pos, [0.0; 3]);
+        assert_eq!(drawn().rot, [0.0, 0.0, 0.0, 1.0]);
+        guest.tick(0.05);
+        let x = drawn().pos[0];
+        assert!(x > 0.0 && x < 22.4 * m, "on its way: {x}");
+
+        // Through a gate: there at once.
+        let beyond = [8288.0, 6896.0, 1019.0];
+        send(3, beyond, turned);
+        assert_eq!(drawn().pos, beyond);
+        assert_eq!(drawn().rot, turned);
     }
 }
