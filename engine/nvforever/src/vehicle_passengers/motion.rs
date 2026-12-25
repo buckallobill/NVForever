@@ -105,6 +105,15 @@ struct Vehicle {
     ride: bool,
 }
 
+impl Vehicle {
+    /// A point of a ride where the ride is drawn, turned as `drawn`: while somebody stands it up
+    /// off the ground, or another game has it a little later, that is not the frame its riders
+    /// are placed by.
+    fn on_drawn(self, point: Vec3, drawn: Quat) -> Vec3 {
+        self.origin + drawn * self.frame.inverse() * (point - self.origin)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Frame {
     vehicles: HashMap<u32, Vehicle>,
@@ -469,8 +478,9 @@ fn follow(
     let (from, live) = (own(&travel.from), own(pose));
     let (stand, sit) = if travel.entering { (&from, &live) } else { (&live, &from) };
     let panel = r.panel.and_then(|p| panel_space(v.root, p, transforms, parents));
+    let drawn = transforms.get(v.root).ok().filter(|_| v.ride).map(|tf| bike_frame_from_rotation(tf.rotation));
     let door = |point: Vec3, open: f32| {
-        let Some((above, shut)) = panel else { return point };
+        let Some((above, shut)) = panel else { return drawn.map_or(point, |frame| v.on_drawn(point, frame)) };
         let mut opened = shut;
         r.open.apply(&mut opened, open);
         let carried = above * opened.compute_affine() * (above * shut.compute_affine()).inverse();
@@ -808,6 +818,18 @@ mod tests {
             let hip = now.transform_point(world.get::<Transform>(pelvis).unwrap().translation);
             assert!(hip.distance(thrown) < 0.01, "{i}: drawn at {hip}, the ragdoll at {thrown}");
             drawn_root = now.translation;
+        }
+    }
+
+    #[test]
+    fn a_hand_on_a_ride_goes_with_it_as_it_is_drawn() {
+        let origin = Vec3::new(52.0, 3.0, 20.0);
+        let up = Quat::from_rotation_z(1.1);
+        let v = Vehicle { root: Entity::PLACEHOLDER, origin, frame: up, speed: 0.0, ride: true };
+        let grip = Vec3::new(-15.0, 30.0, 70.0);
+        for lean in [-1.36, -0.6, 0.0] {
+            let drawn = up * Quat::from_rotation_y(lean);
+            assert!(v.on_drawn(origin + up * grip, drawn).distance(origin + drawn * grip) < 1e-2, "at {lean}");
         }
     }
 

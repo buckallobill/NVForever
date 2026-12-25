@@ -409,7 +409,8 @@ impl GripHold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatPart { Hips, Head, LeftHand, RightHand, LeftFoot, RightFoot, Turn, Door }
 
-/// What a [`SeatKey`]'s `pos` is measured from.
+/// What a [`SeatKey`]'s `pos` is measured from. `Door` is the seat's moving part: its door, or a
+/// ride mesh as it is drawn, also while somebody stands it up off the ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatAnchor { Standing, Seated, Vehicle, Door, Body }
 
