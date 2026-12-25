@@ -3575,7 +3575,7 @@ pub(crate) fn post_physics_vehicles(
                 // Nonvehicle seats bypass the player's normal movement loop. Queue
                 // the same fixed steps for next Input, including zero on a redraw.
                 use crate::codemod_p2b::{Phase2bEvent, Phase2bHook};
-                let tick = a.post_physics(phys, &mut npc_seat_updates);
+                let tick = a.post_physics(phys, &mut npc_seat_updates, doors);
                 if let (Some((feet, velocity, grounded)), Some(hooks)) = (
                     tick, hooks.as_mut().filter(|q| *state.get() == crate::PlayState::Playing
                         && q.wants(Phase2bHook::MovementTick)),
@@ -3718,7 +3718,8 @@ pub(crate) fn post_physics_vehicles(
                                 v.last_state.surface,
                             ));
                         }
-                    } else {
+                    } else if doors.arrival_hold(v.token).is_none() {
+                        // Between the two places the door writes where they are.
                         npc_seat_updates.push((*actor, world_pos));
                     }
                 }

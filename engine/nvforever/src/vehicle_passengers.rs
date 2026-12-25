@@ -3179,22 +3179,25 @@ fn apply_seated_actor_poses(
             local.map(Phase2dBridge::attachment_poses).unwrap_or_default()
         };
         let previous = state.held_attachment.take();
+        // A guest's own door trip: the host's seat position is of another place until it lands.
+        let wait = world_p.bridge2d.as_deref().and_then(|b| b.door_wait(PLAYER_REF));
         for pose in poses {
             let rot = Quat::from_array(pose.rot);
             let forward = rot * Vec3::Y;
             let heading = forward.x.atan2(forward.y);
             if pose.actor == PLAYER_REF {
                 if guest {
-                    state.held_attachment = Some((pose.pos, pose.rot));
+                    let pos = wait.unwrap_or(pose.pos);
+                    state.held_attachment = Some((pos, pose.rot));
                     if let Some(ps) = world_p.player_seat.as_deref_mut() {
                         ps.attached = true;
-                        ps.hold = Some(pose.pos);
+                        ps.hold = Some(pos);
                         ps.seated = true;
                         (ps.aloft, ps.speed) = (false, 0.0);
                         ps.leave = false;
                     }
                     if let Some(p) = world_p.player.as_deref_mut() {
-                        p.feet = pose.pos;
+                        p.feet = pos;
                         p.heading = heading;
                     }
                 }
@@ -3205,7 +3208,7 @@ fn apply_seated_actor_poses(
         if previous.is_some() && state.held_attachment.is_none() {
             if let Some(ps) = world_p.player_seat.as_deref_mut() { ps.attached = false; }
         }
-        if let Some((pos, rot)) = previous.filter(|_| state.held_attachment.is_none() && state.guest_local_seat.is_none()) {
+        if let Some((pos, rot)) = previous.filter(|_| wait.is_none() && state.held_attachment.is_none() && state.guest_local_seat.is_none()) {
             if let Some(ps) = world_p.player_seat.as_deref_mut().filter(|s| s.on.is_none() && s.hold == Some(pos)) {
                 ps.hold = None;
                 ps.seated = false;
