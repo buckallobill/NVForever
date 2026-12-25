@@ -7789,6 +7789,7 @@ fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct DoorPlacement<'w, 's> {
     pub seat: Option<ResMut<'w, PlayerSeat>>,
+    pub(crate) corner: Option<ResMut<'w, crate::corner_messages::CornerMessages>>,
     ride: Option<ResMut<'w, RideToggle>>,
     view: Option<ResMut<'w, PlayerControl>>,
     roots: ParamSet<'w, 's, (Bikes<'w, 's>, Query<'w, 's, &'static mut Transform, With<RideMesh>>)>,

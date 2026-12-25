@@ -1873,7 +1873,11 @@ impl Phase2dBridge {
             let at_seat = |v: &LiveVehicle| {
                 v.seats.contains(&Some(PLAYER_REF)) && attachments::arrives_at(v.last_state.pos, to.feet)
             };
-            if st.doors.carries_player(to) || st.vehicles.values().any(at_seat) {
+            let trip = st.doors.carries_player(to);
+            if trip || st.vehicles.values().any(at_seat) {
+                if trip {
+                    st.doors.depart(to);
+                }
                 return false;
             }
             if st.coop_guest_mode && !st.doors.follows_vehicle(to) {
@@ -3481,7 +3485,7 @@ pub(crate) fn pre_physics_vehicles(
 
     // 6. Keep PlayerSeat held if player is currently seated in any live vehicle.
     let mut player_seat_pos = None;
-    for v in st.vehicles.values() {
+    for (&token, v) in st.vehicles.iter() {
         for (idx, occ) in v.seats.iter().enumerate() {
             if *occ == Some(PLAYER_REF) {
                 let local = v
@@ -3490,7 +3494,8 @@ pub(crate) fn pre_physics_vehicles(
                     .get(idx)
                     .map(|s| s.local_pos)
                     .unwrap_or([0.0, 0.0, 20.0]);
-                player_seat_pos = Some(transform_point(v.last_state.pos, v.last_state.rot, local));
+                let at_wheel = transform_point(v.last_state.pos, v.last_state.rot, local);
+                player_seat_pos = Some(st.doors.arrival_hold(token).unwrap_or(at_wheel));
             }
         }
     }
