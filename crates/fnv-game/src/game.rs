@@ -8165,6 +8165,10 @@ impl<'a> Game<'a> {
             if self.scripts_held.contains(&r) {
                 continue;
             }
+            // Its box or talk is up on a guest's screen (`crate::coop_party_use`).
+            if !in_menu && self.party_use_holds(r) {
+                continue;
+            }
             let Some(script) = self.ref_script(r) else { continue };
             // A guest's own doctor runs its GameMode block here though its world scripts
             // are the host's (`Game::host_runs_script_of`): the procedure that sees to the
@@ -10635,6 +10639,9 @@ impl<'a> Game<'a> {
             return false;
         }
         self.action_refs.insert(target, actor);
+        if actor == FormId::PLAYER_REF {
+            self.party_host_used(target);
+        }
         true
     }
 

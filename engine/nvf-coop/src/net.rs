@@ -132,6 +132,10 @@ pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 
+/// Negotiated optional Party mode opening of a talk or a box on the screen of the guest whose
+/// use of an object led to it (`engine/nvf-coop/features/party-use-screen.wire`, #9950).
+pub const PARTY_USE_FEATURE: u32 = features::PARTY_USE;
+
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).

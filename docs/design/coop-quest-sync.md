@@ -241,6 +241,47 @@ Off, everything above and the guest's limits are as they were.
    `GameMode` block under `party_swap`. Declared as required wire feature `8122` revision `1`
    in `engine/nvf-coop/features/party-guest-menu.wire`, so builds that differ on it do not
    join [design].
+   A script that reads its button in a MenuMode block instead has that block run first for the
+   guest's pick, with the message menu's code (`Game::party_button_in_menu`, #9950), then its
+   GameMode block unless a next box is up. Before, only GameMode ran and the pick did nothing:
+   the Sink and the Toaster of Old World Blues (SCPT `0x0100F05D`, `0x0100F077`) read
+   `GetButtonPressed` in `MenuMode 1001` only [observed: a two-player run, 2026-12-24]. The items
+   such a block counts, takes and gives are named on the player reference, so in the swap they
+   are the guest's. Not run for a guest, as before: a MenuMode block that calls ResetHealth,
+   CastImmediateOnSelf or DisablePlayerControls (the auto-docs), and a load door's, since they
+   act on the host's own body or place [design].
+   **A talk or a box the use opens later** (#9950, `fnv_game::coop_party_use`): some scripts
+   only set a flag in OnActivate, and their GameMode block then activates the object, which is
+   its talk, or shows a box; a line of the talk may set the flag of a box too (the Sink and the
+   Toaster). That block ran in the host's own next frame, so the talk opened on the host's
+   screen [observed: a two-player run, 2026-12-24]. This is for talking activators only: of the
+   scripts in the six master files that show a box and read its button, six are on one, one
+   object each (the Sink's five appliances and FalloutNV.esm SCPT `0x001554E1`); every door,
+   lift, container and terminal stays as above. For a guest that negotiated the optional
+   feature 9950 (`engine/nvf-coop/features/party-use-screen.wire`) the block runs once more in
+   the guest's swap: right after OnActivate, after a pick, and when a talk through the object
+   ends. A talk begun there is opened by `Game::party_open_topic`, a box kept as any guest's.
+   The host announces it with party message 11 (`Msg::Show`: the sequence, the speaker, the
+   activator; speaker 0 for a box) and the ordinary `Reply` or `MenuReply` of the same
+   sequence follows. Sequences the host makes have the high bit set, so none is a guest's
+   request. All that comes after is the messages of any talk or box.
+   The guest checks that the speaker is a placed actor or a talking activator it knows and that
+   it is in no talk or menu; else it answers `Leave` with that sequence, and the host lets that
+   talk go (a talk the guest asked for since stays). A box waits until the guest is free. While
+   the guest's talk or box is up, the object's GameMode does not run in the host's frames, as it
+   does not under a menu in a game of one player. If the guest leaves, starts its game again, is
+   down or out of reach, or Party mode or the session ends, the block runs once with its talk or
+   box dropped, so the host's screen never gets it (after a loading screen, when one is up); a
+   guest still there is sent `Show` with an empty `MenuReply`, which closes its box. A guest that
+   loads a save sends `Leave` with the sequence `0x80000000`: nothing of the host's is open there
+   any more. If the host uses the same object meanwhile, the block runs in the host's frames
+   again until the guest is done, so the host's use is not lost. For a guest without the feature all
+   of this is as before [design].
+   Limits: what the swap does not carry (notes, health, actor values) is read from the host's
+   player; a talk a script begins some frames later than the use is still the host's; when the host
+   and a guest use one object at once its script has one set of variables, so the first answer to
+   its box counts and the other does nothing, and a box a guest's line asks for then may open for
+   the host.
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the

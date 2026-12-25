@@ -344,7 +344,7 @@ impl GameRule for Party {
                 }
             }
             Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. }) => Verdict::Accept,
-            Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
+            Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } | Msg::Show { .. }) => Verdict::Drop(Reason::HostOnly),
             None => Verdict::Drop(Reason::Rule("party: unreadable")),
         }
     }
@@ -521,8 +521,23 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     };
     chat_peers.sort_unstable();
     chat_peers.dedup();
+    let mut party_use_peers: Vec<u8> =
+        if host { coop.peers.keys().copied().filter(|&id| id != 0 && link.supports_peer(id, nvf_coop::net::PARTY_USE_FEATURE)).collect() } else { Vec::new() };
+    party_use_peers.sort_unstable();
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
+    }
+    if tables.party_use_peers != party_use_peers {
+        tables.party_use_peers = party_use_peers;
+    }
+    // Whose talk or box, if one is open for them, nobody will answer (`nvf_play::coop_party`).
+    let party_down: Vec<u8> = if host { coop.peers.iter().filter(|(_, p)| p.newest().is_some_and(|s| s.has(nvf_coop::net::flag::DOWN))).map(|(&id, _)| id).collect() } else { Vec::new() };
+    if tables.party_down != party_down {
+        tables.party_down = party_down;
+    }
+    let started_over = std::mem::take(&mut coop.started_over);
+    if !started_over.is_empty() {
+        tables.party_restarted.extend(started_over);
     }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
@@ -1288,6 +1303,9 @@ mod tests {
         // A guest cannot give itself karma, perks or reputation: the report is the host's to send (#8660).
         let traits = Msg::Traits { karma: 500.0, perks: vec![(1, 1)], reps: vec![(2, 0.0, 9.0)], source: None }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, traits, now), Verdict::Drop(Reason::HostOnly));
+        // Nor open a talk on the host's screen (#9950).
+        let show = Msg::Show { seq: (1 << 31) | 1, actor: 0x000A_CDA3, through: 0 }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, show, now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]
@@ -1348,12 +1366,14 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().actions_in.push((1, item));
         app.init_resource::<Tables>();
         app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::CHAT, bad_blob));
+        app.world_mut().resource_mut::<Coop>().started_over.push(1);
         app.add_systems(Update, pump);
         app.update();
         let tables = app.world().resource::<Tables>();
         assert!(tables.chat);
         assert_eq!(tables.chat_peers, vec![0]);
         assert!(tables.actions_in.is_empty(), "unsolicited CHAT from unnegotiated peer 1 dropped");
+        assert_eq!(tables.party_restarted, vec![1], "a guest that started over is told to Party mode");
 
         // Unnegotiated guest (no Welcome agreement yet): tables.chat is false, CHAT actions skipped.
         let guest_session = nvf_coop::net::Session::join_on(

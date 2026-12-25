@@ -33,6 +33,21 @@ const S_BENCH: u32 = 0x902;
 const B_BENCH: u32 = 0xA02;
 const R_BENCH: u32 = 0xB02;
 const CATEGORY: u32 = 0x310;
+const PAY: u32 = 0x311;
+const S_STILL: u32 = 0x903;
+const B_STILL: u32 = 0xA03;
+const R_STILL: u32 = 0xB03;
+/// The still's twin that is a load door too (XTEL to the radio).
+const R_STILL_DOOR: u32 = 0xB04;
+const S_DOC: u32 = 0x905;
+const B_DOC: u32 = 0xA05;
+const R_DOC: u32 = 0xB05;
+/// Every scrap the player holds for one pay each, on button 2, read under the message menu.
+const TRADE: &str = "short iButton\nshort iRead\nshort iCount\n\
+     begin MenuMode 1001\nset iButton to GetButtonPressed\nif iButton == 2\nEXTRAset iCount to player.GetItemCount TestScrap\n\
+     player.AddItem TestPay iCount\nplayer.RemoveItem TestScrap iCount\nendif\nif iButton >= 0\nset iRead to iRead + 1\nendif\nend\n\
+     begin OnActivate\nif IsActionRef player\nShowMessage TestRadioMsg\nendif\nend\n";
+const TRADE_VARS: &[(u32, &str, u8)] = &[(1, "sSource", 0), (2, "iButton", 1), (3, "iRead", 1), (4, "iCount", 1)];
 
 /// A script compiled from its source at load, its record listing its variables (index, name,
 /// type: 1 integer) so a test reads them by name.
@@ -71,6 +86,10 @@ fn plugin_bytes() -> Vec<u8> {
              begin GameMode\nif iBox == 1\nset iButton to GetButtonPressed\nif iButton == 2\nplayer.ShowRecipeMenu TestBenchRecipes\nset iBox to 0\nelseif iButton == 0\nset iBox to 0\nendif\nendif\nend\n",
             &[(1, "sSource", 0), (2, "iBox", 1), (3, "iButton", 1)],
         ),
+        // A made-up trade whose button is read in MenuMode 1001 alone, as the Sink's and the Toaster's is.
+        source_script(S_STILL, "TestStillScript", &TRADE.replace("EXTRA", ""), TRADE_VARS),
+        // The same trade with a heal in that block, as an auto-doc has one.
+        source_script(S_DOC, "TestDocScript", &TRADE.replace("EXTRA", "player.ResetHealth\n"), TRADE_VARS),
         // An object that reads no button: its use stays the guest's own.
         source_script(S_SIGN, "TestSignScript", "short iRead\nbegin OnActivate\nset iRead to 1\nend\n", &[(1, "sSource", 0), (2, "iRead", 1)]),
     ]
@@ -83,12 +102,25 @@ fn plugin_bytes() -> Vec<u8> {
     );
     // A box with no choices (OK only), shown after button 2.
     let done = record(b"MESG", 0, DONE_MSG, &[sub(b"EDID", z("TestRadioDoneMsg")), sub(b"DESC", z("Smashed.")), sub(b"DNAM", u32s(&[1]))]);
-    let misc = record(b"MISC", 0, SCRAP, &[sub(b"EDID", z("TestScrap"))]);
+    let misc = [record(b"MISC", 0, SCRAP, &[sub(b"EDID", z("TestScrap"))]), record(b"MISC", 0, PAY, &[sub(b"EDID", z("TestPay"))])].concat();
     // The player's base: the player's inventory (`World::inventory`).
     let npc = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]);
-    let actis = [acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN), acti(B_BENCH, "TestBench", S_BENCH)].concat();
+    let actis = [acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN), acti(B_BENCH, "TestBench", S_BENCH), acti(B_STILL, "TestStill", S_STILL), acti(B_DOC, "TestDoc", S_DOC)].concat();
     let category = record(b"RCCT", 0, CATEGORY, &[sub(b"EDID", z("TestBenchRecipes")), sub(b"FULL", z("Bench")), sub(b"DATA", vec![0])]);
-    let refs = [placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0), placed(R_SIGN, "TestSignRef", B_SIGN, 100.0), placed(R_BENCH, "TestBenchRef", B_BENCH, 200.0)].concat();
+    let door = {
+        let data = [30.0f32, 0.0, 0.0, 0.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let to = [&R_RADIO.to_le_bytes()[..], &data, &[0; 4]].concat();
+        record(b"REFR", 0, R_STILL_DOOR, &[sub(b"EDID", z("TestStillDoorRef")), sub(b"NAME", B_STILL.to_le_bytes().to_vec()), sub(b"XTEL", to), sub(b"DATA", data)])
+    };
+    let refs = [
+        placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0),
+        placed(R_SIGN, "TestSignRef", B_SIGN, 100.0),
+        placed(R_BENCH, "TestBenchRef", B_BENCH, 200.0),
+        placed(R_STILL, "TestStillRef", B_STILL, 10.0),
+        placed(R_DOC, "TestDocRef", B_DOC, 20.0),
+        door,
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let cells = [cell, group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
@@ -375,4 +407,55 @@ fn a_guests_own_station_run_waits_for_the_box_however_long_it_stays_up() {
         g.tick();
     }
     assert_eq!(g.recipe_requests.len(), 1, "the button was read when the guest pressed it");
+}
+
+/// #9950: a script that reads its box's button in MenuMode 1001 alone got no button from a
+/// guest, so nothing was taken or given. What it counts, takes and gives is the guest's.
+#[test]
+fn a_button_read_under_the_message_menu_counts_and_pays_the_guest() {
+    let f = fixture();
+    let mut g = host(&f, 0.0);
+    g.world.add_item(FormId::PLAYER_REF, FormId(SCRAP), 7).unwrap();
+    let mine = BTreeMap::from([(FormId(SCRAP), 3)]);
+    let r = g.party_activate(1, None, &mine, FormId(R_STILL));
+    assert!(matches!(r.then, MenuThen::Shown { buttons: 3, .. }), "{r:?}");
+    let mut r = g.party_button(1, None, &mine, 2);
+    r.items.sort();
+    assert_eq!(r, MenuReply { then: MenuThen::Done, items: vec![(FormId(SCRAP), -3), (FormId(PAY), 3)] });
+    assert_eq!((var(&g, R_STILL, "iRead"), var(&g, R_STILL, "iCount")), (1.0, 3.0), "the guest's scrap was counted, not the host's");
+    assert_eq!((count(&mut g, SCRAP), count(&mut g, PAY)), (7, 0), "the host's own items are untouched");
+    // A guest with nothing to trade.
+    let none = BTreeMap::new();
+    assert!(matches!(g.party_activate(1, None, &none, FormId(R_STILL)).then, MenuThen::Shown { .. }));
+    assert_eq!(g.party_button(1, None, &none, 2), MenuReply { then: MenuThen::Done, items: vec![] });
+}
+
+/// #9950: the host's own use of the same object is as it was: its box, its items.
+#[test]
+fn the_hosts_own_use_of_a_button_read_under_the_message_menu_is_its_own() {
+    let f = fixture();
+    let mut g = host(&f, 0.0);
+    g.party.on = true;
+    g.world.add_item(FormId::PLAYER_REF, FormId(SCRAP), 7).unwrap();
+    g.activate(FormId::PLAYER_REF, FormId(R_STILL), ActMode::Hand).unwrap();
+    assert_eq!(g.boxes, vec![FormId(MSG)], "on the host's screen");
+    g.set_front_box_button(2).unwrap();
+    g.tick();
+    g.close_menu();
+    assert_eq!((count(&mut g, SCRAP), count(&mut g, PAY)), (0, 7));
+    assert!(g.party.menu.boxes.is_empty() && g.party.changed.is_empty());
+}
+
+/// #9950: a block that heals, or a load door's, acts on the host's own player, which a guest's
+/// run does not carry: it is left as it was, and takes no price from the guest.
+#[test]
+fn a_menu_block_that_acts_on_the_hosts_body_or_place_is_not_run_for_a_guest() {
+    let f = fixture();
+    let mut g = host(&f, 0.0);
+    let mine = BTreeMap::from([(FormId(SCRAP), 3)]);
+    for r in [R_DOC, R_STILL_DOOR] {
+        assert!(matches!(g.party_activate(1, None, &mine, FormId(r)).then, MenuThen::Shown { .. }));
+        assert_eq!(g.party_button(1, None, &mine, 2), MenuReply { then: MenuThen::Done, items: vec![] });
+        assert_eq!(var(&g, r, "iRead"), 0.0);
+    }
 }
