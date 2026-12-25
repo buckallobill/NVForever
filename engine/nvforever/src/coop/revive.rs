@@ -135,10 +135,9 @@ pub(super) enum Rising {
     Start { since: f32 },
     /// Its get-up clip starts this frame: the ragdoll's pelvis and head (world space).
     Align { pelvis: Vec3, head: Vec3, length: f32 },
-    /// The clip plays from `start` for `length` seconds (of `Time`); `turn` and `shift`
-    /// are what laying it over the body added to the puppet's standing transform, taken
-    /// off from [`BLEND_FROM`] of the clip on.
-    Up { start: f32, length: f32, turn: Quat, shift: Vec3 },
+    /// The clip plays from `start` for `length` seconds (of `Time`), laid over the body at
+    /// `laid` (the puppet's transform): left from [`BLEND_FROM`] of the clip on.
+    Up { start: f32, length: f32, laid: Transform },
 }
 
 /// The share of the get-up clip after which the puppet is moved from where its body lay
@@ -154,6 +153,18 @@ fn left(t: f32, length: f32) -> f32 {
     }
     let u = ((t / length - BLEND_FROM) / (1.0 - BLEND_FROM)).clamp(0.0, 1.0);
     1.0 - u * u * (3.0 - 2.0 * u)
+}
+
+/// Where the puppet is drawn with `k` of the lay-over left ([`left`]): at `laid`, or on the
+/// way from there to its player, who stands at `feet` turned `yaw`. The place itself is kept,
+/// not its way from the player's: that one's told place can change as they get up (they fell
+/// elsewhere than their body came to lie), and the body went along with it.
+fn from_lay(laid: Transform, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
+    Transform {
+        translation: Vec3::from_array(feet).lerp(laid.translation, k),
+        rotation: Quat::from_rotation_z(-yaw).slerp(laid.rotation, k).normalize(),
+        ..laid
+    }
 }
 
 /// A get-up that has not started this long after the revive is given up: the puppet is
@@ -233,7 +244,6 @@ pub(super) fn bodies(
                 // The clip's first pose is on the bones: lay it over where the body lay
                 // (`knockouts.rs`, the same turn and shift). They are drawn as they lay
                 // still: where the clip has them is what the easing found.
-                let (mut turn, mut shift_local) = (Quat::IDENTITY, Vec3::ZERO);
                 if let Some((pl, hd)) = ease.and_then(GetUpEase::clip_ends).or_else(|| pelvis_head(rig, &globals)) {
                     let flat = |v: Vec3| Vec2::new(v.x, v.z);
                     let (want, got) = (flat(head - pelvis), flat(hd - pl));
@@ -245,22 +255,18 @@ pub(super) fn bodies(
                         let shift = Vec3::new(pelvis.x - moved.x, 0.0, pelvis.z - moved.z);
                         let to_local = parents.get(e).ok().and_then(|c| globals.get(c.parent()).ok()).map_or(bevy::math::Affine3A::IDENTITY, |g| g.affine().inverse());
                         let axis = to_local.transform_vector3(Vec3::Y).normalize_or(Vec3::Z);
-                        turn = Quat::from_axis_angle(axis, -angle);
-                        shift_local = to_local.transform_vector3(shift);
-                        t.rotation = (turn * t.rotation).normalize();
-                        t.translation += shift_local;
+                        t.rotation = (Quat::from_axis_angle(axis, -angle) * t.rotation).normalize();
+                        t.translation += to_local.transform_vector3(shift);
                         info!("co-op: {name} laid over its body: turned {:.0}°, moved {:.0} units", angle.to_degrees(), shift.length());
                     }
                 }
-                p.rising = Some(Rising::Up { start: now, length, turn, shift: shift_local });
+                p.rising = Some(Rising::Up { start: now, length, laid: *t });
             }
-            Rising::Up { start, length, turn, shift } => {
+            Rising::Up { start, length, laid } => {
                 // Toward where its player stands now (as the puppet will be drawn when
                 // the clip ends), the lay-over taken off as the body rises.
                 if let Some((_, feet, yaw, _)) = p.pose(now - super::DELAY) {
-                    let k = left(now - start, length);
-                    t.rotation = (Quat::IDENTITY.slerp(turn, k) * Quat::from_rotation_z(-yaw)).normalize();
-                    t.translation = Vec3::from_array(feet) + shift * k;
+                    *t = from_lay(laid, feet, yaw, left(now - start, length));
                 }
                 if now >= start + length {
                     commands.entity(e).remove::<Dying>();
@@ -408,6 +414,21 @@ mod tests {
             assert!(k <= last, "never back");
             assert!(last - k < 0.1, "no step larger than a tenth in 0.05 s");
             last = k;
+        }
+    }
+
+    /// A player's told place changes as they get up: the puppet stays where it was laid,
+    /// and ends on its player.
+    #[test]
+    fn a_body_getting_up_stays_where_it_was_laid_whatever_its_players_place() {
+        let laid = Transform::from_xyz(100.0, -50.0, 8.0).with_rotation(Quat::from_rotation_z(2.5));
+        for (feet, yaw) in [([110.0, -40.0, 8.0], 0.0), ([570.0, 320.0, 16.0], -1.2)] {
+            let still = from_lay(laid, feet, yaw, left(0.5, 2.0));
+            assert!(still.translation.distance(laid.translation) < 1e-3, "{still:?}");
+            assert!(still.rotation.angle_between(laid.rotation) < 1e-2, "{still:?}");
+            let up = from_lay(laid, feet, yaw, left(2.0, 2.0));
+            assert!(up.translation.distance(Vec3::from_array(feet)) < 1e-3, "{up:?}");
+            assert!(up.rotation.angle_between(Quat::from_rotation_z(-yaw)) < 1e-2, "{up:?}");
         }
     }
 }
