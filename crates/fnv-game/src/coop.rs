@@ -176,8 +176,11 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 // - `OnTriggerEnter player`, `OnHit player`, `OnDeath player`: any player's.
 //
 // The encounter still runs once, in the host's world (a guest's game runs no world
-// scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
-// the host's.
+// scripts), so each fires once per world. A trigger volume of one is set off by a guest
+// under the rules for triggers that only set the world up (below), so its message and sound
+// are the player's who walked in (#8260), as is `player.HasPerk` in that run; in an
+// encounter's other blocks, which nobody walks into, they stay the host's.
+// `player.GetItemCount` is the host's everywhere.
 //
 // ---- triggers that ask the player's perks -------------------------------------------
 //
@@ -223,6 +226,7 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 //   ([`Game::coop_acting`]), and to nobody else: the host, who may be far off, does not see
 //   it, and will not if the trigger spends itself. A script with a message that cannot be
 //   passed on (a box, buttons, variables to fill in) waits for the host;
+// - a random encounter's trigger is one of them where its script passes the same tests;
 // - the players are one side: it runs for the first of them in and the last one out
 //   ([`Game::another_player_in`]).
 //
@@ -738,22 +742,34 @@ fn trigger_reaches(g: &Game, t: FormId, f: &EncounterFacts) -> BTreeSet<FormId> 
 /// - nobody it reaches has a script or a package that tells the story (an actor whose death a
 ///   quest counts), nor has a base it places, nor does a package it gives.
 ///
-/// Where this cannot tell, the trigger is the host's own player's. Not a trigger that asks the
-/// player's perks ([`find_coop_perk_triggers`]: each player's own), nor a random encounter's
-/// ([`find_coop_encounters`]).
+/// A random encounter's script ([`find_coop_encounters`]) may name the encounters' own quests,
+/// where their scripts are the world's as well, and what those quests name is not the story's
+/// to it. Where this cannot tell, the trigger is the host's own player's. Not a trigger that
+/// asks the player's perks ([`find_coop_perk_triggers`]: each player's own).
 fn find_coop_shared_triggers(g: &Game) -> BTreeSet<FormId> {
     use crate::game::event::{ON_TRIGGER, ON_TRIGGER_ENTER, ON_TRIGGER_LEAVE};
     let data = g.data;
     let days = data.by_edid("GameDaysPassed");
     let placed: BTreeMap<FormId, FormId> = data.scripted_by_cell.values().chain(data.template_scripted_by_cell.values()).flatten().filter_map(|&r| Some((r, g.ref_script(r)?))).collect();
     let facts: BTreeMap<FormId, EncounterFacts> = data.scripts.keys().filter_map(|&s| Some((s, encounter_facts(g, data.enabled_script(s)?, days)))).collect();
-    let story = Story::new(g, BTreeSet::new());
-    let loud = story.loud(g, &facts);
+    // The encounters' own quests: the story to every other script, not to theirs.
+    let encounters = g.coop_encounters();
+    let world_quest = |q: &FormId| data.quests.get(q).and_then(|d| d.script).and_then(|s| facts.get(&s)).is_none_or(|f| f.world_only);
+    let own_quests: BTreeSet<FormId> = facts.iter().filter(|(s, _)| encounters.contains(*s)).flat_map(|(_, f)| f.quests.iter().copied()).filter(world_quest).collect();
+    let views = [BTreeSet::new(), own_quests].map(|quests| {
+        let story = Story::new(g, quests);
+        let loud = story.loud(g, &facts);
+        (story, loud)
+    });
+    let view = |s: &FormId| &views[usize::from(encounters.contains(s))];
     let talk = |p: &FormId| g.package_def(p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue);
     let mut setup: BTreeSet<FormId> = facts
         .iter()
-        .filter(|(s, f)| f.world_only && !f.guest_misses && !loud.contains(*s) && !f.packages.iter().any(talk) && f.sets_on.is_disjoint(&story.told))
-        .filter(|(_, f)| !f.refs.iter().any(|r| story.told_by_package(g, r) || data.script_of_base(*r).is_some_and(|s| loud.contains(&s))))
+        .filter(|(s, f)| {
+            let (story, loud) = view(s);
+            let brings_story = |r: &FormId| story.told_by_package(g, r) || data.script_of_base(*r).is_some_and(|s| loud.contains(&s));
+            f.world_only && !f.guest_misses && !loud.contains(*s) && !f.packages.iter().any(talk) && f.sets_on.is_disjoint(&story.told) && !f.refs.iter().any(brings_story)
+        })
         .map(|(s, _)| *s)
         .collect();
     // A script that sets a variable for one that fails the tests fails them itself, and so
@@ -770,11 +786,13 @@ fn find_coop_shared_triggers(g: &Game) -> BTreeSet<FormId> {
     }
     let has_trigger = |s: FormId| data.enabled_script(s).is_some_and(|u| [ON_TRIGGER_ENTER, ON_TRIGGER, ON_TRIGGER_LEAVE].iter().any(|&b| u.has_block(b)));
     let actor = |r: FormId| g.world.placed.get(r).is_some_and(|p| &p.sig == b"ACHR" || &p.sig == b"ACRE");
-    let storied = |r: &FormId| story.named.contains(r) || g.ref_script(*r).is_some_and(|s| loud.contains(&s)) || (actor(*r) && g.package_list(*r).iter().any(|p| story.told_by_package(g, p)));
+    let storied = |r: &FormId, (story, loud): &(Story, BTreeSet<FormId>)| {
+        story.named.contains(r) || g.ref_script(*r).is_some_and(|s| loud.contains(&s)) || (actor(*r) && g.package_list(*r).iter().any(|p| story.told_by_package(g, p)))
+    };
     placed
         .into_iter()
-        .filter(|(r, s)| setup.contains(s) && has_trigger(*s) && !story.told.contains(r) && !g.coop_perk_triggers().contains(s) && !g.coop_encounters().contains(s))
-        .filter(|(r, s)| facts.get(s).is_some_and(|f| !trigger_reaches(g, *r, f).iter().any(storied)))
+        .filter(|(r, s)| setup.contains(s) && has_trigger(*s) && !view(s).0.told.contains(r) && !g.coop_perk_triggers().contains(s))
+        .filter(|(r, s)| facts.get(s).is_some_and(|f| !trigger_reaches(g, *r, f).iter().any(|x| storied(x, view(s)))))
         .map(|(r, _)| r)
         .collect()
 }
@@ -1544,10 +1562,10 @@ impl Game<'_> {
 
     /// Whether `actor` can set off trigger `t`: any actor but another player's does.
     /// Another player's sets off a trigger that asks the player's perks, for itself
-    /// ([`Game::coop_perk_trigger`]), and one that only sets the world up, for all
-    /// ([`Game::coop_shared_trigger`]) unless its volume is its model's (`from_model`: a
-    /// trap, which that player's own game springs). Every other trigger waits for the
-    /// host's own player.
+    /// ([`Game::coop_perk_trigger`]), and one that only sets the world up, a random
+    /// encounter's among them, for all ([`Game::coop_shared_trigger`]) unless its volume is
+    /// its model's (`from_model`: a trap, which that player's own game springs). Every other
+    /// trigger waits for the host's own player.
     pub fn trigger_admits(&self, t: FormId, actor: FormId, from_model: bool) -> bool {
         !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && self.coop_shared_trigger(t))
     }

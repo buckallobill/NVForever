@@ -2794,7 +2794,8 @@ pub struct Game<'a> {
     /// (another player's actor that walked into a perk trigger or a trigger that only sets
     /// the world up, [`Game::coop_shared_trigger`]): the script's `player` is
     /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
-    /// player alone ([`Game::coop_notices`]). Not set for random encounters.
+    /// player alone ([`Game::coop_notices`]). A random encounter's trigger is run so too;
+    /// its blocks nobody walks into (GameMode) are not.
     pub coop_acting: Option<FormId>,
     /// A co-op host's: messages and sounds scripts showed or played for one other player,
     /// for the network side to send to that player (`crate::coop::CoopNotice`).
@@ -7683,15 +7684,15 @@ impl<'a> Game<'a> {
     /// [`Game::ref_event`] without the NVSE event handlers: the reference's own blocks
     /// only, for an event whose blocks take a `subject` its handlers are not given.
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
-        // Another player's hit, kill or step into a co-op random encounter is the
-        // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it, while keeping the host's perks, messages
-        // and sounds as before.
+        // Another player's hit or kill in a co-op random encounter is the player's
+        // (`crate::coop`, the encounter notes): `OnHit player` and `OnDeath player` take
+        // it, with the host's perks, messages and sounds.
         // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
         // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
         // `HasPerk` and what it shows or plays for the player are that player's
         // ([`Game::coop_acting`]). So does one stepping into or out of a trigger that only
-        // sets the world up (`Game::coop_shared_trigger`, #6200). In both the action
+        // sets the world up (`Game::coop_shared_trigger`, #6200), a random encounter's
+        // among them (#8260). In both the action
         // reference stays the guest's own actor: a script that hurts or moves whoever
         // walked in must not do it to the host's player.
         let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
@@ -7700,7 +7701,7 @@ impl<'a> Game<'a> {
         let for_guest = perk_trigger || shared_trigger;
         let mut acting = None;
         // In Party mode a guest's hit or kill counts as the player's on any world actor.
-        if self.coop_encounter(r) || for_guest || self.party_hit_counts(event) {
+        if (self.coop_encounter(r) && !trigger_event) || for_guest || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
                     if for_guest {
