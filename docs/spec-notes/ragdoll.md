@@ -741,6 +741,10 @@ with `LimpFeel::natural`), and by a code mod for one actor (`PhysWorld::set_limp
 whose own values go before the row's. Whoever neither names takes the same steps as without
 it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
 
+- **Only once down.** A body whose middle rises or falls faster than 25 units a second falls as
+  the original's does, bit for bit; the soft stops and the pull work from 0.15 s after it last
+  did. With both at work in the fall, eight people a grenade killed took 0.9 s to go down, not
+  0.65 (films of 2026-12-24).
 - **Soft stops.** The motor that holds a joint's friction (§4) is turned up while the joint
   moves towards a limit: per second 60 at the limit itself, falling with the square of the
   distance to nothing at the edge of the soft part (a share of the range, at most 0.5
@@ -763,3 +767,7 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   turns over with the feet behind. Not somebody thrown as a whole (from a ride, the player
   off their feet) while braced: that throw swings the limbs already (§4). The mean velocity of the swings is taken out and all
   speeds are scaled down to the energy the throw had.
+- **Blasts throw whom they kill**, with the Settings row on only. An explosion pushes
+  only bodies that are loose already, so somebody a blast killed dropped where they stood. Their
+  body now starts with 300 units a second away from the blast at its edge to 600 at its middle,
+  a quarter of that upwards on top (`nvf_play::combat::blast_throw`, `deaths.rs`).

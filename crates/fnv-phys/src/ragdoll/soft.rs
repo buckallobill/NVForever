@@ -45,6 +45,11 @@ const PULL_STEP: f32 = 0.5;
 /// of its shoulder's stops, where it stayed.
 const QUIET_SPEED: f32 = 40.0;
 const QUIET_FADE: f32 = 0.25;
+/// A body whose middle goes up or down faster than this (game units a second) is falling, until it was slower for this
+/// long, seconds: longer than the top of a throw takes. Falling, it is neither braked nor pulled: both made people sink
+/// to the ground in 0.9 s where the original's drop in 0.65.
+const FALL_SPEED: f32 = 25.0;
+const LANDED_AFTER: f32 = 0.15;
 /// Nothing is pulled at a joint this far past its stops, radians, or at one next to it: the pull would push it on.
 const PULL_WITHIN: f32 = 0.03;
 /// The stiffness of a damped joint's motor while it brakes: stiff, and told from a friction motor's
@@ -148,6 +153,9 @@ impl Limp {
 /// What one body needs from step to step.
 #[derive(Debug, Clone, Default)]
 struct State {
+    /// Whether the body is falling or thrown, and for how long its middle has been level since, seconds.
+    falling: bool,
+    level: f32,
     /// How long the body has been quiet, seconds.
     quiet: f32,
     /// How often it was scattered, for the next throw's own directions, and when last.
@@ -450,7 +458,7 @@ impl PhysWorld {
             let Some(feel) = own.or(all.as_ref()).filter(|_| !r.object) else { continue };
             let limp = states.entry(id).or_default();
             if r.at_rest {
-                limp.quiet = 0.0;
+                (limp.quiet, limp.falling, limp.level) = (0.0, false, 0.0);
                 continue;
             }
             let body = |i: usize| r.bodies.get(i).copied().flatten().and_then(|h| self.w.bodies.get(h).map(|b| (h, b)));
@@ -459,8 +467,27 @@ impl PhysWorld {
                 continue;
             }
             let (mass, push) = loose().fold((0.0, Vector::ZERO), |(m, p), b| (m + b.mass(), p + b.linvel() * b.mass()));
-            let quiet = push.length() < QUIET_SPEED * k * mass;
+            // What hangs from a body its mod holds is not falling.
+            let hangs = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).any(|b| !b.is_dynamic());
+            if hangs {
+                limp.falling = false;
+            } else if push.z.abs() > FALL_SPEED * k * mass {
+                (limp.falling, limp.level) = (true, 0.0);
+            } else if limp.falling {
+                limp.level += dt;
+                limp.falling = limp.level < LANDED_AFTER;
+            }
+            let quiet = !limp.falling && push.length() < QUIET_SPEED * k * mass;
             limp.quiet = if quiet { (limp.quiet + dt).min(QUIET_FADE) } else { (limp.quiet - 2.0 * dt).max(0.0) };
+            // It falls as the original's does.
+            if limp.falling {
+                for (ji, j) in r.data.joints.iter().enumerate() {
+                    if let Some(&joint) = r.joints.get(ji).and_then(|h| h.first()).filter(|_| !r.cut.contains(&ji) && !r.powered.contains(&j.a)) {
+                        brakes.push(Braked { joint, friction: joint_friction(j.max_friction, 7.0 * r.scale.max(1e-3) * k), axes: Brake::NONE });
+                    }
+                }
+                continue;
+            }
             let braced = r.brace.is_some_and(|b| !b.done);
             let fade = (1.0 - limp.quiet / QUIET_FADE) * (1.0 - r.settle.unwrap_or(0.0));
             let pull = if braced { 0.0 } else { feel.pull * fade };

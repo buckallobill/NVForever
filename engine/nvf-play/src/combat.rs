@@ -912,6 +912,15 @@ impl Knockback {
 /// second [design: the EXPL force is not converted].
 pub const BLAST_KNOCKDOWN_SPEED: f32 = 300.0;
 
+/// How a blast throws the body of somebody it kills (Experimental ragdolls, ragdoll.md §9):
+/// away along `push` (unit), at the speed of a knockdown at its edge and twice that at its
+/// middle, and a little up [design].
+fn blast_throw(push: V3, distance: f32, radius: f32) -> V3 {
+    let near = if radius > 0.0 { (1.0 - distance / radius).clamp(0.0, 1.0) } else { 0.0 };
+    let speed = BLAST_KNOCKDOWN_SPEED * (1.0 + near);
+    [push[0] * speed, push[1] * speed, (push[2].max(0.0) + fnv_game::unconscious::PUSH_LIFT) * speed]
+}
+
 /// How fast a shot and a melee blow shove the body part they strike, game units per
 /// second, and the share of a melee shove that goes upwards [design].
 pub const SHOT_PUSH: f32 = 140.0;
@@ -1209,6 +1218,9 @@ pub struct HitFeedback {
     /// Melee blows and blasts on the player that may throw them off the bike
     /// (`crate::codemod_ride::knock_off`), at most `RIDE_KNOCKS_KEPT`.
     pub ride_knocks: Vec<crate::codemod_ride::RideKnock>,
+    /// Actors a blast killed this frame and the velocity it throws their bodies with
+    /// ([`blast_throw`]), with Experimental ragdolls on; nvforever `deaths.rs` empties it.
+    pub blown: HashMap<u32, V3>,
 }
 
 /// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
@@ -9163,6 +9175,12 @@ fn fly(
                 }
             }
             if let Some(r) = r {
+                // The world's own setting: in co-op the host's.
+                if r.died && target != FormId::PLAYER_REF && phys.world.limp_feel_of_all().is_some() {
+                    let v = blast_throw(b.push, b.distance, x.radius);
+                    info!("combat: blast {} throws {target}, killed, at ({:.0}, {:.0}, {:.0}) units/s", x.edid.as_deref().unwrap_or("?"), v[0], v[1], v[2]);
+                    feedback.blown.insert(target.0, v);
+                }
                 // Knockdown [documented: the EXPL flags; Explosion Knockdown Formula].
                 // The player's tweak avoids it by Strength instead of Agility [design:
                 // docs/design/tweaks.md].
@@ -9883,6 +9901,15 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A blast throws whom it kills away and up, harder the nearer, and never slower than its knockdown.
+    #[test]
+    fn a_blast_throws_the_dead_harder_the_nearer() {
+        assert_eq!(blast_throw([1.0, 0.0, 0.0], 200.0, 200.0), [300.0, 0.0, 75.0]);
+        assert_eq!(blast_throw([0.0, 1.0, 0.0], 0.0, 200.0), [0.0, 600.0, 150.0]);
+        assert_eq!(blast_throw([0.6, 0.0, -0.8], 100.0, 200.0)[2], 112.5, "never into the ground");
+        assert_eq!(blast_throw([1.0, 0.0, 0.0], 5.0, 0.0), [300.0, 0.0, 75.0]);
+    }
+
     #[test]
     fn blocked_real_time_blows_fall_back_on_either_roll() {
         for lands in [false, true] {
