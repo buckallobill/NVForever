@@ -125,6 +125,12 @@ replicate here. Create the matching props on each peer using shared mod state.
 Pivots live with their vehicle instance. Reapply desired targets after respawn.
 ## Passenger stations
 
+When another player drives and an outdoor load door is within reach, the passenger
+can hold Activate for half a second to get out. The prompt reads “Hold to Get Out”
+unless the mod hides the vehicle prompt. A tap leaves the passenger seated. Only
+the driver can take the vehicle through the door. Away from the gate the mod
+handles Activate as usual.
+
 Use `vehicles.local_seat(handle)` to read the confirmed zero-based local seat
 on either peer. A pending mount can return nil. On the host, check each remote
 request against `vehicles.remote_seat(handle, sender_peer)`. Tracked co-op
