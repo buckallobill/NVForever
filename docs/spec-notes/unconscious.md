@@ -435,7 +435,10 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    first person (the view leaves first person: the body is drawn whole and seen from
    there), where the third-person camera was in third person. For the getting up the view
    is the ordinary third-person camera behind the player, in first person too; a
-   first-person view comes back once the get-up clip is over.
+   first-person view comes back once the get-up clip is over. That camera turns about the
+   head, which counts as at least 55 units above the feet while the player is down
+   [engineering choice]: at the lying head's own dozen units, uneven ground beside the
+   shoulder was taken for a wall, and the get-up began with a tenth of a second from above.
 6. **Getting up**: after `PLAYER_KNOCKDOWN_DOWN` = 2.4 s [observed; NPCs'
    `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the ragdoll
    leaves the world, the character stands on the ground under the ragdoll's pelvis, and the
