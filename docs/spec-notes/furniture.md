@@ -357,6 +357,14 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   lying in bed (unconscious.md §5.1) [hypothesis]. One its own OnLoad block made unconscious
   beside the bed its Sleep package gives it is put on that bed at once (unconscious.md §5.2
   rule 6a, #9541) [hypothesis].
+- **A seat taken before the actor comes** [design, #8204]. The AI leaves out furniture
+  others hold (packages.md §3.1 "What others hold", #5544), so an actor whose package's
+  furniture is all taken is not sent to it and no refusal follows. It stands at its
+  package's place and looks again every 5 s (`fnv_ai::Ai::look_for_freed_seat`), the wait
+  of a refused one below, and takes the furniture once it is free. Before, it settled
+  without furniture for good: Easy Pete stood beside his empty chair [observed in
+  NVForever: smoke `resident-furniture-refusal-retry`]. What the original does is not
+  captured.
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the

@@ -2173,7 +2173,16 @@ stopped and started, as Victor's walk had before #258). Code:
     the standing clip meanwhile. Rule [design]: for creatures (`Blend::set_off_at_once`, set on
     every creature's locomotion), a walk or run asked for while the clip playing is a
     standing one starts at once, fading from that clip; changes between moves still wait
-    for the fade. People keep the eased fade (their movement look is the owner's).
+    for the fade. People do too since #3670.
+  - **A walk stopped for a moment** (#9492) [observed in the code: `residents.rs` gives a
+    walker no velocity for the one frame in which it opens a door or looks for its way
+    anew]: that frame began the fade into the idle, and setting off within it started
+    from the idle alone, so the legs went from mid-stride to standing in one frame and
+    the walk began again at its first step. Rule [design]: the same walk or run (either
+    gait) asked for again while it still fades out comes back in from the weight it has,
+    in the step it was in (`Locomotion::take_up`); another direction, or a change of set,
+    sets off as above. The run's log counts them (`actor walks taken up again`).
+    [hypothesis] That this is the jump the player saw on Mabel Henderson's leg.
 - **Not done**: the aim's up and down forms for creatures that have them (ghoul,
   protectron, smbehemoth, smspinebreaker: `h2haimup.kf`, `h2haimdown.kf`; people's are
   in `attack_anims.rs`); the creature alert look is not compared with the original game

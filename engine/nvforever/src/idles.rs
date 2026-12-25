@@ -1063,13 +1063,22 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
     format!("{} ({:.2} s{range}{loops}, fades {:.2} / {:.2} s)", game.data.name(idle), k.length, k.blend_in, k.blend_out)
 }
 
-/// Dead, knocked out (a knockdown too) or set unconscious: no fidget or standing look
-/// starts on it, as no collection's idle does (#7043). A creature's idle tree can hold its
+/// Dead, knocked out (a knockdown too) or set unconscious: no fidget starts on it, as no
+/// collection's idle does (#7043). A creature's idle tree can hold its
 /// knock-down clip under its calm idles (ED-E's `EDECloneKnockDownFaceUp`): picked for a
 /// knocked-down ED-E on a co-op guest, it was played every 2 s, 32 times in a minute
 /// [observed: report R-QDRWBUFL's log, #6094].
 fn out_cold(game: &Game, actor: u32) -> bool {
     game.is_dead(FormId(actor)) || game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold())
+}
+
+/// Dead or knocked out (a knockdown too): no standing look starts on it, for the same
+/// reason. One a script only set unconscious ([`fnv_game::unconscious`]: nothing lays it
+/// down) keeps its look, which is the powered-down pose ([`Game::unconscious_idle`]):
+/// left out with the fidgets ([`out_cold`]), a switched-off protectron stood in its pod
+/// in its waking stance, an arm raised [observed: report R-LEUUB352, #9167].
+fn lies_fallen(game: &Game, actor: u32) -> bool {
+    game.is_dead(FormId(actor)) || game.extra.get(&FormId(actor)).is_some_and(|e| e.fallen())
 }
 
 /// Whether an idle stops when its actor is shown dead or knocked out (#7043): all but
@@ -1757,10 +1766,11 @@ pub fn drive(
 
     // Standing looks: creatures standing still and calm play the tree's Idle-section leaf
     // their state calls for in place of their base idle (Mr. House's screen, #1542). The
-    // look is asked again now and then: a changed state changes it, none ends it.
+    // look is asked again now and then: a changed state changes it, none ends it. One set
+    // unconscious stands in its powered-down pose this way (`lies_fallen`, #9167).
     let calm: Vec<(u32, String, Option<u32>)> = actors
         .iter()
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !lies_fallen(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
         .filter(|(_, v, ..)| !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter(|(_, _, _, _, lo, _)| lo.is_none_or(|l| l.velocity == [0.0; 2]))
         .filter_map(|(_, v, rig, slot, ..)| {
@@ -2580,6 +2590,28 @@ mod tests {
         assert!(!out_cold(&game, EDE), "up again");
         game.extra.entry(FormId(EDE)).or_default().dead = true;
         assert!(out_cold(&game, EDE), "dead");
+        assert!(lies_fallen(&game, EDE), "dead: no look");
+    }
+
+    /// #9167: an actor a script only set unconscious does not fidget, but its standing
+    /// look, the powered-down pose, may start; knocked out as well, or dead, none does.
+    #[test]
+    fn a_switched_off_actor_keeps_its_standing_look() {
+        let empty = crate::outfits::tests::empty_world_data();
+        let forms = crate::outfits::tests::actor_forms(vec![]);
+        let refs = fnv_sim::RefTable::default();
+        let functions = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let table = fnv_script::FunctionTable::load(&functions).unwrap();
+        let json = serde_json::from_str(&std::fs::read_to_string(functions).unwrap()).unwrap();
+        let data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, &refs);
+        let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        const ROBOT: u32 = 0x0A00_35E6;
+        assert!(!lies_fallen(&game, ROBOT), "awake");
+        game.extra.entry(FormId(ROBOT)).or_default().unconscious = true;
+        assert!(out_cold(&game, ROBOT), "switched off: no fidget");
+        assert!(!lies_fallen(&game, ROBOT), "switched off: it stands in its look");
+        game.extra.entry(FormId(ROBOT)).or_default().knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: Some(true), left_up: None, held: false, rising: None, pushed: false, shove: None });
+        assert!(lies_fallen(&game, ROBOT), "knocked down as well: it lies");
     }
 
     #[test]

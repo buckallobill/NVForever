@@ -3441,8 +3441,8 @@ already talking takes over at once, same topic or another; nothing is queued or 
        and more joined. None had been in combat before the call. Ours turned the first member
        in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
        turns every member present, alive, loaded and not ignoring crime within 1,900 units
-       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
-       in a headless run.
+       of the player (crime-karma.md §3.5): 9 in a headless run from the marker whose
+       distances fit (smoke `techatticup-alarm-reach`).
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 

@@ -7082,6 +7082,26 @@ fn an_arriving_actor_whose_package_gives_it_a_chair_is_on_it() {
     assert_eq!(s.ai.agents[&actor].using, Some(FormId(CHAIR_C)));
 }
 
+/// #8204: an actor whose package names a chair somebody else is on when it gets there
+/// stands by, and sits down soon after the chair is free, not before.
+#[test]
+fn an_actor_whose_chair_was_taken_when_it_came_sits_once_it_is_free() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR]);
+    let actor = FormId(R_TO_CHAIR);
+    // The player sits there, whom the AI does not move.
+    s.game.extra.entry(FormId::PLAYER_REF).or_default().furniture = Some(fnv_game::game::FurnitureUse { reference: FormId(CHAIR_C), marker_id: 0, state: 3 });
+    s.run(60.0);
+    let a = &s.ai.agents[&actor];
+    assert_eq!((a.activity, a.using), (Activity::There, None), "{:?}", s.events(R_TO_CHAIR));
+    s.game.extra.get_mut(&FormId::PLAYER_REF).unwrap().furniture = None;
+    s.run(6.0);
+    let a = &s.ai.agents[&actor];
+    assert_eq!((a.activity, a.using), (Activity::There, Some(FormId(CHAIR_C))));
+    s.run(20.0);
+    assert_eq!(s.events(R_TO_CHAIR).iter().filter(|e| matches!(e, AiEvent::Furniture { .. })).count(), 1, "told once");
+}
+
 #[test]
 fn an_arriving_sandboxer_is_already_at_what_it_chose() {
     let f = fixture();
