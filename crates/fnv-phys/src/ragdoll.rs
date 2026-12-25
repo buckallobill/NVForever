@@ -1393,6 +1393,18 @@ impl PhysWorld {
         self.center_drawn(form_id, None)
     }
 
+    /// [`PhysWorld::ragdoll_center`] of an actor whose trunk physics has: a corpse, somebody
+    /// knocked down, a code mod's rig gone limp or powered. `None` for a rig that follows
+    /// the animation (its trunk is kinematic: the actor is where it stands), for a placed
+    /// object's ragdoll and without one.
+    pub fn limp_center(&self, form_id: u32) -> Option<[f32; 3]> {
+        self.ragdolls.get(&form_id).filter(|r| !r.object)?;
+        let b = self.w.bodies.get(self.heaviest(form_id)?)?;
+        // From the pose: the world's own mass centre is worked out only at the next step.
+        let pose = b.position();
+        (!b.is_kinematic()).then(|| arr3((pose.rotation * b.local_center_of_mass() + pose.translation) / self.k))
+    }
+
     /// [`PhysWorld::ragdoll_center`] as drawn this frame, `alpha` of a step after the last
     /// one (`crate::drawn`): for what follows a corpse on screen (the kill camera).
     pub fn drawn_ragdoll_center(&self, form_id: u32, alpha: f32) -> Option<[f32; 3]> {
