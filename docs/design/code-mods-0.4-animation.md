@@ -600,7 +600,10 @@ and its tests named here]
 
 **M1 limits (each is later work).**
 - LOD by distance only (no on-screen size): within 1024 units every frame, within 2048
-  every 2nd, within 4096 every 4th, staggered by reference; farther, not sent. An actor
+  every 2nd, within 4096 every 4th, staggered by reference; farther, not sent, but for
+  the nearest four actors each mod holds a `physical-rig` on, sent every 4th frame within
+  9000 units (unit test
+  `a_rig_is_sent_from_past_the_motion_range_the_nearest_few_of_each_mod`). An actor
   stunned in its rig (`physical-rig`, root body powered or limp) is as far off as that
   body, not as the character it left standing: one dragged along stays in range (unit test
   `an_npc_dragged_in_its_rig_is_as_far_off_as_its_body`). A held
