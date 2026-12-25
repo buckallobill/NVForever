@@ -66,7 +66,9 @@
 //!   obs_silver_rush_intro_01_alone, p55k, p55l, p55o, p55p, p55q, p55r, observer-checks
 //!   question 180; the rule drawn from them: hypothesis]. One whose script gives
 //!   it a package that goes on during combat leaves such a fight about 0.1 s in, before it detects
-//!   anybody: the Silver Rush intro's customer (`Game::combat_blocks`, #2520). The player is helped too (#2794) [hypothesis: whether Assistance
+//!   anybody: the Silver Rush intro's customer (`Game::combat_blocks`, #2520). In co-op a
+//!   guest's stand-in counts as the player here, and is detected or not by itself [design,
+//!   #8571]. The player is helped too (#2794) [hypothesis: whether Assistance
 //!   counts the player as an ally to help is not documented; the maintainer expects it]:
 //!   whoever is in a combat state with the player on its target list is fought by a
 //!   watcher that detects the player and whose Assistance covers its reaction to the
@@ -877,7 +879,7 @@ impl Game<'_> {
     /// unaffected.
     pub(crate) fn cross_faction_creature_assist_relay(&self, sender: FormId, foe: FormId, receiver: FormId) -> bool {
         let key = if self.is_teammate(foe) && !self.provocations.holds(sender, foe) { FormId::PLAYER_REF } else { foe };
-        if self.awareness.forced.contains(&(sender, key)) {
+        if self.awareness.forced.contains(&(sender, key)) || (self.is_coop_actor(key) && self.awareness.forced.contains(&(sender, FormId::PLAYER_REF))) {
             return false;
         }
         let Some(Why::Assist { victim: orig }) = self.provocations.grudges.get(&(sender, key)).map(|g| g.why) else {
