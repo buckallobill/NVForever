@@ -585,7 +585,8 @@ declare input: {
     -- motion with down positive. False while the mod has no input (a menu, an unfocused window).
     pad_active: () -> boolean,
     -- For one frame: ask again every frame. Besides the game's controls, some names are no key:
-    -- "gunfire" holds the player's shot (see hold_fire), "crosshair" keeps the crosshair off
+    -- "gunfire" holds the player's shot (see hold_fire), "prompt" keeps the activation prompt
+    -- off (the key still works), "crosshair" keeps the crosshair off
     -- (see hud_overlay.hide_crosshair) and "sights" keeps a gun from being aimed: no sights,
     -- scope or aim zoom while aim is held.
     -- "stance" holds the player standing, "turn" keeps the third-person body turned as it is while
