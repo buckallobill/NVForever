@@ -36,9 +36,12 @@ use crate::ragdoll::Ragdolls;
 use bevy::prelude::*;
 use nvf_assets::data::GameData;
 use nvf_play::combat::{is_dead, ActorHit, Combat, ForcedHitReaction, HitFeedback};
+use nvf_play::coop_tables::{game, Tables};
+use nvf_play::coop_vehicle_seats::Msg as SeatMsg;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
+use std::collections::HashMap;
 
 pub struct DeathsPlugin;
 
@@ -48,6 +51,52 @@ impl Plugin for DeathsPlugin {
         // ragdolls before the next Physics volume sync and Activation dismemberment.
         app.add_message::<HitReacted>();
         app.add_systems(Update, show_hits_and_deaths.after(nvf_play::PlaySet::Activation).after(nvf_play::knockouts::TestHitSet));
+        app.add_systems(Update, late_throws.after(show_hits_and_deaths).run_if(resource_exists::<PhysState>));
+    }
+}
+
+/// The host's word to the others of whom a blast killed and how it throws them: each game
+/// lets the body fall itself, so without it their screens showed it drop where it stood. A
+/// player's stand-in is not told of: that body is its own game's.
+fn tell_throws(tables: &mut Tables, blown: &HashMap<u32, [f32; 3]>) {
+    for (&actor, &velocity) in blown {
+        if !tables.actors.values().any(|&a| a == actor) {
+            tables.send(game::EVERYONE, game::VEHICLE_SEATS, SeatMsg::Shove { actor, velocity }.encode());
+        }
+    }
+}
+
+/// On a guest whose host has Experimental ragdolls on: the throws the host told of
+/// ([`tell_throws`]), waiting for their bodies ([`Tables::replica_shoves`]).
+fn told_throws<'a>(tables: Option<&'a mut ResMut<Tables>>, phys: &PhysState) -> Option<&'a mut HashMap<u32, ([f32; 3], f32)>> {
+    let t = tables.filter(|t| t.on && !t.host && !t.replica_shoves.is_empty())?;
+    if phys.world.limp_feel_of_all().is_some() {
+        Some(&mut t.replica_shoves)
+    } else {
+        None
+    }
+}
+
+/// A guest's: the host's word of a throw can come after the death itself, which goes
+/// another way. The body falls already, and takes the throw on top.
+fn late_throws(mut tables: Option<ResMut<Tables>>, mut phys: ResMut<PhysState>, mut bodies: Query<(&RefVisual, &mut crate::ragdoll::Corpse)>) {
+    let Some(told) = told_throws(tables.as_mut(), &phys) else { return };
+    let mut late = Vec::new();
+    for (r, c) in &mut bodies {
+        if let Some((v, _)) = told.remove(&r.0) {
+            late.push((r.0, v, c));
+        }
+    }
+    for (id, v, mut c) in late {
+        let thrown = if c.live {
+            phys.world.throw_ragdoll(id, v)
+        } else {
+            c.velocity = v;
+            true
+        };
+        if thrown {
+            info!("co-op: {id:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s by the host's blast, after it died here", v[0], v[1], v[2]);
+        }
     }
 }
 
@@ -137,10 +186,13 @@ fn show_hits_and_deaths(
     world: Option<Res<WorldData>>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
-    (vats, kill_cam, mut dismembered, feedback): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>, Option<ResMut<HitFeedback>>),
+    (vats, kill_cam, mut dismembered, feedback, mut tables): (Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::kill_cam::KillCam>>, MessageReader<nvf_play::dismember::Dismembered>, Option<ResMut<HitFeedback>>, Option<ResMut<Tables>>),
 ) {
     // Whom a blast killed this frame, and how it throws them (Experimental ragdolls).
     let blown = feedback.filter(|f| !f.blown.is_empty()).map(|mut f| std::mem::take(&mut f.blown)).unwrap_or_default();
+    if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host && !blown.is_empty()) {
+        tell_throws(t, &blown);
+    }
     // Actors whose code mod's rig reacts to hits in place of the engine (`codemod_rig.rs`),
     // and those whose mod plays their deaths on it, for how long.
     let own_reactions = motion.as_deref().map(|m| m.own_reactions.clone()).unwrap_or_default();
@@ -198,7 +250,13 @@ fn show_hits_and_deaths(
             if let (Some(v), Some(c)) = (released, corpse.as_mut().filter(|_| falls)) {
                 c.velocity = v;
             }
-            if let (Some(&v), None, None, Some(c)) = (blown.get(&r.0), released, shove, corpse.as_mut().filter(|_| falls)) {
+            // In a guest's game the host's word of it, when that is here already.
+            let told = phys.as_deref().filter(|_| falls && released.is_none() && shove.is_none()).and_then(|p| told_throws(tables.as_mut(), p)?.remove(&r.0));
+            if let Some((v, _)) = told {
+                info!("co-op: {:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s by the host's blast as it dies", r.0, v[0], v[1], v[2]);
+            }
+            let blast = blown.get(&r.0).copied().or(told.map(|(v, _)| v));
+            if let (Some(v), None, None, Some(c)) = (blast, released, shove, corpse.as_mut().filter(|_| falls)) {
                 c.velocity = v;
             }
             if let Some(v) = shove {
@@ -361,6 +419,39 @@ mod tests {
         let mut post = app.world_mut().resource_mut::<Schedules>().remove(PostUpdate).unwrap();
         post.initialize(app.world_mut()).unwrap();
         assert!(post.systems().unwrap().any(|(_, s)| s.name().ends_with("ragdoll::start")));
+    }
+
+    /// The host's word of a throw reaches a guest whole, and never one of a player's body.
+    #[test]
+    fn the_host_tells_the_others_whom_its_blast_throws() {
+        let mut t = Tables::default();
+        (t.on, t.host) = (true, true);
+        t.actors.insert(1, 0xFF00_0001);
+        tell_throws(&mut t, &HashMap::from([(42, [300.0, 0.0, 75.0]), (0xFF00_0001, [1.0; 3])]));
+        let [(to, lane, blob)] = t.actions_out.as_slice() else { panic!("{:?}", t.actions_out) };
+        assert_eq!((*to, *lane), (game::EVERYONE, game::VEHICLE_SEATS));
+        assert_eq!(SeatMsg::decode(blob), Some(SeatMsg::Shove { actor: 42, velocity: [300.0, 0.0, 75.0] }));
+    }
+
+    /// A throw heard after the death goes to the body once, on a guest whose host has the
+    /// setting on; the host's own game and one with the setting off leave it alone.
+    #[test]
+    fn a_throw_heard_after_the_death_still_throws_the_body() {
+        use crate::ragdoll::Corpse;
+        for (host, on, thrown) in [(false, true, true), (false, false, false), (true, true, false)] {
+            let mut app = App::new();
+            let mut phys = PhysState::default();
+            phys.world.set_limp_feel_of_all(on.then(fnv_phys::LimpFeel::natural));
+            let mut t = Tables::default();
+            (t.on, t.host) = (true, host);
+            t.replica_shoves.insert(42, ([300.0, 0.0, 75.0], 2.0));
+            app.insert_resource(phys).insert_resource(t).add_systems(Update, late_throws);
+            let body = app.world_mut().spawn((RefVisual(42), Corpse::default())).id();
+            app.update();
+            let want = if thrown { [300.0, 0.0, 75.0] } else { [0.0; 3] };
+            assert_eq!(app.world().get::<Corpse>(body).unwrap().velocity, want, "host {host}, on {on}");
+            assert_eq!(app.world().resource::<Tables>().replica_shoves.is_empty(), thrown);
+        }
     }
 
     fn hit(form_id: u32, died: bool) -> ActorHit {

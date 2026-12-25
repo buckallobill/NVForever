@@ -1583,6 +1583,23 @@ impl PhysWorld {
         true
     }
 
+    /// Throw actor `form_id`'s ragdoll as it falls: `velocity` (game units a second) goes on top of what every body
+    /// has, as if it had started with it ([`RagdollStart::velocity`]). False without one that moves.
+    pub fn throw_ragdoll(&mut self, form_id: u32, velocity: [f32; 3]) -> bool {
+        let v = vec3(velocity) * self.k;
+        let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest && v.is_finite()) else { return false };
+        let mut any = false;
+        for &h in r.bodies.iter().flatten() {
+            let Some(body) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
+            body.set_linvel(body.linvel() + v, true);
+            any = true;
+        }
+        if any {
+            self.scatter_limbs(form_id);
+        }
+        any
+    }
+
     /// Give every dynamic body of actor `form_id`'s ragdoll the rigid-body velocity field
     /// `linvel + angvel × (body_com - pivot)` (game units per second, radians per second,
     /// pivot in game units) and angular velocity `angvel`. Used when launching a ragdoll

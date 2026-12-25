@@ -921,6 +921,15 @@ fn blast_throw(push: V3, distance: f32, radius: f32) -> V3 {
     [push[0] * speed, push[1] * speed, (push[2].max(0.0) + fnv_game::unconscious::PUSH_LIFT) * speed]
 }
 
+/// [`blast_throw`] of a blast at `center` of another game's (a co-op guest's), on somebody
+/// whose middle is at `to` in this world.
+fn remote_blast_throw(center: V3, to: V3, radius: f32) -> V3 {
+    let way = vec::sub(to, center);
+    let distance = vec::len(way);
+    let push = if distance > 1e-3 { vec::normalize(way) } else { [0.0, 0.0, 1.0] };
+    blast_throw(push, distance, radius)
+}
+
 /// How fast a shot and a melee blow shove the body part they strike, game units per
 /// second, and the share of a melee shove that goes upwards [design].
 pub const SHOT_PUSH: f32 = 140.0;
@@ -1330,7 +1339,9 @@ pub struct HitMore {
     pub poison: Option<FormId>,
     /// A sneak attack (its damage is in the hit's; `GetHitExtendedFlag 7`).
     pub sneak_attack: bool,
-    /// Where it struck and the way it was travelling there (game space, a unit vector).
+    /// Where it struck and the way it was travelling there (game space, a unit vector). A
+    /// blast's: its middle and the way from there to the target, with Experimental ragdolls
+    /// on only, for the host to throw whom it kills.
     pub hit_pos: Option<V3>,
     pub hit_dir: Option<V3>,
 }
@@ -6479,7 +6490,19 @@ fn remote_hits(
                 });
             }
         }
+        // How a guest's blast throws whom it kills, as one of this game's own does (`fly`):
+        // worked out here, where the setting and the actor's place are the host's.
+        let throw = more.blast.zip(more.hit_pos).filter(|_| from_guest && hit.target != FormId::PLAYER_REF).and_then(|(x, center)| {
+            let p = phys.as_deref().filter(|p| p.world.limp_feel_of_all().is_some())?;
+            let radius = combat.as_deref()?.forms.explosions.get(&x)?.radius;
+            let to = p.world.actor_volume(hit.target.0).map(|v| v.center()).or_else(|| ref_pos(&sim, hit.target))?;
+            Some(remote_blast_throw(center, to, radius))
+        });
         let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &items, guard_broken, crit, false, phys.as_deref());
+        if let Some(v) = throw.filter(|_| r.as_ref().is_some_and(|r| r.died)) {
+            info!("combat: {by}'s blast (another game's) throws {}, killed, at ({:.0}, {:.0}, {:.0}) units/s", hit.target, v[0], v[1], v[2]);
+            feedback.blown.insert(hit.target.0, v);
+        }
         if more.blast.is_none() {
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, hit.target, &items, info.attacker);
         }
@@ -6747,7 +6770,13 @@ fn hit_actor_inner(
                 // The weapon poison among the hit's effects goes by name: its dose came off
                 // this game's weapon ([`hit_items`]), and the host has no other way to know.
                 let poison = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| effects.iter().copied().find(|&e| rt.game.is_poison(e)));
-                out.push(RelayedHit::of(target, dealt, &info, power, poison));
+                let mut hit = RelayedHit::of(target, dealt, &info, power, poison);
+                if let Some(at) = contact.1.filter(|_| info.blast.is_some() && contact.0.is_some_and(|p| p.world.limp_feel_of_all().is_some())) {
+                    hit.more.hit_pos = Some(at);
+                    let way = ref_pos(sim, target).and_then(|to| fnv_game::combat::unit_hit_dir(vec::sub(to, at)));
+                    hit.more.hit_dir = Some(way.unwrap_or([0.0, 0.0, 1.0]));
+                }
+                out.push(hit);
             }
             return None;
         }
@@ -9908,6 +9937,9 @@ mod tests {
         assert_eq!(blast_throw([0.0, 1.0, 0.0], 0.0, 200.0), [0.0, 600.0, 150.0]);
         assert_eq!(blast_throw([0.6, 0.0, -0.8], 100.0, 200.0)[2], 112.5, "never into the ground");
         assert_eq!(blast_throw([1.0, 0.0, 0.0], 5.0, 0.0), [300.0, 0.0, 75.0]);
+        // Another game's, from where it went off and where they stand here.
+        assert_eq!(remote_blast_throw([100.0, 0.0, 50.0], [200.0, 0.0, 50.0], 200.0), blast_throw([1.0, 0.0, 0.0], 100.0, 200.0));
+        assert_eq!(remote_blast_throw([5.0; 3], [5.0; 3], 200.0), blast_throw([0.0, 0.0, 1.0], 0.0, 200.0), "right under them: up");
     }
 
     #[test]
