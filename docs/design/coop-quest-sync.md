@@ -241,6 +241,15 @@ Off, everything above and the guest's limits are as they were.
    `GameMode` block under `party_swap`. Declared as required wire feature `8122` revision `1`
    in `engine/nvf-coop/features/party-guest-menu.wire`, so builds that differ on it do not
    join [design].
+   A script that reads its button in a MenuMode block instead has that block run first for the
+   guest's pick, with the message menu's code (`Game::party_button_in_menu`, #9950), then its
+   GameMode block unless a next box is up. Before, only GameMode ran and the pick did nothing:
+   the Sink and the Toaster of Old World Blues (SCPT `0x0100F05D`, `0x0100F077`) read
+   `GetButtonPressed` in `MenuMode 1001` only [observed: a two-player run, 2026-12-24]. The items
+   such a block counts, takes and gives are named on the player reference, so in the swap they
+   are the guest's. Not run for a guest, as before: a MenuMode block that calls ResetHealth,
+   CastImmediateOnSelf or DisablePlayerControls (the auto-docs), and a load door's, since they
+   act on the host's own body or place [design].
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the
