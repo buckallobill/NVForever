@@ -269,6 +269,14 @@ fn a_guest_that_leaves_in_the_middle_leaves_nothing_open_on_the_host() {
         assert!(!opens_here(&mut g) && g.party.shows.is_empty(), "{why}");
         assert_eq!(count(&mut g, PAY), 0);
     }
+    // It walks off after a line that asked for the box: no box it could not answer.
+    let mut g = host(&f, true);
+    g.party_activate(1, None, &none, FormId(SINK));
+    talk(&mut g);
+    assert!(g.set_stage(FormId(QUEST), ASKED));
+    g.party.spots.get_mut(&1).unwrap().1[0] += 5000.0;
+    assert!(g.party_left(1, &none));
+    assert!(g.party.shows.is_empty() && g.party.menu.boxes.is_empty() && !opens_here(&mut g));
     // It walks away from the talk: over, and the sink is free for the host again.
     let mut g = host(&f, true);
     g.party_activate(1, None, &none, FormId(SINK));

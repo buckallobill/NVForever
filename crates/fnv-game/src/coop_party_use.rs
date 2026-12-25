@@ -145,7 +145,8 @@ impl Game<'_> {
     /// `changed` by that.
     pub(crate) fn party_after_talk(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, changed: &[(FormId, i32)], through: Option<FormId>) {
         let Some(reference) = through.filter(|&r| self.party.shows_to.contains(&guest) && self.party_menu_object(r)) else { return };
-        if !self.party.on || self.loading {
+        // A guest that walked off is shown no box it could not answer.
+        if !self.party.on || self.loading || self.party_out_of_reach(guest, reference) {
             self.party_use_dropped(guest, through);
             return;
         }
@@ -188,6 +189,11 @@ impl Game<'_> {
         (boxed || (talked && self.party_menu_object(reference))) && self.message_box.as_ref().and_then(|b| b.owner.as_deref()) != Some(InstKey::Ref { reference }.label().as_str())
     }
 
+    /// Guest `guest` is known to stand too far from `reference` to answer it.
+    fn party_out_of_reach(&self, guest: u8, reference: FormId) -> bool {
+        self.party.spots.get(&guest).is_some_and(|&s| !within(Some(s), self.space_pos(reference), PICK_REACH))
+    }
+
     /// Guest `guest`'s use of `reference` is given up: what it had left to do is done once,
     /// for nobody (module notes).
     pub(crate) fn party_use_dropped(&mut self, guest: u8, reference: Option<FormId>) {
@@ -216,8 +222,7 @@ impl Game<'_> {
             .boxes
             .iter()
             .filter(|&(&g, b)| {
-                let spot = self.party.spots.get(&g).copied().filter(|_| self.party.shows_to.contains(&g));
-                !self.party.on || !here(g) || spot.is_some_and(|s| !within(Some(s), self.space_pos(b.reference), PICK_REACH))
+                !self.party.on || !here(g) || (self.party.shows_to.contains(&g) && self.party_out_of_reach(g, b.reference))
             })
             .map(|(&g, _)| g)
             .collect();
