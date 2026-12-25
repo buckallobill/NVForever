@@ -1637,8 +1637,10 @@ impl Game<'_> {
         let a = self.awareness.actors.entry(detector).or_default();
         a.at = me.or(a.at);
         a.observe(target, det, at, now, &t);
-        if det.band == Band::Detected && self.ordered_against(detector, target) {
-            self.awareness.found_out.insert((detector, target));
+        if det.band == Band::Detected && self.ordered_against(detector, target) && self.awareness.found_out.insert((detector, target)) && self.is_coop_actor(target) {
+            // Each player is found out by itself, so a guest gets an alarm of its own, sent as
+            // one held back is; the one about the player waits on for the player [design, #8571].
+            self.provocations.held_alarms.insert((detector, target));
         }
     }
 
@@ -2614,8 +2616,8 @@ impl Game<'_> {
                 if target == FormId::PLAYER_REF {
                     // The order covers the guests' stand-ins too, but for one with an order
                     // of its own [design, #8571].
-                    let (forced, guests) = (&self.awareness.forced, &self.coop_actors);
-                    self.awareness.found_out.retain(|&(by, of)| by != actor || !guests.contains_key(&of) || forced.contains(&(by, of)));
+                    let forced = &self.awareness.forced;
+                    self.awareness.found_out.retain(|&(by, of)| by != actor || forced.contains(&(by, of)));
                 }
             }
             a.targets.insert(target, Target { band: Band::Detected, value: STARTED_VALUE, at, detected: Some(now), hidden_since: None });

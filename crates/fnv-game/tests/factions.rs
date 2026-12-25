@@ -2151,6 +2151,54 @@ fn allies_join_a_scripted_fight_against_the_guest_the_fighter_detects() {
 }
 
 #[test]
+fn a_scripted_fighter_sends_an_alarm_for_each_player_it_detects() {
+    // The guest first: the alarm about the player still waits for the player.
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    let player = FormId::PLAYER_REF;
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    sees_guest(&mut g, own);
+    assert_eq!(round(&mut g), 1);
+    assert_eq!(g.provocations.held_alarms.iter().copied().collect::<Vec<_>>(), [(own, player)]);
+    measured(&mut g, own, Band::Detected);
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+
+    // The player first: the guest has one when it is detected, and only then.
+    let mut g = game(&f);
+    let (own, _, guest_too) = scripted_fight_in_coop(&mut g, false, false);
+    assert_eq!(guest, guest_too);
+    g.tick();
+    assert_eq!(round(&mut g), 0);
+    measured(&mut g, own, Band::Detected);
+    assert_eq!(round(&mut g), 1);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.contains(&(own, guest)));
+    round(&mut g);
+    assert!(g.provocations.held_alarms.is_empty());
+    sees_guest(&mut g, own);
+    assert!(g.provocations.held_alarms.is_empty(), "once for each player");
+}
+
+#[test]
+fn a_new_order_forgets_a_guest_who_left() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, _, guest) = scripted_fight_in_coop(&mut g, false, false);
+    g.tick();
+    sees_guest(&mut g, own);
+    assert!(!g.unprovoked_scripted_fight(own, guest));
+    g.coop_actors.remove(&guest);
+    g.stop_combat(own);
+    g.start_combat(own, FormId::PLAYER_REF);
+    g.coop_actors.insert(guest, String::new());
+    assert!(g.unprovoked_scripted_fight(own, guest));
+}
+
+#[test]
 fn a_scripted_fighter_on_the_player_does_not_find_a_guest_out_by_detecting_the_player() {
     let f = fixture();
     let mut g = game(&f);
