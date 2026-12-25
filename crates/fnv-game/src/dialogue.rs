@@ -411,11 +411,16 @@ impl<'a> Game<'a> {
     /// function's `is_ok`, so the editor's debugger ([`Game::explain_topic`]) can never
     /// disagree with the game (docs/design/editor.md §14.3).
     pub(crate) fn line_verdict(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says) -> Result<Vec<CondResult>, Blocked> {
+        self.line_verdict_after(speaker, listener, info, says, false)
+    }
+
+    /// [`Game::line_verdict`]; with `spent`, as if a Say Once line had not been said yet.
+    fn line_verdict_after(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says, spent: bool) -> Result<Vec<CondResult>, Blocked> {
         let data = self.data;
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return Err(Blocked::NotALine) };
         let listener = listener.map(|l| self.conditions_target(l));
-        if def.say_once && self.said_once(info) {
+        if !spent && def.say_once && self.said_once(info) {
             return Err(Blocked::SaidOnce);
         }
         // Low / High Intelligence lines: for a dim player, and for one who is not
@@ -631,6 +636,71 @@ impl<'a> Game<'a> {
             None => self.select_line_as(speaker, listener, link.topic, keep, says),
             Some(x) => self.select_line_as(speaker, listener, link.topic, |d| keep(d) && d.link_from.contains(&x), says),
         }
+    }
+
+    /// The topics the player could pick after the line `def` said under `topic`, as
+    /// [`Game::build_choices`] lists them (unsorted, no Goodbye added): the line's choices
+    /// and links, or, for a line without choices, those and the top-level topics and the
+    /// topics in `known` (the topics the player knows by then).
+    pub(crate) fn player_links_known(&self, topic: FormId, def: &InfoDef, known: &[FormId]) -> Vec<Link> {
+        let mut links = self.player_links(topic, def);
+        if def.choices.is_empty() {
+            let dv = self.dialogue_view();
+            // A topic the list has anyway is answered as the list answers it, not by its
+            // Link From lines alone.
+            links.retain(|l| !dv.top_level().contains(&l.topic) && !known.contains(&l.topic));
+            for &t in dv.top_level().iter().chain(known) {
+                if !links.iter().any(|l| l.topic == t) {
+                    links.push(Link { topic: t, from: None });
+                }
+            }
+        }
+        links
+    }
+
+    /// The lines `speaker` may answer the player with for `link` now, with no random
+    /// draw: every line of the group [`Game::select_choice_line`] picks among (`choice`;
+    /// for a greeting, [`Game::select_line`]'s), then each line of the topic `speaker`
+    /// said before that is held back only by Say Once, every other rule passing still (a
+    /// conversation already walked to there, `mark_said`).
+    pub(crate) fn player_link_lines(&mut self, speaker: FormId, link: Link, choice: bool) -> Vec<FormId> {
+        let data = self.data;
+        let dv = self.dialogue_view();
+        let listener = Some(FormId::PLAYER_REF);
+        let lines = data.lines_tried(link.topic);
+        let kept = |i: &FormId| dv.info(i).is_some_and(|d| link.takes_for_player(d));
+        let continues = |i: &FormId| dv.continues_chain_in(link.topic, i);
+        let lead = choice && link.from.is_none() && lines.iter().any(continues);
+        let mut out: Vec<FormId> = Vec::new();
+        'passes: for lead_only in [true, false] {
+            if lead_only && !lead {
+                continue;
+            }
+            let mut at = 0;
+            while at < lines.len() {
+                let end = group_end(&dv, &lines, at);
+                let group: Vec<FormId> = lines[at..end]
+                    .iter()
+                    .copied()
+                    .filter(|i| kept(i) && !(lead_only && continues(i)) && self.can_say_as(speaker, listener, *i, Says::Actor))
+                    .collect();
+                if !group.is_empty() {
+                    out = group;
+                    break 'passes;
+                }
+                at = end;
+            }
+        }
+        for &i in &lines {
+            if out.contains(&i) || !kept(&i) || !self.said.contains(&(speaker, i)) {
+                continue;
+            }
+            let spent = dv.info(&i).is_some_and(|d| d.say_once) && self.said_once(i);
+            if spent && self.line_verdict_after(speaker, listener, i, Says::Actor, true).is_ok() {
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// The speaker said the line: Say Once and Say Once a Day remember it per actor
@@ -1265,6 +1335,10 @@ impl<'a> Game<'a> {
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
         if let Some(f) = self.next_follow_up(actor, def) {
+            // A guest's talk on the host: a companion's own line is that guest's to run.
+            if self.party_hold_companion_line(f) {
+                return;
+            }
             self.drop_held_greet();
             let skip = dv.info(&f).map_or(0, |fd| repeated_responses(def, fd));
             self.speak_from(actor, dv.info(&f).and_then(|d| d.topic).unwrap_or(FormId(0)), f, skip);
@@ -1328,11 +1402,12 @@ impl<'a> Game<'a> {
 
     /// The follow-up of `def` the actor says next in the player's conversation: the first
     /// it can say now, passing over Goodbye lines when `def` has choices
-    /// ([`Game::finish_line`], #964).
-    fn next_follow_up(&mut self, actor: FormId, def: &InfoDef) -> Option<FormId> {
+    /// ([`Game::finish_line`], #964). In a guest's talk on the host, a companion's own line
+    /// is one it can say when that guest may be given it ([`Game::party_line_sayable`]).
+    pub(crate) fn next_follow_up(&mut self, actor: FormId, def: &InfoDef) -> Option<FormId> {
         let dv = self.dialogue_view();
         let listener = Some(FormId::PLAYER_REF);
-        def.follow_ups.iter().copied().find(|&f| dv.info(&f).is_some_and(|fd| !fd.goodbye || def.choices.is_empty()) && self.can_say(actor, listener, f))
+        def.follow_ups.iter().copied().find(|&f| dv.info(&f).is_some_and(|fd| !fd.goodbye || def.choices.is_empty()) && self.party_line_sayable(actor, f).unwrap_or_else(|| self.can_say(actor, listener, f)))
     }
 
     /// Whether `def`, said by `actor` as a line of `topic`, ends the player's conversation
