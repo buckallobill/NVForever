@@ -2588,6 +2588,10 @@ pub struct Game<'a> {
     /// Knockouts and getting up since the engine last took them
     /// (`crate::unconscious::News`): actor, cause, `true` when it got up.
     pub knockout_news: Vec<crate::unconscious::News>,
+    /// The newest throw each actor but the player got since they were last taken, for the
+    /// other players' games; `None`: nobody to tell, and none is kept
+    /// ([`Game::take_throws`]). Not saved.
+    pub throws: Option<std::collections::BTreeMap<FormId, [f32; 3]>>,
     /// The actors that died in play (`Game::kill`, a hit's death) since the engine last took
     /// them ([`Game::take_deaths`]); not corpses laid out by a new game. Not saved.
     pub deaths: Vec<FormId>,
@@ -4710,6 +4714,7 @@ impl<'a> Game<'a> {
             due_children: Vec::new(),
             swing_traps: Default::default(),
             knockout_news: Vec::new(),
+            throws: None,
             deaths: Vec::new(),
             magic_news: Vec::new(),
             idle_requests: Vec::new(),
