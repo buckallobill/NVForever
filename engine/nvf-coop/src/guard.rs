@@ -115,6 +115,10 @@ pub struct Rate {
     pub per_sec: f32,
 }
 
+/// How many hits a guest sends, at most; the rest wait their turn
+/// ([`crate::net::Session::send_hit`]) [design: a blast on forty things at once].
+pub const HIT_SEND: Rate = Rate { burst: 40.0, per_sec: 30.0 };
+
 /// Network ticks a second.
 const TICKS: f32 = 1000.0 / TICK.as_millis() as f32;
 
@@ -124,7 +128,8 @@ const TICKS: f32 = 1000.0 / TICK.as_millis() as f32;
 /// budget ([`REL_PACKETS`] every network tick), a Hello every half second while
 /// unanswered, a look every two seconds; half as much again or more on top. The world's
 /// guest messages each go [`COPIES`] times, so their rates are in copies: hits as a fast
-/// automatic weapon or a shotgun's pellets land, a burst of 40 and 30 a second; unlocks
+/// automatic weapon or a shotgun's pellets land, or a blast on many things, half as much
+/// again as a guest sends ([`HIT_SEND`]), a burst of 60 and 45 a second; unlocks
 /// 2 a second, doors 4, revives 1. A guest's reliable items: a carried object's poses
 /// (sent 20 times a second) 30 a second, drops and takes 10, a digest's items (one
 /// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, the
@@ -138,7 +143,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
     let r = |burst: f32, per_sec: f32| Some(Rate { burst, per_sec });
     let copies = |burst: f32, per_sec: f32| r(burst * COPIES as f32, per_sec * COPIES as f32);
     match kind {
-        Kind::Hit => copies(40.0, 30.0),
+        Kind::Hit => copies(1.5 * HIT_SEND.burst, 1.5 * HIT_SEND.per_sec),
         Kind::Unlock => copies(4.0, 2.0),
         Kind::Door => copies(8.0, 4.0),
         Kind::Revive | Kind::ReviveAnswer => copies(3.0, 1.0),
