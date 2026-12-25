@@ -69,6 +69,8 @@ pub(super) struct State {
     dismount: bool,
     policies: BTreeMap<HandleToken, Policy>,
     any_enabled: bool,
+    /// The player is a passenger of a car whose driver has a load door at hand.
+    passenger_door: bool,
     colliders: BTreeMap<HandleToken, u32>,
     bounds: BTreeMap<HandleToken, super::rig_box::RigBounds>,
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
@@ -291,6 +293,23 @@ impl State {
 impl Phase2dState {
     fn mount_for(&self, t: HandleToken, actor: u32) -> Option<Mount> {
         let p = self.doors.policies.get(&t).filter(|p| p.enabled)?;
+        self.mount_under(p, t, actor)
+    }
+    /// The car the player rides in while someone else drives it, as a door trip would take it:
+    /// for asking what its driver's activate would open. It needs no door policy of this game's
+    /// own, which a guest's copy of the car may not have.
+    fn passenger_mount(&self) -> Option<Mount> {
+        let (&t, v) = self.vehicles.iter().find(|(_, v)| someone_else_drives(v))?;
+        let p = Policy {
+            owner: v.owner.clone(),
+            enabled: true,
+            reach: self.doors.policies.get(&t).map_or(4., |p| p.reach),
+            driver: None,
+            riders: default(),
+        };
+        self.mount_under(&p, t, PLAYER_REF)
+    }
+    fn mount_under(&self, p: &Policy, t: HandleToken, actor: u32) -> Option<Mount> {
         if let Some(ride) = self.doors.ride.filter(|r| r.token == t) {
             // RideToggle owns the seat table. A pillion can follow, never request a trip.
             if actor != PLAYER_REF {
@@ -570,7 +589,8 @@ pub(crate) fn pick(
     let mut st = b.lock();
     // Skip even the bike marker queries without an enabled policy. Let the
     // normal cleanup run once on dismount or when a policy is withdrawn.
-    if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() {
+    st.doors.passenger_door = false;
+    if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() && !st.rides_with_a_driver() {
         return;
     }
     let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
@@ -598,8 +618,10 @@ pub(crate) fn pick(
         st.doors.policies.keys().find_map(|&t| st.mount_for(t, PLAYER_REF))
     };
     st.doors.mounted = mount.is_some();
-    st.doors.target = (|| {
-        let m = mount.as_ref()?;
+    // A passenger is given the driver's pick, to hold their own activate back from it.
+    let riding = st.passenger_mount();
+    let picked = (|| {
+        let m = riding.as_ref().or(mount.as_ref())?;
         let p = player.as_deref()?;
         let physics = phys.as_deref_mut()?;
         let here = loc.as_deref()?;
@@ -676,6 +698,8 @@ pub(crate) fn pick(
         )?;
         Some((m.token, picked))
     })();
+    st.doors.passenger_door = riding.is_some() && picked.is_some();
+    st.doors.target = picked.filter(|_| riding.is_none());
     activate_mount(
         &mut st,
         mount,
@@ -805,7 +829,7 @@ impl Phase2dBridge {
     }
     pub fn reserve_activate(&self) -> bool {
         let st = self.lock();
-        st.doors.pending.is_some() || st.doors.target.is_some()
+        st.doors.pending.is_some() || st.doors.target.is_some() || st.doors.passenger_door
     }
     pub(crate) fn door_target(
         &self,
@@ -1428,14 +1452,16 @@ impl Phase2dBridge {
         });
     }
 }
+/// The player sits in `v` and someone else is in its driver's seat.
+fn someone_else_drives(v: &LiveVehicle) -> bool {
+    v.seats.contains(&Some(PLAYER_REF))
+        && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)| {
+            seat.role == fnv_codemod::phase2d::SeatRole::Driver && actor.is_some_and(|a| a != PLAYER_REF)
+        })
+}
 impl Phase2dState {
     fn rides_with_a_driver(&self) -> bool {
-        self.vehicles.values().any(|v| {
-            v.seats.contains(&Some(PLAYER_REF))
-                && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)| {
-                    seat.role == fnv_codemod::phase2d::SeatRole::Driver && actor.is_some_and(|a| a != PLAYER_REF)
-                })
-        })
+        self.vehicles.values().any(someone_else_drives)
     }
 }
 fn valid_intent(
@@ -2160,10 +2186,13 @@ pub(crate) mod tests {
         assert!(!b.passenger_in_car(), "nobody drives");
         b.engine_mount_actor(t, 0, 99).unwrap();
         assert!(b.passenger_in_car());
+        // No door policy was set here, as on a guest's copy of the car.
+        assert!(b.lock().passenger_mount().is_some());
         b.engine_dismount_actor(t, 99);
         b.engine_dismount_actor(t, PLAYER_REF);
         b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
         assert!(!b.passenger_in_car(), "the driver opens doors");
+        assert!(b.lock().passenger_mount().is_none());
     }
 
     #[test]
