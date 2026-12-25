@@ -5321,6 +5321,9 @@ pub fn drive(
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let mut budget = pace.count(SPAWNS_PER_FRAME);
     let lying: HashSet<u32> = knocked_out.iter().filter(|(_, k)| k.stays_put()).map(|(v, _)| v.0).collect();
+    // Getting up where the ground under the body is not as high as where it will stand:
+    // drawn this far over its feet's ground, less and less ([`KnockedOut::lift`]).
+    let lifts: HashMap<u32, f32> = knocked_out.iter().map(|(v, k)| (v.0, k.lift(now))).filter(|(_, lift)| *lift != 0.0).collect();
     let _span = info_span!("ai::draw_and_place").entered();
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
@@ -5426,7 +5429,8 @@ pub fn drive(
         } else {
             phys.as_deref_mut().map_or(w.feet, |p| {
                 p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
-                    let f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    let mut f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    f[2] += lifts.get(&r.actor.0).copied().unwrap_or(0.0);
                     if matches!(drawn_at, Some(Root::Current)) {
                         p.mark_standing_drawn(r.actor.0);
                     }
