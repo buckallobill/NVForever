@@ -15,7 +15,8 @@
 //!   (`Game::coop_story_to_undo`): the guest's own save holds what its own game's story
 //!   reaches, not what it merely saw in the host's quest log [design: only progress made together reaches the own save,
 //!   docs/design/coop-shared-progress.md §2 "other story items are taken back
-//!   when it leaves"].
+//!   when it leaves"]. An add-on checkpoint's gear stays too while that checkpoint holds the
+//!   guest's own items: a load there must not leave it with nothing (`Game::coop_check_in`).
 //! - **What does not.** What the player picks up, buys, loots or is paid, its XP, and
 //!   the rewards shared when the host finishes a quest (`crate::coop_rewards`): XP and
 //!   caps are the character's (a quest the guest does not hold still pays it) [design: normal loot and rewards the guest earns stay]. The console's lines do not count either
@@ -71,6 +72,11 @@ pub struct CoopStory {
     /// Items the story put on the player (equipped, maybe locked on) that the guest
     /// carried before: only taken off and unlocked in the guest's save ([`CoopStory::story_gear`]).
     pub unequip: BTreeSet<FormId>,
+    /// Hand-outs the host's story locked on this guest ([`Game::coop_wear_hand_outs`]):
+    /// taken off and unlocked in the guest's save, also one it keeps. Its own world locks
+    /// it on again if its story does. An add-on checkpoint's gear is not listed: the
+    /// checkpoint's rules decide on it.
+    pub locked: BTreeSet<FormId>,
     /// Test aid: the console's lines count as the story's.
     pub console_counts: bool,
 }
@@ -96,12 +102,20 @@ fn add_group(list: &mut Vec<(FormId, Extra, i32)>, item: FormId, extra: Extra, n
 
 impl CoopStory {
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.hand_outs.is_empty()
+        self.items.is_empty() && self.perks.is_empty() && self.spells.is_empty() && self.unequip.is_empty() && self.locked.is_empty() && self.hand_outs.is_empty()
     }
 
     /// Record a hand-out this guest took.
     pub fn record_hand_out(&mut self, h: HandOut) {
         self.hand_outs.push(h);
+    }
+
+    /// `count` of a handed-out item was taken back already: its record goes, or the guest's
+    /// save would give up as many of its own of that item.
+    pub fn forget_hand_out(&mut self, item: FormId, count: i32) {
+        if let Some(i) = self.hand_outs.iter().rposition(|h| h.kind == HandOutKind::Item && h.item == item && h.count == count) {
+            self.hand_outs.remove(i);
+        }
     }
 
     /// This record with the hand-outs `earned` returns true for left out (they stay in
@@ -185,7 +199,7 @@ impl CoopStory {
         let p = FormId::PLAYER_REF;
         let mut done = Vec::new();
         if let Some(r) = s.sim.refs.get_mut(&p) {
-            for item in self.unequip.iter().chain(self.items.iter().filter(|g| g.2 > 0).map(|g| &g.0)) {
+            for item in self.unequip.iter().chain(&self.locked).chain(self.items.iter().filter(|g| g.2 > 0).map(|g| &g.0)) {
                 r.equip_locks.remove(item);
                 if let Some(inv) = r.inventory.as_mut() {
                     let n = inv.count(*item);
@@ -196,6 +210,9 @@ impl CoopStory {
             }
             if !self.unequip.is_empty() {
                 done.push(format!("{} story items taken off", self.unequip.len()));
+            }
+            if !self.locked.is_empty() {
+                done.push(format!("{} locked hand-outs taken off", self.locked.len()));
             }
         }
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {

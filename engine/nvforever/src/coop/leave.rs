@@ -186,6 +186,7 @@ pub(super) fn guest_leaves(
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
+    (mut script, mut sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<nvf_play::sim::SimState>>),
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
     let now = real.elapsed_secs_f64();
@@ -232,6 +233,12 @@ pub(super) fn guest_leaves(
     }
     if !*asked {
         *asked = true;
+        // A real leave from the host's game: the checkpoints give this player its own back
+        // first (Dead Money's strip too and the add-on's gear off, unless shared progression carries that quest state), so the save has them
+        // (`checkpoint::check_out_on_leave`).
+        if let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
+            super::checkpoint::check_out_on_leave(&mut coop, rt, sim, true);
+        }
         // The save is not held up by a menu, a conversation or a script (module notes).
         commands.insert_resource(nvf_play::save::LeaveSave);
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });

@@ -14,6 +14,10 @@ use fnv_sim::FormId;
 #[path = "container_inventory_count_tests.rs"]
 mod container_inventory_count_tests;
 
+#[cfg(test)]
+#[path = "coop_story_strip_tests.rs"]
+mod coop_story_strip_tests;
+
 /// The items an item parameter stands for: the form itself, or every member of a form
 /// list [documented: GECK wiki AddItem and RemoveItem notes, a form list applies the
 /// count to each item in it].
@@ -44,6 +48,10 @@ pub fn add_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // Muted while co-op replays claimed stages: given live already, or a scene for a
     // player who wasn't there (`crate::coop_joint`) [design].
     if g.coop_replaying && ctx.subject() == Ok(FormId::PLAYER_REF) {
+        // Owed if a stage's script gives it and it was not given live (`Game::coop_owe`).
+        if let (Ok(item), Ok(count)) = (a.form(0), a.int(1)) {
+            g.coop_owe(crate::coop_joint::OwedLine::Add { item, count, silent: hide_flag(a, 2) });
+        }
         return none();
     }
     story_items(g, ctx, |g| add_item_now(g, ctx, a))
@@ -170,8 +178,37 @@ pub fn get_item_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 /// Ringo's Caravan Deck relies on it: its OnAdd moves the spare deck's 54 cards to the
 /// player with RemoveAllItems and each card's OnAdd runs AddCardToPlayer, caravan.md §2].
 pub fn remove_all_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    if guest_story_strip(g, ctx, a) {
+        return none();
+    }
     let to_player = a.opt_form(0) == Some(FormId::PLAYER_REF);
     no_hand_out(g, to_player, |g| story_items(g, ctx, |g| remove_all_items_now(g, ctx, a)))
+}
+
+/// Co-op: a guest's own script running Dead Money's strip or its way out. The guest's gear
+/// goes to the same hold the host's word uses (`Game::coop_check_in`), so whichever comes
+/// second takes nothing and gives nothing, and the host's container is never touched. True
+/// when this was such a call and is done.
+///
+/// Not counted as the host's story (`story_items`): the hold gives the gear back, and the
+/// guest's save would give it back a second time for a story that took it [design].
+fn guest_story_strip(g: &mut Game, ctx: &Ctx, a: &Args) -> bool {
+    if !g.coop_guest {
+        return false;
+    }
+    let (Ok(from), Some(to)) = (ctx.subject(), a.opt_form(0)) else { return false };
+    let Some(container) = g.coop_dead_money_strip() else { return false };
+    if from == FormId::PLAYER_REF && to == container {
+        if !g.coop_skip_weapon_checks && !g.coop_checked.contains_key(&container) {
+            g.coop_check_in(container, -1, None);
+        }
+        return true;
+    }
+    if from == container && to == FormId::PLAYER_REF {
+        g.coop_check_out_at_way_out(container);
+        return true;
+    }
+    false
 }
 
 /// Co-op: a container that gives the player everything it holds (a checkpoint giving the
@@ -201,7 +238,20 @@ fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
         g.coop_check_out(from);
         return true;
     }
+    if skip_guest_strip(g, from) {
+        return true;
+    }
     ctx.self_ref.and_then(|r| g.ref_script(r)).is_some_and(|s| g.coop_services().checkpoints.contains(&s))
+}
+
+/// A local line on a mixed link must neither strand a guest's gear in a host
+/// locker nor take the host's copy on the way out. Existing holds return above.
+fn skip_guest_strip(g: &mut Game, container: FormId) -> bool {
+    if !g.coop_guest || !g.coop_skip_weapon_checks {
+        return false;
+    }
+    let data = g.data;
+    g.strip_containers.get_or_insert_with(|| crate::coop::strip_containers_of(data)).contains(&container)
 }
 
 fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -211,16 +261,25 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     let mut added = Vec::new();
     let stacks = match a.opt_form(0) {
         Some(to) => {
+            if from == FormId::PLAYER_REF && skip_guest_strip(g, to) {
+                return none();
+            }
             if to == FormId::PLAYER_REF && guest_checkpoint_return(g, ctx, from) {
                 return none();
             }
-            if to == FormId::PLAYER_REF && !g.coop_guest && g.coop_checkpoint_holds.remove(&from) {
+            let moved = g.world.transfer_all_owned(from, to, keep_owner).map_err(|e| e.to_string())?;
+            // Dead Money's way out tells the guests even with no record of the strip: a host
+            // that loaded a save since has none, and its guests still hold theirs.
+            if to == FormId::PLAYER_REF && !g.coop_guest && (g.coop_checkpoint_holds.remove(&from) || (g.coop_effects.is_some() && g.coop_dead_money_strip() == Some(from))) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
-            // Dead Money's whole-gear strip (the bunker trap's script, `player.RemoveAllItems`
-            // into a container found by scanning the data) is not a weapon check: it makes no party and no
-            // guest hand-over (`fnv_game::coop::is_typed_weapon_check`); the guests' gear is their own story's.
-            let moved = g.world.transfer_all_owned(from, to, keep_owner).map_err(|e| e.to_string())?;
+            // The host announces Dead Money's strip, whose own script gives the gear back.
+            // Hidden Valley's footlocker is emptied by hand, so a guest's gear would have no
+            // way back from it: that strip is not announced.
+            if from == FormId::PLAYER_REF && to != from && !g.coop_guest && g.coop_effects.is_some() && g.coop_dead_money_strip() == Some(to) {
+                g.coop_checkpoints.push((to, -1, None, false));
+                g.coop_checkpoint_holds.insert(to);
+            }
             for &(item, count) in &moved {
                 g.emit(EventKind::ItemAdded { to, item, count, silent });
                 added.push((to, item));
@@ -235,6 +294,7 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     for (to, item) in added {
         g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
     }
+    own_checkpoint_back(g, from, a.opt_form(0));
     none()
 }
 
@@ -248,6 +308,11 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
 pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
     let item = a.form(0)?;
+    // While co-op replays claimed stages: the EquipItem of an item the same stage owes
+    // waits with it (`Game::coop_owe`); the player does not hold it yet.
+    if g.coop_replaying && actor == FormId::PLAYER_REF {
+        g.coop_owe(crate::coop_joint::OwedLine::Equip { item, no_unequip: hide_flag(a, 1), hidden: hide_flag(a, 2) });
+    }
     if g.handled(crate::ext_state::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
         && g.world.item_count(actor, item).unwrap_or(0) > 0
         && !(crate::ext_calls::EXTENDER.pre_activate_inventory_item_alt)(g, actor, item, 0, true)
@@ -498,6 +563,9 @@ fn remove_all_typed_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     let except_list = a.opt_form(4);
     if g.coop_guest {
         if let Some(container) = to.filter(|_| from == FormId::PLAYER_REF && code != 0) {
+            if code == -1 && g.coop_skip_weapon_checks {
+                return none();
+            }
             g.coop_check_in(container, code, except_list);
             return none();
         }
@@ -505,9 +573,10 @@ fn remove_all_typed_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
             return none();
         }
     } else if code != 0 {
-        // Co-op: the player's things put away by type (a checkpoint's container) are put
-        // away for the guests too.
-        if let Some(to) = to.filter(|_| from == FormId::PLAYER_REF) {
+        // Co-op: the player's weapons put away (a checkpoint's container) are put away for
+        // the guests too. Only weapons: code -1 (a mod's stash of everything) would read as
+        // the story's strip ([`remove_all_items`]).
+        if let Some(to) = to.filter(|_| from == FormId::PLAYER_REF && crate::coop::is_typed_weapon_check(code)) {
             g.coop_checkpoints.push((to, code, except_list, false));
             g.coop_checkpoint_holds.insert(to);
         }
@@ -524,7 +593,21 @@ fn remove_all_typed_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     let except = except_list.map(|l| super::refs::list_members(g, l)).unwrap_or_default();
     let how = RemoveAll { to, retain: a.num_or(1, 0.0) != 0.0, silent: hide_flag(a, 2), code, except, quest_items: false, unplayable: false };
     remove_all(g, from, &how)?;
+    own_checkpoint_back(g, from, to);
     none()
+}
+
+/// A checkpoint giving the player's things back in a game that is no guest's (its own world's
+/// way out, as Dead Money's return trigger, SCPT 0x01013FB4, after a solo load that kept the
+/// strip, `Game::coop_strip_kept_on_solo_load`): what this player handed over to it as a guest
+/// is held by the game, not in the container, so it comes back with the container's own, and
+/// nobody is soft-locked without their gear [design, owner 2026-12-09: strip kept on a solo
+/// load only with shared progression at that quest state, so nobody is soft-locked].
+fn own_checkpoint_back(g: &mut Game, from: FormId, to: Option<FormId>) {
+    if to == Some(FormId::PLAYER_REF) && !g.coop_guest && g.coop_checked.contains_key(&from) {
+        let n = g.coop_check_out(from);
+        tracing::info!("co-op: the checkpoint {from} gives this player's own back at its way out: {n} item(s)");
+    }
 }
 
 /// What RemoveAllTypedItems and ShowOff's RemoveAllItemsShowOff take: the target, the
@@ -591,6 +674,9 @@ pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
     // Muted while co-op replays claimed stages, as [`add_item`] is: given live already
     // (`crate::coop_joint`) [design].
     if g.coop_replaying && ctx.subject() == Ok(FormId::PLAYER_REF) {
+        if let (Ok(item), Ok(count), Ok(health)) = (a.form(0), a.int(1), a.num(2)) {
+            g.coop_owe(crate::coop_joint::OwedLine::AddHealth { item, count, health, hidden: hide_flag(a, 3) });
+        }
         return none();
     }
     story_items(g, ctx, |g| add_item_health_percent_now(g, ctx, a))
