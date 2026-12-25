@@ -270,6 +270,11 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `script.call("IsAiming", nil, {})` returns 1 while this machine's own player aims with a
   gun out, whether aiming is set to hold or to toggle. It answers for the player only;
   another actor is an error. On a co-op guest it answers for the guest.
+- **Is somebody knocked down (`GetIsRagdolled`, Luau, through `script.call`):**
+  `script.call("GetIsRagdolled", actor, {})` returns 1 from the moment `actor` (the player,
+  `0x14`, too) is knocked down or out until the get-up is over, and for a dead body.
+  `GetKnockedState` reads 0 for somebody `PushActorAway` threw, as in the original. A build
+  without it raises a Luau error: wrap it in `pcall`.
 - **End an idle (`StopIdle`, Luau, through `script.call`):**
   `script.call("StopIdle", actor, {})` ends the special idle `actor` plays (a cower, a
   package's or a script's) at the next frame. The game may start another right after: an
