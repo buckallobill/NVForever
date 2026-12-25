@@ -28,13 +28,25 @@
 //! guest is in is sent with the next frame that has one); a member still inside stays
 //! disarmed until it leaves itself, and only one whose hand-over came while it was outdoors
 //! and that has not been in since gets its own back from that ([`host_back_returns`]: it has
-//! no door out to pass). Nothing is lost: a player that stops being a guest (it left co-op,
-//! or the link is gone) gets everything back at once, and what a save holds is held again
-//! after loading ([`back_due`], [`settle`], [`adopt`]).
+//! no door out to pass). Nothing is lost: a player that really leaves a host's game (it left the lobby, or the link
+//! is gone) gets its weapons back at once, and Dead Money's strip too unless shared progression
+//! carries that quest state into its own world (then its own way out gives it back), before its leaving save
+//! ([`check_out_on_leave`]); a run that was never in a host's game (a solo load of a guest's
+//! save) gets back its weapons, and Dead Money's strip too unless shared progression left its
+//! own world at that quest state, and one whose join is not answered yet nothing
+//! ([`not_guest_back`]). What a save holds is held again after loading ([`back_due`],
+//! [`settle`], [`adopt`]).
 //!
-//! **Only weapon checks.** The party is for typed hand-overs (`RemoveAllTypedItems` with a
-//! type code); Dead Money's whole-gear strip (`RemoveAllItems`) is no weapon check and
-//! makes none.
+//! **Dead Money's strip.** The bunker takes the host's whole inventory (`RemoveAllItems`, type
+//! code -1). The guests in the host's place answer with it as a weapon check's party, and so
+//! does one that comes in within [`PARTY_WINDOW`]; each game holds its own player's gear, which
+//! is what lets the hand-outs that follow (the collar) reach it. The word travels on the same
+//! ordered stream as those hand-outs, and a guest's game takes it first in a frame that brings
+//! both. A game that holds its gear already takes nothing more, so the word can come twice. No
+//! door gives it back: the host's way out does, to every guest ([`Parties::told_of_return`]).
+//! A guest that was away then, or that joins a host with no strip in force, still holds: it
+//! gets its own back once the host's story and place say so (`fnv_game::Game::coop_strip_over`,
+//! for [`STRIP_OVER_FOR`]).
 //!
 //! **At the door, the host's verdict.** A guest that comes into a place with a weapon check
 //! without the host is disarmed at the door, as the guard would have it; one that comes in
@@ -65,6 +77,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// How long after the host's check a player coming in still answers with the party
 /// (seconds): the greeting's length [design: the greeter's lines play about this long].
 pub(super) const PARTY_WINDOW: f32 = 20.0;
+
+/// How long the host's state must say its strip is over before a guest that still holds gets
+/// its own back (seconds) [design: a page of the story and the strip's own word can cross].
+const STRIP_OVER_FOR: f32 = 5.0;
 
 /// One check the host's player went through: what was taken, when, and who answered with it.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,7 +115,7 @@ impl Parties {
     /// The host's player was checked at `place` (`now`): a party of the guests in `place`.
     /// The effect to send each member.
     pub fn check(&mut self, now: f32, place: Place, container: u32, code: i32, except: u32, guests: &[(u8, Place)]) -> Vec<(u8, Effect)> {
-        if !fnv_game::coop::is_typed_weapon_check(code) {
+        if !fnv_game::coop::is_typed_weapon_check(code) && !fnv_game::coop::is_whole_gear_strip(code) {
             return Vec::new();
         }
         let members: BTreeSet<u8> = guests.iter().filter(|(_, p)| *p == place).map(|(id, _)| *id).collect();
@@ -141,18 +157,30 @@ impl Parties {
         }
     }
 
+    /// The host's player is stripped at `container` already (a save loaded after the strip, or a
+    /// guest that joined since): `id` is told of the give-back too. No window: it hands nothing
+    /// over now.
+    pub fn told_of_return(&mut self, container: u32, id: u8) {
+        match self.0.iter_mut().find(|p| p.container == container && p.at == f32::NEG_INFINITY) {
+            Some(p) => {
+                p.members.insert(id);
+            }
+            None => self.0.push(Party { container, code: -1, except: 0, at: f32::NEG_INFINITY, place: Place::Interior(0), members: BTreeSet::from([id]) }),
+        }
+    }
+
     /// The container gave the host's player's things back: the party is over and each member is
     /// told (its own game returns its own at its door out, [`host_back_returns`]).
     pub fn give_back(&mut self, container: u32) -> Vec<(u8, Effect)> {
-        let mut out = Vec::new();
+        let mut members = BTreeSet::new();
         self.0.retain(|p| {
             if p.container != container {
                 return true;
             }
-            out.extend(p.members.iter().map(|&id| (id, Effect::Checkpoint { container, code: -1, except: 0, back: true })));
+            members.extend(p.members.iter().copied());
             false
         });
-        out
+        members.into_iter().map(|id| (id, Effect::Checkpoint { container, code: -1, except: 0, back: true })).collect()
     }
 }
 
@@ -238,13 +266,13 @@ pub(super) fn host_back_returns(held: Option<Held>, indoors: bool) -> bool {
 /// What comes back to this player this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Back {
-    /// Not a guest any more (it left co-op, or the link is gone): everything, nothing stays held.
+    /// Weapon checks ended. Return every weapon hold, even indoors.
     All,
     /// A guest: the containers whose door out this is.
     Doors(Vec<u32>),
 }
 
-/// What a frame returns of the held containers: everything once this player is no guest (`guest`);
+/// What a frame returns of the held containers: all weapon holds when checks end;
 /// for a guest, those in line with what its game holds (`checked`, [`adopt`]) whose door out
 /// this is ([`settle`]; `indoors`: its game is in an interior).
 pub(super) fn back_due(held: &mut BTreeMap<u32, Held>, guest: bool, checked: &[u32], indoors: bool) -> Back {
@@ -416,12 +444,9 @@ pub(super) fn skip_host_part(held: bool, from_host: bool) -> bool {
     held && !from_host
 }
 
-/// Whether a frame of [`guest_checkout`] has nothing to look at: no weapon hold in the game,
-/// nothing kept of the holds (`held_typed`), and, for a game that is no guest, no verdict of
-/// the host's kept (`host_held`, which such a game drops). A player that is no guest (a host,
-/// or a solo game) with nothing held does nothing and says nothing, frame after frame.
-pub(super) fn nothing_held(guest: bool, weapon_holds: usize, held_typed: usize, host_held: usize) -> bool {
-    weapon_holds == 0 && held_typed == 0 && (guest || host_held == 0)
+/// Without weapon holds or door tracking, only a stale host verdict needs clearing.
+pub(super) fn nothing_held(keep: bool, weapon_holds: usize, held_typed: usize, host_held: usize) -> bool {
+    weapon_holds == 0 && held_typed == 0 && (keep || host_held == 0)
 }
 
 /// Wait for a reconnect to answer before deciding whether the old holds still apply.
@@ -429,15 +454,147 @@ fn keep_checks(guest: bool, agreed: Option<bool>) -> bool {
     guest && agreed != Some(false)
 }
 
+/// What a game that is not a guest this frame gets back of what the checkpoints hold of its.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotGuestBack {
+    /// Nothing: this run handed its lobby to the run a load starts, or a join is on its way.
+    Nothing,
+    /// A run that was never in a host's game, as a solo load of a guest's save: the weapon
+    /// holds (a casino's) come back. Dead Money's strip stays, collar and all, for the way out
+    /// only with shared progression at that quest state
+    /// (`fnv_game::Game::coop_strip_kept_on_solo_load`); otherwise everything comes back, so
+    /// nobody is soft-locked [design, owner 2026-12-09: strip kept on a solo load only with shared progression at that quest state, so nobody is soft-locked].
+    Weapons,
+    /// A real leave applies the claim rule before autosave.
+    All,
+}
+
+/// [`NotGuestBack`] of a game that is not a guest this frame: `handed_off`, this run handed
+/// its lobby to the run a load starts; `join_pending`, a join (a load's carried one among
+/// them) has not been answered yet; `was_in_hosts_game`, the host welcomed this run (its own
+/// game is kept apart, `nvf_play::save::SoloBase`), so it is a guest that left.
+pub(super) fn not_guest_back(handed_off: bool, join_pending: bool, was_in_hosts_game: bool) -> NotGuestBack {
+    if handed_off || join_pending {
+        NotGuestBack::Nothing
+    } else if was_in_hosts_game {
+        NotGuestBack::All
+    } else {
+        NotGuestBack::Weapons
+    }
+}
+
+/// A real leave from a host's game: every checkpoint gives this player its own back (the
+/// add-on's gear the host's story handed it goes first), before anything saves the character
+/// ([`super::leave::guest_leaves`]) or the game plays on without the host. Dead Money's strip
+/// and the add-on's gear stay when shared progression carries that quest state into the
+/// player's own world (`fnv_game::Game::coop_strip_kept_on_leave`): its own story gives them
+/// back at the way out. `first`: the leave itself, which says so once; the frames after it
+/// ask again and say only what they give back.
+pub(super) fn check_out_on_leave(coop: &mut Coop, rt: &mut nvf_play::script::Runtime, sim: &mut nvf_play::sim::SimState, first: bool) {
+    coop.repl.held_typed.clear();
+    coop.repl.host_held.clear();
+    if rt.game.coop_checked.is_empty() && rt.game.coop_checkpoint_gear.is_empty() {
+        return;
+    }
+    let (n, kept) = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out_on_leave());
+    if !kept {
+        info!("co-op: this player leaves the host's game: every checkpoint gives its own back: {n} item(s)");
+    } else if first || n > 0 {
+        info!("co-op: this player leaves the host's game with Dead Money's quest state shared: the strip and the add-on's gear stay for its own way out; the weapon checks give their own back: {n} item(s)");
+    }
+}
+
+/// The container to give back now: `over` (`fnv_game::Game::coop_strip_over`) has said so for
+/// [`STRIP_OVER_FOR`] without a break, `since` when.
+fn strip_over_for(since: &mut Option<f32>, over: Option<FormId>, now: f32) -> Option<FormId> {
+    let Some(container) = over else {
+        *since = None;
+        return None;
+    };
+    let at = *since.get_or_insert(now);
+    (now - at >= STRIP_OVER_FOR).then_some(container)
+}
+
+/// Whether a game that is no guest's leaves Dead Money's strip alone: `held`, the strip holds
+/// this player's items; `rule`, what a load says of it
+/// (`fnv_game::Game::coop_strip_kept_on_solo_load`). A strip once left alone (`kept`) stays so
+/// until the bunker's own way out has given the items back: the finale's stage is done some way
+/// before that door, and only a load made in between asks the rule again.
+fn strip_stays(kept: &mut bool, held: bool, rule: bool) -> bool {
+    *kept = held && (*kept || rule);
+    *kept
+}
+
 /// A guest: the weapons its game handed over at a casino's container come back at the door
 /// out, when its game is outdoors again after being in (a member who leaves before the host
-/// does). All come back when the player leaves or joins a host without checks.
-pub(super) fn guest_checkout(mut coop: ResMut<Coop>, loc: Option<Res<Location>>, mut script: Option<ResMut<ScriptState>>, sim: Option<ResMut<nvf_play::sim::SimState>>) {
+/// does); all of them when this player left a host's game ([`not_guest_back`]).
+/// A game that is no guest waits while a load is being put back
+/// ([`nvf_play::save::PendingEngine`]): the strip rule reads the claimed stages that load
+/// replays.
+pub(super) fn guest_checkout(
+    mut coop: ResMut<Coop>,
+    loc: Option<Res<Location>>,
+    mut script: Option<ResMut<ScriptState>>,
+    sim: Option<ResMut<nvf_play::sim::SimState>>,
+    (solo, loading): (Option<Res<nvf_play::save::SoloBase>>, Option<Res<nvf_play::save::PendingEngine>>),
+    time: Res<Time>,
+    (mut over_since, mut strip_kept): (Local<Option<f32>>, Local<bool>),
+) {
     let (Some(loc), Some(rt), Some(mut sim)) = (loc, script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim) else { return };
-    let is_guest = coop.is_guest();
+    if !coop.is_guest() {
+        rt.game.coop_skip_weapon_checks = false;
+        // A load still being put back: its claimed stages are not replayed into this world
+        // yet (`nvf_play::save::replay_claims`, run as the engine part lands), so a guest's
+        // save from inside Dead Money's strip would read as one with no shared progression
+        // and give the strip back. Asked again once the load has landed.
+        if loading.is_some() {
+            *strip_kept = false;
+            return;
+        }
+        let join_pending = matches!(coop.joining, nvf_play::lobby::Joining::Finding | nvf_play::lobby::Joining::Found);
+        let was_in_hosts_game = solo.as_deref().is_some_and(|s| s.0.is_some());
+        match not_guest_back(coop.handed_off, join_pending, was_in_hosts_game) {
+            NotGuestBack::Nothing => {}
+            NotGuestBack::All => check_out_on_leave(&mut coop, rt, &mut sim, false),
+            NotGuestBack::Weapons => {
+                coop.repl.held_typed.clear();
+                coop.repl.host_held.clear();
+                if rt.game.coop_checked.is_empty() {
+                    return;
+                }
+                let held = rt.game.coop_dead_money_hold().is_some();
+                let keep_strip = strip_stays(&mut strip_kept, held, rt.game.coop_strip_kept_on_solo_load());
+                if keep_strip && rt.game.coop_checked.len() == 1 {
+                    return;
+                }
+                let n = nvf_play::script::with_world(rt, &mut sim, |rt| {
+                    if keep_strip {
+                        rt.game.coop_check_out_except_dead_money()
+                    } else {
+                        rt.game.coop_check_out_all()
+                    }
+                });
+                if n > 0 {
+                    info!("co-op: solo load: checkpoints give this player back {n} item(s)");
+                }
+            }
+        }
+        return;
+    }
+    *strip_kept = false;
+    // Dead Money's strip the host's way out can no longer return (module notes). Only in the
+    // host's world, the load over and the host heard.
+    let in_hosts_game = solo.as_deref().is_some_and(|s| s.0.is_some()) && loading.is_none() && !coop.host_lost;
+    let host_at = coop.host_place.filter(|_| in_hosts_game).map(|(Place::Interior(at) | Place::Exterior(at), _)| FormId(at));
+    let run = &coop.story.host_run;
+    let over = host_at.and_then(|at| rt.game.coop_strip_over(at, run.all_heard(), |quest| run.heard(quest)));
+    if let Some(container) = strip_over_for(&mut over_since, over, time.elapsed_secs()) {
+        let n = nvf_play::script::with_world(rt, &mut sim, |rt| rt.game.coop_check_out_at_way_out(container));
+        info!("co-op: the host has no strip in force: the checkpoint {container} gives this player's own back: {n} item(s)");
+    }
     let agreed = coop.link.as_ref().and_then(|link| link.guest_weapon_checks());
-    let keep = keep_checks(is_guest, agreed);
-    rt.game.coop_skip_weapon_checks = is_guest && agreed != Some(true);
+    rt.game.coop_skip_weapon_checks = agreed != Some(true);
+    let keep = keep_checks(true, agreed);
     // Only weapon holds: Dead Money's strip containers give their own back (their story's).
     let checked: Vec<u32> = rt.game.coop_weapon_holds().into_iter().map(|c| c.0).collect();
     if nothing_held(keep, checked.len(), coop.repl.held_typed.len(), coop.repl.host_held.len()) {
@@ -446,9 +603,10 @@ pub(super) fn guest_checkout(mut coop: ResMut<Coop>, loc: Option<Res<Location>>,
     match back_due(&mut coop.repl.held_typed, keep, &checked, loc.interior.is_some()) {
         Back::All => {
             coop.repl.host_held.clear();
-            if !checked.is_empty() {
-                let n = nvf_play::script::with_world(rt, &mut sim, |rt| rt.game.coop_check_out_all());
-                info!("co-op: weapon checks ended: every weapon checkpoint gives its own back: {n} item(s)");
+            // A downgrade is still a live guest session. Leave story strips and gear alone.
+            for container in checked {
+                let n = nvf_play::script::with_world(rt, &mut sim, |rt| rt.game.coop_check_out(FormId(container)));
+                info!("co-op: weapon checks ended: {} gives its own back: {n} item(s)", FormId(container));
             }
         }
         // Outdoors again after being in with a hand-over: the door out.
@@ -530,6 +688,30 @@ mod tests {
     const BOX: u32 = 0x30;
 
     #[test]
+    fn a_kept_strip_waits_for_the_way_out_past_the_finale() {
+        let mut kept = false;
+        assert!(strip_stays(&mut kept, true, true));
+        // The finale's stage is done, the bunker's door still ahead.
+        assert!(strip_stays(&mut kept, true, false));
+        // The door gave the items back.
+        assert!(!strip_stays(&mut kept, false, false));
+        // A load made past the finale: never kept, so given back.
+        assert!(!strip_stays(&mut kept, true, false));
+    }
+
+    #[test]
+    fn a_strip_is_given_back_once_it_was_over_for_a_while_without_a_break() {
+        let (mut since, over) = (None, Some(FormId(BOX)));
+        assert_eq!(strip_over_for(&mut since, over, 10.0), None);
+        assert_eq!(strip_over_for(&mut since, over, 14.0), None);
+        // The host lost, loading or stripped again: from the start.
+        assert_eq!(strip_over_for(&mut since, None, 14.5), None);
+        assert_eq!(strip_over_for(&mut since, over, 16.0), None);
+        assert_eq!(strip_over_for(&mut since, over, 20.0), None);
+        assert_eq!(strip_over_for(&mut since, over, 21.0), over);
+    }
+
+    #[test]
     fn a_guest_joining_or_behind_a_loading_screen_is_checked_once_it_stands_there() {
         use nvf_coop::net::PlayerState;
         for bit in [more_flag::JOINING, more_flag::LOADING] {
@@ -596,6 +778,27 @@ mod tests {
 
     fn ids(v: &[(u8, Effect)]) -> Vec<u8> {
         v.iter().map(|(i, _)| *i).collect()
+    }
+
+    #[test]
+    fn a_load_whose_carried_join_is_not_answered_yet_gives_nothing_back() {
+        // The run a guest's load starts: its join is on its way, the host has not welcomed it.
+        assert_eq!(not_guest_back(false, true, false), NotGuestBack::Nothing);
+        // The run that handed its lobby to that one.
+        assert_eq!(not_guest_back(true, false, true), NotGuestBack::Nothing);
+    }
+
+    #[test]
+    fn a_solo_load_of_a_save_made_inside_the_sierra_madre_keeps_the_strip_and_the_collar() {
+        // No lobby, no join: a casino's weapons come back; Dead Money's strip and the add-on's
+        // gear stay for the way out only with shared progression at that quest state
+        // (`Game::coop_strip_kept_on_solo_load`, tested in fnv-game), else all comes back.
+        assert_eq!(not_guest_back(false, false, false), NotGuestBack::Weapons);
+    }
+
+    #[test]
+    fn only_a_real_leave_from_a_hosts_game_gives_everything_back() {
+        assert_eq!(not_guest_back(false, false, true), NotGuestBack::All);
     }
 
     #[test]
@@ -745,10 +948,35 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_gear_strip_makes_no_party() {
+    fn the_whole_gear_strip_takes_the_guests_there_once_each_and_returns_them_once() {
         let mut p = Parties::default();
-        assert!(p.check(100.0, CASINO, BOX, -1, 0, &[(1, CASINO)]).is_empty());
-        assert!(p.0.is_empty());
+        let sent = p.check(100.0, CASINO, BOX, -1, 0, &[(1, CASINO), (2, STREET)]);
+        assert_eq!(ids(&sent), vec![1], "2 is not there");
+        assert!(matches!(sent[0].1, Effect::Checkpoint { container: BOX, code: -1, back: false, .. }));
+        // One still behind its loading screen at the strip is taken when it stands there.
+        assert_eq!(ids(&p.late(105.0, &[(1, CASINO), (3, CASINO)])), vec![3]);
+        assert!(p.late(106.0, &[(1, CASINO), (3, CASINO)]).is_empty());
+        // The strip told twice still makes one return each.
+        p.check(107.0, CASINO, BOX, -1, 0, &[(1, CASINO)]);
+        assert_eq!(ids(&p.give_back(BOX)), vec![1, 3]);
+        assert!(p.give_back(BOX).is_empty());
+        assert!(p.late(108.0, &[(4, CASINO)]).is_empty(), "over: a late guest is not stripped after the return");
+    }
+
+    #[test]
+    fn a_host_that_loaded_since_the_strip_still_returns_each_guests_gear_once() {
+        // A new run knows no party; one guest was named by both the strip and the way out.
+        let mut p = Parties::default();
+        p.check(0.0, CASINO, BOX, -1, 0, &[(1, CASINO)]);
+        p.told_of_return(BOX, 1);
+        p.told_of_return(BOX, 2);
+        assert!(p.late(1.0, &[(3, Place::Interior(0))]).is_empty(), "nobody hands over for a return");
+        assert_eq!(ids(&p.give_back(BOX)), vec![1, 2]);
+        assert!(p.give_back(BOX).is_empty());
+        // The guest's game gives a strip back wherever it stands: it has no door out.
+        assert!(host_back_returns(None, true) && host_back_returns(None, false));
+        // And a strip told again finds the gear held: nothing more is taken.
+        assert!(skip_host_part(true, false));
     }
 
     #[test]

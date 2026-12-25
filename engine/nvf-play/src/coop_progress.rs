@@ -721,15 +721,19 @@ fn take_inbox(
                     continue;
                 };
                 let name = item_label(&rt.game.data.full_names, FormId(item), || rt.game.data.name(FormId(item)));
-                if !rt.game.coop_takes_quest((quest != 0).then_some(FormId(quest))) {
-                    info!("co-op: the host's hand-out {name} ({count}): not taken, this player does not sync {}", rt.game.data.name(FormId(quest)));
-                    continue;
+                let gift = fnv_game::coop_rewards::Gift { batch, item: FormId(item), count: count as i32, quest: (quest != 0).then_some(FormId(quest)), stage: (stage != u32::MAX).then_some(stage as i32) };
+                // Not shared: only the gear of an add-on checkpoint that holds this player's items.
+                if !rt.game.coop_takes_quest(gift.quest) {
+                    if !rt.game.coop_checkpoint_lends(&gift) {
+                        info!("co-op: the host's hand-out {name} ({count}): not taken, this player does not sync {}", rt.game.data.name(FormId(quest)));
+                        continue;
+                    }
+                    info!("co-op: the host's hand-out {name} ({count}): lent while the add-on's checkpoint holds this player's items, this player does not sync {}", rt.game.data.name(FormId(quest)));
                 }
                 // Caravan cards (Ringo's deck: 54 of them) join the player's cards; one
                 // corner line for the first, not one per card.
                 let card = rt.game.data.caravan_cards.contains_key(&FormId(item));
                 let first_card = card && rt.game.player.caravan.cards.is_empty();
-                let gift = fnv_game::coop_rewards::Gift { batch, item: FormId(item), count: count as i32, quest: (quest != 0).then_some(FormId(quest)), stage: (stage != u32::MAX).then_some(stage as i32) };
                 let done_here = rt.game.coop_gift_done_here(&gift);
                 // Into the played world, as the reward above; an online guest keeps its
                 // own.

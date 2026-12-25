@@ -48,6 +48,12 @@
 //! - anything else, quest items included, only if it has none of it yet (no second rifle,
 //!   no second key).
 //!
+//! A guest that does not share the quest takes none of this, but for an add-on
+//! checkpoint's gear while that holds its own items ([`Game::coop_checkpoint_lends`]).
+//!
+//! A weapon or armour piece taken this way that the host's script also equipped on its
+//! player is equipped here too, locked on if it is there ([`Game::coop_wear_hand_outs`]).
+//!
 //! A quest's own script (its GameMode and other blocks) and an object's script that
 //! names a quest hand out too (a fresh guest gets every
 //! quest item, also those a quest's script gives) [design]: [`RewardLedger::open_script`]
@@ -686,14 +692,22 @@ impl Game<'_> {
     /// cards already ([`gift_given`]). What its own game did already, and an add-on
     /// checkpoint's gear outside it, still stay out (nothing is given twice).
     pub fn take_coop_gift_as(&mut self, gift: &Gift, last: &mut Option<(u32, bool)>, every: bool) -> Result<i32, String> {
+        let lent = !self.coop_takes_quest(gift.quest) && self.coop_checkpoint_lends(gift);
+        self.take_coop_gift_or_loan(gift, last, every, lent)
+    }
+
+    /// [`Game::take_coop_gift_as`], with `lent` for gear only lent, for as long as the
+    /// checkpoint holds this player's items: what its own game did and what is unique do not
+    /// matter ([`Game::coop_checkpoint_lends`]).
+    pub(crate) fn take_coop_gift_or_loan(&mut self, gift: &Gift, last: &mut Option<(u32, bool)>, every: bool, lent: bool) -> Result<i32, String> {
         use fnv_sim::forms::ItemKind;
         let Gift { batch, item, count, .. } = *gift;
-        if self.coop_gift_done_here(gift) {
+        if !lent && self.coop_gift_done_here(gift) {
             return Ok(0);
         }
         // A unique reward only for a character that claimed a stage of its quest
         // (coop-shared-progress.md §4.1, `crate::coop_uniques`).
-        if !self.coop_unique_allowed(item) {
+        if !lent && !self.coop_unique_allowed(item) {
             tracing::info!("co-op: the host's hand-out {}: a unique reward of a quest this character claimed no stage of, so not here", self.data.name(item));
             return Ok(0);
         }
@@ -707,6 +721,12 @@ impl Game<'_> {
                 return Ok(0);
             }
         };
+        // A stage hands that gear out once, also when a host that loaded a save plays the
+        // stage again: a stack of cells must not double.
+        let handed = held_in.and(gift.quest).zip(gift.stage).map(|(q, stage)| (item, q, stage));
+        if handed.is_some_and(|h| self.coop_checkpoint_handed.contains(&h)) {
+            return Ok(0);
+        }
         let inv = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
         let has = inv.map_or(0, |i| i.count(item));
         let kind = self.world.forms.item(item).map(|i| i.kind);
@@ -737,6 +757,11 @@ impl Game<'_> {
         }
         if !give {
             return Ok(0);
+        }
+        // Given live: this stage's replay in the character's own world owes nothing
+        // (`crate::coop_joint::ClaimLedger::given`). Lent gear goes back, so it does not count.
+        if let (Some(q), Some(stage), false) = (gift.quest, gift.stage, lent) {
+            self.player.claims.given.entry(q).or_default().insert(stage);
         }
         // A card joins the collection as its script's AddCardToPlayer does on the host;
         // it is not left in the inventory.
@@ -770,7 +795,17 @@ impl Game<'_> {
             self.emit(crate::trace::EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, silent: false });
         }
         if let Some(c) = held_in {
+            // All its gear came in this run: the words below cover it.
+            self.coop_gear_checked |= self.coop_checkpoint_gear.is_empty();
             self.coop_checkpoint_gear.entry(c).or_default().push((item, n));
+            self.coop_checkpoint_handed.extend(handed);
+            if lent {
+                self.coop_checkpoint_lent.insert(item);
+            }
+        }
+        // The host's script may have put it on too: the host's word says so.
+        if matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)) {
+            self.coop_hand_outs_new.insert(item, self.time);
         }
         Ok(n)
     }

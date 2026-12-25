@@ -1131,6 +1131,14 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             info!("replication: the lobby settings go to the guests: {} row(s)", coop.lobby_rows.len());
             effects.push(Effect::Lobby { rows: coop.lobby_rows.clone() });
         }
+        // Dead Money's way out gives every guest its own back, not only the strip's party: a
+        // host that loaded a save since knows no party. One that holds nothing gets nothing.
+        let returned: Vec<FormId> = g.coop_checkpoints.iter().filter(|c| c.3).map(|c| c.0).collect();
+        for container in returned.into_iter().filter(|&c| g.coop_dead_money_strip() == Some(c)) {
+            for &id in coop.peers.keys().filter(|&&id| link.supports_peer(id, nvf_coop::net::WEAPON_CHECK_FEATURE)) {
+                r.parties.told_of_return(container.0, id);
+            }
+        }
         // The host's player at a checkpoint (a casino's weapon check): the guests with it hand
         // over their own, a guest coming in while the greeting plays too, and each gets its
         // own back when the container gives the host's back (`super::checkpoint`).
@@ -1189,7 +1197,12 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         for (id, e) in checkpoint {
-            info!("replication: the host's weapon check reaches player {}: {}", id + 1, if matches!(e, Effect::Checkpoint { back: true, .. }) { "its own come back" } else { "it hands over its own" });
+            let what = match e {
+                Effect::Checkpoint { code: -1, back: false, .. } => "strip",
+                Effect::Checkpoint { back: true, .. } => "checkpoint",
+                _ => "weapon check",
+            };
+            info!("replication: the host's {what} reaches player {}: {}", id + 1, if matches!(e, Effect::Checkpoint { back: true, .. }) { "its own come back" } else { "it hands over its own" });
             r.pending_checks.push(id, e);
         }
         let mut sent = 0;
@@ -1935,7 +1948,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 r.host_held.remove(&container);
                                 if super::checkpoint::host_back_returns(r.held_typed.get(&container).copied(), indoors) {
                                     r.held_typed.remove(&container);
-                                    let n = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out(c));
+                                    let n = nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_out_at_way_out(c));
                                     info!("co-op: the checkpoint {c} gives this player's own back: {n} item(s)");
                                 } else {
                                     info!("co-op: the checkpoint {c} gave the host's back: this player is still inside, its own come back at its own door out");
@@ -1956,7 +1969,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 }
                                 let n = if had { 0 } else { nvf_play::script::with_world(rt, sim, |rt| rt.game.coop_check_in(c, code, (except != 0).then_some(FormId(except)))) };
                                 info!("co-op: the checkpoint {c} takes this player's own (type {code}): {n} item(s)");
-                                super::checkpoint::hand_over_notice(corner.as_deref_mut(), n);
+                                if fnv_game::coop::is_typed_weapon_check(code) {
+                                    super::checkpoint::hand_over_notice(corner.as_deref_mut(), n);
+                                }
                             }
                         }
                     }

@@ -4503,14 +4503,15 @@ mod tests {
     #[test]
     fn every_more_flag_is_a_bit_of_its_own() {
         // Two states on one bit are read as each other (a held block as a loading screen).
-        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING, more_flag::JOINING];
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::LOADING, more_flag::BLOCKING, more_flag::JOINING];
         let mut seen = 0u8;
         for b in bits {
             assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
             assert_eq!(seen & b, 0, "{b:#04x} is taken twice");
             seen |= b;
         }
-        assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
+        assert_eq!(more_flag::LOADING, 0x20, "LOADING stays on 0x20");
+        assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40");
         assert_eq!(more_flag::JOINING, 0x80, "JOINING takes 0x80, the casino weapon check's");
     }
 
