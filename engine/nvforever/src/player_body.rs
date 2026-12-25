@@ -4872,6 +4872,13 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         let l = &mut a.layers[i];
         (l.rate, l.time) = (0.0, *t);
     }
+    // An idle that starts in full (the player's get-up) has its bones to itself from its first
+    // picture: the jump loop, of the same priority, left over from before a fall out of the
+    // saddle and fading out, put the pelvis half way up, and the get-up was laid over the
+    // ragdoll from there, 32 units off.
+    if rig.view == View::Third && covered && special.cur.as_ref().is_some_and(|c| c.play.keys.blend_in <= 0.0) {
+        a.cut_unasked(TAG_SPECIAL);
+    }
     a.end();
     // Movement clips play at the speed the character actually moves [hypothesis: the
     // game matches the clip's root motion to the ground speed].
