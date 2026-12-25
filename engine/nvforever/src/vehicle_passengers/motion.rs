@@ -208,6 +208,8 @@ const EXIT_NEAR: f32 = 0.8 * UNITS_PER_M;
 /// Another player's body may show in its new place a little after it left the seat: until then
 /// (seconds) the exit may still change. All of a seat's ways out begin alike for that long.
 const EXIT_LATE: f32 = 0.2;
+/// Farther from the vehicle than this nobody is getting off it any more [design].
+const OUT_OF_REACH: f32 = 15.0 * UNITS_PER_M;
 
 impl Travel {
     /// The way out a mod gave the exit taken.
@@ -643,7 +645,9 @@ pub(crate) fn draw(
                         || v.origin.distance(active.vehicle.origin) > r.drift
                         || (v.frame * Vec3::Y - active.vehicle.frame * Vec3::Y).length() * r.end > r.drift;
                     // Once out, a vehicle driving away takes its own door with it to the frame.
-                    if v.root != active.vehicle.root || (!arrived && v.origin.distance(active.vehicle.origin) > r.end) {
+                    // Nor is there a way off the seat to somewhere they travelled.
+                    let gone = !active.entering && pose.hip.distance(v.origin) > OUT_OF_REACH;
+                    if v.root != active.vehicle.root || (!arrived && (gone || v.origin.distance(active.vehicle.origin) > r.end)) {
                         history.riders.insert(peer, Rider { pose, seat, hp, impact, travel: None, moves });
                         continue;
                     }
