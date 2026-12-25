@@ -10506,6 +10506,9 @@ impl<'a> Game<'a> {
             return false;
         }
         self.action_refs.insert(target, actor);
+        if actor == FormId::PLAYER_REF {
+            self.party_host_used(target);
+        }
         true
     }
 

@@ -21,10 +21,18 @@
 //!   as any box of a guest's does ([`Shown`]).
 //! - **While that guest's box or talk is up, the object's GameMode waits**
 //!   (`Game::party_use_holds`), as it does under a box or a talk in a game of one player:
-//!   the host's own frames do not run on what the guest's use set. When nobody will answer
-//!   any more (the guest left, went out of reach, Party mode went off) it is given up with one
-//!   such run, whose talk or box is dropped (`Game::party_use_dropped`), so nothing of it
-//!   opens for the host later.
+//!   the host's own frames do not run on what the guest's use set. Once the host uses the same
+//!   object meanwhile it is the host's frames' again (`Game::party_host_used`), or the host's
+//!   use would do nothing.
+//! - **When nobody will answer any more it is given up** ([`Game::party_use_tick`]): the guest
+//!   left, started again, is down or out of reach, or Party mode or the session is over. The
+//!   block runs once more for that guest and its talk or box is dropped
+//!   (`Game::party_use_dropped`), so nothing of it opens for the host later; under a loading
+//!   screen, where no script runs, that waits for its end ([`MenuState::owed`]). A guest that
+//!   is still there is told that its box is gone.
+//! - **Only talking activators** (`Game::party_use_object`): the object must have a talk to
+//!   open. Every other object whose box a guest's use shows, a door or a terminal say, stays
+//!   as `crate::coop_party_menu` has it.
 //! - **Only for a guest whose game takes it unasked** ([`PartyState::shows_to`], the optional
 //!   wire feature 9950). For any other guest the host does what it did before.
 //!
@@ -36,6 +44,7 @@
 //!
 //! [`PartyState::acting`]: crate::coop_party::PartyState::acting
 //! [`PartyState::shows_to`]: crate::coop_party::PartyState::shows_to
+//! [`MenuState::owed`]: crate::coop_party_menu::MenuState::owed
 
 use crate::coop_party::{talk_free, within, Reply, PICK_REACH};
 use crate::coop_party_menu::{MenuReply, MenuThen, HOST_BOX};
@@ -50,7 +59,8 @@ use std::collections::BTreeMap;
 pub enum Shown {
     /// A conversation with `actor` (`through` a talking activator), as `reply` has it.
     Talk { actor: FormId, through: Option<FormId>, reply: Reply },
-    /// A box to answer once the guest is free, or item changes alone.
+    /// A box to answer once the guest is free; [`MenuThen::Done`]: no box of the host's is the
+    /// guest's to answer any more, with what changed in its items.
     Box(MenuReply),
 }
 
@@ -83,10 +93,24 @@ fn after(items: &BTreeMap<FormId, i32>, changed: &[(FormId, i32)]) -> BTreeMap<F
 impl Game<'_> {
     // ---- the host ------------------------------------------------------------------
 
+    /// This module is for `reference` (module notes): a talking activator whose script shows a
+    /// box and reads its button. Six scripts of the game and its add-ons are on such an object,
+    /// one object each: the Sink's five appliances that talk and trade (OldWorldBlues.esm SCPT
+    /// `0x0100D36B`, `0x0100F05A`, `0x0100F05D`, `0x0100F072`, `0x0100F077`) and
+    /// FalloutNV.esm's SCPT `0x001554E1` [observed: the records of the six master files].
+    fn party_use_object(&self, reference: FormId) -> bool {
+        self.is_talking_activator(reference) && self.party_menu_object(reference)
+    }
+
+    /// What `reference`'s script opens later for guest `guest` opens on that guest's screen.
+    pub(crate) fn party_shows(&self, guest: u8, reference: FormId) -> bool {
+        self.party.shows_to.contains(&guest) && self.party_use_object(reference)
+    }
+
     /// One GameMode run of `reference`'s script inside a guest's run (module notes); none
     /// while a box waits for the player or a conversation is open, as in the game's own frame.
     pub(crate) fn party_use_frame(&mut self, reference: FormId) {
-        if self.dialogue.is_some() || self.message_box.as_ref().is_some_and(MessageBox::waiting) {
+        if !self.is_talking_activator(reference) || self.dialogue.is_some() || self.message_box.as_ref().is_some_and(MessageBox::waiting) {
             return;
         }
         self.ref_blocks(reference, event::GAME_MODE, None, None);
@@ -114,10 +138,9 @@ impl Game<'_> {
     /// Open `started` for guest `guest` (at `at`; `items` before its run, `changed` by it).
     /// Refused as a talk it asks for would be; the guest is told why.
     pub(crate) fn party_show_talk(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, changed: &[(FormId, i32)], started: Started) {
-        if self.party.talks.contains_key(&guest) {
-            tracing::info!("party mode: guest {guest} is in a talk: the one its use began is dropped");
-            return;
-        }
+        // A guest that uses an object or answers its box is in no talk: one still recorded is
+        // let go ([`Game::party_activate`] does so before its run).
+        self.party_talk_dropped(guest);
         // A box the talk leads to is told after the talk.
         let place = self.party.shows.len();
         let (actor, through, reply) = match started {
@@ -144,13 +167,17 @@ impl Game<'_> {
     /// script to do is done for the guest (module notes). `items` before its last request,
     /// `changed` by that.
     pub(crate) fn party_after_talk(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, changed: &[(FormId, i32)], through: Option<FormId>) {
-        let Some(reference) = through.filter(|&r| self.party.shows_to.contains(&guest) && self.party_menu_object(r)) else { return };
-        // A guest that walked off is shown no box it could not answer.
-        if !self.party.on || self.loading || self.party_out_of_reach(guest, reference) {
-            self.party_use_dropped(guest, through);
+        let Some(reference) = through.filter(|&r| self.party_shows(guest, r)) else { return };
+        let boxed = self.party.menu.boxes.get(&guest).map(|b| b.reference);
+        // The box it answers is this object's: its pick runs what the talk set, and the object
+        // waits until then.
+        if boxed == Some(reference) {
             return;
         }
-        if self.party.menu.boxes.contains_key(&guest) {
+        // A guest that walked off is shown no box it could not answer, and one that has
+        // another object's box to answer no second one.
+        if !self.party.on || self.loading || boxed.is_some() || self.party_out_of_reach(guest, reference) {
+            self.party_use_dropped(guest, through);
             return;
         }
         let (again, left, items) = self.party_box_swap(guest, &after(items, changed), None, |g| {
@@ -181,12 +208,36 @@ impl Game<'_> {
     }
 
     /// `reference`'s GameMode waits: a guest answers its box or talks through it now (module
-    /// notes). Not when the host has a box of the same object up itself.
+    /// notes), or what one left is given up when the loading is over. Not with Party mode off,
+    /// nor when the host has a box of the same object up itself or has used it since.
     pub(crate) fn party_use_holds(&self, reference: FormId) -> bool {
+        if self.party.menu.owed.iter().any(|&(_, r)| r == reference) {
+            return true;
+        }
+        self.party.on
+            && self.party_use_up(reference)
+            && !self.party.menu.host_uses.contains(&reference)
+            && self.message_box.as_ref().and_then(|b| b.owner.as_deref()) != Some(InstKey::Ref { reference }.label().as_str())
+    }
+
+    /// A guest has `reference`'s box up, or talks through it.
+    fn party_use_up(&self, reference: FormId) -> bool {
         let party = &self.party;
         let boxed = party.menu.boxes.iter().any(|(g, b)| b.reference == reference && party.shows_to.contains(g));
         let talked = party.talks.iter().any(|(g, t)| t.conv.through == Some(reference) && party.shows_to.contains(g));
-        (boxed || (talked && self.party_menu_object(reference))) && self.message_box.as_ref().and_then(|b| b.owner.as_deref()) != Some(InstKey::Ref { reference }.label().as_str())
+        (boxed || talked) && self.party_use_object(reference)
+    }
+
+    /// The player activated `reference`. When that is the host's own player while a guest has
+    /// the object's box or talk up, the object's GameMode is the host's frames' again until the
+    /// guest is done, so the host's use does what it does without a guest [design]. That is safe
+    /// for the items: whoever answers the box, the block that trades runs with that player's
+    /// items ([`Game::party_button`] for the guest). The script's variables are one set, though:
+    /// with a box up on both screens the first answer counts and the other does nothing.
+    pub(crate) fn party_host_used(&mut self, reference: FormId) {
+        if self.party.on && self.party.acting.is_none() && self.party_use_up(reference) && self.party.menu.host_uses.insert(reference) {
+            tracing::info!("party mode: the host uses {} while a guest does: its script runs in the host's frames again", self.data.name(reference));
+        }
     }
 
     /// Guest `guest` is known to stand too far from `reference` to answer it.
@@ -197,7 +248,23 @@ impl Game<'_> {
     /// Guest `guest`'s use of `reference` is given up: what it had left to do is done once,
     /// for nobody (module notes).
     pub(crate) fn party_use_dropped(&mut self, guest: u8, reference: Option<FormId>) {
-        let Some(reference) = reference.filter(|&r| self.party.shows_to.contains(&guest) && !self.loading && self.party_menu_object(r)) else { return };
+        if let Some(reference) = reference.filter(|&r| self.party_shows(guest, r)) {
+            self.party_give_up(guest, reference);
+        }
+    }
+
+    /// [`Game::party_use_dropped`]'s run, once the game does not load.
+    fn party_give_up(&mut self, guest: u8, reference: FormId) {
+        // The host's own frames run it: what is set now is the host's use ([`Game::party_host_used`]).
+        if self.party.menu.host_uses.contains(&reference) {
+            return;
+        }
+        if self.loading {
+            if !self.party.menu.owed.contains(&(guest, reference)) {
+                self.party.menu.owed.push((guest, reference));
+            }
+            return;
+        }
         tracing::info!("party mode: what guest {guest}'s use of {} had left to do is given up", self.data.name(reference));
         self.party_box_swap(guest, &BTreeMap::new(), None, |g| {
             let from = g.events.len();
@@ -212,32 +279,82 @@ impl Game<'_> {
         self.party_use_dropped(guest, reference);
     }
 
-    /// The host, each frame, before it hears its guests: the talks of guests that are not
-    /// `here` any more are given up, and the boxes of those, of guests that went out of
-    /// reach, and of all with Party mode off.
-    pub fn party_use_tick(&mut self, here: impl Fn(u8) -> bool) {
+    /// Guest `guest`'s talk is given up: over as when it leaves it, and what its object had left
+    /// to do is done for nobody.
+    pub(crate) fn party_talk_dropped(&mut self, guest: u8) {
+        let through = self.party.talks.get(&guest).and_then(|t| t.conv.through);
+        if self.party_leave(guest) {
+            self.party_use_dropped(guest, through);
+        }
+    }
+
+    /// Guest `guest`'s game says it has nothing of the host's open any more (it loaded a save):
+    /// its talk is given up, and its box where this module is for its object.
+    pub fn party_nothing_open(&mut self, guest: u8) {
+        self.party_talk_dropped(guest);
+        if self.party.menu.boxes.get(&guest).is_some_and(|b| self.party_shows(guest, b.reference)) {
+            self.party_box_dropped(guest);
+        }
+    }
+
+    /// The host, each frame, before it hears its guests: what a loading screen held back is
+    /// given up, and the talks and boxes of guests that are not `here` any more, and of all with
+    /// Party mode off. So are those of this module's objects whose guest is not `up` (it is
+    /// down) or went out of reach; such a guest is told that its box is gone.
+    pub fn party_use_tick(&mut self, here: impl Fn(u8) -> bool, up: impl Fn(u8) -> bool) {
+        if !self.loading {
+            for (guest, reference) in std::mem::take(&mut self.party.menu.owed) {
+                self.party_give_up(guest, reference);
+            }
+        }
+        let off = |g: &Self, guest: u8| !g.party.on || !here(guest);
+        let gone = |g: &Self, guest: u8, object: FormId| g.party_shows(guest, object) && (!up(guest) || g.party_out_of_reach(guest, object));
         let boxes: Vec<u8> = self
             .party
             .menu
             .boxes
             .iter()
-            .filter(|&(&g, b)| {
-                !self.party.on || !here(g) || (self.party.shows_to.contains(&g) && self.party_out_of_reach(g, b.reference))
-            })
+            .filter(|&(&g, b)| off(self, g) || gone(self, g, b.reference))
             .map(|(&g, _)| g)
             .collect();
         for guest in boxes {
+            let tell = !off(self, guest);
             self.party_box_dropped(guest);
+            if tell {
+                self.party.shows.push((guest, Shown::Box(MenuReply { then: MenuThen::Done, items: Vec::new() })));
+            }
         }
-        let talks: Vec<u8> = self.party.talks.keys().copied().filter(|&g| !here(g)).collect();
+        let talks: Vec<u8> =
+            self.party.talks.iter().filter(|&(&g, t)| off(self, g) || t.conv.through.is_some_and(|o| gone(self, g, o))).map(|(&g, _)| g).collect();
         for guest in talks {
-            let through = self.party.talks.get(&guest).and_then(|t| t.conv.through);
-            self.party_leave(guest);
-            self.party_use_dropped(guest, through);
+            self.party_talk_dropped(guest);
         }
+        // The host's own use counts while the guest's lasts.
+        let mut used = std::mem::take(&mut self.party.menu.host_uses);
+        used.retain(|&r| self.party_use_up(r));
+        self.party.menu.host_uses = used;
+    }
+
+    /// Something of a guest's use is open or left to give up in this host's world.
+    pub fn party_use_open(&self) -> bool {
+        !self.party.talks.is_empty() || !self.party.menu.boxes.is_empty() || !self.party.menu.owed.is_empty()
+    }
+
+    /// The host's session is over: all of it is given up. `false`: the game loads, and it is to
+    /// be asked again.
+    pub fn party_use_end(&mut self) -> bool {
+        self.party.on = false;
+        self.party_use_tick(|_| false, |_| true);
+        self.party.menu.owed.is_empty()
     }
 
     // ---- the guest -----------------------------------------------------------------
+
+    /// This game has a talk or a box of the host's open, waiting or asked for.
+    pub fn party_has_open(&self) -> bool {
+        let (party, boxed) = (&self.party, self.message_box.as_ref().is_some_and(|b| b.owner.as_deref() == Some(HOST_BOX)));
+        party.guest.is_some() || party.opening.is_some() || party.menu.waiting.is_some() || party.menu.later.is_some() || party.menu.box_serial.is_some() || boxed
+    }
 
     /// The host opens a talk with `actor` (`through` an activator) for this player, whose use
     /// of an object began it: taken as one this game asked for, so its lines and choices come
@@ -259,12 +376,16 @@ impl Game<'_> {
     }
 
     /// The host's script shows this player a box this game did not ask for: its item changes are
-    /// taken now, the box when the player is free (`Game::party_box_due`).
+    /// taken now, the box when the player is free (`Game::party_box_due`). With no box, one
+    /// from before, waiting or up, is nobody's to answer any more: it goes.
     pub fn party_box_shown(&mut self, reply: MenuReply) {
         self.party_menu_reply_late(&reply);
-        let MenuThen::Shown { message, .. } = &reply.then else { return };
-        if self.coop_guest && self.party.remote && self.data.messages.contains_key(message) {
-            self.party.menu.later = Some(reply.then);
+        match &reply.then {
+            MenuThen::Shown { message, .. } if self.coop_guest && self.party.remote && self.data.messages.contains_key(message) => {
+                self.party.menu.later = Some(reply.then);
+            }
+            MenuThen::Done => self.party_box_closed(),
+            _ => {}
         }
     }
 

@@ -98,6 +98,11 @@ pub struct Tables {
     /// The host: the guests that take a talk or a box their use of an object opens later, unasked
     /// (`nvf_coop::net::PARTY_USE_FEATURE`, `crate::coop_party::Msg::Show`).
     pub party_use_peers: Vec<u8>,
+    /// The host: the guests that are down.
+    pub party_down: Vec<u8>,
+    /// The host: the guests that joined or whose game started again since `crate::coop_party`
+    /// last took them: nothing opened for them before is on their screen.
+    pub party_restarted: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

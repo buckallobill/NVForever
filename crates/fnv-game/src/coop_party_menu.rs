@@ -39,7 +39,7 @@ use crate::game::{event, menus, ActMode, Game, MessageBox};
 use crate::trace::EventKind;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// `GetButtonPressed`'s opcode (`crate::functions`): an object whose script calls it reads
 /// the player's button.
@@ -93,6 +93,12 @@ pub struct HostBox {
 pub struct MenuState {
     /// The host: each guest's box waiting for its button.
     pub boxes: BTreeMap<u8, HostBox>,
+    /// The host: a guest's use of this object is to be given up once the game does not load
+    /// (`Game::party_use_dropped`); its GameMode waits until then.
+    pub owed: Vec<(u8, FormId)>,
+    /// The host: objects its own player used while a guest has their box or talk up
+    /// (`Game::party_host_used`).
+    pub(crate) host_uses: BTreeSet<FormId>,
     /// A guest: a request is out, since this [`PartyState::clock`] time; nothing more is
     /// asked until the answer.
     pub waiting: Option<f64>,
@@ -185,6 +191,11 @@ impl Game<'_> {
     /// Clear guest-side host-box menu state when party mode stops, preserving unrelated boxes.
     pub fn party_menu_clear(&mut self) {
         self.party.menu.waiting = None;
+        self.party_box_closed();
+    }
+
+    /// The host's box is not this player's to answer any more: up or waiting, it goes.
+    pub(crate) fn party_box_closed(&mut self) {
         self.party.menu.later = None;
         if self.message_box.as_ref().and_then(|b| b.owner.as_deref()) == Some(HOST_BOX) {
             self.message_box = None;
@@ -316,7 +327,11 @@ impl Game<'_> {
             return MenuReply::refused(Refusal::NotAvailable);
         }
         self.party_box_dropped(guest);
-        let shows = self.party.shows_to.contains(&guest);
+        let shows = self.party_shows(guest, reference);
+        // A guest that uses an object is in no talk: one it lost (it loaded a save) is over.
+        if shows {
+            self.party_talk_dropped(guest);
+        }
         let mut started = None;
         let (r, left, changed) = self.party_box_swap(guest, items, None, |g| {
             let from = g.events.len();
@@ -357,7 +372,7 @@ impl Game<'_> {
         self.party.menu.boxes.remove(&guest);
         let pressed = MessageBox { pressed: Some(button), ..hb.state.clone() };
         let in_menu = self.party_button_in_menu(hb.reference);
-        let shows = self.party.shows_to.contains(&guest);
+        let shows = self.party_shows(guest, hb.reference);
         let mut started = None;
         let (ran, left, changed) = self.party_box_swap(guest, items, Some(pressed), |g| {
             let from = g.events.len();

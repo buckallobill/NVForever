@@ -530,6 +530,15 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     if tables.party_use_peers != party_use_peers {
         tables.party_use_peers = party_use_peers;
     }
+    // Whose talk or box, if one is open for them, nobody will answer (`nvf_play::coop_party`).
+    let party_down: Vec<u8> = if host { coop.peers.iter().filter(|(_, p)| p.newest().is_some_and(|s| s.has(nvf_coop::net::flag::DOWN))).map(|(&id, _)| id).collect() } else { Vec::new() };
+    if tables.party_down != party_down {
+        tables.party_down = party_down;
+    }
+    let started_over = std::mem::take(&mut coop.started_over);
+    if !started_over.is_empty() {
+        tables.party_restarted.extend(started_over);
+    }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
     if tables.actors != actors {
@@ -1357,12 +1366,14 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().actions_in.push((1, item));
         app.init_resource::<Tables>();
         app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::CHAT, bad_blob));
+        app.world_mut().resource_mut::<Coop>().started_over.push(1);
         app.add_systems(Update, pump);
         app.update();
         let tables = app.world().resource::<Tables>();
         assert!(tables.chat);
         assert_eq!(tables.chat_peers, vec![0]);
         assert!(tables.actions_in.is_empty(), "unsolicited CHAT from unnegotiated peer 1 dropped");
+        assert_eq!(tables.party_restarted, vec![1], "a guest that started over is told to Party mode");
 
         // Unnegotiated guest (no Welcome agreement yet): tables.chat is false, CHAT actions skipped.
         let guest_session = nvf_coop::net::Session::join_on(

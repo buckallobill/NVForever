@@ -254,7 +254,10 @@ Off, everything above and the guest's limits are as they were.
    only set a flag in OnActivate, and their GameMode block then activates the object, which is
    its talk, or shows a box; a line of the talk may set the flag of a box too (the Sink and the
    Toaster). That block ran in the host's own next frame, so the talk opened on the host's
-   screen [observed: a two-player run, 2026-12-24]. For a guest that negotiated the optional
+   screen [observed: a two-player run, 2026-12-24]. This is for talking activators only: of the
+   scripts in the six master files that show a box and read its button, six are on one, one
+   object each (the Sink's five appliances and FalloutNV.esm SCPT `0x001554E1`); every door,
+   lift, container and terminal stays as above. For a guest that negotiated the optional
    feature 9950 (`engine/nvf-coop/features/party-use-screen.wire`) the block runs once more in
    the guest's swap: right after OnActivate, after a pick, and when a talk through the object
    ends. A talk begun there is opened by `Game::party_open_topic`, a box kept as any guest's.
@@ -266,11 +269,19 @@ Off, everything above and the guest's limits are as they were.
    it is in no talk or menu; else it answers `Leave` with that sequence, and the host lets that
    talk go (a talk the guest asked for since stays). A box waits until the guest is free. While
    the guest's talk or box is up, the object's GameMode does not run in the host's frames, as it
-   does not under a menu in a game of one player; if the guest leaves, goes out of reach or
-   Party mode goes off, the block runs once with its talk or box dropped, so the host's screen
-   never gets it. For a guest without the feature all of this is as before [design].
+   does not under a menu in a game of one player. If the guest leaves, starts its game again, is
+   down or out of reach, or Party mode or the session ends, the block runs once with its talk or
+   box dropped, so the host's screen never gets it (after a loading screen, when one is up); a
+   guest still there is sent `Show` with an empty `MenuReply`, which closes its box. A guest that
+   loads a save sends `Leave` with the sequence `0x80000000`: nothing of the host's is open there
+   any more. If the host uses the same object meanwhile, the block runs in the host's frames
+   again until the guest is done, so the host's use is not lost. For a guest without the feature all
+   of this is as before [design].
    Limits: what the swap does not carry (notes, health, actor values) is read from the host's
-   player; a talk a script begins some frames later than the use is still the host's.
+   player; a talk a script begins some frames later than the use is still the host's; when the host
+   and a guest use one object at once its script has one set of variables, so the first answer to
+   its box counts and the other does nothing, and a box a guest's line asks for then may open for
+   the host.
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the
