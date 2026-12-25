@@ -939,6 +939,31 @@ fn late_join_and_renegotiation_suppress_stale_item_uses() {
     assert_eq!(item_uses(&host.take_events()), vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
 }
 
+/// #5213: a build with the shared roulette, slot and poker tables and one without them (main's)
+/// never share a lobby: the one that joins is told the games disagree on feature 5213, no slot
+/// is allocated, and nothing is heard from either side's gameplay. Main's own table games
+/// (blackjack, matches: 7767) are a separate feature and stay agreed when this one is absent.
+#[test]
+fn a_build_without_the_casino_tables_is_refused_cleanly() {
+    const CASINO_TABLES: u32 = 5213;
+    const TABLE_GAMES: u32 = 7767;
+    for host_has_it in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        assert!(host.offer.has(CASINO_TABLES) && guest.offer.has(CASINO_TABLES), "this build declares it");
+        assert!(host.offer.has(TABLE_GAMES) && guest.offer.has(TABLE_GAMES), "and main's table games beside it");
+        if host_has_it { guest.offer.without(CASINO_TABLES) } else { host.offer.without(CASINO_TABLES) }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(CASINO_TABLES))], "host has it: {host_has_it}");
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty() && host.take_events().is_empty());
+    }
+}
+
 fn sneak_views(events: &[Event]) -> Vec<crate::sneak::SneakView> {
     events
         .iter()

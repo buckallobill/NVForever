@@ -3711,6 +3711,16 @@ name = "Português (Brasil)"
 "Reconnected to {host}: back in their game" = "Reconectado a {host}: de volta ao jogo dele"
 "{host}'s lobby ended: their game did not come back from loading the save" = "O lobby de {host} terminou: o jogo dele não voltou após carregar o jogo salvo"
 "The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "Não foi possível reabrir o lobby após carregar o jogo salvo ({why}): crie um novo para jogar juntos"
+
+# [design; engine/nvf-play/src/roulette.rs, slots.rs] Co-op casino tables: what a guest reads at a shared table or machine, NVForever's own words.
+"That table is closed." = "Essa mesa está fechada."
+"Someone else is using that machine." = "Outra pessoa está usando essa máquina caça-níqueis."
+"Waiting for the next hand..." = "Aguardando a próxima mão..."
+"Shared wheel" = "Roleta compartilhada"
+"{name} has {total} on the table" = "{name} tem {total} na mesa"
+"{name} has no bets" = "{name} não fez nenhuma aposta"
+"Waiting for other bets... ({names})" = "Aguardando as outras apostas... ({names})"
+
 # Code mods: a mod vehicle's [E] prompt
 "Drive" = "Dirigir"
 "Passenger Seat" = "Banco do passageiro"

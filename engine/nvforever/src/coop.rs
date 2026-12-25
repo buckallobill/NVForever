@@ -200,6 +200,7 @@ mod stealth;
 mod story;
 mod syncing;
 mod tables;
+mod casino_tables;
 mod matches;
 pub(crate) mod voice;
 mod traps;
