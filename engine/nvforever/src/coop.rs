@@ -173,6 +173,7 @@ use std::sync::Arc;
 
 mod acts;
 mod browse;
+mod checkpoint;
 mod connect;
 mod edition;
 mod error_dialog;
@@ -533,6 +534,10 @@ pub(crate) struct Coop {
     /// A guest's: welcomed by this host and not yet taken beside it (`rejoin`); the
     /// syncing screen holds its ask meanwhile (`syncing`).
     join_trip: bool,
+    /// A guest's: this link's trip beside the host is over (`rejoin`): it stands in its place
+    /// in the session. Until then its states say so ([`net::more_flag::JOINING`]): its place
+    /// is its own save's, not where it plays.
+    placed: bool,
     /// This player is down: since when (seconds of `Time`), and whether it was told it
     /// can respawn.
     downed_at: Option<f32>,
@@ -706,6 +711,7 @@ impl Coop {
             clock_heard: None,
             host_place: None,
             join_trip: false,
+            placed: false,
             downed_at: None,
             told_respawn: false,
             alone_down: false,
@@ -878,6 +884,10 @@ impl Plugin for CoopPlugin {
                         // Always: the settings page's friendly fire and join approval rows
                         // are what the next lobby opens with (`Coop::start_hosting`).
                         games::sync_lobby_settings,
+                        // A guest's weapon holds and casino door checks (`checkpoint`): they
+                        // settle on their own when the link goes, so they run always too.
+                        checkpoint::guest_checkout,
+                        checkpoint::guest_door,
                     )
                         .chain(),
                     (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
@@ -1580,6 +1590,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         for (id, p) in std::mem::take(&mut self.peers) {
+            self.repl.forget_checkpoint_guest(id);
             self.strays.extend(p.references(id));
         }
     }
@@ -2572,6 +2583,10 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if local_in_menu(&doing, state.as_deref().map(|s| *s.get())) {
         s.more |= net::more_flag::IN_MENU;
     }
+    // A guest not yet beside the host (`rejoin`): this place is not where it plays.
+    if coop.is_guest() && !coop.placed {
+        s.more |= net::more_flag::JOINING;
+    }
     if blocking {
         s.more |= net::more_flag::BLOCKING;
     }
@@ -2934,6 +2949,7 @@ fn take_events(
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            coop.repl.forget_checkpoint_guest(id);
         }
         match e {
             Event::Welcomed(id) => {
@@ -2943,6 +2959,7 @@ fn take_events(
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
+                        rt.game.coop_skip_weapon_checks = coop.link.as_ref().and_then(Link::guest_weapon_checks) != Some(true);
                     }
                 }
                 coop.joining = Joining::Found;
