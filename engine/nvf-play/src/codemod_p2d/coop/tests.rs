@@ -1,6 +1,7 @@
 //! Two tables, a host's and a guest's, with the messages carried by hand.
 
 use super::*;
+use crate::phys::cells::{PhysCell, Space};
 use bevy::ecs::system::RunSystemOnce;
 use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
 use fnv_codemod::phase2d::{SeatRole, SeatSpec};
@@ -381,6 +382,69 @@ fn a_car_is_held_where_its_ground_is_gone_and_a_flying_aircraft_is_not() {
     car.seats[0] = Some(PLAYER_REF);
     assert!(!car.needs_hold(1, false, CoopRole::Off), "in flight");
     assert!(car.needs_hold(2, false, CoopRole::Off));
+}
+
+/// A single player's world, with the player at the origin.
+fn alone(cars: &Phase2dBridge) -> World {
+    let mut world = World::new();
+    world.init_resource::<crate::furniture::PlayerSeat>();
+    world.init_resource::<Time>();
+    world.init_resource::<crate::phys::PhysState>();
+    world.insert_resource(crate::player::Player { heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+    world.insert_resource(cars.clone());
+    world
+}
+
+/// Half a second with these cells loaded: how far the car falls. There is no floor.
+fn falls(world: &mut World, cars: &Phase2dBridge, space: Space, cells: &[PhysCell]) -> f32 {
+    let mut phys = world.resource_mut::<crate::phys::PhysState>();
+    (phys.space, phys.worldspace) = (space, HERE);
+    phys.cells = cells.iter().map(|c| (*c, Default::default())).collect();
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    let id = mine(cars).phys_id;
+    let mut state = world.resource_mut::<crate::phys::PhysState>();
+    let phys = &mut state.world;
+    let from = phys.vehicle_state(id).unwrap().pos[2];
+    for _ in 0..30 {
+        phys.step();
+    }
+    from - phys.vehicle_state(id).unwrap().pos[2]
+}
+
+const ROOM: u32 = 0x1234;
+const OUTSIDE: PhysCell = PhysCell::Exterior(0, 0);
+
+#[test]
+fn a_car_held_without_its_ground_goes_on_when_the_ground_is_back() {
+    let cars = Phase2dBridge::new();
+    define(&cars, spec());
+    spawn(&cars, 1, [100.0, 100.0, 5_000.0]);
+    let world = &mut alone(&cars);
+    assert!(falls(world, &cars, Space::Exterior, &[OUTSIDE]) > 10.0, "free");
+    assert_eq!(falls(world, &cars, Space::Interior(ROOM), &[PhysCell::Interior(ROOM)]), 0.0, "indoors");
+    assert_eq!(falls(world, &cars, Space::Exterior, &[]), 0.0, "outside, the cell is still to come");
+    assert!(falls(world, &cars, Space::Exterior, &[OUTSIDE]) > 10.0, "back");
+    assert_eq!(falls(world, &cars, Space::Exterior, &[PhysCell::Exterior(3, 0)]), 0.0, "the player walked away");
+    assert!(falls(world, &cars, Space::Exterior, &[OUTSIDE]) > 10.0, "and came back");
+}
+
+#[test]
+fn a_car_of_a_save_made_indoors_goes_on_once_the_player_is_outside() {
+    let cars = Phase2dBridge::new();
+    cars.lock().saved_vehicles.push(SavedCodemodVehicle {
+        mod_id: owner().mod_id.to_string(),
+        vehicle_key: "a-car".into(),
+        pos: [100.0, 100.0, 5_000.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        trunk_items: vec![],
+        space: Some(HERE),
+    });
+    define(&cars, spec());
+    spawn(&cars, 1, [0.0; 3]);
+    let world = &mut alone(&cars);
+    assert_eq!(falls(world, &cars, Space::Interior(ROOM), &[PhysCell::Interior(ROOM)]), 0.0, "loaded indoors");
+    assert_eq!(mine(&cars).last_state.pos, [100.0, 100.0, 5_000.0]);
+    assert!(falls(world, &cars, Space::Exterior, &[OUTSIDE]) > 10.0);
 }
 
 #[test]
