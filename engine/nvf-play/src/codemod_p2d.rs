@@ -881,7 +881,7 @@ pub(crate) fn pre_physics_vehicles(
     // The ground around this player is loaded: they are in the space the physics has.
     let here = coop::space_of(&phys);
     let settled = phys.ready_at(player.feet);
-    let hosting = st.coop.role == CoopRole::Host;
+    let role = st.coop.role;
     phys.guest_vehicles = st.ridden_by_guests(here);
 
     // 2. Spawn new vehicles into PhysWorld and push controls/AI/forces/torques.
@@ -916,7 +916,7 @@ pub(crate) fn pre_physics_vehicles(
             continue;
         }
         v.settle_space(here, settled, player.feet);
-        v.hold_off_ground(&mut phys, hosting);
+        v.hold_off_ground(&mut phys, role);
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
             if let Some(ref ai) = v.ai_drive {

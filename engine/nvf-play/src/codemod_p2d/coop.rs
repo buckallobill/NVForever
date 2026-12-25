@@ -4,7 +4,7 @@
 //!
 //! **The host** runs every vehicle, as in single player. Each gets a network id ([`Shared::net`]).
 //! A guest in the driver's seat gives the controls; the host's own mod does not while it sits
-//! there. A vehicle whose ground is not loaded is held still.
+//! there. A vehicle whose ground is not loaded is held still, also in single player.
 //!
 //! **A guest** runs none. Its mod's `spawn_vehicle` makes a handle that waits
 //! ([`Shared::waiting`]) until the host has a vehicle of the same mod, key and definition, and
@@ -69,7 +69,7 @@ pub(super) struct Own {
     space_unsaid: bool,
 }
 
-/// A vehicle's co-op side; in single player only its space is set.
+/// A vehicle's co-op side; in single player only its space and `held` are set.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Shared {
     /// The host's id of it. On a guest: the host's vehicle this one stands for.
@@ -85,10 +85,8 @@ pub(super) struct Shared {
     pub space: Option<u32>,
     /// Its place is from a save that did not say in which space.
     pub space_unsaid: bool,
-    /// The host's: it is held still.
+    /// This game's own: it is held still.
     held: bool,
-    /// The session ended while it was held.
-    unhold: bool,
     driver: Option<Driver>,
 }
 
@@ -261,18 +259,23 @@ impl LiveVehicle {
         }
     }
 
-    /// The host's (`hosting`): held still while the ground under it is not loaded (the host is
-    /// indoors, or far away and nobody rides) or it is not known where it stands, or it would
-    /// fall out of the world.
-    pub(super) fn hold_off_ground(&mut self, phys: &mut crate::phys::PhysState, hosting: bool) {
-        if std::mem::take(&mut self.coop.unhold) {
-            phys.world.hold_vehicle(self.phys_id, false);
+    /// Whether this game must hold its own vehicle still, or it would fall out of the world: the
+    /// player is in another space (`here`), or the ground under it is not loaded (`ground`).
+    /// Without co-op one whose space is not known goes on as it is. An aircraft in flight needs
+    /// no ground.
+    pub(super) fn needs_hold(&self, here: u32, ground: bool, role: CoopRole) -> bool {
+        if role == CoopRole::Guest {
+            return false;
         }
-        if !hosting {
-            return;
-        }
-        let here = space_of(phys);
-        let hold = self.coop.space != Some(here) || !phys.ready_at(self.last_state.pos);
+        let elsewhere = self.coop.space.map_or(role == CoopRole::Host, |space| space != here);
+        let flies = self.spec.drive_kind == DriveKind::VtolAircraft
+            && (self.ai_drive.is_some() || self.seats.iter().any(Option::is_some));
+        elsewhere || !(ground || flies)
+    }
+
+    /// Hold it, or let it go on ([`LiveVehicle::needs_hold`]).
+    pub(super) fn hold_off_ground(&mut self, phys: &mut crate::phys::PhysState, role: CoopRole) {
+        let hold = self.needs_hold(space_of(phys), phys.ready_at(self.last_state.pos), role);
         if hold != self.coop.held && phys.world.hold_vehicle(self.phys_id, hold) {
             self.coop.held = hold;
         }
@@ -405,8 +408,7 @@ impl Phase2dState {
                     if v.coop.driver.is_some() {
                         v.controls = let_go();
                     }
-                    // Let go of on the next frame, as single player has it.
-                    v.coop = Shared { unhold: v.coop.held, space: v.coop.space, space_unsaid: v.coop.space_unsaid, ..Shared::default() };
+                    v.coop = Shared { held: v.coop.held, space: v.coop.space, space_unsaid: v.coop.space_unsaid, ..Shared::default() };
                 }
             }
             CoopRole::Guest => {

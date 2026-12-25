@@ -360,6 +360,30 @@ fn a_car_left_outside_is_not_where_its_owner_opened_the_lobby() {
 }
 
 #[test]
+fn a_car_is_held_where_its_ground_is_gone_and_a_flying_aircraft_is_not() {
+    let (host, _) = session([0.0; 3]);
+    let mut car = mine(&host);
+    car.coop.space = Some(1);
+    for role in [CoopRole::Off, CoopRole::Host] {
+        assert!(!car.needs_hold(1, true, role));
+        assert!(car.needs_hold(2, true, role), "the player went indoors");
+        assert!(car.needs_hold(1, false, role), "its cell is not loaded");
+    }
+    assert!(!car.needs_hold(2, false, CoopRole::Guest), "a guest follows the host's");
+
+    car.coop.space = None;
+    assert!(!car.needs_hold(2, true, CoopRole::Off), "an older save, without co-op: as before");
+    assert!(car.needs_hold(2, true, CoopRole::Host));
+
+    car.coop.space = Some(1);
+    car.spec.drive_kind = DriveKind::VtolAircraft;
+    assert!(car.needs_hold(1, false, CoopRole::Off), "standing empty");
+    car.seats[0] = Some(PLAYER_REF);
+    assert!(!car.needs_hold(1, false, CoopRole::Off), "in flight");
+    assert!(car.needs_hold(2, false, CoopRole::Off));
+}
+
+#[test]
 fn a_car_of_an_older_save_is_found_where_the_player_comes_up_to_it() {
     let host = Phase2dBridge::new();
     host.restore_from_save(Some(CodemodVehiclesSection {

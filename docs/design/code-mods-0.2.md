@@ -533,7 +533,9 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
     item of a new kind is refused once it holds the 256 stacks a save keeps.
   - A vehicle stands in the space (interior cell or worldspace) its mod made it in; the save
     names it (`space`, absent in older saves: then it is where the player next comes up to
-    it). While the host is in another space the vehicle stands still. The ground under a
+    it). While the host is in another space, or its ground is not loaded, the vehicle stands
+    still instead of falling out of the world; an aircraft in flight needs no ground. So it is
+    without co-op, but for one whose space an older save did not name. The ground under a
     vehicle a guest rides stays loaded on the host, however far off it is.
   - `set-part-transform` stays each game's own: a mod sets the parts from the state's wheels
     on every machine. So do lights and sounds; what a mod switches on or off it shares itself
