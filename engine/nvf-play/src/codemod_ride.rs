@@ -5733,11 +5733,13 @@ fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
 }
 
-/// The yaw, pitch and lean [`bike_rotation`] turns into `rotation`.
+/// The yaw, pitch and lean [`bike_rotation`] turns into `rotation`, the lean the short way round:
+/// a rotation and its negated quaternion are the same turn, and either may come here.
 fn bike_angles(rotation: Quat) -> (f32, f32, f32) {
     let forward = rotation * Vec3::X;
     let (yaw, pitch) = ((-forward.z).atan2(forward.x), forward.y.clamp(-1.0, 1.0).asin());
-    let lean = -(bike_rotation(yaw, pitch, 0.0).inverse() * rotation).to_scaled_axis().x;
+    let roll = bike_rotation(yaw, pitch, 0.0).inverse() * rotation;
+    let lean = -(if roll.w < 0.0 { -roll } else { roll }).to_scaled_axis().x;
     (yaw, pitch, lean)
 }
 
@@ -8147,9 +8149,7 @@ fn mount(
     let downed = ride.downed.remove(&root);
     ride.lying.remove(&root);
     ride.crash_monitor = None;
-    let forward = tf.rotation * Vec3::X;
-    let pitch = forward.y.clamp(-1.0, 1.0).asin();
-    let yaw = (-forward.z).atan2(forward.x);
+    let (yaw, pitch, lies) = bike_angles(tf.rotation);
     let upright = bike_rotation(yaw, pitch, 0.0);
     let upright_tf = Transform {
         rotation: upright,
@@ -8157,7 +8157,6 @@ fn mount(
     };
     // A parked bike goes over from its stand to the rider's lean, not by way of upright.
     let parked = downed.is_none().then(|| ride.parked.get(&root)).flatten();
-    let lies = -(upright.inverse() * tf.rotation).to_scaled_axis().x;
     let rise = rider.vehicles.as_deref().zip(bikes.handle_tokens.get(root).ok())
         .and_then(|(bridge, token)| bridge.ride_rise(token.0))
         .filter(|_| lies.abs() > LYING_LEAN);
@@ -11020,7 +11019,8 @@ mod tests {
         tell_ride(&bridge, fnv_codemod::phase2d::Phase2dCommand::SetRideRise { token, rise: Some(rise) });
         world.insert_resource(bridge);
         world.entity_mut(root).insert(crate::vehicle_custom::VehicleHandleToken(7));
-        let lying = bike_rotation(0.0, 0.0, -TIP_ANGLE);
+        // Ridden once round before it fell.
+        let lying = bike_rotation(std::f32::consts::TAU, 0.0, -TIP_ANGLE);
         world.get_mut::<Transform>(root).unwrap().rotation = lying;
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
         assert!(world.get::<Transform>(root).unwrap().rotation.angle_between(lying) < 1e-3);
@@ -11698,7 +11698,7 @@ mod tests {
         world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
         tick_riderless(&mut world);
         assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
-        let mut highest = |world: &mut World| {
+        let highest = |world: &mut World| {
             (0..60).fold(0.0_f32, |most, _| {
                 guest_steers(world, root, 0.0, false);
                 most.max((world.get::<Transform>(root).unwrap().rotation * Vec3::X).y.asin())
@@ -11764,6 +11764,27 @@ mod tests {
         world.resource_mut::<RideToggle>().set_stand_up_elsewhere([]);
         tick_riderless(&mut world);
         assert!(drawn_left(&world, root).abs() < 0.3, "on its stand again");
+    }
+
+    #[test]
+    fn a_bikes_lean_is_read_right_whichever_way_it_faces() {
+        for yaw in (-175..=180).step_by(5).map(|d| (d as f32).to_radians()) {
+            for lean in [-TIP_ANGLE, -0.4, -STAND_LEAN, 0.0, STAND_LEAN, 0.4, TIP_ANGLE] {
+                let turn = bike_rotation(yaw, 0.1, lean);
+                let sent = bike_rotation_from_frame(bike_frame_from_rotation(turn));
+                for turn in [turn, -turn, sent, -sent] {
+                    let (.., read) = bike_angles(turn);
+                    assert!((read - lean).abs() < 2e-3, "facing {yaw}: {read}, not {lean}");
+                }
+            }
+            // On its stand it does not lie there, so whoever gets on leans with it.
+            let root = Entity::PLACEHOLDER;
+            let frame = bike_frame_from_rotation(bike_rotation(yaw, 0.0, STAND_LEAN));
+            let mut ride = RideToggle::default();
+            ride.follow_bikes_elsewhere([(root, false, frame)]);
+            ride.follow_bikes_elsewhere([(root, true, frame)]);
+            assert!(ride.rising_frame(root, frame).is_none(), "facing {yaw}");
+        }
     }
 
     #[test]
