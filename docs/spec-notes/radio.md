@@ -404,6 +404,13 @@ No texts are printed.
   only while on [documented: PipBoyRadio notes]. The masters call PipBoyRadio three
   times (Repcon's launch: 1, tune, 0) and PipBoyRadioOff once (before the ending
   slides) [observed].
+- **A co-op guest** (#6188, `nvf-play` `coop_audio.rs`, feature 5462) [design]: which
+  placed stations are enabled is the host's world's to say. The host sends the references
+  of all its enabled stations, wherever they stand, when the set changes and every 5 s; a
+  guest lists and tunes by that set and by its own position, by the range rules above.
+  Other references reach a guest by area, so a station placed in a cell no player enters
+  would never be told of otherwise. Until the host has said, or with a host without the
+  feature, a guest uses its own world's states as before.
 - Test aid `NVF_PLAY_TEST_RADIO` (`nvf-play` `radio.rs`) and smoke test (CLAUDE.md):
   at Goodsprings with Radio New Vegas and the NCR Emergency Radio enabled and its quest
   started, the Pip-Boy steps through Mojave Music Radio, a DLC station and back, then
