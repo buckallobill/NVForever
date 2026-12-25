@@ -3217,6 +3217,9 @@ const CHASSIS_BOXES: [([f32; 3], [f32; 3]); 3] = [
     ([33.25, 0.0, 70.7], [8.75, 28.0, 6.3]),
 ];
 
+/// Feet on a bike, from its middle: forward and sideways reach, least and greatest height.
+const UNDERFOOT: [f32; 4] = [90.0, 32.0, 15.0, 110.0];
+
 // A rider marker opts a mesh into riding. Respect a manual TMR off even on respawn.
 fn register_parked(
     mut ride: ResMut<RideToggle>,
@@ -3556,6 +3559,8 @@ fn sync_chassis(
             &fnv_collide::Iso::IDENTITY,
             &fnv_collide::Iso::IDENTITY,
         );
+        // Nobody walks up a standing bike's wheel; one that lies down is stepped over.
+        world.set_ref_no_step(id, (tf.rotation * Vec3::Y).y > 0.7);
     }
     world.refresh_npc_obstacles();
     if let Some(m) = ride.mounted.as_ref() {
@@ -7016,6 +7021,22 @@ impl Bikes<'_, '_> {
         chosen
     }
 
+    /// The standing bike the player has their feet on: the reticle looks over it from there.
+    fn underfoot(&self, player: &Player, ride: &RideToggle) -> Option<(Entity, f32)> {
+        let feet = space::to_bevy(player.feet);
+        self.roots
+            .iter()
+            .filter(|(root, _, _, vis)| **vis != Visibility::Hidden && ride.chassis.contains_key(root))
+            .find(|(_, _, tf, _)| {
+                let at = tf.rotation.inverse() * (feet - tf.translation);
+                (tf.rotation * Vec3::Y).y > 0.7
+                    && at.x.abs() < UNDERFOOT[0]
+                    && at.z.abs() < UNDERFOOT[1]
+                    && (UNDERFOOT[2]..UNDERFOOT[3]).contains(&at.y)
+            })
+            .map(|(root, ..)| (root, 0.0))
+    }
+
     // At arm's length the third-person reticle can pass over the entire bike.
     // Use the live replica, never the mod's cached spawn or refuel position.
     fn nearby_guest_bike(
@@ -7597,6 +7618,9 @@ fn activate(
         return false;
     };
     let picked = bikes.pick(player, &rider.view, &target, &ride, phys).or_else(|| {
+        let other = target.0.as_ref().is_some_and(|t| !ride.chassis.values().any(|id| *id == t.form_id));
+        if other { None } else { bikes.underfoot(player, &ride) }
+    }).or_else(|| {
         if !ride.coop_guest || target.0.is_some() {
             return None;
         }
@@ -8975,6 +8999,22 @@ mod tests {
         let mut ride = app.world_mut().resource_mut::<RideToggle>();
         assert_eq!(ride.take_guest_bike_toggle(), Some(root));
         assert!(ride.mounted.is_none());
+    }
+
+    #[test]
+    fn a_player_on_top_of_a_bike_still_picks_it() {
+        let (mut app, root) = aimed_owner_bike();
+        let w = app.world_mut();
+        let at = space::to_game(w.get::<Transform>(root).unwrap().translation);
+        // Looks level over it: from the ground beside it nothing is picked, on it the bike is.
+        w.resource_mut::<Player>().heading = std::f32::consts::PI;
+        w.resource_mut::<Player>().feet = [at[0], at[1] - 60.0, at[2]];
+        app.update();
+        assert!(app.world().resource::<Target>().0.is_none());
+        app.world_mut().resource_mut::<Player>().feet = [at[0], at[1], at[2] + 66.0];
+        app.update();
+        let w = app.world();
+        assert_eq!(w.resource::<Target>().0.as_ref().unwrap().form_id, w.resource::<RideToggle>().chassis[&root]);
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub(super) struct BodyBounds {
     pose: Pose,
     footprint: Footprint,
     enabled: bool,
+    /// No character steps up onto it ([`PhysWorld::set_ref_no_step`]).
+    no_step: bool,
 }
 
 impl BodyBounds {
@@ -56,7 +58,7 @@ impl PhysWorld {
             let (local, half) = ((lo + hi) * 0.5, (hi - lo) * 0.5);
             let pose = *b.position();
             let footprint = BodyBounds::project(pose, local, half, self.k);
-            self.npc_obstacles.push(BodyBounds { body, local, half, pose, footprint, enabled: false });
+            self.npc_obstacles.push(BodyBounds { body, local, half, pose, footprint, enabled: false, no_step: false });
             self.sync_npc_solid(body);
         }
     }
@@ -75,6 +77,25 @@ impl PhysWorld {
                     && crate::character::solid_owner(owner, ignored, false)
             });
         }
+    }
+
+    /// Whether a tracked reference stops every character's step up, the player's too: it is
+    /// walked against and along, never up. A jump still lands on it. Off unless set.
+    pub fn set_ref_no_step(&mut self, id: u32, on: bool) {
+        let Some(bodies) = self.refs.get(&id) else { return };
+        for o in self.npc_obstacles.iter_mut().filter(|o| bodies.contains(&o.body)) {
+            o.no_step = on;
+        }
+    }
+
+    /// A [`Self::set_ref_no_step`] body is within `radius` of the way `from` - `to`.
+    pub(crate) fn no_step_near(&self, from: [f32; 3], to: [f32; 3], radius: f32, height: f32) -> bool {
+        self.npc_obstacles.iter().any(|o| o.no_step && o.enabled && o.footprint.blocks(from, to, radius, height))
+    }
+
+    pub(crate) fn no_step_hit(&self, hit: ColliderHandle) -> bool {
+        let body = self.w.colliders.get(hit).and_then(|c| c.parent());
+        self.npc_obstacles.iter().any(|o| o.no_step && o.enabled && Some(o.body) == body)
     }
 
     pub fn refresh_npc_obstacles(&mut self) {
@@ -167,5 +188,57 @@ mod tests {
             w.step();
         }
         assert!(c.feet[0] > 90.0);
+    }
+
+    /// A parked bike: a low narrow frame with a higher tank behind the wheel.
+    fn bike(w: &mut PhysWorld) {
+        assert!(w.add_static_box(1, [0.0, 0.0, -10.0], [500.0, 500.0, 10.0]));
+        assert!(w.add_kinematic_boxes(2, [150.0, 0.0, 0.0], &[
+            ([0.0, 0.0, 23.1], [77.0, 10.5, 23.1]),
+            ([-31.5, 0.0, 51.8], [28.0, 11.2, 14.0]),
+            ([-33.25, 0.0, 70.7], [8.75, 28.0, 6.3]),
+        ]));
+        w.track_npc_obstacle_ref(2);
+        w.set_ref_no_step(2, true);
+    }
+
+    fn run(w: &mut PhysWorld, from: [f32; 3], velocity: [f32; 2]) -> (Vec<f32>, [f32; 3]) {
+        let mut c = w.add_character(3, CharacterParams::default(), from);
+        let mut z = Vec::new();
+        for _ in 0..180 {
+            w.move_character(&mut c, CharacterInput { velocity, ..Default::default() });
+            w.step();
+            z.push(c.feet[2]);
+        }
+        (z, c.feet)
+    }
+
+    #[test]
+    fn nobody_steps_up_a_no_step_body() {
+        // Head on and beside the middle, walking and running: from the front it stays down.
+        for speed in [90.0, 300.0] {
+            for y in [0.0, 6.0, 14.0] {
+                let mut w = PhysWorld::new(PhysParams::default());
+                bike(&mut w);
+                let (z, feet) = run(&mut w, [0.0, y, 1.0], [speed, 0.0]);
+                assert!(z.iter().all(|&z| z < 5.0), "{speed} {y}: up to {}", z.iter().fold(0.0f32, |a, &b| a.max(b)));
+                assert!(feet[0] > 40.0, "{speed} {y}: it reached the wheel, {feet:?}");
+            }
+        }
+        // From its side, slanting along it: it slides and does not climb.
+        let mut w = PhysWorld::new(PhysParams::default());
+        bike(&mut w);
+        let (z, feet) = run(&mut w, [150.0, -80.0, 1.0], [150.0, 150.0]);
+        assert!(z.iter().all(|&z| z < 5.0) && feet[0] > 250.0, "{feet:?}");
+    }
+
+    #[test]
+    fn a_kerb_beside_a_no_step_body_is_still_a_step() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        bike(&mut w);
+        assert!(w.add_static_box(4, [300.0, -140.0, 6.0], [200.0, 100.0, 6.0]));
+        // Along the bike's side, up the kerb that starts beside its middle.
+        let (z, _) = run(&mut w, [-90.0, -54.0, 1.0], [120.0, 0.0]);
+        assert!(z.last().is_some_and(|&z| z > 11.0), "{:?}", z.last());
     }
 }

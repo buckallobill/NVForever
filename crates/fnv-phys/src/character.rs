@@ -1641,6 +1641,13 @@ impl PhysWorld {
                 kcc.autostep = None;
             }
         }
+        // Beside a body no character steps onto (`set_ref_no_step`) the controller's own
+        // step is off; the second attempt below still climbs a kerb there, not the body.
+        let end = [c.feet[0] + desired.x, c.feet[1] + desired.y, c.feet[2]];
+        let beside_no_step = self.no_step_near(c.feet, end, c.params.radius + c.params.skin + c.params.step_width, c.params.height);
+        if beside_no_step {
+            kcc.autostep = None;
+        }
         let ContactScratch { collisions, step_hits, touched: touched_handles, walls, manifolds } = scratch;
         collisions.clear();
         step_hits.clear();
@@ -1792,6 +1799,7 @@ impl PhysWorld {
             let got = Vector::new(moved.translation.x, moved.translation.y, 0.0);
             want.length() > 1e-6 && got.dot(want) < STEP_BLOCKED * want.length_squared()
         };
+        let no_step = no_step || beside_no_step && collisions.iter().any(|h| self.no_step_hit(h.handle));
         let may_step = !no_step && !c.swimming && !jumping && c.vertical_speed <= 0.0 && (c.grounded || on_walkable) && c.params.step_height > 0.0;
         if may_step && blocked && (wedged_from.is_some() || collisions.iter().any(|h| h.hit.normal1.z < walkable && h.hit.normal1.z > -walkable)) {
             #[cfg(test)]
