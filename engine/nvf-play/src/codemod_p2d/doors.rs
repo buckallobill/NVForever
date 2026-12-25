@@ -293,6 +293,14 @@ impl State {
     }
 }
 impl Phase2dState {
+    /// A rig the mod in this game drives with the player on it, as their own horse: a co-op
+    /// guest takes it through a door in its own game, as on foot. The host has no copy of it
+    /// in the world beyond. Vehicles and rides stay with the host.
+    fn guest_takes_rig(&self, t: HandleToken) -> bool {
+        self.doors.policies.get(&t).is_some_and(|p| p.driver == Some(PLAYER_REF))
+            && !self.vehicles.contains_key(&t)
+            && self.doors.ride.is_none_or(|r| r.token != t)
+    }
     fn mount_for(&self, t: HandleToken, actor: u32) -> Option<Mount> {
         let p = self.doors.policies.get(&t).filter(|p| p.enabled)?;
         self.mount_under(p, t, actor)
@@ -937,7 +945,8 @@ impl Phase2dBridge {
             let Some((token, aim::Pick { form_id: id, .. })) = st.doors.target else {
                 return false;
             };
-            if door != id || st.doors.pending.is_some() || st.coop_guest_mode {
+            let hosts = st.coop_guest_mode && !st.guest_takes_rig(token);
+            if door != id || st.doors.pending.is_some() || hosts {
                 return false;
             }
             let Some(mount) = st.mount_for(token, PLAYER_REF) else {
@@ -1518,6 +1527,9 @@ impl Phase2dBridge {
             return true;
         }
         if let Some((t, p)) = st.doors.target.filter(|(_, p)| p.form_id == door) {
+            if st.guest_takes_rig(t) {
+                return false;
+            }
             let id = p.form_id;
             if st.vehicles.contains_key(&t) {
                 st.doors.intent = Some((t, id));
@@ -2092,6 +2104,60 @@ pub(crate) mod tests {
         assert_eq!(follow.feet, *feet);
         assert!((follow.heading_deg - 90.).abs() < 0.001);
         assert_eq!(st.doors.replica.as_ref().unwrap().0.token, token);
+    }
+
+    /// Door 42 in worldspace 1 leads to door 43 in worldspace 2.
+    fn gate_between_two_worlds() -> SimState {
+        let mut door = crate::sim::placed_ref(42);
+        door.teleport = Some(fnv_sim::refs::Teleport { door: FormId(43), pos: [500., 600., 10.], rot: [0.; 3], no_alarm: false });
+        let mut other = crate::sim::placed_ref(43);
+        other.cell = Some(FormId(0x201));
+        let mut refs = fnv_sim::RefTable::default();
+        refs.refs.extend([door, other].map(|p| (p.id, p)));
+        refs.cell_world.insert(FormId(0x200), FormId(1));
+        refs.cell_world.insert(FormId(0x201), FormId(2));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(refs));
+        SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) }
+    }
+
+    /// A co-op friend on their own horse could not use a gate: E went to the host, whose
+    /// game has no such horse.
+    #[test]
+    fn a_guest_takes_its_own_rig_through_a_door_itself() {
+        let bridge = Phase2dBridge::new();
+        let owner = super::super::tests::owner("test");
+        let (own, behind) = (HandleToken::new(7).unwrap(), HandleToken::new(8).unwrap());
+        bridge.set_coop_guest_mode(true);
+        {
+            let mut st = bridge.lock();
+            for t in [own, behind] {
+                st.doors.configure(owner.clone(), t, true, 4.);
+                st.doors.rigs.insert(t, ([0.; 3], [0., 0., 0., 1.], 1.));
+            }
+            st.doors.rider(owner.clone(), own, PLAYER_REF, Some([0., 0., 60.]));
+            // Seated behind the rider of another horse.
+            st.doors.rider(owner.clone(), behind, 99, Some([0., 0., 60.]));
+            st.doors.rider(owner.clone(), behind, PLAYER_REF, Some([0., -40., 60.]));
+        }
+        let aim_from = |t: HandleToken| {
+            bridge.lock().doors.target = Some((t, aim::Pick { form_id: 42, distance: 100., source: aim::Source::Collision }));
+        };
+        let mut sim = gate_between_two_worlds();
+        let here = Location { world: 1, interior: None };
+
+        aim_from(behind);
+        assert!(bridge.guest_door(42, true), "not the guest's to drive: the host decides, as before");
+        assert_eq!(bridge.take_rig_intent(), Some(42));
+        assert!(!bridge.request_door(&mut sim, None, 42, here));
+
+        aim_from(own);
+        assert!(!bridge.guest_door(42, true), "the door is used in this game, as on foot");
+        assert_eq!(bridge.take_rig_intent(), None);
+        assert!(bridge.request_door(&mut sim, None, 42, here));
+        let travel = Travel { world: Some(2), interior: None, feet: [500., 600., 10.], heading_deg: 0., pitch_deg: None };
+        assert!(bridge.confirm_door(&mut sim, None, 42, travel, true));
+        assert!(bridge.lock().doors.carries_player(&travel), "the trip takes them and the horse");
     }
 
     #[test]
