@@ -27,6 +27,9 @@ local SEATS = {
     { x = 16.0, y = -6.0, z = 16.0 },
 }
 local WHEELBASE = 140.0
+-- On foot: where the player got to since the last frame's work, and the time it took.
+local walked_to = nil
+local walked_for = 0.0
 local spawned = false
 
 local fn_drive_demo = nil
@@ -265,6 +268,7 @@ function on_init()
         },
     }))
 
+    events.subscribe("tick")
     events_v02.subscribe("movement-tick")
     events_v02.subscribe("vehicle-impact")
     events_v02.subscribe("input-action")
@@ -451,10 +455,24 @@ local function tick_buggy(feet, dt)
     update_hud(st.speed_kmh, st.rpm)
 end
 
+function on_event(kind, _data)
+    if kind == "tick" and walked_to ~= nil then
+        local feet, dt = walked_to, walked_for
+        walked_to, walked_for = nil, 0.0
+        tick_buggy(feet, dt)
+    end
+end
+
 function on_event_v02(kind, data)
     if kind == "movement-tick" then
         if data.actor == PLAYER then
-            tick_buggy(data.feet, data.dt)
+            if seated then
+                tick_buggy(data.feet, data.dt)
+            else
+                -- Once a frame, in "tick": behind a loading screen these come by the hundred.
+                walked_to = data.feet
+                walked_for = math.min(walked_for + data.dt, 0.1)
+            end
         end
     elseif kind == "input-action" and data.pressed then
         if data.name == "buggy.spawn" then
