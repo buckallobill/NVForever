@@ -405,3 +405,35 @@ fn a_travel_ends_the_seat_and_leaves_the_player_where_it_put_them() {
         assert_eq!((last.attached, last.reason, last.position), (false, "travel", feet));
     }
 }
+
+/// The mount's rig released before the travel, or the mod getting the player off after it:
+/// neither puts them back.
+#[test]
+fn a_travel_outlasts_a_released_rig_and_a_mods_own_dismount() {
+    for released_first in [true, false] {
+        let (mut world, b, own) = setup();
+        sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+        let to = crate::Travel { world: None, interior: None, feet: [9000., 0., 2.], heading_deg: 0., pitch_deg: None };
+        if released_first {
+            b.lock().attachments.release(token(1));
+        }
+        assert!(b.player_travels(&to));
+        if !released_first {
+            b.apply_actions(&[Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DetachActor {
+                    token: token(2),
+                    exit: AttachmentExit { exit_offset: None, safe_drop: false, impulse: None },
+                },
+            }]);
+        }
+        world.resource_scope(|world, mut phys: Mut<PhysState>| {
+            place_dismounted_player(&mut phys, &mut world.resource_mut::<Player>(), to.feet);
+        });
+        world.run_system_once(attachments::follow).unwrap();
+        assert_eq!(world.resource::<Player>().feet, to.feet, "released first: {released_first}");
+        let seat = world.resource::<PlayerSeat>();
+        assert!(seat.hold.is_none() && !seat.attached);
+        assert_eq!(b.take_attachment_events(&own).last().unwrap().reason, "travel");
+    }
+}
