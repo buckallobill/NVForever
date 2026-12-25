@@ -404,6 +404,9 @@ pub struct TweakSettings {
     pub blackjack_total: bool,
     /// `bSlotsAutoSpinHotkey`: W held spins the slot machine again each time it stops.
     pub slots_hold_to_spin: bool,
+    /// Casino Speed: how fast blackjack, roulette and the slots play out (each player's
+    /// own view only; nothing of it is sent).
+    pub casino_speed: crate::casino_speed::CasinoSpeed,
     /// `bTalkWhileSneakingIfShiftIsHeld`: Shift held while sneaking talks to a person
     /// instead of picking their pocket.
     pub shift_talks_sneaking: bool,
@@ -802,6 +805,17 @@ fn take_date_style(world: &mut World, text: &str) -> bool {
     }
 }
 
+fn take_casino_speed(world: &mut World, text: &str) -> bool {
+    let names: Vec<String> = crate::casino_speed::CasinoSpeed::ALL.iter().map(|s| s.name().to_string()).collect();
+    let Some(i) = choice_of(text, &names, |v| choice_index(v, crate::casino_speed::CasinoSpeed::ALL.len())) else { return false };
+    if let Some(mut t) = world.get_resource_mut::<TweakSettings>() {
+        t.casino_speed = crate::casino_speed::CasinoSpeed::from_index(i);
+        true
+    } else {
+        false
+    }
+}
+
 fn take_companion_pip(world: &mut World, text: &str) -> bool {
     let names: Vec<String> = COMPANION_COLOURS.iter().map(|(n, _)| (*n).to_string()).collect();
     let Some(i) = choice_of(text, &names, |v| choice_index(v, COMPANION_COLOURS.len())) else { return false };
@@ -988,6 +1002,7 @@ impl Default for TweakSettings {
             weapon_cnd_flash_below: 0.0,
             blackjack_total: false,
             slots_hold_to_spin: false,
+            casino_speed: crate::casino_speed::CasinoSpeed::X1,
             shift_talks_sneaking: false,
             tab_closes_terminals: false,
             tab_back_in_pause: false,
@@ -2074,6 +2089,27 @@ impl Plugin for TweaksPlugin {
         switch!(app, "pause-on-load", "Pause On Load", "A loaded save starts in the pause menu instead of straight into play. (Stewie's Tweaks bPauseOnSaveLoad)", game.pause_on_load);
         switch!(app, "swap-ammo-holstered", "Swap Ammo While Holstered", "Ammo Swap changes the ammo type with the weapon put away; it reloads when drawn. (Stewie's Tweaks bSwapAmmoWithWeaponHolstered)", game.swap_ammo_holstered);
         switch!(app, "slots-hold-to-spin", "Slots: Hold to Spin", "Holding W at a slot machine spins it again each time the reels stop. (Stewie's Tweaks bSlotsAutoSpinHotkey)", slots_hold_to_spin);
+        add_choice_list(
+            app,
+            Setting {
+                key: "tweak-casino-speed",
+                group: GROUP,
+                label: "Casino Speed",
+                note: "How fast blackjack, roulette and the slots play out: cards, wheel, reels and the pauses between. Only your own screen; the results are the same.",
+                switches: "",
+                get: |_| false,
+                set: |_, _| {},
+                slider: None,
+            },
+            ChoiceList {
+                names: |_| crate::casino_speed::CasinoSpeed::ALL.iter().map(|s| s.name().to_string()).collect(),
+                chosen: |w| w.get_resource::<TweakSettings>().map_or(crate::casino_speed::CasinoSpeed::X1, |t| t.casino_speed).name().to_string(),
+                pick: take_casino_speed,
+                save: |w| w.get_resource::<TweakSettings>().map_or(crate::casino_speed::CasinoSpeed::X1, |t| t.casino_speed).name().to_string(),
+                load: take_casino_speed,
+                ask_keep: false,
+            },
+        );
         switch!(app, "no-auto-continue-dialogue", "Click to Continue Dialogue", "In a conversation each line waits for a click before the next, giving time to read. (Stewie's Tweaks bNoAutoContinueDialog)", game.no_auto_continue_dialogue);
         switch!(app, "shift-talks-sneaking", "Shift to Talk While Sneaking", "While sneaking, holding Shift talks to a person instead of picking their pocket. (Stewie's Tweaks bTalkWhileSneakingIfShiftIsHeld)", shift_talks_sneaking);
         switch!(app, "no-quest-set-on-objective", "No Active Quest From New Objectives", "With no quest active, a new objective does not make its quest the active one. (Stewie's Tweaks bDontSetQuestWhenObjectivesAdded)", game.no_quest_set_on_objective);

@@ -24,13 +24,15 @@ pub struct MachineSpin {
     pub spin: u32,
     /// What the last spin's line paid, times the bet, once its reels stopped.
     pub paid: Option<u32>,
+    /// The Casino Speed of the player at the machine (this game's own setting).
+    pub speed: crate::casino_speed::CasinoSpeed,
 }
 
 impl MachineSpin {
     /// Where each reel stands at `now`, in stops.
     pub fn positions(&self, now: f32) -> [f32; REELS] {
         match self.spinning {
-            Some((since, from)) => reel_positions(self.reel.len(), from, self.stops, now - since),
+            Some((since, from)) => reel_positions(self.reel.len(), from, self.stops, self.speed.clock(now - since)),
             None => self.stops.map(|s| s as f32),
         }
     }
@@ -56,7 +58,7 @@ pub fn track(screen: Res<SlotsScreen>, mut machines: ResMut<SlotMachines>) {
             _ => None,
         };
         let paid = matches!(s.phase, Phase::Paid { .. }).then(|| rules::multiple(s.line()));
-        let entry = MachineSpin { casino: s.casino, symbols: s.symbols.clone(), reel: s.reel.clone(), stops: s.stops, spinning, spin: s.spins, paid };
+        let entry = MachineSpin { casino: s.casino, symbols: s.symbols.clone(), reel: s.reel.clone(), stops: s.stops, spinning, spin: s.spins, paid, speed: s.speed };
         if machines.0.get(&m) != Some(&entry) {
             machines.0.insert(m, entry);
         }
@@ -73,12 +75,23 @@ mod tests {
     #[test]
     fn a_spin_turns_then_stands() {
         let reel: Vec<u8> = (0..14).map(|i| (i % 7) as u8).collect();
-        let mut m = MachineSpin { casino: FormId(1), symbols: vec![], reel, stops: [3, 4, 5], spinning: Some((10.0, [0, 0, 0])), spin: 1, paid: None };
+        let mut m = MachineSpin { casino: FormId(1), symbols: vec![], reel, stops: [3, 4, 5], spinning: Some((10.0, [0, 0, 0])), spin: 1, paid: None, speed: crate::casino_speed::CasinoSpeed::default() };
         assert_eq!(m.positions(10.0), [0.0, 0.0, 0.0]);
         let end = m.positions(20.0);
         assert_eq!(end.map(|p| p.round() as usize % 14), [3, 4, 5]);
         m.spinning = None;
         assert_eq!(m.positions(20.0), [3.0, 4.0, 5.0]);
         assert_eq!(m.line(), [3, 4, 5]);
+    }
+
+    #[test]
+    fn a_faster_casino_speed_turns_the_reels_through_their_spin_sooner() {
+        let reel: Vec<u8> = (0..14).map(|i| (i % 7) as u8).collect();
+        let mut m = MachineSpin { casino: FormId(1), symbols: vec![], reel, stops: [3, 4, 5], spinning: Some((0.0, [0, 0, 0])), spin: 1, paid: None, speed: crate::casino_speed::CasinoSpeed::default() };
+        // 1.6 s in: still turning at the original's pace, standing at 3x.
+        assert!(m.positions(1.6).iter().any(|p| p.fract() != 0.0 || *p < 3.0));
+        m.speed = crate::casino_speed::CasinoSpeed::X3;
+        assert_eq!(m.positions(1.6).map(|p| p.round() as usize % 14), [3, 4, 5]);
+        assert_eq!(m.line(), [3, 4, 5], "the line is the spin's own");
     }
 }
