@@ -66,9 +66,21 @@ struct Live {
     retired: bool,
     /// The mod has heard already that the seat ended.
     told: bool,
+    /// A door has put the mount down, and its pose is not read there yet: where the rider
+    /// waits until it is.
+    landing: Option<[f32; 3]>,
+    /// Where the rider is kept this frame instead of at the mount's pose (a door trip).
+    held: Option<[f32; 3]>,
 }
 
 impl Live {
+    /// The rig or vehicle the seat is on.
+    fn mount(&self) -> Option<HandleToken> {
+        match &self.spec.anchor {
+            ActorAnchor::Rig(t, _) | ActorAnchor::Vehicle(t, _) => Some(*t),
+            ActorAnchor::Reference(_) => None,
+        }
+    }
     /// A travel put the player down at `feet`: the seat ends there, whatever else was to end it.
     fn travel(&mut self, feet: [f32; 3]) {
         self.origin = Some(feet);
@@ -226,10 +238,19 @@ impl Seats {
             a.stop("load");
         }
     }
+    /// A door has put `mount` down: the pose read before that is of the place left. Each
+    /// rider waits at `feet` until the mount's pose is read at the arrival.
+    pub(super) fn mount_moved(&mut self, mount: HandleToken, feet: impl Fn(u32) -> [f32; 3]) {
+        for a in self.live.values_mut().filter(|a| a.mount() == Some(mount)) {
+            a.sample = None;
+            a.landing = Some(feet(a.actor));
+        }
+    }
     pub(super) fn post_physics(
         &self,
         phys: &mut PhysState,
         updates: &mut Vec<(u32, [f32; 3])>,
+        doors: &super::doors::State,
     ) -> Option<([f32; 3], [f32; 3], bool)> {
         let mut player = None;
         for a in self.live.values() {
@@ -238,7 +259,10 @@ impl Seats {
                 continue;
             }
             let Some(pose) = a.pose() else { continue };
-            let velocity = if a.spec.carry_velocity {
+            // As in `follow`: nobody is put back at the place a door trip has left.
+            let wait = doors.waiting(a.actor, a.mount()).or(a.held);
+            let pos = wait.unwrap_or(pose.pos);
+            let velocity = if a.spec.carry_velocity && wait.is_none() {
                 a.velocity.to_array()
             } else {
                 [0.; 3]
@@ -247,13 +271,16 @@ impl Seats {
                 if let Some(ch) = phys.player.as_mut() {
                     ch.set_velocity(velocity);
                 }
-                player = Some((pose.pos, velocity, true));
+                player = Some((pos, velocity, true));
             } else {
                 if let Some(npc) = phys.npcs.get_mut(&a.actor) {
-                    phys.world.place_character(&mut npc.ch, pose.pos);
+                    phys.world.place_character(&mut npc.ch, pos);
                     npc.ch.set_velocity(velocity);
                 }
-                updates.push((a.actor, pose.pos));
+                // Between the two places the door writes where they are.
+                if wait.is_none() {
+                    updates.push((a.actor, pos));
+                }
             }
         }
         player
@@ -345,6 +372,8 @@ impl Phase2dState {
                 old_pov: None,
                 retired: false,
                 told: false,
+                landing: None,
+                held: None,
             },
         );
     }
@@ -397,6 +426,10 @@ impl Phase2dBridge {
         }
         solid
     }
+    /// Where a door trip keeps `actor` while it is between the two places.
+    pub fn door_wait(&self, actor: u32) -> Option<[f32; 3]> {
+        self.lock().doors.waiting(actor, None)
+    }
     pub fn attachment_poses(&self) -> Vec<AttachmentPose> {
         let st = self.lock();
         st.attachments
@@ -409,7 +442,13 @@ impl Phase2dBridge {
                         .attachments
                         .vehicle_pose(a.actor, (v.last_state.pos, v.last_state.rot));
                 }
-                a.pose()
+                let mut pose = a.pose()?;
+                // Just put down by a door: the pose read is still of the place left.
+                let arrived = st.doors.waiting(a.actor, a.mount()).is_none();
+                if let Some(at) = a.landing.or(a.held.filter(|_| arrived)) {
+                    pose.pos = at;
+                }
+                Some(pose)
             })
             .collect()
     }
@@ -602,9 +641,14 @@ pub(super) fn follow(
         if st.coop_guest_mode {
             a.stop("guest");
         }
+        // Between the two places of a door trip the mount still stands at the place left.
+        let between = st.doors.waiting(a.actor, a.mount());
         if a.actor == PLAYER_REF && seat.moved_away {
             seat.moved_away = false;
-            a.travel(player.feet);
+            // The trip's own travel takes the seat along.
+            if between.is_none() {
+                a.travel(player.feet);
+            }
         }
         let sample = resolve(
             a,
@@ -615,7 +659,10 @@ pub(super) fn follow(
             refs.as_deref(),
         )
         .filter(|f| f.valid());
-        if let Some(frame) = sample {
+        // The frame after a door put the mount down its pose is not read there yet.
+        let wait = between.or_else(|| a.landing.take().filter(|_| sample.is_none()));
+        a.held = wait;
+        if let Some(frame) = sample.or(a.last.filter(|_| wait.is_some())) {
             if let Some(last) = a.last.filter(|_| dt > 0. && a.exit.is_none()) {
                 let delta = Vec3::from_array(frame.pos) - Vec3::from_array(last.pos);
                 a.velocity = if delta.length() > crate::tick_interp::TELEPORT_UNITS {
@@ -624,19 +671,21 @@ pub(super) fn follow(
                     delta / dt
                 };
             }
-            if matches!(a.spec.anchor, ActorAnchor::Reference(_))
-                && !phys.cells.is_empty()
-                && !phys.ready_at(frame.pos)
-            {
-                a.stop("anchor-gone");
-            }
-            if !matches!(a.spec.anchor, ActorAnchor::Rig(..))
-                && (Quat::from_array(frame.rot) * Vec3::Z).z < 0.
-            {
-                a.stop("flip");
-            }
-            if a.spec.fall_speed.is_some_and(|speed| a.velocity.z < -speed) {
-                a.stop("fall");
+            if wait.is_none() {
+                if matches!(a.spec.anchor, ActorAnchor::Reference(_))
+                    && !phys.cells.is_empty()
+                    && !phys.ready_at(frame.pos)
+                {
+                    a.stop("anchor-gone");
+                }
+                if !matches!(a.spec.anchor, ActorAnchor::Rig(..))
+                    && (Quat::from_array(frame.rot) * Vec3::Z).z < 0.
+                {
+                    a.stop("flip");
+                }
+                if a.spec.fall_speed.is_some_and(|speed| a.velocity.z < -speed) {
+                    a.stop("fall");
+                }
             }
             if a.exit.is_none() {
                 a.last = Some(frame);
@@ -655,7 +704,7 @@ pub(super) fn follow(
                     *slot = None;
                 }
             }
-            let mut spot = a.origin.unwrap_or_default();
+            let mut spot = wait.or(a.origin).unwrap_or_default();
             if let Some(frame) = a.last {
                 if a.actor == PLAYER_REF {
                     seat.attached = false;
@@ -670,7 +719,7 @@ pub(super) fn follow(
                         seat.look = [0.; 2];
                     }
                 }
-                if !matches!(reason, "travel" | "load" | "actor-gone") {
+                if wait.is_none() && !matches!(reason, "travel" | "load" | "actor-gone") {
                     let verified = landing(&mut phys, a, frame, exit);
                     spot = verified.unwrap_or_else(|| frame.apply(a.spec.options).pos);
                     let p = &mut *phys;
@@ -727,12 +776,14 @@ pub(super) fn follow(
             seat.seated = true;
             seat.aloft = false;
             seat.speed = a.velocity.length();
-            lock_player(&mut phys, &mut player, &mut seat, pose.pos);
+            lock_player(&mut phys, &mut player, &mut seat, wait.unwrap_or(pose.pos));
             seat.attached = true;
             seat.seated = true;
             seat.leave = false;
             seat.look = [0.; 2];
-            aim(&mut player, pose.rot, &a.spec);
+            if wait.is_none() {
+                aim(&mut player, pose.rot, &a.spec);
+            }
             if let Some(c) = control.as_deref_mut() {
                 if !a.spec.gunner {
                     c.trigger = false;
@@ -755,10 +806,11 @@ pub(super) fn follow(
         } else {
             let p = &mut *phys;
             if let Some(npc) = p.npcs.get_mut(&a.actor) {
-                p.world.place_character(&mut npc.ch, pose.pos);
+                p.world.place_character(&mut npc.ch, wait.unwrap_or(pose.pos));
             }
             if let Some(r) = sim
                 .as_deref_mut()
+                .filter(|_| wait.is_none())
                 .and_then(|s| s.world.get(FormId(a.actor)).ok())
             {
                 r.pos = pose.pos;
