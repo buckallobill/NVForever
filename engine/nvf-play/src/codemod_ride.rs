@@ -872,6 +872,8 @@ pub struct RideToggle {
     pillion: std::collections::HashMap<Entity, u32>,
     /// True while this client is a co-op guest (Activating a bike requests pillion seat on host).
     coop_guest: bool,
+    /// The driver asked to get off while it rolled: it brakes to a stop first.
+    leaving: bool,
     /// Pending co-op guest bike activate toggle (root entity) captured by `activate()`.
     guest_bike_toggle: Option<Entity>,
     /// Bike root this local player is riding as a pillion passenger (co-op guest).
@@ -1795,6 +1797,14 @@ impl RideToggle {
         self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
     }
 
+    /// Whether the driver gets off now. A rolling bike brakes first; a second press while it
+    /// does gets off at once.
+    fn gets_off(&mut self, pressed: bool, rolls: bool) -> bool {
+        let now = if self.leaving { pressed || !rolls } else { pressed && !rolls };
+        self.leaving = !now && (self.leaving || pressed);
+        now
+    }
+
     /// The keyframed chassis collider (`fnv_phys::Key::Ref` id) of a bike root, if it has
     /// one: camera rays that frame the bike leave its own body out with it.
     pub fn chassis_ref(&self, root: Entity) -> Option<u32> {
@@ -2379,8 +2389,12 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     if ride.coop_guest && ride.local_pillion.is_some() {
         let controls = RideControls::read(&input);
         ride.guest_controls = if burns { controls.with_both_pedals(&input) } else { controls };
+        if let Some(kmh) = ride.guest_driver_speed.filter(|_| ride.leaving) {
+            ride.guest_controls = ride.guest_controls.to_a_stop(kmh);
+        }
     }
     let own_keys = ride.handling.lift > 0.0;
+    let leaving = ride.leaving;
     let Some(m) = ride.mounted.as_mut() else {
         return;
     };
@@ -2393,6 +2407,9 @@ fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: Re
     let airborne = m.suspension.airborne();
     let controls = if own_keys { controls.with_own_keys(&input, airborne) } else { controls };
     m.controls = if burns { controls.with_both_pedals(&input) } else { controls };
+    if leaving {
+        m.controls = m.controls.to_a_stop(m.speed);
+    }
 }
 
 fn control_analog(input: &ControlInput, c: Control) -> f32 {
@@ -2481,6 +2498,13 @@ impl RideControls {
             weight_shift: forward.clamp(-1.0, 1.0),
             handbrake,
         }
+    }
+
+    /// The driver is getting off ([`RideToggle::leaving`]): the bike brakes, whatever the pedals
+    /// say, and is still steered. Short of a stoppie; backwards the gas is the brake.
+    fn to_a_stop(self, speed: f32) -> Self {
+        let (gas, brake) = if speed > 0.0 { (0.0, 0.6) } else if speed < 0.0 { (0.6, 0.0) } else { (0.0, 0.0) };
+        Self { gas, brake, weight_shift: 0.0, handbrake: false, ..self }
     }
 
     /// With a burnout to be had, W and S held together are both pedals; on the movement axis the
@@ -3216,6 +3240,9 @@ const CHASSIS_BOXES: [([f32; 3], [f32; 3]); 3] = [
     ([31.5, 0.0, 51.8], [28.0, 11.2, 14.0]),
     ([33.25, 0.0, 70.7], [8.75, 28.0, 6.3]),
 ];
+
+/// A bike slower than this, game units/s, stands: its driver steps off.
+const LEAVE_SPEED: f32 = 8.0;
 
 /// Feet on a bike, from its middle: forward and sideways reach, least and greatest height.
 const UNDERFOOT: [f32; 4] = [90.0, 32.0, 15.0, 110.0];
@@ -7592,18 +7619,25 @@ fn activate(
         return false;
     }
     if let Some(pillion_root) = ride.local_pillion {
-        if !pressed {
-            return false;
+        // Behind somebody there is no brake to pull.
+        let rolls = ride.guest_driver_speed.is_some_and(|kmh| kmh.abs() / 3.6 * UNITS_PER_M > LEAVE_SPEED);
+        if !ride.gets_off(pressed, rolls) {
+            return pressed;
         }
         ride.guest_bike_toggle = Some(pillion_root);
         return true;
     }
-    if ride.mounted.is_some() {
-        if !pressed && !bridge.is_some_and(|b| b.ride_dismount()) {
-            return false;
+    if let Some(m) = ride.mounted.as_ref() {
+        let rolls = m.speed.abs() > LEAVE_SPEED;
+        if !bridge.is_some_and(|b| b.ride_dismount()) && !ride.gets_off(pressed, rolls) {
+            return pressed;
         }
+        ride.leaving = false;
         rider.dismount(&mut ride);
         return true;
+    }
+    if ride.leaving {
+        ride.leaving = false;
     }
     if rider.vehicle_took_seat()
         || rider.seat.hold.is_some()
@@ -8999,6 +9033,24 @@ mod tests {
         let mut ride = app.world_mut().resource_mut::<RideToggle>();
         assert_eq!(ride.take_guest_bike_toggle(), Some(root));
         assert!(ride.mounted.is_none());
+    }
+
+    #[test]
+    fn a_rolling_bike_stops_before_its_driver_gets_off() {
+        let mut ride = RideToggle::default();
+        assert!(ride.gets_off(true, false), "a standing bike is left at once");
+        assert!(!ride.gets_off(false, false) && !ride.gets_off(false, true));
+        assert!(!ride.gets_off(true, true) && ride.leaving);
+        assert!(!ride.gets_off(false, true) && ride.leaving);
+        assert!(ride.gets_off(false, false) && !ride.leaving, "once it stands");
+        assert!(!ride.gets_off(true, true) && ride.gets_off(true, true), "a second press does not wait");
+        let held = RideControls { gas: 1.0, steer: 0.4, ..default() };
+        let c = held.to_a_stop(700.0);
+        assert!(c.gas == 0.0 && c.brake > 0.0 && c.brake < STOPPIE_HARD_BRAKE && c.steer == 0.4);
+        let c = held.to_a_stop(-100.0);
+        assert!(c.gas > 0.0 && c.brake == 0.0);
+        let c = held.to_a_stop(0.0);
+        assert!(c.gas == 0.0 && c.brake == 0.0);
     }
 
     #[test]
