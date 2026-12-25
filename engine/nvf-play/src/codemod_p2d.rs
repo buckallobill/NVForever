@@ -3569,7 +3569,7 @@ pub(crate) fn post_physics_vehicles(
                 place_dismounted_player(phys,&mut player,feet);
                 phys.codemod_set_velocity(PLAYER_REF,[0.;3]);
             }
-            let Phase2dState { vehicles, attachments, .. } = &mut *st;
+            let Phase2dState { vehicles, attachments, doors, .. } = &mut *st;
             let seats = attachments.active().then_some(&*attachments);
             if let Some(a) = seats {
                 // Nonvehicle seats bypass the player's normal movement loop. Queue
@@ -3667,6 +3667,10 @@ pub(crate) fn post_physics_vehicles(
                     let world_pos = attached.map_or_else(
                         || transform_point(v.last_state.pos, v.last_state.rot, local), |p| p.pos);
                     if *actor == PLAYER_REF {
+                        // Between the two places of a door trip the seat is still at the
+                        // place left: the rider waits at the arrival, as in
+                        // `pre_physics_vehicles`, or the arrival's cells unload again.
+                        let world_pos = doors.arrival_hold(v.token).unwrap_or(world_pos);
                         seat.seated = true;
                         seat.aloft = v.aloft();
                         seat.speed = Vec3::from_array(v.last_state.linear_vel).length();

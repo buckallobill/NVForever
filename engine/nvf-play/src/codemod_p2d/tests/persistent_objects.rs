@@ -333,3 +333,67 @@ fn a_guest_saves_its_own_vehicles_and_trunks_whatever_the_host_does_to_them() {
     });
     assert_eq!(guest.build_save_section(&sim).as_ref(), Some(&home));
 }
+
+/// A truck through the Freeside North gate was sent back: after the travel the step's end
+/// put the driver back in the seat at the place left, so the arrival's cells unloaded and
+/// no landing spot had collision.
+#[test]
+fn a_driver_waits_at_the_arrival_while_a_gate_trip_is_under_way() {
+    use crate::phys::PhysState;
+    use bevy::ecs::message::Messages;
+    const TRUCK: [f32; 3] = [-9400.0, 111875.0, 4337.0];
+    const ARRIVAL: [f32; 3] = [8288.0, 6896.0, 1019.41];
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, false);
+    let t = persistent(&b, &own, 1, "truck");
+    b.test_set_vehicle_pose(t, TRUCK, [0.0, 0.0, 0.0, 1.0]);
+    b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+    let mut world = World::new();
+    world.insert_resource(b.clone());
+    world.init_resource::<crate::furniture::PlayerSeat>();
+    world.insert_resource(crate::player::Player {
+        heading: 0.0,
+        pitch: 0.0,
+        eye_height: 0.0,
+        feet: TRUCK,
+        body_eye: None,
+        body_view: None,
+        placed: None,
+    });
+    let mut phys = PhysState::default();
+    let cell = phys.cell_at(TRUCK);
+    phys.cells.insert(cell, Default::default());
+    phys.place_player(TRUCK, 60.0, 1000.0);
+    world.insert_resource(phys);
+    world.insert_resource(Time::<()>::default());
+    world.insert_resource(State::new(crate::PlayState::Playing));
+    world.init_resource::<NextState<crate::PlayState>>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    world.run_system_once(post_physics_vehicles).unwrap();
+    let seated = world.resource::<crate::player::Player>().feet;
+    assert!((seated[0] - TRUCK[0]).abs() < 200.0, "in the truck: {seated:?}");
+
+    // The gate's travel: the player is put at the arrival, the truck not yet.
+    b.lock().doors.depart_for_test(
+        t,
+        crate::Travel {
+            world: Some(0x0012_D94D),
+            interior: None,
+            feet: ARRIVAL,
+            heading_deg: -139.3,
+            pitch_deg: None,
+        },
+    );
+    world.resource_mut::<PhysState>().place_player(ARRIVAL, 60.0, 1000.0);
+    world.resource_mut::<crate::furniture::PlayerSeat>().travelled();
+    for _ in 0..3 {
+        world.run_system_once(post_physics_vehicles).unwrap();
+        assert_eq!(world.resource::<crate::player::Player>().feet, ARRIVAL);
+        let body = world.resource::<PhysState>().player.as_ref().unwrap().feet;
+        assert!((body[0] - ARRIVAL[0]).abs() < 1.0 && (body[1] - ARRIVAL[1]).abs() < 1.0, "{body:?}");
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        assert_eq!(world.resource::<crate::furniture::PlayerSeat>().hold, Some(ARRIVAL));
+    }
+}
