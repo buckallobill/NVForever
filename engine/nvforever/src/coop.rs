@@ -3940,15 +3940,16 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
-/// How far (level distance, game units) a body a mod holds down in its rig lies from its
-/// character before the guests are told the body's place [design: a fall on the spot stays as it was].
+/// How far (level distance, game units) a body held down in a mod's rig, or knocked down,
+/// lies from its character before the guests are told the body's place [design: a fall on
+/// the spot stays as it was].
 const BODY_AWAY: f32 = 256.0;
 
 /// An NPC a mod dragged off in its rig is sent where its body is (`bodies`:
-/// `MotionFrame::stunned_at`). Its character stays where it fell until it gets up, and the
-/// guests near an NPC are told by the place sent: a settler dragged 110 m behind a horse
-/// was not sent to a guest beside the horse, and was not drawn there until it got up
-/// [observed in NVForever, 2026-12-25].
+/// `MotionFrame::stunned_at`, then its ragdoll while it lies knocked down). Its character
+/// stays where it fell until it gets up, and the guests near an NPC are told by the place
+/// sent: a settler dragged 110 m behind a horse was not sent to a guest beside the horse,
+/// and was not drawn there until it got up [observed in NVForever, 2026-12-25].
 fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>) {
     for n in npcs {
         if let Some(&at) = bodies.get(&n.reference).filter(|at| (at[0] - n.feet[0]).hypot(at[1] - n.feet[1]) > BODY_AWAY) {
@@ -3967,7 +3968,7 @@ fn share_npcs(
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
     (mut sim, actor_world, time, combat): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>, Option<Res<nvf_play::combat::Combat>>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
-    motion: Option<Res<nvf_play::codemod_p4a::MotionFrame>>,
+    (motion, phys): (Option<Res<nvf_play::codemod_p4a::MotionFrame>>, Option<Res<nvf_play::phys::PhysState>>),
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
@@ -4289,9 +4290,16 @@ fn share_npcs(
         *told = npcs.len();
         info!("co-op: sending the guests {} NPCs", npcs.len());
     }
-    if let Some(m) = motion.as_deref() {
-        at_their_bodies(&mut npcs, &m.stunned_at);
+    // Let go, the body is the engine's until it gets up, and still lies where it was dragged.
+    let mut bodies = motion.as_deref().map(|m| m.stunned_at.clone()).unwrap_or_default();
+    if let Some(p) = phys.as_deref() {
+        for n in npcs.iter().filter(|n| n.has(npc_flag::KNOCKED)) {
+            if let Some(b) = p.world.ragdoll_nodes(n.reference).and_then(|b| b.into_iter().flatten().next()) {
+                bodies.insert(n.reference, b.translation);
+            }
+        }
     }
+    at_their_bodies(&mut npcs, &bodies);
     // The replication build sends them on its compact stream (`replication`).
     // One not drawn here any more is not known to swim or fly; its leg stays as it was.
     let mut states = Vec::new();
