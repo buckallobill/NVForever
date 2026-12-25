@@ -493,6 +493,24 @@ fn catch_up(from: [f32; 3], to: [f32; 3], run: f32, dt: f32) -> [f32; 3] {
     [from[0] + d[0] * k, from[1] + d[1] * k, from[2] + d[2] * k]
 }
 
+/// The farthest from the host's place a guest's copy gets up from where it lies here, game
+/// units [design: twice [`CATCH_UP_MAX`]; its rise would slide it faster than a run]. Farther,
+/// it is at the host's place once it rises.
+const RISE_MAX: f32 = 2.0 * CATCH_UP_MAX;
+
+/// Where a guest draws the host's actor while it gets up: from where it lay here (`laid`) to
+/// where the host has it (`host`), with `left` of the way to go
+/// ([`crate::knockouts::KnockedOut::rising`]). `None` when that is further than [`RISE_MAX`].
+/// Not judged while all of the way is left, the first 40 % of the clip: the host's place is
+/// where the NPC stood before it went down until the host has laid it over its body there and
+/// told so. One that lay still is told of once a second and drawn up to 0.6 s behind: somebody
+/// dragged 124 units was drawn where they had stood for the first half second of getting up
+/// [observed in NVForever, 2026-12-25].
+fn rises_at(laid: [f32; 3], host: [f32; 3], left: f32) -> Option<[f32; 3]> {
+    let near = (laid[0] - host[0]).hypot(laid[1] - host[1]) <= RISE_MAX;
+    (left >= 1.0 || near).then(|| std::array::from_fn(|i| host[i] + (laid[i] - host[i]) * left))
+}
+
 /// The length of one update of the walks of an hour passed in the Wait menu, seconds
 /// [our choice].
 const WAITED_STEP: f32 = 0.25;
@@ -5324,6 +5342,8 @@ pub fn drive(
     // Getting up where the ground under the body is not as high as where it will stand:
     // drawn this far over its feet's ground, less and less ([`KnockedOut::lift`]).
     let lifts: HashMap<u32, f32> = knocked_out.iter().map(|(v, k)| (v.0, k.lift(now))).filter(|(_, lift)| *lift != 0.0).collect();
+    // A co-op guest's getting up: from where they lie here ([`rises_at`]).
+    let rising: HashMap<u32, ([f32; 3], f32, f32)> = if remote.is_some() { knocked_out.iter().filter_map(|(v, k)| Some((v.0, k.rising(now)?))).collect() } else { HashMap::new() };
     let _span = info_span!("ai::draw_and_place").entered();
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
@@ -5415,7 +5435,11 @@ pub fn drive(
         // A co-op guest's actor the host draws: where the host draws it, a short jump
         // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
         let host_pose = remote.and_then(|m| m.get(&r.actor.0));
-        let feet = if host_pose.is_some() {
+        // Getting up here: its feet, and the heading it lay with, with the share left of it.
+        let rise = rising.get(&r.actor.0).filter(|_| host_pose.is_some()).and_then(|&(laid, heading, left)| Some((rises_at(laid, w.feet, left)?, heading, left)));
+        let feet = if let Some((feet, ..)) = rise {
+            feet
+        } else if host_pose.is_some() {
             let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
             if r.spawned && visible && !on {
                 catch_up(r.drawn_feet, w.feet, top, dt)
@@ -5440,6 +5464,7 @@ pub fn drive(
         };
         let step = [feet[0] - r.drawn_feet[0], feet[1] - r.drawn_feet[1]];
         let moving = match host_pose {
+            _ if rise.is_some() => false,
             Some(pose) => pose.walks(step[0].hypot(step[1]), dt),
             None => agent.activity == Activity::Travelling && step[0].hypot(step[1]) > 1e-4,
         };
@@ -5500,6 +5525,7 @@ pub fn drive(
             carried_off: core.carried_off.contains(&r.actor.0),
             instant: core.instant_speaker == Some(r.actor),
         }, dt);
+        let heading = rise.map_or(heading, |(_, lay, left)| heading + heading_delta(heading, lay) * left);
         let strafe = r.aim_heading.is_some();
         // How a fighter facing its target moves (the fight summary): forward, sideways or
         // back, by the angle between its step and its heading.
@@ -7540,3 +7566,25 @@ mod wait_door_tests;
 #[cfg(test)]
 #[path = "residents/moved_seat_tests.rs"]
 mod moved_seat_tests;
+
+#[cfg(test)]
+mod rising_tests {
+    use super::*;
+
+    /// A guest's copy gets up from where it lies here and ends at the host's place; from too
+    /// far off, it is there as it rises.
+    #[test]
+    fn a_copy_rises_from_where_it_lies_to_the_hosts_place() {
+        let (laid, host) = ([100.0, 0.0, 10.0], [140.0, 30.0, 20.0]);
+        assert_eq!(rises_at(laid, host, 1.0), Some(laid));
+        assert_eq!(rises_at(laid, host, 0.5), Some([120.0, 15.0, 15.0]));
+        assert_eq!(rises_at(laid, host, 0.0), Some(host));
+        // Either side of the farthest; the host's place is the old one yet as it begins, so
+        // how far off it is counts later.
+        for (off, near) in [(124.0, true), (RISE_MAX - 1.0, true), (RISE_MAX + 1.0, false), (7731.0, false)] {
+            let far = [host[0] + off, host[1], host[2]];
+            assert_eq!(rises_at(far, host, 1.0), Some(far), "{off} units off");
+            assert_eq!(rises_at(far, host, 0.99).is_some(), near, "{off} units off");
+        }
+    }
+}
