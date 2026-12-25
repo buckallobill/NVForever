@@ -974,9 +974,9 @@ fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 }
 
 /// At a vehicle's bars or wheel the hands are posed on them and the arm cannot come up, so
-/// the menus go on the screen. A passenger's arms are free.
+/// the menus go on the screen, for a co-op guest who drives too. A passenger's arms are free.
 fn at_the_controls(ride: Option<&crate::codemod_ride::RideToggle>, seats: Option<&crate::codemod_p2d::Phase2dBridge>) -> bool {
-    ride.is_some_and(|r| r.is_mounted())
+    ride.is_some_and(|r| r.lamp_driver_root().is_some())
         || seats.and_then(|s| s.player_seat_company()).is_some_and(|(role, _)| role == fnv_codemod::phase2d::SeatRole::Driver)
 }
 
@@ -1671,6 +1671,19 @@ mod tests {
         assert_eq!((p.phase, p.clip_time, p.saved_pov), (Phase::Down, 0.0, None));
         p.warming = None;
         assert!(!p.shown() && !p.on_arm());
+    }
+
+    #[test]
+    fn a_guest_at_a_bikes_bars_gets_the_screen_menus_and_one_behind_them_the_arm() {
+        let mut ride = crate::codemod_ride::RideToggle::default();
+        assert!(!at_the_controls(Some(&ride), None));
+        ride.set_coop_guest(true);
+        ride.set_local_pillion(Some(World::new().spawn_empty().id()), None);
+        assert!(!at_the_controls(Some(&ride), None), "behind the driver");
+        ride.set_guest_driver_speed(Some(0.0));
+        assert!(at_the_controls(Some(&ride), None), "driving, standing still");
+        ride.set_local_pillion(None, None);
+        assert!(!at_the_controls(Some(&ride), None));
     }
 
     #[test]
