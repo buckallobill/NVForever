@@ -14,7 +14,7 @@
 //!   got up differ (each game runs its own ragdoll): the difference is taken off over the
 //!   second half of the clip, while the body rises, so the puppet ends on its player
 //!   without a snap [design: adjust discrepancies while they get up, try not
-//!   to snap/teleport] ([`BLEND_FROM`]). A corpse that stays down is left where it lies. It starts when the revived player's own body starts (its state stops
+//!   to snap/teleport] ([`gap_left`]). A corpse that stays down is left where it lies. It starts when the revived player's own body starts (its state stops
 //!   saying `flag::LYING`), so both screens see it get up together. Without a body, a ragdoll pose or a clip, the puppet is drawn anew
 //!   standing, as before. Log: `co-op: <name> gets up face up (<clip>, 2.3 s)`.
 //! - **Reviving one.** This player's revive waits for the downed player's game to take it
@@ -29,7 +29,7 @@ use super::{label, Coop, Puppet};
 use fnv_sim::FormId;
 use fnv_util::words::{tr, trf};
 use nvf_coop::net::revive_answer;
-use crate::knockouts::{bone, face_up, pelvis_head};
+use crate::knockouts::{bone, face_up, gap_left, pelvis_head};
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Locomotion};
 use crate::player_knockdown::GetUpEase;
@@ -136,26 +136,11 @@ pub(super) enum Rising {
     /// Its get-up clip starts this frame: the ragdoll's pelvis and head (world space).
     Align { pelvis: Vec3, head: Vec3, length: f32 },
     /// The clip plays from `start` for `length` seconds (of `Time`), laid over the body at
-    /// `laid` (the puppet's transform): left from [`BLEND_FROM`] of the clip on.
+    /// `laid` (the puppet's transform), left over the rising part of the clip ([`gap_left`]).
     Up { start: f32, length: f32, laid: Transform },
 }
 
-/// The share of the get-up clip after which the puppet is moved from where its body lay
-/// toward its player, finished at the clip's end [design: the lying part of the clip is
-/// not slid along the ground; the rising part hides the move].
-const BLEND_FROM: f32 = 0.4;
-
-/// How much of the lay-over is left at time `t` of a get-up of `length` seconds: 1 until
-/// [`BLEND_FROM`] of it, then down to 0 at its end, eased.
-fn left(t: f32, length: f32) -> f32 {
-    if length <= 0.0 {
-        return 0.0;
-    }
-    let u = ((t / length - BLEND_FROM) / (1.0 - BLEND_FROM)).clamp(0.0, 1.0);
-    1.0 - u * u * (3.0 - 2.0 * u)
-}
-
-/// Where the puppet is drawn with `k` of the lay-over left ([`left`]): at `laid`, or on the
+/// Where the puppet is drawn with `k` of the lay-over left ([`gap_left`]): at `laid`, or on the
 /// way from there to its player, who stands at `feet` turned `yaw`. The place itself is kept,
 /// not its way from the player's: that one's told place can change as they get up (they fell
 /// elsewhere than their body came to lie), and the body went along with it.
@@ -266,7 +251,7 @@ pub(super) fn bodies(
                 // Toward where its player stands now (as the puppet will be drawn when
                 // the clip ends), the lay-over taken off as the body rises.
                 if let Some((_, feet, yaw, _)) = p.pose(now - super::DELAY) {
-                    *t = from_lay(laid, feet, yaw, left(now - start, length));
+                    *t = from_lay(laid, feet, yaw, gap_left(now - start, length));
                 }
                 if now >= start + length {
                     commands.entity(e).remove::<Dying>();
@@ -401,16 +386,16 @@ mod tests {
     /// clip's end: no jump when the puppet follows its player again.
     #[test]
     fn the_lay_over_is_taken_off_while_the_body_rises() {
-        assert_eq!(left(0.0, 2.0), 1.0);
-        assert_eq!(left(0.8, 2.0), 1.0, "still lying: not slid along the ground");
-        let mid = left(1.4, 2.0);
+        assert_eq!(gap_left(0.0, 2.0), 1.0);
+        assert_eq!(gap_left(0.8, 2.0), 1.0, "still lying: not slid along the ground");
+        let mid = gap_left(1.4, 2.0);
         assert!(mid > 0.0 && mid < 1.0, "half way through the rise: {mid}");
-        assert!(left(1.9, 2.0) < 0.05, "nearly there at the end");
-        assert_eq!(left(2.0, 2.0), 0.0, "on its player when the clip ends");
-        assert_eq!(left(5.0, 2.0), 0.0);
+        assert!(gap_left(1.9, 2.0) < 0.05, "nearly there at the end");
+        assert_eq!(gap_left(2.0, 2.0), 0.0, "on its player when the clip ends");
+        assert_eq!(gap_left(5.0, 2.0), 0.0);
         let mut last = 1.0;
         for i in 0..=40 {
-            let k = left(i as f32 * 0.05, 2.0);
+            let k = gap_left(i as f32 * 0.05, 2.0);
             assert!(k <= last, "never back");
             assert!(last - k < 0.1, "no step larger than a tenth in 0.05 s");
             last = k;
@@ -423,10 +408,10 @@ mod tests {
     fn a_body_getting_up_stays_where_it_was_laid_whatever_its_players_place() {
         let laid = Transform::from_xyz(100.0, -50.0, 8.0).with_rotation(Quat::from_rotation_z(2.5));
         for (feet, yaw) in [([110.0, -40.0, 8.0], 0.0), ([570.0, 320.0, 16.0], -1.2)] {
-            let still = from_lay(laid, feet, yaw, left(0.5, 2.0));
+            let still = from_lay(laid, feet, yaw, gap_left(0.5, 2.0));
             assert!(still.translation.distance(laid.translation) < 1e-3, "{still:?}");
             assert!(still.rotation.angle_between(laid.rotation) < 1e-2, "{still:?}");
-            let up = from_lay(laid, feet, yaw, left(2.0, 2.0));
+            let up = from_lay(laid, feet, yaw, gap_left(2.0, 2.0));
             assert!(up.translation.distance(Vec3::from_array(feet)) < 1e-3, "{up:?}");
             assert!(up.rotation.angle_between(Quat::from_rotation_z(-yaw)) < 1e-2, "{up:?}");
         }

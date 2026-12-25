@@ -86,6 +86,30 @@ impl KnockedOut {
         let left = left.clamp(0.0, 1.0);
         lift * left * left * (3.0 - 2.0 * left)
     }
+
+    /// Getting up on a co-op guest: where it was laid over its ragdoll to do so (feet and
+    /// heading, game space), and how much of the way there from the host's place is left at
+    /// `now` ([`gap_left`]).
+    pub(crate) fn rising(&self, now: f32) -> Option<([f32; 3], f32, f32)> {
+        let Phase::Rising { clip, until, at, heading, .. } = &self.phase else { return None };
+        let length = clip.clip.length();
+        Some((at.to_array(), *heading, gap_left(now - (until - length), length)))
+    }
+}
+
+/// The share of a get-up clip after which an actor is moved from where its body lay toward
+/// where another game has it, there at the clip's end [design: the lying part of the clip is
+/// not slid along the ground; the rising part hides the move].
+const GAP_FROM: f32 = 0.4;
+
+/// How much of the way between the two places is left at time `t` of a get-up of `length`
+/// seconds: 1 until [`GAP_FROM`] of it, then down to 0 at its end, eased.
+pub(crate) fn gap_left(t: f32, length: f32) -> f32 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    let u = ((t / length - GAP_FROM) / (1.0 - GAP_FROM)).clamp(0.0, 1.0);
+    1.0 - u * u * (3.0 - 2.0 * u)
 }
 
 enum Phase {
@@ -94,9 +118,9 @@ enum Phase {
     /// pelvis and head were there (world space).
     Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
-    /// put to start it (`at`) and must not be moved by anything until the end. Its body
-    /// began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]).
-    Rising { clip: Arc<BoundClip>, until: f32, at: Vec3, lift: f32 },
+    /// put to start it (`at`, turned to `heading`) and must not be moved by anything until
+    /// the end, but for a co-op guest's ([`KnockedOut::rising`]). Its body began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]).
+    Rising { clip: Arc<BoundClip>, until: f32, at: Vec3, heading: f32, lift: f32 },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -450,7 +474,7 @@ fn lay_over(
         }
         // The propagated transforms are still the last picture's: how it lay.
         commands.entity(e).insert(GetUpEase::of(e, rig, &globals, length));
-        ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation, lift };
+        ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift };
     }
 }
 
@@ -591,11 +615,31 @@ mod got_up_tests {
         let clip = crate::ragdoll::tests::clip();
         let length = clip.clip.length();
         let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
-        let rising = ko(Phase::Rising { clip, until: 10.0 + length, at: Vec3::ZERO, lift: 20.0 });
+        let rising = ko(Phase::Rising { clip, until: 10.0 + length, at: Vec3::ZERO, heading: 0.0, lift: 20.0 });
         assert_eq!((rising.lift(10.0), rising.lift(10.0 + length), rising.lift(11.0 + length)), (20.0, 0.0, 0.0));
         let steps: Vec<f32> = (0..=60).map(|i| rising.lift(10.0 + length * i as f32 / 60.0)).collect();
         assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.6), "{steps:?}");
         assert_eq!(ko(Phase::Down).lift(10.0), 0.0);
+    }
+
+    /// A co-op guest's copy keeps the place it was laid at while it still lies in the clip,
+    /// and is at the host's when the clip ends, with no jump on the way.
+    #[test]
+    fn the_way_to_the_hosts_place_is_gone_when_the_clip_ends() {
+        let clip = crate::ragdoll::tests::clip();
+        let length = clip.clip.length();
+        let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
+        let rising = ko(Phase::Rising { clip, until: 10.0 + length, at: Vec3::new(1.0, 2.0, 3.0), heading: 0.5, lift: 0.0 });
+        let left = |part: f32| {
+            let (at, heading, left) = rising.rising(10.0 + length * part).unwrap();
+            assert_eq!((at, heading), ([1.0, 2.0, 3.0], 0.5));
+            left
+        };
+        assert_eq!((left(0.0), left(0.39), left(1.01), left(2.5)), (1.0, 1.0, 0.0, 0.0));
+        let steps: Vec<f32> = (0..=120).map(|i| left(i as f32 / 120.0)).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.03), "{steps:?}");
+        assert!(ko(Phase::Down).rising(10.0).is_none());
+        assert_eq!(gap_left(1.0, 0.0), 0.0, "no clip");
     }
 }
 
