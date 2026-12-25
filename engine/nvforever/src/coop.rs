@@ -3641,8 +3641,7 @@ fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>) {
 fn share_npcs(
     mut coop: ResMut<Coop>,
     actors: Query<(&RefVisual, &Transform, Option<&Locomotion>, Option<&WeaponHold>, Has<Dying>, &InheritedVisibility, Option<&crate::furniture::OnFurniture>, Option<&crate::outfits::Dressed>, Option<&crate::creature_stance::CreatureStance>), (With<crate::limbs::ActorRig>, Without<Puppet>)>,
-    fighters: Res<Fighters>,
-    mut attacks: MessageReader<PlayAttack>,
+    (fighters, mut attacks): (Res<Fighters>, MessageReader<PlayAttack>),
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
     (mut sim, actor_world, time): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
