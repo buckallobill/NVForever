@@ -20,6 +20,7 @@ use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2a::{
     validate_asset_path, validate_vfs_sound_path, InitialAudioDecision, MusicLayerSpec,
+    CameraScreen, CameraView, MAX_CAMERA_SCREENS,
     Phase2aAction, Phase2aCommand, Phase2aHost, SoundSource, WeatherStateSnapshot,
     MAX_STOP_FADE_MS,
 };
@@ -86,9 +87,41 @@ pub struct Phase2aBridge {
     weather: Arc<RwLock<WeatherStateSnapshot>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
     ahead: Arc<Mutex<Ahead>>,
+    camera_screens: Arc<Mutex<CameraScreens>>,
+}
+
+/// The camera pictures the mods show, by owner, object and part.
+pub type CameraScreens = BTreeMap<(OwnerScope, HandleToken, CameraScreen), CameraView>;
+
+/// Bring `screens` up to date with one action.
+fn note_camera_screen(screens: &mut CameraScreens, action: &Phase2aAction) {
+    match action {
+        Phase2aAction::Command(Phase2aCommand::ShowCamera { owner, token, screen, view }) => {
+            let key = (owner.clone(), *token, screen.clone());
+            let Some(view) = view else {
+                screens.remove(&key);
+                return;
+            };
+            if !screens.contains_key(&key) && screens.keys().filter(|(o, ..)| o == owner).count() >= MAX_CAMERA_SCREENS {
+                warn!("codemod {}: more than {MAX_CAMERA_SCREENS} camera pictures, one left out", owner.mod_id);
+                return;
+            }
+            screens.insert(key, *view);
+        }
+        Phase2aAction::Scope(ScopeEvent::HandlesReleased { owner, released }) => {
+            screens.retain(|(o, token, _), _| o != owner || !released.iter().any(|(t, _)| t == token));
+        }
+        Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => screens.retain(|(o, ..), _| o != owner),
+        _ => {}
+    }
 }
 
 impl Phase2aBridge {
+    /// The camera pictures the mods show now.
+    pub fn camera_screens(&self) -> std::sync::MutexGuard<'_, CameraScreens> {
+        self.camera_screens.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Register a loaded mod's canonical root directory for confined `assets/...` reads,
     /// and decode its sounds in the background: decoded at first play, a vehicle's engine
     /// loops held up the frame that started them.
@@ -253,6 +286,7 @@ impl Phase2aHost for Phase2aBridge {
     }
 
     fn apply_action(&self, action: Phase2aAction) {
+        note_camera_screen(&mut self.camera_screens(), &action);
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
             Phase2aAction::Command(command) => match command {
@@ -288,6 +322,9 @@ impl Phase2aHost for Phase2aBridge {
                 | Phase2aCommand::StopSoundFade { .. } => {
                     q.audio_actions.push(Phase2aAction::Command(command));
                 }
+
+                // Kept as state, not queued.
+                Phase2aCommand::ShowCamera { .. } => {}
             },
             Phase2aAction::Scope(event) => {
                 q.weather_actions.push(Phase2aAction::Scope(event.clone()));

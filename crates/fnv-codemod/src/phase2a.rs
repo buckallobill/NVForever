@@ -198,6 +198,36 @@ pub struct PuffMotion {
     pub camera_fade: f32,
 }
 
+/// Most camera pictures one mod shows at once. The engine draws at most as many in all.
+pub const MAX_CAMERA_SCREENS: usize = 8;
+pub const MIN_CAMERA_SCREEN_PX: u32 = 16;
+pub const MAX_CAMERA_SCREEN_PX: u32 = 1024;
+
+/// The part of a placed object that shows a camera's picture: a node of its model, a
+/// material's name, or both.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CameraScreen {
+    pub node: Option<String>,
+    pub material: Option<String>,
+}
+
+/// A camera carried by the object its picture is shown on, in the object's own axes (x right,
+/// y forward, z up) and game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraView {
+    /// From the middle of the screen.
+    pub offset: [f32; 3],
+    pub direction: [f32; 3],
+    pub up: [f32; 3],
+    /// Vertical, in degrees.
+    pub fov: f32,
+    pub near: f32,
+    pub width: u32,
+    pub height: u32,
+    /// Left and right swapped, as in a mirror.
+    pub flip: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecalSpec {
     pub position: [f32; 3],
@@ -323,6 +353,13 @@ pub enum Phase2aCommand {
         spec: ParticleEmitterSpec,
         /// `None` for the plain puff.
         motion: Option<PuffMotion>,
+    },
+    /// `view` `None` switches the screen off.
+    ShowCamera {
+        owner: OwnerScope,
+        token: HandleToken,
+        screen: CameraScreen,
+        view: Option<CameraView>,
     },
     BurstParticles {
         owner: OwnerScope,
@@ -929,6 +966,38 @@ pub fn validate_puff_motion(m: &PuffMotion) -> Result<(), String> {
     validate_range(m.drag, 0.0, 20.0, "drag")?;
     validate_range(m.swirl, 0.0, 1000.0, "swirl")?;
     validate_range(m.camera_fade, 0.0, 4096.0, "camera-fade")
+}
+
+pub fn validate_camera_screen(screen: &CameraScreen) -> Result<(), String> {
+    if screen.node.is_none() && screen.material.is_none() {
+        return Err("the screen needs a node, a material or both".into());
+    }
+    for name in [&screen.node, &screen.material].into_iter().flatten() {
+        if name.is_empty() || name.len() > MAX_BONE_NAME_BYTES || name.chars().any(char::is_control) {
+            return Err(format!("screen names must be 1..={MAX_BONE_NAME_BYTES} bytes without control characters"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_camera_view(view: &CameraView) -> Result<(), String> {
+    validate_vec3_max_mag(view.offset, 4096.0, "offset")?;
+    validate_nonzero_vec3(view.direction, "direction")?;
+    validate_nonzero_vec3(view.up, "up")?;
+    let ([a, b, c], [x, y, z]) = (view.direction, view.up);
+    let length = |v: [f32; 3]| v.iter().map(|n| n * n).sum::<f32>().sqrt();
+    let across = length([b * z - c * y, c * x - a * z, a * y - b * x]);
+    if !across.is_finite() || across < 1e-3 * length(view.direction) * length(view.up) {
+        return Err("direction and up must not point the same way".into());
+    }
+    validate_range(view.fov, 1.0, 150.0, "fov")?;
+    validate_range(view.near, 1.0, 4096.0, "near")?;
+    for px in [view.width, view.height] {
+        if !(MIN_CAMERA_SCREEN_PX..=MAX_CAMERA_SCREEN_PX).contains(&px) {
+            return Err(format!("width and height must be {MIN_CAMERA_SCREEN_PX} to {MAX_CAMERA_SCREEN_PX}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_decal_spec(spec: &DecalSpec) -> Result<(), String> {

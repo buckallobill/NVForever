@@ -531,6 +531,15 @@ function on_init()
     assert(vehicles.set_grips(h, {open_l=0/0}) == nil)
     assert(vehicles.set_grips(bike, {turn=true}) == nil)
     assert(vehicles.set_grips(h, nil))
+    local glass = {node="body", material="Glass"}
+    local back = {direction={x=0, y=-1, z=0}, fov=20, height=80, flip=true}
+    assert(vfx.show_camera(h, glass, back))
+    assert(vfx.show_camera(h, glass, nil))
+    assert(vfx.show_camera(h, {}, back) == nil)
+    back.up = {x=0, y=2, z=0}
+    assert(vfx.show_camera(h, glass, back) == nil)
+    back.up, back.width = nil, 4096
+    assert(vfx.show_camera(h, glass, back) == nil)
     assert(vehicles.set_hit_material("buggy", "metal"))
     local set, whynot = vehicles.set_hit_material("buggy", "leather")
     assert(set == nil and whynot.message:find("leather") and whynot.message:find("hollow_metal"))
@@ -559,6 +568,14 @@ end
     assert_eq!(puffs, [None, Some(crate::phase2a::PuffMotion {
         growth: 6.0, wind: 0.24, rise: 0.0, drag: 2.3, swirl: 0.0, camera_fade: 0.0,
     })], "what is left out keeps the plain puff's value");
+    let shown: Vec<_> = effects.actions().into_iter().filter_map(|a| match a {
+        Phase2aAction::Command(Phase2aCommand::ShowCamera { view, .. }) => Some(view),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, [Some(crate::phase2a::CameraView {
+        offset: [0.0; 3], direction: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0],
+        fov: 20.0, near: 5.0, width: 256, height: 80, flip: true,
+    }), None]);
     assert!(rec.snapshot().iter().any(|a| matches!(a,
         Phase2dAction::Command { command: Phase2dCommand::DefineVehicle { spec }, .. }
         if spec.drive_kind == crate::phase2d::DriveKind::Tracked

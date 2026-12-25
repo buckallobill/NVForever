@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
+mod screens;
+
 /// Base render order for extra cameras (well before the main camera `0` and 3D scope
 /// lens `-4`, so projected textures are up to date before the main pass draws them) [design].
 const EXTRA_CAMERA_BASE_ORDER: isize = -10;
@@ -141,6 +143,16 @@ impl Plugin for ExtraCameraPlugin {
                 .before(SimulationLightSystems::UpdateDirectionalLightCascades)
                 .before(CameraUpdateSystems),
         );
+        app.init_resource::<screens::ObjectScreens>().add_systems(
+            PostUpdate,
+            // After the scripts' cameras, which come first in the shared limit.
+            screens::sync
+                .after(sync)
+                .before(VisibilitySystems::UpdateFrusta)
+                .before(VisibilitySystems::VisibilityPropagate)
+                .before(SimulationLightSystems::UpdateDirectionalLightCascades)
+                .before(CameraUpdateSystems),
+        );
     }
 }
 
@@ -186,15 +198,40 @@ type LiveCameras<'w, 's> = Query<
 
 type MainCamQuery<'w, 's> = Query<'w, 's, (&'static Projection, &'static DistanceFog), (With<PlayerCamera>, Without<ExtraCameraTag>)>;
 
-fn target_image(images: &mut Assets<Image>, px: u32) -> Handle<Image> {
+fn target_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
     let mut image = Image::new_uninit(
-        Extent3d { width: px, height: px, depth_or_array_layers: 1 },
+        Extent3d { width, height, depth_or_array_layers: 1 },
         TextureDimension::D2,
         TextureFormat::Rgba16Float,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     image.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     images.add(image)
+}
+
+/// A camera that draws the world into `image`.
+fn camera_bundle(name: String, order: isize, image: &Handle<Image>, projection: PerspectiveProjection, fog: DistanceFog, tf: Transform) -> impl Bundle {
+    (
+        Name::new(name),
+        ExtraCameraTag,
+        Camera3d::default(),
+        Camera { order, is_active: true, ..default() },
+        RenderTarget::Image(ImageRenderTarget::from(image.clone())),
+        Hdr,
+        Tonemapping::Linear,
+        Msaa::Off,
+        Projection::Perspective(projection),
+        fog,
+        // Render world and water only; exclude `ARMS_LAYER` and `DECAL_LAYER`
+        // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
+        // The weather's flat clouds too while the volumetric clouds take their place in
+        // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
+        RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
+        // On the current seamless doors place's slot (place_layers.rs).
+        crate::place_layers::SlotAware,
+        tf,
+        GlobalTransform::from(tf),
+    )
 }
 
 fn node_label(e: Entity, nodes: &NodesRead, rig: &RigNames) -> String {
@@ -719,7 +756,7 @@ fn sync_game_with_cache(
 
         let img = if let Some(live) = state.active.get_mut(key) {
             if live.pixel_size != proj.pixel_size {
-                let new_img = target_image(&mut images, proj.pixel_size);
+                let new_img = target_image(&mut images, proj.pixel_size, proj.pixel_size);
                 live.image = new_img.clone();
                 live.pixel_size = proj.pixel_size;
                 if let Ok((_, mut rt, ..)) = live_cams.get_mut(live.camera_entity) {
@@ -756,34 +793,15 @@ fn sync_game_with_cache(
             }
             live.image.clone()
         } else {
-            let img = target_image(&mut images, proj.pixel_size);
+            let img = target_image(&mut images, proj.pixel_size, proj.pixel_size);
             let camera_entity = commands
-                .spawn((
-                    Name::new(format!("ExtraCamera {}", cam.name)),
-                    ExtraCameraTag,
-                    Camera3d::default(),
-                    Camera { order, is_active: true, ..default() },
-                    RenderTarget::Image(ImageRenderTarget::from(img.clone())),
-                    Hdr,
-                    Tonemapping::Linear,
-                    Msaa::Off,
-                    Projection::Perspective(PerspectiveProjection {
-                        fov: fov_rad,
-                        near: 5.0,
-                        far: main_far,
-                        aspect_ratio: 1.0,
-                        ..default()
-                    }),
+                .spawn(camera_bundle(
+                    format!("ExtraCamera {}", cam.name),
+                    order,
+                    &img,
+                    PerspectiveProjection { fov: fov_rad, near: 5.0, far: main_far, aspect_ratio: 1.0, ..default() },
                     main_fog.clone(),
-                    // Render world and water only; exclude `ARMS_LAYER` and `DECAL_LAYER`
-                    // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
-                    // The weather's flat clouds too while the volumetric clouds take their place in
-                    // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
-                    RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
-                    // On the current seamless doors place's slot (place_layers.rs).
-                    crate::place_layers::SlotAware,
                     cam_tf,
-                    cam_global,
                 ))
                 .id();
             state.active.insert(

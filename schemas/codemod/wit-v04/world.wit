@@ -1292,6 +1292,37 @@ interface water {
     surface-at: func(point: vec3) -> result<option<f32>, error>;
 }
 
+// Gated by `vfx.draw` (api = "0.4").
+interface camera-screens {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+
+    /// Which part of the object shows the picture: a node of its model, a material's name, or
+    /// both. The first drawn piece that fits.
+    record screen { node: option<string>, material: option<string> }
+
+    /// Directions are in the object's own axes: x right, y forward, z up.
+    record view {
+        /// The camera's place from the middle of the screen, in game units.
+        offset: vec3,
+        /// Where the camera looks, and which way is up.
+        direction: vec3,
+        up: vec3,
+        /// Vertical field of view in degrees.
+        fov: f32,
+        /// Nearer than this (game units) nothing is drawn.
+        near: f32,
+        width: u32,
+        height: u32,
+        /// Left and right swapped, as in a mirror.
+        flip: bool,
+    }
+
+    /// Show what a camera sees on a part of a mesh or vehicle the mod placed; none switches it
+    /// off. The screen goes with the object.
+    show-camera: func(object: owned-handle, screen: screen, view: option<view>) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -1318,6 +1349,7 @@ world code-mod-host-v04 {
     import crosshair;
     import limp-bodies;
     import water;
+    import camera-screens;
 }
 
 world code-mod-v04 {
@@ -1346,6 +1378,7 @@ world code-mod-v04 {
     import crosshair;
     import limp-bodies;
     import water;
+    import camera-screens;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

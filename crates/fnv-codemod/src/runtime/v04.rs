@@ -93,7 +93,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
     dust, rig_chains, ride_crash, vehicle_motion, world_destruct, balance_game, coop_players,
-    item_looks, surface, crosshair, limp_bodies, water,
+    item_looks, surface, crosshair, limp_bodies, water, camera_screens,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1343,6 +1343,42 @@ impl water::Host for Data {
         let point = [point.x, point.y, point.z];
         crate::phase2a::validate_vec3(point, "point").map_err(invalid_arg)?;
         Ok(self.phase2b_host().and_then(|h| h.water_surface_at(point)))
+    }
+}
+
+impl camera_screens::Host for Data {
+    fn show_camera(
+        &mut self,
+        object: camera_screens::OwnedHandle,
+        screen: camera_screens::Screen,
+        view: Option<camera_screens::View>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2a::{validate_camera_screen, validate_camera_view, CameraScreen, CameraView, Phase2aCommand};
+        self.v04_claim_stage("camera-screens", "vfx.draw")?;
+        let token = match HandleKind::from(object.kind) {
+            // Backend 0: a mesh of its own. A vehicle's fitted part has the vehicle there.
+            HandleKind::MeshInstance => self.check_handle_with_subkind(object, HandleKind::MeshInstance, 0)?,
+            _ => self.check_handle(object, HandleKind::Vehicle)?,
+        };
+        let screen = CameraScreen { node: screen.node, material: screen.material };
+        validate_camera_screen(&screen).map_err(invalid_arg)?;
+        let of = |v: types::Vec3| [v.x, v.y, v.z];
+        let view = view.map(|v| CameraView {
+            offset: of(v.offset),
+            direction: of(v.direction),
+            up: of(v.up),
+            fov: v.fov,
+            near: v.near,
+            width: v.width,
+            height: v.height,
+            flip: v.flip,
+        });
+        if let Some(view) = &view {
+            validate_camera_view(view).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_command(&owner, Phase2aCommand::ShowCamera { owner: owner.clone(), token, screen, view });
+        Ok(())
     }
 }
 

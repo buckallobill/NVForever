@@ -745,7 +745,30 @@ fn install_vfx(lua: &Lua) -> Result<()> {
         })?,
     )?;
     if crate::api_version_tuple() >= (0, 4, 0) {
-        use nvforever_codemod::v04::dust;
+        use nvforever_codemod::v04::{camera_screens, dust};
+        lib.set("show_camera", lua.create_function(|lua, (object, screen, view): (Value, Table, Option<Table>)| {
+            let screen = camera_screens::Screen { node: opt_str(&screen, "node")?, material: opt_str(&screen, "material")? };
+            let view = view.map(|t| {
+                let vec = |key: &str, default: Vec3| match t.get::<Value>(key)? {
+                    Value::Nil => Ok(default),
+                    v => parse_vec3_value(&v, key),
+                };
+                Ok::<_, Error>(camera_screens::View {
+                    offset: vec("offset", Vec3 { x: 0.0, y: 0.0, z: 0.0 })?,
+                    direction: parse_vec3_value(&t.get("direction")?, "direction")?,
+                    up: vec("up", Vec3 { x: 0.0, y: 0.0, z: 1.0 })?,
+                    fov: opt_f32(&t, "fov")?.unwrap_or(60.0),
+                    near: opt_f32(&t, "near")?.unwrap_or(5.0),
+                    width: t.get::<Option<u32>>("width")?.unwrap_or(256),
+                    height: t.get::<Option<u32>>("height")?.unwrap_or(256),
+                    flip: t.get::<Option<bool>>("flip")?.unwrap_or(false),
+                })
+            }).transpose()?;
+            match camera_screens::show_camera(handle(&object)?, &screen, view) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("emit_dust", lua.create_function(|lua, t: Table| {
             let spec = dust::DustSpec {
                 pos: parse_vec3_value(&t.get("pos")?, "pos")?,

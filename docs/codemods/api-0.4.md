@@ -31,6 +31,7 @@ checks.
 | `net.sync` *(0.3+)* | `coop-players` | Other players' actors and the friendly-fire setting |
 | `ui.overlay` *(0.2+)* | `crosshair` | Whether the crosshair shows; the player's HUD colour |
 | `game.read` *(0.1+)* | `water` | How high the water stands at a point |
+| `vfx.draw` *(0.2+)* | `camera-screens` | A live camera picture on a part of a mod's own mesh or vehicle |
 | `content.define` *(0.2+)* | `item-looks` | Menu pictures of the mod's own items; hide or show its weapon's held model |
 | `combat.vats` | `combat-vats` | Custom VATS weak points on actors, vehicles, and skinned rigs |
 | `camera.cinematic` | `camera-cinematic` | Declarative multi-track cutscene sequencer with `Esc` skip and state restore |
@@ -214,6 +215,28 @@ local depth = top and hit and math.max(0, top - hit.point.z) or 0
 ```
 
 Placed water counts from above it down to its own bottom. Rays go through water.
+
+## Live camera pictures (`camera-screens`, `vfx.draw`)
+
+`vfx.show_camera(object, screen, view)` shows what a camera sees on a part of a mesh or vehicle the
+mod placed: a mirror, a reversing camera, a security monitor. `screen` names the part by `node`,
+by `material` or by both; the picture is fitted to that part's flat face.
+
+```lua
+vfx.show_camera(car, { node = "body", material = "MirrorGlass" },
+    { direction = { x = 0, y = -1, z = 0 }, fov = 20, width = 256, height = 80, flip = true })
+vfx.show_camera(car, { node = "body", material = "MirrorGlass" }, nil) -- off, its own look again
+```
+
+The camera sits in the middle of the screen, moved by `offset` (game units), and goes with the
+object. `direction` and `up` are in the object's axes: x right, y forward, z up. `fov` is vertical,
+1 to 150 degrees (60). Nothing nearer than `near` is drawn (5). `width` and `height` are 16 to 1024
+pixels (256). `flip` swaps left and right, as a mirror does.
+
+Each picture draws the world once more, so switch it off when nobody looks. The engine pauses a
+picture whose screen is out of view, hidden or seen from behind. All mods together, and the
+game's own scripted cameras, share 8. The object's release, its mod's unload and a new session
+remove the picture.
 
 ## Item looks (`item-looks`, `content.define`)
 

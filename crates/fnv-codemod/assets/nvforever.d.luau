@@ -396,6 +396,10 @@ declare vfx: {
     -- diameter over its first, `wind` its share of the game's wind, `rise` and `swirl` units a second,
     -- `drag` how fast its own speed is lost (per second), `camera_fade` how near the camera it thins out.
     emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number, growth: number?, wind: number?, rise: number?, drag: number?, swirl: number?, camera_fade: number? }) -> (boolean?, HostError?))?,
+    -- API 0.4, vfx.draw: what a camera sees, live, on a part of a mesh or vehicle the mod placed
+    -- (`node`, `material` or both name it). A nil `view` switches it off. Directions are in the
+    -- object's axes (x right, y forward, z up), `offset` is from the middle of the screen.
+    show_camera: ((object: OwnedHandle, screen: { node: string?, material: string? }, view: { direction: Vec3, offset: Vec3?, up: Vec3?, fov: number?, near: number?, width: number?, height: number?, flip: boolean? }?) -> (boolean?, HostError?))?,
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     spawn_decal: (spec: DecalSpec) -> (OwnedHandle?, HostError?),
     set_post_process_layer: (spec: LayerSpec, patch: PostProcessPatch) -> (boolean?, HostError?),
