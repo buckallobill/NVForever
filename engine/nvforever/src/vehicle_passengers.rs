@@ -1322,14 +1322,14 @@ fn collect_live_vehicles(
             .and_then(|b| b.bound_ride_key(world_p.handle_tokens.get(root).ok()?.0))
             .map_or_else(|| vehicle_id_for(&label, ord), |key| mount_seat_id(&key));
 
-        let frame = world_p.ride.as_deref().and_then(|r| r.rising_frame(root))
-            .unwrap_or_else(|| bike_frame_from_rotation(root_tf.rotation));
+        let drawn = bike_frame_from_rotation(root_tf.rotation);
+        let frame = world_p.ride.as_deref().and_then(|r| r.rising_frame(root, drawn)).unwrap_or(drawn);
         let fwd_game = (frame * Vec3::Y).normalize_or(Vec3::Y);
         let up_game = (frame * Vec3::Z).normalize_or(Vec3::Z);
         let right_game = (frame * Vec3::X).normalize_or(Vec3::X);
         let heading = heading_from_fwd(fwd_game);
         let pos_game = space::to_game(root_tf.translation);
-        let rot_game = frame.to_array();
+        let rot_game = drawn.to_array();
 
         let rider_bevy = marker_world_bevy(root, mesh.rider, transforms, parents)
             .unwrap_or(root_tf.translation + Vec3::Y * 45.0);
@@ -1338,8 +1338,9 @@ fn collect_live_vehicles(
             .and_then(|e| marker_world_bevy(root, e, transforms, parents));
         let pillion_bevy = pillion_world_pos_bevy(root_tf, rider_bevy, seat_rear_bevy);
 
-        let rider_game = space::to_game(rider_bevy);
-        let pillion_game = space::to_game(pillion_bevy);
+        let at = Vec3::from_array(pos_game);
+        let [rider_game, pillion_game] =
+            [rider_bevy, pillion_bevy].map(|p| carried(space::to_game(p), (at, drawn), (at, frame)));
 
         let is_mounted_here = mounted_info.is_some_and(|(mr, _, _, _)| mr == root);
         let speed_kmh = mounted_info
@@ -1471,7 +1472,10 @@ pub fn drive_passengers(
             }
         }
         ride.set_coop_guest(is_guest);
-        if !is_guest { ride.set_stand_up_elsewhere([]); }
+        if !is_guest {
+            ride.set_stand_up_elsewhere([]);
+            ride.follow_bikes_elsewhere([]);
+        }
         if !is_host { ride.clear_remote_drivers(); }
     }
 
@@ -2036,6 +2040,20 @@ fn carried(point: [f32; 3], from: (Vec3, Quat), to: (Vec3, Quat)) -> [f32; 3] {
     (to.0 + to.1 * from.1.inverse() * (Vec3::from_array(point) - from.0)).to_array()
 }
 
+impl LiveVehicleInfo {
+    /// A bike's seats and whoever sits on them, at `pos` and turned as `frame`.
+    fn turn_seats(&mut self, pos: Vec3, frame: Quat) {
+        let from = (Vec3::from_array(self.pos_game), self.frame);
+        for seat in &mut self.seats {
+            seat.seat_world_game = carried(seat.seat_world_game, from, (pos, frame));
+        }
+        self.frame = frame;
+        self.fwd_game = frame * Vec3::Y;
+        self.up_game = frame * Vec3::Z;
+        self.heading = heading_from_fwd(self.fwd_game);
+    }
+}
+
 /// Whether a bike's side stand is up on a guest: somebody drives it, or it lies on the ground by
 /// the host's pose (`up` is its up axis, game space).
 fn stand_up(driven: bool, up: Vec3) -> bool {
@@ -2237,16 +2255,8 @@ fn handle_guest_coop_sync(
         }
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
             if matches!(v.kind, LiveVehicleRef::Bike(_)) {
-                let frame = Quat::from_array(rot);
-                let drawn = (Vec3::from_array(v.pos_game), v.frame);
-                for seat in &mut v.seats {
-                    seat.seat_world_game = carried(seat.seat_world_game, drawn, (sample.pos, frame));
-                }
-                v.frame = frame;
+                v.turn_seats(sample.pos, Quat::from_array(rot));
                 v.velocity = replica.velocity_at(now);
-                v.fwd_game = frame * Vec3::Y;
-                v.up_game = frame * Vec3::Z;
-                v.heading = heading_from_fwd(v.fwd_game);
             }
             v.pos_game = pos;
             v.rot_game = rot;
@@ -2436,10 +2446,21 @@ fn handle_guest_coop_sync(
         }
     }
     if let Some(ride) = world_p.ride.as_deref_mut() {
-        ride.set_stand_up_elsewhere(vehicles.iter().filter_map(|v| match v.kind {
-            LiveVehicleRef::Bike(root) if stand_up(state.seats.contains_key(&(v.vehicle_id, 0)), v.up_game) => Some(root),
-            _ => None,
-        }));
+        let bikes: Vec<_> = vehicles.iter().filter_map(|v| match v.kind {
+            LiveVehicleRef::Bike(root) => {
+                Some((root, state.seats.contains_key(&(v.vehicle_id, 0)), Quat::from_array(v.rot_game)))
+            }
+            LiveVehicleRef::Car(_) => None,
+        }).collect();
+        ride.set_stand_up_elsewhere(
+            bikes.iter().filter(|(_, driven, frame)| stand_up(*driven, *frame * Vec3::Z)).map(|(root, ..)| *root),
+        );
+        ride.follow_bikes_elsewhere(bikes);
+        for v in vehicles.iter_mut() {
+            let LiveVehicleRef::Bike(root) = v.kind else { continue };
+            let drawn = Quat::from_array(v.rot_game);
+            v.turn_seats(Vec3::from_array(v.pos_game), ride.rising_frame(root, drawn).unwrap_or(drawn));
+        }
     }
 
     if let Some(ride) = world_p.ride.as_deref_mut() {
@@ -2513,8 +2534,8 @@ fn handle_guest_coop_sync(
                             ..Default::default()
                         };
                         // The driver holds the bars and stands on the pegs, on the bike as drawn now.
-                        let pose = match (world_p.ride_meshes.get(root), transforms.get(root)) {
-                            (Ok((_, mesh, _)), Ok(drawn)) if sidx == 0 => {
+                        let pose = match world_p.ride_meshes.get(root) {
+                            Ok((_, mesh, _)) if sidx == 0 => {
                                 let at = |node: Option<Entity>| {
                                     marker_world_bevy(root, node?, transforms, parents)
                                         .map(|p| Vec3::from_array(space::to_game(p)))
@@ -2527,7 +2548,7 @@ fn handle_guest_coop_sync(
                                 RidePose {
                                     grips: [mesh.grip_l, mesh.grip_r].map(at),
                                     pegs: [mesh.peg_l, mesh.peg_r].map(at),
-                                    ..pose.at_the_bars(drawn.rotation, speed, held, now as f32)
+                                    ..pose.at_the_bars(bike_rotation_from_frame(v.frame), speed, held, now as f32)
                                 }
                             }
                             _ => pose,

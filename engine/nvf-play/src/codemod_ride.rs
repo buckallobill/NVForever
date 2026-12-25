@@ -934,6 +934,9 @@ pub struct RideToggle {
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
     /// Co-op guest: the bikes the host says somebody drives.
     stand_up_elsewhere: std::collections::HashSet<Entity>,
+    /// Co-op guest: the bikes that lie on the ground by the host's pose, and whether somebody
+    /// is standing them up.
+    lying_elsewhere: std::collections::HashMap<Entity, bool>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
     /// The wheels of the bike a co-op guest sits on, front first.
@@ -1736,9 +1739,7 @@ impl RideToggle {
     /// Seat another player on a bike that lies on the ground, turned as `rotation` (Bevy space): it
     /// is stood up under them, as [`mount`] does for the player here. False for a bike that stands.
     pub fn reserve_lying(&mut self, root: Entity, actor: u32, rotation: Quat, rise: Option<RideRise>) -> bool {
-        let forward = rotation * Vec3::X;
-        let upright = bike_rotation((-forward.z).atan2(forward.x), forward.y.clamp(-1.0, 1.0).asin(), 0.0);
-        let lies = -(upright.inverse() * rotation).to_scaled_axis().x;
+        let (.., lies) = bike_angles(rotation);
         let taken = self.remote_bikes.contains_key(&root) || self.parked.contains_key(&root) || self.mounted_root() == Some(root);
         if taken || lies.abs() <= LYING_LEAN {
             return false;
@@ -1919,6 +1920,17 @@ impl RideToggle {
         self.stand_up_elsewhere.extend(bikes);
     }
 
+    /// Every bike on a co-op guest as the host has it: whether somebody drives it, and its frame.
+    /// One that lies there when somebody gets on is being stood up until it is.
+    pub fn follow_bikes_elsewhere(&mut self, bikes: impl IntoIterator<Item = (Entity, bool, Quat)>) {
+        let before = std::mem::take(&mut self.lying_elsewhere);
+        self.lying_elsewhere.extend(bikes.into_iter().filter_map(|(root, driven, frame)| {
+            let lies = bike_angles(bike_rotation_from_frame(frame)).2.abs();
+            let there = if driven { before.contains_key(&root) && lies > REST_BANK } else { lies > LYING_LEAN };
+            there.then_some((root, driven))
+        }));
+    }
+
     pub fn bike_input(&self) -> (f32, f32, f32, bool) {
         let c = self.guest_controls;
         (c.gas, c.steer, c.brake, c.handbrake)
@@ -1944,8 +1956,14 @@ impl RideToggle {
     }
 
     /// While a bike is stood up off the ground: its frame once it is up. Whoever stands it up is
-    /// placed by this; only the hands go with the bike.
-    pub fn rising_frame(&self, root: Entity) -> Option<Quat> {
+    /// placed by this; only the hands go with the bike. `frame` is the one it is drawn at.
+    pub fn rising_frame(&self, root: Entity, frame: Quat) -> Option<Quat> {
+        let another = self.remote_bikes.get(&root).is_some_and(|r| r.stand.as_ref().is_some_and(Settle::lying));
+        if another || self.lying_elsewhere.get(&root) == Some(&true) {
+            // The last of the way they go with the bike, so nothing jumps once it stands.
+            let (yaw, pitch, lean) = bike_angles(bike_rotation_from_frame(frame));
+            return Some(bike_frame_from_rotation(bike_rotation(yaw, pitch, lean.clamp(-REST_BANK, REST_BANK))));
+        }
         let m = self.mounted.as_ref().filter(|m| m.root == root)?;
         m.stand.as_ref().filter(|s| s.lying())?;
         Some(bike_frame_from_rotation(bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean)))
@@ -5713,6 +5731,14 @@ impl PoseEase {
 fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
     Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+}
+
+/// The yaw, pitch and lean [`bike_rotation`] turns into `rotation`.
+fn bike_angles(rotation: Quat) -> (f32, f32, f32) {
+    let forward = rotation * Vec3::X;
+    let (yaw, pitch) = ((-forward.z).atan2(forward.x), forward.y.clamp(-1.0, 1.0).asin());
+    let lean = -(bike_rotation(yaw, pitch, 0.0).inverse() * rotation).to_scaled_axis().x;
+    (yaw, pitch, lean)
 }
 
 impl RidePose {
@@ -11008,7 +11034,7 @@ mod tests {
         assert!(world.get::<Transform>(root).unwrap().rotation.angle_between(lying) < 1e-3);
         let mut ride = world.resource_mut::<RideToggle>();
         assert!(!ride.downed.contains_key(&root));
-        let up = ride.rising_frame(root).expect("being stood up") * Vec3::Z;
+        let up = ride.rising_frame(root, bike_frame_from_rotation(lying)).expect("being stood up") * Vec3::Z;
         assert!(up.z > 0.99, "bodies go by the bike once up: {up}");
         let m = ride.mounted.as_mut().unwrap();
         assert_eq!(m.pose.lean, 0.0, "the ride goes by its own lean");
@@ -11720,12 +11746,38 @@ mod tests {
         let mut ride = world.resource_mut::<RideToggle>();
         assert!(ride.downed.is_empty() && !ride.reserve_driver(root, 42));
         assert!(ride.reserve_lying(root, 42, turned, None));
+        let body = ride.rising_frame(root, bike_frame_from_rotation(turned)).expect("being stood up");
+        assert!((body * Vec3::Z).z > 0.98, "the rider does not lie down with it: {body}");
         for _ in 0..180 {
             tick_riderless(&mut world);
         }
         assert!(drawn_left(&world, root).abs() < 0.2, "it stands again: {}", drawn_left(&world, root));
-        assert_eq!(world.resource::<RideToggle>().remote_driver(root), Some(42));
-        assert!(!world.resource::<RideToggle>().has_thrown_guests());
+        let ride = world.resource::<RideToggle>();
+        assert_eq!(ride.remote_driver(root), Some(42));
+        assert!(!ride.has_thrown_guests());
+        assert!(ride.rising_frame(root, Quat::IDENTITY).is_none(), "up");
+    }
+
+    #[test]
+    fn on_a_guest_whoever_stands_a_bike_up_stays_upright() {
+        let root = Entity::PLACEHOLDER;
+        let at = |lean: f32| bike_frame_from_rotation(bike_rotation(0.7, 0.1, lean));
+        let mut ride = RideToggle::default();
+        let mut body = |driven: bool, lean: f32| {
+            ride.follow_bikes_elsewhere([(root, driven, at(lean))]);
+            ride.rising_frame(root, at(lean))
+        };
+        assert!(body(true, -0.8).is_none(), "leant far into a turn it is only ridden");
+        assert!(body(false, -TIP_ANGLE).is_none(), "nobody is at it");
+        let mut last = body(true, -TIP_ANGLE).expect("being stood up");
+        assert!(last.angle_between(at(-REST_BANK)) < 5e-3, "{last}");
+        for i in 1..=100 {
+            let lean = -TIP_ANGLE * (1.0 - i as f32 / 100.0);
+            let now = body(true, lean).unwrap_or_else(|| at(lean));
+            assert!(now.angle_between(last) < 0.03, "no jump at {lean}");
+            last = now;
+        }
+        assert!(body(true, -0.8).is_none(), "up, and off into a turn");
     }
 
     #[test]
