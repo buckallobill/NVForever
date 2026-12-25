@@ -129,10 +129,15 @@ fn a_look_that_cannot_be_read_is_left_out() {
 #[test]
 fn a_guest_shows_the_hosts_look_and_may_only_wipe() {
     let (b, own, token) = with_look();
+    let home = b.build_surfaces_section();
+    assert!(home.is_some());
     b.set_coop_guest_mode(true);
-    assert!(b.build_surfaces_section().is_none(), "a guest saves none of the host's");
-    let host = b.lock().surfaces.own()[&key()].clone();
-    b.receive_surface(key(), Some(host), fnv_codemod::surface::Dirty::ALL);
+    let mut host = b.lock().surfaces.own()[&key()].clone();
+    Arc::make_mut(&mut host).materials.get_mut("skin").unwrap().layers[1].strength = 0.25;
+    b.receive_surface(key(), Some(host.clone()), fnv_codemod::surface::Dirty::ALL);
+    b.receive_surface(SurfaceKey::Object("objects".into(), "theirs".into()), Some(host), fnv_codemod::surface::Dirty::ALL);
+    b.with_surfaces(Phase2dState::link_surfaces);
+    assert_eq!(b.build_surfaces_section(), home, "a guest saves its own, none of the host's");
     let target = SurfaceTarget::Persist(ONE.into());
     assert_eq!(b.check_surface(&own, &target, false, &[], &look()).unwrap_err().kind, SurfaceErrorKind::Denied);
     write(&b, &own, target, wipe("whole", None));

@@ -1,6 +1,35 @@
 use super::*;
 
+/// A co-op guest's own objects as they were when it became one. From then on the live ones
+/// take the host's poses and looks, and its mods may let go of them.
+pub(super) struct OwnObjects {
+    /// Records no mod has claimed.
+    pub saved: Vec<SavedCodemodVehicle>,
+    pub bound: Vec<SavedCodemodVehicle>,
+    /// Vehicles, whose trunks are read when a save is made.
+    pub live: Vec<LiveVehicle>,
+}
+
+impl OwnObjects {
+    /// The mod and id of each persistent one.
+    pub fn ids(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.saved.iter().chain(&self.bound)
+            .filter_map(|s| Some((s.mod_id.as_str(), s.object.as_ref()?)))
+            .chain(self.live.iter().filter_map(|v| Some((&*v.owner.mod_id, v.object.as_ref()?))))
+            .map(|(mod_id, object)| (mod_id, object.persist_id.as_str()))
+    }
+}
+
 impl Phase2dState {
+    /// What this game would save now, but for the trunks' contents.
+    pub(super) fn own_objects(&self) -> OwnObjects {
+        OwnObjects {
+            saved: self.saved_vehicles.clone(),
+            bound: self.bindings.values().map(objects::Binding::save).collect(),
+            live: self.vehicles.values().cloned().collect(),
+        }
+    }
+
     pub(super) fn spawn_vehicle(
         &mut self,
         owner: OwnerScope,

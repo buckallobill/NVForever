@@ -585,6 +585,8 @@ struct Phase2dState {
     guest_owners: BTreeMap<(String, String), crate::vehicle_custom::VehicleOwner>,
     backend: Option<Arc<dyn ObjectBackend>>,
     guest_data: BTreeMap<(String, String), String>,
+    /// Co-op guest: this game's own objects as they were before the host's, for its saves.
+    own_at_join: Option<persistence::OwnObjects>,
     // Restore the guest's local records when the host's pose, look and dents stop applying.
     local_objects: BTreeMap<HandleToken, LiveVehicle>,
     guest_positions: BTreeMap<HandleToken, [f32; 3]>,
@@ -1637,6 +1639,7 @@ impl Phase2dBridge {
     pub fn set_coop_guest_mode(&self, guest: bool) {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
+            st.own_at_join = guest.then(|| st.own_objects());
             st.coop_guest_mode = guest;
             st.surfaces.set_guest(guest);
             self.publish_activity(&st);
@@ -2227,19 +2230,23 @@ impl Phase2dBridge {
         }
     }
 
+    /// This game's own objects. A co-op guest's are those it had when it joined, never the
+    /// host's.
     pub fn build_save_section(&self, sim: &crate::sim::SimState) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
-        if st.coop_guest_mode {
-            return None;
-        }
+        let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
+            let own = st.own_at_join.as_ref()?;
+            (&own.saved, own.bound.clone(), own.live.iter().collect())
+        } else {
+            (&st.saved_vehicles, st.bindings.values().map(objects::Binding::save).collect(), st.vehicles.values().collect())
+        };
         // Reserve space for identified records before applying the legacy save cap.
-        let mut vehicles: Vec<SavedCodemodVehicle> = st.saved_vehicles.iter()
+        let mut vehicles: Vec<SavedCodemodVehicle> = saved_records.iter()
             .filter(|s| s.object.is_some() && is_valid_saved_vehicle_pose(s.pos, s.rot))
             .take(fnv_save::MAX_CODEMOD_SAVED_VEHICLES)
             .cloned()
             .collect();
-        vehicles.extend(st.bindings.values().map(objects::Binding::save));
-        let mut live: Vec<_> = st.vehicles.values().collect();
+        vehicles.extend(bound);
         live.sort_by_key(|v| v.object.is_none());
         for v in live {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
@@ -2282,7 +2289,7 @@ impl Phase2dBridge {
             vehicles.push(objects::vehicle_snapshot(v, trunk_items));
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
-        for saved in st.saved_vehicles.iter().filter(|s| s.object.is_none()) {
+        for saved in saved_records.iter().filter(|s| s.object.is_none()) {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
                 break;
             }
@@ -2361,6 +2368,8 @@ impl Phase2dBridge {
         st.guest_owners.clear();
         st.ride_power = section.as_ref().map_or_else(BTreeMap::new, |s| s.ride_power.iter().cloned().collect());
         st.saved_vehicles = section.map(|s| s.vehicles).unwrap_or_default();
+        // The link to a host can be there before the save is: these are the guest's own.
+        st.own_at_join = st.coop_guest_mode.then(|| st.own_objects());
     }
 }
 

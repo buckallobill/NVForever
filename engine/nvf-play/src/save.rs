@@ -49,7 +49,8 @@
 //!   game with the character as it is now (`GameSnapshot::with_character_of`): the place,
 //!   the world, quests and time are the guest's own, the inventory, values, level, XP and
 //!   perks are what it has now. So a guest loads back into its own game where it left it,
-//!   with what it gained in the other world. The engine's part is its own game's too,
+//!   with what it gained in the other world. The code mods' objects (vehicles, what is in
+//!   their trunks, looks) are its own game's as well. The engine's part is its own game's too,
 //!   apart from the view, sneak, run, flashlight and the magazine in hand. Outside co-op
 //!   nothing asks for it, and saves are written as before [design].
 //!
@@ -325,6 +326,24 @@ pub struct Solo {
     pub engine: EngineSnapshot,
     /// The header's place, location and game date then.
     pub header: SaveHeader,
+    pub objects: OwnedObjects,
+}
+
+/// The save's parts for the objects code mods made that outlive a load, and their looks.
+#[derive(Clone, Default)]
+pub struct OwnedObjects {
+    pub vehicles: Option<fnv_save::CodemodVehiclesSection>,
+    pub surfaces: Option<fnv_save::SurfacesSection>,
+}
+
+impl OwnedObjects {
+    fn take(world: &World) -> Self {
+        let Some(bridge) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>() else { return Self::default() };
+        Self {
+            vehicles: world.get_resource::<SimState>().and_then(|sim| bridge.build_save_section(sim)),
+            surfaces: bridge.build_surfaces_section(),
+        }
+    }
 }
 
 /// The engine part waiting for the runtime to be restored.
@@ -951,16 +970,12 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     body.codemod_world_v1 = world
         .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
         .and_then(|b| b.export_world_section());
-    body.codemod_vehicles_v1 = world
-        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
-        .and_then(|b| {
-            world
-                .get_resource::<crate::sim::SimState>()
-                .and_then(|sim| b.build_save_section(sim))
-        });
-    body.surfaces_v1 = world
-        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
-        .and_then(|b| b.build_surfaces_section());
+    // A co-op guest's are its own game's, as the world around them is.
+    let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
+        Some(solo) => solo.objects.clone(),
+        None => OwnedObjects::take(world),
+    };
+    (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -1601,8 +1616,14 @@ fn keep_solo(world: &mut World) {
     let Some(game) = game else { return };
     let engine = engine_snapshot(world);
     let header = header(world, SaveKind::Auto, &game, &engine);
-    info!("save: this game kept as the co-op guest's own: {} at {:?}; its saves come back here", header.location, header.place.feet);
-    world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header }))));
+    let objects = OwnedObjects::take(world);
+    info!(
+        "save: this game kept as the co-op guest's own: {} at {:?}, with {} code mod object(s) and {} look(s); its saves come back here",
+        header.location, header.place.feet,
+        objects.vehicles.as_ref().map_or(0, |s| s.vehicles.len()),
+        objects.surfaces.as_ref().map_or(0, |s| s.surfaces.len()),
+    );
+    world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header, objects }))));
     // Its guest saves add only what it finds from here on, never what an earlier save of
     // this run found (#7744).
     if let Some(mut data) = world.get_resource_mut::<crate::pipboy::data::DataState>() {
@@ -2052,7 +2073,7 @@ mod tests {
         let base = world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.snapshot();
         assert_eq!(base.player.xp, 0.0);
         let header = header(&world, SaveKind::Auto, &base, &engine);
-        world.insert_resource(SoloBase(Some(Box::new(Solo { game: base, engine, header }))));
+        world.insert_resource(SoloBase(Some(Box::new(Solo { game: base, engine, header, objects: OwnedObjects::default() }))));
         {
             let mut state = world.resource_mut::<ScriptState>();
             let game = &mut state.rt.as_mut().unwrap().game;

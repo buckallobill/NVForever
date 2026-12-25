@@ -78,6 +78,7 @@ one while a lobby is open (docs/design/coop-shared-progress.md, `nvf_coop`).
 |---|---|---|
 | A guest's own game as it was when it joined (place, world, quests, time) | in memory while it is a guest | `nvf_play::save::KeepSolo` asks, `SoloBase` holds |
 | A guest's save | its own game with the character as it is now: the place, world, quests and time are its own; inventory, values, level, XP and perks are what it has now | `save_now` with `SoloBase`, `GameSnapshot::with_character_of` |
+| Its own code mod objects (vehicles, what is in their trunks, bound rides and meshes) and their looks | the save's `codemod_vehicles_v1` and `surfaces_v1`, as its own game had them when it joined; never the host's objects | `SoloBase` (`OwnedObjects`), `Phase2dBridge::build_save_section`, `build_surfaces_section` |
 | What the host's story gave or took (its quest items, the perks its scripts gave) | taken off the guest's save, except the unique rewards of the stages it claimed | `fnv_game::coop_story` (`CoopStory::undo_on`) |
 | The character's stable ID | `PlayerState::character_id`, made at its first join as a guest | `Game::ensure_character_id` |
 | Stages it claimed, reputation from its own acts in them | `PlayerState::claims` (`coop_joint::ClaimLedger`), replayed when its own world next loads, then cleared | `Game::replay_claims`, `nvf_play::save::replay_claims` |
