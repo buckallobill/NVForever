@@ -973,9 +973,16 @@ fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     commands.insert_resource(PipBoyScreen { image, camera, on_model: false, pointer: None, scale: 1.0 });
 }
 
+/// At a vehicle's bars or wheel the hands are posed on them and the arm cannot come up, so
+/// the menus go on the screen. A passenger's arms are free.
+fn at_the_controls(ride: Option<&crate::codemod_ride::RideToggle>, seats: Option<&crate::codemod_p2d::Phase2dBridge>) -> bool {
+    ride.is_some_and(|r| r.is_mounted())
+        || seats.and_then(|s| s.player_seat_company()).is_some_and(|(role, _)| role == fnv_codemod::phase2d::SeatRole::Driver)
+}
+
 /// The Pip-Boy is up while the player's inventory is open, and in first person (on the
 /// arm; the screen menu leaves the view alone).
-fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
+fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, tweaks: Option<Res<crate::tweaks::TweakSettings>>, ride: Option<Res<crate::codemod_ride::RideToggle>>, seats: Option<Res<crate::codemod_p2d::Phase2dBridge>>) {
     if pip.manual_pose { return; }
     let inventory = active.0.as_ref().is_some_and(|m| m.mode == Mode::Inventory);
     if inventory && !matches!(pip.phase, Phase::Raising | Phase::Up) {
@@ -989,7 +996,8 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
                 pip.page = page;
                 pip.tabs[page.index()] = tab;
             }
-            pip.frame = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+            let on_screen = !use_pipboy.on || at_the_controls(ride.as_deref(), seats.as_deref());
+            pip.frame = frame_for(on_screen, sim.as_deref().is_some_and(wears_pipboy));
             info!("pipboy: frame {:?}", pip.frame);
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
@@ -1023,11 +1031,12 @@ pub fn keeps_view(pip: &PipBoy, control: &PlayerControl) -> bool {
 /// (ITEMS > Apparel): to the screen menu, the view goes back to what it was and the arm
 /// is gone; to a warm device, the arm is up at once. A cold device raises from the
 /// bottom so the hidden hold can precede it [design: nvforever/pipboy_arm.rs, #1803].
-fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>) {
+fn follow_frame(mut pip: ResMut<PipBoy>, mut control: ResMut<PlayerControl>, use_pipboy: Res<UsePipBoy>, sim: Option<Res<crate::sim::SimState>>, ride: Option<Res<crate::codemod_ride::RideToggle>>, seats: Option<Res<crate::codemod_p2d::Phase2dBridge>>) {
     if pip.phase != Phase::Up {
         return;
     }
-    let want = frame_for(!use_pipboy.on, sim.as_deref().is_some_and(wears_pipboy));
+    let on_screen = !use_pipboy.on || at_the_controls(ride.as_deref(), seats.as_deref());
+    let want = frame_for(on_screen, sim.as_deref().is_some_and(wears_pipboy));
     if want == pip.frame {
         return;
     }
