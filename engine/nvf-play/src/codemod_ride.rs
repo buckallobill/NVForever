@@ -2546,14 +2546,15 @@ fn sync_ride_state(
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
     let burns = ride.handling.burn > 0.0;
+    let own_keys = ride.handling.lift > 0.0;
     if ride.coop_guest && ride.local_pillion.is_some() {
         let controls = RideControls::read(&input);
+        let controls = if own_keys { controls.with_own_keys(&input, ride.guest_airborne) } else { controls };
         ride.guest_controls = if burns { controls.with_both_pedals(&input) } else { controls };
         if let Some(kmh) = ride.guest_driver_speed.filter(|_| ride.leaving) {
             ride.guest_controls = ride.guest_controls.to_a_stop(kmh);
         }
     }
-    let own_keys = ride.handling.lift > 0.0;
     let leaving = ride.leaving;
     let Some(m) = ride.mounted.as_mut() else {
         return;
@@ -13134,6 +13135,24 @@ mod tests {
         assert_eq!(read(&[KeyCode::KeyS]).weight_shift, -1.0);
         let stoppie = read(&[KeyCode::KeyS, KeyCode::ControlLeft]);
         assert_eq!((stoppie.brake, stoppie.weight_shift), (1.0, 1.0));
+        // A co-op guest at the bars asks the host for one the same way.
+        let mut world = World::new();
+        world.init_resource::<crate::bindings::Bindings>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<PlayerSeat>();
+        let mut held = ButtonInput::<KeyCode>::default();
+        held.press(KeyCode::KeyW);
+        world.insert_resource(held);
+        let root = world.spawn_empty().id();
+        let mut ride = RideToggle { coop_guest: true, handling: handling(), ..default() };
+        ride.set_local_pillion(Some(root), None);
+        world.insert_resource(ride);
+        world.run_system_once(read_controls).unwrap();
+        assert_eq!(world.resource::<RideToggle>().rider_weight(), 0.0);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        world.run_system_once(read_controls).unwrap();
+        let ride = world.resource::<RideToggle>();
+        assert_eq!((ride.bike_input().0, ride.rider_weight()), (1.0, -1.0));
         // And the bike does both with what the keys send; a controller sends the same numbers.
         for (controls, speed, nose_up) in [(wheelie, 200.0, true), (stoppie, 1200.0, false)] {
             let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
