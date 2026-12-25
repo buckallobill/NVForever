@@ -2280,6 +2280,12 @@ fn handle_guest_coop_sync(
                 let Ok((_, mesh, _)) = world_p.ride_meshes.get(root) else { continue };
                 let scale = transforms.get(root).map_or(1.0, |tf| tf.scale.y);
                 remote.draw_bike(&parts, [mesh.steer, mesh.wheel_f, mesh.wheel_r], scale, transforms);
+                if let Some(ride) = world_p.ride.as_deref_mut() {
+                    let hubs = [mesh.wheel_f, mesh.wheel_r].map(|node| {
+                        marker_world_bevy(root, node?, transforms, parents).map(|p| Vec3::from_array(space::to_game(p)))
+                    });
+                    ride.feel_wheels(world_p.phys.as_deref_mut(), root, hubs, &parts);
+                }
             }
         }
     }
