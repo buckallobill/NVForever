@@ -243,6 +243,11 @@ pub trait Host {
     /// variable (`on`), or a global.
     fn get_var(&mut self, var: &VarRef) -> Result<Value, String>;
     fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String>;
+    /// [`Host::set_var`] for a variable counted up or down from its own value
+    /// (`set n to n - 1`).
+    fn step_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
+        self.set_var(var, value)
+    }
     /// The value of a reference list entry: the form of an `SCRO`, the variable of an
     /// `SCRV`.
     fn ref_value(&mut self, r: RefIndex) -> Result<Value, String>;
@@ -1049,7 +1054,9 @@ impl<'t, 'h> Vm<'t, 'h> {
                     if self.host.take_return() {
                         return Ok(Flow::Return);
                     }
-                    self.host.set_var(target, v).map_err(VmError::Host)?;
+                    let step = matches!(&expr.0[..], [Token::Var { var }, _, Token::Op { op: Op::Add | Op::Sub }] if var == target);
+                    let set = if step { self.host.step_var(target, v) } else { self.host.set_var(target, v) };
+                    set.map_err(VmError::Host)?;
                     if self.capture_last {
                         let stored = self.host.get_var(target).unwrap_or(v);
                         self.record_last(XVal::from_value(stored));

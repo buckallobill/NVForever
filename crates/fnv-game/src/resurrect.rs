@@ -73,6 +73,36 @@
 //!   resurrect"]. (With 1 the original showed a torn body in the air for a second or two,
 //!   GetKnockedState 0, then the actor walking on [observed: rs1 screenshots]; not
 //!   copied.)
+//! - **A script's own death** [design: co-op only, #6601]: in the original the player's death
+//!   is a reload, so a script that kills the player and then tears down its own state (stops
+//!   its quest, zeroes its counters) never lives on in that state. A co-op revive or respawn
+//!   brings the player back in the same game, with the script's work after the kill done.
+//!   So when a script of a quest, reference or item runs `KillActor` on the player in a co-op
+//!   game, the state it owns (its quest's [`QuestState`], its instance's variables) is kept as
+//!   it stood just before the kill ([`Game::scripted_death_snapshot`]), and the engine
+//!   gives it back on a co-op revive or respawn ([`Game::resurrect_coop_player`]).
+//!   The snapshot belongs to the accepted kill and covers the killing script's state.
+//!   The world goes on while the player lies there, so only the script's own work after the
+//!   kill is undone: the same state is kept again when the run that killed is over, and what
+//!   differs from that copy at the revive was changed later, by others, and stays. A run
+//!   counts with everything it called, and with what follows its ScriptWait; a wait it is
+//!   still in at the revive is dropped. The later runs of the same script's per-frame blocks
+//!   while the player is down are its own work too (it may tear down a frame later, or every
+//!   frame); its event blocks are not, others cause them. A variable both changed keeps the
+//!   later value; one that was only counted up or down (`set n to n - 1`) keeps that step,
+//!   taken from the value before the kill. Items, notes and XP already handed out are not taken back.
+//!   The state just before the kill is the state in which the script decided to kill: a
+//!   condition it holds in its own variables (a countdown that ran out, a flag) is back too,
+//!   and a player revived where it fell would be killed again in the script's next run. A
+//!   reload from before the condition held would give the player time to get away.
+//!   The per-frame blocks (GameMode,
+//!   MenuMode, ScriptEffectUpdate) of the script instance that ran the kill are held for
+//!   [`SCRIPTED_DEATH_HOLD`] seconds of game time after the player is brought back
+//!   ([`Game::scripted_death_holds`]); its event blocks and every other script run on, so
+//!   what other scripts tell it (the player left, a count went down) reaches its variables.
+//!   When the hold ends it runs on from the state before the kill: a condition that has
+//!   cleared stays cleared, and one that still holds kills again, as it would a player who
+//!   stayed there after a reload.
 //! - **A living actor** (scripts call it from OnHit when Health is below 0, decompiled)
 //!   is only healed: nothing is rolled again [hypothesis: generating a living actor again
 //!   would strip a companion of its gear].
@@ -94,10 +124,99 @@
 //!   R-ZXBXX3C5, #6104]. [design: a body generated again starts with no death looks.]
 
 use crate::functions::base_of;
-use crate::game::Game;
+use crate::game::{Game, InstKey, Instance};
+use crate::quest::QuestState;
+use fnv_script::vm::Value;
 use fnv_sim::leveled::roll_seed;
 use fnv_sim::FormId;
 use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// What the script that killed the player owned just before it did (module notes, "A script's
+/// own death"): kept by [`Game::scripted_death_snapshot`], given back by
+/// [`Game::restore_scripted_death`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedDeath {
+    /// The quest whose script or stage result ran the kill, as it stood.
+    pub quest: Option<(FormId, QuestState)>,
+    /// The running script instance (its variables), as it stood.
+    pub instance: Option<(InstKey, Instance)>,
+    /// The quest's state and the instance's variables when the run that killed was over;
+    /// `None` while it runs.
+    after: Option<(QuestState, BTreeMap<u16, Value>)>,
+    /// The instance already had a block in a ScriptWait at the kill, or when a later run of
+    /// its own began, that is not its own.
+    waited: bool,
+    /// The run that killed ended on a ScriptWait: it goes on later.
+    waits: bool,
+}
+
+impl ScriptedDeath {
+    /// Take what changed since the run that killed was over, by others, into the copies from
+    /// before the kill: `quest` and `vars` are the state now.
+    fn settle(&mut self, quest: &QuestState, vars: &BTreeMap<u16, Value>) {
+        let Some((quest_after, vars_after)) = &self.after else { return };
+        if let Some((_, before)) = &mut self.quest {
+            settle_quest(before, quest_after, quest);
+        }
+        if let Some((_, before)) = &mut self.instance {
+            for i in vars_after.keys().chain(vars.keys()) {
+                match vars.get(i) {
+                    now if now == vars_after.get(i) => {}
+                    Some(v) => {
+                        before.vars.insert(*i, *v);
+                    }
+                    None => {
+                        before.vars.remove(i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `event`'s blocks run every frame.
+pub(crate) fn per_frame(event: u16) -> bool {
+    use crate::game::event::{GAME_MODE, MENU_MODE, SCRIPT_EFFECT_UPDATE};
+    matches!(event, GAME_MODE | MENU_MODE | SCRIPT_EFFECT_UPDATE)
+}
+
+/// `before` takes `now` when it is no longer what it was `after` the script's run.
+fn settle_one<T: PartialEq + Copy>(before: &mut T, after: T, now: T) {
+    if now != after {
+        *before = now;
+    }
+}
+
+/// [`ScriptedDeath::settle`] for a quest: field by field, stage by stage, objective by
+/// objective.
+fn settle_quest(before: &mut QuestState, after: &QuestState, now: &QuestState) {
+    // Every field by name, so a new one is not forgotten here.
+    let QuestState { running, completed, failed, stages_done, objectives, since_run, since_menu_run, delay, stage_override, current_stage } = before;
+    settle_one(running, after.running, now.running);
+    settle_one(completed, after.completed, now.completed);
+    settle_one(failed, after.failed, now.failed);
+    settle_one(since_run, after.since_run, now.since_run);
+    settle_one(since_menu_run, after.since_menu_run, now.since_menu_run);
+    settle_one(delay, after.delay, now.delay);
+    settle_one(stage_override, after.stage_override, now.stage_override);
+    settle_one(current_stage, after.current_stage, now.current_stage);
+    stages_done.extend(now.stages_done.difference(&after.stages_done));
+    stages_done.retain(|s| now.stages_done.contains(s) || !after.stages_done.contains(s));
+    for i in after.objectives.keys().chain(now.objectives.keys()) {
+        let (a, n) = (after.objectives.get(i).copied().unwrap_or_default(), now.objectives.get(i).copied().unwrap_or_default());
+        if a != n {
+            let o = objectives.entry(*i).or_default();
+            settle_one(&mut o.displayed, a.displayed, n.displayed);
+            settle_one(&mut o.completed, a.completed, n.completed);
+        }
+    }
+}
+
+/// How long (seconds of game time) the script that killed the player is held after the
+/// player is brought back (module notes, "A script's own death") [design: co-op only; the
+/// original has no revive, a reload gives the player the time the save had left].
+pub const SCRIPTED_DEATH_HOLD: f64 = 10.0;
 
 /// One ResurrectActor for the engine (`Game::take_resurrections`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -147,7 +266,18 @@ impl Game<'_> {
         self.raise(r, animate, if animate { Raise::AsItWas } else { Raise::Reset });
     }
 
+    /// Bring the local player back through the co-op revive or respawn path.
+    pub fn resurrect_coop_player(&mut self) {
+        if self.coop_game && self.is_dead(FormId::PLAYER_REF) {
+            self.restore_scripted_death();
+        }
+        self.resurrect(FormId::PLAYER_REF, false);
+    }
+
     fn raise(&mut self, r: FormId, animate: bool, how: Raise) {
+        if r == FormId::PLAYER_REF {
+            self.scripted_death = None;
+        }
         let was_dead = self.is_dead(r);
         // Generated again: its picks rolled anew (not with ResurrectActor 1
         // [hypothesis], module notes).
@@ -318,5 +448,146 @@ impl Game<'_> {
     /// The resurrections since the last call (the engine stands the actors up).
     pub fn take_resurrections(&mut self) -> Vec<Resurrection> {
         std::mem::take(&mut self.resurrections)
+    }
+}
+
+impl Game<'_> {
+    /// Synchronize the game with its co-op session. A later lobby starts with no
+    /// scripted death or hold carried over.
+    pub fn set_coop_game(&mut self, active: bool) {
+        self.coop_game = active;
+        if !active {
+            self.scripted_death = None;
+            self.scripted_holds.clear();
+        }
+    }
+
+    /// Capture a killing script's state before pre-death callbacks. The kill path
+    /// publishes it only once the death is accepted.
+    pub(crate) fn scripted_death_snapshot(&self, quest: Option<FormId>, inst: Option<InstKey>) -> Option<ScriptedDeath> {
+        if !self.coop_game {
+            return None;
+        }
+        let quest = quest.map(|q| (q, self.quest_state(q)));
+        let instance = inst.and_then(|k| self.instances.get(&k).map(|i| (k, i.clone())));
+        if quest.is_none() && instance.is_none() {
+            return None;
+        }
+        let waited = inst.is_some_and(|k| self.jip.waits.contains_key(&k));
+        Some(ScriptedDeath { quest, instance, after: None, waited, waits: false })
+    }
+
+    /// A run that can kill the player begins: a script's statements, all blocks of an event,
+    /// a quest stage with its flags. They nest; the outermost is the run that killed.
+    pub(crate) fn script_run_begins(&mut self) {
+        self.script_runs += 1;
+    }
+
+    /// The run of [`Game::script_run_begins`] is over.
+    pub(crate) fn script_run_ends(&mut self) {
+        self.script_runs -= 1;
+        if self.script_runs == 0 && self.scripted_death.is_some() {
+            self.close_scripted_death();
+        }
+    }
+
+    /// Keep the second copy of the killing script's state, if its run was still open.
+    fn close_scripted_death(&mut self) {
+        let Some(mut kept) = self.scripted_death.take_if(|d| d.after.is_none()) else { return };
+        kept.after = Some(self.scripted_death_now(&kept));
+        kept.waits = !kept.waited && kept.instance.as_ref().is_some_and(|(k, _)| self.jip.waits.contains_key(k));
+        self.scripted_death = Some(kept);
+    }
+
+    /// The state `kept` covers as it is now.
+    fn scripted_death_now(&self, kept: &ScriptedDeath) -> (QuestState, BTreeMap<u16, Value>) {
+        let quest = kept.quest.as_ref().map(|(q, _)| self.quest_state(*q)).unwrap_or_default();
+        let vars = kept.instance.as_ref().and_then(|(k, _)| self.instances.get(k)).map(|i| i.vars.clone()).unwrap_or_default();
+        (quest, vars)
+    }
+
+    /// `key`'s script runs on, in a per-frame block or (not `per_frame`) after a ScriptWait:
+    /// when it is the script that killed the player, what it does in this run is its own work
+    /// too. What others changed since its last run is taken in first, so it stays.
+    pub(crate) fn scripted_death_goes_on(&mut self, key: InstKey, per_frame: bool) {
+        let Some(mut kept) = self.scripted_death.take_if(|d| (per_frame || d.waits) && d.instance.as_ref().is_some_and(|(k, _)| *k == key)) else { return };
+        let (quest, vars) = self.scripted_death_now(&kept);
+        kept.settle(&quest, &vars);
+        kept.after = None;
+        // A wait an event block began since is not this run's.
+        kept.waited = !kept.waits && self.jip.waits.contains_key(&key);
+        self.scripted_death = Some(kept);
+    }
+
+    /// How far a variable's value before the kill is from its value now (0 when it is no
+    /// variable of a script that killed the player and whose run is over).
+    pub(crate) fn scripted_death_gap(&self, key: InstKey, index: u16) -> f64 {
+        match &self.scripted_death {
+            Some(ScriptedDeath { instance: Some((k, before)), after: Some(_), .. }) if *k == key => {
+                before.vars.get(&index).copied().unwrap_or_default().num() - self.var(key, index).num()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// A variable was written. When the script that killed the player owns it and its run is
+    /// over, the value stays at the revive, even one the script itself had left there; `gap`
+    /// ([`Game::scripted_death_gap`] before the write) is added for a step up or down.
+    pub(crate) fn scripted_death_wrote(&mut self, key: InstKey, index: u16, gap: f64) {
+        let now = self.var(key, index);
+        let Some(ScriptedDeath { instance: Some((k, before)), after: Some((_, after)), .. }) = &mut self.scripted_death else { return };
+        if *k == key {
+            before.vars.insert(index, if gap == 0.0 { now } else { Value::Num(now.num() + gap) });
+            after.insert(index, now);
+        }
+    }
+
+    /// Undo what the killing script did after the kill, once, before the engine raises the
+    /// player. Returns whether a snapshot was kept.
+    pub fn restore_scripted_death(&mut self) -> bool {
+        self.close_scripted_death();
+        let Some(mut kept) = self.scripted_death.take() else { return false };
+        let now = self.time;
+        let (was, vars) = self.scripted_death_now(&kept);
+        kept.settle(&was, &vars);
+        if let Some((q, state)) = kept.quest {
+            *self.quest(q) = state;
+            if !was.running && self.quest_state(q).running {
+                // Running again, its clock starts now (as `Game::start_quest` does).
+                if let Some(inst) = self.instances.get_mut(&InstKey::Quest { quest: q }) {
+                    inst.run_last = Some(now);
+                    (inst.run_prev, inst.page_last, inst.page_prev) = (None, None, None);
+                }
+            }
+            tracing::info!("resurrect: the player's death was a script's: quest {q} is back as it stood before the kill (running {} -> {})", was.running, self.quest_state(q).running);
+        }
+        if let Some((k, before)) = kept.instance {
+            tracing::info!("resurrect: the player's death was a script's: its variables ({}) are back as they stood before the kill; its per-frame blocks are held for {SCRIPTED_DEATH_HOLD} s", k.label());
+            let inst = self.instances.entry(k).or_insert_with(|| before.clone());
+            inst.vars = before.vars;
+            // Preserve the locals without charging the script for the time spent dead.
+            inst.run_last = Some(now);
+            (inst.run_prev, inst.page_last, inst.page_prev) = (None, None, None);
+            // The rest of its run after the kill never comes.
+            if kept.waits {
+                self.jip.waits.remove(&k);
+            }
+            self.scripted_holds.retain(|_, until| self.time < *until);
+            self.scripted_holds.insert(k, self.time + SCRIPTED_DEATH_HOLD);
+        }
+        true
+    }
+
+    /// Whether `key`'s block for `event` is held: the per-frame blocks of the script that
+    /// killed the player, for [`SCRIPTED_DEATH_HOLD`] seconds after the player was brought
+    /// back (module notes, "A script's own death"). Forgets the hold once it is over.
+    pub(crate) fn scripted_death_holds(&mut self, key: InstKey, event: u16) -> bool {
+        let Some(&until) = self.scripted_holds.get(&key) else { return false };
+        if self.time >= until {
+            tracing::info!("resurrect: the script that killed the player ({}) runs again", key.label());
+            self.scripted_holds.remove(&key);
+            return false;
+        }
+        per_frame(event)
     }
 }
