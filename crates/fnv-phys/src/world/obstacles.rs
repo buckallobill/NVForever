@@ -225,11 +225,14 @@ mod tests {
                 assert!(feet[0] > 40.0, "{speed} {y}: it reached the wheel, {feet:?}");
             }
         }
-        // From its side, slanting along it: it slides and does not climb.
-        let mut w = PhysWorld::new(PhysParams::default());
-        bike(&mut w);
-        let (z, feet) = run(&mut w, [150.0, -80.0, 1.0], [150.0, 150.0]);
-        assert!(z.iter().all(|&z| z < 5.0) && feet[0] > 250.0, "{feet:?}");
+        // From either side, slanting along it: it slides past its end and does not climb.
+        for side in [-1.0, 1.0] {
+            let mut w = PhysWorld::new(PhysParams::default());
+            bike(&mut w);
+            let (z, feet) = run(&mut w, [150.0, 80.0 * side, 1.0], [150.0, -150.0 * side]);
+            assert!(z.iter().all(|&z| z < 5.0), "{side}: up to {}", z.iter().fold(0.0f32, |a, &b| a.max(b)));
+            assert!(feet[0] > 250.0, "{side}: held at its side, {feet:?}");
+        }
     }
 
     #[test]
