@@ -1393,7 +1393,7 @@ pub fn drive(
     let away_off: HashSet<u32> = actors
         .iter()
         .filter(|(_, v, _, _, lo, hold)| {
-            let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
+            let moving = lo.is_some_and(|l| !stands_upright(l));
             let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
             holstered_off(game, v.0, moving, talking, standing.get(&v.0).copied().flatten(), *hold)
         })
@@ -1448,9 +1448,10 @@ pub fn drive(
         if let Some(c) = idle.0.cur.as_mut().filter(|c| (walking || talking) && matches!(c.source, IdleSource::PackageIdles | IdleSource::MarkerIdles)) {
             c.play.stop();
         }
-        // A fidget ends when its actor moves or puts the weapon away [design].
+        // A fidget ends when its actor moves, crouches or puts the weapon away [design].
         let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::Fidget && (moving || !weapon_out(game, v.0))) {
+        let crouched = lo.is_some_and(|l| l.sneaking);
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::Fidget && (moving || crouched || !weapon_out(game, v.0))) {
             c.play.stop();
         }
         // A fidget with the weapon away ends as `away_fidget_ends` says.
@@ -1690,7 +1691,7 @@ pub fn drive(
         .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter_map(|(_, v, rig, _, lo, hold)| {
             let folder = skeleton_folder(&rig.skeleton)?;
-            let still = lo.is_some_and(|l| l.velocity == [0.0; 2]);
+            let still = lo.is_some_and(stands_upright);
             let kind = if game.furniture_use(FormId(v.0)).is_some() {
                 (on_furniture(game, v.0) && !at_arm_table(game, &arm_stools, v.0)).then_some(FidgetKind::OnFurniture)?
             } else if folder.split('\\').any(|p| p == "creatures") {
@@ -2293,7 +2294,17 @@ fn waiting_script_idles(waiting: &[(IdleRequest, std::time::Instant)]) -> impl I
     waiting.iter().filter(|(r, _)| r.source == IdleSource::Script).map(|(r, _)| (r.actor, r.idle))
 }
 
-/// Whether a fidget with the weapon away ends: its actor moves, its weapon is no longer
+/// Whether an actor stands still and upright, as the standing fidgets want it. Their clips
+/// pose the whole body, so one that plays on hides a crouch, and the idle tree's
+/// `GeneralIdles` wants `IsSneaking` 0 [observed: idles.md §11.1]. Asked of the drawn
+/// stance: a guest's rules know none for another player's body, and gave the host's a
+/// listening pose without end (#9962).
+fn stands_upright(l: &Locomotion) -> bool {
+    l.velocity == [0.0; 2] && !l.sneaking
+}
+
+/// Whether a fidget with the weapon away ends: its actor moves or crouches
+/// ([`stands_upright`]), its weapon is no longer
 /// away (drawn, or coming out), it is alerted, it is dead, it is drawn into a
 /// conversation (so it can turn to the other and gesture, as a collection's idle does),
 /// or something with idles of its own takes it over (`taken`: furniture, a package with
@@ -2347,8 +2358,8 @@ fn first_check(actor: u32, kind: FidgetKind) -> f32 {
 }
 
 /// Whether the fidget with the weapon away of `actor` (playing, or waiting for its clip)
-/// ends now, as `drive` judges it each frame (`away_fidget_ends`): `moving` and
-/// `talking` as the animating layer sees them, `marker` the idle marker it stands at,
+/// ends now, as `drive` judges it each frame (`away_fidget_ends`): `moving` (or crouched)
+/// and `talking` as the animating layer sees them, `marker` the idle marker it stands at,
 /// `hold` its weapon hand.
 fn holstered_off(game: &Game, actor: u32, moving: bool, talking: bool, marker: Option<FormId>, hold: Option<&WeaponHold>) -> bool {
     let a = FormId(actor);
@@ -2696,6 +2707,20 @@ mod tests {
     /// Idle Anims) takes over a smoking NPC: its fidget fades out, one waiting for its
     /// clip is dropped, so the actor is no longer busy and the collection's idle starts
     /// at once over the fading fidget. Other idles and other actors are not touched.
+    #[test]
+    fn a_fidget_wants_its_actor_still_and_upright() {
+        let clips = std::sync::Arc::new(crate::locomotion::ClipSet::default());
+        let mut lo = Locomotion::new(clips.clone(), 0.0);
+        lo.sneak = Some(clips);
+        assert!(stands_upright(&lo));
+        // #9962: a pose without end hid the crouch of another player's body.
+        assert!(lo.set_sneaking(true));
+        assert!(!stands_upright(&lo), "it crouches");
+        assert!(lo.set_sneaking(false));
+        lo.velocity = [0.0, 60.0];
+        assert!(!stands_upright(&lo), "it walks");
+    }
+
     #[test]
     fn a_holstered_fidget_gives_way_when_something_takes_over() {
         let mut s: IdleSlot<u8> = IdleSlot::default();
