@@ -814,6 +814,13 @@ impl Phase2dBridge {
         new: &mut Option<Targeted>,
     ) {
         let st = self.lock();
+        // A passenger has no door to open: the way through is the driver's.
+        if st.rides_with_a_driver() {
+            if st.doors.mounted || new.as_ref().is_some_and(|t| matches!(t.action, Action::Travel { .. })) {
+                *new = None;
+            }
+            return;
+        }
         if !st.doors.mounted {
             return;
         }
@@ -839,6 +846,10 @@ impl Phase2dBridge {
                 through: None,
             })
         });
+    }
+    /// The player rides in a vehicle someone else drives.
+    pub(crate) fn passenger_in_car(&self) -> bool {
+        self.lock().rides_with_a_driver()
     }
     pub(crate) fn mounted_tap(&self) -> Option<bool> {
         let st = self.lock();
@@ -1415,6 +1426,16 @@ impl Phase2dBridge {
             heading_deg: forward.x.atan2(forward.y).to_degrees(),
             pitch_deg: None,
         });
+    }
+}
+impl Phase2dState {
+    fn rides_with_a_driver(&self) -> bool {
+        self.vehicles.values().any(|v| {
+            v.seats.contains(&Some(PLAYER_REF))
+                && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)| {
+                    seat.role == fnv_codemod::phase2d::SeatRole::Driver && actor.is_some_and(|a| a != PLAYER_REF)
+                })
+        })
     }
 }
 fn valid_intent(
@@ -2107,6 +2128,44 @@ pub(crate) mod tests {
             assert!(Vec3::from_array(p).distance(Vec3::new(13., 2., 35.)) < 0.001);
         }
     }
+    #[test]
+    fn only_someone_else_at_the_wheel_makes_a_passenger() {
+        use fnv_codemod::phase2d::{SeatRole, SeatSpec};
+        let b = Phase2dBridge::new();
+        let t = HandleToken::new(5).unwrap();
+        let o = super::super::tests::owner("test");
+        let mut spec = super::super::tests::sample_spec(false);
+        spec.seats.push(SeatSpec {
+            role: SeatRole::Passenger,
+            local_pos: [20., 0., 25.],
+            exit_offset: [90., 0., 0.],
+        });
+        {
+            let mut st = b.lock();
+            st.apply_command(o.clone(), Phase2dCommand::DefineVehicle { spec });
+            st.apply_command(
+                o,
+                Phase2dCommand::SpawnPersistentVehicle {
+                    token: t,
+                    vehicle_key: "buggy".into(),
+                    pos: [0.; 3],
+                    rot: Quat::IDENTITY.to_array(),
+                    persist_id: "one".into(),
+                    data: None,
+                },
+            );
+            st.reconcile_objects(SavedObjectSpace::Exterior(1), |_| true);
+        }
+        b.engine_mount_actor(t, 1, PLAYER_REF).unwrap();
+        assert!(!b.passenger_in_car(), "nobody drives");
+        b.engine_mount_actor(t, 0, 99).unwrap();
+        assert!(b.passenger_in_car());
+        b.engine_dismount_actor(t, 99);
+        b.engine_dismount_actor(t, PLAYER_REF);
+        b.engine_mount_actor(t, 0, PLAYER_REF).unwrap();
+        assert!(!b.passenger_in_car(), "the driver opens doors");
+    }
+
     #[test]
     fn relocation_keeps_seats_and_one_saved_record() {
         use fnv_codemod::phase2d::{SeatRole, SeatSpec};
