@@ -369,3 +369,39 @@ fn camera_lag_never_moves_the_body() {
     assert!(x > 10. && x < 110.);
     assert_eq!(world.resource::<Player>().feet, [110., 0., 20.]);
 }
+
+/// Fast travel, MoveTo and coc: the player stays where the travel put them, also when the
+/// furniture code took the seat's mark first and the mount is unloaded with its cells.
+#[test]
+fn a_travel_ends_the_seat_and_leaves_the_player_where_it_put_them() {
+    let to = |x: f32| crate::Travel { world: None, interior: None, feet: [x, 0., 2.], heading_deg: 0., pitch_deg: None };
+    let vehicle = ActorAnchor::Vehicle(token(3), 0);
+    for anchor in [ActorAnchor::Rig(token(1), Some("joint".into())), vehicle] {
+        let on_rig = matches!(anchor, ActorAnchor::Rig(..));
+        let (mut world, b, own) = setup_with(anchor);
+        if on_rig {
+            sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+        } else {
+            world.run_system_once(attachments::follow).unwrap();
+        }
+        assert!(b.is_actor_seated(PLAYER_REF));
+        assert!(!b.player_travels(&to(120.)), "put down at the seat: still in it");
+        assert!(b.player_travels(&to(9000.)));
+        let feet = to(9000.).feet;
+        world.resource_scope(|world, mut phys: Mut<PhysState>| {
+            place_dismounted_player(&mut phys, &mut world.resource_mut::<Player>(), feet);
+        });
+        let mut seat = world.resource_mut::<PlayerSeat>();
+        seat.travelled();
+        seat.moved_away = false;
+        world.run_system_once(attachments::follow).unwrap();
+        assert_eq!(world.resource::<Player>().feet, feet);
+        assert_eq!(world.resource::<PhysState>().player.as_ref().unwrap().feet, feet);
+        let seat = world.resource::<PlayerSeat>();
+        assert!(seat.hold.is_none() && !seat.seated && !seat.attached);
+        assert!(!b.is_actor_seated(PLAYER_REF));
+        let events = b.take_attachment_events(&own);
+        let last = events.last().unwrap();
+        assert_eq!((last.attached, last.reason, last.position), (false, "travel", feet));
+    }
+}
