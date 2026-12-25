@@ -29,7 +29,10 @@ const QUEST: u32 = 0x900;
 const SCRIPT: u32 = 0x901;
 const SINK_BASE: u32 = 0x940;
 const SINK: u32 = 0x340;
-/// An activator with the sink's script that is no talking activator, as a door or a terminal is.
+/// An activator with a script like the sink's that is no talking activator, as a door or a
+/// terminal is. Its box waits for a stage nothing sets: the sink's own stage would have the
+/// panel show its box on the host's screen, where its script always runs, in every test.
+const PANEL_SCRIPT: u32 = 0x902;
 const PANEL_BASE: u32 = 0x941;
 const PANEL: u32 = 0x341;
 const NPC: u32 = 0x920;
@@ -69,9 +72,15 @@ fn topic(form: u32, edid: &str, ty: u8, flags: u8, info: u32, goodbye: u16, end:
 }
 
 fn plugin_bytes() -> Vec<u8> {
-    let mut subs = vec![sub(b"EDID", z("TestSinkScript"))];
-    subs.extend(unit(0, &script(&[(0, None, Vec::new())]), VARS, &[]));
-    subs.push(sub(b"SCTX", format!("scn TestSinkScript\nstring_var sSource\n{SOURCE}").into_bytes()));
+    let scpt = |form: u32, edid: &str, source: &str| {
+        let mut subs = vec![sub(b"EDID", z(edid))];
+        subs.extend(unit(0, &script(&[(0, None, Vec::new())]), VARS, &[]));
+        subs.push(sub(b"SCTX", format!("scn {edid}\nstring_var sSource\n{source}").into_bytes()));
+        record(b"SCPT", 0, form, &subs)
+    };
+    let asked = format!("GetStage TestQuest >= {ASKED}");
+    assert!(SOURCE.contains(&asked));
+    let panel = SOURCE.replace(&asked, "GetStage TestQuest >= 20");
     let quest = [sub(b"EDID", z("TestQuest")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", (ASKED as i16).to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
     let mesg = [sub(b"EDID", z("TestSinkMsg")), sub(b"DESC", z("A sink.")), sub(b"ITXT", z("Leave")), sub(b"ITXT", z("Fill")), sub(b"DNAM", u32s(&[1]))];
     let misc = |form: u32, edid: &str| record(b"MISC", 0, form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
@@ -99,9 +108,9 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MISC", &[misc(SCRAP, "TestScrap"), misc(PAY, "TestPay")].concat()),
         top(b"NPC_", &[npc(0x7, "Player"), npc(NPC, "TestVoice")].concat()),
         top(b"QUST", &record(b"QUST", 0, QUEST, &quest)),
-        top(b"ACTI", &record(b"ACTI", 0, PANEL_BASE, &[sub(b"EDID", z("TestPanel")), sub(b"SCRI", id(SCRIPT))])),
+        top(b"ACTI", &record(b"ACTI", 0, PANEL_BASE, &[sub(b"EDID", z("TestPanel")), sub(b"SCRI", id(PANEL_SCRIPT))])),
         top(b"TACT", &record(b"TACT", 0, SINK_BASE, &[sub(b"EDID", z("TestSink")), sub(b"SCRI", id(SCRIPT))])),
-        top(b"SCPT", &record(b"SCPT", 0, SCRIPT, &subs)),
+        top(b"SCPT", &[scpt(SCRIPT, "TestSinkScript", SOURCE), scpt(PANEL_SCRIPT, "TestPanelScript", &panel)].concat()),
         top(b"DIAL", &dial),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
@@ -196,12 +205,32 @@ fn no_box() -> (u8, Shown) {
     (1, Shown::Box(MenuReply { then: MenuThen::Done, items: vec![] }))
 }
 
-/// Whether anything of the sink's is open, or about to be, on this game's own screen.
+/// Whether anything is open, or about to be, on this game's own screen; what it is goes to the
+/// test's output.
 fn opens_here(g: &mut Game) -> bool {
     for _ in 0..5 {
         g.tick();
     }
-    g.dialogue.is_some() || !g.script_talks.is_empty() || g.message_box.is_some() || !g.boxes.is_empty() || g.menu.is_some()
+    let mut open = Vec::new();
+    if let Some(c) = &g.dialogue {
+        open.push(format!("dialogue with {} through {:?}", c.actor, c.through));
+    }
+    if !g.script_talks.is_empty() {
+        open.push(format!("script_talks {:?}", g.script_talks));
+    }
+    if let Some(b) = &g.message_box {
+        open.push(format!("message_box {b:?}"));
+    }
+    if !g.boxes.is_empty() {
+        open.push(format!("boxes {:?}", g.boxes));
+    }
+    if let Some(m) = g.menu {
+        open.push(format!("menu {m}"));
+    }
+    if !open.is_empty() {
+        println!("open on this screen: {}", open.join("; "));
+    }
+    !open.is_empty()
 }
 
 /// The one talk shown to guest 1.
@@ -405,7 +434,7 @@ fn panel_box() -> HostBox {
     HostBox { reference: FormId(PANEL), state: MessageBox { message: FormId(MSG), buttons: 2, pressed: None, owner: Some("panel".into()), hidden: vec![] } }
 }
 
-/// The same script on an object that is no talking activator: as without the feature.
+/// Such a script on an object that is no talking activator: as without the feature.
 #[test]
 fn an_object_that_does_not_talk_stays_as_it_was() {
     let f = fixture();
