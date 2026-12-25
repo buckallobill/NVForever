@@ -834,6 +834,10 @@ impl Locomotion {
         let v = [self.velocity[0] / pace, self.velocity[1] / pace];
         let speed = v[0].hypot(v[1]);
         self.gait_speed += (speed - self.gait_speed) * (1.0 - (-dt.max(0.0) / GAIT_SMOOTHING).exp());
+        // [design, #9588] A followed step already cleared the correction
+        // threshold in world units. Scale and pace can put it below the
+        // standing threshold in clip units. A rejected step has zero speed.
+        let speed = if remote && speed > 0.0 { speed.max(fnv_actor::locomotion::STAND_SPEED) } else { speed };
         let (mut choice, mut dir) = choose_with_speed(|m| set.info(m), v, speed, self.turn);
         // [design, docs/spec-notes/guest-npc-gait.md] A remote strafe
         // without a matching clip still needs a gait under the moving body.
@@ -1915,6 +1919,31 @@ mod tests {
     }
 
     #[test]
+    fn guest_npc_keeps_the_hosts_walk_when_the_local_game_sneaks() {
+        let mut app = App::new();
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game.extra.entry(fnv_sim::FormId(7)).or_default().force_sneak = true;
+        app.insert_resource(script).add_plugins(crate::sneaking::SneakingPlugin);
+        let rig = crate::limbs::ActorRig { reference: 7, base: 8, body: 8, skeleton: String::new(), skel: default(), nodes: vec![], base_scale: 1.0 };
+        let mut lo = Locomotion::new(set(), 0.0);
+        let mut crouch = set();
+        Arc::make_mut(&mut crouch).clips.retain(|m, _| !m.is_moving());
+        lo.sneak = Some(crouch);
+        lo.velocity = [0.0, 60.0];
+        let actor = app.world_mut().spawn((rig, crate::coop::Remote, lo)).id();
+        app.update();
+        {
+            let mut lo = app.world_mut().get_mut::<Locomotion>(actor).unwrap();
+            lo.step_body(0.02, true);
+            assert_eq!(lo.blend.cur.mv, Move::Forward);
+            assert!(!lo.sneaking);
+        }
+        app.world_mut().entity_mut(actor).remove::<crate::coop::Remote>();
+        app.update();
+        assert!(app.world().get::<Locomotion>(actor).unwrap().sneaking);
+    }
+
+    #[test]
     fn guest_npc_short_correction_fades_back_as_soon_as_it_stops() {
         let mut lo = Locomotion::new(set(), 0.0);
         lo.velocity = [0.0, 30.0];
@@ -1949,6 +1978,23 @@ mod tests {
         lo.velocity = [61.0, 0.0];
         lo.step_body(0.3, true);
         assert_eq!(lo.blend.cur.mv, Move::Forward, "no sideways clip in this set");
+    }
+
+    #[test]
+    fn guest_npc_walk_survives_scale_and_pace() {
+        let pose = crate::residents::RemotePose { feet: [0.0; 3], heading: 0.0, moving: true, furniture: None, space: 7, in_air: false };
+        let dt = 0.02;
+        assert!(pose.walks(18.0 * dt, dt));
+        let mut lo = Locomotion::new(set(), 0.0);
+        lo.velocity = [0.0, 18.0 / 2.0];
+        lo.pace = 2.0;
+        lo.step_body(dt, false);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+        lo.step_body(dt, true);
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
+        lo.velocity = [0.0; 2];
+        lo.step_body(dt, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
     }
 
     #[test]
