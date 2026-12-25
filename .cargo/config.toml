@@ -10,3 +10,6 @@
 # files, so engine/ must not define its own.
 [alias]
 quick = ["build", "--profile", "release-quick", "--config", "target.x86_64-pc-windows-msvc.linker='rust-lld.exe'"]
+
+[env]
+RUST_TEST_NOCAPTURE = "1"
