@@ -32,6 +32,7 @@ use nvf_coop::net::revive_answer;
 use crate::knockouts::{bone, face_up, pelvis_head};
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Locomotion};
+use crate::player_knockdown::GetUpEase;
 use crate::ragdoll::{Corpse, Ragdolls};
 use bevy::prelude::*;
 use nvf_play::RefVisual;
@@ -164,7 +165,7 @@ const START_WAIT: f32 = 6.0;
 /// own ragdoll lies longer, about 2.5 s].
 const MIN_LIE: f32 = 1.0;
 
-type Body = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static Locomotion>, &'static mut Transform, &'static GlobalTransform, Has<Corpse>);
+type Body = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static Locomotion>, &'static mut Transform, &'static GlobalTransform, Has<Corpse>, Option<&'static GetUpEase>);
 
 /// Where each downed puppet's body lies, and the revived ones' get-ups (module notes).
 #[allow(clippy::too_many_arguments)]
@@ -187,7 +188,7 @@ pub(super) fn bodies(
         }
         let Some(rising) = p.rising else { continue };
         let name = label(id, &p.name);
-        let Some((e, v, rig, lo, mut t, gt, corpse)) = found else {
+        let Some((e, v, rig, lo, mut t, gt, corpse, ease)) = found else {
             if matches!(rising, Rising::Start { since } if now - since > START_WAIT) {
                 info!("co-op: {name}'s body is not here to get up: drawn standing");
                 p.rising = None;
@@ -224,14 +225,16 @@ pub(super) fn bodies(
                 }
                 let length = clip.clip.length();
                 info!("co-op: {name} gets up face {} ({}, {length:.1} s)", if side == 0 { "up" } else { "down" }, clip.clip.name);
-                commands.entity(e).insert(Dying { clip: Some(clip), t: 0.0 });
+                // The pose it lay in becomes the clip's by degrees, as a knocked-out actor's.
+                commands.entity(e).insert((Dying { clip: Some(clip), t: 0.0 }, GetUpEase::of(e, rig, &globals, length)));
                 p.rising = Some(Rising::Align { pelvis, head, length });
             }
             Rising::Align { pelvis, head, length } => {
                 // The clip's first pose is on the bones: lay it over where the body lay
-                // (`knockouts.rs`, the same turn and shift).
+                // (`knockouts.rs`, the same turn and shift). They are drawn as they lay
+                // still: where the clip has them is what the easing found.
                 let (mut turn, mut shift_local) = (Quat::IDENTITY, Vec3::ZERO);
-                if let Some((pl, hd)) = pelvis_head(rig, &globals) {
+                if let Some((pl, hd)) = ease.and_then(GetUpEase::clip_ends).or_else(|| pelvis_head(rig, &globals)) {
                     let flat = |v: Vec3| Vec2::new(v.x, v.z);
                     let (want, got) = (flat(head - pelvis), flat(hd - pl));
                     if want.length() > 1.0 && got.length() > 1.0 {
