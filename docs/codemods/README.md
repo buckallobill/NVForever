@@ -293,7 +293,7 @@ Untuned rides retain the original impact, hop, pitch-slam, flip and combat rules
 
 Values must be finite and nonnegative. A landing requires both excessive fall
 speed and at least one excessive attitude error. A pitch slam or an actor hit
-alone cannot throw a tuned rider. Combat thresholds further restrict eligible
-hits, including the normal explosion knockdown roll. The setter returns true
+alone cannot throw a tuned rider. A blast that can knock down is judged by the
+ride's blast limits alone, without the on-foot knockdown roll. The setter returns true
 on success or nil and a host error in Luau. Check for the function before
 calling when using an older bundled script host.

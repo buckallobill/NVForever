@@ -1225,9 +1225,10 @@ pub struct HitFeedback {
 }
 
 /// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
-/// strong enough to throw a rider off are kept.
+/// strong enough to throw a rider off are kept, and every blast that can knock down (a
+/// tuned ride decides those by its own limits).
 pub(crate) fn queue_ride_knock(feedback: &mut HitFeedback, knock: crate::codemod_ride::RideKnock) {
-    if !knock.knocks_off() {
+    if knock.kind != crate::codemod_ride::KnockKind::Explosion && !knock.knocks_off() {
         return;
     }
     if feedback.ride_knocks.len() >= crate::codemod_ride::RIDE_KNOCKS_KEPT {
@@ -8989,12 +8990,13 @@ fn fly(
                 // No Knockdowns and for the player seated or talking.
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
                 let down = rolled && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
-                // A blast that would lay the player down throws them off the bike
-                // (`crate::codemod_ride`; the rules refuse the knockdown while seated).
-                if target == FormId::PLAYER_REF && rolled && !r.died {
+                // A blast that would lay the player down throws them off the bike, and a
+                // tuned ride judges any that could (`crate::codemod_ride`; the rules refuse
+                // the knockdown while seated).
+                if target == FormId::PLAYER_REF && chance > 0.0 && !r.died {
                     queue_ride_knock(
                         &mut feedback,
-                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: true, power_attack: false, blast: Some((b.damage, b.distance)) },
+                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled, power_attack: false, blast: Some((b.damage, b.distance)) },
                     );
                 }
                 if down {
