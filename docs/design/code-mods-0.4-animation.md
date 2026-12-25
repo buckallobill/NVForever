@@ -609,6 +609,11 @@ and its tests named here]
   and out-cold actors and for the player and speaker in a conversation; their root
   motion and pose are ignored. Scripted idles, furniture, VATS and kill-cams are not
   detected, and there are no `pose-suspended`/`pose-resumed` events yet.
+  An actor that falls (knocked down, or killed) stays in the pose its mod wrote last until
+  its ragdoll has the bones, so the body falls from what was drawn and not from the game's
+  own standing pose; also when the mod releases its claim in the same step as the fall
+  (`codemod_motion::hold_fallen`, unit test
+  `a_knocked_down_actor_falls_from_the_pose_its_mod_drew_last`). [design]
 - NPC intent is only the walking system's velocity; their facing is taken from it, and
   their stance from the physics body and the companion crouch (no aim or path corners).
 - `anim-events`: the engine derives events from what changed between an actor's frames
