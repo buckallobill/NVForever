@@ -225,12 +225,14 @@ fn host_identity_and_small_data_cross_the_wire_without_guest_writes() {
     define(&guest, &own, true);
     persistent(&host, &own, 1, "left");
     persistent(&host, &own, 2, "right");
-    let right = persistent(&guest, &own, 3, "right");
-    let left = persistent(&guest, &own, 4, "left");
+    persistent(&guest, &own, 3, "right");
+    let own_left = persistent(&guest, &own, 4, "left");
     guest.set_coop_guest_mode(true);
-    for (rec, token) in heard_from(&host).iter().zip([left, right]) {
-        assert_eq!(guest.coop_apply_host_vehicle(rec), CoopBind::Bound(token));
+    for rec in &heard_from(&host) {
+        assert!(matches!(guest.coop_apply_host_vehicle(rec), CoopBind::Proxy(_)));
     }
+    let left = persistent(&guest, &own, 5, "left");
+    persistent(&guest, &own, 6, "right");
     assert!(guest.validate_object_spawn(&own, "new").is_err());
     assert!(guest
         .validate_object_write(&own, ObjectTarget::Handle(left))
@@ -266,7 +268,241 @@ fn host_identity_and_small_data_cross_the_wire_without_guest_writes() {
         guest.object_data(&own, "left").as_deref(),
         Some("initial-4")
     );
-    assert_eq!(guest.lock().vehicles[&left].last_state.pos[0], 4.0);
+    assert_eq!(guest.lock().vehicles[&own_left].last_state.pos[0], 4.0);
+}
+
+/// A host's and a guest's game that each had a vehicle "both" before they met, the guest's
+/// with a trunk that was opened, and the guest in the host's game. The guest's own handle.
+fn both_have_one() -> (Phase2dBridge, Phase2dBridge, crate::sim::SimState, HandleToken) {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let own = owner("objects");
+    let (host, guest) = (Phase2dBridge::new(), Phase2dBridge::new());
+    define(&host, &own, true);
+    define(&guest, &own, true);
+    persistent(&host, &own, 1, "both");
+    let mine = persistent(&guest, &own, 2, "both");
+    let trunk = ensure_vehicle_trunk(&guest, &mut sim, mine, None).unwrap();
+    sim.world.add_item(trunk, item, 3).unwrap();
+    guest.lock().vehicles.get_mut(&mine).unwrap().seats[0] = Some(PLAYER_REF);
+    guest.set_coop_guest_mode(true);
+    guest.coop_apply_host_vehicle(&heard_from(&host)[0]);
+    (host, guest, sim, mine)
+}
+
+fn release(b: &Phase2dBridge, own: &OwnerScope, token: HandleToken, kind: fnv_codemod::owned_handles::HandleKind) {
+    let resource = fnv_codemod::owned_handles::OwnedResource::new(kind, 0);
+    b.lock().apply_scope(ScopeEvent::HandlesReleased { owner: own.clone(), released: vec![(token, resource)] });
+}
+
+#[test]
+fn a_guests_mod_finds_and_takes_the_hosts_object_beside_its_own_of_the_same_id() {
+    let own = owner("objects");
+    let (host, guest, _, mine) = both_have_one();
+    let net = heard_from(&host)[0].net;
+    let proxy = guest.coop_token(net).unwrap();
+    assert_ne!(proxy, mine);
+    assert_eq!(guest.object_data(&own, "both").as_deref(), Some("initial-1"), "the host's");
+    assert_eq!(guest.object_kind(&own, "both"), Some("vehicle"));
+    assert!(guest.parked_objects(&own).is_empty());
+    assert_eq!(guest.local_seat(&own, mine), None, "nobody rides in what is not there");
+
+    assert_eq!(guest.validate_object_spawn(&own, "both"), Ok(()));
+    let copy = persistent(&guest, &own, 3, "both");
+    assert_eq!(guest.coop_token(net), Some(copy));
+    assert!(guest.validate_object_spawn(&own, "both").is_err(), "once");
+    let shown = guest.vehicles_snapshot();
+    assert_eq!(shown.iter().map(|v| (v.token, v.pos[0])).collect::<Vec<_>>(), [(copy, 1.0)]);
+    assert!(guest.get_vehicle_state(&own, mine).is_err());
+    assert_eq!(guest.lock().vehicles[&mine].last_state.pos[0], 2.0, "its own is untouched");
+
+    // The host's goes and one of that ID comes again: the mod's copy stands for it, not its own.
+    assert!(guest.coop_remove_host_vehicle(net));
+    assert_eq!(guest.object_kind(&own, "both"), None);
+    let again = CoopVehicle { net: net + 50, ..heard_from(&host).remove(0) };
+    assert_eq!(guest.coop_apply_host_vehicle(&again), CoopBind::Bound(copy));
+
+    // The same on a guest whose own is only in its save, of another kind.
+    let saved = SavedCodemodVehicle {
+        mod_id: "objects".into(),
+        vehicle_key: "mesh".into(),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        object: Some(SavedObject {
+            kind: fnv_save::SavedObjectKind::Mesh { asset: "assets/mesh.glb".into(), scale: 1.0 },
+            ..guest.lock().vehicles[&mine].object.clone().unwrap()
+        }),
+        ..Default::default()
+    };
+    guest.restore_from_save(Some(CodemodVehiclesSection {
+        version: CodemodVehiclesSection::CURRENT_VERSION,
+        vehicles: vec![saved.clone()],
+        ..Default::default()
+    }));
+    define(&guest, &own, true);
+    assert_eq!(guest.object_kind(&own, "both"), None);
+    guest.coop_apply_host_vehicle(&again);
+    assert_eq!(guest.object_kind(&own, "both"), Some("vehicle"));
+    let copy = persistent(&guest, &own, 4, "both");
+    assert_eq!(guest.coop_token(again.net), Some(copy));
+    guest.set_coop_guest_mode(false);
+    assert_eq!(guest.lock().saved_vehicles, [saved]);
+}
+
+#[test]
+fn a_guest_who_leaves_has_its_own_object_back_once() {
+    let own = owner("objects");
+    let (host, guest, sim, mine) = both_have_one();
+    let home = guest.build_save_section(&sim).unwrap();
+    let copy = persistent(&guest, &own, 3, "both");
+    guest.set_remote_vehicle_pose(copy, [540.0, 600.0, 70.0], [0.0, 0.0, 0.0, 1.0], 20.0);
+    guest.coop_set_dents(heard_from(&host)[0].net, &[Dent { local_pos: [0.0, 84.0, 0.0], normal_local: [0.0, 1.0, 0.0], radius: 20.0, depth: 4.0 }]);
+    guest.set_vehicle_paint(mine, Some(crate::vehicle_custom::VehiclePaintSpec::new([9, 9, 9], 1, None, None)));
+    guest.set_coop_guest_mode(false);
+    let back = guest.vehicles_snapshot();
+    assert_eq!(back.iter().map(|v| (v.token, v.pos[0])).collect::<Vec<_>>(), [(mine, 2.0)]);
+    assert!(back[0].seats.iter().all(|s| s.occupant.is_none()));
+    assert_eq!(guest.drain_finished_handles(), [(own.clone(), copy)], "the mod hears that its copy is gone");
+    assert_eq!(guest.object_data(&own, "both").as_deref(), Some("initial-2"));
+    assert!(guest.validate_object_spawn(&own, "both").is_err());
+    assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+}
+
+#[test]
+fn a_guests_saves_hold_its_own_object_though_its_mod_lets_go_of_it() {
+    use fnv_codemod::owned_handles::HandleKind;
+    let own = owner("objects");
+    // With the trunk read before the mod lets go, and in the same frame.
+    for read_first in [true, false] {
+        let (_host, guest, mut sim, mine) = both_have_one();
+        let home = guest.build_save_section(&sim).unwrap();
+        assert_eq!(home.vehicles.len(), 1);
+        assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: 0x1234, count: 3 }]);
+        let copy = persistent(&guest, &own, 3, "both");
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+        if read_first {
+            guest.keep_own_trunks(&sim);
+        }
+        let trunk = guest.test_trunk_id(mine).unwrap();
+        release(&guest, &own, mine, HandleKind::Vehicle);
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+        guest.keep_own_trunks(&sim);
+        // Its trunk is cleaned up with the vehicle.
+        sim.world.remove_item(FormId(trunk), FormId(0x1234), 3).unwrap();
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+        release(&guest, &own, copy, HandleKind::Vehicle);
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+
+        guest.set_coop_guest_mode(false);
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home, "read {read_first}");
+        assert!(guest.vehicles_snapshot().is_empty());
+        assert_eq!(guest.parked_objects(&own).len(), 1);
+        let mine = persistent(&guest, &own, 4, "both");
+        assert_eq!(guest.lock().vehicles[&mine].last_state.pos[0], 2.0);
+        assert!(guest.parked_objects(&own).is_empty());
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+    }
+}
+
+/// The link is lost while the player sits in the host's vehicle, and once more with the mod
+/// started again meanwhile.
+#[test]
+fn a_guest_who_loses_the_link_loses_nothing_of_its_own() {
+    let own = owner("objects");
+    for reload in [false, true] {
+        let (_host, guest, sim, mine) = both_have_one();
+        let nameless = [70.0; 3];
+        guest.set_coop_guest_mode(false);
+        let plain = spawn(&guest, &own, 9);
+        guest.test_set_vehicle_pose(plain, nameless, [0.0, 0.0, 0.0, 1.0]);
+        let home = guest.build_save_section(&sim).unwrap();
+        assert_eq!(home.vehicles.len(), 2);
+
+        guest.set_coop_guest_mode(true);
+        let host = Phase2dBridge::new();
+        define(&host, &own, true);
+        persistent(&host, &own, 1, "both");
+        spawn(&host, &own, 2);
+        for rec in heard_from(&host) {
+            guest.coop_apply_host_vehicle(&rec);
+        }
+        assert_ne!(guest.lock().vehicles[&plain].last_state.pos, nameless, "it stands for the host's");
+        let copy = persistent(&guest, &own, 3, "both");
+        guest.sync_remote_seats(copy, &[Some(PLAYER_REF)]);
+        if reload {
+            guest.lock().apply_scope(ScopeEvent::OwnerRetired {
+                owner: own.clone(),
+                reason: fnv_codemod::RetireReason::Reload,
+                targets: vec![],
+                released: vec![],
+            });
+            guest.keep_own_trunks(&sim);
+            define(&guest, &own, true);
+            // It takes its nameless record again, and is shown as the host's.
+            spawn(&guest, &own, 10);
+            for rec in heard_from(&host) {
+                guest.coop_apply_host_vehicle(&rec);
+            }
+        }
+        assert_eq!(guest.build_save_section(&sim).unwrap(), home);
+
+        guest.set_coop_guest_mode(false);
+        let mut kept = guest.build_save_section(&sim).unwrap();
+        kept.vehicles.sort_by_key(|v| v.object.is_none());
+        assert_eq!(kept, home, "reload {reload}");
+        assert!(guest.player_seat_info().is_none());
+        assert_eq!(guest.lock().vehicles.contains_key(&mine), !reload);
+    }
+}
+
+#[test]
+fn a_guests_own_mesh_stays_out_while_its_mod_shows_the_hosts() {
+    use fnv_codemod::owned_handles::HandleKind;
+    use fnv_codemod::phase2a::{MeshInstanceSpec, MeshTransform};
+    let own = owner("objects");
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let bind = |raw: u64, x: f32| {
+        let token = HandleToken::new(raw).unwrap();
+        let spec = MeshInstanceSpec {
+            asset: "assets/ride.glb".into(),
+            transform: MeshTransform { translation: [x, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], scale: 1.0 },
+            tint: None,
+            visible: true,
+        };
+        b.lock().apply_command(own.clone(), Phase2dCommand::BindObject {
+            token, persist_id: "ride".into(), data: Some(format!("at {x}")), spec: ObjectSpec::Mesh(spec),
+        });
+        b.lock().doors.configure(own.clone(), token, true, 4.0);
+        token
+    };
+    let mine = bind(1, 5.0);
+    let home = b.build_save_section(&sim).unwrap();
+    b.set_coop_guest_mode(true);
+    assert!(b.validate_object_spawn(&own, "ride").is_err(), "the host has none yet");
+    b.receive_object_data("objects".into(), "ride".into(), Some("the host's".into()));
+    assert_eq!(b.validate_object_spawn(&own, "ride"), Ok(()));
+    let copy = bind(2, 90.0);
+    assert_eq!(b.object_data(&own, "ride").as_deref(), Some("the host's"));
+    b.receive_mount_position(|key| key == "object:objects/ride", [80.0, 0.0, 0.0]);
+    assert_eq!(b.lock().guest_positions.keys().copied().collect::<Vec<_>>(), [copy]);
+    assert_eq!(b.build_save_section(&sim).unwrap(), home);
+    b.set_coop_guest_mode(false);
+    assert_eq!(b.lock().bindings.keys().copied().collect::<Vec<_>>(), [mine]);
+    assert_eq!(b.object_data(&own, "ride").as_deref(), Some("at 5"));
+    assert_eq!(b.build_save_section(&sim).unwrap(), home);
+
+    // Let go of during a visit: saved as it was, and taken again after it.
+    b.set_coop_guest_mode(true);
+    release(&b, &own, mine, HandleKind::MeshInstance);
+    assert_eq!(b.build_save_section(&sim).unwrap(), home);
+    b.set_coop_guest_mode(false);
+    assert_eq!(b.build_save_section(&sim).unwrap(), home);
+    let again = bind(3, 700.0);
+    assert!(b.lock().bindings.contains_key(&again));
+    assert_eq!(b.build_save_section(&sim).unwrap(), home);
 }
 
 fn misc_item(id: FormId) -> BaseForm {

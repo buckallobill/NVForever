@@ -587,9 +587,13 @@ struct Phase2dState {
     guest_data: BTreeMap<(String, String), String>,
     /// Co-op guest: this game's own objects as they were before the host's, for its saves.
     own_at_join: Option<persistence::OwnObjects>,
-    // Restore the guest's local records when the host's pose, look and dents stop applying.
+    /// Co-op guest: its own vehicles as they come back when it leaves.
     local_objects: BTreeMap<HandleToken, LiveVehicle>,
+    /// Those a mod let go of meanwhile, on their way into `saved_vehicles` once their trunks
+    /// are read ([`Phase2dBridge::keep_own_trunks`]).
+    returning: Vec<LiveVehicle>,
     guest_positions: BTreeMap<HandleToken, [f32; 3]>,
+    /// Co-op guest: the objects its mods hold that are the host's. Any other is its own.
     guest_copies: std::collections::BTreeSet<HandleToken>,
     object_events: std::collections::VecDeque<(OwnerScope, ObjectStreamed)>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
@@ -713,7 +717,9 @@ impl Phase2dState {
         let Some(v) = self.vehicles.remove(&token) else {
             return;
         };
-        self.local_objects.remove(&token);
+        if let Some(own) = self.local_objects.remove(&token) {
+            self.returning.push(own);
+        }
         self.guest_copies.remove(&token);
         self.object_events.retain(|(_, e)| e.token != token);
         self.phys_to_token.remove(&v.phys_id);
@@ -868,7 +874,7 @@ impl Phase2dState {
             Phase2dCommand::DetachActor { token, exit } => self.attachments.detach(&owner, token, exit),
             Phase2dCommand::SpawnPersistentVehicle { token, vehicle_key, pos, rot, persist_id, data } => {
                 if self.check_spawn(&owner, &persist_id).is_err()
-                    || self.saved_vehicles.iter().any(|s| s.mod_id == owner.mod_id.as_ref()
+                    || !self.coop_guest_mode && self.saved_vehicles.iter().any(|s| s.mod_id == owner.mod_id.as_ref()
                         && s.object.as_ref().is_some_and(|o| o.persist_id == persist_id
                             && !matches!(o.kind, fnv_save::SavedObjectKind::Vehicle)))
                     || fnv_codemod::phase2d::validate_object(&persist_id, data.as_deref()).is_err()
@@ -1208,7 +1214,7 @@ impl Phase2dState {
                         }
                     }
                     self.guest_positions.remove(&tok);
-                    self.guest_copies.remove(&tok);
+                    let copy = self.guest_copies.remove(&tok);
                     self.crash_limits.remove(&tok);
                     self.ride_feel.remove(&tok);
                     self.uses.remove(&tok);
@@ -1222,7 +1228,10 @@ impl Phase2dState {
                     if self.rig_collision.active() { self.rig_collision.release(tok); }
                     if self.surfaces.active() { self.surfaces.release(tok); }
                     self.mesh.release(tok);
-                    if self.bindings.remove(&tok).is_some() {
+                    if let Some(b) = self.bindings.remove(&tok) {
+                        if self.coop_guest_mode && !copy {
+                            self.put_back(&b);
+                        }
                         self.object_events.retain(|(_, event)| event.token != tok);
                         continue;
                     }
@@ -1420,10 +1429,12 @@ impl Phase2dBridge {
 
     /// Co-op guest: the host's vehicle `rec` is live. Already bound: its owner, upgrades,
     /// bobblehead and paint take the host's (the pose stays the host's pose stream's). Else
-    /// the guest's unbound copy (same mod and ID, or lowest matching legacy key)
-    /// stands for it from now on, at the host's pose. Otherwise the
-    /// engine makes a proxy from the guest's own definition of it. A guest never simulates
-    /// a bound vehicle: it is a kinematic proxy (`pre_physics_vehicles`).
+    /// what the guest's mod holds for it unbound (its copy of the host's object of that ID, or
+    /// the lowest of its own nameless ones of that key) stands for it from now on, at the
+    /// host's pose. Otherwise the engine makes a proxy from the guest's own definition of it,
+    /// also when the guest has an object of that ID itself: that one stays out of the host's
+    /// world. A guest never simulates a bound vehicle: it is a kinematic proxy
+    /// (`pre_physics_vehicles`).
     pub fn coop_apply_host_vehicle(&self, rec: &CoopVehicle) -> CoopBind {
         let mut st = self.lock();
         if !st.coop_guest_mode {
@@ -1441,7 +1452,8 @@ impl Phase2dBridge {
                     && !v.coop_proxy
                     && v.owner.mod_id.as_ref() == rec.mod_id.as_str()
                     && match (&v.object, &rec.object) {
-                        (Some(a), Some((id, _))) => a.persist_id == *id && v.vehicle_key == rec.vehicle_key,
+                        (Some(a), Some((id, _))) => st.guest_copies.contains(&v.token)
+                            && a.persist_id == *id && v.vehicle_key == rec.vehicle_key,
                         (None, None) => v.vehicle_key == rec.vehicle_key,
                         _ => false,
                     }
@@ -1565,7 +1577,7 @@ impl Phase2dBridge {
         let mut st = self.lock();
         if !st.coop_guest_mode { return; }
         let token = st.bindings.iter().find_map(|(&token, b)| {
-            (matches!(&b.spec, ObjectSpec::Mesh(_)) && st.doors.policy(token).0
+            (st.guest_copies.contains(&token) && matches!(&b.spec, ObjectSpec::Mesh(_)) && st.doors.policy(token).0
                 && matches(&format!("object:{}/{}", b.owner.mod_id, b.object.persist_id)))
                 .then_some(token)
         });
@@ -1638,10 +1650,15 @@ impl Phase2dBridge {
 
     /// Enable or disable co-op guest mode: while true, local mod mount/dismount/control
     /// commands for the local player are routed to the host via `vehicle_passengers`.
+    ///
+    /// The guest's own objects are out of its world meanwhile: by ID its mods find, make and
+    /// list the host's only. On leaving, or when the link is lost, the host's go and its own
+    /// are as they were, those its mods let go of among the saved ones.
     pub fn set_coop_guest_mode(&self, guest: bool) {
         let mut st = self.lock();
         if st.coop_guest_mode != guest {
-            st.own_at_join = guest.then(|| st.own_objects());
+            let next = guest.then(|| st.own_objects());
+            let own = std::mem::replace(&mut st.own_at_join, next);
             st.coop_guest_mode = guest;
             st.surfaces.set_guest(guest);
             self.publish_activity(&st);
@@ -1695,13 +1712,14 @@ impl Phase2dBridge {
             }
             st.pending_despawn_phys.extend(despawn);
             if guest {
-                st.local_objects = st.vehicles.iter()
-                    .filter(|(_, v)| v.object.is_some())
-                    .map(|(&token, v)| (token, v.clone()))
-                    .collect();
+                // Nobody rides in what is not in the host's world.
+                for v in st.vehicles.values_mut() {
+                    v.seats.fill(None);
+                    v.remote_riders.clear();
+                }
+                st.local_objects = st.vehicles.clone();
             } else {
-                let locals = std::mem::take(&mut st.local_objects);
-                st.vehicles.extend(locals);
+                st.bring_back(own);
             }
         }
     }
@@ -2273,7 +2291,8 @@ impl Phase2dBridge {
             let own = st.own_at_join.as_ref()?;
             (&own.saved, own.bound.clone(), own.live.iter().collect())
         } else {
-            (&st.saved_vehicles, st.bindings.values().map(objects::Binding::save).collect(), st.vehicles.values().collect())
+            (&st.saved_vehicles, st.bindings.values().map(objects::Binding::save).collect(),
+                st.vehicles.values().chain(&st.returning).collect())
         };
         // Reserve space for identified records before applying the legacy save cap.
         let mut vehicles: Vec<SavedCodemodVehicle> = saved_records.iter()
@@ -2298,30 +2317,7 @@ impl Phase2dBridge {
                 );
                 continue;
             }
-            let mut trunk_items = Vec::new();
-            if v.trunk_base.is_some() {
-                if !v.trunk_initialized {
-                    trunk_items = v
-                        .restored_trunk_items
-                        .iter()
-                        .take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS)
-                        .cloned()
-                        .collect();
-                } else if let Some(Ok(inv)) = v.trunk_id.map(|tid| sim.world.inspect_inventory(FormId(tid))) {
-                    for (item_id, count) in inv.iter() {
-                        if item_id.0 != 0 && count > 0 {
-                            trunk_items.push(SavedVehicleTrunkItem {
-                                item: item_id.0,
-                                count: count as u32,
-                            });
-                            if trunk_items.len() >= fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            vehicles.push(objects::vehicle_snapshot(v, trunk_items));
+            vehicles.push(objects::vehicle_snapshot(v, persistence::trunk_items(v, sim)));
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
         for saved in saved_records.iter().filter(|s| s.object.is_none()) {
@@ -2370,6 +2366,8 @@ impl Phase2dBridge {
         for tok in active {
             st.retire_vehicle(tok);
         }
+        // They were the last save's.
+        st.returning.clear();
         st.ride_views.clear();
         st.uses.clear();
         st.ride_prompts.clear();
@@ -2415,7 +2413,7 @@ impl Phase2dHost for Phase2dBridge {
             return v.vehicle_owner.as_parts();
         }
         if let Some(b) = st.bindings.get(&token).filter(|b| &b.owner == owner) {
-            return if st.coop_guest_mode {
+            return if st.guest_copies.contains(&token) {
                 st.guest_owners.get(&(owner.mod_id.to_string(), b.object.persist_id.clone()))
                     .copied().map_or(("none", 0), |who| who.as_parts())
             } else { b.gameplay_owner.as_parts() };
@@ -2558,6 +2556,13 @@ impl Phase2dHost for Phase2dBridge {
     }
     fn object_kind(&self, owner: &OwnerScope, id: &str) -> Option<&'static str> {
         let st = self.lock();
+        if st.coop_guest_mode {
+            if st.host_vehicle(owner, id) {
+                return Some("vehicle");
+            }
+            return st.guest_copies.iter().filter_map(|t| st.bindings.get(t))
+                .find(|b| &b.owner == owner && b.object.persist_id == id).map(|b| objects::kind_name(&b.object.kind));
+        }
         st.bindings.values().filter(|b| &b.owner == owner).map(|b| &b.object)
             .chain(st.vehicles.values().filter(|v| &v.owner == owner).filter_map(|v| v.object.as_ref()))
             .chain(st.saved_vehicles.iter().filter(|s| s.mod_id == owner.mod_id.as_ref()).filter_map(|s| s.object.as_ref()))
@@ -3852,6 +3857,7 @@ pub(crate) fn post_physics_vehicles(
                 open_container.write(crate::OpenContainer { container: fid.0 });
             }
         }
+        bridge.keep_own_trunks(sim);
         for (base, tid, world_id) in trunks_to_cleanup {
             if let Some(fid) = tid.map(FormId) {
                 let owned_here = world_id == Some(sim.world.instance_id())

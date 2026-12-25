@@ -168,7 +168,7 @@ fn lifecycle(spec: ObjectSpec, kind: &str, definition: &str) {
     assert_eq!(data[&("sample".into(), "one".into())], "state");
     b.set_coop_guest_mode(true);
     b.receive_object_owner("sample".into(), "one".into(), crate::vehicle_custom::VehicleOwner::Npc(23));
-    assert_eq!(b.object_owner(&next, token), ("npc", 23));
+    assert_eq!(b.object_owner(&next, token), ("faction", 42), "its own, not the host's of the same ID");
     assert!(b.validate_object_spawn(&next, "two").is_err());
     assert!(b
         .validate_object_write(&next, ObjectTarget::Id("one"))
