@@ -207,6 +207,11 @@ impl Phase4aBridge {
         actors
     }
 
+    /// Each mod's physical rigs: the mod and the actor, each pair once.
+    pub fn rigs_by_mod(&self) -> BTreeSet<(Arc<str>, u32)> {
+        self.lock().rigs.iter().map(|((owner, _), &actor)| (owner.mod_id.clone(), actor)).collect()
+    }
+
     /// How each actor's limp body falls, where a mod asked: the last to ask has it.
     pub fn limp_feels(&self) -> BTreeMap<u32, LimpFeel> {
         self.lock().limp_feels.iter().map(|(_, actor, feel)| (*actor, feel.clone())).collect()
@@ -782,8 +787,14 @@ impl MotionFrame {
     /// gets up [observed in NVForever, 2026-12-24: somebody dragged behind a horse was no
     /// longer sent, and lay still, 58 m from where they fell].
     fn lod_of(&self, actor: u32, feet: [f32; 3], player: [f32; 3]) -> Option<u8> {
+        lod_for(self.distance_of(actor, feet, player))
+    }
+
+    /// How far (level distance) an NPC that stands at `feet` is from the player's feet, by
+    /// its body where it is stunned in its rig ([`Self::lod_of`]).
+    fn distance_of(&self, actor: u32, feet: [f32; 3], player: [f32; 3]) -> f32 {
         let at = self.stunned.contains(&actor).then(|| self.stunned_at.get(&actor)).flatten().unwrap_or(&feet);
-        lod_for((at[0] - player[0]).hypot(at[1] - player[1]))
+        (at[0] - player[0]).hypot(at[1] - player[1])
     }
 
     /// Budget left this frame.
@@ -1097,6 +1108,32 @@ pub fn lod_for(distance: f32) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// An actor a mod holds a physical rig on is still sent this far off, at LOD 2: as far as
+/// a co-op guest is told of the host's NPCs. Past [`MOTION_RANGE`] a rig takes no command,
+/// and one built again there stood on its feet: a settler dragged on a rope came upright
+/// behind the horse until 58 m off [observed in NVForever, 2026-12-25; design].
+pub const RIG_RANGE: f32 = 9000.0;
+
+/// At most this many of each mod's rigs are sent from past [`MOTION_RANGE`], the nearest
+/// first, so that a mod with a crowd in rigs does not pay for all of it [design].
+pub const MAX_FAR_RIGS: usize = 4;
+
+/// The actors past [`MOTION_RANGE`] that are sent for their rigs ([`RIG_RANGE`],
+/// [`MAX_FAR_RIGS`]). `rigs`: the mod, the actor and how far off it is.
+fn far_rigs(mut rigs: Vec<(Arc<str>, u32, f32)>) -> HashSet<u32> {
+    rigs.retain(|&(_, _, away)| away > MOTION_RANGE && away <= RIG_RANGE);
+    rigs.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)));
+    let mut sent: HashMap<Arc<str>, usize> = HashMap::new();
+    rigs.into_iter()
+        .filter(|(mod_id, _, _)| {
+            let n = sent.entry(mod_id.clone()).or_default();
+            *n += 1;
+            *n <= MAX_FAR_RIGS
+        })
+        .map(|(_, actor, _)| actor)
+        .collect()
 }
 
 /// Whether an actor at `lod` runs on frame `tick`. Actors are staggered by
@@ -1621,6 +1658,17 @@ pub fn motion_prepare(
             events
         })
         .unwrap_or_default();
+    let far = far_rigs(
+        bridge
+            .rigs_by_mod()
+            .into_iter()
+            .filter(|&(_, actor)| actor != PLAYER)
+            .filter_map(|(mod_id, actor)| {
+                let feet = phys.npcs.get(&actor).map(|b| b.ch.feet).or_else(|| frame.npc_feet.get(&actor).copied())?;
+                Some((mod_id, actor, frame.distance_of(actor, feet, player.feet)))
+            })
+            .collect(),
+    );
     // Every claimed actor in range, once.
     let mut inputs: HashMap<u32, ActorFrameIn> = HashMap::new();
     let mut unsent: HashMap<u32, &'static str> = HashMap::new();
@@ -1637,7 +1685,7 @@ pub fn motion_prepare(
                 unsent.insert(actor, "it has no walking body and is not drawn");
                 continue;
             };
-            let Some(lod) = frame.lod_of(actor, f, player.feet) else {
+            let Some(lod) = frame.lod_of(actor, f, player.feet).or_else(|| far.contains(&actor).then_some(2)) else {
                 unsent.insert(actor, "it is out of the motion range");
                 continue;
             };
@@ -2583,6 +2631,21 @@ mod tests {
     }
 
     #[test]
+    fn a_rig_is_sent_from_past_the_motion_range_the_nearest_few_of_each_mod() {
+        let (a, b): (Arc<str>, Arc<str>) = ("mod-a".into(), "mod-b".into());
+        let far = |rigs: &[(&Arc<str>, u32, f32)]| {
+            let mut sent: Vec<u32> = far_rigs(rigs.iter().map(|&(m, actor, away)| (m.clone(), actor, away)).collect()).into_iter().collect();
+            sent.sort_unstable();
+            sent
+        };
+        assert_eq!(far(&[(&a, 1, MOTION_RANGE + 1.0), (&a, 2, RIG_RANGE)]), [1, 2]);
+        assert_eq!(far(&[(&a, 1, MOTION_RANGE), (&a, 2, RIG_RANGE + 1.0)]), [0u32; 0], "in range already, and too far");
+        // Six of one mod: the nearest four. Those in range do not count, nor the other mod's.
+        let crowd = [(&a, 1, 8000.0), (&a, 2, 7000.0), (&a, 3, 6000.0), (&a, 4, 5000.0), (&a, 5, 4500.0), (&a, 6, 8500.0), (&a, 7, 100.0), (&b, 8, 8900.0)];
+        assert_eq!(far(&crowd), [2, 3, 4, 5, 8]);
+    }
+
+    #[test]
     fn an_npc_standing_without_a_walking_body_is_sent_still_where_it_stands() {
         let weapon = ("1hp".to_string(), true);
         let f = npc_standing_frame(7, [10.0, 20.0, 30.0], 0, Some(&weapon), Some(1.5));
@@ -2844,6 +2907,8 @@ mod tests {
             vec![5, 7],
             "each actor once, ascending"
         );
+        let by_mod: Vec<(String, u32)> = bridge.rigs_by_mod().iter().map(|(m, actor)| (m.to_string(), *actor)).collect();
+        assert_eq!(by_mod, [("mod-a".to_owned(), 5), ("mod-a".to_owned(), 7), ("mod-b".to_owned(), 7)]);
         bridge.apply_actions(&[Phase4aAction::Command {
             owner: a.clone(),
             command: Phase4aCommand::DestroyRig { token: tok(2) },
