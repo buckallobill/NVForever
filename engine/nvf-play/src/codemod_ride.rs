@@ -3481,10 +3481,12 @@ fn step_parked(
     // Bikes that threw the player this game moves them for.
     let mut thrown: Vec<(ThrownGuest, DownedBike)> = Vec::new();
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, lean_limits, handling, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
-        if *local_pillion == Some(root) {
+        // Another game moves these, or has them lie there: standing them on their stand here
+        // would turn them away from the host's pose until it is drawn again.
+        if *local_pillion == Some(root) || stand_up_elsewhere.contains(&root) {
             continue;
         }
         let Ok((mut tf, vis, mesh)) = roots.get_mut(root) else {
@@ -11744,6 +11746,22 @@ mod tests {
         assert_eq!(ride.remote_driver(root), Some(42));
         assert!(!ride.has_thrown_guests());
         assert!(ride.rising_frame(root, Quat::IDENTITY).is_none(), "up");
+    }
+
+    #[test]
+    fn on_a_guest_a_bike_that_lies_there_is_not_stood_up_between_two_poses() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        let lying = bike_rotation(0.7, 0.0, -TIP_ANGLE);
+        world.get_mut::<Transform>(root).unwrap().rotation = lying;
+        world.resource_mut::<RideToggle>().set_stand_up_elsewhere([root]);
+        tick_riderless(&mut world);
+        let turned = world.get::<Transform>(root).unwrap().rotation;
+        assert!(turned.angle_between(lying) < 1e-3, "as the host has it: {turned}");
+        world.resource_mut::<RideToggle>().set_stand_up_elsewhere([]);
+        tick_riderless(&mut world);
+        assert!(drawn_left(&world, root).abs() < 0.3, "on its stand again");
     }
 
     #[test]
