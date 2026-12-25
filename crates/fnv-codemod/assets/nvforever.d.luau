@@ -206,7 +206,7 @@ declare forms: {
     by_editor_id: (name: string) -> FormId?,
     name: (id: FormId) -> string?,
     weight: (id: FormId) -> number?,
-    -- "Quest Item", "Non-Playable", "Power Armor"
+    -- "Quest Item", "Non-Playable", "Power Armor", "Weapon", "Armor"
     keywords_or_flags: (id: FormId) -> { string },
     value: (id: FormId) -> { form: FormId },
 }

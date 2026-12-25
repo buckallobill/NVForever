@@ -15,7 +15,7 @@ use fnv_game::{
     game::InstKey,
 };
 use fnv_script::vm::{ArgValue, Value};
-use fnv_sim::{world::SimError, FormId};
+use fnv_sim::{forms::ItemKind, world::SimError, FormId};
 use std::{
     collections::BTreeSet,
     sync::{Arc, OnceLock},
@@ -318,6 +318,12 @@ impl forms::Host for Data {
             if g.world.effective_power_armor(id) {
                 flags.insert("Power Armor".into());
             }
+            // These two wear down and can be modded or worn: a move by count alone loses that.
+            match g.world.resolve_item(id).map(|item| item.kind) {
+                Some(ItemKind::Weapon) => flags.insert("Weapon".into()),
+                Some(ItemKind::Armor) => flags.insert("Armor".into()),
+                _ => false,
+            };
             Ok(flags.into_iter().collect())
         })
         .await

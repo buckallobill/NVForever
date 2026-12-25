@@ -950,7 +950,7 @@ fn a_luau_mod_asks_what_an_item_is() {
         let dir = tempfile::tempdir().unwrap();
         let mod_dir = dir.path().join("CodeMods").join("item-facts");
         std::fs::create_dir_all(&mod_dir).unwrap();
-        let flags = if quest_item { "Quest Item" } else { "" };
+        let flags = if quest_item { "Quest Item,Weapon" } else { "" };
         std::fs::write(
             mod_dir.join("mod.luau"),
             format!(
@@ -990,6 +990,9 @@ function-prefix = "Item_"
             panic!("the fixture's item")
         };
         item.quest_item = quest_item;
+        if quest_item {
+            item.kind = ItemKind::Weapon;
+        }
         let mut game = fixture_game.game();
         Host::new(None, 7, Duration::ZERO)
             .unwrap()
