@@ -43,7 +43,7 @@ const S_DOC: u32 = 0x905;
 const B_DOC: u32 = 0xA05;
 const R_DOC: u32 = 0xB05;
 /// Every scrap the player holds for one pay each, on button 2, read under the message menu.
-const TRADE: &str = "begin OnActivate\nif IsActionRef player\nset iWait to 1\nShowMessage TestRadioMsg\nendif\nend\n\
+const TRADE: &str = "short iWait\nshort iButton\nshort iRead\nshort iCount\nbegin OnActivate\nif IsActionRef player\nset iWait to 1\nShowMessage TestRadioMsg\nendif\nend\n\
      begin MenuMode 1001\nif iWait == 1\nset iButton to GetButtonPressed\nif iButton >= 0\nset iWait to 0\nset iRead to 1\n\
      if iButton == 2\nset iCount to player.GetItemCount TestScrap\nplayer.RemoveItem TestScrap iCount\nplayer.AddItem TestPay iCount\nEXTRAendif\nendif\nendif\nend\n";
 const TRADE_VARS: &[(u32, &str, u8)] = &[(1, "sSource", 0), (2, "iWait", 1), (3, "iButton", 1), (4, "iRead", 1), (5, "iCount", 1)];
