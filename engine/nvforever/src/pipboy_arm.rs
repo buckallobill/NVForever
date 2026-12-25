@@ -792,7 +792,7 @@ pub(crate) fn show_screen(
     // Said on each change, from the glows' visibility as set here (what is drawn from it is
     // for a shot to show). Nothing while no glow is on.
     if pip.warming.is_none() && lit.contains(&true) {
-        let names = Page::ALL.into_iter().filter(|p| lit[p.index()]).map(|p| p.title()).collect::<Vec<_>>().join(", ");
+        let names = Page::ALL.into_iter().filter(|p| lit[p.index()]).map(|p| p.log_title()).collect::<Vec<_>>().join(", ");
         if swapped.lit.as_deref() != Some(names.as_str()) {
             info!("pipboy: buttons lit: {names}");
             swapped.lit = Some(names);
@@ -1290,12 +1290,12 @@ fn follow_pointer(
             if aid.target.is_some() {
                 // What the hover-only smoke step needs said: the pointer did reach it.
                 if was_over != Some(page) {
-                    info!("test aid: the pointer on the {} button", page.title());
+                    info!("test aid: the pointer on the {} button", page.log_title());
                 }
                 *aid_over = Some(page);
             }
             if clicked {
-                info!("pipboy: the {} button pressed", page.title());
+                info!("pipboy: the {} button pressed", page.log_title());
                 out.write(PipBoyInput::Page(page));
                 if aid.click == 3 {
                     aid.click = 0;

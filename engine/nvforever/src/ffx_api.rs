@@ -102,19 +102,37 @@ pub(crate) fn found() -> String {
         Some(Some(library)) if GAVE_UP.load(Ordering::Relaxed) => format!("{} failed", library_label(library.name)),
         Some(Some(library)) => library_label(library.name).into(),
         Some(None) => "none found".into(),
-        None => {
-            let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
-            let there = folder.and_then(|folder| CANDIDATES.iter().find(|candidate| folder.join(candidate.name).is_file()));
-            if let Some(candidate) = there {
-                return library_label(candidate.name).into();
-            }
-            #[cfg(windows)]
-            if std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(nvf_dlss_files::ffx::FOLDER_NAME).join(CANDIDATES[0].name))).is_some_and(|path| path.is_file()) {
-                return "downloaded".into();
-            }
-            "none found".into()
+        None => found_on_disk(),
+    }
+}
+
+/// [`found`] before a library is loaded: the files beside the program, looked for at most
+/// once a second, as the settings page asks several times a frame while it is open.
+fn found_on_disk() -> String {
+    static KEPT_ANSWER: std::sync::Mutex<Option<(std::time::Instant, String)>> = std::sync::Mutex::new(None);
+    let Ok(mut kept) = KEPT_ANSWER.lock() else { return look_on_disk() };
+    match &*kept {
+        Some((at, words)) if at.elapsed() < std::time::Duration::from_secs(1) => words.clone(),
+        _ => {
+            let words = look_on_disk();
+            *kept = Some((std::time::Instant::now(), words.clone()));
+            words
         }
     }
+}
+
+/// The library files beside the program, as [`found`] names them.
+fn look_on_disk() -> String {
+    let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    let there = folder.and_then(|folder| CANDIDATES.iter().find(|candidate| folder.join(candidate.name).is_file()));
+    if let Some(candidate) = there {
+        return library_label(candidate.name).into();
+    }
+    #[cfg(windows)]
+    if std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(nvf_dlss_files::ffx::FOLDER_NAME).join(CANDIDATES[0].name))).is_some_and(|path| path.is_file()) {
+        return "downloaded".into();
+    }
+    "none found".into()
 }
 
 pub(crate) type ReturnCode = u32;

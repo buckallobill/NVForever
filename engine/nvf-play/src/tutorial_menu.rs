@@ -116,7 +116,7 @@ impl Words {
     pub fn read(game: Option<&fnv_game::Game<'_>>) -> Words {
         let word = |name: &str| match game {
             Some(g) => fnv_game::ui_loading::game_string(g, name),
-            None => fnv_ui::strings::built_in(name).unwrap_or_default().to_owned(),
+            None => fnv_ui::strings::shown(name).unwrap_or_default().to_owned(),
         };
         Words { buttons: BUTTONS.map(word), hints: hints(crate::pad::labels()), manual: word(MANUAL) }
     }

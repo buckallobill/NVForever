@@ -1589,7 +1589,7 @@ impl MenuModel {
             caps,
             discount,
             skill,
-            prices: Prices::from_settings(world.forms),
+            prices: Prices::from_settings(|n| world.setting_f32(n)),
             offered: [BTreeMap::new(), BTreeMap::new()],
             purse: [0, 0],
             balance: 0,
@@ -1926,6 +1926,16 @@ impl MenuModel {
         sort_by_tag: bool,
         add_icons: bool,
         mut resolve: impl FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
+    ) {
+        self.apply_ysi_options_dyn(sort_by_tag, add_icons, &mut resolve);
+    }
+
+    #[inline(never)]
+    fn apply_ysi_options_dyn(
+        &mut self,
+        sort_by_tag: bool,
+        add_icons: bool,
+        resolve: &mut dyn FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
     ) {
         self.ysi_icons = add_icons;
         let has_ysi_cats = self.mode == Mode::Inventory && !self.ysi_categories.categories.is_empty();
@@ -3277,7 +3287,7 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         caps: FormId(44),
         discount: 0,
         skill: 50.0,
-        prices: Prices::from_settings(&FormStore::default()),
+        prices: Prices::from_settings(|_| None),
         offered: Default::default(),
         purse: [100; 2],
         balance: 0,

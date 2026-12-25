@@ -1,0 +1,27 @@
+[[scenario]]
+name = "dlssg-upscaler-off-on"
+source = "issue #9543: with DLSS Frame Generation on from the start, the upscaler Off, play, an upscaler again, play: DLSS-G stays loaded with its mode off meanwhile and generates again, with no swapchain made in between (docs/design/dlss-frame-generation.md \"Window changes and switching it on and off\")"
+note = "needs NVF_DLSS_DIR with the frame generation files; front = true as dlssg-on. The steps of the frozen RTX 5070 Laptop run, which unloaded and loaded DLSS-G here"
+areas = ["graphics", "settings"]
+paths = ["engine/nvforever/src/dlss/**", "crates/nvf-dlss-files/**", "engine/nvforever/src/frame_gen.rs", "engine/nvforever/src/settings.rs"]
+requires = ["NVF_DLSS_DIR"]
+front = true
+env = { WGPU_BACKEND = "vulkan", NVFOREVER_HOME = "dlssg-upscaler-off-on-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "12:16,24:28", NVF_PLAY_TEST_SETTINGS = "13:upscaler=Off,25:upscaler=FSR 3.1" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--upscaler", "dlss", "--upscaler-quality", "quality", "--frame-generation", "dlss", "--log-frame-times", "10", "--no-voice", "--no-lodgen"]
+run_seconds = 54
+order = [[
+  { text = "DLSS-G: options: mode On, ", label = "on at the start" },
+  { text = "DLSS-G: held: no upscaler draws; DLSS-G stays loaded, its mode off", label = "the upscaler off: held" },
+  { text = "DLSS-G: no longer held", label = "FSR 3.1 draws" },
+  { text = "DLSS-G: options: mode On, ", label = "on again in play" },
+  { re = 'DLSS-G: 1\d\.\d s: \d+ real frames, \d+ presented \((1\.[89]|2\.[0-2])\d* per real frame\), status eOk', label = "about two presented per real frame after" },
+]]
+forbid = [
+  { re = '\]\[streamline\]\[error\]', label = "an error from Streamline" },
+  { text = "slEvaluateFeature: ", label = "a failed evaluate" },
+  { text = "Validation Error", label = "a Vulkan validation error" },
+  { text = "Couldn't get swap chain texture", label = "an acquire timeout or failure" },
+  { text = "DLSS-G: status ", label = "a DLSS-G status other than eOk" },
+  { text = "stall: the main loop has drawn no frame", label = "the freeze of #9543" },
+  { text = "slSetFeatureLoaded(DLSS-G,", label = "DLSS-G loaded or unloaded in play" },
+]

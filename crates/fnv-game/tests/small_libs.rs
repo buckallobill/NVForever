@@ -32,6 +32,7 @@ const BOX_REF: u32 = 0x809;
 const QUEST: u32 = 0x80A;
 const SPELL: u32 = 0x80B;
 const EFFECT: u32 = 0x80C;
+const BOX_REF2: u32 = 0x80D;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -54,13 +55,15 @@ fn plugin_bytes() -> Vec<u8> {
     let wrld = record(b"WRLD", 0, WORLD, &[sub(b"EDID", z("TestWorld"))]);
     let regn = record(b"REGN", 0, REGION, &[sub(b"EDID", z("TestRegion"))]);
     let acti = record(b"ACTI", 0, BOX, &[sub(b"EDID", z("TestBox")), sub(b"MODL", z("Test\\Box.nif"))]);
-    let qust = record(b"QUST", 0, QUEST, &[sub(b"EDID", z("TestQuest"))]);
+    // Two objectives, 50 stored before 21: the record's order is not the numbers' order.
+    let qust = record(b"QUST", 0, QUEST, &[sub(b"EDID", z("TestQuest")), sub(b"QOBJ", 50i32.to_le_bytes().to_vec()), sub(b"QOBJ", 21i32.to_le_bytes().to_vec())]);
     let mgef = record(b"MGEF", 0, EFFECT, &[sub(b"EDID", z("TestEffect"))]);
     let spel = record(b"SPEL", 0, SPELL, &[sub(b"EDID", z("TestSpell"))]);
     let outside = record(b"CELL", 0, OUTSIDE, &[sub(b"EDID", z("TestOutside")), sub(b"DATA", vec![0]), sub(b"XCLR", REGION.to_le_bytes().to_vec())]);
     let inside = record(b"CELL", 0, INSIDE, &[sub(b"EDID", z("TestInside")), sub(b"DATA", vec![1]), sub(b"XCLR", REGION.to_le_bytes().to_vec())]);
     let box_ref = record(b"REFR", 0, BOX_REF, &[sub(b"EDID", z("TestBoxRef")), sub(b"NAME", BOX.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
-    let children = group(INSIDE.to_le_bytes(), 6, &group(INSIDE.to_le_bytes(), 9, &box_ref));
+    let box_ref2 = record(b"REFR", 0, BOX_REF2, &[sub(b"EDID", z("TestBoxRef2")), sub(b"NAME", BOX.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
+    let children = group(INSIDE.to_le_bytes(), 6, &group(INSIDE.to_le_bytes(), 9, &[box_ref, box_ref2].concat()));
     [
         tes4(),
         top(b"MGEF", &mgef),
@@ -695,6 +698,10 @@ fn objective_links_are_nested_paths_while_alt_is_a_flat_marker_list() {
     assert_eq!(found(&mut g), n(0.0), "nor is a destroyed one");
     g.extra.entry(FormId(0x900)).or_default().destroyed = false;
     assert_eq!(found(&mut g), n(1.0));
+    // An open objective with no target of its own, lower than the one that has them, hides nothing.
+    g.quests.get_mut(&FormId(QUEST)).unwrap().objectives.insert(5, ObjectiveState { displayed:true, completed:false });
+    assert_eq!(found(&mut g), n(1.0), "a lower open objective without targets leaves the others' targets in the list");
+    g.quests.get_mut(&FormId(QUEST)).unwrap().objectives.remove(&5);
     g.world.lock(FormId(0x900), Some(50)).unwrap();
     assert_eq!(found(&mut g), n(1.0), "a locked door is taken when there is no other way");
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(OUTSIDE));
@@ -704,6 +711,29 @@ fn objective_links_are_nested_paths_while_alt_is_a_flat_marker_list() {
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))"), n(0.0));
 }
 
+/// The list follows the objectives' order in the quest's record (50 is stored before 21 here),
+/// not their numbers, and holds the targets of every open objective.
+#[test]
+fn objective_links_follow_the_records_order_of_the_objectives() {
+    use fnv_game::quest::ObjectiveState;
+    let f = fixture();
+    let mut g = game(&f);
+    let query = |g: &mut Game, source: &str| g.run_query(source, Default::default()).unwrap_or_else(|e| panic!("{source}: {e}"));
+    g.ui.active_quest = Some(FormId(QUEST));
+    for index in [21, 50] {
+        g.quests.entry(FormId(QUEST)).or_default().objectives.insert(index, ObjectiveState { displayed: true, completed: false });
+    }
+    g.other.jip10.objective_targets.insert((FormId(QUEST), 21), vec![FormId(BOX_REF)]);
+    g.other.jip10.objective_targets.insert((FormId(QUEST), 50), vec![FormId(BOX_REF2)]);
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(INSIDE));
+    let first = |g: &mut Game, k: usize| query(g, &format!("array_var paths\nBegin Function {{}}\nlet paths := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue paths[{k}][0]\nEnd"));
+    assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))"), n(2.0), "both open objectives' targets");
+    assert_eq!(first(&mut g, 0), XVal::Ref(BOX_REF2), "50 comes first in the record");
+    assert_eq!(first(&mut g, 1), XVal::Ref(BOX_REF));
+    g.quests.get_mut(&FormId(QUEST)).unwrap().objectives.get_mut(&50).unwrap().completed = true;
+    assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))"), n(1.0), "a completed objective's target leaves");
+    assert_eq!(first(&mut g, 0), XVal::Ref(BOX_REF));
+}
 #[test]
 fn explicit_player_sequences_keep_view_clocks_targets_and_release_state() {
     files();

@@ -1025,7 +1025,7 @@ fn draw(
     // only hide that said nothing before (#7741).
     if *tile_logged != Some(reticle_hidden) {
         if reticle_hidden || tile_logged.is_some() {
-            info!("crosshair: {}", if reticle_hidden { "hidden: the HUD's ReticleCenter is hidden or off the screen (a script or menu mod)" } else { "the HUD's ReticleCenter shows again" });
+            info!("crosshair: {}", if reticle_hidden { "hidden: the HUD's ReticleCenter or its picture is hidden or off the screen (a script or menu mod)" } else { "the HUD's ReticleCenter shows again" });
         }
         *tile_logged = Some(reticle_hidden);
     }
@@ -1086,7 +1086,9 @@ fn draw(
 /// [design]. Unmodded vanilla `FalloutNV.esm` leaves `Info` and `ReticleCenter` onscreen
 /// with positive alpha and non-zero `visible`, so this returns `false` on stock installs.
 /// `visible_counts` false leaves `visible` out: the engine wrote 0 there itself this frame.
-fn tile_hidden_or_offscreen(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_ui::TileId, default_w: f64, default_h: f64, visible_counts: bool) -> bool {
+/// `origin` is where the tile's own `x` and `y` count from: (0, 0) for a piece of the HUD's
+/// root, its parent's place for a tile inside a piece (`crate::tiles::layout`).
+fn tile_hidden_or_offscreen(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_ui::TileId, origin: (f64, f64), default_w: f64, default_h: f64, visible_counts: bool) -> bool {
     let root_visible = ui.tile(root).get("visible").is_none_or(fnv_ui::Value::truthy);
     let tile = ui.tile(tile_id);
     if !tile.live {
@@ -1110,12 +1112,12 @@ fn tile_hidden_or_offscreen(ui: &fnv_ui::Ui, root: fnv_ui::TileId, tile_id: fnv_
     };
     let w = tile.get("width").map_or(default_w, fnv_ui::Value::num).max(0.0);
     let h = tile.get("height").map_or(default_h, fnv_ui::Value::num).max(0.0);
-    if let Some(x) = tile.get("x").map(fnv_ui::Value::num).filter(|x| x.is_finite()) {
+    if let Some(x) = tile.get("x").map(|x| origin.0 + x.num()).filter(|x| x.is_finite()) {
         if x + w <= 0.0 || x >= view_w {
             return true;
         }
     }
-    if let Some(y) = tile.get("y").map(fnv_ui::Value::num).filter(|y| y.is_finite()) {
+    if let Some(y) = tile.get("y").map(|y| origin.1 + y.num()).filter(|y| y.is_finite()) {
         if y + h <= 0.0 || y >= view_h {
             return true;
         }
@@ -1131,8 +1133,8 @@ pub(crate) fn hud_info_suppressed(ui: &fnv_ui::Ui) -> bool {
     let info = ui.find_child_path(root, "Info").or_else(|| ui.find_child_path(root, "InfoWrap/Info"));
     let Some(info) = info else { return false };
     let wrap = ui.find_child_path(root, "InfoWrap").filter(|&w| ui.tile(info).parent == Some(w));
-    if tile_hidden_or_offscreen(ui, root, info, 320.0, 80.0, true)
-        || wrap.is_some_and(|w| tile_hidden_or_offscreen(ui, root, w, 320.0, 80.0, true))
+    if tile_hidden_or_offscreen(ui, root, info, (0.0, 0.0), 320.0, 80.0, true)
+        || wrap.is_some_and(|w| tile_hidden_or_offscreen(ui, root, w, (0.0, 0.0), 320.0, 80.0, true))
     {
         return true;
     }
@@ -1160,10 +1162,23 @@ pub(crate) fn hud_info_suppressed(ui: &fnv_ui::Ui) -> bool {
 /// true sights or through a scope, where `fnv_game::ui_hud::write` itself writes the
 /// piece's `visible` 0 [observed: hud.md §14.1]; that 0 is not a mod's, so only `alpha`
 /// and the place count then, and the crosshair rows decide what shows (#7741).
+///
+/// The crosshair's picture inside it, `ReticleCenter/reticle_center`, counts as much: JAM's Just
+/// Dynamic Crosshair hides that and not the rect, by the reading of its script in #9910, and drew
+/// its own beside NVForever's. The engine makes that copy and writes its picture and its colour, its
+/// `alpha` once and only when the template has none, and never its `visible`
+/// (`fnv_game::ui_hud`'s copies): its own hides are the root's and the rect's. So a 0 there is a
+/// script's always, while aiming and with the HUD's root hidden too.
 pub(crate) fn hud_reticle_suppressed(ui: &fnv_ui::Ui, engine_zero: bool) -> bool {
     let Some(root) = ui.find_tile("HUDMainMenu") else { return false };
     let Some(reticle) = ui.find_child_path(root, "ReticleCenter") else { return false };
-    tile_hidden_or_offscreen(ui, root, reticle, 63.0, 75.0, !engine_zero)
+    if tile_hidden_or_offscreen(ui, root, reticle, (0.0, 0.0), 63.0, 75.0, !engine_zero) {
+        return true;
+    }
+    let at = |name: &str| ui.tile(reticle).get(name).map(fnv_ui::Value::num).filter(|v| v.is_finite()).unwrap_or(0.0);
+    ui.find_child_path(reticle, "reticle_center").is_some_and(|picture| {
+        ui.tile(picture).get("visible").is_some_and(|v| !v.truthy()) || tile_hidden_or_offscreen(ui, root, picture, (at("x"), at("y")), 64.0, 64.0, false)
+    })
 }
 
 #[cfg(test)]
@@ -1491,6 +1506,97 @@ mod tests {
         fnv_game::ui_hud::write(&mut ui, shown, &texts);
         assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
         assert!(hud_reticle_suppressed(&ui, false));
+    }
+
+    /// A HUD with the crosshair's picture as the game's code copies it into `ReticleCenter`
+    /// (hud.md §14.4: x 2, y 9, 64 x 64), written once for `shown`.
+    fn hud_with_picture(shown: fnv_game::ui_hud::Shown) -> fnv_ui::Ui {
+        let mut ui = fnv_ui::Ui::new();
+        ui.set_trait(ui.screen(), "width", fnv_ui::Value::Num(1280.0));
+        ui.set_trait(ui.screen(), "height", fnv_ui::Value::Num(720.0));
+        let src = fnv_ui::MemSource::default().with(
+            "menus/hud.xml",
+            r#"<menu name="HUDMainMenu"><visible>1</visible>
+                <template name="template_reticle_center"><image name="reticle_center"><x>2</x><y>9</y><width>64</width><height>64</height></image></template>
+                <rect name="ReticleCenter"><width>63</width><height>75</height></rect>
+            </menu>"#,
+        );
+        ui.load_menu(&src, "menus/hud.xml").unwrap();
+        fnv_game::ui_hud::build(&mut ui);
+        fnv_game::ui_hud::write(&mut ui, shown, &no_texts());
+        ui.update();
+        assert!(ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").is_some(), "the copy is made");
+        ui
+    }
+
+    fn no_texts() -> fnv_game::ui_hud::Texts {
+        fnv_game::ui_hud::Texts {
+            radiation_word: String::new(),
+            radiation_value: String::new(),
+            xp_label: String::new(),
+            xp_level_up: String::new(),
+            needs: Default::default(),
+            sneak: None, sneak_warning: false,
+            prompt_key: None,
+            prompt_verb: None,
+            target_crime: false,
+            frame: Default::default(),
+        }
+    }
+
+    /// #9910: a script that hides the crosshair's picture, not the rect around it, hides the
+    /// hand-built crosshair, aiming too; put back, the crosshair is back.
+    #[test]
+    fn a_script_hiding_the_crosshairs_picture_hides_the_hand_built_crosshair() {
+        for aiming in [false, true] {
+            let shown = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, aiming, ..Default::default() };
+            let mut ui = hud_with_picture(shown);
+            assert!(!hud_reticle_suppressed(&ui, aiming), "vanilla, aiming {aiming}");
+            let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+            for (name, hidden, back) in [("visible", 0.0, 1.0), ("alpha", 0.0, 255.0), ("x", -5000.0, 2.0), ("y", 5000.0, 9.0)] {
+                ui.set_trait(picture, name, fnv_ui::Value::Num(hidden));
+                // The engine's next frame leaves a script's value on the picture.
+                fnv_game::ui_hud::write(&mut ui, shown, &no_texts());
+                ui.update();
+                assert_eq!(ui.tile(picture).get(name).map(fnv_ui::Value::num), Some(hidden), "{name}, aiming {aiming}");
+                assert!(hud_reticle_suppressed(&ui, aiming), "{name} {hidden}, aiming {aiming}");
+                ui.set_trait(picture, name, fnv_ui::Value::Num(back));
+                assert!(!hud_reticle_suppressed(&ui, aiming), "{name} back, aiming {aiming}");
+            }
+        }
+    }
+
+    /// #9910: the engine hides the HUD by its root and the pieces under it, never the picture: a
+    /// menu alone hides no crosshair, and a script's 0 on the picture holds through one.
+    #[test]
+    fn the_pictures_zero_counts_with_the_huds_root_hidden() {
+        let in_menu = fnv_game::ui_hud::Shown::default();
+        let mut ui = hud_with_picture(in_menu);
+        assert_eq!(ui.get_float("HUDMainMenu/visible"), Some(0.0));
+        assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/visible"), Some(0.0));
+        assert!(!hud_reticle_suppressed(&ui, false), "the engine's own hides");
+        let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+        ui.set_trait(picture, "visible", fnv_ui::Value::Num(0.0));
+        assert!(hud_reticle_suppressed(&ui, false));
+    }
+
+    /// The picture's place counts from `ReticleCenter`'s: left of or above that rect it is still on
+    /// the screen, and gone only once it is past the view's edge.
+    #[test]
+    fn the_crosshairs_picture_is_off_the_screen_by_its_place_on_the_view() {
+        let shown = fnv_game::ui_hud::Shown { root: true, corners: true, reticle: true, ..Default::default() };
+        let mut ui = hud_with_picture(shown);
+        let picture = ui.find_tile("HUDMainMenu/ReticleCenter/reticle_center").unwrap();
+        // The rect stands about 818 and 440 in: -100 is past the picture's own 64 units, on
+        // the screen all the same.
+        for (name, on, off) in [("x", -100.0, -900.0), ("y", -100.0, -600.0), ("x", 700.0, 1000.0), ("y", 400.0, 600.0)] {
+            let before = ui.tile(picture).get(name).cloned().unwrap();
+            ui.set_trait(picture, name, fnv_ui::Value::Num(on));
+            assert!(!hud_reticle_suppressed(&ui, false), "{name} {on} is on the screen");
+            ui.set_trait(picture, name, fnv_ui::Value::Num(off));
+            assert!(hud_reticle_suppressed(&ui, false), "{name} {off} is off it");
+            ui.set_trait(picture, name, before);
+        }
     }
 
     /// The engine's own `visible` 0 while aiming is not a mod hiding the crosshair (#7741):

@@ -304,6 +304,8 @@ pub struct Graphics {
     pub rt_bounce_look: crate::rt_settings::Look,
     /// The ray-traced lamp shadows (off in every preset) [design, #3009].
     pub rt_lamp_shadows: bool,
+    /// Depth-tested replacements for interior window cards [design, #4698].
+    pub interior_beams: bool,
 }
 
 /// The settings key of the Authored materials row (#2981).
@@ -351,7 +353,7 @@ impl Reflections {
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
 /// that are not vanilla's, in the order of [`Graphics::describe`].
-pub const KEYS: [&str; 42] = [
+pub const KEYS: [&str; 43] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -381,6 +383,7 @@ pub const KEYS: [&str; 42] = [
     "volumetric-clouds-performance",
     "volumetric-clouds-high",
     "volumetric-light",
+    "interior-beams",
     "aerial-perspective",
     "night-sky-detail",
     "physical-pbr",
@@ -493,6 +496,8 @@ impl Graphics {
             rt_bounce_outdoors: false,
             rt_bounce_look: crate::rt_settings::Look::Faithful,
             rt_lamp_shadows: false,
+            // Off in every preset: an addition of our own [design, #4698].
+            interior_beams: false,
         }
     }
 
@@ -550,6 +555,7 @@ impl Graphics {
             crate::rt_settings::BOUNCE_KEY => &mut self.rt_bounce_light,
             crate::rt_settings::OUTDOORS_KEY => &mut self.rt_bounce_outdoors,
             crate::rt_settings::LAMP_SHADOWS_KEY => &mut self.rt_lamp_shadows,
+            "interior-beams" => &mut self.interior_beams,
             _ => return None,
         })
     }
@@ -639,6 +645,7 @@ impl Graphics {
             (self.distant_objects != crate::distant_objects::DistantObjects::Off, self.distant_objects.describe()),
             (self.volumetric_clouds, "volumetric clouds"),
             (self.volumetric_light, "volumetric light"),
+            (self.interior_beams, "interior beams"),
             (self.aerial_perspective, "aerial perspective"),
             (self.night_sky_detail, "night sky detail"),
             (self.physical_pbr, "physical PBR lighting"),
@@ -1514,10 +1521,13 @@ fn apply(
         // tonemapping (medium.rs, volumetric_clouds.rs), so its row keeps the view HDR whatever
         // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
         // stage 3 likewise.
+        // The Interior light beams row (room_beam_pass.rs) composes its shafts into the HDR
+        // picture; on High it keeps the view HDR indoors and outdoors alike, so the camera is
+        // not reconfigured at every door [design, #4698; docs/design/room-beams.md].
         // Physical lighting works on linear light up to the tonemapper (§3.25).
         // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
         // (surface_buffer.rs `decide`), and add to the picture in linear light.
-        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || g.interior_beams || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has
@@ -2629,6 +2639,28 @@ mod tests {
         bevy::render::view::window::NVF_HDR_SURFACE.store(false, Relaxed);
         app.update();
         assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "live HDR output off must remove Hdr");
+    }
+
+    /// The Interior light beams row composes in the HDR picture: on High it alone keeps the
+    /// main view HDR with Light glow off and no upscaler, outdoors as well as indoors (no
+    /// interior is loaded in this app), and Off takes the HDR view away again (#4698).
+    #[test]
+    fn interior_beams_keep_the_view_hdr_everywhere_while_high() {
+        let _hdr = crate::hdr::test_lock();
+        assert!(!Graphics::preset(Preset::Vanilla).interior_beams && !Graphics::preset(Preset::Enhanced).interior_beams);
+        for selected in [ScreenAa::Off, ScreenAa::Taa] {
+            let (mut app, camera) = aa_app(selected, true);
+            app.world_mut().resource_mut::<Graphics>().glow = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: row off: not HDR");
+            app.world_mut().resource_mut::<Graphics>().interior_beams = true;
+            app.update();
+            assert!(app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: High makes the view HDR with no interior loaded");
+            assert!(!app.world().entity(camera).contains::<bevy::post_process::bloom::Bloom>(), "{selected:?}: and nothing else of the glow");
+            app.world_mut().resource_mut::<Graphics>().interior_beams = false;
+            app.update();
+            assert!(!app.world().entity(camera).contains::<bevy::camera::Hdr>(), "{selected:?}: off again: not HDR");
+        }
     }
 
     #[test]

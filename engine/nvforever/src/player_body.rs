@@ -1292,6 +1292,10 @@ struct SightsLine {
     /// `Bip01 Translate`'s parent: lined up in place of the gun while such a clip moves it
     /// (`iron_sights::to_line_up`). Gone when the sights come down.
     held: Option<crate::iron_sights::Aim>,
+    /// `held` was taken with the aim clips crossed over (`aim_layers_settled`). Until then a
+    /// clip that comes in does not stop it: it is the gun as the aim clips alone hold it,
+    /// followed until they have (`line_up_sights`, #9839).
+    held_settled: bool,
     /// The turn the sights gave the arms then.
     held_turn: Quat,
     /// How far they turned the arms (`Bip01 Translate`) this frame.
@@ -1631,7 +1635,7 @@ impl Rig {
 
     /// Whether an attack's, a reload's or a jam's clip is in.
     fn clip_moves_gun(&self) -> bool {
-        self.animator.layers.iter().any(|l| ((TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD) && l.ease > 0.0)
+        self.animator.layers.iter().any(|l| moves_gun(l) && l.ease > 0.0)
     }
 
     /// Down the true iron sights, while a clip moves the gun (`clip_moves_gun`): after the
@@ -1673,7 +1677,28 @@ impl Rig {
     /// they are drawn, so the sights meet the eye the view is drawn from [hypothesis:
     /// B42 True Leaning and ISControl move them while aiming; observed: their
     /// `ln_B42Leaning.txt`, `ln_ISControl.txt`].
-    fn line_up_sights(&mut self, t: usize, share: f32, view: Vec3, (parents, transforms, script_edited): (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
+    ///
+    /// A shot fired while the sights come up (#9839): the gun kept from before its clip is
+    /// one part of the way from the hip's hold to the sights', and lined up on it the sights
+    /// stood aside of the eye for as long as the shots went on. The aim clips go on crossing
+    /// over under the shot's, so the gun they hold, without the shot's clip, is kept instead,
+    /// each frame until they have.
+    fn line_up_sights(&mut self, t: usize, share: f32, view: Vec3, live: (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
+        if self.sights_line.held.is_some() && !self.sights_line.held_settled && self.clip_moves_gun() {
+            let mut under = self.animator.locals_without(moves_gun);
+            // The view's pitch, set on the pose after the clips.
+            if let Some(l) = self.looking {
+                under[l] = self.animator.locals[l];
+            }
+            let shown = std::mem::replace(&mut self.animator.locals, under);
+            self.line_up_gun(t, share, view, false, live);
+            self.animator.locals = shown;
+        }
+        self.line_up_gun(t, share, view, self.clip_moves_gun(), live);
+    }
+
+    /// [`Self::line_up_sights`] for the pose as it is; `busy`: a clip moves the gun in it.
+    fn line_up_gun(&mut self, t: usize, share: f32, view: Vec3, busy: bool, (parents, transforms, script_edited): (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
         let (Some(camera), Some(hand)) = (self.camera, self.weapon_parent) else { return };
         let a = &self.animator;
         let mut up = Some(hand);
@@ -1692,7 +1717,6 @@ impl Rig {
         // not at the eye (`iron_sights::eye_relief`), and never pulled nearer the eye than
         // a clip whose own pose is already down the sights holds it (a kNVSE pack's,
         // `iron_sights::kept_relief`, #6373); a 3D scope keeps its own eye point.
-        let busy = self.clip_moves_gun();
         if iron && (!busy || self.sight_relief.is_none()) {
             let grip = a.skel.by_name.get("Bip01 R Hand").map(|&h| Vec3::from(a.model_space(h).translation));
             let replaced = self.sights_line.replaced_aim;
@@ -1734,6 +1758,7 @@ impl Rig {
         line.turn = turn.angle_between(Quat::IDENTITY).to_degrees();
         if !busy {
             line.held_turn = turn;
+            line.held_settled = aim_layers_settled(&self.animator);
         } else if let Some(h) = held {
             line.sight_off_line = (now.sight - h.sight).reject_from(h.barrel.normalize_or_zero()).length();
             line.gun_off_hold = h.barrel.angle_between(now.barrel).to_degrees();
@@ -5294,7 +5319,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     }
     // This frame's measures start at nothing; the hold lasts while the sights are up.
     let replaced_aim = sights.is_some() && rig.replaced_aim_in(ctx, f);
-    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
+    rig.sights_line = SightsLine { held: rig.sights_line.held, held_settled: rig.sights_line.held_settled, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
     match (sights.filter(|(s, _)| *s > 0.0), rig.translate) {
         (Some((share, view)), Some(t)) => rig.line_up_sights(t, share, view, (parents, &*transforms, script_edited)),
         _ => rig.sights_line.held = None,
@@ -6343,6 +6368,11 @@ fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate:
             em.driven = Some(on);
         }
     }
+}
+
+/// An attack's, a reload's or a jam's clip, which moves the gun off its hold.
+fn moves_gun(l: &nvf_assets::anim_blend::Layer) -> bool {
+    (TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD
 }
 
 /// The aim and block clips are all in and none is leaving (the arms' aim has crossed over).

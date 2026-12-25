@@ -375,7 +375,7 @@ enum UnwrittenBody {
 impl UnwrittenBody {
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
-            Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
+            Self::Pending(body) => fnv_game::snapshot_serde::save_body_to_vec(&body).map_err(|e| e.to_string()),
             #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
@@ -384,7 +384,7 @@ impl UnwrittenBody {
     #[cfg(test)]
     fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Pending(body) => serde_json::to_vec(body).unwrap(),
+            Self::Pending(body) => fnv_game::snapshot_serde::save_body_to_vec(body).unwrap(),
             Self::Bytes(bytes) => bytes.clone(),
         }
     }
@@ -1762,7 +1762,11 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        let body = null_floats::from_slice_with(
+            &mut f.body,
+            &mut repaired,
+            fnv_game::snapshot_serde::deserialize_save_body,
+        ).map_err(with_path)?;
         said(&repaired);
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
@@ -1809,7 +1813,11 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // plugin records: the walker would drop or move them. Only their originals move (#7411).
     let retired = take_retired_scenes(&mut raw, &remap).map_err(|e| format!("{}: {e}", path.display()))?;
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
-    let mut body: SaveBody = null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?;
+    let mut body = null_floats::from_value_with(
+        &mut raw,
+        &mut repaired,
+        fnv_game::snapshot_serde::deserialize_remapped_body,
+    ).map_err(with_path)?;
     // Effect IDs are not FormIDs. Put the decoded claims back before drop_gone
     // so it can reject invalid or affected groups against the full effect list.
     body.game.aid_ingestions_v1 = aid_ingestions;
@@ -2057,7 +2065,7 @@ mod tests {
         }
         save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
         let writes = world.resource::<SaveWrites>();
-        let body: SaveBody = serde_json::from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
+        let body: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
         assert_eq!(body.game.player.xp, 4321.0, "the XP");
         assert_eq!(body.game.player.level, Some(7), "the level");
         assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
@@ -2100,7 +2108,7 @@ mod tests {
         let n = world.resource::<SaveWrites>().waiting.len();
         save_now(world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
         let writes = world.resource::<SaveWrites>();
-        let body: SaveBody = serde_json::from_slice(&writes.waiting[n].body.to_bytes()).unwrap();
+        let body: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&writes.waiting[n].body.to_bytes()).unwrap();
         (found_of(&body.engine), body.game.player.claims.markers.len())
     }
 
@@ -2156,7 +2164,7 @@ mod tests {
         // Leave: the autosave loads in a new run, whose found set is that save's.
         let saved = {
             let writes = world.resource::<SaveWrites>();
-            let body: SaveBody = serde_json::from_slice(&writes.waiting.last().unwrap().body.to_bytes()).unwrap();
+            let body: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&writes.waiting.last().unwrap().body.to_bytes()).unwrap();
             body.engine.extra["map_markers_found"].clone()
         };
         drop(world);
@@ -2257,7 +2265,7 @@ mod tests {
             assert_eq!(writes.waiting.len(), 1);
             assert!(writes.busy());
             assert_eq!(writes.waiting[0].path, path);
-            let body: SaveBody = serde_json::from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
+            let body: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
             let saved_style = body.game.extra.get(&FormId::PLAYER_REF).and_then(|extra| extra.combat_style);
             assert_eq!(saved_style, assign.then_some(FormId(alias)), "save preserves the carrier without silently dropping/remapping it");
             let sim = fnv_sim::World::restore(game.world.forms, game.world.placed, &body.game.sim).unwrap();
@@ -2330,7 +2338,7 @@ mod tests {
             let writes = world.resource::<SaveWrites>();
             assert_eq!(writes.waiting.len(), 1, "the save goes ahead");
             assert_eq!(writes.waiting[0].path, path);
-            let body: SaveBody = serde_json::from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
+            let body: SaveBody = fnv_game::snapshot_serde::save_body_from_slice(&writes.waiting[0].body.to_bytes()).unwrap();
             if temporary {
                 assert!(!body.game.sim.refs.contains_key(&created[0]), "the scene clone's reference is left out of the save");
             }
@@ -2390,7 +2398,7 @@ mod tests {
         let path = dir.join("remap.nvfsave");
         let mut hdr = SaveHeader::new(SaveKind::Manual);
         hdr.plugins = saved_plugins;
-        fnv_save::write(&path, &hdr, &[], &serde_json::to_vec(&body).unwrap(), false).unwrap();
+        fnv_save::write(&path, &hdr, &[], &fnv_game::snapshot_serde::save_body_to_vec(&body).unwrap(), false).unwrap();
         let (_, loaded, order) = read_for_load(&path, &current_plugins).unwrap();
         assert!(order.is_some());
         assert_eq!(loaded.engine.chosen_ammo, BTreeMap::from([(0x0000_1001, 0x0100_2002)]));
@@ -2424,7 +2432,7 @@ mod tests {
                 ..default()
             },
         );
-        let mut raw = serde_json::to_value(body).unwrap();
+        let mut raw = fnv_game::snapshot_serde::save_body_to_value(&body).unwrap();
         raw["game"]["aid_ingestions_v1"] = serde_json::json!("membership-fixture");
         let template = serde_json::to_string(&raw).unwrap();
         let plugin = |name: &str| PluginEntry {
@@ -2525,7 +2533,7 @@ mod tests {
         let st = ScriptState::over_no_plugins();
         let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
         body.game.time = f64::NAN;
-        let bytes = serde_json::to_vec(&body).unwrap();
+        let bytes = fnv_game::snapshot_serde::save_body_to_vec(&body).unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("\"time\":null"));
         let dir = std::env::temp_dir().join(format!("nvf-null-float-save-{}", std::process::id()));
         let path = dir.join("nan.nvfsave");
@@ -2554,7 +2562,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nvf-refused-save-{}", std::process::id()));
         let read = |name: &str, body: &SaveBody| {
             let path = dir.join(format!("{name}.nvfsave"));
-            fnv_save::write(&path, &SaveHeader::new(SaveKind::Manual), &[], &serde_json::to_vec(body).unwrap(), false).unwrap();
+            fnv_save::write(&path, &SaveHeader::new(SaveKind::Manual), &[], &fnv_game::snapshot_serde::save_body_to_vec(body).unwrap(), false).unwrap();
             read_for_load(&path, &[]).map(|_| ())
         };
         assert_eq!(read("good", &good), Ok(()));

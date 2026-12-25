@@ -944,6 +944,23 @@ fn with_ray_and_p2b<R>(
     p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
     f: impl FnOnce() -> R,
 ) -> R {
+    let mut f = Some(f);
+    let mut out = None;
+    with_ray_and_p2b_dyn(phys, play, worldspace, p2b_candidates, p2b_regions, &mut || {
+        out = Some((f.take().unwrap())());
+    });
+    out.unwrap()
+}
+
+#[inline(never)]
+fn with_ray_and_p2b_dyn(
+    phys: &mut PhysState,
+    play: &PlayData,
+    worldspace: u32,
+    p2b_candidates: &[crate::codemod_p2b::SpatialCandidate],
+    p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+    f: &mut dyn FnMut(),
+) {
     let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
     let phys_cell = std::cell::RefCell::new(phys);
     let caster = |a: [f32; 3], b: [f32; 3], kind: fnv_game::ray::CastKind| {
@@ -995,21 +1012,36 @@ fn with_ray_and_p2b<R>(
     );
     // A script's first JIP physics question about a reference is answered now (#7900).
     let answer = crate::jip_physics::PhysAnswer(&phys_cell);
-    crate::codemod_p2b::with_live_phase2b_queries(&queries, || fnv_game::phys_ask::with_phys(&answer, || fnv_game::ray::with_caster(&caster, f)))
+    crate::codemod_p2b::with_live_phase2b_queries(&queries, || fnv_game::phys_ask::with_phys(&answer, || fnv_game::ray::with_caster(&caster, f)));
 }
 
 pub(crate) fn with_itr_weapon_events(
     script: Option<&mut ScriptState>, sim: &mut SimState, f: impl FnOnce(&mut Game),
 ) {
+    let mut f = Some(f);
+    with_itr_weapon_events_dyn(script, sim, &mut |game| (f.take().unwrap())(game));
+}
+
+#[inline(never)]
+fn with_itr_weapon_events_dyn(
+    script: Option<&mut ScriptState>, sim: &mut SimState, f: &mut dyn FnMut(&mut Game),
+) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.has_itr_weapon_listeners()) {
-        with_world(rt, sim, |rt| f(&mut rt.game));
+        swap_world(rt, sim);
+        f(&mut rt.game);
+        swap_world(rt, sim);
     }
 }
 
+#[inline(never)]
+fn swap_world(rt: &mut Runtime, sim: &mut SimState) {
+    std::mem::swap(&mut rt.game.world, &mut sim.world);
+}
+
 pub fn with_world<R>(rt: &mut Runtime, sim: &mut SimState, f: impl FnOnce(&mut Runtime) -> R) -> R {
-    std::mem::swap(&mut rt.game.world, &mut sim.world);
+    swap_world(rt, sim);
     let r = f(rt);
-    std::mem::swap(&mut rt.game.world, &mut sim.world);
+    swap_world(rt, sim);
     r
 }
 
@@ -1076,13 +1108,30 @@ impl ScriptReach<'_> {
 /// physics world (headless runs, tests) only the world is lent, and a ray hits nothing,
 /// as before.
 pub(crate) fn with_script_world<R>(rt: &mut Runtime, sim: &mut SimState, reach: Option<WorldReach<'_>>, f: impl FnOnce(&mut Runtime) -> R) -> R {
-    let Some(WorldReach { phys, place }) = reach else { return with_world(rt, sim, f) };
+    let mut f = Some(f);
+    let mut out = None;
+    with_script_world_dyn(rt, sim, reach, &mut |rt| {
+        out = Some((f.take().unwrap())(rt));
+    });
+    out.unwrap()
+}
+
+#[inline(never)]
+fn with_script_world_dyn(rt: &mut Runtime, sim: &mut SimState, reach: Option<WorldReach<'_>>, f: &mut dyn FnMut(&mut Runtime)) {
+    let Some(WorldReach { phys, place }) = reach else {
+        swap_world(rt, sim);
+        f(rt);
+        swap_world(rt, sim);
+        return;
+    };
     // As `run_scripts`: the spatial candidates are read from the simulation before its
     // world is lent, and only when a code mod can ask for them.
     let candidates = if rt.codemods.is_some() { crate::codemod_p2b::collect_spatial_candidates(sim, phys, None) } else { Vec::new() };
     let data = rt.game.data;
     let regions = rt.codemods.is_some().then_some(&data.regions);
-    with_world(rt, sim, |rt| with_ray_and_p2b(phys, &place.play, place.worldspace, &candidates, regions, || f(rt)))
+    swap_world(rt, sim);
+    with_ray_and_p2b_dyn(phys, &place.play, place.worldspace, &candidates, regions, &mut || f(rt));
+    swap_world(rt, sim);
 }
 
 /// The placed actors whose carried items are another actor base's (template flag
@@ -2329,7 +2378,7 @@ impl EffectCtx for PlayCtx<'_> {
     }
 
     fn setting_text(&self, name: &str) -> Option<String> {
-        match self.sim.forms.settings.get(&name.to_ascii_lowercase()) {
+        match self.sim.world.setting_value(name) {
             Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
             _ => None,
         }
@@ -3572,13 +3621,13 @@ pub(crate) fn run_scripts(
                             (Default::default(), ts)
                         };
                         if !rebind.is_empty() || !tombstones.is_empty() {
-                            match serde_json::to_value(&*snap).ok().and_then(|mut v| {
+                            match fnv_game::snapshot_serde::snapshot_to_value(&snap).ok().and_then(|mut v| {
                                 let rep = fnv_save::rebind_runtime_forms_json(&mut v, &rebind, &tombstones);
                                 info!(
                                     "load: runtime_forms_v1 restored: {} rebound, {} tombstoned forms, {} refs dropped, {} items dropped",
                                     rep.rebound_ids, rep.tombstoned_forms, rep.dropped_refs, rep.dropped_items
                                 );
-                                serde_json::from_value(v).ok()
+                                fnv_game::snapshot_serde::snapshot_from_value(v).ok()
                             }) {
                                 Some(rebound) => Box::new(rebound),
                                 None => snap,

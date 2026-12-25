@@ -672,7 +672,10 @@ not played later. Why: a pointer swept over the settings page's rows asked for o
 frame, and copies asked for within one output block start on the same sample and add up,
 two to five at once, up to +13.7 dB over one copy [observed: issue #8383, measured from a
 player's recording; hypothesis: the block is the output device's buffer, a 46.44 ms
-grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. What the original
+grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. On Linux, whose output takes sound in
+longer blocks, the gap is that block instead (92.9 ms at 44.1 kHz, #8618); PipeWire's
+callbacks can come 128 ms apart now and then, so two moves can still start together there
+once in a while [observed: PipeWire 1.0.5, null sink]. What the original
 does on a fast sweep is not known (observer check 8383-menu-hover-sound-sweep).
 
 All at the listener. The caps (MISC 0x0000000F `Caps001`) name no sound [observed in the

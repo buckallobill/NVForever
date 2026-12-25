@@ -1,0 +1,15 @@
+[[scenario]]
+name = "interior-beams-high"
+source = "[design, #4698] docs/design/room-beams.md: switch the Saloon's depth-tested shafts on and back off while the cell is loaded"
+areas = ["rendering"]
+paths = ["engine/nvforever/src/room_beam*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/emittance.rs", "engine/nvforever/src/world.rs", "engine/nvf-assets/src/room_rays.rs"]
+env = { NVF_PLAY_TEST_CONSOLE = "1:tm;1.25:close", NVF_PLAY_TEST_LOOK = "3:90:0", NVF_PLAY_TEST_PAUSE = "6:8,17:19", NVF_PLAY_TEST_SETTINGS = "7:interior-beams=High,18:interior-beams=Off", NVF_PLAY_TEST_SHOTS = "5:room-beams-before.png,15:room-beams-high.png,22:room-beams-restored.png" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--pos=100,-480,3456", "--heading", "90", "--no-actors", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 24
+order = [[
+  "test aid NVF_PLAY_TEST_SETTINGS: interior-beams=High",
+  { re = 'room beam: both passes drawn \([1-9]\d* shafts replacing [1-9]\d* ray cards', label = "both passes draw over replaced ray cards" },
+  "test aid NVF_PLAY_TEST_SETTINGS: interior-beams=Off",
+  { text = "room beam: replacement cleared", label = "switching off clears the main camera's replacements" },
+]]
+forbid = [{ text = "room beam: a pipeline failed", label = "the beam shaders compiled" }]

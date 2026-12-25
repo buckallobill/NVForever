@@ -148,6 +148,9 @@ impl WorldData {
                     rep.reference_rules,
                     rep.total_skipped(),
                 );
+                for note in &rep.notes {
+                    info!("base object swapper: {note}");
+                }
             }
             built.apply_bos(bos);
         }
@@ -166,7 +169,7 @@ impl WorldData {
         self.persistent_by_grid.clear();
         let pc = self.index.worldspaces.get(&world).and_then(|w| w.persistent_cell).and_then(|c| self.index.cells.get(&c));
         for &r in pc.map_or(&[][..], |c| &c.refs) {
-            if let Some(p) = placement(self.lo, self.schema, r) {
+            if let Some(p) = self.index.placement(self.lo, self.schema, r) {
                 self.persistent_by_grid.entry(cell_of(p.position[0], p.position[1])).or_default().push(r);
             }
         }
@@ -3316,14 +3319,9 @@ fn spawn_placed_water(
     water: &mut WaterCtx,
     stats: &mut StreamStats,
 ) -> bool {
-    let Some(wid) = fnv_world::sky::placeable_water_type(world.lo, world.schema, base.form_id) else { return false };
     let Some(path) = base.world_model_path() else { return false };
     let Some(model) = models.model(&path) else { return false };
-    let reflects = fnv_world::sky::placeable_water_reflects(world.lo, world.schema, base.form_id);
-    let Some(mat) = water_material(world, wid, reflects, true, exterior_position, models, water) else { return false };
-    if !reflects {
-        info!("placed water {r:08X}: its PWAT {:08X} does not set Reflects, drawn without reflection", base.form_id);
-    }
+    let Some(mat) = crate::water::placed_water_material(world, r, base.form_id, exterior_position, models, water) else { return false };
     for s in &model.shapes {
         commands.entity(cell_e).with_child((
             Mesh3d(s.mesh.clone()),
@@ -3549,6 +3547,18 @@ pub fn spawn_model(
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
+    // [design, #4698] Keep the identity of room cards for a live Off / High switch.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    let survey_rays = crate::room_beam_census::enabled();
+    #[cfg(not(any(test, debug_assertions, feature = "dev-aids")))]
+    let survey_rays = false;
+    let ray_cell = if !scenery && posed.is_none() && (p.emittance.is_some() || survey_rays) {
+        world.index.refs.get(&r).and_then(|reference| {
+            world.index.cells.get(&reference.cell).filter(|cell| cell.is_interior()).map(|cell| cell.form_id)
+        })
+    } else {
+        None
+    };
     // A load door under FadeAjar (`ajar_leaf`): every shape (billboard boards and
     // damage-stage holders included) hangs under a holder of its own at `rt`,
     // carrying `AjarLeaf`, with its transform relative to the holder (`shape`, or
@@ -3616,12 +3626,16 @@ pub fn spawn_model(
         if !scenery {
             commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
         }
-        #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
-        if s.external_emittance && !scenery && !billboard && posed.is_none()
-            && crate::room_beam_census::enabled()
-            && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
-        {
-            commands.entity(e).insert(crate::room_beam_census::RaySource::new(r, p.emittance, &path, s.block, rt * shape));
+        if let Some(cell) = ray_cell.filter(|_| {
+            s.external_emittance && !billboard && stages.is_none()
+                && models.materials.get(&s.material).is_some_and(|m| m.base.unlit && m.base.alpha_mode == AlphaMode::Add)
+                && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
+        }) {
+            commands.entity(e).insert(crate::room_beam::RaySource {
+                #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+                reference: r,
+                cell, xemi: p.emittance, path: path.as_str().into(), block: s.block,
+            });
         }
         if let Some((tracked, original)) = blend {
             if tracked.reasons == 0 {

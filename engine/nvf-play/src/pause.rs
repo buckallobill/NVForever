@@ -288,6 +288,7 @@ pub use touch::SettingsTouch;
 
 use crate::interface::{bc_supported, u, Face};
 use crate::menu_shapes::{Dir, Kind};
+use crate::save_words;
 use crate::settings::{add_choice_list, add_setting, Setting, Settings};
 use crate::settings_layout::{ResolvedLayout, CONTROLS_TAB};
 use crate::settings_view::{ControlRow, Folding, Found, RailItem, RowId, SettingsFocus, SettingsLayout, SettingsScope, ViewEntry, Visibility, NO_ROW_SOUND, SEARCH};
@@ -931,7 +932,7 @@ impl LoadList {
         self.thumb = None;
         self.pending_thumb = None;
         self.thumb_cache.clear();
-        let names: Vec<String> = self.saves.iter().take(8).map(|(p, h)| format!("{:?} ({})", stem(p), kind_name(h.kind))).collect();
+        let names: Vec<String> = self.saves.iter().take(8).map(|(p, h)| format!("{:?} ({})", stem(p), save_words::kind_logged(h.kind))).collect();
         info!("pause menu: load page: {} save(s), newest first: {}", self.saves.len(), names.join(", "));
     }
 
@@ -1068,15 +1069,6 @@ fn stem(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-fn kind_name(k: SaveKind) -> &'static str {
-    match k {
-        SaveKind::Manual => "manual",
-        SaveKind::Quick => "quick",
-        SaveKind::Auto => "auto",
-        SaveKind::System => "system",
-    }
-}
-
 /// Delete a save: its file, which holds the header, the thumbnail and the game
 /// (`fnv_save`; docs/design/save-load.md §6.1), and the `.bak` a quick or auto slot keeps
 /// of the one before. Only files of the saves' own extension are removed.
@@ -1099,27 +1091,6 @@ pub fn new_save_name(cfg: &crate::save::SaveConfig) -> String {
 fn next_save_name<'a>(stems: impl IntoIterator<Item = &'a str>) -> String {
     let n = stems.into_iter().filter_map(|s| s.strip_prefix("Save ")).filter_map(|n| n.parse::<u32>().ok()).max().unwrap_or(0);
     format!("Save {}", n + 1)
-}
-
-/// Play time as hours and minutes.
-fn play_time(seconds: f64) -> String {
-    let m = (seconds.max(0.0) / 60.0) as u64;
-    if m < 60 {
-        format!("{m} min")
-    } else {
-        format!("{} h {:02} min", m / 60, m % 60)
-    }
-}
-
-/// How long ago a save was made (real time).
-fn saved_ago(saved_unix: u64, now_unix: u64) -> String {
-    let s = now_unix.saturating_sub(saved_unix);
-    match s {
-        0..60 => "just now".into(),
-        60..3600 => format!("{} min ago", s / 60),
-        3600..86400 => format!("{} h ago", s / 3600),
-        _ => format!("{} days ago", s / 86400),
-    }
 }
 
 #[derive(Component)]
@@ -2642,7 +2613,11 @@ fn right_entry_look(p: &mut ChildSpawnerCommands, face: &Face, label: &str, node
                 let fill = if look == BoxLook::Outline { Color::NONE } else { fill };
                 bt.spawn((crate::menu_shapes::filling(), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, fill, LINE));
             }
-            crate::pad::set_hint(bt, face, label, bw - w - pad, crate::start_menu::entry_base(face), color(shade), glyphs);
+            // A label too long for its place is drawn smaller, not over what is left of it
+            // [design: "Umbenennen  R)" beside a save's picture, #9920].
+            let fit = ((bw - 2.0 * pad) / w.max(1.0)).min(1.0);
+            let _units = crate::interface::units_at(crate::interface::unit_scale() * fit);
+            crate::pad::set_hint(bt, face, label, (bw - pad) / fit - w, crate::start_menu::entry_base(face) / fit, color(shade), glyphs);
         });
     });
 }
@@ -4015,18 +3990,18 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
     let load_ask = d.load_ask.as_ref().filter(|(r, _)| *r == selected).map(|(_, w)| w.as_str());
     if let Some(warning) = load_ask {
         // The newer-build question in the thumbnail's place (docs/design/nightly-channel.md §6).
-        root.spawn((DetailLine, Text::new(format!("{warning} {LOAD_ASK}")), Node { display: Display::None, ..default() }));
+        root.spawn((DetailLine, Text::new(format!("{warning} {}", tr(LOAD_ASK))), Node { display: Display::None, ..default() }));
         root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.8)))).with_children(|t| {
-            sm_text(t, &f.small, "Made by a newer build", 10.0, 25.0, color(Shade::Bright));
+            sm_text(t, &f.small, tr("Made by a newer build"), 10.0, 25.0, color(Shade::Bright));
             let lines = note_wrapped(&f.small.font, warning, THUMB_DRAWN.x - 20.0);
             for (i, line) in lines.iter().take(6).enumerate() {
                 crate::interface::set_line(t, &f.small, line, 10.0, 52.0 + i as f32 * 25.0, color(Shade::Bright));
             }
-            sm_text(t, &f.small, LOAD_ASK, 10.0, 227.0, color(Shade::Bright));
+            sm_text(t, &f.small, tr(LOAD_ASK), 10.0, 227.0, color(Shade::Bright));
         });
     } else if !d.load_codemod_warnings.is_empty() {
         root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.8)))).with_children(|t| {
-            sm_text(t, &f.small, "Code mod warnings", 10.0, 25.0, color(Shade::Bright));
+            sm_text(t, &f.small, tr("Code mod warnings"), 10.0, 25.0, color(Shade::Bright));
             let lines: Vec<_> = d.load_codemod_warnings.iter()
                 .flat_map(|warning| note_wrapped(&f.small.font, warning, THUMB_DRAWN.x - 20.0))
                 .collect();
@@ -4035,7 +4010,7 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
                 crate::interface::set_line(t, &f.small, line, 10.0, 52.0 + i as f32 * 25.0, color(Shade::Bright));
             }
             if lines.len() > shown {
-                sm_text(t, &f.small, "More code mod warnings in the log after loading", 10.0, 227.0, color(Shade::Dim));
+                sm_text(t, &f.small, tr("More code mod warnings in the log after loading"), 10.0, 227.0, color(Shade::Dim));
             }
         });
     // The import status uses the thumbnail's space until the player moves on.
@@ -4045,24 +4020,18 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
         if let Some(img) = list.thumb.as_ref().filter(|(t, _)| *t == selected && d.thumb.is_some_and(|t| t.1)).and_then(|(_, h)| h.clone()) {
             root.spawn((frame, ImageNode::new(img).with_mode(NodeImageMode::Stretch)));
         } else {
-            root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, "No picture", 20.0, 40.0, color(Shade::Dim)));
+            root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, tr("No picture"), 20.0, 40.0, color(Shade::Dim)));
         }
     }
     if list.saves.is_empty() {
-        root.spawn(panel(LOAD_TOP, ITEM)).with_children(|t| sm_text(t, &f.entry, "No saves yet.", 10.0, BASE, color(Shade::Dim)));
+        root.spawn(panel(LOAD_TOP, ITEM)).with_children(|t| sm_text(t, &f.entry, tr("No saves yet."), 10.0, BASE, color(Shade::Dim)));
         return;
     }
     let n = list.saves.len();
     let first = crate::menu::model::keep_in_view(d.scroll, selected, n, LOAD_ROWS);
     if let Some((path, h)) = list.saves.get(selected) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let place = if h.location.is_empty() { "Unknown place".to_string() } else { h.location.clone() };
-        let lines = [
-            format!("{}, level {}", h.player_name, h.level),
-            format!("{place}, {}", crate::save::game_date(h)),
-            format!("Played {}", play_time(h.play_seconds)),
-            format!("{}: saved {} ({})", stem(path), saved_ago(h.saved_unix, now), kind_name(h.kind)),
-        ];
+        let lines = save_words::details(&stem(path), h, now);
         for (i, line) in lines.iter().enumerate() {
             let face = if i == 0 { &f.entry } else { &f.small };
             root.spawn((DetailLine, Text::new(line.clone()), Node { display: Display::None, ..default() }));
@@ -4075,19 +4044,19 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
     let top = DETAILS_TOP - THUMB_DRAWN.y - 10.0;
     if load_ask.is_some() {
         let (yes, no) = (crate::pad::hint(&[KeyCode::KeyY, KeyCode::Enter], crate::pad::PAUSE_AT), crate::pad::hint(&[KeyCode::KeyN, KeyCode::Escape], crate::pad::PAUSE_AT));
-        right_entry(root, &f.small, &format!("Load  {yes}"), side(top, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::LoadAnswer(true), glyphs);
-        right_entry(root, &f.small, &format!("Cancel  {no}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::LoadAnswer(false), glyphs);
+        right_entry(root, &f.small, &format!("{}  {yes}", tr("Load")), side(top, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::LoadAnswer(true), glyphs);
+        right_entry(root, &f.small, &format!("{}  {no}", tr("Cancel")), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::LoadAnswer(false), glyphs);
     } else if let Some(ask) = d.rename.as_ref().filter(|r| r.row == selected) {
         // The rename prompt's answers, then why a name was refused or, with a controller,
         // how the D-pad edits it (module notes).
         let (yes, no) = (crate::pad::hint(&[KeyCode::Enter], crate::pad::PAUSE_AT), crate::pad::hint(&[KeyCode::Escape], crate::pad::PAUSE_AT));
-        right_entry(root, &f.small, &format!("Rename  {yes}"), side(top, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::RenameAnswer(true), glyphs);
-        right_entry(root, &f.small, &format!("Cancel  {no}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::RenameAnswer(false), glyphs);
+        right_entry(root, &f.small, &format!("{}  {yes}", tr("Rename")), side(top, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::RenameAnswer(true), glyphs);
+        right_entry(root, &f.small, &format!("{}  {no}", tr("Cancel")), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::RenameAnswer(false), glyphs);
         let pad = crate::pad::labels() != crate::pad::Labels::Keys;
         let (note, shade) = match &ask.error {
             Some(e) => (e.as_str(), Shade::Bright),
-            None if pad => (RENAME_PAD_NOTE, Shade::Dim),
-            None => (RENAME_NOTE, Shade::Dim),
+            None if pad => (tr(RENAME_PAD_NOTE), Shade::Dim),
+            None => (tr(RENAME_NOTE), Shade::Dim),
         };
         root.spawn((DetailLine, Text::new(note.to_string()), Node { display: Display::None, ..default() }));
         root.spawn(side(top + 2.0 * ITEM + 10.0, THUMB_DRAWN.y - 2.0 * ITEM - 10.0)).with_children(|t| {
@@ -4097,18 +4066,18 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
         });
     } else { match d.delete_ask.filter(|r| *r == selected) {
         None => {
-            right_entry(root, &f.small, &format!("Delete  {}", crate::pad::hint(&[KeyCode::Delete], crate::pad::PAUSE_AT)), side(top, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::Delete, glyphs);
-            right_entry(root, &f.small, &format!("Rename  {}", crate::pad::hint(&[KeyCode::KeyR, KeyCode::F6], crate::pad::PAUSE_AT)), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::Rename, glyphs);
+            right_entry(root, &f.small, &format!("{}  {}", tr("Delete"), crate::pad::hint(&[KeyCode::Delete], crate::pad::PAUSE_AT)), side(top, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::Delete, glyphs);
+            right_entry(root, &f.small, &format!("{}  {}", tr("Rename"), crate::pad::hint(&[KeyCode::KeyR, KeyCode::F6], crate::pad::PAUSE_AT)), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::Rename, glyphs);
         }
         Some(_) => {
-            root.spawn((DetailLine, Text::new("Delete this save?"), Node { display: Display::None, ..default() }));
+            root.spawn((DetailLine, Text::new(tr("Delete this save?")), Node { display: Display::None, ..default() }));
             root.spawn(side(top, ITEM)).with_children(|t| {
-                let w = f.small.font.width("Delete this save?");
-                sm_text(t, &f.small, "Delete this save?", DELETE_WIDTH - w - 10.0, BASE, color(Shade::Bright));
+                let w = f.small.font.width(tr("Delete this save?"));
+                sm_text(t, &f.small, tr("Delete this save?"), DELETE_WIDTH - w - 10.0, BASE, color(Shade::Bright));
             });
             let (yes, no) = (crate::pad::hint(&[KeyCode::KeyY, KeyCode::Enter], crate::pad::PAUSE_AT), crate::pad::hint(&[KeyCode::KeyN, KeyCode::Escape], crate::pad::PAUSE_AT));
-            right_entry(root, &f.small, &format!("Yes  {yes}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::DeleteAnswer(true), glyphs);
-            right_entry(root, &f.small, &format!("No  {no}"), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::DeleteAnswer(false), glyphs);
+            right_entry(root, &f.small, &trf("Yes  {yes}", &[("yes", &yes)]), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::DeleteAnswer(true), glyphs);
+            right_entry(root, &f.small, &trf("No  {no}", &[("no", &no)]), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::DeleteAnswer(false), glyphs);
         }
     } }
     // With the scroll bar the rows leave room for it at their right.
@@ -4118,7 +4087,7 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
     for (row, (i, (path, h))) in list.saves.iter().enumerate().skip(first).take(LOAD_ROWS).enumerate() {
         let node = from_right(RIGHT + COLUMN + LOAD_WIDTH - width, LOAD_TOP + row as f32 * ITEM, width, ITEM);
         root.spawn((Button, PauseButton::LoadRow(i), boxed(node, i == selected))).with_children(|r| {
-            let date = format!("{}  {}", kind_name(h.kind), crate::save::game_date(h));
+            let date = format!("{}  {}", save_words::kind(h.kind), crate::save::game_date(h));
             let date_left = width - f.small.font.width(&date) - 14.0;
             // The row being renamed shows the name typed, with the mark after it.
             let shown = match d.rename.as_ref().filter(|r| r.row == i) {
@@ -4152,40 +4121,35 @@ fn save_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
                 root.spawn((frame, ImageNode::new(img).with_mode(NodeImageMode::Stretch)));
             }
             None => {
-                root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, "No picture", 20.0, 40.0, color(Shade::Dim)));
+                root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, tr("No picture"), 20.0, 40.0, color(Shade::Dim)));
             }
         }
         if let Some((path, h)) = list.saves.get(save_idx) {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let place = if h.location.is_empty() { "Unknown place".to_string() } else { h.location.clone() };
-            let lines = [
-                format!("{}, level {}", h.player_name, h.level),
-                format!("{place}, {}", crate::save::game_date(h)),
-                format!("Played {}", play_time(h.play_seconds)),
-                format!("{}: saved {} ({})", stem(path), saved_ago(h.saved_unix, now), kind_name(h.kind)),
-            ];
+            let lines = save_words::details(&stem(path), h, now);
             for (i, line) in lines.iter().enumerate() {
                 let face = if i == 0 { &f.entry } else { &f.small };
                 root.spawn((DetailLine, Text::new(line.clone()), Node { display: Display::None, ..default() }));
-                root.spawn(panel(DETAILS_TOP + i as f32 * DETAILS_STEP, DETAILS_STEP)).with_children(|t| sm_text(t, face, line, 10.0, 30.0, color(Shade::Bright)));
+                let words = fit_text(|s| face.font.width(s), line, LOAD_WIDTH - 20.0);
+                root.spawn(panel(DETAILS_TOP + i as f32 * DETAILS_STEP, DETAILS_STEP)).with_children(|t| sm_text(t, face, &words, 10.0, 30.0, color(Shade::Bright)));
             }
         }
         // Overwrite confirmation, right of the thumbnail when asked for this save.
         if let Some((_, yes_focus)) = d.overwrite_ask.filter(|(r, _)| *r == save_idx) {
             let side = |top: f32, height: f32| from_right(RIGHT + COLUMN, top, DELETE_WIDTH, height);
             let top = DETAILS_TOP - THUMB_DRAWN.y - 10.0;
-            root.spawn((DetailLine, Text::new("Overwrite this save?"), Node { display: Display::None, ..default() }));
+            root.spawn((DetailLine, Text::new(tr("Overwrite this save?")), Node { display: Display::None, ..default() }));
             root.spawn(side(top, ITEM)).with_children(|t| {
-                let w = f.small.font.width("Overwrite save?");
-                sm_text(t, &f.small, "Overwrite save?", DELETE_WIDTH - w - 10.0, BASE, color(Shade::Bright));
+                let w = f.small.font.width(tr("Overwrite save?"));
+                sm_text(t, &f.small, tr("Overwrite save?"), DELETE_WIDTH - w - 10.0, BASE, color(Shade::Bright));
             });
             let (yes, no) = (crate::pad::hint(&[KeyCode::KeyY], crate::pad::PAUSE_AT), crate::pad::hint(&[KeyCode::KeyN, KeyCode::Escape], crate::pad::PAUSE_AT));
-            right_entry(root, &f.small, &format!("Yes  {yes}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, yes_focus, PauseButton::OverwriteAnswer(true), glyphs);
-            right_entry(root, &f.small, &format!("No  {no}"), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, !yes_focus, PauseButton::OverwriteAnswer(false), glyphs);
+            right_entry(root, &f.small, &trf("Yes  {yes}", &[("yes", &yes)]), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, yes_focus, PauseButton::OverwriteAnswer(true), glyphs);
+            right_entry(root, &f.small, &trf("No  {no}", &[("no", &no)]), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, !yes_focus, PauseButton::OverwriteAnswer(false), glyphs);
         }
     } else {
-        root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, "New save", 20.0, 40.0, color(Shade::Dim)));
-        let lines = ["New Save".to_string(), format!("Creates slot \"{next_name}\"")];
+        root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.5)))).with_children(|t| sm_text(t, &f.small, tr("New save"), 20.0, 40.0, color(Shade::Dim)));
+        let lines = [tr("New Save").to_string(), trf("Creates slot \"{next_name}\"", &[("next_name", &next_name)])];
         for (i, line) in lines.iter().enumerate() {
             let face = if i == 0 { &f.entry } else { &f.small };
             root.spawn((DetailLine, Text::new(line.clone()), Node { display: Display::None, ..default() }));
@@ -4199,12 +4163,12 @@ fn save_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
         let node = from_right(RIGHT + COLUMN + LOAD_WIDTH - width, LOAD_TOP + row as f32 * ITEM, width, ITEM);
         root.spawn((Button, PauseButton::SaveRow(idx), boxed(node, idx == selected))).with_children(|r| {
             if idx == 0 {
-                sm_text(r, &f.entry, "New Save", 10.0, crate::start_menu::entry_base(&f.entry), color(Shade::Bright));
+                sm_text(r, &f.entry, tr("New Save"), 10.0, crate::start_menu::entry_base(&f.entry), color(Shade::Bright));
                 let w = f.small.font.width(next_name);
                 sm_text(r, &f.small, next_name, width - w - 14.0, crate::start_menu::entry_base(&f.small), color(Shade::Dim));
             } else if let Some((path, h)) = list.saves.get(idx - 1) {
                 sm_text(r, &f.entry, &stem(path), 10.0, crate::start_menu::entry_base(&f.entry), color(Shade::Bright));
-                let date = format!("{}  {}", kind_name(h.kind), crate::save::game_date(h));
+                let date = format!("{}  {}", save_words::kind(h.kind), crate::save::game_date(h));
                 let w = f.small.font.width(&date);
                 sm_text(r, &f.small, &date, width - w - 14.0, crate::start_menu::entry_base(&f.small), color(Shade::Dim));
             }
@@ -4216,7 +4180,7 @@ fn save_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
 /// `SaveConfig::path_of`, and `SaveRequest` with `SaveKind::Manual`).
 fn queue_manual_save(menu: &mut SaveMenu, name: String, overwrite: bool) {
     if let Err(e) = fnv_save::check_manual_name(&name) {
-        menu.status.line = format!("Cannot save: {e}");
+        menu.status.line = trf("Cannot save: {e}", &[("e", &e)]);
         return;
     }
     if overwrite {
@@ -4227,10 +4191,10 @@ fn queue_manual_save(menu: &mut SaveMenu, name: String, overwrite: bool) {
     match menu.cfg.path_of(&name) {
         Ok(path) => {
             menu.status.waiting_for = Some(path);
-            menu.status.line = format!("Saving \"{name}\"...");
+            menu.status.line = trf("Saving \"{name}\"...", &[("name", &name)]);
             menu.saves.write(crate::save::SaveRequest { name, kind: SaveKind::Manual });
         }
-        Err(e) => menu.status.line = format!("Cannot save: {e}"),
+        Err(e) => menu.status.line = trf("Cannot save: {e}", &[("e", &e)]),
     }
 }
 
@@ -4336,7 +4300,7 @@ fn open(
 
 /// The Pip-Boy's page and tab, for the log ("ITEMS Weapons").
 fn pipboy_at(pip: &crate::pipboy::PipBoy) -> String {
-    format!("{} {}", pip.page.title(), pip.page.tabs()[pip.tab()])
+    pip.page.log_name(pip.tab())
 }
 
 /// The Pip-Boy open under a pause menu opening now ([`OverPipBoy`]).
@@ -6848,7 +6812,7 @@ fn choose(
                     Err(e) => {
                         let why = save_rename::refusal(&e);
                         info!("pause menu: rename refused: {why} ({e})");
-                        ask.error = Some(why);
+                        ask.error = Some(tr(why).into());
                         view.rename = Some(ask);
                     }
                 },
@@ -7231,8 +7195,8 @@ fn show_status(mut done: MessageReader<crate::save::SaveDone>, mut status: ResMu
         }
         status.waiting_for = None;
         status.line = match &d.result {
-            Ok(()) => format!("Saved \"{}\"", stem(&d.path)),
-            Err(e) => format!("Save failed: {e}"),
+            Ok(()) => trf("Saved \"{name}\"", &[("name", &stem(&d.path))]),
+            Err(e) => trf("Save failed: {e}", &[("e", &e)]),
         };
     }
 }
@@ -10063,16 +10027,6 @@ mod tests {
             let face = Faces::plain().small;
             assert!(lines.iter().all(|line| face.font.width(line) <= THUMB_DRAWN.x - 20.0));
         }
-    }
-
-    #[test]
-    fn the_load_page_says_times_plainly() {
-        assert_eq!(play_time(59.0), "0 min");
-        assert_eq!(play_time(3.0 * 3600.0 + 7.0 * 60.0), "3 h 07 min");
-        assert_eq!(saved_ago(1000, 1030), "just now");
-        assert_eq!(saved_ago(1000, 1000 + 5 * 60), "5 min ago");
-        assert_eq!(saved_ago(1000, 1000 + 2 * 86400), "2 days ago");
-        assert_eq!(saved_ago(2000, 1000), "just now");
     }
 
     #[test]

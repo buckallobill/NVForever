@@ -257,7 +257,7 @@ fn set_damage_untold(g: &mut Game, actor: FormId, code: u16, d: f64) {
 /// Strength or Carry Weight changes, and every frame for the player (its Get Max Carry
 /// Weight perks: Hoarder + 25 [documented: GECK wiki Entry Point, "run when the actor's max
 /// carry weight is calculated"], `Game::sync_perk_weights`).
-pub(crate) fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
+pub fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     use crate::actor_values::{CARRY_WEIGHT, STRENGTH};
     if code != STRENGTH && code != CARRY_WEIGHT {
         return;

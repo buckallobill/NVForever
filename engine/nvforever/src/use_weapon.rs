@@ -684,6 +684,10 @@ pub(crate) fn shoot(
             let shooter = s.by.get_mut(&id).expect("inserted");
             shooter.idle = 0.0;
             shooter.wait = (shooter.wait - dt).max(0.0);
+            // A script may change the gun while it is used (#2272).
+            if shooter.cycle.restat(ws) {
+                shooter.reload_timed = false;
+            }
             // Its reload takes as long as its reload clips in its rig, once known, between
             // reloads, and a semi-automatic gun's shots follow its attack clip there: the
             // same handoff as `npc_combat`'s gunmen (`AttackTimes::gun_timing`, #2739), so

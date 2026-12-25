@@ -1,0 +1,16 @@
+[[scenario]]
+name = "follower-face-after-travel"
+source = "issue #9800: after a fast travel a follower's face stood still (lip: skipped ... has no face rig here). An actor brought along is drawn anew at the arrival; one that arrives in a closed helmet gets its face rig when the helmet comes off (docs/spec-notes/lipsync.md §5, #9539)"
+note = "Boone is put beside the player in Goodsprings at 2 s and hired by his recruit line (INFO 0x0015F30D) at 3 s, as companion-stray-hit-bystander; he speaks at 8 s, puts on the T-45d helmet 00014C08 of voice-filter-helmet at 10 s and travels to Primm (0x000CDF46, as fast-travel-primm) with it; it is taken from him there at 36 s and he speaks at 38 s and 46 s"
+areas = ["lip", "followers", "fast-travel"]
+paths = ["engine/nvforever/src/lips.rs", "engine/nvforever/src/outfits.rs", "crates/fnv-game/src/followers.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "2:moveto:CraigBooneREF:player:0:100:0,3:info:0x0015F30D:CraigBooneREF,6:call:-:ShowMap:0x000CDF46:1,8:say_to:CraigBooneREF:player:GREETING,10:call:CraigBooneREF:AddItem:0x00014C08:1,10.5:call:CraigBooneREF:EquipItem:0x00014C08,36:call:CraigBooneREF:RemoveItem:0x00014C08:1,38:say_to:CraigBooneREF:player:GREETING,46:say_to:CraigBooneREF:player:GREETING", NVF_PLAY_TEST_PIPBOY = "14:open,16:page=data,17:tab=1,18:travel=000CDF46,19:key=use" }
+args = ["--cell", "Goodsprings", "--pos=-71400,3600,8352", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 65
+order = [[
+  { re = 'lip: animating \S+ .* speaker CraigBooneREF: [1-9]\d* shapes, [1-9]\d* morphs', label = "his lips move before the trip" },
+  { re = 'fast travel: \d+\.\d\d hours passed', label = "the trip to Primm" },
+  { re = 'CraigBooneREF: put at .* with the player \(teammate\)', label = "he is brought along" },
+  { re = 'outfit: actor \S+: armour .*0x00014C08.* taken off', label = "his closed helmet comes off at the arrival" },
+  { re = 'lip: animating \S+ .* speaker CraigBooneREF: [1-9]\d* shapes, [1-9]\d* morphs', label = "his lips move after the trip" },
+]]

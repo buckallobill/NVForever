@@ -1911,6 +1911,12 @@ impl PhysState {
     /// Add a reference's collision if it is in the world and has any (`shapes` builds it
     /// once it is known to be). Returns whether it now has collision.
     fn apply(&mut self, ctx: &LoadCtx, pl: Option<Placement>, shapes: impl FnOnce(&Placement) -> RefShapes) -> bool {
+        let mut shapes = Some(shapes);
+        self.apply_dyn(ctx, pl, &mut |pl| (shapes.take().unwrap())(pl))
+    }
+
+    #[inline(never)]
+    fn apply_dyn(&mut self, ctx: &LoadCtx, pl: Option<Placement>, shapes: &mut dyn FnMut(&Placement) -> RefShapes) -> bool {
         let counts = &mut self.stats.counts;
         let Some(pl) = pl else {
             *counts.entry("unreadable").or_default() += 1;
@@ -3146,10 +3152,13 @@ impl PhysState {
 
     /// Put the player's character (created on first use) where an actor teleported to
     /// `feet` comes to rest: `fnv_phys`'s arrival rule, the one `fnvtool sim run` applies
-    /// (physics.md §6.2).
+    /// (physics.md §6.2) [design, #9267]. Other actors are no floor: the ray leaves out every actor's
+    /// capsule and hit volume (`no_actors`), so a script's `SetPos` into a creature's
+    /// body leaves the player where it asked instead of on top of it, and a ghosted
+    /// (`SetGhost 1`) or `tcl` actor never lifts the player either (#9267).
     pub fn arrive_player(&mut self, feet: [f32; 3]) -> Arrival {
         let params = self.player.as_ref().map_or_else(CharacterParams::default, |c| c.params);
-        let mut filter = Filter { exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+        let mut filter = Filter { exclude_layers: fnv_phys::layers::character_ignores(), no_actors: true, ..Default::default() };
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }

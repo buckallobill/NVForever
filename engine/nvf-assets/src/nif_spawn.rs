@@ -980,8 +980,22 @@ pub(crate) fn clean_vertex_color(c: [f32; 4], vertex_alpha: bool) -> [f32; 4] {
 /// texture) is a grey near the desert floor's in the game, where it can barely be seen
 /// (owner's screenshots, 2026-10-12), and drew as a white plume here
 /// (docs/spec-notes/nif.md §6 "Vertex colours").
+///
+/// An additive shape is marked 2: the display-value sum it goes into
+/// (`nif_material::add_display`) takes its colour back to a display value by the power 2.2,
+/// so the shader makes the vertex colours linear by the same power ([`additive_to_linear`]).
+/// By the sRGB transfer, straight near black, a stored 0.0044 came back as 0.026: the wall
+/// sconces of the Vikki and Vance casino kept some 8 grey levels to their black outline and
+/// dropped them there (#9699).
 pub(crate) fn unlit_vertex_colors(material: &mut NifMaterial) {
-    material.extension.emissive_rule.z = 1.0;
+    material.extension.emissive_rule.z = if material.base.alpha_mode == AlphaMode::Add { 2.0 } else { 1.0 };
+}
+
+/// An additive shape's vertex colour made linear, the inverse of the step in
+/// `nif_material::add_display` (CPU mirror of the shader; [`unlit_vertex_colors`]).
+#[cfg(test)]
+fn additive_to_linear(v: f32) -> f32 {
+    v.max(0.0).powf(crate::nif_material::MULTIPLY_GAMMA)
 }
 
 /// A display value made linear by the sRGB transfer (CPU mirror of nif_material.wesl
@@ -2688,7 +2702,10 @@ mod tests {
         assert_eq!(m.base.alpha_mode, AlphaMode::Add);
         assert!(m.base.unlit);
         // The mesh keeps the stored display values; the shader makes them linear.
-        assert_eq!(m.extension.emissive_rule.z, 1.0);
+        assert_eq!(m.extension.emissive_rule.z, 2.0, "additive: made linear by add_display's power");
+        let mist = Props { alpha: Some((0x10ED, 0)), ..glow.clone() };
+        let (blended, _) = shape_material_with(&mist, &mut mesh.clone(), &mut NoTextures, Tangents::Generate);
+        assert_eq!(blended.extension.emissive_rule.z, 1.0, "blended: by the sRGB transfer");
         let Some(VertexAttributeValues::Float32x4(kept)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!("colours") };
         assert_eq!(kept, &stored);
         // Nine tenths of the way to the black outline: blended as display values and made
@@ -2705,6 +2722,24 @@ mod tests {
         let lit = Props { textures: vec![String::new()], ..Default::default() };
         let (m, _) = shape_material_with(&lit, &mut Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()), &mut NoTextures, Tangents::Generate);
         assert_eq!(m.extension.emissive_rule.z, 0.0);
+    }
+
+    /// #9699: on its way to a black outline a glow card adds the stored colour to the wall's
+    /// display value, down to the last step. Made linear by the sRGB transfer it added six
+    /// times the stored value there, a step at the outline.
+    #[test]
+    fn an_additive_vertex_colour_fades_evenly_to_black() {
+        use crate::nif_material::{add_display, MULTIPLY_GAMMA};
+        let shown = |v: f32| v.powf(1.0 / MULTIPLY_GAMMA);
+        let wall = 0.2_f32.powf(MULTIPLY_GAMMA);
+        let added = |light: f32| shown(wall + add_display(Vec3::splat(light), 1.0, Vec3::splat(wall)).x) - 0.2;
+        for stored in [0.34, 0.17, 0.04, 0.0088, 0.0044, 0.0] {
+            assert!((added(additive_to_linear(stored)) - stored).abs() < 2e-3, "{stored}: {}", added(additive_to_linear(stored)));
+        }
+        assert!(added(display_to_linear(0.0044)) > 0.025, "the transfer before");
+        // The shader does the same, and not where the colour is added in linear light.
+        let shader = include_str!("nif_material.wesl");
+        assert!(shader.contains("@if(!ADD_LINEAR) if surface.emissive_rule.z > 1.5 {\n            vertex_light = pow(max(in.color.rgb, vec3(0.0)), vec3(2.2));"));
     }
 
     /// A flat square card `side` units across, in its own units.
@@ -2842,6 +2877,10 @@ mod tests {
         let tank = Props { alpha: Some((4333, 0)), z_write: true, textures: vec!["tank.dds".into()], ..Default::default() };
         let rules = |p: &Props| solid_core_rules(p, None, shape_alpha_mode(p));
         assert!(rules(&tank));
+        // #8960: the Marigold Station mutagen tank, `Mutagen01:0` (flags 4333, threshold 0,
+        // shader_flags_2 1 = ZBuffer_Write, lit, material alpha 1, no environment map) [observed:
+        // fnvtool nif decode, as the issue gives it].
+        assert!(rules(&Props { alpha: Some((4333, 0)), z_write: true, material_alpha: Some(1.0), textures: vec![r"textures\clutter\questitems\ms04mutagen01.dds".into()], ..Default::default() }));
         assert!(rules(&Props { material_alpha: Some(1.0), ..tank.clone() }));
         // The corn rows: blend and test below the cut.
         assert!(rules(&Props { alpha: Some((0x12ED, 0)), ..tank.clone() }));
@@ -2946,6 +2985,11 @@ mod tests {
         assert!(plain(&Props { env: Some(crate::env_map::EnvFlags { window: true, ..env }), ..rifle.clone() }));
         assert!(!blend_writes_depth(&rifle, Some(0.5), AlphaMode::Blend, || crate::texture::SolidTexels::Whole), "a vertex-alpha cut");
         assert!(!blend_writes_depth(&rifle, None, AlphaMode::Opaque, || crate::texture::SolidTexels::Whole), "drawn opaque");
+        // #8960: a texture three quarters solid (an atlas with a pane, `SolidTexels::Surface`) has
+        // its core at all times where it is placed, but writes no depth in the main pass: the
+        // pane's depth would hide what is behind it.
+        assert!(!blend_writes_depth(&rifle, None, AlphaMode::Blend, || crate::texture::SolidTexels::Surface));
+        assert!(blend_writes_depth(&rifle, None, AlphaMode::Blend, || crate::texture::SolidTexels::Whole));
         let hair = build(&Props { hair: true, ..rifle.clone() });
         assert_eq!(hair.extension.alpha_cut, HAIR_DEPTH_CUT, "hair keeps its own cut");
     }

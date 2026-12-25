@@ -95,11 +95,16 @@ pub enum What {
     Reacts { location: u8 },
     /// Whether it limps on a crippled leg from now on, until told otherwise.
     Limps { on: bool },
+    /// A blow killed it: where it struck (`None`: no place), and the shove its body took, at
+    /// `point` (game space) by `dv` (game units a second; zero: none).
+    Dies { location: Option<u8>, point: [i32; 3], dv: [i16; 3] },
 }
 
 /// The last hit location, the weapon's (`BodyPart::location` in `fnv-combat`) [documented:
 /// xEdit wbBodyLocationEnum; GECK wiki GetHitLocation].
 pub const LOCATION_LAST: u8 = 14;
+/// [`What::Dies`] of a blow that struck no place.
+const NO_LOCATION: u8 = u8::MAX;
 
 impl What {
     /// Its tag on the wire.
@@ -110,6 +115,7 @@ impl What {
             What::Moves { .. } => 3,
             What::Reacts { .. } => 4,
             What::Limps { .. } => 5,
+            What::Dies { .. } => 6,
         }
     }
 }
@@ -124,6 +130,10 @@ pub struct Act {
 
 /// Acts in one packet at most [design: 1 + 64 * 12 bytes, within the 1024 of a lane's body].
 pub const PER_PACKET: usize = 64;
+
+/// Acts the host puts in one packet [design: 1 + 32 * 28 bytes were they all the longest,
+/// within the 1024].
+pub const SENT: usize = 32;
 
 /// The guard's rate for a guest's packets, in copies [design: a packet a swing; an unarmed
 /// flurry is a few a second].
@@ -159,6 +169,12 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Reacts { location } if location > LOCATION_LAST => return None,
             What::Reacts { location } => b.push(location),
             What::Limps { on } => b.push(u8::from(on)),
+            What::Dies { location: Some(l), .. } if l > LOCATION_LAST => return None,
+            What::Dies { location, point, dv } => {
+                b.push(location.unwrap_or(NO_LOCATION));
+                b.extend(point.iter().flat_map(|v| v.to_le_bytes()));
+                b.extend(dv.iter().flat_map(|v| v.to_le_bytes()));
+            }
         }
         b[at + 1] = (b.len() - at - 2) as u8;
     }
@@ -178,7 +194,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        if !matches!(tag, 1..=5) {
+        if !matches!(tag, 1..=6) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -194,6 +210,15 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
             (3, &[m @ 0..=2]) => What::Moves { swimming: m == 1, in_air: m == 2 },
             (4, &[location @ 0..=LOCATION_LAST]) => What::Reacts { location },
             (5, &[on @ (0 | 1)]) => What::Limps { on: on == 1 },
+            (6, &[location @ (0..=LOCATION_LAST | NO_LOCATION), ref shove @ ..]) => {
+                let (point, dv) = shove.split_first_chunk::<12>()?;
+                let dv: &[u8; 6] = dv.try_into().ok()?;
+                What::Dies {
+                    location: (location != NO_LOCATION).then_some(location),
+                    point: std::array::from_fn(|i| i32::from_le_bytes([point[4 * i], point[4 * i + 1], point[4 * i + 2], point[4 * i + 3]])),
+                    dv: std::array::from_fn(|i| i16::from_le_bytes([dv[2 * i], dv[2 * i + 1]])),
+                }
+            }
             _ => return None,
         };
         acts.push(Act { who, count: u16::from_le_bytes([c0, c1]), what });
@@ -287,6 +312,8 @@ mod tests {
             Act { who: Who::Player(2), count: 1, what: What::Reacts { location: 0 } },
             Act { who: Who::Npc(7), count: 1, what: What::Limps { on: true } },
             Act { who: Who::Player(3), count: 2, what: What::Limps { on: false } },
+            Act { who: Who::Npc(7), count: 1, what: What::Dies { location: Some(1), point: [26574, -33489, 7043], dv: [120, -30, i16::MIN] } },
+            Act { who: Who::Npc(8), count: 1, what: What::Dies { location: None, point: [0; 3], dv: [0; 3] } },
         ]
     }
 
@@ -344,6 +371,10 @@ mod tests {
             *b.last_mut().unwrap() = bad;
             assert!(decode(&b).is_none(), "{what:?}");
         }
+        // The longest acts, as many as are sent at once, fit the lane.
+        let dies = |location| Act { who: Who::Npc(5), count: 1, what: What::Dies { location, point: [1; 3], dv: [1; 3] } };
+        assert!(encode(&vec![dies(Some(0)); SENT]).unwrap().len() <= 1024);
+        assert!(encode(&[dies(Some(LOCATION_LAST + 1))]).is_none());
         // A class no actor has, and a player id over a byte.
         for (at, v) in [(3, 2), (5, 1)] {
             let mut b = encode(&[swing(Who::Player(1), 1)]).unwrap();

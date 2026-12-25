@@ -500,6 +500,12 @@ pub(crate) struct Coop {
     /// A guest's: hit reactions told and not played yet, with their hit location and when
     /// they were heard (seconds of `Time`).
     reactions: Vec<(nvf_coop::acts::Who, u8, f32)>,
+    /// A guest's: the blows the host's NPCs died of, until their bodies fall here.
+    killed: HashMap<u32, acts::Killed>,
+    /// A guest's: the lying bodies this game's own shots shoved, and when (seconds of `Time`).
+    shoved: HashMap<u32, f32>,
+    /// A host's: the kills told once, and when, to be told again ([`acts::kills_out`]).
+    kills_again: Vec<(nvf_coop::acts::Act, f32)>,
     /// A host's: what its NPCs were asked to play last frame, told this frame ([`acts`]).
     npc_begun: Vec<PlayAttack>,
     /// A host's: which clip in turn those began with ([`AttackTimes::begun`]), once known.
@@ -676,6 +682,9 @@ impl Coop {
             npc_moves: HashMap::new(),
             npc_limps: HashMap::new(),
             reactions: Vec::new(),
+            killed: HashMap::new(),
+            shoved: HashMap::new(),
+            kills_again: Vec::new(),
             npc_begun: Vec::new(),
             npc_turns: Vec::new(),
             ai_was_off: None,
@@ -876,7 +885,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, (acts::reactions_out.before(replication::replicate).after(share_npcs), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
+            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
@@ -2899,6 +2908,9 @@ fn take_events(
                     }
                 }
                 coop.joining = Joining::Found;
+                if let Some(link) = coop.link.as_ref() {
+                    info!("co-op: joined as player {}: features agreed with the host: {:?}", id + 1, link.agreed_features(0));
+                }
                 notes.push(trf("Joined the host's game as player {n}", &[("n", &(id + 1))]));
             }
             Event::Refused => {
@@ -2921,6 +2933,9 @@ fn take_events(
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() {
                     p.name = name;
+                }
+                if let (true, Some(link)) = (is_host, coop.link.as_ref()) {
+                    info!("co-op: player {} joined: features agreed with it: {:?}", id + 1, link.agreed_features(id));
                 }
                 if is_host {
                     notes.push(trf("{name} joined", &[("name", &label(id, &p.name))]));
@@ -3271,6 +3286,11 @@ fn take_events(
                             coop.npc_moves.entry(r).or_default().told(now, swimming, in_air);
                         }
                         (who, nvf_coop::acts::What::Reacts { location }) => coop.reactions.push((who, location, now)),
+                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Dies { location, point, dv }) => {
+                            let location = location.map_or(-1, i32::from);
+                            info!("co-op: the host's {r:08X} died of a blow (location {location}, shoved by {dv:?})");
+                            coop.killed.insert(r, acts::Killed { at: now, location, point: point.map(|v| v as f32), dv: dv.map(f32::from) });
+                        }
                         (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Limps { on }) => {
                             coop.npc_limps.insert(r, (on, now));
                         }
@@ -3333,6 +3353,12 @@ fn take_events(
             Event::Reliable { id, item } if item.first() == Some(&nvf_coop::action::ACTION) => coop.actions_in.push((id, item)),
             // Shared progress (`progress`).
             Event::Reliable { id, item } if nvf_coop::progress::is_progress_item(&item) => coop.progress.heard.push((id, item)),
+            // Early quest completion rewards on the optional kind-32 lane (#8652, host to guest).
+            Event::RewardEarly(r) if !is_host => {
+                info!("co-op: heard the host's early reward for quest {:#010X}, award {} ({} XP, {} caps)", r.quest, r.award, r.xp, r.caps);
+                coop.progress.early_heard.push(r);
+            }
+            Event::RewardEarly(_) => {}
             // Code Mods 0.3 Pillar 1 (`coop-net`).
             Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.inbound_rel.push((id, item)),
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
@@ -4411,6 +4437,8 @@ fn follow_npcs(
             coop.npc_moves.clear();
             coop.npc_limps.clear();
             coop.reactions.clear();
+            coop.killed.clear();
+            coop.shoved.clear();
             info!("co-op: this game runs its own NPCs again");
         }
         return;
@@ -4682,7 +4710,8 @@ fn follow_npcs(
     // Deaths: dead here too; a body drawn now falls as the host's did (`deaths`).
     for r in follow_deaths(g, sim.as_deref_mut().map(|s| &mut s.world), &coop.npcs) {
         if bodies.contains(&r) {
-            hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
+            let location = coop.killed.get(&r).map_or(-1, |k| k.location);
+            hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
         }
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does

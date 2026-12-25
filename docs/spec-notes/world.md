@@ -1604,6 +1604,10 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   original at noon shows no reflection either, not of the sky nor of the pipe above it,
   only a dim grey-olive body (about sRGB 70,69,54) [observed: capture `gs_source`,
   2026-11-06], which fits the rule. Since the change both are drawn without reflection.
+  A placeable water that a script enables is drawn the same way (#9483) [design: nothing in
+  its record tells the two apart]. Until then it was its model's untextured shape: the
+  water of the X-17 Meteorological Station (REFR 0x0301581E), which the station's script
+  enables [observed: the player's log on #9483].
   Still different, and not this rule's: the body colour. The fountain is darker in ours
   (about 17,40,21, the deep colour lit, against the original's 61,77,39, about the
   shallow colour lit) and the trough bluer (about 70,82,83, NVCleanWaterGS's shallow

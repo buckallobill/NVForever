@@ -246,7 +246,7 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
         XVal::Num(975.0)
     );
     let saved = with_world(&mut rt, &mut sim, |rt| rt.game.snapshot());
-    let bytes = serde_json::to_vec(&saved).unwrap();
+    let bytes = fnv_game::snapshot_serde::snapshot_to_vec(&saved).unwrap();
     assert!(!serde_json::from_slice::<serde_json::Value>(&bytes)
         .unwrap()
         .as_object()
@@ -255,7 +255,7 @@ fn application_defaults_ignore_original_ini_at_startup_and_live_choices_reach_re
     files.profile(0, 0.5);
     settings.game.crit_ignores_fire_rate = true;
     settings.game.crit_damage_scale = 2.0;
-    rt.restore_save(&mut sim, serde_json::from_slice(&bytes).unwrap())
+    rt.restore_save(&mut sim, fnv_game::snapshot_serde::snapshot_from_slice(&bytes).unwrap())
         .unwrap();
     rt.game.bind_stewie_stat_settings(&settings.game);
     check_rate_cache(&mut rt, &mut sim, Moment::Restart, "profile.restart.rate", 1.0);

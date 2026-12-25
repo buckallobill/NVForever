@@ -53,6 +53,11 @@
 //!   data set on the ground below (`nvf_play::combat`), shown as any impact. Seen from
 //!   within the EXPL's image-space radius, its image space modifier plays on the screen
 //!   (`crate::imagespace::ScreenModifiers::play`).
+//! - **On a stump** ([`ExplosionFx::stump`], [`ImpactFx::stump`]: a limb blown off or cut,
+//!   docs/spec-notes/dismemberment.md §5): the model is drawn at the point, as any other,
+//!   but its particle systems and add-on nodes emit from entities on the stump's bone
+//!   ([`bleed_from`]), so the wound keeps spurting where it is as the body falls; the
+//!   particles given off stay in the world (#9455).
 //! - **The models' own animation** (docs/spec-notes/explosion-effects.md): a flash,
 //!   impact, explosion or projectile model plays its effect clip from when it appears
 //!   (`nvf_assets::model::Rig::effect`): its `SpecialIdle_AreaEffect` sequence and the
@@ -758,6 +763,39 @@ fn casings(
     }
 }
 
+/// Emit model `pm`'s particle systems (`path`) and its add-on nodes from `bone` for `left`
+/// seconds: starting where the model stands (`place`, game space; `root` the world root's
+/// transform) and moving with the bone from there on. In the world, not at the bone's
+/// scale. Returns the emitter's entity.
+#[allow(clippy::too_many_arguments)]
+fn bleed_from(commands: &mut Commands, bone: Entity, bone_at: &GlobalTransform, root: &Transform, pm: &PreparedModel, path: &str, place: Transform, left: f32) -> Entity {
+    let rel = bone_at.affine().inverse() * root.compute_affine() * place.compute_affine();
+    let emitter = commands.spawn((local(&rel), Visibility::Inherited, Flash { left }, crate::particles::ModelEmitter::new(path), ChildOf(bone))).id();
+    // Where the file puts its add-on nodes: a clip that moves one is not followed here.
+    let mut at: Vec<Affine3A> = Vec::with_capacity(pm.nodes.len());
+    for n in &pm.nodes {
+        let m = n.parent.map_or(Affine3A::IDENTITY, |p| at[p]) * n.local;
+        at.push(m);
+        if let Some(index) = n.addon {
+            commands.spawn((local(&m), Visibility::Inherited, crate::particles::AddonEmitter::new(index), ChildOf(emitter)));
+        }
+    }
+    emitter
+}
+
+/// `pm` with no emitting add-on nodes: a stump's effect, whose bone emits them
+/// ([`bleed_from`]).
+fn without_addons(pm: &Arc<PreparedModel>) -> Arc<PreparedModel> {
+    if pm.nodes.iter().all(|n| n.addon.is_none()) {
+        return pm.clone();
+    }
+    let mut still = (**pm).clone();
+    for n in &mut still.nodes {
+        n.addon = None;
+    }
+    Arc::new(still)
+}
+
 /// Impact effects: the IPCT's model where a shot landed, for the IPCT's duration.
 fn impacts(
     mut commands: Commands,
@@ -765,9 +803,10 @@ fn impacts(
     sfx: Option<Res<Sfx>>,
     mut models: ModelCtx,
     mut fx: ResMut<ShotFx>,
-    root: Query<Entity, With<WorldRoot>>,
+    root: Query<(Entity, &Transform), With<WorldRoot>>,
+    bones: Query<&GlobalTransform>,
 ) {
-    let (Some(sfx), Ok(world_root)) = (sfx, root.single()) else {
+    let (Some(sfx), Ok((world_root, root_place))) = (sfx, root.single()) else {
         landed.clear();
         return;
     };
@@ -790,11 +829,24 @@ fn impacts(
             _ => normal,
         };
         let place = Transform { translation: Vec3::from_array(hit.point), rotation: Quat::from_rotation_arc(Vec3::Z, along), scale: Vec3::ONE };
-        let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, model, false);
         // Its own particle systems, if any (the debris of an explosion's dirt impact).
-        commands.entity(holder).insert((Flash { left: i.effect_duration }, crate::particles::ModelEmitter::new(fnv_actor::resolve::mesh_path(model))));
+        let path = fnv_actor::resolve::mesh_path(model);
+        let left = i.effect_duration;
+        if let Some((bone, at)) = hit.stump.and_then(|b| Some((b, bones.get(b).ok()?))) {
+            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, model, false);
+            commands.entity(holder).insert(Flash { left });
+            bleed_from(&mut commands, bone, at, root_place, &pm, &path, place, left);
+        } else {
+            let (holder, _) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, model, false);
+            commands.entity(holder).insert((Flash { left }, crate::particles::ModelEmitter::new(path)));
+        }
         fx.impacts += 1;
     }
+}
+
+/// How long an explosion's model whose clip is `length` seconds (0: none) stays.
+fn explosion_secs(length: f32) -> f32 {
+    if length > 0.0 { length } else { EXPLOSION_SECS }
 }
 
 /// Explosions: the EXPL's model playing its sequence and emitting its particle systems,
@@ -812,6 +864,7 @@ fn explosions(
     root: Query<(Entity, &Transform), With<WorldRoot>>,
     camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
     mut lights: Query<(Entity, &mut FadingLight, &mut PointLight)>,
+    bones: Query<&GlobalTransform>,
 ) {
     let dt = time.delta_secs();
     for (e, mut f, mut l) in &mut lights {
@@ -850,13 +903,20 @@ fn explosions(
         }
         let (holder, length) = match model.and_then(|m| load(&mut models, &mut fx, "explosion", m).map(|pm| (m, pm))) {
             Some((m, pm)) => {
-                let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, m, false);
-                commands.entity(h).insert(crate::particles::ModelEmitter::new(fnv_actor::resolve::mesh_path(m)));
-                (h, length)
+                let path = fnv_actor::resolve::mesh_path(m);
+                if let Some((bone, at)) = b.stump.and_then(|s| Some((s, bones.get(s).ok()?))) {
+                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &without_addons(&pm), place, m, false);
+                    bleed_from(&mut commands, bone, at, root_place, &pm, &path, place, explosion_secs(length));
+                    (h, length)
+                } else {
+                    let (h, length) = spawn_effect(&mut commands, &mut fx, world_root, &pm, place, m, false);
+                    commands.entity(h).insert(crate::particles::ModelEmitter::new(path));
+                    (h, length)
+                }
             }
             None => (commands.spawn((place, Visibility::Inherited, ChildOf(world_root))).id(), 0.0),
         };
-        commands.entity(holder).insert(Flash { left: if length > 0.0 { length } else { EXPLOSION_SECS } });
+        commands.entity(holder).insert(Flash { left: explosion_secs(length) });
         if b.look == ExplosionLook::Own {
             fx.explosions += 1;
         }
@@ -979,6 +1039,10 @@ fn report(mut exit: MessageReader<AppExit>, fx: Res<ShotFx>) {
 #[cfg(test)]
 #[path = "shot_fx/temp_particle_tests.rs"]
 mod temp_particle_tests;
+
+#[cfg(test)]
+#[path = "shot_fx/stump_tests.rs"]
+mod stump_tests;
 
 #[cfg(test)]
 mod tests {

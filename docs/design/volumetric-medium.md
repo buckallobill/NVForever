@@ -1177,7 +1177,7 @@ weather and the size were not kept].
 
 An engineering choice of the enhanced look, never a parity claim (solid_cores.rs,
 nif_spawn.rs `solid_core_rules`, `solid_core`). One class is drawn with the light off too, for
-another reason (#4290): a shape whose texture is nearly all solid and that has no environment map
+another reason (#4290): a shape whose texture is three quarters solid or more and that has no environment map
 ("Always drawn" below; docs/spec-notes/nif.md, "Solid shapes that blend").
 
 **Why.** The composite tells each pixel's distance from the depth prepass, which holds no blended
@@ -1212,14 +1212,24 @@ look; the cause read from the code and the texture's numbers, not checked in a r
 texel in the core is 225: the glass is out, the tank's border texels (226 to 244) are in [engineering
 choice]. Glass of 0.88 and above in a mostly solid texture would still hide what is inside it.
 
-**Always drawn** (#4290). Where nine tenths of all the texels of the texture's top level are at 250 of 255 or
-above (`SolidTexels::Whole`; the tank's 96 %) and the shape has no environment map, the core is
+**Always drawn** (#4290, #8960). Where three quarters or more of all the texels of the texture's top level are at 250 of 255 or
+above (`SolidTexels::Surface` from three quarters, `SolidTexels::Whole` from nine tenths, the water tank's 96 %;
+`SolidTexels::core_at_all_times`) and the shape has no environment map, the core is
 drawn whether or not the light is, indoors and at night too, and is not hidden when the gate closes. What it
 fixes is the shape's own order: without depth its triangles paint in their stored order. The rest of this section holds for it.
 A cut-out edge is the core's hard one behind the blend's soft one. Of 33 models placed alone and turned four ways, old build against new, the
 Gomorrah lanterns (`spherelight.nif`, `moroccanlanternorange.nif`) and the antique Mr Handy's saws changed most, and each towards the original captured beside them:
 the lattice's dots apart, no far rim through the front, the saws' hubs shown [observed, by eye, 2026-11-25; the light and the ground differ]
 [design; a texture whose alpha cannot be read here (BC7) is not of it].
+The line was nine tenths until #8960. The Marigold Station mutagen tank (`ms04mutagentank01.nif`, one shape for box,
+frame, inner panels and glass tubes; flags 4333, threshold 0, ZBuffer_Write, no environment map) draws from an atlas with
+a glass pane, `MS04Mutagen01.dds`, 87.9 % solid: indoors it had no core, and from the north its far faces and inner panels
+painted over its front like milky glass, from the east it looked solid [observed: player report on 0.10.0]. At three quarters
+its core is drawn there too at the 0.88 cut; the pane (alpha 139 to 224 but for 2,067 texels between 225 and 249
+[observed: Fallout 3's own `MS04Mutagen01.dds`, its DXT5 alpha counted, 2026-12-24]) stays the blend's. The lamp post of
+#9783 above (86.9 % solid) is of this class too: its core is drawn by day and indoors as well, its globe (0.851) left out. A texture with a see-through part of more than a quarter keeps its core for the light alone. Only `Whole` makes an
+environment-mapped shape write depth in the main pass (`blend_writes_depth`, #6174): that draw has no cut at 0.88, so
+a pane's depth would hide what is behind it. Observer check 8960-mutagen-tank-from-every-side asks the original.
 
 **The colour is close, not the same.** Where the texture's alpha is between 0.88 and 1 the
 blend let up to 12 % of the background through; that part is now the core's colour (the first cut, 0.98,

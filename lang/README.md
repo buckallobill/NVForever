@@ -107,6 +107,18 @@ The ammo card's fallback labels also use these files when an AMEF has no FULL na
 `Ammo effect` [design, #2502; `engine/nvf-play/src/pipboy/items.rs`]. An effect's own
 FULL remains the load order's text [design, #2502].
 
+The labels menu files name a setting for (`&-sTravel;`), where no plugin defines it, and the
+Pip-Boy's own words, the Load and Save pages and Photo Mode's panel also use these files
+[design, #6511]. A plugin's setting, a mod's own text and what a script writes come first and
+are never translated, and a change of language reaches a label already on screen. The log
+stays English. A save's name ("Save 3") is its file's and stays as it is.
+
+Some English words mean two things, and their one line here is the other thing's, so these
+stay English until they have a line of their own: the Pip-Boy's `Level` before a number (the
+line is a sound level's), `Effects` on an item's card (the sound volume's), `Keep` in the map
+marker's question (keep a setting), `Neutral` karma (a colour), Caravan's `Play` button (play a
+recording), and Photo Mode's light `Type` (to type) and `Point` (to point at something).
+
 An armour's class on the item card (`Light`, `Medium`, `Heavy`) is the load order's
 `sArmorWeightLight`, `sArmorWeightMedium` or `sArmorWeightHeavy` when a plugin defines it,
 else its line here (#3399). An English word used with two meanings has a line for each: the

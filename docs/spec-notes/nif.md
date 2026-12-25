@@ -453,8 +453,15 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   from three other sides the hatch shows where it should; two lanterns of the Gomorrah (`spherelight.nif`, `moroccanlanternorange.nif`) hide
   their own far side and the antique Mr Handy's saw blades do not cover their hubs [observed, captured 2026-11-25, the pictures private].
   That the original writes depth there is a [hypothesis]. The game's renderer draws a placed shape of that kind (blended, lit, ZBuffer_Write,
-  nine tenths of its texture's texels solid, no environment map) a second time as its solid core, which
+  three quarters or more of its texture's texels solid, no environment map) a second time as its solid core, which
   holds the depth [engineering choice; docs/design/volumetric-medium.md, "Solid cores of blended shapes"].
+  The line was nine tenths until #8960: the Marigold Station mutagen tank (Fallout3.esm, TTW; REFR 0002E2B9,
+  `clutter\questitems\ms04mutagentank01.nif`, one shape `Mutagen01:0` holding box, frame, inner panels and glass tubes:
+  flags 4333, threshold 0, shader_flags_2 1, material alpha 1, no environment map) has an atlas with a glass pane,
+  `MS04Mutagen01.dds`, 87.9 % of its texels at 250 or above; it had its core only under the light in the air, so
+  indoors its far faces and inner panels painted over its near face from one side [observed: player report on 0.10.0,
+  `fnvtool nif decode` and the texture's counts as the issue gives them]. Whether the original shows it solid from
+  every side: observer check 8960-mutagen-tank-from-every-side.
   The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
   while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
   (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
@@ -867,6 +874,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   display-value sum ("Additive blend"): the card adds display 0.34 at the bowl on a wall
   darker than the original's (owner's choice), so the wash is strong near the bowl. An
   observer frame of the corridor would settle its strength (observer-checks.md 201).
+  - **The step at the outline** (#9699) was not the data's. In the Vikki and Vance casino
+    `NeoclassicalSconceFreelyplaced:9`, built the same way, added 8.6 grey levels 2 pixels
+    inside its outline, 18 at 8 and 100 at 140, where its colours fall evenly to black
+    [observed: NVForever frames with and without the lamp, 2026-12-24]. The vertex colours
+    were made linear by the sRGB transfer, which is a straight line near black, and
+    `add_display` took them back by the power 1/2.2: a stored 1.1 levels came back as 6.6,
+    4.2 as 12.3 and 74 as 75, which times about 1.4 (the picture's own grade) are the levels
+    measured. An additive shape's vertex colours are now made linear by the power 2.2, so
+    the sum adds what is stored [engineering choice: one curve there and back]. Textures are
+    still decoded by the sRGB transfer (the graphics card's), so a dark texel of an additive
+    shape still adds a little more than it stores; particles' colours too.
 - **Alpha blend of unlit shapes** (SRC_ALPHA / INV_SRC_ALPHA on a
   BSShaderNoLightingProperty shape: smoke and mist sheets, dust, and every particle
   system, which `nvf_assets::particles` draws with the same material). The blend is

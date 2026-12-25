@@ -146,7 +146,7 @@ fn inactive_code_mod_records_survive_load_remapping_and_a_second_save() {
         &path,
         &header,
         &[],
-        &serde_json::to_vec(&body).unwrap(),
+        &fnv_game::snapshot_serde::save_body_to_vec(&body).unwrap(),
         false,
     )
     .unwrap();

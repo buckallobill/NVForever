@@ -208,6 +208,11 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         BaseData::Activator | BaseData::Furniture => Action::Activate,
         BaseData::LeveledItem(_) | BaseData::Projectile { item: None, .. } => return None,
         BaseData::Projectile { item: Some(_), .. } => Action::Disarm,
+        // A named moveable static (#7011: the skeletons outside Nipton): its name
+        // alone, E does nothing [hypothesis: the player's report; reticle.md §9, observer
+        // check 7011-named-moveable-statics]. Only the collision ray names one
+        // ([`TargetPicker::at`] leaves its render box out).
+        BaseData::Static => Action::Name,
     };
     Some((name, action))
 }
@@ -564,8 +569,13 @@ impl TargetPicker<'_,'_,'_>{
         // Asked last: only of the few boxes the ray enters.
         (!intangible(r.0)).then_some((r.0, entry, exit))
     });
+    // A named moveable static (`BaseData::Static`, #7011) is named only where the
+    // collision ray meets it: its render box is no candidate, so a dust cloud's box
+    // (RepConFXDustMyst) takes no crosshair, nor a stool's box the
+    // item lying on it [design].
+    let is_static = |id: u32| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| matches!(f.data, BaseData::Static));
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    let bounds: Vec<pick::BoxSpan> = bounds.filter(|b| !is_static(b.0)).map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
     // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
     // only once the prompt's target is known below, so a handler's
     // GetIsActivationPromptShown answers for this frame's target, not the last frame's
@@ -1430,7 +1440,10 @@ pub(crate) fn activate(
         }
     }
     // Code Mods 0.2 Phase 2C: custom `[E]` activator prompts & programmatic dialogue roots.
-    if let Some(ref bridge2c) = p2c {
+    // A teammate keeps its companion wheel instead: E opens the wheel (its authored
+    // commands stay) and the wheel's Talk opens the dialogue root (#9728).
+    let wheel_first = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.has_companion_wheel(FormId(t.form_id)));
+    if let Some(bridge2c) = p2c.as_deref().filter(|_| !wheel_first) {
         let base_id = sim.base_of(t.form_id).map(|f| f.0);
         let guest_ref_id = bridge2c.resolve_bridge_ref(t.form_id);
         if let Some(prompt) = bridge2c.activator_prompt(t.form_id, base_id) {

@@ -421,12 +421,13 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `gore-shake`: Gore shake
 
-- On the page: On: a body part blown apart near you (a gory kill) shakes the view too. Off:
-  only real explosions shake it.
+- On the page: On: a body part blown apart right by you (a melee or point-blank kill)
+  shakes the view too; one at range never does. Off: only real explosions shake it.
 - In full: A body part blown apart or severed sets off its own small blast, which shook the
   view like an explosion's whenever it went off within about 1,400 units, so many
-  critical kills shook the screen. Off by default; real explosions shake the view either
-  way (the Tweaks tab's Scale Explosion Shake sizes that shake).
+  critical kills shook the screen. On, it is felt within 200 units (about 3 m) of you and
+  no further. Off by default; real explosions shake the view either way (the Tweaks tab's
+  Scale Explosion Shake sizes that shake).
 - Registered in `engine/nvf-play/src/shake.rs`
 
 ## Gameplay › Dialogue
@@ -826,8 +827,11 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   card, Windows' hardware-accelerated GPU scheduling and NVIDIA's frame generation files in
   the dlss folder beside nvforever.exe; frames are generated only while the game's window is in front.
   Latency reduction turns on with either. The HUD and menus are not generated; menus and
-  loading screens show real frames only. Best from 60 real frames a second. Not in the
+  loading screens show real frames only. Best from 60 real frames a second. DLSS chosen while
+  the game runs starts at the next start; Off and FSR 3.1 take effect at once. Not in the
   original.
+- In its place on the page while a DLSS choice waits (#9543): DLSS frame generation starts the
+  next time the game starts; no frames are generated until then.
 - Command-line switches: `--frame-generation`
 - More: docs/design/frame-generation.md, docs/design/dlss-frame-generation.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -2025,6 +2029,20 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - On the page: How strongly the light in the air brightens lit air and darkens shaded air:
   100% is the look as tuned, 0% none.
 - 0 % to 200 % in steps of 10 %, 100 % by default; greyed while Volumetric light is off.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `interior-beams`: Interior light beams (experimental)
+
+- On the page: Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.
+- Choices: Off and High. Off is the default in every preset. The row takes effect in the current room.
+- In full: while the row is High, the whole view is drawn through the HDR picture (fp16),
+  indoors and outdoors alike, so going through a door does not switch the camera's picture
+  format; Off gives the view back to the other rows' choice [design, #4698]. So with High the
+  passes that run only on an HDR view (subsurface scattering's screen pass, when that row is
+  on) run outdoors too, as they do with the volumetric clouds or the light in the air.
+- Command-line switches: `--graphics-only` (`interior-beams` is High)
+- Kept in the INI by name (`interior-beams=High`).
+- More: docs/design/room-beams.md
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `physical-pbr`: Physical lighting (experimental)

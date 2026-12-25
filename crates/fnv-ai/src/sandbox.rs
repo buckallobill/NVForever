@@ -293,7 +293,7 @@ pub struct Schedule {
 }
 
 fn setting(game: &Game, name: &str, default: f32) -> f32 {
-    game.world.forms.setting_f32(name).unwrap_or(default)
+    game.world.setting_f32(name).unwrap_or(default)
 }
 
 fn sandbox_default(name: &str) -> f64 {

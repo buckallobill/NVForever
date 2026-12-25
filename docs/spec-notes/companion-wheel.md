@@ -74,6 +74,13 @@ tests. Smoke scenario `companion-wheel-boone`. Follows `docs/design/followers.md
   conversation [documented: SetPlayerTeammate]. `Runtime::talk_after`,
   `Game::open_companion_wheel`. With a menu or a conversation already open it is talked to
   instead [design].
+- A Code Mod companion (made a teammate by a Code Mod's `set-companion`) keeps the wheel:
+  activating it opens the wheel and not the Code Mods 0.2 activator prompt or programmatic
+  dialogue root registered for it. When a dialogue root is registered for the companion
+  (`Phase2cBridge::find_dialogue_root`, by reference or base) the wheel's Talk opens that
+  root, in the shape activation opens a root, instead of the authored GREETING topic
+  [design, #9728]; every other command is the authored one. An ordinary NPC with a root
+  still opens it on activation.
 - **MenuMode 1075** [hypothesis: the GECK wiki's MenuMode list as remembered, between
   the Vigor Tester's 1074 and the trait menu's 1084, both observed; no shipped script asks
   for it, the export lacks the page]. While open, the game is held as behind every menu:

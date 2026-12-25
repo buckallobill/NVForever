@@ -1237,7 +1237,7 @@ fn sway(
             }
             st.wobble = Some(w);
         }
-        let setting = |name: &str, or: f32| sim.as_deref().and_then(|s| s.forms.setting_f32(name)).unwrap_or(or);
+        let setting = |name: &str, or: f32| sim.as_deref().and_then(|s| s.world.setting_f32(name)).unwrap_or(or);
         let spread = combat.player_spread.unwrap_or(0.0);
         let attacking = combat.since_last_shot() < ATTACK_SECONDS;
         let radius = spread * SPREAD_TO_DEG / 2.0 * setting("fGunWobbleMultScope", 1.0) * if attacking { 1.0 } else { setting("fNonAttackGunWobbleMult", 0.5) };

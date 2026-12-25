@@ -17,6 +17,7 @@
 //! above says the format is "fuzzy" on priorities.
 
 use eframe::egui::{self, Align2, RichText, ScrollArea};
+use crate::theme;
 pub use crate::mod_archive::clean_name;
 use crate::mod_archive::{
     archive_kind, archive_stem, ci_child, entry_cost, has_game_files, has_top_files, hoist, is_archive, is_game_file, loose_name, place_in, reject_links, rel_path, subdirs,
@@ -1277,15 +1278,15 @@ pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
             ui.add(egui::TextEdit::singleline(&mut w.folder_name).desired_width(220.0));
         });
         ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
+            if ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked() {
                 decision = Some(Decision::Cancel);
             }
-            if w.at > 0 && ui.button("Back").clicked() {
+            if w.at > 0 && ui.add(theme::button(theme::Kind::Regular, "Back")).clicked() {
                 w.at -= 1;
                 w.error = None;
             }
             let last = ids.is_empty() || w.at + 1 >= ids.len();
-            if !last && ui.button("Next").clicked() {
+            if !last && ui.add(theme::button(theme::Kind::Regular, "Next")).clicked() {
                 w.normalize();
                 let s = ids[w.at];
                 let eval = w.eval();
@@ -1304,7 +1305,7 @@ pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
                     w.at += 1;
                 }
             }
-            if last && ui.button("Install").clicked() {
+            if last && ui.add(theme::button(theme::Kind::Regular, "Install")).clicked() {
                 if let Some(e) = w.validate_all() {
                     w.error = Some(e);
                 } else {

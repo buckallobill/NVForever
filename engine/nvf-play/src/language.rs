@@ -33,19 +33,32 @@ impl Plugin for LanguagePlugin {
 }
 
 fn names(_: &World) -> Vec<String> {
-    words::languages().into_iter().map(|(_, name)| name.to_string()).collect()
+    words::languages().into_iter().map(|(id, name)| listed(id, name).to_string()).collect()
 }
 
 fn chosen(_: &World) -> String {
     let id = words::language();
-    words::languages().into_iter().find(|(i, _)| *i == id).map_or_else(|| id.to_string(), |(_, name)| name.to_string())
+    words::languages().into_iter().find(|(i, _)| *i == id).map_or_else(|| id.to_string(), |(_, name)| listed(id, name).to_string())
+}
+
+/// A language's own name, or its English one while no font has its letters (the system's
+/// Korean and Chinese fonts are read once such a language is chosen) [design].
+fn listed(id: &'static str, name: &'static str) -> &'static str {
+    match id {
+        _ if crate::cjk_font::draws(name) => name,
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        _ => id,
+    }
 }
 
 /// By listed name (from the page) or by id (from the INI). The menus' letters follow
 /// (`crate::pause::MenuFont::drawn_sharp`: the game's font may have none for it).
 fn pick(w: &mut World, name: &str) -> bool {
-    let ok = words::set_language(name);
+    let id = words::languages().into_iter().find(|&(id, own)| listed(id, own) == name).map_or(name, |(id, _)| id);
+    let ok = words::set_language(id);
     if ok {
+        crate::cjk_font::check_words();
         info!("language: {}{}", words::language(), if crate::pause::language_fits_raster() { "" } else { " (the game's font has no letters for it: the menus are drawn sharp)" });
         crate::pause::letters_changed(w);
     }

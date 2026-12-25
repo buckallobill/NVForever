@@ -534,6 +534,10 @@ impl Game<'_> {
         // many of its stages this replay set, in the order the quests were first claimed.
         let mut ended_before: BTreeMap<FormId, bool> = BTreeMap::new();
         let mut applied: Vec<(FormId, usize)> = Vec::new();
+        // A result script can set another claimed stage before its turn in the ledger, or
+        // a stage of a quest the ledger does not name (one this character's game turned
+        // down). Compare with the state before *any* replay script ran (#8804).
+        let before: BTreeMap<FormId, _> = self.quests.iter().map(|(q, s)| (*q, s.stages_done.clone())).collect();
         for (q, c) in claim_sequence(claims, &order) {
             let ended = *ended_before.entry(q).or_insert_with(|| self.quests.get(&q).is_some_and(|s| s.completed || s.failed));
             if !applied.iter().any(|(a, _)| *a == q) {
@@ -546,11 +550,22 @@ impl Game<'_> {
             if let Some((info, end)) = c.line {
                 self.replay_line(info, end);
             }
-            if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) {
-                self.set_stage(q, c.stage);
+            // A replayed line can already have set its stage. Ignore undefined stages.
+            if !self.quests.get(&q).is_some_and(|s| s.stages_done.contains(&c.stage)) && !self.set_stage(q, c.stage) {
+                continue;
             }
             if let Some(n) = applied.iter_mut().find(|(a, _)| *a == q) {
                 n.1 += 1;
+            }
+        }
+        for (&q, s) in &self.quests {
+            let moved = s.stages_done.iter().any(|stage| !before.get(&q).is_some_and(|b| b.contains(stage)));
+            if !s.running || !moved {
+                continue;
+            }
+            let script = self.data.quests.get(&q).and_then(|d| d.script).and_then(|s| self.data.enabled_script(s));
+            if script.is_some_and(|u| u.has_block(crate::game::event::GAME_MODE)) {
+                self.coop_replay_hold.insert(q);
             }
         }
         for (q, n) in applied {

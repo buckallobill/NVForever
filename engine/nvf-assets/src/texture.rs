@@ -2478,6 +2478,14 @@ pub enum SolidTexels {
     /// Of the texels a lower cut would take (`nif_spawn::SOLID_CORE_CUT`), all but a quarter at
     /// most are solid: the rest are the edges of what is solid (a border, a filtered seam).
     Mostly,
+    /// [`SolidTexels::Mostly`], and three quarters of all its texels are solid, but fewer than
+    /// nine tenths: a surface to the eye with a see-through part of a quarter at most, such as
+    /// an atlas with a pane (the Marigold Station mutagen tank's `MS04Mutagen01.dds`: 87.9 %,
+    /// #8960). As [`SolidTexels::Whole`], its shapes without an environment map have their core
+    /// at all times ([`SolidTexels::core_at_all_times`]); unlike it, it makes no blended shape
+    /// write depth in the main pass (`nif_spawn::blend_writes_depth`: that draw would put the
+    /// pane's depth over what is behind it) [engineering choice].
+    Surface,
     /// [`SolidTexels::Mostly`], and nine tenths of all its texels are solid: a surface to the eye
     /// with little that is see-through (the Goodsprings water tank's: 96 %). Its shapes without
     /// an environment map have their core at all times, not for the light in the air alone (#4290) [engineering choice].
@@ -2490,8 +2498,17 @@ impl SolidTexels {
         match self {
             SolidTexels::None => None,
             SolidTexels::Some => Some(crate::nif_spawn::SOLID_CORE_CUT_THIN),
-            SolidTexels::Mostly | SolidTexels::Whole => Some(crate::nif_spawn::SOLID_CORE_CUT),
+            SolidTexels::Mostly | SolidTexels::Surface | SolidTexels::Whole => Some(crate::nif_spawn::SOLID_CORE_CUT),
         }
+    }
+
+    /// Whether a shape of this texture without an environment map has its solid core at all
+    /// times, indoors and at night too, not under the light in the air alone: three quarters
+    /// or more of its texels are solid ([`SolidTexels::Surface`], [`SolidTexels::Whole`]). Its
+    /// blended triangles would otherwise paint in their stored order, the far side over the
+    /// near one (#4290, #8960) [engineering choice].
+    pub fn core_at_all_times(self) -> bool {
+        matches!(self, SolidTexels::Surface | SolidTexels::Whole)
     }
 
     /// From how many texels there are, how many the lower cut would take and how many are solid.
@@ -2499,6 +2516,8 @@ impl SolidTexels {
         match solid {
             0 => SolidTexels::None,
             n if n * 10 >= all * 9 => SolidTexels::Whole,
+            // Three quarters of all are three quarters of those taken too (taken <= all).
+            n if n * 4 >= all * 3 => SolidTexels::Surface,
             n if n * 4 >= taken * 3 => SolidTexels::Mostly,
             _ => SolidTexels::Some,
         }
@@ -3062,14 +3081,19 @@ mod tests {
         // Nine tenths of all the texels: 9 blocks of 10, not 8, clear ones counted.
         let of_ten = |solid: usize| [vec![dxt5_block(255); solid], vec![dxt5_block(0); 10 - solid]].concat().concat();
         assert_eq!(solidity(&of_ten(9), 40), Some(SolidTexels::Whole));
-        assert_eq!(solidity(&of_ten(8), 40), Some(SolidTexels::Mostly));
+        // Three quarters of all (#8960): 8 of 10 and not quite 3 of 4 (7 of 10) apart.
+        assert_eq!(solidity(&of_ten(8), 40), Some(SolidTexels::Surface));
+        assert_eq!(solidity(&of_ten(7), 40), Some(SolidTexels::Mostly));
         assert_eq!(SolidTexels::Whole.cut(), SolidTexels::Mostly.cut());
+        assert_eq!(SolidTexels::Surface.cut(), SolidTexels::Mostly.cut());
         assert_eq!(solidity(&dxt5_block(249), 4), Some(SolidTexels::None));
         // Clear texels do not count against it; a pane's do, though one texel is solid.
         assert_eq!(solidity(&[dxt5_block(0), dxt5_block(255)].concat(), 8), Some(SolidTexels::Mostly));
         assert_eq!(solidity(&[dxt5_block(230), dxt5_block(230), dxt5_block(255)].concat(), 12), Some(SolidTexels::Some));
-        // A border of 230 on three blocks of 255 is the edge of what is solid.
-        assert_eq!(solidity(&[dxt5_block(255), dxt5_block(255), dxt5_block(255), dxt5_block(230)].concat(), 16), Some(SolidTexels::Mostly));
+        // A border of 230 on three blocks of 255 is the edge of what is solid (three quarters of
+        // all are solid); beside a clear block too, the same edge of less (three fifths solid).
+        assert_eq!(solidity(&[dxt5_block(255), dxt5_block(255), dxt5_block(255), dxt5_block(230)].concat(), 16), Some(SolidTexels::Surface));
+        assert_eq!(solidity(&[dxt5_block(255), dxt5_block(255), dxt5_block(255), dxt5_block(0), dxt5_block(230)].concat(), 20), Some(SolidTexels::Mostly));
         assert_eq!(super::alpha_solidity(&dds(b"DXT1", 4, 4, &dxt1)), Some(SolidTexels::Mostly));
         assert_eq!((SolidTexels::None.cut(), SolidTexels::Some.cut(), SolidTexels::Mostly.cut()), (None, Some(0.98), Some(0.88)));
         // #9783: a lamp post with a glass globe in one texture, 87 % solid and 13 % at 217: the
@@ -3088,13 +3112,35 @@ mod tests {
             block
         });
         assert_eq!(super::alpha_solidity(&dds(b"DXT5", 1, 4, &pane)), Some(SolidTexels::None));
-        assert_eq!(super::alpha_solidity(&dds(b"DXT5", 4, 4, &pane)), Some(SolidTexels::Mostly));
+        assert_eq!(super::alpha_solidity(&dds(b"DXT5", 4, 4, &pane)), Some(SolidTexels::Surface), "12 of 16 solid");
         assert_eq!(super::alpha_solidity(b"not a dds"), None);
         // DXT3: explicit 4-bit alphas, 0x0F → 255 then 0.
         let mut dxt3 = [0u8; 16];
         dxt3[..8].copy_from_slice(&[0x0F; 8]);
         let s = alpha_shares(&dds(b"DXT3", 4, 4, &dxt3)).unwrap();
         assert_eq!(s, AlphaShares { clear: 0.5, opaque: 0.5, partial: 0.0 });
+    }
+
+    /// #8960: the Marigold Station mutagen tank's `MS04Mutagen01.dds` (DXT5, 512 x 512), its
+    /// counts as the issue gives them [observed: 262,144 texels, 232,567 at 225 (the 0.88 cut)
+    /// or above, 230,500 (87.9 %) at 250 or above]. Below the nine tenths of `Whole`, at or above
+    /// the three quarters of `Surface`: its core at all times, at the 0.88 cut. The water tank's
+    /// 96 % stays `Whole`; a texture of 74 % solid and nothing else above the cut is `Mostly`,
+    /// its core under the light in the air alone.
+    #[test]
+    fn the_mutagen_tanks_atlas_has_its_core_at_all_times() {
+        use super::SolidTexels;
+        let tank = SolidTexels::of(512 * 512, 232_567, 230_500);
+        assert_eq!(tank, SolidTexels::Surface);
+        assert!(tank.core_at_all_times());
+        assert_eq!(tank.cut(), Some(crate::nif_spawn::SOLID_CORE_CUT));
+        assert!(SolidTexels::of(100, 96, 96).core_at_all_times());
+        assert_eq!(SolidTexels::of(100, 96, 96), SolidTexels::Whole);
+        assert_eq!(SolidTexels::of(100, 74, 74), SolidTexels::Mostly);
+        assert_eq!(SolidTexels::of(100, 75, 75), SolidTexels::Surface);
+        for t in [SolidTexels::None, SolidTexels::Some, SolidTexels::Mostly] {
+            assert!(!t.core_at_all_times(), "{t:?}");
+        }
     }
 
     #[test]

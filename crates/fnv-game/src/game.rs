@@ -1505,6 +1505,10 @@ pub struct PlayerState {
     /// a script clears them [design].
     #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
     pub enemy_of_script: BTreeSet<FormId>,
+    /// The karma was held to its limits when this was saved. Absent in saves from before
+    /// #9148, whose karma may lie beyond them (`Game::limit_saved_karma`).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub karma_limited: bool,
     /// Factions the player has been expelled from (SetPCExpelled / GetPCExpelled)
     /// [documented: GECK wiki SetPCExpelled, GetPCExpelled].
     #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
@@ -1543,6 +1547,9 @@ pub struct PlayerState {
     /// sits out (`crate::coop_questlines::QuestSync`; docs/design/coop-quest-sync.md).
     #[serde(skip_serializing_if = "crate::coop_questlines::QuestSync::is_empty", default)]
     pub quest_sync: crate::coop_questlines::QuestSync,
+    /// What this character was paid of its hosts' awards (`crate::coop_rewards::CoopAwards`).
+    #[serde(skip_serializing_if = "crate::coop_rewards::CoopAwards::is_empty", default)]
+    pub coop_awards: crate::coop_rewards::CoopAwards,
     /// SetPCCanUsePowerArmor.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub power_armor: bool,
@@ -2804,6 +2811,8 @@ pub struct Game<'a> {
     pub coop_trigger_spent: BTreeSet<(FormId, FormId)>,
     /// The perk trigger run now and the player it runs for (`Game::ref_blocks`).
     pub(crate) coop_trigger_run: Option<(FormId, FormId)>,
+    /// While a guest runs a periodic quest script and its synchronous stage results.
+    pub guest_quest_pass: bool,
     /// This game is a co-op guest's (`crate::coop`): the host runs the world and its
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
@@ -2920,6 +2929,11 @@ pub struct Game<'a> {
     /// Claimed stages are being replayed (`Game::replay_claims`): rewards to the player
     /// are muted.
     pub coop_replaying: bool,
+    /// [design] Replayed quests awaiting their first GameMode run (#8804).
+    /// All coop_replaying gates apply throughout that call, including nested scripts:
+    /// player AddItem, ShowMessage and StartConversation are suppressed, SayTo diverted.
+    /// Saved with the world in case the player saves before a quest's delay expires.
+    pub coop_replay_hold: BTreeSet<FormId>,
     /// How many SayTo lines deep the replay is (`Game::coop_replay_say_to`). Not saved.
     pub coop_replay_depth: u8,
     /// Which characters were there for each stage the host set (`crate::coop_joint`).
@@ -3243,8 +3257,13 @@ pub struct Game<'a> {
     conversation_result_line: Option<[FormId; 3]>,
     /// SayTo calls that found no line the speaker could say, (speaker, topic): their
     /// SayToDone blocks run in the next frame ([`Game::say`]); saved, as a save lands
-    /// between frames (`GameSnapshot::say_to_unsaid`).
+    /// between frames (`GameSnapshot::say_to_unsaid`). One that repeats waits here for its
+    /// turn (`Game::run_unsaid_ends`).
     pub say_to_unsaid: Vec<(FormId, FormId)>,
+    /// The (speaker, topic) pairs whose unsaid end ran in the last [`SAY_TO_REPEAT_SECONDS`]
+    /// or waits to run again, with the seconds left until it may (`Game::run_unsaid_ends`,
+    /// #9352). Not saved: after a load the first end of each runs in the next frame.
+    say_to_paced: BTreeMap<(FormId, FormId), f64>,
     /// Actors a script's StartConversation with allowMovement 1 lets go on moving while
     /// they talk to each other ([`Game::conversation_moves`]); not saved.
     pub moving_talkers: BTreeSet<FormId>,
@@ -3605,6 +3624,8 @@ pub struct GameSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_sequence_floor: Option<u32>,
     pub quests: BTreeMap<FormId, QuestState>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub coop_replay_hold: BTreeSet<FormId>,
     pub instances: Vec<(InstKey, Instance)>,
     pub extra: BTreeMap<FormId, RefExtra>,
     pub player: PlayerState,
@@ -4768,6 +4789,7 @@ impl<'a> Game<'a> {
             coop_player_vars: BTreeMap::new(),
             coop_trigger_spent: BTreeSet::new(),
             coop_trigger_run: None,
+            guest_quest_pass: false,
             coop_guest: false,
             coop_no_friendly_fire: false,
             coop_hit_companions: Default::default(),
@@ -4806,6 +4828,7 @@ impl<'a> Game<'a> {
             coop_line: None,
             coop_source: None,
             coop_replaying: false,
+            coop_replay_hold: BTreeSet::new(),
             coop_replay_depth: 0,
             coop_presence: Default::default(),
             coop_places: Default::default(),
@@ -4895,6 +4918,7 @@ impl<'a> Game<'a> {
             speech: Vec::new(),
             conversation_result_line: None,
             say_to_unsaid: Vec::new(),
+            say_to_paced: BTreeMap::new(),
             moving_talkers: BTreeSet::new(),
             ai_talkers: BTreeSet::new(),
             package_talks: BTreeMap::new(),
@@ -5137,6 +5161,8 @@ impl<'a> Game<'a> {
         self.clear_console_locals();
         // IsNewGame (`crate::nvse_unlisted2`): until a save is loaded.
         self.other.unlisted2.new_game = true;
+        // Its karma starts within the limits (`crate::crime`, #9148).
+        self.player.karma_limited = true;
         // Placed corpses (Base Health 0) lie dead from the start.
         self.lay_out_corpses();
         let start: Vec<FormId> = self.data.quests.values().filter(|q| q.start_enabled()).map(|q| q.form).collect();
@@ -5219,6 +5245,7 @@ impl<'a> Game<'a> {
         let s = self.quest(q);
         if s.running {
             s.running = false;
+            self.coop_replay_hold.remove(&q);
             self.emit(EventKind::QuestStopped { quest: q });
             (crate::ext_calls::EXTENDER.quest_event)(self, q, false);
         }
@@ -5270,13 +5297,20 @@ impl<'a> Game<'a> {
             self.start_quest(q);
         }
         let qst = self.quest(q);
-        qst.stages_done.insert(stage);
+        let repeated = !qst.stages_done.insert(stage);
+        let running = qst.running;
         if let Some(cur) = qst.current_stage {
             if stage >= qst.stages_done.iter().next_back().copied().unwrap_or(stage) {
                 qst.current_stage = None;
             } else if stage > cur {
                 qst.current_stage = Some(stage);
             }
+        }
+        // Replaying a repeatable stage can restart a helper without changing stages_done.
+        if repeated && running && self.coop_replaying
+            && def.script.and_then(|s| data.enabled_script(s)).is_some_and(|u| u.has_block(event::GAME_MODE))
+        {
+            self.coop_replay_hold.insert(q);
         }
         // Joint progression: the guests here claim it (`crate::coop_joint`).
         self.coop_joint_stage(q, stage);
@@ -7494,7 +7528,19 @@ impl<'a> Game<'a> {
         // A quest's script, or an object's that names a quest, hands out to co-op guests
         // (`crate::coop_rewards::RewardLedger::open_script`).
         let opened = self.coop_rewards.on && self.open_coop_script(key, script);
+        // Normal ticks and waited hours both dispatch here. A blocked or waiting
+        // script has not yet seen the stage, even when its delay has elapsed.
+        let held = match key {
+            InstKey::Quest { quest } if event == event::GAME_MODE && self.coop_replay_hold.contains(&quest) => Some(quest),
+            _ => None,
+        };
+        let outer = self.coop_replaying;
+        self.coop_replaying |= held.is_some();
         let ran = self.run_blocks(key, script, event, subject, ctx, false);
+        self.coop_replaying = outer;
+        if let Some(q) = held.filter(|_| ran) {
+            self.coop_replay_hold.remove(&q);
+        }
         if opened {
             self.coop_rewards.close_script();
         }
@@ -7530,11 +7576,13 @@ impl<'a> Game<'a> {
         if self.script_blocked(key, script, event) {
             return false;
         }
+        let outer_quest_pass = self.guest_quest_pass;
+        let quest = matches!(key, InstKey::Quest { .. });
+        self.guest_quest_pass |= self.coop_guest && quest && matches!(event, event::GAME_MODE | event::MENU_MODE);
         let mut ran = false;
         let message_mode = event == event::MENU_MODE
             && matches!(subject, Some(Value::Num(code)) if code == f64::from(menus::MESSAGE));
-        let defer_self_cast = matches!(key, InstKey::Quest { .. })
-            && (event == event::GAME_MODE || message_mode);
+        let defer_self_cast = quest && (event == event::GAME_MODE || message_mode);
         let queued_casts = self.quest_self_casts.len();
         let coded = |b: &&Block| !coded_only || b.params.as_ref().is_some_and(|p| !p.is_empty());
         for (i, b) in unit.program.blocks.iter().enumerate().filter(|(_, b)| b.event == event && coded(b)) {
@@ -7587,6 +7635,7 @@ impl<'a> Game<'a> {
                 self.cast_on_self(FormId::PLAYER_REF, spell);
             }
         }
+        self.guest_quest_pass = outer_quest_pass;
         ran
     }
 
@@ -8614,6 +8663,7 @@ impl<'a> Game<'a> {
     /// hypothesis: a second menu replaces the first].
     pub fn open_menu(&mut self, code: u16) {
         if self.menu != Some(code) {
+            crate::ui_loading::raise_menu_screen(self, code);
             // ShowBarterMenu can reach this before the engine consumes its request.
             // Prepare at dispatch so both callers see evaluated tiles in their handlers.
             if matches!(code, menus::CONTAINER | menus::BARTER) {
@@ -8626,6 +8676,9 @@ impl<'a> Game<'a> {
                 }
             }
             self.menu = Some(code);
+            // In the stead of one of those menus opened in this same frame, one the engine
+            // draws by hand: the HUD's units again.
+            crate::ui_loading::lower_menu_screen(self);
             self.hud_cursor_menu_opened();
             self.emit(EventKind::MenuOpened { menu: code });
             self.jip_menu_event("menuopen", code);
@@ -8710,6 +8763,7 @@ impl<'a> Game<'a> {
         }
         if removed_front && self.menu == Some(menus::MESSAGE) {
             self.close_menu_impl(false);
+            crate::ui_loading::lower_menu_screen(self);
         }
     }
 
@@ -8966,6 +9020,7 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::MenuClosed { menu: m });
             }
             self.jip_menu_event("menuclose", m);
+            crate::ui_loading::lower_menu_screen(self);
             true
         } else {
             false
@@ -9024,7 +9079,9 @@ impl<'a> Game<'a> {
     }
 
     pub fn close_menu(&mut self) -> Option<u16> {
-        self.close_menu_impl(true)
+        let closed = self.close_menu_impl(true);
+        crate::ui_loading::lower_menu_screen(self);
+        closed
     }
 
     fn close_menu_impl(&mut self, answer_box: bool) -> Option<u16> {
@@ -9187,9 +9244,10 @@ impl<'a> Game<'a> {
     /// (the narrator's SayToDone chain, VEnding) call topics that have no line for some
     /// endings, e.g. VEndingBrotherhood for the NCR ending with the Brotherhood never
     /// met, and the chain must go on to VEndingConclusion; observer-checks.md;
-    /// docs/handoff/mq-walkthrough-2026-10-27.md].
+    /// docs/handoff/mq-walkthrough-2026-10-27.md]. Repeats for the same speaker and topic
+    /// are paced (`Game::run_unsaid_ends`).
     pub fn say(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, say_to: bool) -> Option<FormId> {
-        self.say_with(speaker, target, topic, say_to, false)
+        self.say_with(speaker, self.talker(speaker), target, topic, say_to, false)
     }
 
     /// [`Game::say`] for the script functions Say and SayTo: when no line of the topic
@@ -9233,8 +9291,8 @@ impl<'a> Game<'a> {
         // (`Game::record_death`): its Say there of any topic but Death was cut before it
         // was heard (by its death bark or the next frame), and is refused now; of the
         // Death topic it is said as before.
-        let (actor, _) = self.talker(speaker);
-        if !self.may_speak(actor, speaker, topic, self.data.by_edid("Death")) {
+        let talker = self.talker(speaker);
+        if !self.may_speak(talker.0, speaker, topic, self.data.by_edid("Death")) {
             if say_to {
                 self.say_to_unsaid.push((speaker, topic));
             }
@@ -9244,10 +9302,12 @@ impl<'a> Game<'a> {
         if let Some(s) = self.speech.iter().find(|s| s.place() == speaker && s.topic == topic && s.said_by_script()) {
             return Some(s.info);
         }
-        self.say_with(speaker, target, topic, say_to, true)
+        self.say_with(speaker, talker, target, topic, say_to, true)
     }
 
-    /// The line of [`Game::say`] and [`Game::say_by_script`].
+    /// The line of [`Game::say`] and [`Game::say_by_script`]; `talker` is [`Game::talker`]
+    /// of `speaker`, looked up once a call (for a talking activator no script has given an
+    /// actor it looks through all scripts).
     ///
     /// **A talking activator** with a talking actor ([`Game::talker`]: the one
     /// SetTalkingActivatorActor gave it, else the one its scripts name) says that actor's
@@ -9262,9 +9322,9 @@ impl<'a> Game<'a> {
     /// dialogue of a given actor"]. When the actor has no line of the topic the activator's
     /// own lines are tried as before [design, #2768: every line said before is said
     /// still]. Without a talking actor nothing changes.
-    fn say_with(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, say_to: bool, in_stead: bool) -> Option<FormId> {
+    fn say_with(&mut self, speaker: FormId, talker: (FormId, Option<FormId>), target: Option<FormId>, topic: FormId, say_to: bool, in_stead: bool) -> Option<FormId> {
         let listener = target.or(Some(FormId::PLAYER_REF));
-        let through = match self.talker(speaker) {
+        let through = match talker {
             (actor, Some(t)) if actor != speaker => {
                 let outer = self.talking_through.replace((actor, t));
                 let info = self.choose_said_line(actor, listener, topic, in_stead);
@@ -9373,6 +9433,12 @@ impl<'a> Game<'a> {
         // said through it by its talking actor cut each other, whichever starts second
         // [design, #2768: else both would end, each with its SayToDone].
         let place = through.unwrap_or(speaker);
+        // An unsaid end of the topic still waiting there would run in the middle of this
+        // line: the line's own end runs the SayToDone blocks instead [design, #9352].
+        if matches!(kind, LineKind::Say | LineKind::SayTo) {
+            self.say_to_unsaid.retain(|e| *e != (place, topic));
+            self.say_to_paced.remove(&(place, topic));
+        }
         let others: Vec<FormId> = self.speech.iter().filter(|s| s.speaker != speaker && s.place() == place).map(|s| s.speaker).collect();
         for o in others {
             self.cut_line_where(|s| s.speaker == o && s.place() == place);
@@ -9607,11 +9673,66 @@ impl<'a> Game<'a> {
     /// runs on its speaker, then the speaker's SayToDone blocks (after Say too, D1). A speaker
     /// that was disabled, deleted or died stops its line [hypothesis].
     fn update_speech(&mut self, dt: f64) {
-        for (speaker, topic) in std::mem::take(&mut self.say_to_unsaid) {
-            self.ref_event(speaker, event::SAY_TO_DONE, Some(Value::Ref(topic.0)), None);
-        }
+        self.run_unsaid_ends(dt);
         self.update_speech_of(dt, None);
         self.combat_lines_tick();
+    }
+
+    /// The SayToDone blocks of the SayTo calls that said nothing ([`Game::say_to_unsaid`]).
+    /// The first end for a speaker and topic runs in the frame after the call. Asked for
+    /// again within [`SAY_TO_REPEAT_SECONDS`] of its last run, it is a repeat: it waits in
+    /// the list until those seconds are over, and one repeat runs a frame, the one waiting
+    /// longest [design, #9352]. So a loudspeaker whose lines' conditions come true later
+    /// still speaks. What this changes for scripts [design]:
+    /// - Several asks for one pair, in one frame or while it waits, have one end, as several
+    ///   SayTos of a topic being said are one line ([`Game::say_by_script`]): a script that
+    ///   asks every frame would pile them up otherwise.
+    /// - A chain through topics not asked for in the last second goes on frame by frame. One
+    ///   that comes back to a speaker and topic (A, B, A) waits there like any repeat.
+    /// - A line of the pair said by Say or SayTo meanwhile takes its place: the block runs
+    ///   when that line ends ([`Game::say_line_through`]), and not at all if it is cut.
+    ///
+    /// A block may ask for its own topic again: three of the Sierra Madre casino's
+    /// loudspeaker do so without a condition (DeadMoney.esm SCPT 0x01013D98), for topics
+    /// whose lines are all Say Once [observed: `fnvtool script decompile`, `dialogue
+    /// lines`]. Once the last line had been said, the block ran and asked again every
+    /// frame, wherever the player was and from every later save: script time
+    /// went from 0.8 to 34 ms a frame [observed: player report, #9352], most of it in
+    /// looking through all scripts for the activator's talking actor at each call
+    /// ([`Game::scripted_talking_actor`]) [hypothesis, from the code].
+    ///
+    /// The seconds are those the lines count ([`Speech::remaining`]): none pass while a
+    /// menu holds time ([`Game::time_held`]), and the hours of a wait or fast travel are not
+    /// among them.
+    fn run_unsaid_ends(&mut self, dt: f64) {
+        let mut waiting = Vec::new();
+        for end in std::mem::take(&mut self.say_to_unsaid) {
+            if !waiting.contains(&end) {
+                waiting.push(end);
+            }
+        }
+        // A pair that still waits stays known as a repeat when its seconds are over.
+        self.say_to_paced.retain(|end, left| {
+            *left -= dt;
+            *left > 1e-9 || waiting.contains(end)
+        });
+        self.say_to_unsaid = waiting.clone();
+        let mut repeated = false;
+        for end in waiting {
+            let repeat = self.say_to_paced.get(&end).copied();
+            if repeat.is_some_and(|left| repeated || left > 1e-9) {
+                continue;
+            }
+            // A line an earlier block of this frame started took it out.
+            if !self.say_to_unsaid.contains(&end) {
+                continue;
+            }
+            repeated |= repeat.is_some();
+            self.say_to_unsaid.retain(|e| *e != end);
+            self.say_to_paced.insert(end, SAY_TO_REPEAT_SECONDS);
+            let (speaker, topic) = end;
+            self.ref_event(speaker, event::SAY_TO_DONE, Some(Value::Ref(topic.0)), None);
+        }
     }
 
     /// [`Game::update_speech`] for the lines of one speaker only (`Some`), or of all.
@@ -10276,6 +10397,14 @@ impl<'a> Game<'a> {
     /// `actor` activates `target`. A destroyed door or activator
     /// ([`Game::activation_refused`]) does nothing: no default action, no OnActivate.
     pub fn activate(&mut self, actor: FormId, target: FormId, mode: ActMode) -> Result<serde_json::Value, String> {
+        // Activation callbacks and the reference block run as part of the activation.
+        let outer = std::mem::take(&mut self.guest_quest_pass);
+        let result = self.run_activation(actor, target, mode);
+        self.guest_quest_pass = outer;
+        result
+    }
+
+    fn run_activation(&mut self, actor: FormId, target: FormId, mode: ActMode) -> Result<serde_json::Value, String> {
         // A door's block letting the NPC that walks through it go on (`crate::npc_doors`):
         // the extender heard that attempt before the block ran, so this `Activate` is the
         // same activation and is not heard twice [design, #2123].
@@ -11992,6 +12121,7 @@ impl<'a> Game<'a> {
             persistent_overrides: BTreeMap::new(),
             sim,
             quests: self.quests.clone(),
+            coop_replay_hold: self.coop_replay_hold.clone(),
             instances: self.instances.iter()
                 .filter(|(key, _)| match **key {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
@@ -12122,6 +12252,7 @@ impl<'a> Game<'a> {
         // An older save's `persistent_overrides` is not applied: a load reads the authored
         // persistence again, as the original's does [observed: o46e2_setpersistent_reload_7902].
         g.quests = s.quests.clone();
+        g.coop_replay_hold = s.coop_replay_hold.clone();
         g.instances = s.instances.iter().cloned().collect();
         // A start-game-enabled quest the save has no entry for came with a plugin added
         // since the game was saved (every game starts them all, `Game::new_game`, and an
@@ -12393,6 +12524,12 @@ pub const REMOTE_SAID_AGAIN: f64 = 0.3;
 /// is sent at once, with its whole time].
 pub const REMOTE_OVER: f64 = 0.03;
 pub const LINE_SECONDS_PER_CHAR: f64 = 1.0 / 16.0;
+
+/// Seconds between two SayToDone runs for a speaker and topic whose SayTo keeps finding no
+/// line (`Game::run_unsaid_ends`) [design, #9352: each run on a talking activator still looks
+/// through all scripts, now once a second for a topic and not every frame; short enough
+/// that a line whose conditions come true is still said about when they do].
+pub const SAY_TO_REPEAT_SECONDS: f64 = 1.0;
 
 /// The fitted length of one response of `chars` characters ([`LINE_BASE_SECONDS`],
 /// [`LINE_SECONDS_PER_CHAR`]). The runtime times responses through
@@ -13557,10 +13694,8 @@ impl Host for Exec<'_, '_> {
         // Engine-default UI string GMSTs (e.g. `sInventoryWeight`, `sInventoryCaps`) may not
         // appear as GMST records in ESMs; fall back to `fnv_ui::strings::BUILT_IN` so
         // `GetStringSetting` agrees with the menu writers (`ui_loading::game_string`) [design, #6704].
-        fnv_ui::strings::BUILT_IN
-            .iter()
-            .find(|(k, _, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v, _)| XVal::Str((*v).to_string()))
+        // In the language chosen, as those writers show them (#6511).
+        fnv_ui::strings::shown(name).map(|v| XVal::Str(v.to_string()))
     }
 
     fn objective_text(&mut self, quest: u32, index: i32) -> Option<String> {

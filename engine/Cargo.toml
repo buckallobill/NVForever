@@ -3,7 +3,7 @@
 [workspace]
 resolver = "2"
 members = ["nvf-assets", "nvf-play", "nvf-rtgi", "nvf-rtgi-live", "nvf-viewer", "nvforever", "nvf-coop", "nvf-shader-tests", "nvf-android"]
-exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv"]
+exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv", "vendor/opus-rs"]
 
 [workspace.package]
 version = "0.10.1"
@@ -41,6 +41,7 @@ nvf-dlss-files = { path = "../crates/nvf-dlss-files" }
 nvf-settings-layout = { path = "../crates/nvf-settings-layout" }
 nvf-build = { path = "../crates/nvf-build" }
 fnv-save = { path = "../crates/fnv-save" }
+fnv-save-convert = { path = "../crates/fnv-save-convert" }
 infinitier_bik_decoder = "=0.0.14"
 fnv-voice = { path = "../crates/fnv-voice" }
 nvf-assets = { path = "nvf-assets" }

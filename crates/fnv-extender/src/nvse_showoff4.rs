@@ -592,6 +592,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // EnableAlt, alias SnigOn; `World::keep_own_enable`].
         "disablealt" | "snigoff" | "enablealt" | "snigon" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
+            if fnv_game::functions::refs::host_controls_enable(g, r) {
+                return Some(Ok(zero));
+            }
             let on = name == "enablealt" || name == "snigon";
             let fade = num(args, 0, if on { 1.0 } else { 0.0 }) != 0.0;
             let res = g.enable_change(r, |g| {

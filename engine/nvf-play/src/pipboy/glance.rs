@@ -457,7 +457,7 @@ pub(super) fn update(
                 fresh.0 = true;
                 live.0 = true;
                 pip.live = true;
-                info!("pipboy glance: up, {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+                info!("pipboy glance: up, {}", pip.page.log_name(pip.tab()));
             }
             Err(e) => warn!("pipboy glance: the inventory cannot be read: {e}"),
         }
@@ -614,10 +614,10 @@ pub(super) fn spawn_page_buttons(s: &mut ChildSpawnerCommands, screen_h: f32) {
             BackgroundColor(Color::BLACK.with_alpha(0.6)),
             BorderColor::all(button_look(false, false).0),
             Pickable::IGNORE,
-            Name::new(format!("Pip-Boy glance page button {}", p.title())),
+            Name::new(format!("Pip-Boy glance page button {}", p.log_title())),
         ))
         .with_children(|b| {
-            b.spawn((Text::new(p.title()), TextFont { font_size: bevy::text::FontSize::Vh(screen_h * BUTTON_TEXT), ..default() }, TextColor(button_look(false, false).2), Pickable::IGNORE));
+            b.spawn((Text::new(p.title_latin()), TextFont { font_size: bevy::text::FontSize::Vh(screen_h * BUTTON_TEXT), ..default() }, TextColor(button_look(false, false).2), Pickable::IGNORE));
         });
     }
 }
@@ -680,7 +680,7 @@ pub(super) fn page_buttons(
         return;
     }
     if let Some(p) = under.filter(|_| mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Left))) {
-        info!("pipboy glance: page button {}", p.title());
+        info!("pipboy glance: page button {}", p.log_title());
         out.write(PipBoyInput::Page(p));
     }
 }

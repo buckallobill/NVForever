@@ -1015,7 +1015,9 @@ not written into `screen()`, because other menus share the tree [design].
   not isolated.
 - 960 / window height (`resolution_converter`) is what the shared tree holds, and the original
   reads the same with the Pip-Boy open, above. So lines differ from the hand-built `THICK` of 2
-  behind the switch.
+  behind the switch. The converter is that while the Pip-Boy is the open menu, and
+  under the live one while its "How many?" prompt is up; otherwise under the live one, and while
+  it goes down, it is the HUD's, divided by the HUD scale (menu-xml.md §4.2, #9909).
 
 **Hand-built value, tile target, what must stay** [design: values come from `Snapshot` and
 `StatsView`; a writer works no figure out again]:

@@ -231,7 +231,7 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
     if !stance.is_some_and(|t| DRAWN_WALK_ANIM_TYPES.contains(&t)) || crate::alert::creature(game, actor) || !light() {
         return 1.0;
     }
-    1.0 / game.world.forms.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
+    1.0 / game.world.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
 }
 
 /// The WEAP DNAM animation type of the weapon `actor` holds by the rules (none: its
@@ -1244,7 +1244,7 @@ fn gait_of(speed: f32, old: &ActorSpeeds) -> Option<(usize, f32)> {
 /// FalloutNV.esm [observed]) while it sneaks (`Game::sneaks`), 1 otherwise ([`Ai::pace`]).
 fn sneak_share(game: &Game, actor: FormId) -> f32 {
     if game.sneaks(actor) {
-        game.world.forms.setting_f32("fMoveSneakMult").unwrap_or(SNEAK_MULT)
+        game.world.setting_f32("fMoveSneakMult").unwrap_or(SNEAK_MULT)
     } else {
         1.0
     }
@@ -2818,11 +2818,14 @@ impl Ai {
                 // too. The conversation a Say To line to an actor leads on to
                 // (`Game::say_package_line`) is the package's as well: it lasts until
                 // that is over (`Game::package_talks_on`) [hypothesis, #9508].
+                // A speech to itself (the target is the actor) holds nobody
+                // (`Game::in_actor_conversation`), but the package lasts as long [design] (#8646).
                 let speaking = if talk.say_to {
                     says_package_line(game, actor, talk.topic) || game.package_talks_on(actor)
                 } else {
                     let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
-                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor
+                    let to_itself = talk.target == actor && game.speech.iter().any(|s| s.conversation.is_some() && s.speaker == actor);
+                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor || to_itself
                 };
                 if speaking {
                     // It turns to the one it talks to [documented: unless No
@@ -3768,7 +3771,7 @@ impl Ai {
         if !crate::social::allows(def, fallout::AVOID_RADIATION) {
             return false;
         }
-        let level = game.world.forms.setting_f32("fRadiationResistanceAvoidLevel").unwrap_or(RAD_AVOID_LEVEL) as f64;
+        let level = game.world.setting_f32("fRadiationResistanceAvoidLevel").unwrap_or(RAD_AVOID_LEVEL) as f64;
         fnv_game::functions::actor_value_capped(game, actor, fnv_game::actor_values::RAD_RESISTANCE) < level
     }
 
@@ -3792,7 +3795,7 @@ impl Ai {
             // [hypothesis, #2532] An authored drop no higher than the damage threshold
             // is safe without Allow Falls; use the planned takeoff and landing. The
             // threshold/fallback follows nvf-play falls.rs (physics.md §6.10).
-            params.safe_drop_max = Some(game.world.forms.setting_f32("fJumpFallHeightMin").unwrap_or(SAFE_DROP_HEIGHT).max(0.0));
+            params.safe_drop_max = Some(game.world.setting_f32("fJumpFallHeightMin").unwrap_or(SAFE_DROP_HEIGHT).max(0.0));
         }
         // Avoid Radiation: the radiation markers near it cost a way through them more
         // (`avoids_radiation`).
@@ -3869,7 +3872,7 @@ impl Ai {
     /// way, the way the default clearance and no slope limit find is taken
     /// ([`PathParams::fallback`]), as before these were read.
     fn fit_to_body(&self, game: &Game, actor: FormId, body: &NavBody, params: &mut PathParams) {
-        let large_at = game.world.forms.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
+        let large_at = game.world.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
         if body.radius >= large_at {
             params.large = true;
         }

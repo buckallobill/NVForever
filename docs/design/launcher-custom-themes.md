@@ -2,7 +2,7 @@
 
 Status: phase 1 (custom colours, the editor, the way back, the update popup) is built in #6950, on top
 of the built-in themes (#6752); phase 2 (the background picture) is built in #7078; phase 3 (button
-pictures, the window icon) is planned. The maintainer answered #6949's questions on 2026-12-09. Everything here is [design]: no value or
+pictures, the window icon) is built in #7134. The maintainer answered #6949's questions on 2026-12-09. Everything here is [design]: no value or
 behaviour is read from the games. The built-in themes are `docs/design/launcher-themes.md`. Code:
 `src/theme.rs` (the palette at run time), `src/readable.rs` (the readability table, Simple mode),
 `src/custom_theme.rs` (files, names, theme.json), `src/app/themes.rs` (the dropdown, editor, popup).
@@ -142,7 +142,7 @@ Save & Apply confirm and the update popup:
 | `accent_text` on `bg`, `panel`, `card`, `button`, `selected` | 4.5:1 |
 | `gold_text` on `bg`, `panel`, `card` | 4.5:1 |
 | `on_gold` on `gold`, `gold_hover`; `on_bad` on `bad` | 4.5:1 |
-| the big buttons' second line on their fill: drawn at 80% (`gamma_multiply(0.8)`) where that keeps 4.5:1, else at full strength (`readable::sub_line`; the built-ins keep 80%) | 4.5:1 |
+| the big buttons' second line on their fill: drawn at 80% (`gamma_multiply(0.8)`) where that keeps 4.5:1, else at full strength (`readable::sub_line`; the built-ins keep 80%); always at full strength over a button picture, because the plate is made for that | 4.5:1 |
 | `bad`, `good`, `loser`, `separator` on `bg`, `panel`, `card` | 4.5:1 |
 | text on the button-picture plate (phase 3) | 4.5:1 |
 | `gold_dim` on `bg`, `panel`, `card`; egui's check and radio marks on button states | 3:1 (warning only) |
@@ -281,15 +281,50 @@ number, recorded in `NVForever.ini` (`[Launcher] ThemeUpdateSeen=<folder>@<forma
     peaks of 225 MiB (PNG, baseline JPEG), 286 MiB (lossy WebP) and 427 MiB (lossless WebP), each
     under its estimate (0.47-0.89x); a 16-bit PNG, a progressive and a CMYK JPEG of that size are
     refused. Before the shrink buffers were counted the estimate fell short by up to 1.22x.
-- **Buttons:** four kinds, through wrappers: `primary_button` (main buttons), `nav_button` (tabs and
-  top-bar page buttons), `normal_button` (plain `ui.button`, `small_button`, `egui::Button`). Buttons with
-  their own fill (red, gold) keep it; combo boxes, radio buttons, selectable labels and menus keep palette
-  fills. Hover adds a light tint, press a darker one. Text sits on a plate of opposite brightness, coloured
-  and at least as opaque as the same bound as panels requires; order: picture, tint, plate, label.
-- **Window icon:** `main.rs` reads the INI and the theme's icon before the window is built (the one picture
-  read at start, decoded inline with the same caps). The editor shows it as a thumbnail; it is set on the
-  window on Save & Apply only, and a refusal is logged and shown. A theme without an icon puts NVForever's
-  icon back. The NVForever logo in the top bar is not swappable.
+- **Buttons** (built, #7134): every button is made through `theme::button` / `theme::selectable`
+  (#7210, `clippy.toml` refuses `egui::Button`), with a `theme::Kind`: `Play` (the big Play button),
+  `Regular` (Open folder, Cancel, Apply, the smaller big buttons) and `Tab` (the sidebar and the
+  Settings tabs) can wear a picture; `Own` (the red danger buttons, the gold Save-style buttons) keeps
+  its colours. `big_button`, which paints itself, goes through `theme::paint_look` with `Play` (primary)
+  or `Regular`. The theme's Reset, dropdowns, menus and dialogs are never dressed: a picture is drawn only
+  for a button on the launcher's own pages (not in a window, a dialog or a menu) and never in the theme
+  editor, which draws in its base theme's palette.
+  - theme.json: `buttons` holds `play`, `regular` and `tab`, each `{ "file", "hover_file", "pressed_file",
+    "copied", "hover_copied", "pressed_copied" }`; every key is optional except `file`, and a hover or
+    pressed picture counts only beside a `file`. `copied` marks a file the launcher copied in under its
+    own name (`button-<kind>.<ext>`, `button-<kind>-hover.<ext>`, `button-<kind>-pressed.<ext>`, then
+    `-<n>` if the name is taken), the only kind it replaces or deletes. Unknown keys and kinds, and values
+    that are not what they should be, are kept as they are. A button picture is stretched to the button.
+  - Drawing, in order: the picture; the hover picture when hovered and the pressed picture when pressed
+    (or, for a tab, on), else the picture with a tint (white at 40/255 for hover, black at 72/255 for
+    pressed); then a plate; then the label. The plate is the button's theme colour (gold for Play, `button`
+    for the others, the fill the caller gave a tab) behind the whole button less 3 px, and only as opaque
+    as it needs to be: the least alpha at which the label keeps 4.5:1 (the table's "text on the
+    button-picture plate" row) over the darkest and the brightest colour the picture can show, tint
+    included, and on the plate's side of the label's brightness. If the picture is already easy to read on
+    there is no plate. The same bounds as phase 2's floor (`theme_picture::Range`, over `bg` and `panel`).
+  - A theme with no button pictures draws exactly as before (a test compares the shapes with egui's own
+    button).
+- **Window icon** (built, #7134): theme.json's `icon` is `{ "file", "copied" }` (file `icon.<ext>`,
+  `icon-<n>.<ext>`). The window opens with NVForever's icon and `main.rs` reads no picture file, so one
+  that hangs or breaks the decoder cannot keep the launcher from opening. The theme's icon takes its
+  place once the loader has it: a moment after the start, or when the theme in use changes or is saved. A
+  theme without an icon, or with one that does not load, puts NVForever's icon back. The window gets the
+  icon through an egui viewport command, which on Windows changes the title bar's icon only; there the
+  launcher sets the title bar's and the taskbar's through winit, in a frame where the window has the
+  focus (eframe sets the icon the window opened with in the first such frame). The editor shows the icon as a
+  thumbnail and says that some Linux desktops (Wayland ones) do not let a program set its window icon. The
+  NVForever logo in the top bar is not swappable.
+- **The editor** has a "Button pictures and window icon" section in Advanced mode, under the background
+  picture: a row for each of the nine button pictures and the icon, each with a thumbnail, a path box
+  with **Use** (Windows adds **Choose…**) and **Remove**. Removing a kind's own picture takes its hover and
+  pressed ones with it. **Show** draws the draft's pictures across the launcher. A picture picked but
+  not saved is held in memory and copied on **Save & Apply**; a picture that did not load blocks the save
+  with its reason. **Customise** from a theme with these pictures copies them too.
+- Loading: the same loader, caps and `picture-loading` marker as the background, one slot for each
+  picture (`Slot::Part`) for the theme in use and for the draft, button pictures drawn from at most 1024
+  px and the icon at most 256 px. A picture nobody wants any more (the theme was switched, the editor
+  closed) is dropped and its texture freed.
 
 ### Tests
 
@@ -304,6 +339,10 @@ number, recorded in `NVForever.ini` (`[Launcher] ThemeUpdateSeen=<folder>@<forma
   frames), and `NVF_LAUNCHER_OPEN=theme-editor-picture` opens the editor scrolled to its picture section.
   `NVF_PICTURE_SAMPLES=<folder>` with the ignored test `floors_over_sample_pictures` prints each
   built-in's floor over each picture there. Test pictures are made by the tests; none are committed.
+- Phase 3: the picture schema round-trips with unknown keys; the plate keeps 4.5:1 over the darkest and
+  the brightest colour of test-made pictures, for every built-in's colours, with and without a tint, and
+  is absent over a picture easy to read on; both lines of a big button keep 4.5:1 on it; themes without
+  pictures draw exactly as before; the three kinds are dressed on a page and nothing else is.
 - Android untouched: `android()` and its test stay; all new code is behind the `desktop` feature.
 
 ## Left to the builder

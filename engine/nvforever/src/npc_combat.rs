@@ -3540,6 +3540,10 @@ pub(crate) fn fight(
                 Arm::Gun(w) => {
                     let Some(ws) = c.forms.weapons.get(w) else { continue };
                     let Some((cycle, reload_timed)) = fighter.ranged.as_mut().and_then(RangedAttack::firearm_mut) else { continue };
+                    // A script may change the gun during the fight (#2272).
+                    if cycle.restat(ws) {
+                        *reload_timed = false;
+                    }
                     // Its reload takes as long as its reload clips in its rig, once known
                     // (between reloads, so one under way runs to its end); a semi-automatic
                     // gun's shots follow its attack clip there as the player's do (#2739:

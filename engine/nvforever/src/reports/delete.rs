@@ -36,8 +36,24 @@ fn status() -> String {
         2 => DELETED.to_string(),
         3 => FAILED.to_string(),
         4 => left_text(LEFT.load(Ordering::Relaxed)),
-        _ if EngineHome::user().is_none_or(|h| installs(&Reports::load(&h)).is_empty()) => NONE.to_string(),
+        _ if none_sent() => NONE.to_string(),
         _ => KEPT.to_string(),
+    }
+}
+
+/// Whether this PC has sent no reports: the INI read at most once a second, as the settings
+/// page asks several times a frame while it is open (each read about 0.35 ms).
+fn none_sent() -> bool {
+    static KEPT_ANSWER: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    let read = || EngineHome::user().is_none_or(|h| installs(&Reports::load(&h)).is_empty());
+    let Ok(mut kept) = KEPT_ANSWER.lock() else { return read() };
+    match *kept {
+        Some((at, none)) if at.elapsed() < std::time::Duration::from_secs(1) => none,
+        _ => {
+            let none = read();
+            *kept = Some((std::time::Instant::now(), none));
+            none
+        }
     }
 }
 

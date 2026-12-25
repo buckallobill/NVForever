@@ -487,7 +487,7 @@ struct DofSettings {
 
 impl DofSettings {
     fn read(sim: Option<&nvf_play::sim::SimState>) -> DofSettings {
-        let get = |name: &str, or: f32| sim.and_then(|s| s.forms.setting_f32(name)).unwrap_or(or);
+        let get = |name: &str, or: f32| sim.and_then(|s| s.world.setting_f32(name)).unwrap_or(or);
         DofSettings {
             vats_range: get("fVATSDOFRange", 500.0),
             vats_strength: get("fVATSDOFStrengthCap", 0.6),

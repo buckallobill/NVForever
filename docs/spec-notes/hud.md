@@ -1733,7 +1733,14 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or
   moved outside the virtual viewport (`tile_hidden_or_offscreen`), and the hand-built
   crosshair is suppressed whenever `hud_reticle_suppressed` sees `ReticleCenter` hidden or
-  offscreen. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
+  offscreen, or the crosshair's picture in it, `ReticleCenter/reticle_center` (#9910): JAM's
+  crosshair hides that copy and not the rect, and stood beside NVForever's own [documented: issue
+  #9910, the reporter's reading of the mod's script and of their screen; not run by us]. The
+  picture's place counts from `ReticleCenter`'s, so a small negative `x` or `y` is still on the
+  screen. The rect's `visible` 0 counts only while the HUD's root shows and not while aiming:
+  the engine writes it itself then (§14.1, #7741). The picture's `visible` the engine never
+  writes, its own hides being the root's and the rect's, so a 0 there is a script's and always
+  counts, while aiming and with the root hidden too. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
   rendering is unchanged.
 - [design] **Thresholds in `hud_info_suppressed`**: when screen dimensions are unavailable,
   both `tile_hidden_or_offscreen` and `hud_info_suppressed` fall back to a `1707 × 960`

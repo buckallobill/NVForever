@@ -630,8 +630,23 @@ pub fn set_rtgi_surface_weather(enabled: bool) {
     let _ = RTGI_WEATHER.set(enabled);
 }
 
+static SURFACE_WEATHER_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave the surface weather code out of every pipeline specialized from now on: the run's
+/// graphics driver is known to hang with it (nvforever mesh_blend_rule.rs).
+pub fn refuse_surface_weather() {
+    SURFACE_WEATHER_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Select wet ground independently after the material has chosen its bounce path.
 pub fn surface_weather_opt_in(descriptor: &mut RenderPipelineDescriptor) {
+    surface_weather_def(descriptor, SURFACE_WEATHER_REFUSED.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+fn surface_weather_def(descriptor: &mut RenderPipelineDescriptor, refused: bool) {
+    if refused {
+        return;
+    }
     if descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
         return;
     }
@@ -946,7 +961,8 @@ pub struct NifSurface {
     pub fire_period: f32,
     /// Unlit emissive rules: x 1 skips the image-space scale; y holds each light channel
     /// to that value on the soft path (0: no hold); z 1: the vertex colours are display
-    /// values, made linear per fragment (`nif_spawn::unlit_vertex_colors`); w 1 marks a lit
+    /// values, made linear per fragment (`nif_spawn::unlit_vertex_colors`), z 2 the same of an
+    /// additive shape, by the power [`add_display`] takes back (#9699); w 1 marks a lit
     /// material shaded from an authored set (`crate::authored::AUTHORED_MARK`, #2981), 0
     /// otherwise.
     /// Zero keeps the default [hypothesis, nif.md §6 "Unlit shapes that are pictures, and
@@ -2336,6 +2352,17 @@ mod tests {
         let before = prepass.clone();
         surface_weather_opt_in(&mut prepass);
         assert_eq!(prepass, before);
+    }
+
+    /// On a driver known to hang with it, no pipeline gets the surface weather code.
+    #[test]
+    fn a_refused_driver_gets_no_surface_weather() {
+        let mut d = main_pipeline(1, None);
+        let before = d.clone();
+        surface_weather_def(&mut d, true);
+        assert_eq!(d, before);
+        surface_weather_def(&mut d, false);
+        assert_ne!(d, before);
     }
 
     #[test]

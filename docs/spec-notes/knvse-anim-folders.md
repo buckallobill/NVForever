@@ -213,10 +213,14 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
 - Worn armour as an entry's form: no source reachable says kNVSE matches it, so it is
   not matched.
 
-- An NPC's draw, holster and level aim clips (`weapons.rs`'s stances, loaded once per
-  skeleton and weapon type and shared by every actor) take no replacement yet; its
-  attack, reload, block and aim-form clips do (`attack_anims.rs`, #1461: the actor's
-  files from `anim_paths::ActorAnimFiles`, by file name). Weapon sets (including
+- An NPC's draw, holster and level aim clips, standing and crouched, and its walks, runs
+  and turns with the weapon drawn take their replacements by file name
+  (`anim_paths::apply_stances`, `weapons::Stance::with_replacements`, #1461): the stance is
+  shared by every actor of a skeleton and weapon type, so an actor with files holds one of
+  its own. A replacement without the `prn:` or `Attach`/`Detach` keys keeps those of the
+  clip it replaces, and a crouched file is taken only where the game has that crouched
+  clip [design]. Its attack, reload, block and aim-form clips do so too
+  (`attack_anims.rs`: the actor's files from `anim_paths::ActorAnimFiles`). Weapon sets (including
   `Mod1`–`Mod3`, direct `.kf` folders, and `chances.txt` weighted picks) are read and
   resolved game-side into `Game::anim_overrides` / `Game::anim_overrides_now`.
 - The group of a file from its sequence name instead of its file name, and engine-side

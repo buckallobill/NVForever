@@ -384,7 +384,7 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
         rt.game.player.claims.markers.extend(found.iter().map(|(f, _)| FormId(*f)));
     }
     let mut messages = messages;
-    let xp = sim.forms.setting_f32("iXPRewardDiscoverMapMarker").map_or(DISCOVER_XP, |v| v as f64);
+    let xp = sim.world.setting_f32("iXPRewardDiscoverMapMarker").map_or(DISCOVER_XP, |v| v as f64);
     for (form, name) in found {
         let gained = fnv_game::experience::award(&mut rt.game, fnv_game::experience::Source::Discovery, xp);
         // Discovery challenges and Locations Discovered ones (`fnv_game::challenges`), and
@@ -444,11 +444,11 @@ pub(crate) fn actor_range(g: &mut fnv_game::Game) -> f32 {
 /// The most a SPECIAL reaches [documented: GECK wiki Actor Value Indices, 1 to 10].
 const MAX_PERCEPTION: f32 = 10.0;
 
-/// How far the compass shows map markers: the load order's `iMapMarkerVisibleDistance`,
+/// How far the compass shows map markers: `iMapMarkerVisibleDistance` (`setting` reads one),
 /// else [`MARKER_RANGE`]; the player's Perception plays no part (see the module notes;
 /// [hypothesis: that this setting is the cut-off], #2348).
-pub(crate) fn marker_range(forms: &fnv_sim::FormStore) -> f32 {
-    forms.setting_f32("iMapMarkerVisibleDistance").unwrap_or(MARKER_RANGE)
+pub(crate) fn marker_range(setting: impl Fn(&str) -> Option<f32>) -> f32 {
+    setting("iMapMarkerVisibleDistance").unwrap_or(MARKER_RANGE)
 }
 
 /// The map markers of `markers` (form, place, found) within `range` of a player at
@@ -587,7 +587,7 @@ fn gather(
     }
     if let (Some(loc), Some(st)) = (location.as_deref(), markers.as_deref()) {
         if loc.interior.is_none() {
-            let range = marker_range(sim.forms);
+            let range = marker_range(|n| sim.world.setting_f32(n));
             PLACE_RANGE.store(range.to_bits(), std::sync::atomic::Ordering::Relaxed);
             // The player's tweak: a place not found yet shows only when the map shows it
             // [design: docs/design/tweaks.md].
@@ -785,7 +785,7 @@ pub(crate) fn place(
     let fade = tweaks.as_ref().is_some_and(|t| t.compass_pips_fade);
     let range = if fade {
         let d = fnv_game::detection::Settings::default();
-        let setting = |name: &str, or: f64| sim.as_deref().and_then(|s| s.forms.setting_f32(name)).unwrap_or(or as f32);
+        let setting = |name: &str, or: f64| sim.as_deref().and_then(|s| s.world.setting_f32(name)).unwrap_or(or as f32);
         let outdoors = phys.as_deref().is_some_and(|p| p.space == crate::phys::cells::Space::Exterior);
         setting("fSneakMaxDistance", d.max_distance) * if outdoors { setting("fSneakExteriorDistanceMult", d.exterior_distance_mult) } else { 1.0 }
     } else {
@@ -1242,23 +1242,23 @@ pub(crate) mod tests {
     fn map_markers_show_within_the_game_setting_whatever_the_perception() {
         use fnv_sim::settings::Setting;
         let mut forms = fnv_sim::FormStore::default();
-        assert_eq!(marker_range(&forms), MARKER_RANGE);
+        assert_eq!(marker_range(|n| forms.setting_f32(n)), MARKER_RANGE);
         assert_eq!(MARKER_RANGE, 10000.0);
         // Unfound 9,000 units north of the player, found 11,000 south, and a disabled one
         // 500 east: only the first is in range.
         let markers = [(1, [0.0, 9000.0, 50.0], false), (2, [0.0, -11000.0, 0.0], true), (3, [500.0, 0.0, 0.0], true)];
         let present = |f: u32| f != 3;
-        let near = markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present);
+        let near = markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present);
         assert_eq!(near, [Near { mark: Mark::Place, at: [0.0, 9000.0], body: None, rise: 0 }]);
         // A found marker in range is filled.
         let found = [(4, [6000.0, 7900.0, 0.0], true)];
         assert_eq!(markers_near(&found, [0.0, 0.0], MARKER_RANGE, &|_| true), [Near { mark: Mark::Found, at: [6000.0, 7900.0], body: None, rise: 0 }]);
         // A plugin's setting wins over the default, farther or nearer.
         forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(12000));
-        assert_eq!(marker_range(&forms), 12000.0);
-        assert_eq!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).len(), 2);
+        assert_eq!(marker_range(|n| forms.setting_f32(n)), 12000.0);
+        assert_eq!(markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present).len(), 2);
         forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(3000));
-        assert!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).is_empty());
+        assert!(markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present).is_empty());
     }
 
     #[test]

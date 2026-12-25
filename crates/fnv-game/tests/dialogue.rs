@@ -24,6 +24,8 @@ mod sonic_emitter_scene;
 mod chosen_topic_chain;
 #[path = "dialogue/pilot_voice.rs"]
 mod pilot_voice;
+#[path = "dialogue/unsaid_say_to.rs"]
+mod unsaid_say_to;
 
 const G_OUT: u32 = 0x800;
 const G_GATE: u32 = 0x801;
@@ -3434,6 +3436,149 @@ fn two_actors_talk_to_each_other() {
     assert!(!g.in_actor_conversation(a) && g.dialogue.is_none());
 }
 
+/// `NPC.StartConversation NPC topic` is a speech: the speaker says the topic's line aloud
+/// to nobody in particular (is_talking true, no one held, no error) and goes on through
+/// its linked topics and follow-ups (`Game::start_actor_conversation`, dialogue.md §5.1).
+#[test]
+fn a_self_targeted_start_conversation_is_a_speech() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    let mut g = game(&f);
+    call(&mut g, 0x1056, NPC1_REF, &[r(NPC1_REF), r(T_HIST_A)]);
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Stub { .. } | EventKind::CallFailed { .. })));
+    assert!(g.is_talking(a));
+    // Speech in the world: no menu, nobody held, nobody turned.
+    assert!(g.dialogue.is_none() && !g.in_menu());
+    assert!(!g.in_actor_conversation(a) && !g.in_say_to_between_actors(a));
+    assert!(g.facings().is_empty());
+    let s = &g.speech[0];
+    assert_eq!((s.speaker, s.target, s.info, s.conversation), (a, Some(a), FormId(H_A), Some(1)));
+    // Starting another conversation while already speaking is refused.
+    assert!(g.start_actor_conversation(a, a, Some(FormId(T_HIST_A))).is_err());
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    // Goes on through both Link To (H_A -> H_B) and follow-up (H_B -> H_FOLLOW) with the
+    // speaker as its own listener, then ends once no unvisited topic remains.
+    let lines: Vec<(FormId, Option<FormId>, u32)> =
+        g.events.iter().filter_map(|e| if let EventKind::LineStarted { speaker, target, info, .. } = e.kind { Some((speaker, target, info.0)) } else { None }).collect();
+    assert_eq!(lines, vec![(a, Some(a), H_A), (a, Some(a), H_B), (a, Some(a), H_FOLLOW)]);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { speaker, target, reason: "no_links", lines: 3 } if speaker == a && target == a)));
+    assert!(!g.is_talking(a));
+    // HELLO / between_actors rules still apply unchanged for the self case.
+    let mut h = game(&f);
+    set_global(&mut h, G_GATE, 5.0);
+    call(&mut h, 0x1056, NPC1_REF, &[r(NPC1_REF)]);
+    assert_eq!(h.speech.iter().map(|s| s.info.0).collect::<Vec<_>>(), vec![K_HELLO]);
+    assert!(!h.in_actor_conversation(a) && !h.in_say_to_between_actors(a));
+}
+
+#[test]
+fn self_speech_movement_does_not_carry_over_to_the_next_conversation() {
+    let f = fixture();
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let mut g = game(&f);
+    let r = |id| ArgValue::Value(Value::Ref(id));
+    let n = |x| ArgValue::Value(Value::Num(x));
+    call(&mut g, 0x1056, a.0, &[r(a.0), r(T_HIST_A), r(0), r(0), n(1.0), n(1.0)]);
+    assert!(g.is_talking(a));
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    // AI starts conversations directly, so the script wrapper does not reset the flag.
+    assert_eq!(g.start_actor_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.in_actor_conversation(a));
+    assert!(!g.conversation_moves(a));
+}
+
+#[test]
+fn self_speech_resumes_after_restore_and_the_guest_copy_ends_with_the_host_update() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let mut host = game(&f);
+    assert_eq!(host.start_actor_conversation(a, a, Some(FormId(T_HIST_A))), Ok(FormId(H_A)));
+    let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&host.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, host.cfg, &snap).unwrap();
+    assert!(restored.is_talking(a) && !restored.in_actor_conversation(a));
+    let mut guest = game(&f);
+    guest.set_remote_speech(restored.speech.clone(), |r| r == a);
+    assert!(guest.is_talking(a) && !guest.in_actor_conversation(a));
+    assert!(guest.facings().is_empty());
+    for _ in 0..20_000 {
+        if restored.speech.is_empty() {
+            break;
+        }
+        restored.tick();
+        guest.tick();
+    }
+    assert!(restored.speech.is_empty());
+    assert!(restored.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { speaker, target, lines: 3, .. } if speaker == a && target == a)));
+    assert!(matches!(guest.speech.as_slice(), [s] if s.remote && s.info == FormId(H_A)));
+    guest.set_remote_speech(Vec::new(), |_| false);
+    assert!(!guest.is_talking(a));
+}
+
+#[test]
+fn repeated_non_player_conversation_refusals_are_logged_at_debug() {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+    struct Refusals(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> Layer<S> for Refusals {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let metadata = event.metadata();
+            if metadata.target() == "fnv_game::functions::misc" {
+                self.0.lock().unwrap().push(*metadata.level());
+            }
+        }
+    }
+
+    let f = fixture();
+    let mut g = game(&f);
+    let a = FormId(NPC1_REF);
+    g.world.set_enabled(a, false).unwrap();
+    let levels = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry().with(Refusals(Arc::clone(&levels)));
+    let args = [ArgValue::Value(Value::Ref(NPC2_REF)), ArgValue::Value(Value::Ref(T_ARGUE))];
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..2 {
+            call(&mut g, 0x1056, a.0, &args);
+        }
+    });
+    assert_eq!(levels.lock().unwrap().as_slice(), &[tracing::Level::DEBUG; 2]);
+}
+
+/// A self-targeted `StartConversation` still starts nothing when the speaker is disabled
+/// or dead (`Game::start_actor_conversation`, dialogue.md §5.1).
+#[test]
+fn a_self_targeted_start_conversation_refuses_disabled_or_dead_speaker() {
+    let f = fixture();
+    let a = FormId(NPC1_REF);
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    for disabled in [true, false] {
+        let mut g = game(&f);
+        if disabled {
+            g.world.set_enabled(a, false).unwrap();
+        } else {
+            g.extra.entry(a).or_default().dead = true;
+        }
+        call(&mut g, 0x1056, NPC1_REF, &[r(NPC1_REF), r(T_HIST_A)]);
+        assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::Stub { .. } | EventKind::CallFailed { .. })));
+        assert!(!g.is_talking(a) && g.speech.is_empty() && g.dialogue.is_none());
+        assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationStarted { .. })));
+        assert!(g.start_actor_conversation(a, a, Some(FormId(T_HIST_A))).is_err());
+    }
+}
+
 /// A Dialogue package's Say To line to another actor goes on as their conversation once
 /// its SayToDone has run (TTW's Mary and Tom Holden, issue #2229); a scripted SayTo of
 /// the same topic stays one line.
@@ -4981,6 +5126,33 @@ fn fo3_speech_challenge_formula_matches_documented_terms() {
     set_av(&mut g, FormId::PLAYER_REF, KARMA, 0.0);
     set_av(&mut g, FormId::PLAYER_REF, SPEECH, 50.0);
     approx(g.speech_challenge_chance(actor(), 1), 0.945);
+}
+
+/// #9148: the AntAgonizer report's player (karma 3852.5 given by rewards, Speech 110,
+/// Charisma 6) against an actor of Responsibility 0. Karma stops at 1000, so the Karma
+/// Value is -100 and not -385.25, and the Disposition Value is (base - 20) / 100: an actor
+/// of Disposition Base 35 gives a chance again, one of 20 or less still gives 0%. The
+/// AntAgonizer's own base is not known here (no TTW data).
+#[test]
+fn a_high_karma_no_longer_sinks_every_speech_challenge() {
+    use fnv_game::actor_values::{CHARISMA, KARMA, SPEECH};
+    for (base, difficulty, want) in
+        [(35, 1, 0.27), (35, 2, 0.18), (35, 3, 0.135), (35, 4, 0.09), (35, 5, 0.06), (50, 3, 0.27), (20, 1, 0.0), (0, 1, 0.0)]
+    {
+        let mut f = fixture();
+        let npc = f.data.actors.get_mut(&FormId(NPC1)).unwrap();
+        npc.disposition_base = base;
+        npc.responsibility = Some(0);
+        let mut g = game(&f);
+        g.change_karma(3852.5, "a test");
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, SPEECH, 110.0).unwrap();
+        g.extra.entry(FormId::PLAYER_REF).or_default().actor_values.insert(CHARISMA, 6.0);
+        let chance = g.speech_challenge_chance(actor(), difficulty);
+        assert!((chance - want).abs() < 1e-6, "base {base}, difficulty {difficulty}: got {chance}, expected {want}");
+        // The karma of the report itself: 0% whatever the base.
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, KARMA, 3852.5).unwrap();
+        assert_eq!(g.speech_challenge_chance(actor(), difficulty), 0.0);
+    }
 }
 
 /// #7059: the speech challenge's disposition starts from the Disposition Base of the

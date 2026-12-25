@@ -398,6 +398,13 @@ pub enum BaseData {
     /// only when the PROJ's DATA flag "Can Be Disabled" is set (or it has no DATA)
     /// [documented: xEdit PROJ flags] (docs/spec-notes/object-fields.md §1).
     Projectile { item: Option<FormId>, can_be_disabled: bool },
+    /// A moveable static (MSTT) with a display name (FULL): nothing to do with it, but the
+    /// crosshair names it (#7011: the Wild Wasteland skeletons WWSkeletonOwen 0x0016192C
+    /// and WWSkeletonBeru 0x0016192D outside Nipton) [observed: FalloutNV.esm by
+    /// `fnvtool esm inventory`, 16 of its 241 MSTT carry a FULL, no STAT does; that the original
+    /// shows it is a hypothesis, docs/spec-notes/reticle.md §9]. A moveable static
+    /// without a name is not a base form.
+    Static,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -454,7 +461,7 @@ pub struct ZoneDef {
 /// Record types interpreted as base forms.
 pub const BASE_SIGS: &[&[u8; 4]] = &[
     b"WEAP", b"ARMO", b"AMMO", b"ALCH", b"BOOK", b"KEYM", b"MISC", b"NOTE", b"LIGH", b"IMOD", b"CHIP", b"CCRD",
-    b"CMNY", b"CONT", b"DOOR", b"ACTI", b"TACT", b"FURN", b"NPC_", b"CREA", b"LVLI", b"PROJ", b"TERM",
+    b"CMNY", b"CONT", b"DOOR", b"ACTI", b"TACT", b"FURN", b"NPC_", b"CREA", b"LVLI", b"PROJ", b"TERM", b"MSTT",
 ];
 
 /// Interior-mutable runtime overlay for Code Mods 0.2 `content.define`:
@@ -1128,6 +1135,8 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
             // hacking game) is the engine's (docs/spec-notes/hacking.md §6).
             b"ACTI" | b"TACT" | b"TERM" => BaseData::Activator,
             b"FURN" => BaseData::Furniture,
+            // Only a named moveable static is kept ([`BaseData::Static`]).
+            b"MSTT" if name.as_deref().is_some_and(|n| !n.trim().is_empty()) => BaseData::Static,
             b"LVLI" => BaseData::LeveledItem(leveled(lo, pi, id, &d, issues)),
             b"PROJ" => BaseData::Projectile {
                 // Its Default Weapon Source, for now: `link_projectiles` keeps it when it is a weapon.

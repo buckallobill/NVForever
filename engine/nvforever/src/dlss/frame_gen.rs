@@ -117,6 +117,10 @@
 //!   forbids parallel Vulkan calls during `slSetFeatureLoaded`].
 //!   While DLSS-G is unloaded frame generation does not run (`super::frame_generation_running`):
 //!   vsync and the frame cap are frame pacing's again.
+//!   **In play only off is done** (#9543): the on half froze players' games as play resumed, for a
+//!   cause not known, so DLSS chosen in play waits for the next start, and the upscaler going
+//!   off holds the mode off instead of unloading DLSS-G (`crate::frame_gen::dlssg_wanted`).
+//!   `NVF_DLSSG_LIVE_LOAD=1` does the on half as before, for comparisons.
 //! - **Exit** ([`exit_watch`], in the extraction before Bevy's `extract_windows`): on `AppExit`
 //!   the mode is set off for the frame being extracted, which is still presented; on a window
 //!   closing the mode is set off at once (`extract_windows` queues the surface's removal, which
@@ -306,6 +310,8 @@ struct FrameGen {
     last_index: Option<u32>,
     /// The live toggle's switch, done in the next extraction ([`toggle_switch`]).
     pending_load: Option<bool>,
+    /// The request holds the mode off while DLSS-G stays loaded (no upscaler draws).
+    held: bool,
     /// The app is exiting: the mode stays off ([`exit_watch`]).
     exiting: bool,
     /// The mode was set off at once for an exit ([`exit_mode_off`]): once a run.
@@ -557,6 +563,7 @@ impl FrameGen {
             toggle: None,
             last_index: None,
             pending_load: None,
+            held: false,
             exiting: false,
             exit_off: false,
             ui_source: None,
@@ -825,7 +832,7 @@ fn tag(
         to_window,
         inputs: motion.is_some() && main.usage().contains(wgpu::TextureUsages::COPY_SRC),
         size_ok: prepared.output_size.min_element() >= fg.min_size,
-        failed: fg.status_failed.is_some() || fg.window_off || !fg.loaded,
+        failed: fg.status_failed.is_some() || fg.window_off || fg.held || !fg.loaded,
     };
     let tagged = match motion.filter(|_| may_generate(facts)) {
         Some(motion) => tag_inputs(fg, &mut ctx, &adapter, index, prepared, (main, target.main_texture_view()), &motion.texture.texture, &motion.texture.default_view),
@@ -929,7 +936,7 @@ fn wanted(fg: &FrameGen, decision: Option<Decision>) -> Applied {
     let back_buffers = 0;
     let last = fg.applied;
     let (render, output) = decision.map(|d| (d.render, d.output)).or(last.map(|a| (a.render, a.output))).unwrap_or_default();
-    let on = decision.is_some_and(|d| d.generate) && fg.status_failed.is_none() && !fg.window_off && fg.loaded && !fg.exiting;
+    let on = decision.is_some_and(|d| d.generate) && fg.status_failed.is_none() && !fg.window_off && !fg.held && fg.loaded && !fg.exiting;
     Applied { on, frames: fg.requested_frames.clamp(1, fg.max_frames.max(1)), render, output, back_buffers }
 }
 
@@ -1262,12 +1269,17 @@ fn draw_ui_alpha(
 /// The Frame generation row's request, read in the extraction (`crate::frame_gen::DlssgRequest`):
 /// the frames to generate, and the live switch: off at once when DLSS is no longer what the row
 /// asks for (or can be had). Loading waits for FSR's presenter to release the surface in
-/// [`toggle_switch`], after `crate::frame_gen::ReleasePresenter` joins its threads.
+/// [`toggle_switch`], after `crate::frame_gen::ReleasePresenter` joins its threads. The game asks
+/// for no load in play (`crate::frame_gen::dlssg_wanted`, #9543), except with the comparison aid.
 fn follow_request(request: Extract<Option<Res<crate::frame_gen::DlssgRequest>>>) {
     let Some(request) = request.as_deref().copied() else { return };
     let mut guard = frame_gen();
     let Some(fg) = guard.as_mut() else { return };
     fg.requested_frames = request.frames.clamp(1, 3);
+    if fg.held != request.held {
+        fg.held = request.held;
+        note_fg(Level::INFO, if request.held { "held: no upscaler draws; DLSS-G stays loaded, its mode off" } else { "no longer held" });
+    }
     if request.on == fg.loaded {
         // A newer choice cancels a switch that has not reached Streamline yet.
         fg.toggle = None;
@@ -1720,6 +1732,10 @@ mod tests {
         fg.window_off = true;
         assert!(!wanted(&fg, Some(decision)).on, "held off for a window change");
         fg.window_off = false;
+        fg.held = true;
+        assert!(!wanted(&fg, Some(decision)).on, "held: no upscaler it can work with draws");
+        fg.held = false;
+        assert!(wanted(&fg, Some(decision)).on, "no longer held: on again, nothing loaded");
         fg.loaded = false;
         assert!(!wanted(&fg, Some(decision)).on, "unloaded");
         fg.loaded = true;

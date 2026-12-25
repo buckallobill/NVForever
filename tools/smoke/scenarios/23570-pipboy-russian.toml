@@ -1,0 +1,16 @@
+[[scenario]]
+name = "pipboy-russian"
+source = "#9920: the Pip-Boy in Russian on an English install, whose fonts have no Cyrillic: the labels are drawn from the built-in font (fonts.md §2.3), no `?` for a letter; the letters themselves are judged by the shots, the log says whether a word stayed English for want of a font"
+areas = ["pipboy", "menus"]
+paths = ["engine/nvf-play/src/cjk_font.rs", "engine/nvf-play/src/language.rs", "engine/nvf-play/src/pipboy/frame.rs", "crates/fnv-font/src/lib.rs", "crates/fnv-util/src/words.rs", "lang/ru.toml"]
+env = { NVF_LANG_DIR = "{repo}/lang", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PAUSE = "6:12", NVF_PLAY_TEST_SETTINGS = "7:page,8:language=ru", NVF_PLAY_TEST_GIVE = "0008F216:1,000E3778:1,0008ED02:24", NVF_PLAY_TEST_PIPBOY = "16:open,18:page=items,19:tab=0,22:tab=1,25:page=stats,28:close", NVF_PLAY_TEST_SHOTS = "21:pipboy_ru_items.png,24:pipboy_ru_apparel.png,27:pipboy_ru_stats.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 32
+expect = [
+  { text = "loading screen down", label = "it loads" },
+  { re = 'language: ru', label = "the language is Russian" },
+]
+forbid = [
+  { text = "no font yet for", label = "every Russian letter has a font" },
+  { text = "panicked", label = "no panic" },
+]

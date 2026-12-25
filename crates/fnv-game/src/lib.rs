@@ -71,6 +71,8 @@ mod combat_style_session_tests;
 #[path = "../tests/common/mod.rs"]
 mod common;
 #[cfg(test)]
+mod w6d9_getcurrentobjective_tests;
+#[cfg(test)]
 mod faction_modifier_tests;
 #[cfg(test)]
 mod settings_change_tests;
@@ -132,7 +134,6 @@ pub mod difficulty;
 pub mod experience;
 pub mod ext_save;
 pub mod observe_job;
-pub mod fos_convert;
 pub mod functions;
 pub mod hacking;
 pub mod holotapes;
@@ -166,6 +167,7 @@ pub mod stewie_inis;
 mod stewie_stat_profile;
 pub mod xls;
 pub mod one111_combat_effects;
+mod weapon_stats;
 pub mod karma_titles;
 pub mod item_text;
 pub mod ray;
@@ -211,6 +213,7 @@ pub mod resurrect;
 pub mod rest;
 pub mod roulette;
 pub mod slots;
+pub mod snapshot_serde;
 pub mod sound;
 pub mod sound_extender;
 pub mod story_guards;

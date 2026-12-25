@@ -12,7 +12,8 @@
 //!
 //! The English masters define none of these settings [observed: FalloutNV.esm and the
 //! add-ons, 2026-11-08], so an English install shows NVForever's own words, the ones
-//! written beside each name at its use. A localized install's language plugin defines
+//! written beside each name at its use, in the language chosen for them ([`word`], `lang/`;
+//! #6511). A localized install's language plugin defines
 //! them, and its words are drawn [design].
 //!
 //! The settings are read once, when the simulation's tables are built ([`set`]): the load
@@ -41,18 +42,20 @@ fn strings(settings: &HashMap<String, Setting>) -> HashMap<String, String> {
         .collect()
 }
 
-/// The setting `name`'s text when the load order defines it, else `ours`, NVForever's own
-/// word for that place.
+/// The setting `name`'s text when the load order defines it, else `ours` as it is given:
+/// NVForever's own word for that place, for the few with no line of their own in the language
+/// files (a word another meaning's line has, `sLevelAbbrev`'s "Level"). Others: [`word`].
 pub fn label(name: &str, ours: &'static str) -> &'static str {
     label_in(DEFINED.get(), name, ours)
 }
 
 /// The setting `name`'s text when the load order defines it, else NVForever's own label
 /// for it in the game strings table (`fnv_ui::strings::BUILT_IN`, written from the setting's
-/// name and its menu's use; LEGAL.md): for the hints the hand-built pages had no word of
+/// name and its menu's use; LEGAL.md), in the language NVForever's own words are shown in
+/// (#6511): for the hints the hand-built pages had no word of
 /// their own for (#1896, #1897) [design].
 pub fn built_in_label(name: &str) -> &'static str {
-    label(name, fnv_ui::strings::built_in(name).unwrap_or_default())
+    label(name, fnv_ui::strings::shown(name).unwrap_or_default())
 }
 
 /// The setting `name`'s text when the load order defines it, else `ours` in the language
@@ -123,6 +126,41 @@ mod tests {
         assert_eq!(no_colon("Open: Goodsprings"), "Open: Goodsprings");
         // Before the settings are read: our word.
         assert_eq!(verb("sTargetTypeOpen", "Open"), "Open");
+    }
+
+    /// #6511: the words kept in tables and constants, which the language files' own check
+    /// (`crates/fnv-util/tests/lang_files.rs`) cannot see being translated, each have a line
+    /// in every shipped file.
+    #[test]
+    fn the_tables_words_have_a_line_in_every_language() {
+        use super::super::data::{marker::Words, travel};
+        use super::super::Page;
+        let mut ours: Vec<&str> = Page::ALL.iter().flat_map(|p| std::iter::once(p.title_word()).chain(p.tab_words())).map(|w| w.1).filter(|w| *w != "S.P.E.C.I.A.L.").collect();
+        ours.extend([Words::SET_QUESTION, Words::CHANGE_QUESTION, Words::YES, Words::NO, Words::MOVE, Words::REMOVE].map(|w| w.1));
+        ours.extend(travel::Refusal::ALL.map(travel::Refusal::own_text));
+        ours.push(travel::OWN_QUESTION);
+        ours.extend(crate::photo_mode::Setting::ALL.map(|s| s.label()));
+        ours.extend(crate::photo_lights::Row::ALL.map(|r| r.label()));
+        for on in [false, true] {
+            for other in [false, true] {
+                ours.extend(crate::photo_mode::help_lines(on, other));
+                ours.extend(crate::photo_mode::light_help_lines(on, other));
+                ours.extend(crate::photo_folder::folder_help_lines(on, other));
+            }
+            ours.extend(crate::photo_path_tab::path_help_lines(on));
+        }
+        for s in crate::photo_mode::Setting::ALL {
+            // The numbers among the choices (apertures, picture shapes) are the same everywhere.
+            ours.extend(s.choices().unwrap_or_default().iter().copied().filter(|c| !c.contains(|c: char| c.is_ascii_digit())));
+        }
+        let (tables, problems) = fnv_util::words::read_dirs(&[std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang")]);
+        assert!(problems.is_empty() && tables.len() >= 8, "{problems:?}");
+        for t in &tables {
+            for w in ours.iter().filter(|w| !w.is_empty()) {
+                let line = t.get(w).unwrap_or_else(|| panic!("{}: no line for {w:?}", t.id));
+                assert_eq!(w.contains("%s"), line.contains("%s"), "{}: {line:?}", t.id);
+            }
+        }
     }
 
     #[test]

@@ -874,6 +874,20 @@ impl Animator {
         self.runtime_write = saved_write;
     }
 
+    /// The pose without the layers `skip` accepts, as the other layers' fades and times are
+    /// now, for looking under a clip. Not smoothed across seams; the pose shown, the layers
+    /// and the smoothing history stay as they were.
+    pub fn locals_without(&mut self, skip: impl Fn(&Layer) -> bool) -> Vec<Transform> {
+        let layers = self.layers.clone();
+        let locals = self.locals.clone();
+        for l in self.layers.iter_mut().filter(|l| skip(l)) {
+            l.ease = 0.0;
+        }
+        self.pose_unsmoothed();
+        self.layers = layers;
+        std::mem::replace(&mut self.locals, locals)
+    }
+
     fn blend_layers(&mut self) {
         let skel = &self.skel;
         self.scratch.clear();
@@ -1209,6 +1223,25 @@ mod tests {
         a.layers.clear();
         a.pose();
         assert_eq!(a.locals[2].translation, Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_pose_under_a_clip_follows_the_fades_below_it() {
+        let mut a = animator();
+        let hip = clip(&[("A", [10.0, 0.0, 0.0], 10)], 1.0);
+        let sights = clip(&[("A", [20.0, 0.0, 0.0], 20)], 1.0);
+        let shot = clip(&[("A", [50.0, 0.0, 0.0], 30)], 1.0);
+        a.want(&hip, 0, 1.0, Mode::Loop, 0.0);
+        a.want(&sights, 1, 1.0, Mode::Loop, 0.0);
+        a.want(&shot, 2, 1.0, Mode::Once, 0.0);
+        for (ease, under) in [(0.3, 13.0), (0.6, 16.0), (1.0, 20.0)] {
+            a.layers[1].ease = ease;
+            a.pose();
+            let below = a.locals_without(|l| l.tag == 2);
+            assert!((below[2].translation.x - under).abs() < 1e-4, "sights in by {ease}: {}", below[2].translation.x);
+            assert_eq!(a.locals[2].translation.x, 50.0, "the pose shown is still the shot's");
+            assert_eq!(a.layers[2].ease, 1.0, "the shot's clip is still in");
+        }
     }
 
     #[test]

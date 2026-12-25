@@ -2502,6 +2502,10 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     let files = script.rt.as_ref().and_then(|rt| rt.game.ui_files.as_deref());
     let ui = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).map(|rt| &rt.game.ui_tree);
     let menu = ui.and_then(|ui| ui.menu(HUD_MENU).map(|m| (ui, m)));
+    // `screen()` is a menu's now and the HUD is on screen still: its last pieces stay.
+    if script.rt.as_ref().is_some_and(|rt| super::hud_held(view.menus.as_deref().copied().unwrap_or_default(), &rt.game)) {
+        return;
+    }
     let itr_rev = script.rt.as_ref().map_or(0, |rt| rt.game.other.itr.tile_tex_revision());
     let glyphs_key = glyphs.state_key();
     let hud_key = menu.map(|(ui, m)| {

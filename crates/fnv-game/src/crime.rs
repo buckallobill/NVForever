@@ -329,8 +329,9 @@ pub struct TakeBack {
 pub struct Settings {
     pub stealing: f64,
     pub killing_evil: f64,
-    /// fKarmaModKillingVeryEvilActor (2.0 in FalloutNV.esm) [observed: 2026-11-25,
-    /// w6d8p4_31c_karma_gmsts_and_extra_kills & w6d8p5_31d_karma_kill_gmsts_all].
+    /// fKarmaModKillingVeryEvilActor: 2.0 in the running game [observed: 2026-11-25,
+    /// w6d8p4_31c_karma_gmsts_and_extra_kills & w6d8p5_31d_karma_kill_gmsts_all]; no
+    /// master has the record [observed: 2026-12-23, fnvtool esm decode].
     pub killing_very_evil: f64,
     pub guard_warnings: f64,
     pub warning_timer: f64,
@@ -399,7 +400,7 @@ pub const NEUTRAL_MURDER_SHARE: f64 = 0.25;
 
 /// The karma for the player's kill of an actor of `alignment` (the kill's,
 /// [`Game::kill_alignment`]): an Evil NPC gives `fKarmaModKillingEvilActor` (+100), a
-/// Very Evil NPC gives `fKarmaModKillingVeryEvilActor` (+2 in FalloutNV.esm), a Very Good
+/// Very Evil NPC gives `fKarmaModKillingVeryEvilActor` (+2, no master's record), a Very Good
 /// NPC takes `fKarmaModKillingEvilActor` (−100), and a Good NPC takes half of it (−50)
 /// [observed: capture o6_02 2026-10-31 and 2026-11-25 live probes `w6d8p2_31_kill_karma_all_alignments`
 /// (`vg=-100 g=-50 n=0 e=100 ve=2 cr=0 tpl=0`), `w6d8p4_31c_karma_gmsts_and_extra_kills`
@@ -426,6 +427,9 @@ pub fn kill_karma(alignment: Alignment, murder: bool, npc: bool, s: &Settings) -
 pub struct Crimes {
     pub notes: Vec<Note>,
     pub settings: Option<Settings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game setting
+    /// changed since reads them again.
+    pub settings_generation: u64,
     /// Warnings each actor gave the trespassing player, and when it gave the last.
     pub warnings: BTreeMap<FormId, (u32, f64)>,
     /// Actors warning the trespassing player now: they have warned it and saw it at the
@@ -457,6 +461,11 @@ impl Crimes {
 
 impl Game<'_> {
     pub fn crime_settings(&mut self) -> Settings {
+        let generation = self.world.settings_generation();
+        if self.crimes.settings_generation != generation {
+            self.crimes.settings_generation = generation;
+            self.crimes.settings = None;
+        }
         match self.crimes.settings {
             Some(s) => s,
             None => {
@@ -494,9 +503,39 @@ impl Game<'_> {
         }
     }
 
-    /// Change the player's karma by `change`, within iKarmaMin and iKarmaMax when a
-    /// plugin defines them [documented: GECK wiki RewardKarma]; leaves a note for the
-    /// corner message. Returns the karma after.
+    /// `v` within iKarmaMin and iKarmaMax: a script's change of them, else the load
+    /// order's, else -1000 and 1000 [observed: crime-karma.md §4, probe w6d8p3_31b].
+    fn within_karma_limits(&self, mut v: f64) -> f64 {
+        if let Some(max) = self.world.setting_f32("iKarmaMax") {
+            v = v.min(f64::from(max));
+        }
+        if let Some(min) = self.world.setting_f32("iKarmaMin") {
+            v = v.max(f64::from(min));
+        }
+        v
+    }
+
+    /// A save from a build without the default karma limits can hold a karma beyond them
+    /// (#9148: 3852.5): it is brought to the limit, once, with a log line and no corner
+    /// message [design: crime-karma.md §4]. Not at the load itself but at the first crime
+    /// tick after it, when the scripts have run, so that a mod that widens the limits by
+    /// script keeps the karma it allowed.
+    fn limit_saved_karma(&mut self) {
+        if std::mem::replace(&mut self.player.karma_limited, true) {
+            return;
+        }
+        let p = FormId::PLAYER_REF;
+        let Ok(before) = actor_value(self, p, KARMA) else { return };
+        let v = self.within_karma_limits(before);
+        if v != before && crate::functions::actor::shift_base(self, p, KARMA, v - before).is_ok() {
+            tracing::info!("load: the save's karma {before} is beyond the limits (iKarmaMin, iKarmaMax): it is {v} now (#9148)");
+        }
+    }
+
+    /// Change the player's karma by `change`, within iKarmaMin and iKarmaMax [documented:
+    /// GECK wiki RewardKarma; observed for RewardKarma and RewardKarmaAlt: crime-karma.md
+    /// §4, probe w6d8_29; hypothesis for kills, thefts and locks, observer check
+    /// 9148-karma-limits]; leaves a note for the corner message. Returns the karma after.
     pub fn change_karma(&mut self, change: f64, why: impl Into<String>) -> f64 {
         let p = FormId::PLAYER_REF;
         let before = actor_value(self, p, KARMA).unwrap_or(0.0);
@@ -504,13 +543,7 @@ impl Game<'_> {
         if self.coop_source.filter(|_| self.coop_replaying).is_some_and(|s| !self.player.claims.replay_karma(s)) {
             return before;
         }
-        let mut v = before + change;
-        if let Some(max) = self.world.setting_f32("iKarmaMax") {
-            v = v.min(max as f64);
-        }
-        if let Some(min) = self.world.setting_f32("iKarmaMin") {
-            v = v.max(min as f64);
-        }
+        let v = self.within_karma_limits(before + change);
         // Party mode's host runs a guest's line: the karma is the guest's stand-in value, so
         // the next call reads it, and the note is the guest's own game's (`crate::coop_party`).
         if let Some(stats) = self.party.stats.as_mut() {
@@ -1422,6 +1455,7 @@ impl Game<'_> {
     /// After a round of detection measurements: trespass warnings and attacks (module
     /// notes). Returns how many actors turned on the player.
     pub fn crime_tick(&mut self) -> usize {
+        self.limit_saved_karma();
         self.expire_crimes();
         let took_back = self.take_back_tick();
         let s = self.crime_settings();

@@ -520,7 +520,7 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
                 if let Some(skill) = rt.game.book_skill(r.item) {
                     let base = rt.game.world.setting_f32("fBookPerkBonus").map_or(fnv_game::books::DEFAULT_BOOK_POINTS, f64::from);
                     let (worth, _) = rt.game.entry_point(FormId::PLAYER_REF, fnv_game::perks::ADJUST_BOOK_SKILL_POINTS, base);
-                    i.effects = Some(format!("Permanent {} +{}", fnv_game::chargen::skill_name(&rt.game, skill), worth.trunc()));
+                    i.effects = Some(fnv_util::words::trf("Permanent {skill} +{n}", &[("skill", &fnv_game::chargen::skill_name(&rt.game, skill)), ("n", &worth.trunc())]));
                     return i;
                 }
             }
@@ -555,7 +555,8 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         if let Some((name, p, hits)) = poison {
             let e = forms.ench(p.0);
             let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
-            let line = if changes.is_empty() { format!("{name} ({hits} hits)") } else { format!("{name} ({hits} hits): {}", super::stats::model::changes_text(&changes)) };
+            let hits = fnv_util::words::trf("{name} ({n} hits)", &[("name", &name), ("n", &hits)]);
+            let line = if changes.is_empty() { hits } else { format!("{hits}: {}", super::stats::model::changes_text(&changes)) };
             i.effects = Some(match i.effects.take() {
                 Some(own) => format!("{own}, {line}"),
                 None => line,
@@ -917,8 +918,8 @@ pub(crate) fn equip_drop_hints(row: Option<&Row>, enter: bool) -> [Hint; 2] {
     use fnv_sim::forms::ItemKind;
     let item = row.filter(|r| r.folder.is_none());
     let equip = match item {
-        Some(r) if matches!(r.kind, Some(ItemKind::Aid | ItemKind::Book)) => USE,
-        Some(r) if r.equipped => UNEQUIP,
+        Some(r) if matches!(r.kind, Some(ItemKind::Aid | ItemKind::Book)) => fnv_util::words::tr(USE),
+        Some(r) if r.equipped => fnv_util::words::tr(UNEQUIP),
         _ => built_in_label("sInventoryEquip"),
     };
     let droppable = item.is_some_and(|r| !r.quest && r.kind != Some(ItemKind::CaravanCard));

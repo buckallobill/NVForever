@@ -1088,8 +1088,15 @@ fn nif_fragment(
     // black bright almost to the black edge: a glow card's soft wash became a board.
     var vin = in;
     @if(NVF_EYE && VERTEX_UVS_A && !PREPASS_PIPELINE) vin.uv = in.uv + eye_shift;
+    // An additive shape's (z 2) by the power add_display takes back, so the stored value is
+    // what the display-value sum adds: the sRGB curve's straight foot near black came back as
+    // several grey levels, and a glow card ended in a step at its black outline (#9699).
     @if(VERTEX_COLORS) if surface.emissive_rule.z > 0.5 {
-        vin.color = vec4(display_to_linear(in.color.rgb), in.color.a);
+        var vertex_light = display_to_linear(in.color.rgb);
+        @if(!ADD_LINEAR) if surface.emissive_rule.z > 1.5 {
+            vertex_light = pow(max(in.color.rgb, vec3(0.0)), vec3(2.2));
+        }
+        vin.color = vec4(vertex_light, in.color.a);
     }
     @if(!TERRAIN_ANTI_TILING) var pbr_input = pbr_input_from_standard_material(vin, is_front);
     @if(TERRAIN_ANTI_TILING) var pbr_input = terrain_pbr_standard(vin, is_front, terrain_fp);

@@ -321,7 +321,7 @@ impl Browser {
             self.set_developer_mode(home, on);
         }
         if ui
-            .add_enabled(idle, egui::Button::new("Developer options…"))
+            .add_enabled(idle, theme::button(theme::Kind::Regular, "Developer options…"))
             .clicked()
         {
             self.open_developer_options(false);
@@ -372,12 +372,12 @@ impl Browser {
                 } else {
                     &popup.draft.key
                 };
-                if ui.button(shown).clicked() {
+                if ui.add(theme::button(theme::Kind::Regular, shown)).clicked() {
                     popup.listening = true;
                     popup.refused_f8 = false;
                 }
                 if ui
-                    .add_enabled(!popup.draft.key.is_empty(), egui::Button::new("Clear"))
+                    .add_enabled(!popup.draft.key.is_empty(), theme::button(theme::Kind::Regular, "Clear"))
                     .clicked()
                 {
                     popup.draft.key.clear();
@@ -401,8 +401,8 @@ impl Browser {
                 "Changes made in the launcher apply in a running game with \"Refresh code mods\" (F8) or your refresh key.",
             );
             ui.horizontal(|ui| {
-                let accept = ui.button("OK").clicked();
-                let cancel = ui.button("Cancel").clicked();
+                let accept = ui.add(theme::button(theme::Kind::Regular, "OK")).clicked();
+                let cancel = ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked();
                 (accept, cancel)
             })
             .inner
@@ -418,7 +418,7 @@ impl Browser {
             ui.heading("Code Mods");
             ui.add_space(12.0);
             for (tab, label) in [(Tab::Browse, "Browse"), (Tab::Installed, "Installed")] {
-                if ui.selectable_label(self.tab == tab, label).clicked() {
+                if ui.add(theme::selectable(theme::Kind::Tab,self.tab == tab, label)).clicked() {
                     self.tab = tab;
                     self.selected = None;
                     self.back_to = None;
@@ -496,7 +496,7 @@ impl Browser {
             // Whole controls move to the next row, never the words inside one.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if ui
-                .add_enabled(self.operation.is_none(), egui::Button::new("Manage sources…"))
+                .add_enabled(self.operation.is_none(), theme::button(theme::Kind::Regular, "Manage sources…"))
                 .clicked()
             {
                 self.panel.get_or_insert_with(Panel::default);
@@ -504,7 +504,7 @@ impl Browser {
             if ui
                 .add_enabled(
                     self.refresh.is_none() && self.operation.is_none(),
-                    egui::Button::new("Refresh"),
+                    theme::button(theme::Kind::Regular, "Refresh"),
                 )
                 .clicked()
             {
@@ -526,7 +526,7 @@ impl Browser {
         }
         if let Some(id) = self.review.clone() {
             if ui
-                .add_enabled(self.can_change(), egui::Button::new("Review and turn on"))
+                .add_enabled(self.can_change(), theme::button(theme::Kind::Regular, "Review and turn on"))
                 .clicked()
             {
                 self.asked = Some((id, true));
@@ -702,9 +702,9 @@ impl Browser {
             let source = self.source_filter.as_ref().map(|r| r.0.clone());
             let shown = source.clone().unwrap_or_else(|| "All sources".to_owned());
             let response = filter_combo(ui, "codemod-source", SOURCE_WIDTH, shown, |ui| {
-                ui.selectable_value(&mut self.source_filter, None, "All sources");
+                theme::selectable_value(ui, &mut self.source_filter, None, "All sources");
                 for repo in &self.sources {
-                    ui.selectable_value(&mut self.source_filter, Some(repo.clone()), &repo.0);
+                    theme::selectable_value(ui, &mut self.source_filter, Some(repo.clone()), &repo.0);
                 }
             });
             if let Some(source) = source {
@@ -723,7 +723,7 @@ impl Browser {
                 .map_or("", |(_, name)| *name);
             filter_combo(ui, "codemod-status", STATUS_WIDTH, name.to_owned(), |ui| {
                 for (status, name) in choices {
-                    ui.selectable_value(&mut self.state_filter, status, name);
+                    theme::selectable_value(ui, &mut self.state_filter, status, name);
                 }
             })
             .on_hover_text(name);
@@ -734,12 +734,12 @@ impl Browser {
             let shown = sorts[usize::from(self.sort == SortBy::Source)].1;
             filter_combo(ui, "codemod-sort", SORT_WIDTH, shown.to_owned(), |ui| {
                 for (sort, name) in sorts {
-                    ui.selectable_value(&mut self.sort, sort, name);
+                    theme::selectable_value(ui, &mut self.sort, sort, name);
                 }
             })
             .on_hover_text(shown);
             self.more_filters_button(ui);
-            if self.filtered() && ui.button("Clear filters").clicked() {
+            if self.filtered() && ui.add(theme::button(theme::Kind::Regular, "Clear filters")).clicked() {
                 self.clear_filters();
             }
         });
@@ -754,7 +754,7 @@ impl Browser {
         } else {
             format!("More filters ({set})")
         };
-        let button = ui.add(egui::Button::new(label).selected(self.more_filters));
+        let button = ui.add(theme::button(theme::Kind::Regular, label).selected(self.more_filters));
         if button.clicked() {
             self.more_filters = !self.more_filters;
         }
@@ -772,9 +772,9 @@ impl Browser {
             .show(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tier_filter, None, "All tiers");
+                    theme::selectable_value(ui, &mut self.tier_filter, None, "All tiers");
                     for tier in [Tier::Visual, Tier::Gameplay] {
-                        ui.selectable_value(&mut self.tier_filter, Some(tier), tier_name(tier));
+                        theme::selectable_value(ui, &mut self.tier_filter, Some(tier), tier_name(tier));
                     }
                 });
                 ui.separator();
@@ -783,13 +783,14 @@ impl Browser {
                     .max_height(height)
                     .min_scrolled_height(height)
                     .show(ui, |ui| {
-                        ui.selectable_value(&mut self.permission_filter, None, "All permissions");
+                        theme::selectable_value(ui, &mut self.permission_filter, None, "All permissions");
                         for (&(permission, words), count) in PERMISSIONS.iter().zip(counts) {
                             // Only what a mod on this tab has, and the one selected.
                             if count == 0 && self.permission_filter != Some(permission) {
                                 continue;
                             }
-                            ui.selectable_value(
+                            theme::selectable_value(
+                                ui,
                                 &mut self.permission_filter,
                                 Some(permission),
                                 format!("{words} ({count})"),
@@ -848,8 +849,8 @@ impl Browser {
                 }
             };
             ui.horizontal(|ui| {
-                apply = ui.add_enabled(allowed, egui::Button::new(label)).clicked();
-                ui.button("Cancel").clicked()
+                apply = ui.add_enabled(allowed, theme::button(theme::Kind::Regular, label)).clicked();
+                ui.add(theme::button(theme::Kind::Regular, "Cancel")).clicked()
             }).inner
         });
         if apply {

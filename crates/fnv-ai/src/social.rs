@@ -45,7 +45,7 @@
 //!   nearest actor that may take part, for whom the starter has a HELLO line (Link From
 //!   blank) and to whom it has a way, within `fAISocialRadiusToTriggerConversationInterior`
 //!   (1000) indoors and `fAISocialRadiusToTriggerConversation` outdoors (not in the
-//!   masters: the indoor value stands in). Only an actor the player stands next to
+//!   masters: seeded at the same 1000 [hypothesis]). Only an actor the player stands next to
 //!   starts one: the player within [`CHAT_NEAR_PLAYER`] of the starter or its partner, in
 //!   the same space [owner's playtest list 5 item 28: "NPC idle conversations trigger too
 //!   far away: the player must stand next to them"; the distance is a stand-in].
@@ -291,7 +291,7 @@ struct Free<'a> {
 }
 
 fn setting(game: &Game, name: &str, default: f32) -> f32 {
-    game.world.forms.setting_f32(name).unwrap_or(default)
+    game.world.setting_f32(name).unwrap_or(default)
 }
 
 /// Whether an actor is in a combat state (Alert, Combat, Lost).
@@ -447,7 +447,7 @@ impl Ai {
             }
             let indoors = matches!(f.at.space, Space::Interior(_));
             let interior = setting(game, "fAISocialRadiusToTriggerConversationInterior", RADIUS);
-            let radius = if indoors { interior } else { setting(game, "fAISocialRadiusToTriggerConversation", interior) };
+            let radius = if indoors { interior } else { setting(game, "fAISocialRadiusToTriggerConversation", RADIUS) };
             let mut near: Vec<(f32, &Free)> = free
                 .iter()
                 .filter(|o| o.actor != f.actor && o.at.space == f.at.space && chats(o.def) && (anywhere || near_player(&f.at) || near_player(&o.at)))

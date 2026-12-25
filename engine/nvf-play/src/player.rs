@@ -583,6 +583,7 @@ impl Plugin for PlayerPlugin {
             .init_resource::<NoClip>()
             .insert_resource(NearAid::from_env())
             .add_systems(Startup, (init_player, crate::control::init_settings))
+            .add_systems(PreUpdate, crate::control::init_settings.run_if(crate::sim::settings_changed))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
             .init_resource::<LookTurn>()
             // A hand-over to the scripts: after the scripts' moves, before they run (#7899).
@@ -868,7 +869,7 @@ fn init_player(mut commands: Commands, d: Res<PlayWorld>, sim: Res<SimState>, mu
         (feet, heading) = (spot.feet, spot.heading);
     }
     commands.insert_resource(Player { heading, pitch: d.pitch_deg.to_radians(), eye_height: EYE_HEIGHT, feet, body_eye: None, body_view: None, placed: None });
-    let settings = MoveSpeeds::from_settings(sim.forms.setting_f32("fMoveBaseSpeed"), sim.forms.setting_f32("fMoveRunMult"));
+    let settings = MoveSpeeds::from_settings(sim.world.setting_f32("fMoveBaseSpeed"), sim.world.setting_f32("fMoveRunMult"));
     let speeds = MoveSpeeds::OBSERVED;
     info!(
         "player speeds: walk {:.1}, run {:.0} units/s (measured in game; fMoveBaseSpeed and fMoveRunMult give {:.0} and {:.0})",
@@ -1248,6 +1249,7 @@ type StepSettings<'w> = (
     Option<ResMut<'w, PlayerControl>>,
     Option<Res<'w, crate::coop_hold::CoopHold>>,
     Option<Res<'w, crate::phys::deferred::PhysStepOffChain>>,
+    Option<Res<'w, crate::control::ControlSettings>>,
 );
 
 /// What slows or speeds the player's steps: crippled legs, a two-handed weapon's run, the
@@ -2068,7 +2070,7 @@ fn step(
     (mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
     (mut blocks, noclip, mut inertia, vats, mut watch): StepHolds,
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
-    (tweaks, mut control, hold, off_chain): StepSettings,
+    (tweaks, mut control, hold, off_chain, control_settings): StepSettings,
     mut jump_events: jump_event::JumpEvents,
 ) {
     let _timed = crate::waits::PHYSICS.enter();
@@ -2367,6 +2369,8 @@ fn step(
             let k = k * reload_pace.as_deref().map_or(1.0, |p| p.0);
             // Speed Mult and the body armour's class, as people's (`StatSpeed`).
             let k = k * stat_pace.as_deref().map_or(1.0, |p| p.0);
+            // `fMoveSneakMult` as a script changed it (#9723): `velocity` has the masters' value.
+            let k = if intent.sneak { k * control_settings.as_deref().map_or(1.0, |s| s.sneak_share()) } else { k };
             // The player's tweak: wading slows the player, the deeper the more [design: docs/design/tweaks.md].
             let wade = tweaks.as_deref().map_or(1.0, |t| t.wading_pace);
             let k = if wade < 1.0 && !c.swimming {
