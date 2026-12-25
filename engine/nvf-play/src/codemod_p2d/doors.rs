@@ -478,14 +478,16 @@ impl Mount {
         mut clear: impl FnMut(&DoorBounds) -> bool,
     ) -> Option<aim::Pick> {
         let origin = Vec3::from_array(self.pos);
-        let forward = self.forward(self.rot).truncate().normalize_or_zero();
+        // A declared rig's model may face any way in its own space, so its
+        // rotation does not say what is ahead. The rider's view does.
+        let ahead = if self.mesh.is_none() && self.phys.is_none() {
+            Vec3::from_array(dir)
+        } else {
+            self.forward(self.rot)
+        };
+        let forward = ahead.truncate().normalize_or_zero();
         let cos_limit = 35_f32.to_radians().cos();
         let eye = Vec3::from_array(eye);
-        // A camera behind the rider can look through a door the mount has its
-        // back to, as on arrival through a gate. Only what lies beyond the
-        // mount is aimed at.
-        let past = (origin - eye).truncate().dot(Vec3::from_array(dir).truncate());
-        let hit = hit.filter(|h| h.distance >= past);
         let mut nearest: Option<(f32, aim::Pick)> = None;
         let entries = bounds.filter_map(|b| {
             let point = Vec3::from_array(b.near);
@@ -505,7 +507,7 @@ impl Mount {
                     source: aim::Source::Bounds,
                 }));
             }
-            Some((b.id, b.entry.filter(|&d| d >= past)?))
+            Some((b.id, b.entry?))
         });
         let range = eye.distance(origin) + self.half.length() + self.reach;
         aim::choose(hit, entries, range, &eligible)
@@ -1806,22 +1808,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_door_between_the_camera_and_the_mount_is_not_aimed_at() {
-        let m = pick_mount(true).unwrap();
-        let eye = [0., -100., 60.];
-        let behind = || {
-            let mut door = panel(1, 0., -80.);
-            door.entry = Some(20.);
-            door
-        };
-        let hit = |id, distance| Some(aim::RayHit { form_id: Some(id), distance });
-        assert!(m.pick_door(eye, LOOK, hit(1, 20.), [behind()].into_iter(), |_| true, |_| true).is_none());
-        assert!(m.pick_door(eye, LOOK, None, [behind()].into_iter(), |_| true, |_| true).is_none());
-        let ahead = panel(2, 0., 80.);
-        let picked = m.pick_door(eye, LOOK, hit(1, 20.), [behind(), ahead].into_iter(), |_| true, |_| true);
-        assert_eq!(picked.unwrap().form_id, 2);
-        let picked = m.pick_door(eye, LOOK, hit(2, 180.), [behind()].into_iter(), |_| true, |_| true);
-        assert_eq!(picked.unwrap().form_id, 2);
+    fn a_rig_modelled_facing_backward_finds_the_door_ahead_of_its_rider() {
+        let mut m = pick_mount(true).unwrap();
+        m.mesh = None;
+        for turn in [0., std::f32::consts::PI] {
+            m.rot = Quat::from_rotation_z(turn).to_array();
+            let pick = |y| m.pick_door(EYE, LOOK, None, [panel(1, 0., y)].into_iter(), |_| true, |_| true);
+            assert!(pick(-80.).is_none());
+            assert_eq!(pick(80.).unwrap().form_id, 1);
+        }
     }
 
     #[test]
