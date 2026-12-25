@@ -332,11 +332,14 @@ impl GetUpEase {
     }
 }
 
+/// An actor getting up: whether its clip still plays, and whether it is limp again (dead, or held by a mod's rig).
+type GettingUp = (Entity, &'static mut GetUpEase, Has<crate::locomotion::Dying>, Has<Corpse>, Has<crate::codemod_rig::RigDown>);
+
 /// After the actors are posed: ease those getting up ([`GetUpEase`]).
 pub(crate) fn ease_get_ups(
     time: Res<Time>,
     mut commands: Commands,
-    mut rising: Query<(Entity, &mut GetUpEase, Has<crate::locomotion::Dying>, Has<Corpse>, Has<crate::codemod_rig::RigDown>)>,
+    mut rising: Query<GettingUp>,
     parents: Query<&ChildOf>,
     mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
 ) {
@@ -1664,7 +1667,7 @@ mod tests {
                 }
                 let places = |world: &mut World| -> Vec<GlobalTransform> {
                     let bones = bones.clone();
-                    world.run_system_once(move |helper: TransformHelper| bones.iter().map(|&e| helper.compute_global_transform(e).unwrap()).collect()).unwrap()
+                    world.run_system_once(move |helper: TransformHelper| bones.iter().map(|&e| helper.compute_global_transform(e).unwrap()).collect::<Vec<_>>()).unwrap()
                 };
                 let pose = |world: &mut World, t: f32| {
                     *world.get_mut::<Transform>(root).unwrap() = root_at(t);
