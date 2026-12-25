@@ -577,6 +577,8 @@ fn a_guests_saves_keep_its_own_code_mod_objects_and_looks() {
         // The host's objects, one of them with the same id, and their looks.
         for (net, id) in [(1, "own"), (2, "theirs")] {
             let bound = bridge.coop_apply_host_vehicle(&CoopVehicle {
+                space: None,
+                parked: false,
                 pivots: Vec::new(),
                 power_limit: 0.5,
                 object: Some((id.into(), Some("the host's".into()))),

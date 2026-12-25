@@ -3,7 +3,8 @@
 //!
 //! - **Vehicles.** The host sends each of its live vehicles ([`Msg::Vehicle`]: which mod and
 //!   key define it, where it stands, its owner, upgrades, bobblehead and paint), again when
-//!   its look changes, whole to a guest that joins, then [`Msg::Gone`] when it despawns, and
+//!   its look, space or parking changes, whole to a guest that joins, then [`Msg::Gone`]
+//!   when it despawns or its mod withdraws it, and
 //!   its dents ([`Msg::Dents`]) when they change. A guest's game stands each one up from its
 //!   own copy of the mod (`Phase2dBridge::coop_apply_host_vehicle`): the local mod's own
 //!   nameless vehicle of that mod and key if it spawned one (so the mod's handle, its E key
@@ -11,7 +12,9 @@
 //!   which the mod takes over by spawning the host's ID. An object with an ID that the guest
 //!   had itself is never the host's: it is out of the world until the guest leaves. A guest
 //!   simulates none of them: each is a kinematic body where the host's pose stream
-//!   (`crate::coop_vehicle_seats::Msg::VehiclePose`) puts it. A vehicle a guest's mod spawns
+//!   (`crate::coop_vehicle_seats::Msg::VehiclePose`) puts it. A streamed-out vehicle keeps
+//!   its identity and takes its resting pose from the record in its own space. Its trunk
+//!   remains on the host. A vehicle a guest's mod spawns
 //!   that the host has no counterpart for is ignored: neither drawn, seated nor simulated
 //!   [design: a guest's world is the host's; the vehicles in it are the host's].
 //! - **Trunks [design: shared by all players, no duping].** Each vehicle has one trunk, the
@@ -37,6 +40,7 @@
 //! (the trunk's save keeps none either).
 
 use bevy::prelude::*;
+use fnv_save::SavedObjectSpace;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -271,7 +275,14 @@ impl Msg {
                         w.u8(1).u8(p.rgb[0]).u8(p.rgb[1]).u8(p.rgb[2]).u8(p.stage).str(&p.material).str(&p.dir);
                     }
                 }
-                // No trailer for ordinary vehicles, including legacy recordings.
+                // Zero cannot start a pivot list. Unscoped records keep their old bytes.
+                if let Some(space) = v.space {
+                    let (kind, id) = match space {
+                        SavedObjectSpace::Exterior(id) => (0, id),
+                        SavedObjectSpace::Interior(id) => (1, id),
+                    };
+                    w.u8(0).u8(kind).u32(id).u8(u8::from(v.parked));
+                }
                 if !v.pivots.is_empty() {
                     write_pivots(&mut w, &v.pivots);
                 }
@@ -430,8 +441,22 @@ impl Msg {
                     }
                     _ => return None,
                 };
+                let (space, parked) = if r.0.first() == Some(&0) {
+                    r.u8()?;
+                    let space = match r.u8()? {
+                        0 => SavedObjectSpace::Exterior(r.u32()?),
+                        1 => SavedObjectSpace::Interior(r.u32()?),
+                        _ => return None,
+                    };
+                    let parked = match r.u8()? { 0 => false, 1 => true, _ => return None };
+                    (Some(space), parked)
+                } else {
+                    (None, false)
+                };
                 let pivots = if r.done() { Vec::new() } else { read_pivots(&mut r)? };
                 Msg::Vehicle(CoopVehicle {
+                    space,
+                    parked,
                     pivots,
                     power_limit,
                     object,
@@ -1052,6 +1077,16 @@ fn host_tick(
                 info!("vehicle share: player {} left before its grants arrived: {back} units back in the trunks", peer + 1);
             }
         }
+        // Recheck existing views when the host streams out a vehicle or the viewer
+        // walks away. Already granted transfers still settle through Ack or peer_left.
+        for net in share.trunks.watched() {
+            for peer in share.trunks.viewers(net) {
+                if !bridge.can_view_trunk(net, tables.spots.get(&peer).copied()) {
+                    share.trunks.close(peer, net);
+                    send_to(tables, peer, &Msg::Trunk { net, items: Vec::new() });
+                }
+            }
+        }
         for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
             if !guests.contains(&from) {
                 continue;
@@ -1062,7 +1097,9 @@ fn host_tick(
                     if let Some(&actor)=tables.actors.get(&from){bridge.queue_rig_door(actor,from,door);}
                 }
                 Msg::Open { net } => {
-                    if share.trunks.open(&mut store, from, net) {
+                    if bridge.can_view_trunk(net, tables.spots.get(&from).copied())
+                        && share.trunks.open(&mut store, from, net)
+                    {
                         // Its first contents go with the next send to every viewer.
                         share.trunk_sent.remove(&net);
                         info!("vehicle share: player {} opened the trunk of host vehicle {net}", from + 1);
@@ -1437,7 +1474,7 @@ fn guest_tick(
                 .is_some_and(|m| matches!(m.mode, Mode::Container(id) if id == v.container));
             v.age += dt;
             v.shown |= showing;
-            let gone = bridge.coop_token(v.net).is_none();
+            let gone = bridge.coop_trunk_view(v.net).is_none();
             (v.shown && !showing) || (!v.shown && v.age > VIEW_OPEN_WAIT) || gone
         }
         None => false,
@@ -1542,6 +1579,8 @@ mod tests {
     #[test]
     fn every_message_round_trips_and_bad_ones_are_refused() {
         let vehicle = CoopVehicle {
+            space: None,
+            parked: false,
             pivots: Vec::new(),
             power_limit: 0.25,
             object: None,
@@ -1565,6 +1604,11 @@ mod tests {
             Msg::Pivots { net: NET, nodes: vec![("x".repeat(44), [0., 0., 0., 1.]); 16] },
             Msg::Vehicle(CoopVehicle { pivots: vec![("turret".into(), [0., 0., 0., 1.])], ..vehicle.clone() }),
             Msg::Vehicle(CoopVehicle { power_limit: 1.0, ..vehicle.clone() }),
+            Msg::Vehicle(CoopVehicle {
+                space: Some(SavedObjectSpace::Interior(5)),
+                pivots: vec![("pivot".into(), [0., 0., 0., 1.])],
+                ..vehicle.clone()
+            }),
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle {
                 object: Some(("i".repeat(64), Some("x".repeat(255)))),
@@ -1592,6 +1636,16 @@ mod tests {
         assert_eq!(Msg::decode(&[]), None);
         assert_eq!(Msg::decode(&Msg::Take { net: NET, req: 1, base: STIMPAK, count: 0 }.encode()), None, "nothing to take");
         assert_eq!(Msg::decode(&Msg::Open { net: 0 }.encode()), None, "no vehicle");
+        let mut parked = Msg::Vehicle(CoopVehicle {
+            space: Some(SavedObjectSpace::Exterior(5)), parked: true, ..vehicle.clone()
+        }).encode();
+        let end = parked.len();
+        assert_eq!(Msg::decode(&parked[..end - 1]), None);
+        parked[end - 1] = 2;
+        assert_eq!(Msg::decode(&parked), None, "invalid parking flag");
+        parked[end - 1] = 1;
+        parked[end - 6] = 2;
+        assert_eq!(Msg::decode(&parked), None, "invalid space kind");
         let far = Msg::Vehicle(CoopVehicle { pos: [0.0, 0.0, -470_000.0], ..vehicle });
         assert_eq!(Msg::decode(&far.encode()), None, "out of the world");
         assert!(Msg::Granted { req: 1, count: 1 }.from_host());

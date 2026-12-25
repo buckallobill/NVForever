@@ -64,6 +64,7 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
         assert!(st.pending_cleanup_trunks.is_empty());
     }
     assert_eq!(b.parked_objects(&own)[0].persist_id, "first");
+    assert!(heard_from(&b).iter().all(|v| v.net != a.get()), "the mod withdrew this one");
     b.set_object_headlight_mode(a, 2);
     b.set_object_headlight_mode(a, 3);
     b.set_coop_guest_mode(true);
@@ -134,13 +135,7 @@ fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
     assert_eq!(partial.vehicles[1].trunk_items[0].item, 456);
 }
 
-#[test]
-fn collision_cell_removal_and_return_streams_the_same_handle_once() {
-    use crate::phys::{cells::Space, PhysState};
-    let b = Phase2dBridge::new();
-    let own = owner("objects");
-    define(&b, &own, false);
-    let t = persistent(&b, &own, 1, "slot");
+fn vehicle_world(b: &Phase2dBridge) -> World {
     let mut world = World::new();
     world.insert_resource(b.clone());
     world.init_resource::<crate::furniture::PlayerSeat>();
@@ -153,6 +148,17 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
         body_view: None,
         placed: None,
     });
+    world
+}
+
+#[test]
+fn collision_cell_removal_and_return_streams_the_same_handle_once() {
+    use crate::phys::{cells::Space, PhysState};
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, false);
+    let t = persistent(&b, &own, 1, "slot");
+    let mut world = vehicle_world(&b);
     let mut phys = PhysState::default();
     let cell = phys.cell_at([1.0, 200.0, 50.0]);
     phys.cells.insert(cell, Default::default());
@@ -173,7 +179,11 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
         .is_none());
     assert!(b.render_snapshot().is_empty());
     assert!(b.vehicles_snapshot().is_empty());
-    assert!(b.coop_host_vehicles().is_empty());
+    let parked = heard_from(&b);
+    assert_eq!(parked.len(), 1);
+    assert!(parked[0].parked);
+    assert_eq!(parked[0].net, t.get());
+    assert_eq!(parked[0].space, Some(SavedObjectSpace::Exterior(world.resource::<PhysState>().worldspace)));
     assert!(b.engine_mount_actor(t, 0, PLAYER_REF).is_err());
     {
         let mut phys = world.resource_mut::<PhysState>();
@@ -214,6 +224,151 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
     world.resource_mut::<PhysState>().reset(Space::Exterior);
     world.run_system_once(pre_physics_vehicles).unwrap();
     assert_eq!(world.resource::<PhysState>().world.driven_vehicle_anchors().len(), 2);
+}
+
+#[test]
+fn parked_guest_keeps_one_copy_at_rest_only_in_its_own_space() {
+    use crate::phys::{cells::Space, PhysState};
+    let own = owner("objects");
+    let (host, guest) = (Phase2dBridge::new(), Phase2dBridge::new());
+    define(&host, &own, true);
+    define(&guest, &own, true);
+    let t = persistent(&host, &own, 1, "slot");
+    let outside = SavedObjectSpace::Exterior(5);
+    host.lock().reconcile_objects(outside, |_| true);
+    guest.set_coop_guest_mode(true);
+    let mut world = vehicle_world(&guest);
+    world.init_resource::<PhysState>();
+    world.resource_mut::<PhysState>().worldspace = 5;
+    let live = heard_from(&host).remove(0);
+    guest.coop_apply_host_vehicle(&live);
+    let copy = persistent(&guest, &own, 2, "slot");
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    guest.set_remote_vehicle_pose(copy, [90.; 3], live.rot, 10.);
+    guest.sync_remote_seats(copy, &[Some(42)]);
+
+    host.lock().reconcile_objects(SavedObjectSpace::Interior(5), |_| true);
+    let parked = heard_from(&host).remove(0);
+    assert!(!live.same_look(&parked));
+    assert!(parked.parked);
+    assert_eq!(parked.space, Some(outside));
+    assert_eq!(guest.coop_apply_host_vehicle(&parked), CoopBind::Updated);
+    guest.set_remote_vehicle_pose(copy, [80.; 3], live.rot, 10.);
+    let state = guest.get_vehicle_state(&own, copy).unwrap();
+    assert_eq!((state.pos, state.speed_kmh), (live.pos, 0.));
+    assert!(guest.vehicles_snapshot().is_empty(), "drop the old motion stream");
+    assert!(!guest.is_actor_seated(42));
+    assert!(guest.validate_mount(&own, copy, 0, PLAYER_REF).is_err());
+    assert!(guest.validate_open_trunk(&own, copy).is_ok());
+    assert_eq!(guest.render_snapshot()[0].token, copy);
+
+    let pid = guest.lock().vehicles[&copy].phys_id;
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_some());
+    for (space, id) in [(Space::Interior(5), 5), (Space::Exterior, 6)] {
+        world.resource_mut::<PhysState>().space = space;
+        world.resource_mut::<PhysState>().worldspace = id;
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_none());
+        assert!(guest.render_snapshot().is_empty());
+        assert!(guest.validate_open_trunk(&own, copy).is_err());
+        assert!(guest.get_vehicle_state(&own, copy).is_err());
+        assert_eq!(guest.coop_token(t.get()), Some(copy));
+    }
+    world.resource_mut::<PhysState>().worldspace = 5;
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(world.resource::<PhysState>().world.vehicle_state(pid).is_some());
+    host.test_set_vehicle_pose(t, [55.; 3], live.rot);
+    let moved = heard_from(&host).remove(0);
+    assert!(!parked.same_look(&moved));
+    guest.coop_apply_host_vehicle(&moved);
+    assert_eq!(guest.render_snapshot()[0].pos, moved.pos);
+    host.lock().reconcile_objects(outside, |_| true);
+    let back = heard_from(&host).remove(0);
+    assert!(!moved.same_look(&back));
+    assert_eq!(guest.coop_apply_host_vehicle(&back), CoopBind::Updated);
+    assert_eq!(guest.render_snapshot().len(), 1);
+    assert_eq!(guest.vehicles_snapshot()[0].token, copy);
+    assert_eq!(guest.vehicles_snapshot()[0].pos, moved.pos);
+    guest.set_remote_vehicle_pose(copy, [56.; 3], live.rot, 1.);
+    guest.coop_apply_host_vehicle(&back);
+    assert_eq!(guest.render_snapshot()[0].pos, [56.; 3], "no rewind on resend");
+}
+
+#[test]
+fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
+    use crate::coop_tables::{game, Tables};
+    use crate::coop_vehicles::{sync, CoopVehicles, Msg};
+    use bevy::ecs::message::Messages;
+
+    fn send(world: &mut World, requests: &[Msg]) -> Vec<(u32, Msg)> {
+        world.resource_mut::<Tables>().actions_in = requests.iter()
+            .map(|m| (1, 0, game::VEHICLES, m.encode())).collect();
+        world.run_system_once(sync).unwrap();
+        std::mem::take(&mut world.resource_mut::<Tables>().actions_out).into_iter()
+            .map(|(to, _, blob)| (to, Msg::decode(&blob).unwrap())).collect()
+    }
+
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let host = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&host, &own, true);
+    let t = persistent(&host, &own, 1, "slot");
+    let net = t.get();
+    let outside = SavedObjectSpace::Exterior(5);
+    host.lock().reconcile_objects(outside, |_| true);
+    host.set_vehicle_paint(t, Some(crate::vehicle_custom::VehiclePaintSpec::new([10, 200, 10], 1, None, None)));
+    assert!(host.lock().record_impact_dent(t, 900. * 30. / 3.6, [1., 284., 50.], [0., 1., 0.], None));
+    host.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items.push(SavedVehicleTrunkItem { item: item.0, count: 3 });
+
+    let mut world = World::new();
+    world.insert_resource(sim);
+    world.insert_resource(host.clone());
+    world.insert_resource(State::new(crate::PlayState::Playing));
+    world.init_resource::<NextState<crate::PlayState>>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.init_resource::<CoopVehicles>();
+    world.init_resource::<Time>();
+    world.resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+    let mut tables = Tables { on: true, host: true, me: Some(0), ..default() };
+    tables.names.insert(1, "guest".into());
+    world.insert_resource(tables);
+    assert!(send(&mut world, &[]).iter().any(|(_, m)| matches!(m, Msg::Vehicle(v) if v.net == net && !v.parked)));
+
+    host.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| true);
+    let changes = send(&mut world, &[]);
+    assert!(changes.iter().all(|(_, m)| !matches!(m, Msg::Gone { .. })));
+    assert!(changes.iter().any(|(_, m)| matches!(m, Msg::Vehicle(v) if v.net == net && v.parked)));
+    world.resource_mut::<Tables>().names.insert(2, "joining".into());
+    let joined = send(&mut world, &[]);
+    assert!(joined.iter().any(|(to, m)| *to == 2 && matches!(m, Msg::Vehicle(v)
+        if v.net == net && v.parked && v.space == Some(outside) && v.paint.is_some())));
+    assert!(joined.iter().any(|(to, m)| *to == 2 && matches!(m, Msg::Dents { net: n, dents } if *n == net && dents.len() == 1)));
+
+    for spot in [(9, [1., 200., 50.]), (5, [5000.; 3])] {
+        world.resource_mut::<Tables>().spots.insert(1, spot);
+        send(&mut world, &[Msg::Open { net }]);
+        assert_eq!(host.test_trunk_id(t), None);
+    }
+    world.resource_mut::<Tables>().spots.insert(1, (5, [1., 100., 50.]));
+    let opened = send(&mut world, &[Msg::Open { net }]);
+    assert!(opened.contains(&(1, Msg::Trunk { net, items: vec![(item.0, 3)] })));
+    let trunk = host.test_trunk_id(t).unwrap();
+    let taken = send(&mut world, &[Msg::Take { net, req: 1, base: item.0, count: 1 }]);
+    assert!(taken.contains(&(1, Msg::Granted { req: 1, count: 1 })));
+    host.lock().reconcile_objects(outside, |_| true);
+    send(&mut world, &[Msg::Ack { req: 1 }]);
+    assert_eq!(host.test_trunk_id(t), Some(trunk));
+    assert_eq!(world.resource_mut::<crate::sim::SimState>().world.item_count(FormId(trunk), item).unwrap(), 2);
+
+    host.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| true);
+    send(&mut world, &[]);
+    host.lock().retire_vehicle(t);
+    assert!(send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
+    assert!(!send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
 }
 
 #[test]
