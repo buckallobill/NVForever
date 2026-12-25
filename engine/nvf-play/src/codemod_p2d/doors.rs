@@ -69,8 +69,10 @@ pub(super) struct State {
     dismount: bool,
     policies: BTreeMap<HandleToken, Policy>,
     any_enabled: bool,
-    /// The player is a passenger of a car whose driver has a load door at hand.
-    passenger_door: bool,
+    /// A load door within reach of the car the player rides in while someone else drives it.
+    passenger_door: Option<u32>,
+    /// What the passenger's door check last logged: (car found, door in reach).
+    passenger_seen: Option<(bool, Option<u32>)>,
     colliders: BTreeMap<HandleToken, u32>,
     bounds: BTreeMap<HandleToken, super::rig_box::RigBounds>,
     pub(super) rigs: BTreeMap<HandleToken, ([f32; 3], [f32; 4], f32)>,
@@ -589,9 +591,13 @@ pub(crate) fn pick(
     let mut st = b.lock();
     // Skip even the bike marker queries without an enabled policy. Let the
     // normal cleanup run once on dismount or when a policy is withdrawn.
-    st.doors.passenger_door = false;
-    if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() && !st.rides_with_a_driver() {
-        return;
+    st.doors.passenger_door = None;
+    let aboard = st.rides_with_a_driver();
+    if !aboard {
+        st.doors.passenger_seen = None;
+        if !st.doors.any_enabled && !st.doors.mounted && st.doors.pending.is_none() {
+            return;
+        }
     }
     let mesh = ride.as_deref().and_then(|r| bikes.door_ride(r));
     st.doors.ride = mesh;
@@ -618,10 +624,36 @@ pub(crate) fn pick(
         st.doors.policies.keys().find_map(|&t| st.mount_for(t, PLAYER_REF))
     };
     st.doors.mounted = mount.is_some();
-    // A passenger is given the driver's pick, to hold their own activate back from it.
-    let riding = st.passenger_mount();
-    let picked = (|| {
-        let m = riding.as_ref().or(mount.as_ref())?;
+    // A passenger keeps their own activate while the car is at a load door. Any door in its
+    // reach counts: this game's copy of the driver is not asked where they look, and no line of
+    // sight is taken past the other people aboard.
+    let riding = aboard.then(|| st.passenger_mount()).flatten();
+    st.doors.passenger_door = riding.as_ref().and_then(|m| {
+        let sim = sim.as_deref()?;
+        let here = loc.as_deref()?;
+        if here.interior.is_some() {
+            return None;
+        }
+        let origin = space::to_bevy(m.volume().0);
+        visuals.iter().find_map(|(r, aabb, gt, visible)| {
+            if !visible.get() || sim.refs.get(FormId(r.0))?.teleport.is_none() {
+                return None;
+            }
+            link(sim, r.0, here.world)?;
+            let (c, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            let near = space::to_game(aim::nearest_box_point(origin, &gt.affine(), c, half)?);
+            m.reaches(near).then_some(r.0)
+        })
+    });
+    let seen = aboard.then(|| (riding.is_some(), st.doors.passenger_door));
+    if seen != st.doors.passenger_seen {
+        if let Some((car, door)) = seen {
+            info!("vehicle door: riding as a passenger, car found {car}, door in reach {door:08X?}");
+        }
+        st.doors.passenger_seen = seen;
+    }
+    st.doors.target = (|| {
+        let m = mount.as_ref().filter(|_| !aboard)?;
         let p = player.as_deref()?;
         let physics = phys.as_deref_mut()?;
         let here = loc.as_deref()?;
@@ -698,8 +730,6 @@ pub(crate) fn pick(
         )?;
         Some((m.token, picked))
     })();
-    st.doors.passenger_door = riding.is_some() && picked.is_some();
-    st.doors.target = picked.filter(|_| riding.is_none());
     activate_mount(
         &mut st,
         mount,
@@ -829,7 +859,7 @@ impl Phase2dBridge {
     }
     pub fn reserve_activate(&self) -> bool {
         let st = self.lock();
-        st.doors.pending.is_some() || st.doors.target.is_some() || st.doors.passenger_door
+        st.doors.pending.is_some() || st.doors.target.is_some() || st.doors.passenger_door.is_some()
     }
     pub(crate) fn door_target(
         &self,
