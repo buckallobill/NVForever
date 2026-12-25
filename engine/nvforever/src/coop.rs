@@ -5466,16 +5466,24 @@ pub struct LitPuppets(pub std::collections::HashSet<u32>);
 const PIPBOY_UP: u8 = 2;
 
 /// The puppets whose players have their Pip-Boy up and are in this place: their arms are
-/// raised (`puppet_pipboy.rs`). Not one that is down or lost.
-fn peer_pipboys(coop: Res<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<crate::puppet_pipboy::PeerPipboys>>) {
+/// raised (`puppet_pipboy.rs`). Not one that is down or lost, nor one in a vehicle: the
+/// raise turns the whole upper body for a player on their feet, which tips a rider over and
+/// takes their hands off the bars.
+fn peer_pipboys(
+    coop: Res<Coop>,
+    loc: Option<Res<Location>>,
+    vehicles: Option<Res<crate::vehicle_passengers::VehiclePassengersState>>,
+    out: Option<ResMut<crate::puppet_pipboy::PeerPipboys>>,
+) {
     let Some(mut out) = out else { return };
     let here = loc.as_deref().map(place_of);
+    let rides = |id: u8| vehicles.as_deref().is_some_and(|v| v.has_a_seat(id));
     let mut want: Vec<u32> = coop
         .peers
         .iter()
         .filter_map(|(&id, p)| {
             let s = p.samples.back().map(|&(_, s)| s)?;
-            (Some(s.place) == here && !p.lost && s.pipboy == PIPBOY_UP && !s.has(flag::DOWN)).then(|| p.reference(id))
+            (Some(s.place) == here && !p.lost && s.pipboy == PIPBOY_UP && !s.has(flag::DOWN) && !rides(id)).then(|| p.reference(id))
         })
         .collect();
     want.sort_unstable();
@@ -7077,6 +7085,29 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
         app.update();
         assert!(wants(&app).is_empty(), "lost");
+    }
+
+    /// A player who opens their Pip-Boy in a vehicle's seat keeps the pose of that seat here;
+    /// once they are out, their arm comes up as for anyone on their feet.
+    #[test]
+    fn a_seated_players_pipboy_leaves_their_puppets_pose() {
+        use crate::vehicle_passengers::{VehicleOccupant, VehiclePassengersState};
+        let mut app = App::new();
+        app.init_resource::<crate::puppet_pipboy::PeerPipboys>();
+        app.insert_resource(Location { world: 0xA001, interior: None });
+        app.insert_resource(Coop::new("A".into()));
+        app.init_resource::<VehiclePassengersState>();
+        app.add_systems(Update, peer_pipboys);
+        set_peer(&mut app, Some(PlayerState { pipboy: PIPBOY_UP, ..PlayerState::at(Place::Exterior(0xA001), [0.0; 3], 0.0) }));
+        let wants = |app: &App| app.world().resource::<crate::puppet_pipboy::PeerPipboys>().0.clone();
+        let sit = |app: &mut App, who: VehicleOccupant| {
+            app.world_mut().resource_mut::<VehiclePassengersState>().put_in_seat((7, 0), who);
+            app.update();
+        };
+        sit(&mut app, VehicleOccupant::Player(1));
+        assert!(wants(&app).is_empty(), "in the seat");
+        sit(&mut app, VehicleOccupant::Player(0));
+        assert_eq!(wants(&app), vec![PUPPET_REF + 1], "another player has the seat");
     }
 
     /// A peer's optional-lane item use reaches its puppet once while the peer is here and

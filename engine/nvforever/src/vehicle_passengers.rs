@@ -827,6 +827,17 @@ impl VehiclePassengersState {
         Some(from)
     }
 
+    /// Whether the player `peer` has a seat in any vehicle.
+    pub fn has_a_seat(&self, peer: u8) -> bool {
+        self.seats.values().any(|o| *o == VehicleOccupant::Player(peer))
+    }
+
+    /// Put `who` in a seat (vehicle, seat index) of the table.
+    #[cfg(test)]
+    pub fn put_in_seat(&mut self, seat: (u32, usize), who: VehicleOccupant) {
+        self.seats.insert(seat, who);
+    }
+
     /// Return the current seat table (for tests).
     #[cfg(test)]
     pub fn seat_assignments(&self) -> &BTreeMap<(u32, usize), VehicleOccupant> {
