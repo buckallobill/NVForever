@@ -4657,6 +4657,7 @@ fn drive_phase2b_play(
                 if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host) {
                     let velocity = p.codemod_get_velocity(actor).unwrap_or_default();
                     let msg = crate::coop_vehicle_seats::Msg::Shove { actor, velocity };
+                    t.own_throw_told |= actor == FormId::PLAYER_REF.0;
                     t.send(crate::coop_tables::game::EVERYONE, crate::coop_tables::game::VEHICLE_SEATS, msg.encode());
                 }
             }

@@ -613,7 +613,9 @@ and its tests named here]
   its ragdoll has the bones, so the body falls from what was drawn and not from the game's
   own standing pose; also when the mod releases its claim in the same step as the fall
   (`codemod_motion::hold_fallen`, unit test
-  `a_knocked_down_actor_falls_from_the_pose_its_mod_drew_last`). [design]
+  `a_knocked_down_actor_falls_from_the_pose_its_mod_drew_last`). In co-op the other players'
+  copies of a player in a mod's pose do the same (`rider_pose::Kept`), and are thrown as the
+  player was (docs/spec-notes/ragdoll.md, "A player's knockdown is thrown on every screen"). [design]
 - NPC intent is only the walking system's velocity; their facing is taken from it, and
   their stance from the physics body and the companion crouch (no aim or path corners).
 - `anim-events`: the engine derives events from what changed between an actor's frames

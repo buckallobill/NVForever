@@ -109,7 +109,7 @@ type Shown = (
     &'static GlobalTransform,
     Option<&'static mut KnockedOut>,
     Has<Dying>,
-    Has<Corpse>,
+    Option<&'static mut Corpse>,
     Option<&'static crate::outfits::Dressed>,
     Option<&'static mut ActorIdle>,
 );
@@ -184,7 +184,7 @@ fn show_knockouts(
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let now = time.elapsed_secs();
-    for (e, r, rig, lo, mut t, gt, ko, dying, corpse, dressed, idle) in &mut actors {
+    for (e, r, rig, lo, mut t, gt, ko, dying, mut corpse, dressed, idle) in &mut actors {
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
@@ -248,7 +248,10 @@ fn show_knockouts(
             Phase::Down if down => {
                 // Pushed again while it lies: shove the body.
                 if let Some(dv) = rt.game.take_shove(id) {
-                    if let Some((pelvis, _)) = pelvis_head(rig, &globals) {
+                    if let Some(c) = corpse.as_deref_mut().filter(|c| !c.live && !c.laid_out) {
+                        // Its ragdoll starts yet: with this throw.
+                        c.velocity = std::array::from_fn(|i| c.velocity[i] + dv[i]);
+                    } else if let Some((pelvis, _)) = pelvis_head(rig, &globals) {
                         pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point: nvf_play::space::to_game(pelvis), dv });
                     }
                 }
@@ -271,7 +274,7 @@ fn show_knockouts(
             }
             Phase::Down => {
                 let lying = pelvis_head(rig, &globals);
-                if corpse {
+                if corpse.is_some() {
                     if let Some(p) = phys.as_deref_mut() {
                         p.world.remove_ragdoll(r.0);
                     }

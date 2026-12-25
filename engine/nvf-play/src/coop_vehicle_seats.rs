@@ -163,7 +163,10 @@ pub enum Msg {
         active: bool,
     },
     Launch { peer: u8, motion: Launch },
-    /// Observer velocity for a host player or NPC. The normal pose stream owns recovery.
+    /// Host -> Everyone: how the body of an NPC, of the host's player (the player's own
+    /// reference) or of another player (its stand-in's) is thrown, when it lies knocked
+    /// down. It knocks nobody down, and is used once. The normal pose stream owns recovery.
+    /// Guest -> Host: how the guest's own body is thrown (`actor` the player's reference).
     Shove { actor: u32, velocity: [f32; 3] },
     /// Guest -> Host: throw me out of this vehicle; `peer` and `actor` are not read.
     /// Host -> Everyone: `peer`, or with [`NO_PEER`] the host's `actor`, was thrown out of it
