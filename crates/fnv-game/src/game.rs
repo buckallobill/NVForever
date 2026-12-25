@@ -2826,6 +2826,10 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// Host alias to local scene clone for this session only.
+    pub(crate) coop_scene_clones: BTreeMap<FormId, FormId>,
+    pub(crate) coop_scene_refs: BTreeMap<FormId, crate::ext_state::nvse_data::GuestScene>,
+    pub coop_scene_partition: bool,
     /// This guest's host did not agree to casino weapon checks. Local dialogue must skip them too.
     pub coop_skip_weapon_checks: bool,
     pub coop_no_friendly_fire: bool,
@@ -4835,6 +4839,9 @@ impl<'a> Game<'a> {
             coop_trigger_run: None,
             guest_quest_pass: false,
             coop_guest: false,
+            coop_scene_clones: BTreeMap::new(),
+            coop_scene_refs: BTreeMap::new(),
+            coop_scene_partition: false,
             coop_skip_weapon_checks: false,
             coop_no_friendly_fire: false,
             coop_host_destruction: false,

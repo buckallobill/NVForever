@@ -143,6 +143,8 @@ pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// The guest and host agreed to casino weapon checks.
 pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
+/// Temporary scene placements with guest-local base identities.
+pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;

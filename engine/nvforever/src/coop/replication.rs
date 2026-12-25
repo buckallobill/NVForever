@@ -79,7 +79,7 @@
 //! Solo: every system returns at once without a lobby (R1).
 
 use super::*;
-use fnv_extender::nvse_data::is_clone_alias;
+use fnv_game::ext_state::nvse_data::is_clone_alias;
 use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Impact, ItemData, Loose, PoseBone, Shadow, Shot, ShotGate, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -393,6 +393,8 @@ pub(super) struct Repl {
     refreshed: Vec<u32>,
     // The host's.
     shadows: HashMap<u8, Shadow>,
+    scenes: HashMap<u8, SceneShadow>,
+    removed_scenes: Vec<u32>,
     /// References to send whole to a guest (a digest differed, or the stream started again).
     forced: HashMap<u8, BTreeSet<u32>>,
     /// The host's: when each reference's last change went to each guest. A digest is
@@ -580,6 +582,177 @@ fn extra_of(d: &ItemData) -> fnv_sim::inventory::Extra {
     fnv_sim::inventory::Extra { condition: d.condition.filter(|c| *c < 1.0), owner: d.owner.map(FormId), mods: d.mods, magazine: d.magazine.map(u32::from), ..Default::default() }
 }
 
+fn scene_removed(r: &mut Repl, moved: &mut Vec<u32>, id: FormId) {
+    r.enabled_heard.remove(&id.0);
+    r.refreshed.push(id.0);
+    moved.push(id.0);
+    r.removed_scenes.push(id.0);
+    if r.carrying.is_some_and(|(held, _)| held == id.0) {
+        r.carrying = None;
+    }
+}
+
+/// Each negotiated peer has its own compact wire aliases. Keep them stable
+/// while any placement of the alias remains in the advertised set.
+#[derive(Default)]
+struct SceneShadow {
+    started: bool,
+    sent: std::collections::BTreeMap<FormId, (FormId, repl::Scene)>,
+}
+
+fn fits_scenes((placements, aliases, bytes): (usize, usize, usize)) -> bool {
+    placements <= repl::MAX_SCENES && aliases <= repl::MAX_SCENE_ALIASES && bytes <= repl::MAX_SCENE_BYTES
+}
+
+impl SceneShadow {
+    fn changes(&mut self, area: &[FormId], sweep: bool, mut describe: impl FnMut(FormId) -> Option<repl::Scene>) -> Vec<Change> {
+        use fnv_game::ext_state::nvse_data::{CLONE_BASE, CLONE_LOCAL, WIRE_MAX};
+        let mut out = Vec::new();
+        if !self.started {
+            out.push(Change { reference: 0, value: Value::SceneGone });
+            self.started = true;
+        }
+        if sweep && !self.sent.is_empty() {
+            let here: HashSet<_> = area.iter().copied().filter(|id| id.is_dynamic()).collect();
+            self.sent.retain(|id, _| {
+                if here.contains(id) {
+                    return true;
+                }
+                out.push(Change { reference: id.0, value: Value::SceneGone });
+                false
+            });
+        }
+        for &id in area {
+            if !id.is_dynamic() {
+                continue;
+            }
+            let scene = describe(id).filter(repl::Scene::valid);
+            if self.sent.get(&id).is_some_and(|(raw, old)| scene.as_ref().is_none_or(|s| {
+                raw.0 != s.alias || old.original != s.original || s.deleted
+            })) {
+                self.sent.remove(&id);
+                out.push(Change { reference: id.0, value: Value::SceneGone });
+            }
+            let Some(mut scene) = scene.filter(|s| !s.deleted) else { continue };
+            let raw = FormId(scene.alias);
+            // Nothing new since it was sent: it is admitted already, so nothing is counted again.
+            if let Some((sent_as, old)) = self.sent.get(&id) {
+                scene.alias = old.alias;
+                if *sent_as == raw && *old == scene {
+                    continue;
+                }
+                scene.alias = raw.0;
+            }
+            let base = if raw.0 < CLONE_BASE { CLONE_LOCAL } else { CLONE_BASE };
+            let mut wires = BTreeSet::new();
+            let mut wire = None;
+            let mut bytes = scene.fields.len();
+            for (&other, (alias, prev)) in &self.sent {
+                wires.insert(prev.alias);
+                if other != id {
+                    bytes += prev.fields.len();
+                }
+                if *alias == raw {
+                    wire = Some(prev.alias);
+                }
+            }
+            let count = self.sent.len() + usize::from(!self.sent.contains_key(&id));
+            if !fits_scenes((count, wires.len() + usize::from(wire.is_none()), bytes)) {
+                if self.sent.remove(&id).is_some() {
+                    out.push(Change { reference: id.0, value: Value::SceneGone });
+                }
+                continue;
+            }
+            scene.alias = wire.unwrap_or_else(|| (base + 1..=base + WIRE_MAX).find(|n| !wires.contains(n)).expect("more wire IDs than admitted aliases"));
+            if self.sent.get(&id).is_none_or(|(_, old)| old != &scene) {
+                self.sent.insert(id, (raw, scene.clone()));
+                out.push(Change { reference: id.0, value: Value::Scene(Box::new(scene)) });
+            }
+        }
+        out
+    }
+}
+
+fn describe_scene(world: &fnv_sim::World, r: FormId, game: &fnv_game::Game) -> Option<repl::Scene> {
+    let s = world.peek(r)?;
+    if !is_clone_alias(s.base) || !r.is_dynamic() || s.deleted() || s.player_drop || world.is_transient_reference(r) {
+        return None;
+    }
+    let scene = world.temporary_scene_placement(r)?;
+    let fields = game.scene_fields(s.base, scene.model_override);
+    if !fields.supported(game.data, world.forms.sig(scene.original)?) {
+        return None;
+    }
+    let value = repl::Scene {
+        alias: s.base.0, original: scene.original.0, fields: serde_json::to_vec(&fields).ok()?, count: s.count,
+        cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot, scale: s.scale.unwrap_or_default(),
+        enabled: s.enabled(), deleted: false,
+    };
+    Some(value)
+}
+
+fn follow_scene(game: &mut fnv_game::Game, host: FormId, scene: &repl::Scene) -> Option<FormId> {
+    let wire = FormId(scene.alias);
+    let original = FormId(scene.original);
+    let cell = (scene.cell != 0).then_some(FormId(scene.cell));
+    if !scene.valid() || scene.deleted || cell.is_some_and(|id| id.is_dynamic() || game.data.sigs.get(&id) != Some(b"CELL"))
+        || !fits_scenes(game.scene_usage(host, wire, scene.fields.len())) {
+        return None;
+    }
+    let fields: fnv_game::ext_state::nvse_data::SceneFields = serde_json::from_slice(&scene.fields).ok()?;
+    if !fields.supported(game.data, game.world.forms.sig(original)?) {
+        return None;
+    }
+    let alias = game.guest_scene_alias(host, wire, original)?;
+    let descriptor = fnv_sim::world::TemporarySceneBase { original, model_override: fields.model.clone() };
+    let rf = if let Some(local) = game.guest_scene_ref(host) {
+        if !game.world.is_transient_reference(local) || game.world.peek(local)?.base != alias
+            || game.world.temporary_scene_placement(local).as_ref() != Some(&descriptor) {
+            return None;
+        }
+        local
+    } else {
+        let local = game.world.place_guest_scene(GUEST_CREATED, alias, descriptor, cell, scene.pos, scene.rot).ok()?;
+        info!("replication: the host's scene clone {wire} of {original} made here as {alias}, reference {host} mapped to {local} at {:?}", scene.pos);
+        local
+    };
+    // The reference is now present. All fallible admission precedes alias edits.
+    game.bind_guest_scene((host, rf), (wire, alias), original, fields, scene.fields.len());
+    let st = game.world.get(rf).expect("admitted scene");
+    (st.cell, st.pos, st.rot, st.count) = (cell, scene.pos, scene.rot, scene.count);
+    st.scale = (scene.scale != 0.0).then_some(scene.scale);
+    game.world.set_enabled(rf, scene.enabled).expect("admitted scene");
+    game.world.set_deleted(rf, false).expect("admitted scene");
+    Some(rf)
+}
+
+/// A guest: the host's word on one of its scene clones. What this game's physics carries
+/// keeps its own place until it is put down, as an ordinary object does: the host only
+/// says where this guest last had it. The clone's other fields still follow.
+fn heard_scene(r: &mut Repl, moved: &mut Vec<u32>, game: &mut fnv_game::Game, host: FormId, scene: &repl::Scene, now: f32) {
+    let carried = game.guest_scene_ref(host).filter(|local| r.carrying.is_some_and(|(id, _)| id == local.0));
+    let own_place = carried.and_then(|local| game.world.peek(local)).map(|s| repl::Scene {
+        cell: s.cell.map_or(0, |c| c.0), pos: s.pos, rot: s.rot, ..scene.clone()
+    });
+    let Some(local) = follow_scene(game, host, own_place.as_ref().unwrap_or(scene)) else { return };
+    r.applied += 1;
+    r.enabled_heard.insert(local.0, now);
+    r.refreshed.push(local.0);
+    if carried.is_none() {
+        moved.push(local.0);
+    }
+}
+
+/// The reference a grip holds, while this game's world has it. A scene clone the host took
+/// away is forgotten at once, but the grab keeps its body until the collision goes too: its
+/// number is only this guest's, and must not go to the host as something carried.
+fn held_reference(on: fnv_phys::GripOn, world: &fnv_sim::World) -> Option<u32> {
+    match on {
+        fnv_phys::GripOn::Ref(id) => (world.peek(FormId(id)).is_some() || world.placed.get(FormId(id)).is_some()).then_some(id),
+        fnv_phys::GripOn::Ragdoll(_) => None,
+    }
+}
+
 /// The values of reference `r` that every game must agree on (no actor's Look, Life or
 /// Anim: those come from the drawn actors): from its state, or its placement when it has
 /// none. `None` for a reference neither has.
@@ -589,9 +762,7 @@ fn world_values(world: &fnv_sim::World, r: FormId, shared_items: bool) -> Option
         Some(st) => (st.base, Some(st)),
         None => (placed?.base, None),
     };
-    // A reference of a temporary clone belongs to the game that made the clone: the clone's
-    // number means another form (or none) in a guest's game, and a guest's save refuses the
-    // whole game while it holds one (`Game::checked_snapshot`).
+    // Never send bare aliases, including in ordinary world digests.
     if is_clone_alias(base) {
         return None;
     }
@@ -979,7 +1150,8 @@ pub(super) fn replicate(
     let Some(sim) = sim.as_deref_mut() else { return };
     // What this game's physics carries goes to the other players: a guest's to the host,
     // the host's to every guest.
-    send_carry(coop, &sim.world, grab.as_deref(), phys.as_deref(), now);
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    send_carry(coop, grab.as_deref(), phys.as_deref(), now, &sim.world, game);
     let moved = if host {
         // The guests that share quest progress with the host (Hidden Valley's strip takes only
         // them), each with the questlines it sits out.
@@ -1021,11 +1193,17 @@ pub(super) fn replicate(
             }
         } else {
             p.follow_only.extend(moved.iter().copied());
+            for id in coop.repl.removed_scenes.drain(..) {
+                if sim.world.peek(FormId(id)).is_none() {
+                    p.follow_only.remove(&id);
+                }
+            }
             if let Some((id, _)) = coop.repl.carrying {
                 p.follow_only.remove(&id);
             }
         }
     }
+    coop.repl.removed_scenes.clear();
     for id in moved {
         repose.write(nvf_play::RefRepose { form_id: id });
     }
@@ -1049,13 +1227,10 @@ pub(super) fn replicate(
 /// A guest: the pose of the object its physics moves goes to the host while held, and
 /// after it lets go until the body sleeps (a throw, a drop), so the host's game moves its
 /// own copy (the host is the world's authority; nothing else tells it).
-fn send_carry(coop: &mut Coop, world: &fnv_sim::World, grab: Option<&nvf_play::grab::GrabState>, phys: Option<&nvf_play::phys::PhysState>, now: f32) {
+fn send_carry(coop: &mut Coop, grab: Option<&nvf_play::grab::GrabState>, phys: Option<&nvf_play::phys::PhysState>, now: f32, world: &fnv_sim::World, game: Option<&fnv_game::Game>) {
     let (Some(link), Some(phys)) = (coop.link.as_ref(), phys) else { return };
     let r = &mut coop.repl;
-    let held = grab.and_then(|g| g.held.as_ref()).and_then(|h| match h.on {
-        fnv_phys::GripOn::Ref(id) => Some(id),
-        fnv_phys::GripOn::Ragdoll(_) => None,
-    });
+    let held = grab.and_then(|g| g.held.as_ref()).and_then(|h| held_reference(h.on, world)).filter(|&id| carry_goes_out(r, link.is_host(), world, game, id));
     match (held, r.carrying) {
         (Some(id), Some((was, _))) if id == was => r.carrying = Some((id, None)),
         (Some(id), _) => {
@@ -1066,10 +1241,6 @@ fn send_carry(coop: &mut Coop, world: &fnv_sim::World, grab: Option<&nvf_play::g
         _ => {}
     }
     let Some((id, let_go)) = r.carrying else { return };
-    if local_clone_ref(world, id) {
-        r.carrying = None;
-        return;
-    }
     if now - r.last_carry < CARRY_EVERY {
         return;
     }
@@ -1080,7 +1251,21 @@ fn send_carry(coop: &mut Coop, world: &fnv_sim::World, grab: Option<&nvf_play::g
     };
     let done = let_go.is_some_and(|t| sleeping || now - t >= CARRY_FALL_MAX);
     // A full stream refuses it; the stream starts again and resends the whole state.
-    let _ = link.send_reliable(None, repl::pack_carry(&repl::Carry { reference: id, pos, rot, done }));
+    let reference = game.and_then(|g| g.host_scene_ref(FormId(id))).map_or(id, |host| host.0);
+    let item = repl::pack_carry(&repl::Carry { reference, pos, rot, done });
+    if world.peek(FormId(id)).is_some_and(|s| is_clone_alias(s.base)) {
+        if link.is_host() {
+            for (&peer, scenes) in &r.scenes {
+                if scenes.sent.contains_key(&FormId(id)) && link.supports_peer(peer, nvf_coop::net::SCENE_CLONES_FEATURE) {
+                    let _ = link.send_reliable(Some(peer), item.clone());
+                }
+            }
+        } else if game.is_some_and(|g| g.host_scene_ref(FormId(id)).is_some()) && link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE) {
+            let _ = link.send_reliable(None, item);
+        }
+    } else {
+        let _ = link.send_reliable(None, item);
+    }
     r.carries_sent += 1;
     if done {
         info!("replication: {id:#010X} at rest at {pos:?}: its last pose went to the other players");
@@ -1424,6 +1609,8 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     r.anims_for.push(id);
                 }
                 r.shadows.remove(&id);
+                r.scenes.remove(&id);
+                r.last_sweep = f32::MIN;
                 r.sent_at.remove(&id);
                 r.poses.remove(&id);
                 r.states_sent.remove(&id);
@@ -1435,7 +1622,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             Event::Reliable { id, item } => {
                 let guest = guests.iter().find(|g| g.0 == id).map(|&(_, place, feet, _)| checks::Guest { space: super::space_of(place), feet });
                 if let Some(c) = repl::unpack_carry(&item) {
-                    if local_clone_ref(&sim.world, c.reference) {
+                    if local_clone_ref(&sim.world, c.reference) && !scene_sent(r, id, c.reference) {
                         continue;
                     }
                     // Checked first (`checks::carry`): a loaded loose object in the
@@ -1524,6 +1711,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                             if let Some(shadow) = r.shadows.get_mut(&id) {
                                 shadow.forget_all();
                             }
+                            r.scenes.remove(&id);
                             r.sent_at.remove(&id);
                             r.poses.remove(&id);
                             r.sync_asked.retain(|(g, _)| *g != id);
@@ -1640,7 +1828,12 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         } else {
             r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
+        let scenes = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game)
+            .filter(|_| link.supports_peer(id, nvf_coop::net::SCENE_CLONES_FEATURE));
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf, shared_items), |rf, v| is_authored(&sim.world, rf, v));
+        if let Some(game) = scenes {
+            changes.extend(r.scenes.entry(id).or_default().changes(&area, sweep, |rf| describe_scene(&sim.world, rf, game)));
+        }
         changes.extend(destroyed_changes(shadow, &destroyed));
         if let Some(stages) = &r.stages_was {
             changes.extend(stage_changes(shadow, stages, &fresh_stages, |rf| in_area(&sim.world, rf, place, feet)));
@@ -1859,6 +2052,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 // What it said of its hurt actors is said again.
                 if let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) {
                     g.coop_vitals.clear();
+                    for id in in_world(g, &mut sim.world, |g| g.leave_guest_scenes()) {
+                        scene_removed(r, &mut moved, id);
+                    }
                 }
                 r.perks_sent = None;
                 r.loot.host_restarted();
@@ -1871,6 +2067,24 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             Event::Reliable { item, .. } => {
                 if let Some(changes) = repl::unpack_changes(&item) {
                     for c in changes {
+                        if matches!(&c.value, Value::Scene(_) | Value::SceneGone) {
+                            if !link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE) {
+                                continue;
+                            }
+                            let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { continue };
+                            rt.game.coop_scene_partition = true;
+                            let host = FormId(c.reference);
+                            if let Value::Scene(scene) = &c.value {
+                                in_world(&mut rt.game, &mut sim.world, |g| heard_scene(r, &mut moved, g, host, scene, now));
+                            } else if c.reference == 0 {
+                                for id in in_world(&mut rt.game, &mut sim.world, |g| g.leave_guest_scenes()) {
+                                    scene_removed(r, &mut moved, id);
+                                }
+                            } else if let Some(id) = in_world(&mut rt.game, &mut sim.world, |g| g.forget_guest_scene(host)) {
+                                scene_removed(r, &mut moved, id);
+                            }
+                            continue;
+                        }
                         if local_clone_ref(&sim.world, c.reference) && !takes_retired_number(&sim.world, &c) {
                             continue;
                         }
@@ -1964,10 +2178,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             _ => {}
                         }
                     }
-                } else if let Some(c) = repl::unpack_carry(&item) {
+                } else if let Some(mut c) = repl::unpack_carry(&item) {
+                    let scene = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.guest_scene_ref(FormId(c.reference)));
+                    if let Some(local) = scene {
+                        c.reference = local.0;
+                    }
                     // The host carries this object: this game's copy goes where the
                     // host has it (not one this game holds itself).
-                    if r.carrying.is_some_and(|(id, _)| id == c.reference) || local_clone_ref(&sim.world, c.reference) {
+                    if r.carrying.is_some_and(|(id, _)| id == c.reference) || (scene.is_none() && local_clone_ref(&sim.world, c.reference)) {
                         continue;
                     }
                     let rf = FormId(c.reference);
@@ -2243,6 +2461,26 @@ fn local_clone_ref(world: &fnv_sim::World, reference: u32) -> bool {
     world.peek(FormId(reference)).is_some_and(|state| is_clone_alias(state.base))
 }
 
+/// The host: whether guest `peer` was sent the scene clone `reference`, so its carry of that
+/// number means the host's own clone.
+fn scene_sent(r: &Repl, peer: u8, reference: u32) -> bool {
+    r.scenes.get(&peer).is_some_and(|s| s.sent.contains_key(&FormId(reference)))
+}
+
+/// Whether the pose of `id`, held here, goes to the other players. A temporary clone's does
+/// only while it is shared as a scene clone (#9437): the others have nothing under the
+/// number of any other clone, or something else (#9436).
+fn carry_goes_out(r: &Repl, host: bool, world: &fnv_sim::World, game: Option<&fnv_game::Game>, id: u32) -> bool {
+    if !local_clone_ref(world, id) {
+        return true;
+    }
+    if host {
+        r.scenes.keys().any(|&peer| scene_sent(r, peer, id))
+    } else {
+        game.is_some_and(|g| g.host_scene_ref(FormId(id)).is_some())
+    }
+}
+
 /// Whether the host's change `c` makes an ordinary reference under the number of a
 /// temporary clone this game has deleted since it was started or loaded: the clone is gone
 /// but its state is still here, and nothing else of the host's may touch it (#9436).
@@ -2361,7 +2599,7 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         // Laid down by [`corpses_in`].
         Value::Pose { .. } => false,
         // Taken into the game's own state by [`guest_side`].
-        Value::Destroyed(_) | Value::Destruction { .. } => false,
+        Value::Destroyed(_) | Value::Destruction { .. } | Value::Scene(_) | Value::SceneGone => false,
         // Kept by `guest_side` in `Game::coop_vitals`, not in the world.
         Value::Health { .. } => false,
         Value::Look { base, level, all_levels, rolls, worn } => {
@@ -3317,6 +3555,8 @@ fn comp_name(c: u8) -> &'static str {
         comp::LIFE => "life",
         comp::LOOK => "look",
         comp::EXISTS => "exists",
+        comp::SCENE => "scene clone",
+        comp::SCENE_GONE => "scene removal",
         comp::ANIM => "anim",
         comp::ITEM => "item",
         comp::DESTROYED => "destroyed",
@@ -3939,13 +4179,476 @@ mod tests {
         assert_eq!(saved.next_dynamic, GUEST_CREATED);
     }
 
+    fn imported_prop() -> repl::Scene {
+        repl::Scene {
+            alias: 0x00FE_0001, original: 0x433C, cell: 0, count: 1,
+            pos: [1.0; 3], rot: [0.0; 3], scale: 0.0, enabled: true, deleted: false,
+            fields: br#"{"edits":{}}"#.to_vec(),
+        }
+    }
+
+    fn scene_guest() -> fnv_game::Game<'static> {
+        let mut g = crate::outfits::tests::game(two_worlds().1.world);
+        g.data.upsert_runtime_form_meta(FormId(0x433C), *b"MISC", None, None, None);
+        g.coop_guest = true;
+        g.coop_scene_partition = true;
+        g
+    }
+
+    #[test]
+    fn former_guest_host_and_late_join_preserve_live_and_retired_ids() {
+        let mut g = scene_guest();
+        let prop = imported_prop();
+        let base = FormId(prop.original);
+        let live = g.world.place(base, None, [9.0; 3], [0.0; 3], 1).unwrap();
+        let retired = FormId(live.0 + 1);
+        let mut save = g.world.snapshot();
+        save.deleted_created.insert(retired, base);
+        save.next_dynamic = GUEST_CREATED;
+        g.world = fnv_sim::World::restore(g.world.forms, g.world.placed, &save).unwrap();
+        for host in [live, retired, FormId(GUEST_CREATED)] {
+            let local = follow_scene(&mut g, host, &prop).unwrap();
+            assert_ne!(local, host);
+            assert_eq!(g.host_scene_ref(local), Some(host));
+            let moved = repl::Scene { pos: [8.0; 3], ..prop.clone() };
+            assert_eq!(follow_scene(&mut g, host, &moved), Some(local));
+            assert_eq!(g.world.peek(local).unwrap().pos, moved.pos);
+        }
+        assert_eq!(g.world.peek(live).unwrap().pos, [9.0; 3]);
+        assert_eq!(g.checked_snapshot().unwrap().sim.deleted_created.get(&retired), Some(&base));
+        assert_eq!(g.forget_guest_scene(live), Some(FormId(GUEST_CREATED)));
+        assert_eq!(g.clones().len(), 1);
+        assert_eq!(g.leave_guest_scenes().len(), 2);
+        assert_eq!(g.world.deleted_base(retired), Some(base));
+        assert!(g.clones().is_empty());
+    }
+
+    /// A host's scene clone and a guest that has it: the host's game, its reference, the
+    /// host's stream to the guest, the guest's game and its own reference.
+    fn shared_scene() -> (fnv_game::Game<'static>, FormId, SceneShadow, fnv_game::Game<'static>, FormId) {
+        use fnv_script::vm::XVal;
+        let original = FormId(0x433C);
+        let mut host = crate::outfits::tests::game(two_worlds().0.world);
+        host.data.upsert_runtime_form_meta(original, *b"MISC", None, None, None);
+        let args = [XVal::Ref(original.0), XVal::Num(1.0)];
+        let made = fnv_extender::nvse::call(&mut host, &Default::default(), "tempcloneform", None, &args).unwrap().unwrap();
+        let XVal::Ref(alias) = made else { panic!("expected a temporary alias") };
+        let descriptor = fnv_sim::world::TemporarySceneBase { original, model_override: None };
+        let id = host.world.place_temporary_scene_base(FormId(alias), descriptor, None, [1.0; 3], [0.0; 3], 1).unwrap();
+        let (mut shadow, mut guest) = (SceneShadow::default(), scene_guest());
+        guest.world.number_created_from(GUEST_CREATED);
+        let mut r = Repl::default();
+        let first = scene_echo(&host, id, &mut shadow).expect("a new clone is sent");
+        heard_scene(&mut r, &mut Vec::new(), &mut guest, id, &first, 0.0);
+        let local = guest.guest_scene_ref(id).unwrap();
+        assert_ne!(local, id);
+        (host, id, shadow, guest, local)
+    }
+
+    /// What the host sends of its scene clone `id` now, if it changed since the last time.
+    fn scene_echo(host: &fnv_game::Game, id: FormId, shadow: &mut SceneShadow) -> Option<repl::Scene> {
+        let changes = shadow.changes(&[id], false, |rf| describe_scene(&host.world, rf, host));
+        changes.into_iter().find_map(|c| match c.value {
+            Value::Scene(s) => Some(*s),
+            _ => None,
+        })
+    }
+
+    /// The guest's physics has its clone at `pos`, `rot`, and the host puts its own there.
+    fn guest_carries(host: &mut fnv_game::Game, guest: &mut fnv_game::Game, local: FormId, pos: [f32; 3], rot: [f32; 3], done: bool) {
+        let st = guest.world.get(local).unwrap();
+        (st.pos, st.rot) = (pos, rot);
+        let reference = guest.host_scene_ref(local).unwrap().0;
+        let c = repl::unpack_carry(&repl::pack_carry(&repl::Carry { reference, pos, rot, done })).unwrap();
+        let st = host.world.get(FormId(c.reference)).unwrap();
+        (st.pos, st.rot) = (c.pos, c.rot);
+    }
+
+    #[test]
+    fn a_carried_scene_clone_is_not_moved_by_the_hosts_echo() {
+        let (mut host, id, mut shadow, mut guest, local) = shared_scene();
+        let (mut r, mut moved) = (Repl { carrying: Some((local.0, None)), ..Repl::default() }, Vec::new());
+        guest_carries(&mut host, &mut guest, local, [5.0; 3], [0.5; 3], false);
+        // The host changes another field while the echo is on its way.
+        let st = host.world.get(id).unwrap();
+        (st.count, st.scale) = (3, Some(2.0));
+        host.world.set_enabled(id, false).unwrap();
+        let echo = scene_echo(&host, id, &mut shadow).unwrap();
+        assert_eq!(echo.pos, [5.0; 3]);
+        // By now the guest has carried it further.
+        guest_carries(&mut host, &mut guest, local, [9.0; 3], [1.0; 3], false);
+        heard_scene(&mut r, &mut moved, &mut guest, id, &echo, 1.0);
+        let st = guest.world.peek(local).unwrap();
+        assert_eq!((st.pos, st.rot), ([9.0; 3], [1.0; 3]), "still where the guest holds it");
+        assert_eq!((st.count, st.scale, st.enabled()), (3, Some(2.0), false), "the rest follows the host");
+        assert!(moved.is_empty(), "its body is not put back either");
+        assert_eq!(r.refreshed, [local.0]);
+    }
+
+    /// The host's `scene` of its clone `host` comes in on the guest's stream and is applied.
+    fn hear_scene(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, script: &mut nvf_play::script::ScriptState, host: FormId, scene: repl::Scene, now: f32) -> Vec<u32> {
+        let change = Change { reference: host.0, value: Value::Scene(Box::new(scene)) };
+        coop.repl.inbox.extend(repl::pack_changes(&[change], ITEM).into_iter().map(|item| Event::Reliable { id: 0, item }));
+        assert_eq!(coop.repl.inbox.len(), 1);
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let bevy_world = bevy::ecs::world::World::new();
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None), now)
+    }
+
+    /// The same through the guest's whole receive step ([`guest_side`]), joined to a real
+    /// lobby on this PC: the host's scene of a clone the guest carries leaves it in its hands.
+    #[test]
+    fn the_stream_does_not_move_a_scene_clone_the_guest_carries() {
+        let (mut host, id, mut shadow, mut guest, local) = shared_scene();
+        guest_carries(&mut host, &mut guest, local, [5.0; 3], [0.5; 3], false);
+        host.world.get(id).unwrap().count = 3;
+        let echo = scene_echo(&host, id, &mut shadow).unwrap();
+        guest_carries(&mut host, &mut guest, local, [9.0; 3], [1.0; 3], false);
+
+        let mut lobby = Coop::new("Host".into());
+        let (port, secret) = lobby.host_local(None).expect("a loopback lobby");
+        let mut coop = Coop::new("Guest".into());
+        coop.start_joining(&crate::split::join_text(port, secret));
+        let agreed = |coop: &Coop| coop.link.as_ref().is_some_and(|l| l.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE));
+        for _ in 0..500 {
+            if agreed(&coop) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(agreed(&coop), "the guest joined, and both know scene clones");
+
+        // The played world is the simulation's, as in the game (`in_world`).
+        let mut sim = two_worlds().1;
+        std::mem::swap(&mut sim.world, &mut guest.world);
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game = guest;
+
+        coop.repl.carrying = Some((local.0, None));
+        let moved = hear_scene(&mut coop, &mut sim, &mut script, id, echo, 1.0);
+        let st = sim.world.peek(local).unwrap();
+        assert_eq!((st.pos, st.rot, st.count), ([9.0; 3], [1.0; 3], 3), "held where it was, the rest follows the host");
+        assert!(moved.is_empty());
+
+        // Let go, it follows the host again.
+        coop.repl.carrying = None;
+        host.world.get(id).unwrap().pos = [7.0; 3];
+        let echo = scene_echo(&host, id, &mut shadow).unwrap();
+        let moved = hear_scene(&mut coop, &mut sim, &mut script, id, echo, 2.0);
+        assert_eq!(sim.world.peek(local).unwrap().pos, [7.0; 3]);
+        assert_eq!(moved, [local.0]);
+    }
+
+    #[test]
+    fn only_a_shared_scene_clone_is_carried_for_the_other_players() {
+        let (mut host, id, shadow, mut guest, local) = shared_scene();
+        // Another clone of each game's own, which the other game was never given.
+        let own = |g: &mut fnv_game::Game| {
+            let base = g.world.peek(if g.guest_scene_ref(id).is_some() { local } else { id }).unwrap().base;
+            let rf = g.world.place(FormId(0x433C), None, [3.0; 3], [0.0; 3], 1).unwrap();
+            g.world.get(rf).unwrap().base = base;
+            rf
+        };
+        let (host_own, guest_own) = (own(&mut host), own(&mut guest));
+        assert!(local_clone_ref(&host.world, host_own.0) && local_clone_ref(&guest.world, guest_own.0));
+
+        let mut r = Repl::default();
+        assert!(carry_goes_out(&r, false, &guest.world, Some(&guest), local.0));
+        assert!(!carry_goes_out(&r, false, &guest.world, Some(&guest), guest_own.0));
+        assert!(!carry_goes_out(&r, false, &guest.world, None, local.0));
+
+        assert!(!carry_goes_out(&r, true, &host.world, Some(&host), id.0), "sent to nobody yet");
+        r.scenes.insert(1, shadow);
+        assert!(carry_goes_out(&r, true, &host.world, Some(&host), id.0));
+        assert!(!carry_goes_out(&r, true, &host.world, Some(&host), host_own.0));
+        // The host takes a guest's carry of the clone it sent to that guest, no other.
+        assert!(scene_sent(&r, 1, id.0));
+        assert!(!scene_sent(&r, 1, host_own.0) && !scene_sent(&r, 2, id.0));
+    }
+
+    #[test]
+    fn a_scene_clone_let_go_ends_at_its_last_pose_and_follows_the_host_again() {
+        let (mut host, id, mut shadow, mut guest, local) = shared_scene();
+        let (mut r, mut moved) = (Repl { carrying: Some((local.0, None)), ..Repl::default() }, Vec::new());
+        guest_carries(&mut host, &mut guest, local, [5.0; 3], [0.5; 3], false);
+        let echo = scene_echo(&host, id, &mut shadow).unwrap();
+        // Let go and falling: still this game's, until its body rests.
+        r.carrying = Some((local.0, Some(1.0)));
+        guest_carries(&mut host, &mut guest, local, [6.0; 3], [0.0; 3], false);
+        heard_scene(&mut r, &mut moved, &mut guest, id, &echo, 1.1);
+        assert_eq!(guest.world.peek(local).unwrap().pos, [6.0; 3]);
+        assert!(moved.is_empty());
+        // At rest: the last pose reaches the host, and its word on it is taken here.
+        guest_carries(&mut host, &mut guest, local, [7.0; 3], [0.25; 3], true);
+        r.carrying = None;
+        assert_eq!(host.world.peek(id).unwrap().pos, [7.0; 3]);
+        let last = scene_echo(&host, id, &mut shadow).unwrap();
+        heard_scene(&mut r, &mut moved, &mut guest, id, &last, 2.0);
+        let st = guest.world.peek(local).unwrap();
+        assert_eq!((st.pos, st.rot), ([7.0; 3], [0.25; 3]));
+        assert!(scene_echo(&host, id, &mut shadow).is_none(), "nothing more to send");
+        // The host carries it now, while this guest holds something else.
+        r.carrying = Some((local.0 + 1, None));
+        moved.clear();
+        host.world.get(id).unwrap().pos = [20.0; 3];
+        let theirs = scene_echo(&host, id, &mut shadow).unwrap();
+        heard_scene(&mut r, &mut moved, &mut guest, id, &theirs, 3.0);
+        assert_eq!(guest.world.peek(local).unwrap().pos, [20.0; 3]);
+        assert_eq!(moved, [local.0]);
+    }
+
+    #[test]
+    fn a_scene_clone_deleted_while_carried_is_dropped_and_not_sent_again() {
+        let (mut host, id, mut shadow, mut guest, local) = shared_scene();
+        let (mut r, mut moved) = (Repl { carrying: Some((local.0, None)), ..Repl::default() }, Vec::new());
+        let grip = fnv_phys::GripOn::Ref(local.0);
+        assert_eq!(held_reference(grip, &guest.world), Some(local.0));
+        host.world.set_deleted(id, true).unwrap();
+        let changes = shadow.changes(&[id], false, |rf| describe_scene(&host.world, rf, &host));
+        assert_eq!(changes, [Change { reference: id.0, value: Value::SceneGone }]);
+        let gone = guest.forget_guest_scene(id).unwrap();
+        scene_removed(&mut r, &mut moved, gone);
+        assert_eq!(gone, local);
+        assert_eq!(r.carrying, None);
+        assert_eq!((moved, r.refreshed), (vec![local.0], vec![local.0]), "its collision goes, and the grab with it");
+        // The grab can hold the body a frame longer: that is no new carry.
+        assert_eq!(held_reference(grip, &guest.world), None);
+    }
+
+    #[test]
+    fn host_restart_forgets_missing_props_and_replaces_frozen_models() {
+        let mut g = scene_guest();
+        let host = FormId(GUEST_CREATED);
+        let mut prop = imported_prop();
+        let old = follow_scene(&mut g, host, &prop).unwrap();
+        let gone = follow_scene(&mut g, FormId(host.0 + 1), &prop).unwrap();
+        let mut r = Repl::default();
+        let mut moved = Vec::new();
+        for id in g.leave_guest_scenes() {
+            scene_removed(&mut r, &mut moved, id);
+        }
+        assert_eq!(moved, [old.0, gone.0]);
+        assert_eq!(r.refreshed, moved);
+        assert!(g.world.peek(gone).is_none());
+        prop.fields = br#"{"model":"new.nif","edits":{}}"#.to_vec();
+        let new = follow_scene(&mut g, host, &prop).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(g.world.temporary_scene_placement(new).unwrap().model_override.as_deref(), Some("new.nif"));
+        g.forget_guest_scene(host).unwrap();
+        prop.original = 0x4300;
+        assert!(follow_scene(&mut g, host, &prop).is_some());
+    }
+
+    #[test]
+    fn guest_restart_resends_a_complete_compact_scene_set() {
+        use fnv_game::ext_state::nvse_data::{CLONE_LOCAL, CLONE_BASE, WIRE_MAX};
+        let id = FormId(GUEST_CREATED);
+        for base in [CLONE_LOCAL, CLONE_BASE] {
+            let high = |_| Some(repl::Scene { alias: base + WIRE_MAX + 1, ..imported_prop() });
+            let mut shadow = SceneShadow::default();
+            let first = shadow.changes(&[id], true, high);
+            assert_eq!(first[0].value, Value::SceneGone);
+            assert!(matches!(&first[1].value, Value::Scene(s) if s.alias == base + 1));
+            assert!(shadow.changes(&[id], true, high).is_empty());
+            assert_eq!(SceneShadow::default().changes(&[id], true, high), first);
+        }
+    }
+
+    #[test]
+    fn scene_departure_oversize_and_deletion_forget_the_shadow() {
+        let id = FormId(GUEST_CREATED);
+        let mut shadow = SceneShadow::default();
+        let gone = [Change { reference: id.0, value: Value::SceneGone }];
+        let live = |_| Some(imported_prop());
+        assert_eq!(shadow.changes(&[id], true, live).len(), 2);
+        assert!(shadow.changes(&[], false, live).is_empty());
+        assert_eq!(shadow.changes(&[], true, live), gone);
+        assert_eq!(shadow.changes(&[id], true, live).len(), 1);
+        let oversized = repl::Scene { fields: vec![0; repl::MAX_SCENE_FIELDS + 1], ..imported_prop() };
+        assert_eq!(shadow.changes(&[id], false, |_| Some(oversized.clone())), gone);
+        assert_eq!(shadow.changes(&[id], true, live).len(), 1);
+        assert_eq!(shadow.changes(&[id], false, |_| Some(repl::Scene { deleted: true, ..imported_prop() })), gone);
+        assert!(shadow.sent.is_empty());
+    }
+
+    #[test]
+    fn scene_rejections_preserve_bindings_edits_and_capacity() {
+        use fnv_extender::traits::NvseDataGame as _;
+        let mut g = scene_guest();
+        let host = FormId(GUEST_CREATED);
+        let mut prop = imported_prop();
+        let local = follow_scene(&mut g, host, &prop).unwrap();
+        let alias = g.world.peek(local).unwrap().base;
+        let before = g.world.snapshot().next_dynamic;
+        let revision = g.clones_revision();
+        prop.fields = br#"{"edits":{"DATA/value":{"Num":17}}}"#.to_vec();
+        for n in 2..300 {
+            prop.alias = 0x00FE_0000 + n;
+            assert!(follow_scene(&mut g, host, &prop).is_none());
+        }
+        assert_eq!(g.world.snapshot().next_dynamic, before);
+        assert_eq!(g.clones_revision(), revision);
+        let other = FormId(host.0 + 1);
+        let other_ref = follow_scene(&mut g, other, &repl::Scene { alias: prop.alias, ..imported_prop() }).unwrap();
+        let other_alias = g.world.peek(other_ref).unwrap().base;
+        assert!(follow_scene(&mut g, host, &prop).is_none());
+        assert!(g.scene_fields(other_alias, None).edits.is_empty());
+        assert_eq!(g.forget_guest_scene(other), Some(other_ref));
+        assert_eq!(g.world.snapshot().next_dynamic, before + 1);
+        assert!(g.scene_fields(alias, None).edits.is_empty());
+        assert_eq!(g.clones().len(), 1);
+        assert!(fits_scenes((repl::MAX_SCENES, repl::MAX_SCENE_ALIASES, repl::MAX_SCENE_BYTES)));
+        assert!(!fits_scenes((repl::MAX_SCENES + 1, 1, 1)));
+        assert!(!fits_scenes((1, repl::MAX_SCENE_ALIASES + 1, 1)));
+        assert!(!fits_scenes((1, 1, repl::MAX_SCENE_BYTES + 1)));
+        g.forget_guest_scene(host).unwrap();
+        let next = follow_scene(&mut g, host, &prop).unwrap();
+        assert_eq!(g.world.peek(next).unwrap().base, alias);
+    }
+
+    #[test]
+    fn invalid_scene_fields_and_unknown_cells_never_allocate() {
+        let mut g = scene_guest();
+        let host = FormId(GUEST_CREATED);
+        let mut prop = imported_prop();
+        prop.cell = 0x1234;
+        assert!(follow_scene(&mut g, host, &prop).is_none());
+        prop.cell = 0;
+        for json in [
+            r#"{"edits":{"bogus":{"Num":1}}}"#, r#"{"edits":{"DATA/value":{"Str":"wrong"}}}"#,
+            r#"{"model":"../escape.nif","edits":{}}"#, r#"{"edits":{"MODL/":{"Str":"C:/bad.nif"}}}"#,
+            r#"{"edits":{"DATA/value":{"Array":1}}}"#, r#"{"edits":{"DATA/value":{"Ref":3735928559}}}"#,
+            r#"{"edits":{"DATA/value":{"Num":[[1]]}}}"#, r#"{"edits":{"#,
+        ] {
+            prop.fields = json.as_bytes().to_vec();
+            assert!(follow_scene(&mut g, host, &prop).is_none(), "{json}");
+        }
+        let bad_target = fnv_game::ext_state::nvse_data::SceneFields {
+            name: None, model: None, edits: [("DATA/light".into(), fnv_script::vm::XVal::Ref(0x1234))].into(),
+        };
+        assert!(!bad_target.supported(g.data, *b"PROJ"));
+        assert!(g.clones().is_empty());
+        assert!(g.guest_scene_ref(host).is_none());
+    }
+
+    #[test]
+    fn removing_host_value_does_not_reveal_guest_source_edits() {
+        use fnv_script::vm::XVal;
+        let mut g = scene_guest();
+        let host = FormId(GUEST_CREATED);
+        let mut prop = imported_prop();
+        let own = [XVal::Ref(prop.original), XVal::Num(98.0)];
+        fnv_extender::nvse::call(&mut g, &Default::default(), "setvaluealt", None, &own).unwrap().unwrap();
+        let id = follow_scene(&mut g, host, &prop).unwrap();
+        let alias = g.world.peek(id).unwrap().base;
+        let read = |g: &mut fnv_game::Game, id: u32| fnv_extender::nvse::call(g, &Default::default(), "getvaluealt", None, &[XVal::Ref(id)]).unwrap().unwrap();
+        assert_eq!(read(&mut g, alias.0), XVal::Num(0.0));
+        prop.fields = br#"{"edits":{"DATA/value":{"Num":17}}}"#.to_vec();
+        follow_scene(&mut g, host, &prop).unwrap();
+        assert_eq!(read(&mut g, alias.0), XVal::Num(17.0));
+        follow_scene(&mut g, host, &imported_prop()).unwrap();
+        assert_eq!(read(&mut g, alias.0), XVal::Num(0.0));
+        assert_eq!(read(&mut g, prop.original), XVal::Num(98.0));
+    }
+
+    #[test]
+    fn negotiated_scenes_reuse_local_clones_and_leave_no_save_records() {
+        use fnv_script::vm::XVal;
+        use fnv_sim::world::TemporarySceneBase;
+        let (host, _) = two_worlds();
+        let (_, guest) = two_worlds();
+        let original = FormId(0x433C);
+        let mut host = crate::outfits::tests::game(host.world);
+        let mut guest = crate::outfits::tests::game(guest.world);
+        let make = |g: &mut fnv_game::Game| {
+            g.data.upsert_runtime_form_meta(original, *b"MISC", None, None, None);
+            let args = [XVal::Ref(original.0), XVal::Num(1.0)];
+            let result = fnv_extender::nvse::call(g, &Default::default(), "tempcloneform", None, &args).unwrap().unwrap();
+            let XVal::Ref(id) = result else { panic!("expected a temporary alias") };
+            FormId(id)
+        };
+        let alias = make(&mut host);
+        assert_eq!(make(&mut guest), alias, "pre-join collision");
+        let edits = [XVal::Ref(alias.0), XVal::Num(314.0)];
+        fnv_extender::nvse::call(&mut host, &Default::default(), "setvaluealt", None, &edits).unwrap().unwrap();
+        let solo = guest.checked_snapshot().unwrap();
+        guest.coop_guest = true;
+        guest.coop_scene_partition = true;
+        guest.world.number_created_from(GUEST_CREATED);
+        let mut ids = Vec::new();
+        for model in [None, Some(String::new()), Some("props/changed.nif".into())] {
+            let descriptor = TemporarySceneBase { original, model_override: model };
+            let pos = [1.0, 2.0, 3.0];
+            let id = host.world.place_temporary_scene_base(alias, descriptor.clone(), None, pos, [0.5; 3], 2).unwrap();
+            assert!(world_values(&host.world, id, false).is_none());
+            let value = describe_scene(&host.world, id, &host).unwrap();
+            let packets = repl::pack_changes(&[Change { reference: id.0, value: Value::Scene(Box::new(value)) }], ITEM);
+            let changes = repl::unpack_changes(&packets[0]).unwrap();
+            let Value::Scene(scene) = &changes[0].value else { panic!("missing scene") };
+            let local = follow_scene(&mut guest, id, scene).unwrap();
+            assert_eq!(follow_scene(&mut guest, id, scene), Some(local));
+            assert_eq!(guest.host_scene_ref(local), Some(id));
+            let id = local;
+            ids.push(id);
+            let state = guest.world.peek(id).unwrap();
+            assert_ne!(state.base, alias);
+            assert_eq!(guest.unclone(state.base), original);
+            assert_eq!((state.pos, state.rot, state.cell, state.count), (pos, [0.5; 3], None, 2));
+            assert_eq!(guest.world.temporary_scene_placement(id), Some(descriptor));
+            assert!(guest.world.is_transient_reference(id));
+        }
+        assert_eq!(guest.clones().len(), 2);
+        let mapped = guest.world.peek(ids[0]).unwrap().base;
+        assert_eq!(mapped, guest.world.peek(ids[2]).unwrap().base);
+        assert_eq!(guest.scene_fields(mapped, None).edits["DATA/value"], XVal::Num(314.0));
+        assert!(guest.scene_fields(alias, None).edits.is_empty());
+        let fresh = make(&mut guest);
+        assert_ne!(fresh, mapped);
+        assert_ne!(fresh, alias);
+        assert_eq!(guest.world.temporary_scene_placement(ids[0]).unwrap().model_override, None);
+        let me = FormId::PLAYER_REF;
+        guest.world.get(me).unwrap().inventory = Some(fnv_sim::inventory::Inventory::new());
+        for activation in [guest.world.activate(me, ids[0]), guest.world.activate_scripted(me, ids[0])] {
+            assert!(matches!(activation.unwrap().outcome, fnv_sim::world::Outcome::NoDefault { .. }));
+        }
+        assert_eq!(guest.world.item_count(me, mapped).unwrap(), 0);
+        assert!(guest.world.add_item(me, mapped, 1).is_err());
+        assert!(guest.world.drop_item(me, mapped, 1).is_err());
+        let descriptor = guest.world.temporary_scene_placement(ids[0]).unwrap();
+        assert!(guest.world.place_temporary_scene_base(mapped, descriptor, None, [0.0; 3], [0.0; 3], 1).is_err());
+        assert!(guest.world.resolve_item(mapped).is_none());
+        guest.world.set_deleted(ids[1], true).unwrap();
+        let saved = guest.checked_snapshot().unwrap();
+        assert!(saved.retired_scene_bases.is_empty());
+        for id in &ids {
+            assert!(!saved.sim.refs.contains_key(id));
+            assert!(!saved.sim.deleted_created.contains_key(id));
+        }
+        let merged = solo.with_character_of(&saved);
+        assert!(merged.retired_scene_bases.is_empty());
+        assert!(merged.sim.deleted_created.is_empty());
+        assert_eq!(merged.sim.refs[&me].inventory.as_ref().unwrap().count(mapped), 0);
+        assert_eq!(guest.leave_guest_scenes().len(), 3);
+        assert!(ids.iter().all(|&id| guest.world.peek(id).is_none()));
+        assert!(!guest.clones().contains_key(&mapped));
+        assert!(guest.clones().contains_key(&fresh));
+        for body in [&saved, &merged] {
+            let world = fnv_sim::World::restore(guest.world.forms, guest.world.placed, &body.sim).unwrap();
+            let back = fnv_extender::restore(guest.data, world, guest.cfg, body).unwrap();
+            assert!(back.clones().is_empty());
+            back.checked_snapshot().unwrap();
+        }
+    }
+
+
     fn retired_clone_save(seed: &fnv_game::Game, id: FormId, alias: FormId, original: FormId) -> fnv_game::game::GameSnapshot {
         use fnv_game::game::RetiredSceneBase;
 
         seed.data.upsert_runtime_form_meta(original, *b"MISC", None, None, None);
         let mut before = seed.checked_snapshot().unwrap();
         before.format = "fnv.game.state/2-retired-scenes".into();
-        before.clone_sequence_floor = Some(alias.0 - fnv_extender::nvse_data::CLONE_LOCAL);
+        before.clone_sequence_floor = Some(alias.0 - fnv_game::ext_state::nvse_data::CLONE_LOCAL);
         before.sim.next_dynamic = id.0 + 1;
         before.sim.deleted_created.insert(id, alias);
         before.retired_scene_bases.insert(alias, RetiredSceneBase { original, kind: *b"MISC", model_override: None });
