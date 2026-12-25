@@ -386,3 +386,39 @@ ends. Issue #7762 (superseding #6567).
   that rate limit.
 - **Wire.** One new reliable item, kind 0x17 (`nvf_coop::loot::Loot`); the setting itself needs no
   wire change. Negotiated games require feature 7762 revision 2 (see coop-net-core.md).
+
+## How a staked darts or pool match ends (#5457) [design]
+
+Each game moves only its own player's caps, so every seat has to settle alike.
+
+- **One word for all.** The board's or table's owner keeps the match, decides how its stake ended
+  and says it in its view (`coop_tables::StakeView::end`); every seat pays itself by that
+  (`stake::End::pays`):
+  - *won*: the winners share the pot;
+  - *left*: a player who left loses its stake to the others, in equal parts, rounded down;
+  - *back*: a player is gone without a word, and every player takes its own stake back.
+
+  Only the seats the stake was agreed with count, each once; an end that names no seat
+  gives every stake back, so no word of the owner's pays out more than the pot.
+- **Gone without a word** is a player out of the session after the 120 s wait, or one whose game
+  started again inside it: the new run comes from a save and never paid. The host sees a guest's
+  game start again (`Event::Restarted`: a new token, or its states count from the start) and tells
+  the other guests with a table view from that player for everyone, of one byte, the number of
+  that restart. It says them all again to a guest whose stream started again; a number heard
+  before does nothing. A guest's own message of that kind is refused.
+- **A new host run.** A host that crashed and hosts again numbers its streams from a new random
+  start, while a running one counts up by one for each Hello; so a guest finds it by itself
+  (`Event::HostNewRun`). Every staked match still open is then off, the ones between guests too:
+  what the old run was passing on is lost, and the new one may number the players anew. A
+  number within 1024 of the old one, either way, is taken for the same run (a late frame, or
+  Hellos the host heard meanwhile), so about one new run in 32 is not noticed.
+- **The owner gone.** The seats then go by what the host passed on: the owner said it left (its
+  stake is shared), its game started again or it is out of the session (every stake goes back).
+- **The session over.** Every game takes its own stake back at once, and a guest's autosave
+  waits for it (`leave::holds_for_stake`), so the save has the caps.
+- **A lost link.** While a seated player's link is lost, a staked match takes no throw and no
+  shot, so no pot is won with a stake that may never have been paid. Leaving still works.
+- **The wire.** The table games' feature, 7767, is at revision 2: the stake in a table's view is
+  part of its contract and has a new layout, and a build that settles by itself may not share a
+  table.
+- Fillet races keep their own rules.

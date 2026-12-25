@@ -31,6 +31,9 @@
 //!   A guest still on its main menu, as split screen's player 2 picking its character there,
 //!   also keeps the join on a load (the new run joins again), with no game of its own to
 //!   save yet [design].
+//! - **A staked darts or pool match** the session's end breaks off gives this player's stake
+//!   back first (`nvf_play::coop_tables::Tables::over`): the autosave waits for that, so it is
+//!   not written without those caps [design: #5457].
 //! - **The autosave is not held up** by a Pip-Boy or a message box left open, a conversation
 //!   or a script that turned saving off ([`nvf_play::save::LeaveSave`]): those would hold a
 //!   leaving guest's save for the whole of [`SAVE_WAIT`] and the experience it earned would
@@ -140,6 +143,13 @@ impl Leaving {
     }
 }
 
+/// Whether the autosave waits for a staked match to give this player's caps back
+/// (`stake_held`): only when the session ended under it. A player that leaves by itself
+/// leaves the match too, and its stake with it.
+fn holds_for_stake(leaving: &Leaving, stake_held: bool) -> bool {
+    stake_held && matches!(leaving, Leaving::Ended { .. })
+}
+
 /// Whether a leaving guest's lobby ends once its autosave is written (`leaving`, before it
 /// is taken): every way out but a load by a guest that joined by a lobby's code (`joined`),
 /// whose new run joins the same lobby again (`hand_over_on_load`), so the host does not see
@@ -188,6 +198,7 @@ pub(super) fn guest_leaves(
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     (mut script, mut sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<ResMut<nvf_play::sim::SimState>>),
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    tables: Option<Res<nvf_play::coop_tables::Tables>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -221,6 +232,7 @@ pub(super) fn guest_leaves(
         }
     }
     let busy = loading.as_deref().is_some_and(|l| l.active());
+    let staked = holds_for_stake(&coop.leaving, tables.is_some_and(|t| t.stake_held));
     let (since, asked) = match &mut coop.leaving {
         Leaving::No => return,
         Leaving::Ended { since, asked } | Leaving::Quit { since, asked } | Leaving::Left { since, asked } | Leaving::Exit { since, asked } | Leaving::Load { since, asked, .. } => (since, asked),
@@ -232,6 +244,11 @@ pub(super) fn guest_leaves(
         return;
     }
     if !*asked {
+        if staked && !late {
+            return;
+        }
+        // The save's own wait starts now.
+        *since = now;
         *asked = true;
         // A real leave from the host's game: the checkpoints give this player its own back
         // first (Dead Money's strip too and the add-on's gear off, unless shared progression carries that quest state), so the save has them
@@ -339,6 +356,15 @@ mod tests {
         assert!(!waits_for_autosave(true, false, false), "nothing of its own to save");
         assert!(!waits_for_autosave(false, true, false), "a host, or a game that is no guest, quits as before");
         assert!(!waits_for_autosave(false, false, false));
+    }
+
+    #[test]
+    fn the_autosave_waits_for_a_stake_only_when_the_session_ended_under_it() {
+        let ended = Leaving::Ended { since: 0.0, asked: false };
+        assert!(holds_for_stake(&ended, true), "the caps come back first, then the save");
+        assert!(!holds_for_stake(&ended, false));
+        assert!(!holds_for_stake(&Leaving::Exit { since: 0.0, asked: false }, true), "a player that quits left the match");
+        assert!(!holds_for_stake(&Leaving::No, true));
     }
 
     #[test]
