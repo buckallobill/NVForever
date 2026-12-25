@@ -518,3 +518,103 @@ fn a_seat_marked_as_left_ends_as_a_travel_over_a_released_rig() {
     let events = b.take_attachment_events(&own);
     assert_eq!((events[1].reason, events[1].position), ("travel", [9000., 0., 2.]));
 }
+
+/// A horse taken through the Freeside North gate was sent back. The mod
+/// seats the rider on the rig, and the seat kept pulling them to the horse, still at the
+/// place left.
+#[test]
+fn riders_on_a_rig_wait_at_the_arrival_while_a_gate_trip_is_under_way() {
+    use bevy::ecs::message::Messages;
+    const OLD: [f32; 3] = [-9750.0, 111792.0, 4346.0];
+    const ARRIVAL: [f32; 3] = [8288.0, 6896.0, 1019.41];
+    const LANDED: [f32; 3] = [8250.0, 6850.0, 1020.0];
+    const NEW: [f32; 3] = [8240.0, 6840.0, 1000.0];
+    const FRIEND: u32 = 0x30;
+    let (mut world, b, own) = setup();
+    let mut friend = crate::sim::placed_ref(FRIEND);
+    friend.sig = *b"ACHR";
+    world.insert_resource(crate::sim::SimState::over_placed([friend]));
+    world.insert_resource(State::new(crate::PlayState::Playing));
+    world.init_resource::<NextState<crate::PlayState>>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    // The passenger behind.
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::AttachActor {
+            token: token(3),
+            spec: AttachmentSpec {
+                actor: FRIEND,
+                anchor: ActorAnchor::Rig(token(1), Some("joint".into())),
+                options: AttachmentPatch {
+                    local_offset: Some([0.0, -58.0, 20.0]),
+                    ..Default::default()
+                },
+                carry_velocity: true,
+                gunner: false,
+                yaw_limit: 0.0,
+                pitch_limit: 1.0,
+                pose: None,
+                fall_speed: None,
+            },
+        },
+    }]);
+    sample(&mut world, &b, &own, OLD, Quat::IDENTITY);
+    let at = |base: [f32; 3], off: [f32; 3]| [base[0] + off[0], base[1] + off[1], base[2] + off[2]];
+    let friend_pos = |world: &World| world.resource::<crate::sim::SimState>().world.peek(FormId(FRIEND)).unwrap().pos;
+    assert_eq!(world.resource::<Player>().feet, at(OLD, [10.0, 0.0, 20.0]));
+    assert_eq!(friend_pos(&world), at(OLD, [0.0, -58.0, 20.0]));
+
+    // The gate's travel: the player is put at the arrival, the horse not yet.
+    b.lock().doors.depart_for_test(
+        token(1),
+        crate::Travel {
+            world: Some(0x0012_D94D),
+            interior: None,
+            feet: ARRIVAL,
+            heading_deg: -139.3,
+            pitch_deg: None,
+        },
+    );
+    {
+        let mut phys = world.resource_mut::<PhysState>();
+        let phys = &mut *phys;
+        phys.world.place_character(phys.player.as_mut().unwrap(), ARRIVAL);
+    }
+    world.resource_mut::<PlayerSeat>().travelled();
+    world.resource_mut::<crate::sim::SimState>().world.get(FormId(FRIEND)).unwrap().pos = [1.0, 2.0, 3.0];
+    // With the old pose read again, then with no pose at all.
+    for read in [true, false, true] {
+        if read {
+            sample(&mut world, &b, &own, OLD, Quat::IDENTITY);
+        } else {
+            world.run_system_once(attachments::follow).unwrap();
+        }
+        world.run_system_once(post_physics_vehicles).unwrap();
+        assert_eq!(world.resource::<Player>().feet, ARRIVAL);
+        assert_eq!(world.resource::<PlayerSeat>().hold, Some(ARRIVAL));
+        assert!(b.is_actor_seated(PLAYER_REF), "the trip takes the seat along");
+        assert_eq!(friend_pos(&world), [1.0, 2.0, 3.0], "not written to the place left");
+        assert_eq!(b.door_wait(PLAYER_REF), Some(ARRIVAL));
+    }
+    let shown = |b: &Phase2dBridge| b.attachment_poses().into_iter().find(|p| p.actor == PLAYER_REF).unwrap().pos;
+
+    // Down at the arrival, with the pose read before that thrown away.
+    b.sample_attachment_rig(&own, token(1), false, |_| Some((OLD, Quat::IDENTITY.to_array())));
+    {
+        let mut st = b.lock();
+        st.doors.put_down_for_test();
+        st.attachments.mount_moved(token(1), |_| LANDED);
+    }
+    assert_eq!(shown(&b), LANDED, "the other side is not told the place left");
+    world.run_system_once(attachments::follow).unwrap();
+    assert_eq!(shown(&b), LANDED);
+    assert_eq!(world.resource::<Player>().feet, LANDED);
+    world.run_system_once(post_physics_vehicles).unwrap();
+    assert_eq!(world.resource::<Player>().feet, LANDED);
+    assert_eq!(friend_pos(&world), [1.0, 2.0, 3.0]);
+    sample(&mut world, &b, &own, NEW, Quat::IDENTITY);
+    assert_eq!(world.resource::<Player>().feet, at(NEW, [10.0, 0.0, 20.0]));
+    assert_eq!(friend_pos(&world), at(NEW, [0.0, -58.0, 20.0]));
+    let events = b.take_attachment_events(&own);
+    assert!(events.len() == 2 && events.iter().all(|e| e.attached), "nobody was let go");
+}

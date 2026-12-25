@@ -205,12 +205,30 @@ impl State {
             p.departed = true;
         }
     }
+    /// The trip that is between the two places: its travel has gone out and its mount is
+    /// not put down yet.
+    fn between(&self) -> Option<&Trip> {
+        self.pending.as_ref().filter(|p| p.departed && p.event.phase != "placed")
+    }
     /// Where the rider of `t` waits while a door trip is between the two places. Held at the
     /// mount they would be pulled back, the arrival's ground unloaded before the mount is
     /// put down on it.
     pub(super) fn arrival_hold(&self, t: HandleToken) -> Option<[f32; 3]> {
-        let p = self.pending.as_ref()?;
-        (p.departed && p.mount.token == t && p.event.phase != "placed").then_some(p.travel.feet)
+        self.between().filter(|p| p.mount.token == t).map(|p| p.travel.feet)
+    }
+    /// The same for an `actor` a mod has seated on `mount`: a rider of the trip, or anyone
+    /// on the mount it takes.
+    pub(super) fn waiting(&self, actor: u32, mount: Option<HandleToken>) -> Option<[f32; 3]> {
+        self.between()
+            .filter(|p| p.mount.riders.contains_key(&actor) || mount == Some(p.mount.token))
+            .map(|p| p.travel.feet)
+    }
+    /// The trip's mount is down.
+    #[cfg(test)]
+    pub(super) fn put_down_for_test(&mut self) {
+        if let Some(p) = self.pending.as_mut() {
+            p.event.phase = "placed";
+        }
     }
     pub(super) fn frozen(&self, t: HandleToken) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mount.token == t)
@@ -1188,7 +1206,16 @@ impl Phase2dBridge {
                 s.seated = true;
                 s.leave = false;
             }
-            self.lock().doors.pending = None;
+            let mut st = self.lock();
+            // Sent back: the seats wait there too until the mount's pose is read again.
+            st.attachments.mount_moved(m.token, |actor| {
+                if actor == PLAYER_REF {
+                    trip.event.seat_pos
+                } else {
+                    m.riders.get(&actor).map_or(m.pos, |r| r.world(m.pos, m.rot))
+                }
+            });
+            st.doors.pending = None;
             return None;
         }
         let replica = trip.event.phase == "replica";
@@ -1285,6 +1312,13 @@ impl Phase2dBridge {
                     .replicate(m, trip.event.door, trip.event.to_worldspace, pos, rot);
             }
             st.doors.pending = Some(trip.clone());
+            st.attachments.mount_moved(m.token, |actor| {
+                if actor == PLAYER_REF && replica {
+                    travel.feet
+                } else {
+                    m.riders.get(&actor).map_or(pos, |r| r.world(pos, rot))
+                }
+            });
         }
         notify(script, sim, &trip, "placed");
         None
