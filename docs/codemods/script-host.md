@@ -166,7 +166,8 @@ Wasm link-time import completeness).
   `actors`, and `inventory`, and for `forms.resolve(plugin, local_id)`
   and `forms.by_editor_id(name)`. `forms.name(id)`, `forms.weight(id)` and
   `forms.keywords_or_flags(id)` tell what a form is; an item a quest needs
-  has the flag `"Quest Item"`. Request `game.write` for operations
+  has the flag `"Quest Item"`, and `"Weapon"` and `"Armor"` name the two kinds
+  that wear down. Request `game.write` for operations
   such as `globals.set(id, value)`, `quests.set_stage(id, stage)`,
   `actors.set_av(id, av, value)`, or `inventory.add(holder, item, count)`.
   Member names follow the [WIT interfaces](../../schemas/codemod/wit/world.wit)
