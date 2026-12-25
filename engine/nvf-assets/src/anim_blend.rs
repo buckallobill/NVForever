@@ -698,6 +698,13 @@ impl Animator {
         self.layers.retain(|l| l.tag != tag);
     }
 
+    /// Drop at once, not faded out, every layer of a role under `roles` that was not asked
+    /// for since [`Self::begin`]: under a clip that starts in full, one fading out at the
+    /// same priority would share its bones.
+    pub fn cut_unasked(&mut self, roles: u32) {
+        self.layers.retain(|l| l.seen || l.tag >= roles);
+    }
+
     fn find(&self, clip: &Arc<Clip>, tag: u32) -> Option<usize> {
         self.layers.iter().position(|l| l.tag == tag && Arc::ptr_eq(&l.clip, clip))
     }
@@ -1355,6 +1362,32 @@ mod tests {
         new.pose();
         assert_eq!(new.locals[2].translation, Vec3::new(10.0, 0.0, 0.0));
         assert_eq!(new.layers[0].time, old.layers[0].time);
+    }
+
+    #[test]
+    fn a_clip_started_in_full_shares_no_bone_with_one_left_behind() {
+        // The jump loop (priority 30) and a get-up clip of the same priority: the pelvis was
+        // half way between the two in the get-up's first picture.
+        let jump = clip(&[("A", [0.0, 0.0, 60.0], 30)], 1.0);
+        let up = clip(&[("A", [0.0, 68.0, 8.0], 30)], 2.0);
+        let first_picture = |cut: bool| {
+            let mut a = animator();
+            a.want(&jump, 30, 1.0, Mode::Loop, 0.0);
+            a.end();
+            a.advance(1.0 / 60.0, 1.0);
+            a.begin();
+            a.want(&up, 1000, 1.0, Mode::Once, 0.0);
+            if cut {
+                a.cut_unasked(1000);
+            }
+            a.end();
+            a.advance(0.008, 1.0);
+            a.pose();
+            a.locals[2].translation
+        };
+        let mixed = first_picture(false);
+        assert!(mixed.z > 30.0 && mixed.y < 40.0, "faded out, the loop has half of it: {mixed}");
+        assert!(first_picture(true).distance(Vec3::new(0.0, 68.0, 8.0)) < 1e-3, "{}", first_picture(true));
     }
 
     #[test]
