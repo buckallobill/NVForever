@@ -4639,7 +4639,8 @@ impl RideKnock {
             KnockKind::Melee => self.force.is_finite()
                 && (self.force >= t.min_melee_damage
                     || (self.power_attack && self.force >= t.min_power_damage)),
-            KnockKind::Explosion => self.knockdown && self.blast.is_some_and(|(damage, distance)| {
+            // The mod's limits stand in for the on-foot knockdown roll.
+            KnockKind::Explosion => self.force.is_finite() && self.blast.is_some_and(|(damage, distance)| {
                 damage.is_finite() && damage >= t.min_blast_damage
                     && (0.0..=t.max_blast_distance).contains(&distance)
             }),
@@ -6000,9 +6001,12 @@ fn knock_off(
     }
     let limits = ride.mounted_root()
         .and_then(|root| ride_limits(root, rider.vehicles.as_deref(), &tokens));
-    for knock in knocks {
-        if limits.is_some_and(|t| !knock.passes_limits(t)) {
-            continue;
+    for mut knock in knocks {
+        if let Some(t) = limits {
+            if !knock.passes_limits(t) {
+                continue;
+            }
+            knock.knockdown = true;
         }
         if ride.mounted.is_none() {
             break;
@@ -8433,6 +8437,8 @@ mod tests {
         assert!(!blast.passes_limits(t));
         blast.blast = Some((150.0, 100.0));
         assert!(blast.passes_limits(t));
+        blast.knockdown = false;
+        assert!(blast.passes_limits(t) && !blast.knocks_off());
     }
 
     #[test]
