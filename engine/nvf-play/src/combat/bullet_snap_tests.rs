@@ -100,6 +100,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         swings: Melee::default(),
         blows: 0,
         boom: Vec::new(),
+        set_burning: HashMap::new(),
         meltdowns: HashSet::new(),
         mine_blasts: Vec::new(),
         debris: Vec::new(),

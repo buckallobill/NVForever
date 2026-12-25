@@ -45,6 +45,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
         5213 => Some("Casino Tables"),
+        5574 => Some("Destruction Stages"),
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
