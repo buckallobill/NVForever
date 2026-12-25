@@ -2798,7 +2798,10 @@ mod tests {
         let (loaded_ext, ext_warnings) = capture_optional_section_warnings(|| {
             serde_json::from_slice::<SaveBody<serde_json::Value>>(ext_raw.as_bytes()).unwrap()
         });
-        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(valid_cv.clone()));
+        // This one was written before vehicles saved their space (#8855).
+        let mut without_space = valid_cv.clone();
+        without_space.vehicles[0].space = None;
+        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(without_space));
         assert!(ext_warnings.is_empty(), "{ext_warnings:?}");
 
         // 5. Existing mandatory/base corruption remains an error.
