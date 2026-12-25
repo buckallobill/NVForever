@@ -6,7 +6,7 @@ use crate::activate::{outcome::Action, pick, Target, Targeted};
 use crate::bindings::{Control, ControlInput};
 use crate::codemod_p2b::{movement_axes, ControlConsumeState};
 use crate::codemod_p2d::{find_safe_dismount_spot, place_dismounted_player};
-use crate::coop_vehicle_seats::{PartsWire, WheelMotion, BARS_MOST};
+use crate::coop_vehicle_seats::{PartsWire, VehicleParts, WheelMotion, BARS_MOST};
 use crate::control::{ControlLocks, Crosshair, PlayerControl, Pov};
 use crate::falls::Fell;
 use crate::furniture::PlayerSeat;
@@ -782,6 +782,8 @@ struct RemoteBike {
     bar_angle: f32,
     bar_rate: f32,
     slip: f32,
+    /// Skid of the front and rear wheel, 0 to 1.
+    skid: [f32; 2],
     /// The way it flies, while both wheels are off the ground.
     flight_yaw: Option<f32>,
     /// How it was drawn last and its heading there: standing on its tail or upside down, the
@@ -934,6 +936,9 @@ pub struct RideToggle {
     stand_up_elsewhere: std::collections::HashSet<Entity>,
     guest_controls: RideControls,
     guest_driver_speed: Option<f32>,
+    /// The wheels of the bike a co-op guest sits on, front first.
+    guest_wheels: [fnv_codemod::phase2d::RideWheel; 2],
+    guest_airborne: bool,
     next_generation: u32,
     driver_generation: u32,
     passenger_generations: std::collections::HashMap<Entity, u32>,
@@ -1838,6 +1843,9 @@ impl RideToggle {
     /// The bars and wheels of `root`, whoever rides it, for the other players to draw.
     pub fn parts(&self, root: Entity) -> PartsWire {
         let bars = self.bars_turn(root) / BARS_MOST;
+        let skid = self.mounted.as_ref().filter(|m| m.root == root).map(|m| m.contacts.map(|c| c.slip))
+            .or_else(|| self.remote_bikes.get(&root).map(|r| r.skid))
+            .unwrap_or_default();
         let (speeds, springs, give) = if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
             (m.wheel_speed, Some(&m.suspension), m.give[0][0])
         } else if let Some(r) = self.remote_bikes.get(&root) {
@@ -1850,9 +1858,34 @@ impl RideToggle {
         PartsWire::new(bars, (0..2).map(|i| WheelMotion {
             speed: speeds[i] / WHEEL_ROLL,
             travel: springs.map_or(0.0, |s| s.comp[i] - s.sag(i) + give),
-            slip: 0.0,
+            slip: skid[i],
             grounded: springs.is_none_or(|s| s.comp[i] > 0.0),
         }))
+    }
+
+    /// The wheels of the bike a co-op guest sits on, for its mod: `parts` from the host, on the
+    /// ground under the `hubs` (game space) of the front and rear wheel as they are drawn.
+    pub fn feel_wheels(&mut self, phys: Option<&mut PhysState>, root: Entity, hubs: [Option<Vec3>; 2], parts: &VehicleParts) {
+        if self.local_pillion != Some(root) {
+            return;
+        }
+        self.guest_wheels = default();
+        self.guest_airborne = parts.wheels[..2].iter().all(|w| !w.grounded);
+        let Some(phys) = phys else { return };
+        let filter = road_filter(phys, self.chassis_ref(root));
+        for ((felt, hub), wheel) in self.guest_wheels.iter_mut().zip(hubs).zip(parts.wheels) {
+            let Some(hub) = hub.filter(|_| wheel.grounded) else { continue };
+            let hit = phys.world.queries_no_hitvol()
+                .ray(hub.to_array(), Vec3::NEG_Z.to_array(), WHEEL_ROLL + STEP_HEIGHT, &filter);
+            if let Some(hit) = hit {
+                *felt = fnv_codemod::phase2d::RideWheel {
+                    grounded: true,
+                    point: hit.point,
+                    slip: wheel.slip,
+                    surface: phys.world.wheel_material(&hit).1.as_str(),
+                };
+            }
+        }
     }
 
     /// A co-op guest at the bars of `root` stands on the left foot when the bike stops, as the
@@ -2030,6 +2063,8 @@ impl RideToggle {
         if root != self.local_pillion {
             self.guest_foot = default();
             self.guest_controls = default();
+            self.guest_wheels = default();
+            self.guest_airborne = false;
         }
         self.guest_driver_speed = None;
         self.local_pillion = root;
@@ -2470,7 +2505,7 @@ fn sync_ride_state(
         let (_, asset) = assets.get(root).ok()?;
         Some(fnv_codemod::phase2d::RideStateSnapshot {
             // Use the replicated seat frame for the host-simulated ride.
-            wheels: Default::default(),
+            wheels: ride.guest_wheels,
             motion: fnv_codemod::phase2d::RideMotion {
                 signed_speed: signed_kmh / 3.6 * UNITS_PER_M,
                 seat: pose.rider.to_array(),
@@ -2481,7 +2516,7 @@ fn sync_ride_state(
             speed_kmh: signed_kmh.abs(),
             throttle: ride.guest_controls.gas,
             brake: ride.guest_controls.brake,
-            airborne: false,
+            airborne: ride.guest_airborne,
             asset: asset.0.clone(),
             power_key: ride_power_key(root, &bridge, &tokens, &assets).unwrap_or_default(),
         })
@@ -2511,14 +2546,15 @@ fn sync_ride_state(
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
     let burns = ride.handling.burn > 0.0;
+    let own_keys = ride.handling.lift > 0.0;
     if ride.coop_guest && ride.local_pillion.is_some() {
         let controls = RideControls::read(&input);
+        let controls = if own_keys { controls.with_own_keys(&input, ride.guest_airborne) } else { controls };
         ride.guest_controls = if burns { controls.with_both_pedals(&input) } else { controls };
         if let Some(kmh) = ride.guest_driver_speed.filter(|_| ride.leaving) {
             ride.guest_controls = ride.guest_controls.to_a_stop(kmh);
         }
     }
-    let own_keys = ride.handling.lift > 0.0;
     let leaving = ride.leaving;
     let Some(m) = ride.mounted.as_mut() else {
         return;
@@ -3479,6 +3515,10 @@ fn step_parked(
                 let share = if suspension.is_up() { WHEELIE_STEER_SCALE } else { 1.0 };
                 (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2) * share
             };
+            r.skid = [
+                wheel_slip(r.speed, wheel_lateral(r.speed, r.slip, turn, half, r.steering), false),
+                if burning { 1.0 } else { wheel_slip(r.speed, wheel_lateral(r.speed, r.slip, turn, -half, 0.0), stop) },
+            ];
             let mut heading = yaw + turn * dt;
             ease_bars(&mut r.bar_angle, &mut r.bar_rate, r.steering, dt);
             if r.bars.is_none() {
@@ -5537,6 +5577,12 @@ fn wheel_slip(speed: f32, lateral: f32, locked: bool) -> f32 {
     (sliding / speed.abs().max(UNITS_PER_M)).min(1.0)
 }
 
+/// How fast a wheel `axle` game units ahead of the middle goes sideways, turned by `steer` on a
+/// bike that slides by `slip` and turns at `turn` radians a second.
+fn wheel_lateral(speed: f32, slip: f32, turn: f32, axle: f32, steer: f32) -> f32 {
+    speed * (slip - steer).sin() + turn * axle * steer.cos()
+}
+
 // A wheel's rolling radius, game units.
 const WHEEL_ROLL: f32 = 23.2;
 
@@ -6776,8 +6822,7 @@ fn drive(
                 if let Some(hit) = hit.filter(|_| m.suspension.comp[i] > 0.0) {
                     let axle = if i == 0 { half_wb_u } else { -half_wb_u };
                     let steer = if i == 0 { m.angle } else { 0.0 };
-                    let lateral = m.speed * (m.slip - steer).sin()
-                        + m.yaw_rate * axle * pitch.cos() * steer.cos();
+                    let lateral = wheel_lateral(m.speed, m.slip, m.yaw_rate, axle * pitch.cos(), steer);
                     let locked = i == 1 && controls.handbrake;
                     m.contacts[i] = fnv_codemod::phase2d::RideWheel {
                         grounded: true,
@@ -11667,6 +11712,37 @@ mod tests {
     }
 
     #[test]
+    fn a_bike_another_player_drives_tells_how_its_wheels_skid() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        tick_riderless(&mut world);
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        for _ in 0..60 {
+            guest_steers(&mut world, root, 0.0, false);
+        }
+        let told = |world: &World| world.resource::<RideToggle>().parts(root).open();
+        let rolls = told(&world);
+        assert!(rolls.wheels[..2].iter().all(|w| w.slip < 0.02 && w.speed > 1.0 && w.grounded), "{rolls:?}");
+        guest_steers(&mut world, root, 0.0, true);
+        let locked = told(&world);
+        assert!(locked.wheels[1].slip > 0.9 && locked.wheels[0].slip < 0.02, "{locked:?}");
+
+        // On a guest: the same wheels, on the ground under their hubs.
+        let mut phys = world.remove_resource::<PhysState>().unwrap();
+        let mut ride = world.resource_mut::<RideToggle>();
+        ride.set_local_pillion(Some(root), None);
+        let hubs = [Some(Vec3::new(50.0, 0.0, 23.0)), Some(Vec3::new(-50.0, 0.0, 23.0))];
+        ride.feel_wheels(Some(&mut phys), root, hubs, &locked);
+        assert!(ride.guest_wheels.iter().all(|w| w.grounded && w.point[2].abs() < 1.0), "{:?}", ride.guest_wheels);
+        assert!(ride.guest_wheels[1].slip > 0.9 && !ride.guest_airborne);
+        ride.feel_wheels(Some(&mut phys), root, hubs, &VehicleParts::default());
+        assert!(ride.guest_airborne && ride.guest_wheels.iter().all(|w| !w.grounded));
+        ride.set_local_pillion(None, None);
+        assert!(!ride.guest_airborne);
+    }
+
+    #[test]
     fn a_bike_another_player_drives_keeps_its_way_through_a_flip() {
         let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
         let (mut world, root) = bare_bike_world(&floor, Vec3::Z * 4000.0);
@@ -13047,6 +13123,24 @@ mod tests {
         assert_eq!(read(&[KeyCode::KeyS]).weight_shift, -1.0);
         let stoppie = read(&[KeyCode::KeyS, KeyCode::ControlLeft]);
         assert_eq!((stoppie.brake, stoppie.weight_shift), (1.0, 1.0));
+        // A co-op guest at the bars asks the host for one the same way.
+        let mut world = World::new();
+        world.init_resource::<crate::bindings::Bindings>();
+        world.init_resource::<ButtonInput<MouseButton>>();
+        world.init_resource::<PlayerSeat>();
+        let mut held = ButtonInput::<KeyCode>::default();
+        held.press(KeyCode::KeyW);
+        world.insert_resource(held);
+        let root = world.spawn_empty().id();
+        let mut ride = RideToggle { coop_guest: true, handling: handling(), ..default() };
+        ride.set_local_pillion(Some(root), None);
+        world.insert_resource(ride);
+        world.run_system_once(read_controls).unwrap();
+        assert_eq!(world.resource::<RideToggle>().rider_weight(), 0.0);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ShiftLeft);
+        world.run_system_once(read_controls).unwrap();
+        let ride = world.resource::<RideToggle>();
+        assert_eq!((ride.bike_input().0, ride.rider_weight()), (1.0, -1.0));
         // And the bike does both with what the keys send; a controller sends the same numbers.
         for (controls, speed, nose_up) in [(wheelie, 200.0, true), (stoppie, 1200.0, false)] {
             let mut s = Suspension { comp: SAG, handling: handling(), ..default() };
