@@ -936,6 +936,7 @@ impl Game<'_> {
         self.coop_host_ended.clear();
         self.coop_host_objectives.clear();
         self.coop_rewards_taken.clear();
+        self.coop_rewards.choice = Default::default();
     }
 
     /// The host's: its story now, for the guests ([`HostStory`]): each quest with a state

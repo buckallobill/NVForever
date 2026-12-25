@@ -93,6 +93,7 @@ pub mod coop_perks;
 pub mod coop_party;
 pub mod coop_party_menu;
 pub mod coop_story;
+pub mod coop_terminal;
 pub mod coop_rewards;
 pub mod coop_kills;
 pub mod coop_services;
