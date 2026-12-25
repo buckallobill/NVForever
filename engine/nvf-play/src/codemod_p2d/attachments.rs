@@ -64,9 +64,19 @@ struct Live {
     exit: Option<(&'static str, AttachmentExit)>,
     old_pov: Option<Pov>,
     retired: bool,
+    /// The mod has heard already that the seat ended.
+    told: bool,
 }
 
 impl Live {
+    /// A travel put the player down at `feet`: the seat ends there, whatever else was to end it.
+    fn travel(&mut self, feet: [f32; 3]) {
+        self.origin = Some(feet);
+        self.exit = Some(("travel", DROP));
+    }
+    fn travelled(&self) -> bool {
+        matches!(self.exit, Some(("travel", _)))
+    }
     fn offset(&self) -> [f32; 3] {
         self.spec.options.exit_offset.unwrap_or([-90., 0., 24.])
     }
@@ -124,7 +134,7 @@ impl Seats {
     }
 
     pub(super) fn occupied(&self, actor: u32) -> bool {
-        self.active() && self.live.values().any(|a| a.actor == actor)
+        self.active() && self.live.values().any(|a| a.actor == actor && !a.travelled())
     }
     pub(super) fn update(
         &mut self,
@@ -168,8 +178,7 @@ impl Seats {
     }
     pub(super) fn detach(&mut self, owner: &OwnerScope, token: HandleToken, exit: AttachmentExit) {
         // A travel has ended it already: the player is not put back beside the seat.
-        let travelled = |a: &Live| matches!(a.exit, Some(("travel", _)));
-        if let Some(a) = self.live.get_mut(&token).filter(|a| &a.owner == owner && !travelled(a)) {
+        if let Some(a) = self.live.get_mut(&token).filter(|a| &a.owner == owner && !a.travelled()) {
             a.exit = Some(("explicit", exit));
         }
     }
@@ -184,17 +193,23 @@ impl Seats {
             }
         }
     }
-    /// A travel put the player down at `feet`: their seat ends there, whatever else was to end
-    /// it. Whether there was one.
+    /// A travel put the player down at `feet`: their seat ends there. The mod hears it now,
+    /// before its first movement tick at the new place. Whether there was a seat.
     pub(super) fn player_travels(&mut self, feet: [f32; 3]) -> bool {
         let mut left = false;
+        let mut events = Vec::new();
         for a in self.live.values_mut().filter(|a| a.actor == PLAYER_REF) {
             if a.last.is_some_and(|f| arrives_at(f.pos, feet)) {
                 continue;
             }
-            a.origin = Some(feet);
-            a.exit = Some(("travel", DROP));
+            a.travel(feet);
+            if !a.retired && !std::mem::replace(&mut a.told, true) {
+                events.push((a.owner.clone(), a.event(false, feet, "travel")));
+            }
             left = true;
+        }
+        for (owner, event) in events {
+            self.emit(owner, event);
         }
         left
     }
@@ -219,7 +234,7 @@ impl Seats {
         let mut player = None;
         for a in self.live.values() {
             // The player who travelled away is not at the seat any more.
-            if matches!(a.spec.anchor, ActorAnchor::Vehicle(..)) || matches!(a.exit, Some(("travel", _))) {
+            if matches!(a.spec.anchor, ActorAnchor::Vehicle(..)) || a.travelled() {
                 continue;
             }
             let Some(pose) = a.pose() else { continue };
@@ -329,6 +344,7 @@ impl Phase2dState {
                 exit: None,
                 old_pov: None,
                 retired: false,
+                told: false,
             },
         );
     }
@@ -588,7 +604,7 @@ pub(super) fn follow(
         }
         if a.actor == PLAYER_REF && seat.moved_away {
             seat.moved_away = false;
-            a.stop("travel");
+            a.travel(player.feet);
         }
         let sample = resolve(
             a,
@@ -692,7 +708,7 @@ pub(super) fn follow(
                     }
                 }
             }
-            if !a.retired {
+            if !a.retired && !a.told {
                 st.attachments
                     .emit(a.owner.clone(), a.event(false, spot, reason));
             }
