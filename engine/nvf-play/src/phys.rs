@@ -3364,8 +3364,14 @@ fn travel(
     mut location: ResMut<Location>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     p3b: Option<Res<crate::codemod_p3b::Phase3bBridge>>,
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
+    // So does a mod's mount or car the player does not travel with.
+    if mounts.is_some_and(|m| m.player_travels(&t)) {
+        info!("travel: the player leaves the mod seat they were in");
+        (seat.seated, seat.leave) = (false, false);
+    }
     // Furniture holding the player lets go: the body is not on it any more (#5325).
     if seat.hold.is_some() || seat.on.is_some() {
         info!("travel: the player was held by furniture ({:08X}); it lets go", seat.on.unwrap_or(0));

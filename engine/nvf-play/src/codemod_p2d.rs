@@ -1842,6 +1842,24 @@ impl Phase2dBridge {
         self.lock().vehicles.get(&token).is_some_and(|v| v.aloft())
     }
 
+    /// A travel puts the player down at `to`: the mod seat holding them ends, and nothing
+    /// moves them back to it. Kept for a door trip that takes the mount along, and when the
+    /// player arrives where the seat is (a load of a save made in it) [design]. Whether a
+    /// seat ended.
+    pub(crate) fn player_travels(&self, to: &crate::Travel) -> bool {
+        let left = {
+            let mut st = self.lock();
+            let at_seat = |v: &LiveVehicle| {
+                v.seats.contains(&Some(PLAYER_REF)) && attachments::arrives_at(v.last_state.pos, to.feet)
+            };
+            if st.doors.carries_player(to) || st.vehicles.values().any(at_seat) {
+                return false;
+            }
+            st.attachments.player_travels(to.feet)
+        };
+        self.leave_seat_for_travel() || left
+    }
+
     /// Take the player out of a vehicle's seat without putting it beside the vehicle: a fast
     /// travel leaves the vehicle where it is. Whether the player sat in one.
     pub fn leave_seat_for_travel(&self) -> bool {

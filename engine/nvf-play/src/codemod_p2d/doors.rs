@@ -144,6 +144,12 @@ impl State {
             Attachment::Seat(_) => None,
         }
     }
+    /// `to` is the trip under way that takes the player's mount along.
+    pub(super) fn carries_player(&self, to: &Travel) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.travel == *to && p.mount.riders.contains_key(&PLAYER_REF))
+    }
     pub(super) fn frozen(&self, t: HandleToken) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mount.token == t)
     }
@@ -1505,6 +1511,30 @@ pub(crate) mod tests {
         st.doors.ride = Some(mesh_ride(token));
         st.doors.configure(super::super::tests::owner("test"), token, enabled, 1.);
         st.mount_for(token, PLAYER_REF)
+    }
+
+    #[test]
+    fn only_the_trip_under_way_takes_the_mount_along() {
+        let to = |x: f32| Travel { world: Some(1), interior: None, feet: [x, 0., 0.], heading_deg: 0., pitch_deg: None };
+        let mount = pick_mount(true).unwrap();
+        let event = DoorEvent {
+            token: mount.token,
+            kind: mount.kind(),
+            persist_id: None,
+            door: 5,
+            from_cell: 1,
+            to_cell: 2,
+            to_worldspace: 1,
+            phase: "start",
+            pos: mount.pos,
+            rot: mount.rot,
+            seat_pos: mount.pos,
+        };
+        let mut state = State::default();
+        assert!(!state.carries_player(&to(9000.)));
+        state.pending = Some(Trip { mount, event, travel: to(9000.), origin: 1 });
+        assert!(state.carries_player(&to(9000.)));
+        assert!(!state.carries_player(&to(5000.)), "a fast travel meanwhile leaves the mount");
     }
 
     fn panel(id: u32, x: f32, y: f32) -> DoorBounds {
