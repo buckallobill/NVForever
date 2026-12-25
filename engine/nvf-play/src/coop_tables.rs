@@ -95,6 +95,9 @@ pub struct Tables {
     pub chat: bool,
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
+    /// The host: the guests that take a talk or a box their use of an object opens later, unasked
+    /// (`nvf_coop::net::PARTY_USE_FEATURE`, `crate::coop_party::Msg::Show`).
+    pub party_use_peers: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

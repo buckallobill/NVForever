@@ -1,0 +1,329 @@
+//! Party mode: a talk or a box that a guest's use of an object opens later
+//! (`fnv_game::coop_party_use`, #9950). A synthetic plugin built in memory with the pattern of
+//! the Sink and the Toaster (OldWorldBlues.esm SCPT `0x0100F05D`, `0x0100F077`): a talking
+//! activator whose OnActivate only sets a flag, whose GameMode activates it (its talk) or, once
+//! a goodbye line set a quest stage, shows a box, and whose MenuMode 1001 reads the button and
+//! trades every scrap for pay. No game data.
+
+use crate::common;
+
+use common::*;
+use fnv_esm::raw::Subrecord;
+use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::coop_party::{Refusal, Reply, Then};
+use fnv_game::coop_party_menu::{MenuReply, MenuThen, HOST_BOX};
+use fnv_game::coop_party_use::Shown;
+use fnv_game::data::{info_flag, topic_type};
+use fnv_game::game::{menus, ActMode, Game, GameConfig};
+use fnv_game::GameData;
+use fnv_script::FunctionTable;
+use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, BTreeSet};
+
+const CELL: u32 = 0x200;
+const MSG: u32 = 0x300;
+const SCRAP: u32 = 0x301;
+const PAY: u32 = 0x302;
+const QUEST: u32 = 0x900;
+const SCRIPT: u32 = 0x901;
+const SINK_BASE: u32 = 0x940;
+const SINK: u32 = 0x340;
+const NPC: u32 = 0x920;
+const NPC_REF: u32 = 0x320;
+const GREETING: u32 = 0x930;
+const GOODBYE: u32 = 0x931;
+const T_MENU: u32 = 0x932;
+const T_CHAT: u32 = 0x933;
+const I_HELLO: u32 = 0xA01;
+const I_BYE: u32 = 0xA02;
+const I_MENU: u32 = 0xA03;
+const I_CHAT: u32 = 0xA04;
+/// The stage the menu line sets.
+const ASKED: i32 = 10;
+
+const SOURCE: &str = "short iTalk\nshort iMenu\nshort iWait\nshort iButton\nshort iCount\n\
+     begin OnActivate\nif IsActionRef player\nset iTalk to 1\nendif\nend\n\
+     begin GameMode\nif iTalk == 1\nset iTalk to 0\nActivate\nelseif iMenu == 0\nif GetStage TestQuest >= 10\nset iMenu to 1\nset iWait to 1\nShowMessage TestSinkMsg\nendif\nendif\nend\n\
+     begin MenuMode 1001\nif iWait == 1\nset iButton to GetButtonPressed\nif iButton >= 0\nset iWait to 0\n\
+     if iButton == 1\nset iCount to player.GetItemCount TestScrap\nplayer.RemoveItem TestScrap iCount\nplayer.AddItem TestPay iCount\nendif\nendif\nendif\nend\n";
+const VARS: &[(u32, &str, u8)] = &[(1, "sSource", 0), (2, "iTalk", 1), (3, "iMenu", 1), (4, "iWait", 1), (5, "iButton", 1), (6, "iCount", 1)];
+
+fn id(v: u32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn topic(form: u32, edid: &str, ty: u8, flags: u8, info: u32, goodbye: u16, end: Vec<Subrecord>) -> Vec<u8> {
+    let trdt = [id(0), id(50), vec![0; 4], vec![1, 0, 0, 0], id(0), vec![0; 4]].concat();
+    let mut line = vec![sub(b"DATA", vec![0, 0, goodbye as u8, (goodbye >> 8) as u8]), sub(b"QSTI", id(QUEST))];
+    line.extend([sub(b"TRDT", trdt), sub(b"NAM1", z(edid)), sub(b"NAM2", z("")), sub(b"NAM3", z(""))]);
+    line.extend(unit(0, &[], &[], &[]));
+    line.push(sub(b"NEXT", vec![]));
+    line.extend(end);
+    line.push(sub(b"ANAM", id(NPC)));
+    let subs = [sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"PNAM", 50f32.to_le_bytes().to_vec()), sub(b"DATA", vec![ty, flags])];
+    [record(b"DIAL", 0, form, &subs), group(form.to_le_bytes(), 7, &record(b"INFO", 0, info, &line))].concat()
+}
+
+fn plugin_bytes() -> Vec<u8> {
+    let mut subs = vec![sub(b"EDID", z("TestSinkScript"))];
+    subs.extend(unit(0, &script(&[(0, None, Vec::new())]), VARS, &[]));
+    subs.push(sub(b"SCTX", format!("scn TestSinkScript\nstring_var sSource\n{SOURCE}").into_bytes()));
+    let quest = [sub(b"EDID", z("TestQuest")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", (ASKED as i16).to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
+    let mesg = [sub(b"EDID", z("TestSinkMsg")), sub(b"DESC", z("A sink.")), sub(b"ITXT", z("Leave")), sub(b"ITXT", z("Fill")), sub(b"DNAM", u32s(&[1]))];
+    let misc = |form: u32, edid: &str| record(b"MISC", 0, form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
+    let npc = |form: u32, edid: &str| record(b"NPC_", 0, form, &[sub(b"EDID", z(edid))]);
+    let none = || unit(0, &[], &[], &[]);
+    // `SetStage TestQuest 10`.
+    let ask = unit(0, &st(0x1039, &[le16(2), vec![b'r'], le16(1), vec![b'n'], ASKED.to_le_bytes().to_vec()].concat()), &[], &[QUEST]);
+    let dial = [
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, I_HELLO, 0, none()),
+        topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, I_BYE, info_flag::GOODBYE, none()),
+        topic(T_MENU, "TestMenu", topic_type::TOPIC, 2, I_MENU, info_flag::GOODBYE, ask),
+        topic(T_CHAT, "TestChat", topic_type::TOPIC, 2, I_CHAT, 0, none()),
+    ]
+    .concat();
+    let refs = [
+        record(b"ACHR", 0, NPC_REF, &[sub(b"EDID", z("TestVoiceREF")), sub(b"NAME", id(NPC)), sub(b"DATA", vec![0; 24])]),
+        record(b"REFR", 0, SINK, &[sub(b"EDID", z("TestSinkREF")), sub(b"NAME", id(SINK_BASE)), sub(b"DATA", vec![0; 24])]),
+    ]
+    .concat();
+    let cells = [record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
+    [
+        tes4(),
+        top(b"MESG", &record(b"MESG", 0, MSG, &mesg)),
+        top(b"MISC", &[misc(SCRAP, "TestScrap"), misc(PAY, "TestPay")].concat()),
+        top(b"NPC_", &[npc(0x7, "Player"), npc(NPC, "TestVoice")].concat()),
+        top(b"QUST", &record(b"QUST", 0, QUEST, &quest)),
+        top(b"TACT", &record(b"TACT", 0, SINK_BASE, &[sub(b"EDID", z("TestSink")), sub(b"SCRI", id(SCRIPT))])),
+        top(b"SCPT", &record(b"SCPT", 0, SCRIPT, &subs)),
+        top(b"DIAL", &dial),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
+    ]
+    .concat()
+}
+
+struct Fixture {
+    data: GameData,
+    forms: FormStore,
+    refs: RefTable,
+}
+
+fn fixture() -> Fixture {
+    let plugins = vec![Plugin::parse(&plugin_bytes(), "CoopPartyUse.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+    let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let table = FunctionTable::load(&p).unwrap();
+    let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+    let data = GameData::build(&lo, &schema, table, &j, &refs);
+    Fixture { data, forms, refs }
+}
+
+fn game(f: &Fixture) -> Game<'_> {
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    g.new_game();
+    g.player_entered(Some(FormId(CELL)));
+    for r in [NPC_REF, SINK] {
+        g.world.get(FormId(r)).unwrap().cell = Some(FormId(CELL));
+    }
+    let e = g.extra.entry(FormId(SINK)).or_default();
+    e.talking_actor = Some(FormId(NPC_REF));
+    e.talking_actor_set = true;
+    g
+}
+
+/// A host with Party mode on and guest 1 beside the sink, whose game takes a talk unasked or not.
+fn host(f: &Fixture, takes: bool) -> Game<'_> {
+    let mut g = game(f);
+    g.party.on = true;
+    if takes {
+        g.party.shows_to = BTreeSet::from([1]);
+    }
+    let spot = g.space_pos(FormId(SINK)).expect("the sink is placed");
+    g.party.spots.insert(1, spot);
+    g
+}
+
+fn guest(f: &Fixture) -> Game<'_> {
+    let mut g = game(f);
+    g.coop_guest = true;
+    g.party.remote = true;
+    g
+}
+
+fn items(list: &[(u32, i32)]) -> BTreeMap<FormId, i32> {
+    list.iter().map(|&(i, n)| (FormId(i), n)).collect()
+}
+
+fn count(g: &mut Game, item: u32) -> i32 {
+    g.world.item_count(FormId::PLAYER_REF, FormId(item)).unwrap()
+}
+
+fn var(g: &Game, name: &str) -> f64 {
+    g.ref_var_named(FormId(SINK), name).unwrap_or(0.0)
+}
+
+/// Whether anything of the sink's is open, or about to be, on this game's own screen.
+fn opens_here(g: &mut Game) -> bool {
+    for _ in 0..5 {
+        g.tick();
+    }
+    g.dialogue.is_some() || !g.script_talks.is_empty() || g.message_box.is_some() || !g.boxes.is_empty() || g.menu.is_some()
+}
+
+/// The one talk shown to guest 1.
+fn talk(g: &mut Game) -> Reply {
+    let mut shows = std::mem::take(&mut g.party.shows);
+    assert_eq!(shows.len(), 1, "{shows:?}");
+    match shows.remove(0) {
+        (1, Shown::Talk { actor, through, reply }) => {
+            assert_eq!((actor, through), (FormId(NPC_REF), Some(FormId(SINK))));
+            reply
+        }
+        other => panic!("not a talk for guest 1: {other:?}"),
+    }
+}
+
+/// Guest 1 picks the line `info` of the talk `r` offered.
+fn pick(g: &mut Game, r: &Reply, mine: &BTreeMap<FormId, i32>, info: u32) -> Reply {
+    let Then::Choices { choices, .. } = &r.then else { panic!("not choices: {r:?}") };
+    let at = choices.iter().position(|c| c.info == FormId(info)).expect("the line is offered");
+    g.party_pick(1, None, mine, at, FormId(info))
+}
+
+#[test]
+fn a_talk_a_guests_use_begins_opens_for_the_guest_and_its_box_trades_the_guests_items() {
+    let f = fixture();
+    let mut g = host(&f, true);
+    g.world.add_item(FormId::PLAYER_REF, FormId(SCRAP), 7).unwrap();
+    let mine = items(&[(SCRAP, 3)]);
+    assert_eq!(g.party_activate(1, None, &mine, FormId(SINK)), MenuReply { then: MenuThen::Done, items: vec![] });
+    let r = talk(&mut g);
+    assert_eq!(r.lines, vec![(FormId(GREETING), FormId(I_HELLO))]);
+    assert!(!opens_here(&mut g), "never on the host's screen");
+    // A line that ends nothing leaves the talk open; the menu line ends it, and leads to the box.
+    let r = pick(&mut g, &r, &mine, I_CHAT);
+    assert!(matches!(r.then, Then::Choices { .. }) && g.party.shows.is_empty());
+    assert_eq!(pick(&mut g, &r, &mine, I_MENU).then, Then::Ended);
+    let shows = std::mem::take(&mut g.party.shows);
+    assert_eq!(shows, vec![(1, Shown::Box(MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 2, hidden: vec![] }, items: vec![] }))]);
+    assert!(!opens_here(&mut g), "nor the box");
+    let mut r = g.party_button(1, None, &mine, 1);
+    r.items.sort();
+    assert_eq!(r, MenuReply { then: MenuThen::Done, items: vec![(FormId(SCRAP), -3), (FormId(PAY), 3)] });
+    assert_eq!((count(&mut g, SCRAP), count(&mut g, PAY)), (7, 0), "the host's own items are untouched");
+    assert!(!opens_here(&mut g) && g.party.shows.is_empty());
+}
+
+#[test]
+fn the_hosts_own_use_and_a_game_with_party_mode_off_are_as_they_were() {
+    let f = fixture();
+    for party in [true, false] {
+        let mut g = if party { host(&f, true) } else { game(&f) };
+        g.activate(FormId::PLAYER_REF, FormId(SINK), ActMode::Hand).unwrap();
+        g.tick();
+        assert_eq!(g.script_talks, vec![FormId(SINK)], "the talk is the host's own (party {party})");
+        assert!(g.party.shows.is_empty() && g.party.talks.is_empty());
+    }
+}
+
+/// A guest on a build without the feature is told nothing, and the script runs as it did.
+#[test]
+fn a_guest_whose_game_does_not_take_it_is_shown_nothing() {
+    let f = fixture();
+    let mut g = host(&f, false);
+    assert_eq!(g.party_activate(1, None, &items(&[]), FormId(SINK)), MenuReply { then: MenuThen::Done, items: vec![] });
+    assert!(g.party.shows.is_empty() && g.party.talks.is_empty());
+    assert_eq!(var(&g, "iTalk"), 1.0, "its GameMode block is the next frame's");
+}
+
+#[test]
+fn a_guest_that_leaves_in_the_middle_leaves_nothing_open_on_the_host() {
+    let f = fixture();
+    let none = items(&[]);
+    // In the talk.
+    let mut g = host(&f, true);
+    g.party_activate(1, None, &none, FormId(SINK));
+    talk(&mut g);
+    g.party_use_tick(|_| true);
+    assert!(g.party.talks.contains_key(&1), "a guest that is here keeps its talk");
+    g.party_use_tick(|_| false);
+    assert!(g.party.talks.is_empty() && !opens_here(&mut g));
+    // With the box up: gone, out of reach, or Party mode off.
+    for why in ["gone", "far", "off"] {
+        let mut g = host(&f, true);
+        g.party_activate(1, None, &none, FormId(SINK));
+        let r = talk(&mut g);
+        pick(&mut g, &r, &none, I_MENU);
+        g.party.shows.clear();
+        assert!(g.party.menu.boxes.contains_key(&1));
+        match why {
+            "far" => g.party.spots.get_mut(&1).unwrap().1[0] += 5000.0,
+            "off" => g.party.on = false,
+            _ => {}
+        }
+        g.party_use_tick(|_| why != "gone");
+        assert!(g.party.menu.boxes.is_empty(), "{why}");
+        assert!(!opens_here(&mut g) && g.party.shows.is_empty(), "{why}");
+        assert_eq!(count(&mut g, PAY), 0);
+    }
+    // It walks away from the talk: over, and the sink is free for the host again.
+    let mut g = host(&f, true);
+    g.party_activate(1, None, &none, FormId(SINK));
+    talk(&mut g);
+    assert!(g.party_left(1, &none));
+    assert!(!opens_here(&mut g));
+    g.activate(FormId::PLAYER_REF, FormId(SINK), ActMode::Hand).unwrap();
+    g.tick();
+    assert_eq!(g.script_talks, vec![FormId(SINK)]);
+}
+
+#[test]
+fn a_guests_game_takes_a_talk_only_when_it_is_free_and_knows_the_speaker() {
+    let f = fixture();
+    let (npc, sink) = (FormId(NPC_REF), Some(FormId(SINK)));
+    let mut g = guest(&f);
+    assert!(!g.party_talk_shown(FormId(0xDEAD), None), "no such actor");
+    assert!(!g.party_talk_shown(npc, Some(FormId(NPC_REF))), "not a talking activator");
+    g.menu = Some(menus::MESSAGE);
+    assert!(!g.party_talk_shown(npc, sink), "in a menu");
+    g.menu = None;
+    g.party.remote = false;
+    assert!(!g.party_talk_shown(npc, sink), "Party mode off");
+    g.party.remote = true;
+    assert!(g.party_talk_shown(npc, sink));
+    assert!(!g.party_talk_shown(npc, sink), "one is opening already");
+    // The answer that follows opens it as any other.
+    let mut h = host(&f, true);
+    h.party_activate(1, None, &items(&[]), FormId(SINK));
+    g.party_reply(talk(&mut h));
+    assert_eq!(g.dialogue.as_ref().map(|c| (c.actor, c.through)), Some((npc, sink)));
+    assert!(!g.party_talk_shown(npc, sink), "in a talk");
+    // The host's own game never takes one.
+    assert!(!h.party_talk_shown(npc, sink));
+}
+
+#[test]
+fn a_box_waits_until_the_guest_is_free_and_a_newer_use_drops_it() {
+    let f = fixture();
+    let boxed = MenuReply { then: MenuThen::Shown { message: FormId(MSG), buttons: 2, hidden: vec![] }, items: vec![(FormId(PAY), 2)] };
+    let mut g = guest(&f);
+    g.menu = Some(menus::MESSAGE);
+    g.party_box_shown(boxed.clone());
+    assert_eq!(count(&mut g, PAY), 2, "its items come at once");
+    g.party_menu_tick();
+    assert!(g.message_box.is_none(), "in a menu");
+    g.menu = None;
+    g.party_menu_tick();
+    assert_eq!(g.message_box.as_ref().and_then(|b| b.owner.as_deref()), Some(HOST_BOX));
+    // Another use answered meanwhile: the box from before is not to be answered any more.
+    let mut g = guest(&f);
+    g.party_box_shown(boxed.clone());
+    g.party_menu_reply(MenuReply::refused(Refusal::Busy));
+    assert!(g.party.menu.later.is_some(), "a use the host did not run changes nothing");
+    g.party_menu_reply(MenuReply { then: MenuThen::Done, items: vec![] });
+    g.party_menu_tick();
+    assert!(g.message_box.is_none() && g.party.menu.later.is_none());
+}

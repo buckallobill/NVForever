@@ -15,6 +15,10 @@ pub(super) const CHAT: u32 = 8124;
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
+/// (#9950, `nvf_play::coop_party::Msg::Show`, party message 11). A guest without it is never
+/// sent one.
+pub(super) const PARTY_USE: u32 = 9950;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -50,6 +54,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         8167 => Some("Party Host Busy"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        PARTY_USE => Some("Party Talks From Objects"),
         _ => None,
     }
 }
