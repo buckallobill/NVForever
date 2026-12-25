@@ -2499,7 +2499,7 @@ impl Phase2dHost for Phase2dBridge {
     }
 
     fn door_policy(&self, token: HandleToken) -> (bool,f32) { self.lock().doors.policy(token) }
-    fn frozen(&self,token:HandleToken) -> bool { self.lock().doors.frozen(token) }
+    fn frozen(&self,token:HandleToken) -> bool { self.lock().doors.pose_frozen(token) }
     fn rider_frozen(&self,actor:u32) -> bool { self.lock().doors.rider_frozen(actor) }
     fn forget_rig(&self,token:HandleToken) { self.lock().doors.remove(token); }
     fn object_load_failed(&self, owner: &OwnerScope, token: HandleToken) -> bool {
@@ -2534,7 +2534,7 @@ impl Phase2dHost for Phase2dBridge {
     }
     fn capture_rig(&self, token: HandleToken, pos: [f32;3], rot: [f32;4], scale: f32) {
         let mut st = self.lock();
-        if st.doors.frozen(token) { return; }
+        if st.doors.pose_frozen(token) { return; }
         st.doors.rigs.insert(token,(pos,rot,scale));
         if st.coop_guest_mode && !st.doors.local_rider(token) {return;}
         if let Some(ObjectSpec::Rig(rig)) = st.bindings.get_mut(&token).map(|b| &mut b.spec) {

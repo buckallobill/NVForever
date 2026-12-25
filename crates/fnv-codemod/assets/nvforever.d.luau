@@ -1426,7 +1426,8 @@ type PersistentSpec = {persist_id: string, data: string?} & (
 )
 export type DoorTravel = { mount: OwnedHandle, persist_id: string?, new_handle: OwnedHandle?, door: number, from_cell: number, to_cell: number, to_worldspace: number, phase: "request" | "start" | "placed" | "done", pos: Vec3, rot: Quat, seat_pos: Vec3 }
 -- on_door_travel_request(e: DoorTravel) may return { allow = false, reason = "..." }.
--- on_door_travel(e: DoorTravel) receives start, placed and done.
+-- on_door_travel(e: DoorTravel) receives start, placed and done. Until done the engine keeps the mount still;
+-- a pose set for it from inside the placed call is kept (a rig model's own facing is the mod's to set).
 declare mounts: {
     set_door_travel: (OwnedHandle | AnimIkOwnedHandle, { enabled: boolean, reach: number? }) -> (boolean?, HostError?),
     get_door_travel: (OwnedHandle | AnimIkOwnedHandle) -> ({ enabled: boolean, reach: number }?, HostError?),
