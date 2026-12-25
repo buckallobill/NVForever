@@ -2678,17 +2678,19 @@ impl Game<'_> {
         self.awareness.forced.contains(&(actor, player)) || (self.is_coop_actor(player) && self.awareness.forced.contains(&(actor, FormId::PLAYER_REF)))
     }
 
+    /// Whether `by` hit or otherwise provoked `actor`.
+    fn provoked_by(&self, actor: FormId, by: FormId) -> bool {
+        self.provocations.holds(actor, by) || self.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == by))
+    }
+
     /// Whether `actor`'s only reason to fight `foe` (the player, a guest's stand-in, or a
     /// teammate of the player's) is a StartCombat on the player or that stand-in:
     /// [`Game::unprovoked_scripted_fight`] without the question whether it has detected them.
     fn only_a_script_set_it_on(&mut self, actor: FormId, foe: FormId) -> bool {
         let host = FormId::PLAYER_REF;
         let player = self.player_meant(foe);
-        let provoked = |g: &Self, by: FormId| {
-            g.provocations.holds(actor, by) || g.awareness.get(actor).is_some_and(|a| a.alarms.iter().any(|x| x.cause == Cause::Hurt && x.owner == by))
-        };
         // A dead actor's fight is over; it calls no allies either way.
-        if (foe != player && !self.is_teammate(foe)) || self.is_dead(actor) || !self.ordered_against(actor, player) || provoked(self, host) || provoked(self, foe) {
+        if (foe != player && !self.is_teammate(foe)) || self.is_dead(actor) || !self.ordered_against(actor, player) || self.provoked_by(actor, host) || self.provoked_by(actor, foe) {
             return false;
         }
         // A teammate an order names itself.
@@ -2717,12 +2719,12 @@ impl Game<'_> {
     }
 
     /// The players `actor` fights by a script's order: the player, and in co-op [design,
-    /// #8571] the guests' stand-ins among its targets or that an order names, with the
-    /// player only when an order names the player too.
+    /// #8571] the guests' stand-ins among its targets, that an order names or that provoked
+    /// it, with the player only when an order names the player too.
     fn players_fought(&self, actor: FormId) -> Vec<FormId> {
         let forced = &self.awareness.forced;
         let targets = self.awareness.get(actor).map(|a| &a.targets);
-        let mut out: Vec<FormId> = self.coop_actors.keys().copied().filter(|g| forced.contains(&(actor, *g)) || targets.is_some_and(|t| t.contains_key(g))).collect();
+        let mut out: Vec<FormId> = self.coop_actors.keys().copied().filter(|g| forced.contains(&(actor, *g)) || targets.is_some_and(|t| t.contains_key(g)) || self.provoked_by(actor, *g)).collect();
         if out.is_empty() || forced.contains(&(actor, FormId::PLAYER_REF)) {
             out.push(FormId::PLAYER_REF);
         }
