@@ -872,12 +872,20 @@ impl Plugin for CoopPlugin {
                         // settle on their own when the link goes, so they run always too.
                         checkpoint::guest_checkout,
                         checkpoint::guest_door,
+                        checkpoint::strips_in_step.run_if(coop_runs),
                     )
                         .chain(),
                     (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
+            )
+            .add_systems(
+                Update,
+                checkpoint::strip_opened
+                    .in_set(nvf_play::PlaySet::Ui)
+                    .after(nvf_play::menu::ContainerOpenSet::Requests)
+                    .before(nvf_play::menu::ContainerOpenSet::Build),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
