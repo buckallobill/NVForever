@@ -414,7 +414,7 @@ fn lay_over(
                 Some((under, stands)) => {
                     elsewhere = got_up_elsewhere(under.drawn, stood, moved);
                     if another_level(under.drawn, stood) {
-                        info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, stood - under.drawn, under.drawn, stood);
+                        info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0} (pelvis at z {:.0}, its feet come to z {:.0})", r.0, stood - under.drawn, under.drawn, stood, lying[2], stands.drawn);
                     } else {
                         info!("knockout: {:08X} gets up on the ground it lies on, z {:.0} (stood at z {:.0}, pelvis at z {:.0}, its feet come to z {:.0})", r.0, under.drawn, stood, lying[2], stands.drawn);
                     }
