@@ -140,6 +140,8 @@ const PERMISSION_KINDS: &[(&str, Group, bool)] = {
         ("content.define", Game, true),
         ("ai.control", Game, true),
         ("dialogue.write", Game, true),
+        ("world.collide", Game, true),
+        ("actors.attach", Game, true),
         ("vehicles.control", Game, true),
         ("anim.pose", Looks, false),
         ("anim.movement", Game, true),
