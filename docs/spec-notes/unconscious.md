@@ -291,7 +291,12 @@ on screen).
   skeleton's `idleanims` folder, the creature names of §1 for creatures). The actor is
   first turned and moved so that the clip's first frame lies where the ragdoll lay:
   pelvis on pelvis, the pelvis → head line along the ragdoll's [design]. Without a clip
-  the actor simply stands again. After the clip the actor walks and fights as before.
+  the actor simply stands again. The pose the ragdoll lay in becomes the clip's over the
+  clip's first 0.45 s, each bone turning the short way as seen in the world, as the
+  player's does (`player_knockdown::GetUpEase`) [design]; the clip starts at once and
+  keeps its length. Before, arms and legs jumped to the clip's first pose in one picture.
+  A co-op guest's game does the same from its own ragdoll, for the host's NPCs, for a
+  player knocked down and for one revived. After the clip the actor walks and fights as before.
   **Height**: it gets up on the ground under the ragdoll's pelvis, however little that
   differs from where it stood when it fell, and while the clip plays its height goes over
   to that of the ground under its feet, which on a slope is another one
