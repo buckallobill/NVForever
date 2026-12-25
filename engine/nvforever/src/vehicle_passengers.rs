@@ -1891,7 +1891,7 @@ fn handle_host_coop_messages(
                     }
                 }
             }
-            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::Parts { .. } | SeatWireMsg::RiderWeight { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } | SeatWireMsg::Shove { .. } => {}
+            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::Parts { .. } | SeatWireMsg::RiderWeight { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } => {}
         }
     }
 
