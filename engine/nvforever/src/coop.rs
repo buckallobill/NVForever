@@ -5222,7 +5222,8 @@ fn peer_lights<const MODDED: bool>(
                 if let Some(host) = host_vehicle_state() {
                     vp.guest_apply_host_seats(host.vehicle_seats());
                 } else if MODDED {
-                    vp.guest_apply_host_seats(&[]);
+                    let away = coop.peers.get(&0).filter(|p| !p.lost).and_then(|p| p.samples.back());
+                    vp.guest_apply_away_host_seats(away.map_or(&[][..], |(_, state)| state.vehicle_seats()));
                 }
             }
         }

@@ -1554,6 +1554,10 @@ pub(crate) fn activate(
         return;
     }
     let mut script = script.map(|s| s.into_inner());
+    // In someone else's car a load door is the driver's to open.
+    if matches!(t.action, Action::Travel { .. }) && mounts.as_deref().is_some_and(|m| m.passenger_in_car()) {
+        return;
+    }
     // With seamless doors on (`crate::seamless`) a load door goes through with no loading
     // screen [design, #5771]: one whose far side can be staged with its teleport deferred
     // (the crossing moves the player: a cut when its far side is ready, else the black held

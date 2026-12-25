@@ -809,6 +809,16 @@ impl VehiclePassengersState {
         }
     }
 
+    /// The host is behind a loading screen or somewhere else. A friend its table still seats stays
+    /// seated, to be taken after the vehicle through a door; one on foot has no seats to draw there.
+    pub fn guest_apply_away_host_seats(&mut self, entries: &[VehicleSeatSync]) {
+        let me = VehicleOccupant::Player(self.local_peer_id);
+        let seats_me = entries.iter().any(|e| {
+            e.is_valid() && VehicleOccupant::from_wire(e.occupant_kind, e.occupant_id) == Some(me)
+        });
+        self.guest_apply_host_seats(if seats_me { entries } else { &[] });
+    }
+
     /// Take the local player out of `vehicle` in this copy of the seat table. Whether it had them there.
     fn keep_out_of(&mut self, vehicle: u32) -> bool {
         let me = VehicleOccupant::Player(self.local_peer_id);
@@ -3978,6 +3988,27 @@ mod tests {
             guest.guest_apply_host_seats(&table(Some(seat)));
             assert!(guest.seats.contains_key(&mine), "seat {seat}: got in again");
         }
+    }
+
+    #[test]
+    fn a_guest_keeps_their_seat_while_the_host_is_away() {
+        let table = |seats: &[(usize, u8)]| {
+            let mut host = VehiclePassengersState::default();
+            host.set_coop_role::<true>(true, true, 0);
+            for &(seat, peer) in seats {
+                host.seats.insert((7, seat), VehicleOccupant::Player(peer));
+            }
+            host.wire_seat_entries()
+        };
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.guest_apply_host_seats(&table(&[(0, 0), (1, 3)]));
+        guest.guest_apply_away_host_seats(&table(&[(0, 0), (1, 3)]));
+        assert_eq!(guest.seats.get(&(7, 1)), Some(&VehicleOccupant::Player(3)));
+        assert_eq!(guest.seats.len(), 2, "the driver is still beside them");
+        // The host heard them get out.
+        guest.guest_apply_away_host_seats(&table(&[(0, 0)]));
+        assert!(guest.seats.is_empty());
     }
 
     #[test]
