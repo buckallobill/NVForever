@@ -40,6 +40,9 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   feature its own bounded codec and guard. Check agreement on send, relay
   and receive. Unknown or unselected lanes have no effect. Voice revision 1
   carries the existing voice body and defaults to silence.
+  Story wait (6240, revision 1) carries the host's NPC (u32) and one guest ID
+  byte per far player, at most five. An empty body clears the offer. Without
+  agreement the scene is unchanged and no teleport is offered.
 * **Required.** Use for any change that must agree across the lobby, including
   authoritative item transfers or incompatible reliable records. Both builds
   must declare the same required ID and revision. This permits independent PRs
