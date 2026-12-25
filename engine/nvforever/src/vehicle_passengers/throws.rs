@@ -2,12 +2,13 @@
 //!
 //! The seat is freed and the knockdown started before `player_knockdown::watch` sees it, so the
 //! body goes from its seated pose straight into the ragdoll, and the player's camera follows as it
-//! does after a bike crash. In co-op the host throws; a guest asks for it with [`SeatWireMsg::Throw`]
+//! does after a bike crash. A guest off the bike the host moves for them goes the same way.
+//! In co-op the host throws; a guest asks for it with [`SeatWireMsg::Throw`]
 //! and falls when the host says so. A throw that can no longer be done is an ordinary way out.
 
 use super::*;
 use nvf_play::codemod_p2d::Throw;
-use nvf_play::codemod_ride::{RideCrash, RidePose};
+use nvf_play::codemod_ride::{RideCrash, RidePose, ThrownGuest};
 use nvf_play::coop_vehicle_seats::NO_PEER;
 
 /// Seconds a guest's seat table may still show the seat they were thrown from.
@@ -22,7 +23,7 @@ const BESIDE_SEAT: f32 = 130.0;
 /// A throw the host sent.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Heard {
-    pub(super) token: HandleToken,
+    pub(super) from: LiveVehicleRef,
     pub(super) vehicle_id: u32,
     /// Who it is in this game.
     pub(super) actor: u32,
@@ -70,6 +71,7 @@ pub struct ThrowWorld<'w, 's> {
     tables: Option<ResMut<'w, Tables>>,
     ragdolls: ResMut<'w, crate::ragdoll::Ragdolls>,
     globals: Query<'w, 's, &'static GlobalTransform>,
+    tokens: Query<'w, 's, &'static nvf_play::vehicle_custom::VehicleHandleToken>,
 }
 
 impl ThrowWorld<'_, '_> {
@@ -172,10 +174,35 @@ impl ThrowWorld<'_, '_> {
         }
     }
 
+    /// On the host: a player whose bike it moves came off it.
+    fn guest_off(&mut self, bridge: &Phase2dBridge, thrown: ThrownGuest) {
+        let ThrownGuest { root, actor, velocity, spin, out } = thrown;
+        let Some(peer) = self.state.peer_of(actor) else { return };
+        let key = self.tokens.get(root).ok().and_then(|t| bridge.bound_ride_key(t.0));
+        let seat = VehicleOccupant::Player(peer);
+        let vehicle_id = key.map(|key| mount_seat_id(&key))
+            .or_else(|| self.state.seats.iter().find_map(|(&(vid, sidx), &occ)| (sidx == 0 && occ == seat).then_some(vid)));
+        let Some(vehicle_id) = vehicle_id else { return };
+        self.state.seats.retain(|&(vid, _), occ| vid != vehicle_id || *occ != seat);
+        info!("vehicle seat: {actor:08X} thrown off their bike at ({:.0}, {:.0}, {:.0}) units/s", velocity[0], velocity[1], velocity[2]);
+        if let Some(chassis) = self.ride.as_deref().and_then(|r| r.chassis_ref(root)) {
+            self.mark(actor, chassis, out, spin);
+        }
+        if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
+            t.replica_shoves.insert(actor, (velocity, 2.0));
+            let msg = SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out };
+            t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+        }
+    }
+
     /// On a guest, what the host threw.
     fn hear(&mut self, bridge: &Phase2dBridge, heard: Heard) {
-        let Heard { token, vehicle_id, actor, velocity, spin, out, seat } = heard;
-        let Some(vehicle) = bridge.vehicle_phys_id(token) else { return };
+        let Heard { from, vehicle_id, actor, velocity, spin, out, seat } = heard;
+        let vehicle = match from {
+            LiveVehicleRef::Car(token) => bridge.vehicle_phys_id(token),
+            LiveVehicleRef::Bike(root) => self.ride.as_deref().and_then(|r| r.chassis_ref(root)),
+        };
+        let Some(vehicle) = vehicle else { return };
         if let Some(seat) = seat {
             self.state.motion.flung.insert((vehicle_id, seat), 0.0);
         }
@@ -193,8 +220,17 @@ impl ThrowWorld<'_, '_> {
         if let Some(t) = self.tables.as_deref_mut() {
             t.own_throw_told = true;
         }
-        let seated = self.state.seated.take();
-        bridge.engine_dismount_actor(token, PLAYER_REF);
+        let seated = match from {
+            LiveVehicleRef::Car(token) => {
+                bridge.engine_dismount_actor(token, PLAYER_REF);
+                self.state.seated.take()
+            }
+            LiveVehicleRef::Bike(root) => self.ride.as_deref_mut().and_then(|ride| {
+                let pose = ride.pose();
+                ride.set_local_pillion(None, None);
+                Some(Seated { pose: pose?, root, age: 0.0 })
+            }),
+        };
         self.state.guest_local_seat = None;
         self.state.thrown_out = Some((vehicle_id, TABLE_LATE));
         self.player_falls(seated, vehicle, out, (velocity, spin));
@@ -217,6 +253,12 @@ pub fn throw_people(mut w: ThrowWorld) {
     } else {
         w.state.seated = None;
         w.state.heard_throws.clear();
+    }
+    if w.ride.as_deref().is_some_and(RideToggle::has_thrown_guests) {
+        let off = w.ride.as_deref_mut().map(RideToggle::take_thrown_guests);
+        for thrown in off.into_iter().flatten() {
+            w.guest_off(&bridge, thrown);
+        }
     }
     for throw in bridge.take_throws() {
         if !guest {

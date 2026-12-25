@@ -447,9 +447,8 @@ impl GameRule for Skip {
 }
 
 /// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
-/// only to the host (table 0): Enter, Leave, DriveInput, a door or a cut-short door animation
-/// of their own, how their own body is thrown as it falls; the vehicles' poses and parts are host-only, and the reserved RiderWeight is
-/// refused until a host uses it.
+/// only to the host (table 0): Enter, Leave, DriveInput, RiderWeight, a door or a cut-short door
+/// animation of their own, or how their own body is thrown. Poses and parts are host-only.
 struct VehicleSeats;
 
 impl GameRule for VehicleSeats {
@@ -461,11 +460,11 @@ impl GameRule for VehicleSeats {
         match V::decode(blob) {
             None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
             Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. } | V::DoorIntent { .. }
-                | V::CancelMotion { .. } | V::Throw { .. }) => Verdict::Accept,
+                | V::CancelMotion { .. } | V::Throw { .. } | V::RiderWeight { .. }) => Verdict::Accept,
             // How its own body is thrown as it falls: the host passes it on.
             Some(V::Shove { actor, .. }) if actor == fnv_sim::FormId::PLAYER_REF.0 => Verdict::Accept,
             Some(V::Attachment { .. } | V::VehiclePose { .. } | V::DoorPlaced { .. } | V::Launch { .. } | V::Shove { .. }
-                | V::Parts { .. } | V::RiderWeight { .. }) => Verdict::Drop(Reason::HostOnly),
+                | V::Parts { .. }) => Verdict::Drop(Reason::HostOnly),
         }
     }
 }
@@ -1526,13 +1525,14 @@ mod tests {
         );
         let parts = SeatMsg::Parts { vehicle_id: 0x1234_5678, stamp_ms: 0, parts: Default::default() };
         let weight = SeatMsg::RiderWeight { vehicle_id: 0x1234_5678, shift: 40 };
-        for refused in [parts, weight] {
-            assert_eq!(
-                check_forms(&acts, 1, game::VEHICLE_SEATS, 0, refused.encode(), now),
-                Verdict::Drop(Reason::HostOnly),
-                "{refused:?}"
-            );
-        }
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, parts.encode(), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, weight.encode(), now), Verdict::Accept);
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 1, weight.encode(), now), Verdict::Drop(Reason::Bounds));
+        let invalid = SeatMsg::RiderWeight { vehicle_id: 7, shift: i8::MIN };
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, invalid.encode(), now),
+            Verdict::Drop(Reason::Rule("vehicle seats: unreadable"))
+        );
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, enter.clone(), now), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive, now + Duration::from_secs(1)), Verdict::Accept);
         assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave, now + Duration::from_secs(2)), Verdict::Accept);

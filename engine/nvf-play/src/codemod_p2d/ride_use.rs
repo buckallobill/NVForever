@@ -123,7 +123,7 @@ impl Phase2dBridge {
     }
 
     /// How ride `token`'s mod has it stood up off the ground.
-    pub(crate) fn ride_rise(&self, token: u64) -> Option<RideRise> {
+    pub fn ride_rise(&self, token: u64) -> Option<RideRise> {
         self.lock().ride_rises.get(&HandleToken::new(token)?).map(|(_, rise)| *rise)
     }
 

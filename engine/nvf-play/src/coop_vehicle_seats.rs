@@ -1,7 +1,7 @@
 //! Wire messages for co-op mod vehicle passenger seating and remote driving
 //! (`crate::coop_tables::game::VEHICLE_SEATS`).
 //!
-//! - Guests send [`Msg::Enter`], [`Msg::Leave`], and [`Msg::DriveInput`] to the host
+//! - Guests send [`Msg::Enter`], [`Msg::Leave`], [`Msg::DriveInput`] and [`Msg::RiderWeight`] to the host
 //!   (`table = 0`).
 //! - The host broadcasts [`Msg::VehiclePose`] (`table = game::EVERYONE`) for occupied
 //!   or moving mod vehicles so guests' local rendered vehicles track host-authoritative
@@ -168,7 +168,7 @@ pub enum Msg {
     /// down. It knocks nobody down, and is used once. The normal pose stream owns recovery.
     /// Guest -> Host: how the guest's own body is thrown (`actor` the player's reference).
     Shove { actor: u32, velocity: [f32; 3] },
-    /// Guest -> Host: throw me out of this vehicle; `peer` and `actor` are not read.
+    /// Guest -> Host: throw me out of this car; `peer` and `actor` are not read.
     /// Host -> Everyone: `peer`, or with [`NO_PEER`] the host's `actor`, was thrown out of it
     /// to the side `out` (level, world).
     Throw { vehicle_id: u32, peer: u8, actor: u32, velocity: [f32; 3], spin: [f32; 3], out: [f32; 2] },
@@ -199,8 +199,7 @@ pub enum Msg {
     /// Host -> Everyone: a vehicle's steering and wheels at the `stamp_ms` of its pose. Sent
     /// while a wheel turns or something moved, and now and then for a player who came late.
     Parts { vehicle_id: u32, stamp_ms: u32, parts: PartsWire },
-    /// Guest -> Host: how far a bike's rider leans forward (127) or back (-127). Reserved: the
-    /// host does not use it yet.
+    /// Guest -> Host: how far a bike's rider leans forward (127) or back (-127), when it changes.
     RiderWeight { vehicle_id: u32, shift: i8 },
 }
 

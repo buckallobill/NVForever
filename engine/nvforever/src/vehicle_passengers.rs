@@ -88,6 +88,9 @@ const BOARD_REACH_U: f32 = 145.0;
 const FOLLOW_STOP_DIST_U: f32 = 240.0;
 const POSE_SYNC_INTERVAL: f32 = 1.0 / 30.0;
 const DRIVE_INPUT_INTERVAL: f32 = 1.0 / 30.0;
+/// The least time between two messages of a guest's weight shift. Each goes in place of a drive
+/// input, so that both stay under the rate the host takes.
+const WEIGHT_INTERVAL: f32 = 0.1;
 
 struct ContactTrace {
     id: u32,
@@ -545,6 +548,8 @@ pub struct VehiclePassengersState {
     /// Throttle timers for periodic pose broadcast and guest driving input.
     pose_sync_accum: f32,
     drive_input_accum: f32,
+    /// Guest only: the weight shift last sent for the bike they drive, and how long ago.
+    sent_weight: (i8, f32),
     /// Guest only: the heading last frame of the bike the player sits behind.
     pillion_heading: Option<f32>,
     /// Actor FormIDs currently locked to a vehicle seat with sitting pose.
@@ -1732,7 +1737,10 @@ fn handle_host_coop_messages(
                     LiveVehicleRef::Bike(root) => {
                         if let Some(ride) = world_p.ride.as_deref_mut() {
                             if chosen == 0 {
-                                ride.reserve_driver(root, guest_actor)
+                                let turned = nvf_play::codemod_ride::bike_rotation_from_frame(v.frame);
+                                let rise = world_p.bridge2d.as_deref()
+                                    .and_then(|b| b.ride_rise(world_p.handle_tokens.get(root).ok()?.0));
+                                ride.reserve_driver(root, guest_actor) || ride.reserve_lying(root, guest_actor, turned, rise)
                             } else {
                                 ride.set_pillion(root, Some(guest_actor));
                                 true
@@ -1882,6 +1890,15 @@ fn handle_host_coop_messages(
                     }
                 }
             }
+            SeatWireMsg::RiderWeight { vehicle_id, shift } => {
+                if from_peer == 0 || state.seats.get(&(vehicle_id, 0)) != Some(&VehicleOccupant::Player(from_peer)) {
+                    continue;
+                }
+                let Some(v) = vehicles.iter().find(|v| v.vehicle_id == vehicle_id) else { continue };
+                if let (LiveVehicleRef::Bike(root), Some(ride)) = (v.kind, world_p.ride.as_deref_mut()) {
+                    ride.shift_remote(root, f32::from(shift) / 127.0);
+                }
+            }
             SeatWireMsg::DoorIntent {vehicle_id,door} => {
                 if let Some(v)=vehicles.iter().find(|v|v.vehicle_id==vehicle_id) {
                     if let (LiveVehicleRef::Car(tok),Some(bridge))=(v.kind,world_p.bridge2d.as_deref()) {
@@ -1891,7 +1908,7 @@ fn handle_host_coop_messages(
                     }
                 }
             }
-            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::Parts { .. } | SeatWireMsg::RiderWeight { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } => {}
+            SeatWireMsg::Attachment { .. } | SeatWireMsg::VehiclePose { .. } | SeatWireMsg::Parts { .. } | SeatWireMsg::DoorPlaced {..} | SeatWireMsg::Launch { .. } => {}
         }
     }
 
@@ -2120,14 +2137,14 @@ fn handle_guest_coop_sync(
         }
         if let SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out } = message {
             let car = vehicles.iter().find(|v| v.vehicle_id == vehicle_id);
-            if let Some(LiveVehicleRef::Car(token)) = car.map(|v| v.kind).filter(|_| state.heard_throws.len() < 32) {
+            if let Some(from) = car.map(|v| v.kind).filter(|_| state.heard_throws.len() < 32) {
                 let actor = match peer {
                     nvf_play::coop_vehicle_seats::NO_PEER => actor,
                     id if id == state.local_peer_id => PLAYER_REF,
                     id => nvf_play::coop_downed::PUPPET_BASE + u32::from(id),
                 };
                 let seat = state.seat_in(vehicle_id, actor);
-                state.heard_throws.push(throws::Heard { token, vehicle_id, actor, velocity, spin, out, seat });
+                state.heard_throws.push(throws::Heard { from, vehicle_id, actor, velocity, spin, out, seat });
             }
             continue;
         }
@@ -2381,6 +2398,7 @@ fn handle_guest_coop_sync(
 
     if host_assigned != state.guest_local_seat {
         state.drive_input_accum = DRIVE_INPUT_INTERVAL;
+        state.sent_weight = (0, WEIGHT_INTERVAL);
     }
     for v in vehicles.iter() {
         let mut seat_actors: Vec<Option<u32>> = vec![None; v.seats.len()];
@@ -2462,13 +2480,19 @@ fn handle_guest_coop_sync(
                 LiveVehicleRef::Bike(root) => {
                     if sidx == 0 {
                         state.drive_input_accum += dt;
+                        state.sent_weight.1 += dt;
                         if state.drive_input_accum >= DRIVE_INPUT_INTERVAL {
                             state.drive_input_accum %= DRIVE_INPUT_INTERVAL;
                             if let (Some(ride), Some(tables)) = (world_p.ride.as_deref(), world_p.tables.as_deref_mut()) {
-                                let (throttle, steer, brake, handbrake) = ride.bike_input();
-                                tables.send(0, game::VEHICLE_SEATS, SeatWireMsg::DriveInput {
-                                    vehicle_id: vid, throttle, steer, brake, handbrake,
-                                }.encode());
+                                let shift = (ride.rider_weight() * 127.0).round() as i8;
+                                let msg = if shift != state.sent_weight.0 && state.sent_weight.1 >= WEIGHT_INTERVAL {
+                                    state.sent_weight = (shift, 0.0);
+                                    SeatWireMsg::RiderWeight { vehicle_id: vid, shift }
+                                } else {
+                                    let (throttle, steer, brake, handbrake) = ride.bike_input();
+                                    SeatWireMsg::DriveInput { vehicle_id: vid, throttle, steer, brake, handbrake }
+                                };
+                                tables.send(0, game::VEHICLE_SEATS, msg.encode());
                             }
                         }
                     }
