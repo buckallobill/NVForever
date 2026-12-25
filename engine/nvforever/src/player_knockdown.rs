@@ -698,6 +698,16 @@ impl PlayerKnockdown {
         self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying) && d.body.is_some())
     }
 
+    /// A player lying as the ragdoll `rig` under `root`, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn lying_for_test(root: Entity, rig: ActorRig) -> PlayerKnockdown {
+        let mut kd = tests::down(None, true, Phase::Lying);
+        if let Some(down) = kd.down.as_mut() {
+            down.body = Some((root, rig));
+        }
+        kd
+    }
+
     /// The car the player was thrown out of, until the body has got well away from it.
     pub fn leaving_car(&self) -> Option<Entity> {
         self.down.as_ref().filter(|d| !d.off_car).and_then(|d| d.own_car)
@@ -1871,7 +1881,7 @@ mod tests {
         assert!(!shown_in_full(Some((0x3BD9, None, 1.0)), None));
     }
 
-    fn down(chase: Option<(Vec2, Option<Transform>)>, outside_view: bool, phase: Phase) -> PlayerKnockdown {
+    pub(super) fn down(chase: Option<(Vec2, Option<Transform>)>, outside_view: bool, phase: Phase) -> PlayerKnockdown {
         let revive = chase.is_some();
         PlayerKnockdown {
             down: Some(Down {
