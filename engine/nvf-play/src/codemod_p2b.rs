@@ -2536,6 +2536,8 @@ pub struct ControlConsumeState {
     gunfire: Vec<String>,
     /// The mods keeping the crosshair off this frame ([`Self::holds_crosshair_off`]).
     crosshair: Vec<String>,
+    /// The mods keeping the activation prompt off this frame ([`Self::holds_prompt_off`]).
+    prompt: Vec<String>,
     /// The mods keeping the player's gun from being aimed this frame ([`Self::holds_sights`]).
     sights: Vec<String>,
     /// The mods asking for the first-person arms at their camera this frame ([`Self::holds_first_person_arms`]).
@@ -2566,7 +2568,7 @@ pub const PAUSE_PRESS_WINDOW_SECS: f64 = 3.0;
 
 impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty() && self.stance.is_empty() && self.turn.is_empty() && self.ride.is_empty() && self.gunfire.is_empty() && self.crosshair.is_empty() && self.prompt.is_empty() && self.sights.is_empty() && self.arms.is_empty() && self.pause.asked.is_empty() && self.pause.held.is_empty() && !self.wheel.contains(&true)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
@@ -2605,6 +2607,8 @@ impl ControlConsumeState {
             Some(&mut self.gunfire)
         } else if name.eq_ignore_ascii_case("crosshair") {
             Some(&mut self.crosshair)
+        } else if name.eq_ignore_ascii_case("prompt") {
+            Some(&mut self.prompt)
         } else if name.eq_ignore_ascii_case("sights") {
             Some(&mut self.sights)
         } else if name.eq_ignore_ascii_case("first-person-arms") {
@@ -2686,6 +2690,11 @@ impl ControlConsumeState {
         !self.crosshair.is_empty()
     }
 
+    /// A mod keeps the activation prompt off this frame (`prompt`). The key still works.
+    pub fn holds_prompt_off(&self) -> bool {
+        !self.prompt.is_empty()
+    }
+
     /// A mod keeps the player's gun from being aimed this frame: no sights, scope or aim zoom.
     pub fn holds_sights(&self) -> bool {
         !self.sights.is_empty()
@@ -2706,6 +2715,7 @@ impl ControlConsumeState {
         self.ride.clear();
         self.gunfire.clear();
         self.crosshair.clear();
+        self.prompt.clear();
         self.sights.clear();
         self.arms.clear();
         self.pause.held = std::mem::take(&mut self.pause.asked);
@@ -2721,7 +2731,7 @@ impl ControlConsumeState {
     pub fn retire_owner(&mut self, owner: &str) -> usize {
         let before = self.entries.len();
         self.entries.retain(|(o, _)| o != owner);
-        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.sights, &mut self.arms] {
+        for holders in [&mut self.stance, &mut self.turn, &mut self.ride, &mut self.gunfire, &mut self.crosshair, &mut self.prompt, &mut self.sights, &mut self.arms] {
             holders.retain(|o| o != owner);
         }
         self.pause.asked.retain(|o| o != owner);
@@ -5577,6 +5587,22 @@ mod tests {
         assert!(c.consume_control("horse", "First-Person-Arms"));
         c.retire_owner("horse");
         assert!(!c.holds_first_person_arms());
+    }
+
+    #[test]
+    fn the_prompt_is_held_for_one_frame_without_taking_the_key_or_crosshair() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "prompt") && !c.holds_prompt_off());
+        assert!(c.consume_control("seat", "Prompt") && c.holds_prompt_off() && !c.is_empty());
+        assert!(!c.is_consumed(Control::Activate) && !c.holds_crosshair_off());
+        assert!(c.consume_control("horse", "first-person-arms"));
+        c.clear_frame();
+        assert!(!c.holds_prompt_off() && c.is_empty());
+        assert!(c.consume_control("seat", "prompt") && c.consume_control("other", "prompt"));
+        c.retire_owner("seat");
+        assert!(c.holds_prompt_off());
+        c.retire_owner("other");
+        assert!(!c.holds_prompt_off() && c.is_empty());
     }
 
     #[test]

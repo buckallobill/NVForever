@@ -1080,7 +1080,7 @@ fn draw(
         b.set_crosshair_visible(!off_by_key && !view_hidden && !locks.movement && (aimed || plain != look::Shown::Hidden));
     }
     // A code mod keeps the crosshair off this frame; the prompt stays.
-    let view_hidden = view_hidden || held_by_mods.is_some_and(|m| m.holds_crosshair_off());
+    let view_hidden = view_hidden || held_by_mods.as_deref().is_some_and(|m| m.holds_crosshair_off());
     for (d, mut v, mut node, mut fill, mut edge, children) in &mut bars {
         let on = look::apply(d.0, plain, &look, *spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
         v.set_if_neq(show(!view_hidden && !locks.movement && !aimed && on));
@@ -1107,7 +1107,10 @@ fn draw(
     // Quick Loot's list stands for the prompt while it shows (`crate::quick_loot`);
     // a HUD mod that hides or moves `HUDMainMenu/Info` (or `InfoWrap`) offscreen
     // suppresses the hand-built prompt so no duplicate draws alongside its replacement.
-    let want = target.0.as_ref().filter(|t| !info_hidden && !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref()));
+    let want = target.0.as_ref().filter(|t| {
+        !info_hidden && !locks.rollover && t.prompted() && !barred(t) && !crate::quick_loot::holds_input()
+            && !held_by_mods.as_deref().is_some_and(|m| m.holds_prompt_off())
+    }).map(|t| Prompt::bound(t, &sim, bindings.as_deref()).with_second(t, campfires.as_deref(), bindings.as_deref()));
     if *shown != want {
         let Ok(e) = texts.single() else { return };
         commands.entity(e).despawn_related::<Children>().with_children(|p| {
