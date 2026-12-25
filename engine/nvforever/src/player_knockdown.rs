@@ -210,6 +210,8 @@ struct PoseHold {
     plant: Option<Plant>,
     /// Bones and the joint below each that the easing may not take under the ground.
     legs: Vec<(Entity, Entity)>,
+    /// The turn each bone was on its way through, from how it lay to the clip's ([`turn_toward`]).
+    ways: Vec<Option<Quat>>,
 }
 
 /// The front foot over a hand-over: it stays on its spot while the player goes where the standing pose has it there.
@@ -244,7 +246,7 @@ fn step_lift(travel: f32, share: f32) -> f32 {
 impl PoseHold {
     fn new(bones: impl Iterator<Item = (Entity, GlobalTransform)>, ends: Option<(Entity, Entity)>) -> Self {
         let bones: Vec<_> = bones.collect();
-        Self { given: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, picked: false, plant: None, legs: Vec::new() }
+        Self { given: vec![None; bones.len()], ways: vec![None; bones.len()], bones, ends, got: None, age: 0.0, release: false, blend: None, over: BLEND, step: f32::INFINITY, feet: None, picked: false, plant: None, legs: Vec::new() }
     }
 
     fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Self {
@@ -259,6 +261,111 @@ impl PoseHold {
     /// Let go of at once: the pose held is the get-up clip's last, eased into what the body does next.
     fn hand_over(self, feet: Option<(Entity, Entity)>) -> Self {
         Self { release: true, over: HANDOVER, step: HANDOVER_STEP, feet, ..self }
+    }
+
+    /// Bones nothing has posed since they were held get their own transform back.
+    fn give_back(&self, transforms: &mut Query<&mut Transform>) {
+        for ((bone, _), given) in self.bones.iter().zip(&self.given) {
+            if let (Some((given, own)), Ok(mut t)) = (given, transforms.get_mut(*bone)) {
+                if *t == *given {
+                    *t = *own;
+                }
+            }
+        }
+    }
+
+    /// `dt` seconds on: the share of the clip's pose in what is drawn, 0 as it lay to 1.
+    fn pass(&mut self, dt: f32) -> f32 {
+        self.age += dt;
+        // Given back by degrees: in one picture the knees dropped flat and the arm flew out.
+        if self.release || self.age > HOLD_MAX {
+            let step = dt.min(self.step);
+            self.blend = Some(self.blend.map_or(0.0, |b| b + step));
+        }
+        self.blend.map_or(0.0, |b| {
+            let u = (b / self.over).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        })
+    }
+
+    /// Pose the bones so, noting what they had of their own.
+    fn give(&mut self, locals: Vec<Option<Transform>>, transforms: &mut Query<&mut Transform>) {
+        for (((bone, _), given), local) in self.bones.iter().zip(&mut self.given).zip(locals) {
+            if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
+                *given = Some((local, *t));
+                *t = local;
+            }
+        }
+    }
+}
+
+/// An actor getting up, on its root: the pose its ragdoll lay in becomes its get-up clip's by degrees, as the player's
+/// own does ([`PoseHold`]), over the clip's first moments. The clip plays on under it at its own time and length
+/// (`knockouts.rs`; a revived player's body on the others' screens: `coop/revive.rs`). In one picture, as before, arms
+/// and legs jumped from how they lay to how the clip has them.
+#[derive(Component)]
+pub(crate) struct GetUpEase {
+    hold: PoseHold,
+    /// The pictures it has been in.
+    pictures: u32,
+}
+
+/// The pictures in which a get-up clip comes to be laid over the ragdoll, and how far from it, game units, the clip's
+/// pelvis may be after that [engineering choice: over the height of a flight of stairs under a body]. Farther (a
+/// script moved it, it was still falling), it is drawn where it is at once and not flown there.
+const LAID_IN: u32 = 2;
+const EASE_MAX: f32 = 128.0;
+
+impl GetUpEase {
+    /// From how the actor is drawn (`globals`: the last picture's), for a get-up clip of `length` seconds.
+    pub(crate) fn of(root: Entity, rig: &ActorRig, globals: &Query<&GlobalTransform>, length: f32) -> Self {
+        Self::new(PoseHold::of(root, rig, globals), length)
+    }
+
+    fn new(hold: PoseHold, length: f32) -> Self {
+        Self { hold: PoseHold { release: true, over: BLEND.min(length * 0.5).max(1e-3), ..hold }, pictures: 0 }
+    }
+
+    /// Where the clip has the pelvis and the head (world space), once seen: the bones themselves are drawn as they lay.
+    pub(crate) fn clip_ends(&self) -> Option<(Vec3, Vec3)> {
+        self.hold.got.map(|(pelvis, head)| (space::to_bevy(pelvis), space::to_bevy(head)))
+    }
+}
+
+/// After the actors are posed: ease those getting up ([`GetUpEase`]).
+pub(crate) fn ease_get_ups(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut rising: Query<(Entity, &mut GetUpEase, Has<crate::locomotion::Dying>, Has<Corpse>, Has<crate::codemod_rig::RigDown>)>,
+    parents: Query<&ChildOf>,
+    mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
+) {
+    for (e, mut ease, gets_up, corpse, in_rig) in &mut rising {
+        let limp = corpse || in_rig;
+        ease.pictures += 1;
+        let laid = ease.pictures > LAID_IN;
+        let hold = &mut ease.hold;
+        // Down again, its ragdoll has the bones, from how they are drawn.
+        if !limp {
+            hold.give_back(&mut set.p1());
+        }
+        let share = hold.pass(time.delta_secs());
+        if limp || !gets_up || share >= 1.0 {
+            commands.entity(e).remove::<GetUpEase>();
+            continue;
+        }
+        let helper = set.p0();
+        let world = |e| helper.compute_global_transform(e).ok();
+        let at = |e| world(e).map(|g| space::to_game(g.translation()));
+        hold.got = hold.ends.and_then(|(pelvis, head)| Some((at(pelvis)?, at(head)?)));
+        let lay = hold.ends.and_then(|(pelvis, _)| hold.bones.iter().find(|(bone, _)| *bone == pelvis)).map(|(_, g)| g.translation());
+        let off = hold.got.zip(lay).map_or(0.0, |((pelvis, _), lay)| space::to_bevy(pelvis).distance(lay));
+        if laid && off > EASE_MAX {
+            commands.entity(e).remove::<GetUpEase>();
+            continue;
+        }
+        let (locals, _) = eased_pose(hold, share, &parents, world);
+        hold.give(locals, &mut set.p1());
     }
 }
 
@@ -287,25 +394,8 @@ fn hold_pose(
         });
     }
     let Some(hold) = kd.hold.as_mut() else { return };
-    // Bones nothing has posed since they were held get their own transform back first.
-    let mut transforms = set.p1();
-    for ((bone, _), given) in hold.bones.iter().zip(&hold.given) {
-        if let (Some((given, own)), Ok(mut t)) = (given, transforms.get_mut(*bone)) {
-            if *t == *given {
-                *t = *own;
-            }
-        }
-    }
-    hold.age += time.delta_secs();
-    // Given back by degrees: in one picture the knees dropped flat and the arm flew out.
-    if hold.release || hold.age > HOLD_MAX {
-        let step = time.delta_secs().min(hold.step);
-        hold.blend = Some(hold.blend.map_or(0.0, |b| b + step));
-    }
-    let share = hold.blend.map_or(0.0, |b| {
-        let u = (b / hold.over).clamp(0.0, 1.0);
-        u * u * (3.0 - 2.0 * u)
-    });
+    hold.give_back(&mut set.p1());
+    let share = hold.pass(time.delta_secs());
     if share >= 1.0 && hold.plant.is_none_or(|p| p.asked == p.go) {
         kd.hold = None;
         return;
@@ -313,17 +403,8 @@ fn hold_pose(
     let helper = set.p0();
     let at = |e| helper.compute_global_transform(e).ok().map(|g| space::to_game(g.translation()));
     hold.got = hold.ends.and_then(|(pelvis, head)| Some((at(pelvis)?, at(head)?)));
-    // Each bone turns from how it lay in the world to the clip's, the short way. Bone by bone of its parent's, two
-    // poses holding a turn in different bones met half way with the body standing up.
     let world = |e| helper.compute_global_transform(e).ok();
     let held: HashMap<Entity, GlobalTransform> = hold.bones.iter().copied().collect();
-    // The pelvis and the bones above it carry the body's place; the others keep their joints' places.
-    let mut carries = Vec::new();
-    let mut above = hold.ends.map(|(pelvis, _)| pelvis);
-    while let Some(bone) = above {
-        carries.push(bone);
-        above = parents.get(bone).ok().map(ChildOf::parent);
-    }
     // The front foot of the hand-over, picked while the standing pose is still where the player is.
     if let (Some((left, right)), Some(player), false) = (hold.feet, player.as_deref(), hold.picked) {
         hold.picked = true;
@@ -337,37 +418,7 @@ fn hold_pose(
             }
         }
     }
-    let mut order: Vec<usize> = (0..hold.bones.len()).collect();
-    order.sort_by_cached_key(|&i| parents.iter_ancestors(hold.bones[i].0).count());
-    let mut drawn: HashMap<Entity, GlobalTransform> = HashMap::new();
-    let mut locals: Vec<Option<Transform>> = vec![None; hold.bones.len()];
-    for i in order {
-        let (bone, was) = hold.bones[i];
-        let Ok(parent) = parents.get(bone).map(ChildOf::parent) else { continue };
-        let (Some(clip), Some(clip_over)) = (world(bone), world(parent)) else { continue };
-        let over = drawn.get(&parent).copied().unwrap_or(clip_over);
-        let was_over = held.get(&parent).copied().unwrap_or(clip_over);
-        let ((was_scale, was_turn, was_at), (scale, turn, at)) = (was.to_scale_rotation_translation(), clip.to_scale_rotation_translation());
-        let place = if carries.contains(&bone) {
-            was_at.lerp(at, share)
-        } else {
-            over.transform_point(was.reparented_to(&was_over).translation.lerp(clip.reparented_to(&clip_over).translation, share))
-        };
-        let mut shown = Transform { translation: place, rotation: was_turn.slerp(turn, share), scale: was_scale.lerp(scale, share) };
-        // Turned the short way from how it lay to the clip's, a leg can pass through the ground, where neither pose
-        // has it: a shin sank 14 cm on the way up.
-        if let Some(&(_, under)) = hold.legs.iter().find(|(leg, _)| *leg == bone) {
-            if let (Some(lay), Some(to)) = (held.get(&under), world(under)) {
-                let joint = lay.reparented_to(&was).translation.lerp(to.reparented_to(&clip).translation, share);
-                if let Some(swing) = keep_up(place, shown.transform_point(joint), lay.translation().y.min(to.translation().y)) {
-                    shown.rotation = swing * shown.rotation;
-                }
-            }
-        }
-        let now = GlobalTransform::from(shown);
-        locals[i] = Some(now.reparented_to(&over));
-        drawn.insert(bone, now);
-    }
+    let (mut locals, drawn) = eased_pose(hold, share, &parents, world);
     // The foot with ground to cover steps there: dragged along it, it ploughed most of a metre.
     if let Some((left, right)) = hold.feet {
         let travel = |foot: Entity| match (held.get(&foot), world(foot)) {
@@ -412,13 +463,74 @@ fn hold_pose(
             None => player.feet = [player.feet[0] + step.x, player.feet[1] + step.y, player.feet[2]],
         }
     }
-    let mut transforms = set.p1();
-    for (((bone, _), given), local) in hold.bones.iter().zip(&mut hold.given).zip(locals) {
-        if let (Some(local), Ok(mut t)) = (local, transforms.get_mut(*bone)) {
-            *given = Some((local, *t));
-            *t = local;
-        }
+    hold.give(locals, &mut set.p1());
+}
+
+/// The pose `share` of the way from how the bones of `hold` were drawn as it lay to what the clip has now (`world`: a
+/// bone's place as the clip has it): each bone's local transform, in the order of [`PoseHold::bones`], and where each
+/// is drawn. Each bone turns from how it lay in the world to the clip's, the way that is short as it begins. Bone by bone
+/// of its parent's, two poses holding a turn in different bones met half way with the body standing up.
+fn eased_pose(hold: &mut PoseHold, share: f32, parents: &Query<&ChildOf>, world: impl Fn(Entity) -> Option<GlobalTransform>) -> (Vec<Option<Transform>>, HashMap<Entity, GlobalTransform>) {
+    let held: HashMap<Entity, GlobalTransform> = hold.bones.iter().copied().collect();
+    // The pelvis and the bones above it carry the body's place; the others keep their joints' places.
+    let mut carries = Vec::new();
+    let mut above = hold.ends.map(|(pelvis, _)| pelvis);
+    while let Some(bone) = above {
+        carries.push(bone);
+        above = parents.get(bone).ok().map(ChildOf::parent);
     }
+    let mut order: Vec<usize> = (0..hold.bones.len()).collect();
+    order.sort_by_cached_key(|&i| parents.iter_ancestors(hold.bones[i].0).count());
+    let mut drawn: HashMap<Entity, GlobalTransform> = HashMap::new();
+    let mut locals: Vec<Option<Transform>> = vec![None; hold.bones.len()];
+    for i in order {
+        let (bone, was) = hold.bones[i];
+        let Ok(parent) = parents.get(bone).map(ChildOf::parent) else { continue };
+        let (Some(clip), Some(clip_over)) = (world(bone), world(parent)) else { continue };
+        let over = drawn.get(&parent).copied().unwrap_or(clip_over);
+        let was_over = held.get(&parent).copied().unwrap_or(clip_over);
+        let ((was_scale, was_turn, was_at), (scale, turn, at)) = (was.to_scale_rotation_translation(), clip.to_scale_rotation_translation());
+        let place = if carries.contains(&bone) {
+            was_at.lerp(at, share)
+        } else {
+            over.transform_point(was.reparented_to(&was_over).translation.lerp(clip.reparented_to(&clip_over).translation, share))
+        };
+        let mut shown = Transform { translation: place, rotation: turn_toward(&mut hold.ways[i], was_turn, turn, share), scale: was_scale.lerp(scale, share) };
+        // Turned the short way from how it lay to the clip's, a leg can pass through the ground, where neither pose
+        // has it: a shin sank 14 cm on the way up.
+        if let Some(&(_, under)) = hold.legs.iter().find(|(leg, _)| *leg == bone) {
+            if let (Some(lay), Some(to)) = (held.get(&under), world(under)) {
+                let joint = lay.reparented_to(&was).translation.lerp(to.reparented_to(&clip).translation, share);
+                if let Some(swing) = keep_up(place, shown.transform_point(joint), lay.translation().y.min(to.translation().y)) {
+                    shown.rotation = swing * shown.rotation;
+                }
+            }
+        }
+        let now = GlobalTransform::from(shown);
+        let local = now.reparented_to(&over);
+        // Under a bone scaled away nothing has a place.
+        if !(local.translation.is_finite() && local.rotation.is_finite() && local.scale.is_finite()) {
+            continue;
+        }
+        locals[i] = Some(local);
+        drawn.insert(bone, now);
+    }
+    (locals, drawn)
+}
+
+/// `share` of the turn from `was` to `to`: the short way the first time, and that way round from then on (`way`: the
+/// whole turn, last time). `to` moves as the clip plays: with the short way taken anew each time, a bone lying nearly
+/// opposite to it changed sides on the way, and a hand crossed half its circle in one picture.
+fn turn_toward(way: &mut Option<Quat>, was: Quat, to: Quat, share: f32) -> Quat {
+    let turn = (to * was.inverse()).normalize();
+    let turn = if way.map_or(turn.w, |last| turn.dot(last)) < 0.0 { -turn } else { turn };
+    *way = Some(turn);
+    let about = Vec3::new(turn.x, turn.y, turn.z);
+    let sine = about.length();
+    if sine < 1e-4 {
+        return was.slerp(to, share);
+    }
+    (Quat::from_axis_angle(about / sine, 2.0 * sine.atan2(turn.w) * share) * was).normalize()
 }
 
 /// The turn of a bone at `at` that brings the joint below it, at `under`, up to the height `floor` (Bevy's y), the
@@ -1512,6 +1624,125 @@ mod tests {
             world.run_system_once(hold_pose).unwrap();
         }
         assert!(world.resource::<PlayerKnockdown>().hold.is_none());
+    }
+
+    /// Getting up from how it lay, face up and face down, on level ground and on a slope where its height goes over at
+    /// the same time: no joint moves farther from one picture to the next than the clip moves it, but for the easing's
+    /// own share, spread over [`BLEND`]. In one picture, a hand went more than 90 units.
+    #[test]
+    fn no_joint_jumps_as_an_actor_gets_up() {
+        use crate::locomotion::Dying;
+        use bevy::ecs::system::RunSystemOnce;
+        const LENGTH: f32 = 2.0;
+        // Each bone's parent and its place there: pelvis, head, thigh, calf, foot, upper arm, hand.
+        const BONES: [(Option<usize>, Vec3); 7] = [
+            (None, Vec3::ZERO), (Some(0), Vec3::new(0.0, 55.0, 0.0)), (Some(0), Vec3::new(0.0, 0.0, 10.0)), (Some(2), Vec3::new(0.0, -35.0, 0.0)),
+            (Some(3), Vec3::new(0.0, -35.0, 0.0)), (Some(0), Vec3::new(0.0, 45.0, -15.0)), (Some(5), Vec3::new(0.0, -50.0, 0.0)),
+        ];
+        let tip = |deg: f32| Quat::from_rotation_z(deg.to_radians());
+        let posed = |height: f32, turns: [Quat; 7]| -> Vec<Transform> {
+            (0..7).map(|i| Transform::from_translation(if i == 0 { Vec3::Y * height } else { BONES[i].1 }).with_rotation(turns[i])).collect()
+        };
+        for (side, lift, slope) in [1.0_f32, -1.0].into_iter().flat_map(|side| [(0.0_f32, 0.0_f32), (20.0, 13.0), (-20.0, -13.0)].map(|(lift, slope)| (side, lift, slope))) {
+            let still = Quat::IDENTITY;
+            let up = |t: f32| (t / LENGTH).min(1.0).powi(2) * (3.0 - 2.0 * (t / LENGTH).min(1.0));
+            let clip = |t: f32| {
+                let bend = (std::f32::consts::PI * (t / LENGTH).min(1.0)).sin() * side;
+                posed(9.0 + 63.0 * up(t), [tip(-90.0 * side * (1.0 - up(t))), still, tip(60.0 * bend), tip(-80.0 * bend), still, tip(50.0 * bend), still])
+            };
+            let root_at = |t: f32| Transform::from_xyz(0.0, lift * (1.0 - up(t)), 0.0);
+            let spread = Quat::from_rotation_x(25_f32.to_radians());
+            let lying = posed(9.0, [tip(-90.0 * side + slope), tip(10.0), spread * tip(-15.0 * side), tip(-30.0 * side), still, tip(150.0), still]);
+
+            for fps in [30.0_f32, 60.0, 144.0] {
+                let mut world = World::new();
+                world.init_resource::<Time>();
+                let root = world.spawn((root_at(0.0), Dying { clip: None, t: 0.0 })).id();
+                let mut bones: Vec<Entity> = Vec::new();
+                for (i, (parent, _)) in BONES.iter().enumerate() {
+                    bones.push(world.spawn((lying[i], ChildOf(parent.map_or(root, |p| bones[p])))).id());
+                }
+                let places = |world: &mut World| -> Vec<GlobalTransform> {
+                    let bones = bones.clone();
+                    world.run_system_once(move |helper: TransformHelper| bones.iter().map(|&e| helper.compute_global_transform(e).unwrap()).collect()).unwrap()
+                };
+                let pose = |world: &mut World, t: f32| {
+                    *world.get_mut::<Transform>(root).unwrap() = root_at(t);
+                    for (&e, local) in bones.iter().zip(clip(t)) {
+                        *world.get_mut::<Transform>(e).unwrap() = local;
+                    }
+                };
+                let lay = places(&mut world);
+                let mut hold = PoseHold::new(bones.iter().copied().zip(lay.iter().copied()), Some((bones[0], bones[1])));
+                hold.legs = vec![(bones[2], bones[3]), (bones[3], bones[4])];
+                world.entity_mut(root).insert(GetUpEase::new(hold, LENGTH));
+
+                let (mut drawn, mut own) = (lay.clone(), None::<Vec<GlobalTransform>>);
+                let mut t = 0.0;
+                while t < BLEND + 0.1 {
+                    pose(&mut world, t);
+                    let clips = places(&mut world);
+                    world.run_system_once(ease_get_ups).unwrap();
+                    let now = places(&mut world);
+                    let far = |a: &GlobalTransform, b: &GlobalTransform| a.translation().distance(b.translation());
+                    let Some(before) = own.replace(clips.clone()) else {
+                        assert!(far(&clips[6], &lay[6]) > 90.0, "the clip alone jumps");
+                        for (i, (a, b)) in now.iter().zip(&lay).enumerate() {
+                            assert!(far(a, b) < 0.05, "bone {i} is first drawn as it lay: {} units off", far(a, b));
+                        }
+                        t += 1.0 / fps;
+                        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / fps));
+                        continue;
+                    };
+                    let moves = now.iter().zip(&drawn).zip(clips.iter().zip(&before));
+                    for (i, ((to, from), (clip_to, clip_from))) in moves.enumerate() {
+                        let extra = (far(to, from) - far(clip_to, clip_from)) * fps;
+                        assert!(extra < 650.0, "side {side}, lift {lift}, {fps} fps, {t:.2} s: bone {i} jumps, {extra:.0} units/s over the clip's own");
+                    }
+                    if t > BLEND + 0.05 {
+                        assert!(now.iter().zip(&clips).all(|(a, b)| far(a, b) < 1e-3), "the clip's own from then on");
+                    }
+                    drawn = now;
+                    t += 1.0 / fps;
+                    world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / fps));
+                }
+                assert!(world.get::<GetUpEase>(root).is_none(), "over");
+            }
+        }
+    }
+
+    /// Moved far off as it begins to get up (a script), an actor is drawn there and not flown over; down again, its
+    /// ragdoll has the bones as they are drawn.
+    #[test]
+    fn an_actor_moved_off_or_limp_again_is_not_eased() {
+        use crate::locomotion::Dying;
+        use bevy::ecs::system::RunSystemOnce;
+        for moved in [true, false] {
+            let mut world = World::new();
+            world.init_resource::<Time>();
+            let root = world.spawn((Transform::IDENTITY, Dying { clip: None, t: 0.0 })).id();
+            let pelvis = world.spawn((Transform::from_xyz(0.0, 9.0, 0.0), ChildOf(root))).id();
+            let head = world.spawn((Transform::from_xyz(0.0, 50.0, 0.0), ChildOf(pelvis))).id();
+            let lay = [(pelvis, GlobalTransform::from_xyz(0.0, 9.0, 0.0)), (head, GlobalTransform::from_xyz(50.0, 9.0, 0.0))];
+            world.entity_mut(root).insert(GetUpEase::new(PoseHold::new(lay.into_iter(), Some((pelvis, head))), 2.0));
+            for _ in 0..LAID_IN {
+                world.run_system_once(ease_get_ups).unwrap();
+                assert!(world.get::<GetUpEase>(root).is_some());
+                let clip = world.get::<GetUpEase>(root).unwrap().clip_ends().unwrap();
+                assert!(clip.1.distance(Vec3::new(0.0, 59.0, 0.0)) < 0.01, "where the clip has the head: {clip:?}");
+            }
+            let shown = *world.get::<Transform>(head).unwrap();
+            assert!(shown.translation.distance(Vec3::new(50.0, 0.0, 0.0)) < 0.01, "drawn as it lay: {shown:?}");
+            if moved {
+                world.get_mut::<Transform>(root).unwrap().translation.x = 500.0;
+            } else {
+                world.entity_mut(root).insert(crate::codemod_rig::RigDown);
+            }
+            world.run_system_once(ease_get_ups).unwrap();
+            assert!(world.get::<GetUpEase>(root).is_none());
+            let left = *world.get::<Transform>(head).unwrap();
+            assert_eq!(left, if moved { Transform::from_xyz(0.0, 50.0, 0.0) } else { shown });
+        }
     }
 
     #[test]

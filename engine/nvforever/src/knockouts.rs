@@ -13,7 +13,8 @@
 //!   again and plays the get-up clip of its side ([`crate::locomotion::ClipSet::getup`])
 //!   once, as a [`Dying`] clip from its first frame. In the frame the clip's first pose is
 //!   on the bones, before it is drawn, the actor is turned and moved so that the clip's
-//!   pelvis and pelvis → head line lie where the ragdoll's did ([`lay_over`]). When the
+//!   pelvis and pelvis → head line lie where the ragdoll's did ([`lay_over`]), and over
+//!   the clip's first moments the pose it lay in becomes the clip's ([`GetUpEase`]). When the
 //!   clip is over the actor is itself again, the clip's last pose fading out over what it
 //!   does next as any idle's does ([`ActorIdle::fade_from`]) [hypothesis: the original's
 //!   get-ups are IDLE records, unconscious.md §1].
@@ -26,6 +27,7 @@
 use crate::idles::ActorIdle;
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Flinch, Locomotion};
+use crate::player_knockdown::{ease_get_ups, GetUpEase};
 use crate::ragdoll::{Corpse, Ragdolls};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -42,7 +44,7 @@ impl Plugin for KnockoutsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<KnockoutShows>()
             .add_systems(Update, show_knockouts.after(nvf_play::PlaySet::Activation))
-            .add_systems(PostUpdate, lay_over.before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, (lay_over, ease_get_ups).chain().before(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(Last, report);
     }
 }
@@ -369,7 +371,7 @@ fn laid_over(stood: Transform, world: Affine3A, pose: (Vec3, Vec3), lay: (Vec3, 
 /// where its ragdoll lay before that frame is drawn. Until then root and bones lie as they
 /// did, whichever of [`show_knockouts`] and `locomotion::drive` ran first.
 fn lay_over(
-    time: Res<Time>,
+    (time, mut commands): (Res<Time>, Commands),
     mut script: Option<ResMut<ScriptState>>,
     (mut phys, mut residents): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>),
     mut rising: Query<(Entity, &RefVisual, &ActorRig, &BlendPlayer, &mut KnockedOut)>,
@@ -443,6 +445,8 @@ fn lay_over(
         if let Ok(mut root) = transforms.get_mut(e) {
             *root = t;
         }
+        // The propagated transforms are still the last picture's: how it lay.
+        commands.entity(e).insert(GetUpEase::of(e, rig, &globals, length));
         ko.phase = Phase::Rising { clip, until: time.elapsed_secs() + length, at: t.translation, lift };
     }
 }
@@ -677,6 +681,7 @@ mod lay_over_tests {
         let drawn = root.transform_point3(Vec3::new(0.0, -6.0, 9.0));
         assert!((drawn - lay.0).xz().length() < 0.01, "{drawn} {}", lay.0);
         assert!(!world.get::<KnockedOut>(e).unwrap().stays_put(), "laid over: its walker has it");
+        assert!(world.get::<GetUpEase>(e).is_some(), "how it lay becomes the clip's pose by degrees");
     }
 }
 
