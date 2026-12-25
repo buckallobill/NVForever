@@ -101,6 +101,8 @@ pub struct VehicleSeatSnapshot {
     pub half_extents: [f32; 3],
     /// Whether the vehicle has a trunk to open.
     pub has_trunk: bool,
+    /// A guest can open the trunk while the host has no body to drive.
+    pub parked: bool,
     /// What the `[E]` prompt offers on it (`vehicles.set-use-prompt`).
     pub use_prompt: VehicleUsePrompt,
     pub seat_motions: SeatMotions,
@@ -260,6 +262,8 @@ struct LiveVehicle {
     /// guest draws, seats and collides with bound vehicles only; one of its own mod's
     /// vehicles the host has no counterpart for stays hidden and unsimulated.
     coop_net: Option<u64>,
+    /// A guest follows the host's space even before a mod adopts the proxy.
+    coop_space: Option<SavedObjectSpace>,
     local_drive: Option<(f32, crate::vehicle_custom::VehicleOwner)>,
     /// Co-op guest: made by the engine for a host vehicle the guest's own mod did not
     /// spawn (no mod holds its token); gone when the host's is, or when co-op ends.
@@ -277,6 +281,8 @@ pub struct CoopVehicle {
     pub pivots: Vec<(String, [f32; 4])>,
     pub power_limit: f32,
     pub object: Option<(String, Option<String>)>,
+    pub space: Option<SavedObjectSpace>,
+    pub parked: bool,
     pub net: u64,
     pub mod_id: String,
     pub vehicle_key: String,
@@ -292,8 +298,11 @@ pub struct CoopVehicle {
 }
 
 impl CoopVehicle {
-    /// The same vehicle looking the same, wherever each stands.
+    /// Moving vehicles have a pose stream. A parked one's record is its only pose.
     pub fn same_look(&self, other: &CoopVehicle) -> bool {
+        if self.parked {
+            return self == other;
+        }
         CoopVehicle { pos: other.pos, rot: other.rot, ..self.clone() } == *other
     }
 }
@@ -489,13 +498,34 @@ impl LiveVehicle {
             damage: VehicleDamage::default(),
             dent_limits: DentLimits::DEFAULT,
             coop_net: None,
+            coop_space: None,
             local_drive: None,
             coop_proxy: false,
         }
     }
 
-    /// The host's owner, upgrades, bobblehead and paint (co-op guest).
+    /// A mod's explicit park takes the object out of play. Streaming only retires its body.
+    fn shared(&self) -> bool {
+        !self.parked || self.object.as_ref().is_some_and(|o| !o.held && o.space.is_some())
+    }
+
     fn apply_host_look(&mut self, rec: &CoopVehicle) {
+        // Stop at the host's final pose. A later repaint or periodic resend of a moving
+        // vehicle must never rewind the guest's interpolated pose.
+        if rec.parked || self.parked || self.coop_space != rec.space {
+            self.remote_pose_override = None;
+            self.last_state.pos = rec.pos;
+            self.last_state.rot = rec.rot;
+            self.last_state.linear_vel = [0.; 3];
+            self.last_state.angular_vel = [0.; 3];
+            self.last_state.speed_kmh = 0.;
+        }
+        if rec.parked {
+            // Only empty vehicles park. There are no seat updates while parked.
+            self.seats.fill(None);
+        }
+        self.coop_space = rec.space;
+        self.parked = rec.parked;
         for (name, rot) in &rec.pivots {
             if self.part_transforms.len() < 64 || self.part_transforms.contains_key(name) {
                 self.part_transforms.insert(name.clone(), PartTransform {
@@ -663,9 +693,13 @@ impl Phase2dState {
         }
     }
 
-    /// A parked object or an unbound guest copy has no visible or interactive body.
+    /// Streaming on the host does not hide a guest's copy in the vehicle's own space.
     fn hidden(&self, v: &LiveVehicle) -> bool {
-        if self.coop_guest_mode { v.coop_net.is_none() } else { v.parked }
+        if self.coop_guest_mode {
+            v.coop_net.is_none() || self.home_space(v).is_some_and(|home| self.doors.here != Some(home))
+        } else {
+            v.parked
+        }
     }
 
     fn hit_material(&self, v: &LiveVehicle) -> Option<u32> {
@@ -676,9 +710,9 @@ impl Phase2dState {
     }
 
     /// The space a vehicle is simulated and drawn in: its registered door world,
-    /// else (on the host) the space its saved object belongs to.
+    /// else the space the host sent or the saved object belongs to.
     fn home_space(&self, v: &LiveVehicle) -> Option<SavedObjectSpace> {
-        let saved = if self.coop_guest_mode { None } else { v.object.as_ref().and_then(|o| o.space) };
+        let saved = if self.coop_guest_mode { v.coop_space } else { v.object.as_ref().and_then(|o| o.space) };
         self.doors.worlds.get(&v.token).map(|&w| SavedObjectSpace::Exterior(w)).or(saved)
     }
 
@@ -1388,8 +1422,7 @@ impl Phase2dBridge {
         }
     }
 
-    /// Host: every live vehicle as co-op sends it to the guests, with its dents. Nothing on a
-    /// co-op guest (its vehicles are the host's).
+    /// Host: include streamed-out vehicles with their space and dents, even for a new guest.
     pub fn coop_host_vehicles(&self) -> Vec<(CoopVehicle, VehicleDamage)> {
         let st = self.lock();
         if st.coop_guest_mode {
@@ -1397,10 +1430,12 @@ impl Phase2dBridge {
         }
         st.vehicles
             .values()
-            .filter(|v| !v.parked)
+            .filter(|v| v.shared())
             .map(|v| {
                 (
                     CoopVehicle {
+                        space: st.home_space(v),
+                        parked: v.parked,
                         pivots: v.pivots.as_ref().map(|p| p.keys().filter_map(|name| {
                             Some((name.clone(), v.part_transforms.get(name)?.local_rot))
                         }).collect()).unwrap_or_default(),
@@ -1428,7 +1463,7 @@ impl Phase2dBridge {
     }
 
     /// Co-op guest: the host's vehicle `rec` is live. Already bound: its owner, upgrades,
-    /// bobblehead and paint take the host's (the pose stays the host's pose stream's). Else
+    /// bobblehead and paint take the host's, and a parked one takes its resting pose. Else
     /// what the guest's mod holds for it unbound (its copy of the host's object of that ID, or
     /// the lowest of its own nameless ones of that key) stands for it from now on, at the
     /// host's pose. Otherwise the engine makes a proxy from the guest's own definition of it,
@@ -1441,7 +1476,13 @@ impl Phase2dBridge {
             return CoopBind::NotGuest;
         }
         if let Some(v) = st.vehicles.values_mut().find(|v| v.coop_net == Some(rec.net)) {
+            let changed_space = v.coop_space != rec.space;
+            let token = v.token;
             v.apply_host_look(rec);
+            if changed_space {
+                // A guest in another space may have missed a later DoorPlaced.
+                st.doors.worlds.remove(&token);
+            }
             return CoopBind::Updated;
         }
         let local = st
@@ -1496,12 +1537,15 @@ impl Phase2dBridge {
             st.retire_vehicle(tok);
         } else if let Some(v) = st.vehicles.get_mut(&tok) {
             v.coop_net = None;
+            v.coop_space = None;
+            v.parked = false;
             if let Some((limit, owner)) = v.local_drive.take() {
                 v.power_limit = limit;
                 v.vehicle_owner = owner;
             }
             v.remote_pose_override = None;
             v.seats.fill(None);
+            st.doors.worlds.remove(&tok);
         }
         true
     }
@@ -1532,15 +1576,31 @@ impl Phase2dBridge {
         if st.coop_guest_mode {
             st.vehicles.values().find(|v| v.coop_net == Some(net)).map(|v| v.token)
         } else {
-            HandleToken::new(net).filter(|t| st.vehicles.get(t).is_some_and(|v| !v.parked))
+            HandleToken::new(net).filter(|t| st.vehicles.get(t).is_some_and(LiveVehicle::shared))
         }
+    }
+
+    /// A parked trunk can be far outside the host's loaded cells. Check the guest's
+    /// last reported space and distance to the chassis before letting it use one.
+    pub(crate) fn can_view_trunk(&self, net: u64, spot: Option<(u32, [f32; 3])>) -> bool {
+        let st = self.lock();
+        let Some(v) = HandleToken::new(net).and_then(|t| st.vehicles.get(&t)) else { return false };
+        if !v.parked {
+            return true;
+        }
+        let (Some((space, feet)), Some(home)) = (spot, st.home_space(v)) else { return false };
+        let (SavedObjectSpace::Exterior(id) | SavedObjectSpace::Interior(id)) = home;
+        let delta = Vec3::from_array(feet) - Vec3::from_array(v.last_state.pos);
+        let local = Quat::from_array(v.last_state.rot).normalize().inverse() * delta;
+        let half = Vec3::from_array(v.spec.half_extents);
+        v.shared() && id == space && local.distance(local.clamp(-half, half)) <= crate::vehicle_prompt::USE_RANGE
     }
 
     /// Co-op guest: what its view of the host's trunk of `net` is made of: the trunk's form
     /// number (never placed as the guest's own trunk), the vehicle's name and where it is.
     pub fn coop_trunk_view(&self, net: u64) -> Option<(u32, String, [f32; 3])> {
         let st = self.lock();
-        let v = st.vehicles.values().find(|v| st.coop_guest_mode && v.coop_net == Some(net))?;
+        let v = st.vehicles.values().find(|v| st.coop_guest_mode && v.coop_net == Some(net) && !st.hidden(v))?;
         Some((v.trunk_base?, v.spec.name.clone(), v.last_state.pos))
     }
 
@@ -1696,6 +1756,7 @@ impl Phase2dBridge {
                 for v in st.vehicles.values_mut() {
                     v.remote_pose_override = None;
                     v.coop_net = None;
+                    v.coop_space = None;
                     if let Some((limit, owner)) = v.local_drive.take() {
                         v.power_limit = limit;
                         v.vehicle_owner = owner;
@@ -1734,11 +1795,20 @@ impl Phase2dBridge {
         self.lock().guest_driver_controls.take()
     }
 
-    /// Snapshot all live vehicles with their seats and current occupants.
+    /// The passenger system drops its interpolation history for vehicles absent here.
+    /// Leave parked proxies out so an old motion sample cannot move them on return.
     pub fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
+        self.vehicle_snapshots(false)
+    }
+
+    pub(crate) fn vehicle_snapshots(&self, for_prompt: bool) -> Vec<VehicleSeatSnapshot> {
         let st = self.lock();
-        // Keep guest snapshots ordered by host identity even when local handles differ.
-        let mut live: Vec<_> = st.vehicles.values().filter(|v| !st.hidden(v)).collect();
+        // Keep an on-board guest connected through DoorPlaced even if the destination
+        // space arrives first. The renderer and collision still wait for that space.
+        let mut live: Vec<_> = st.vehicles.values().filter(|v| {
+            (!st.hidden(v) && (for_prompt || !v.parked))
+                || (!for_prompt && v.coop_net.is_some() && !v.parked && v.seats.contains(&Some(PLAYER_REF)))
+        }).collect();
         live.sort_by_key(|v| v.coop_net.unwrap_or_else(|| v.token.get()));
         live.into_iter()
             .map(|v| VehicleSeatSnapshot {
@@ -1753,6 +1823,7 @@ impl Phase2dBridge {
                 name: v.spec.name.clone(),
                 half_extents: v.spec.half_extents,
                 has_trunk: v.spec.trunk_capacity.is_some(),
+                parked: v.parked,
                 use_prompt: v.use_prompt.clone(),
                 seat_motions: v.seat_motions.clone(),
                 seat_exits: v.seat_exits.clone(),
@@ -1796,7 +1867,7 @@ impl Phase2dBridge {
         let Some(v) = st.vehicles.get(&token) else {
             return Err("vehicle not found".into());
         };
-        if st.hidden(v) {
+        if v.parked || st.hidden(v) {
             return Err("vehicle unavailable".into());
         }
         let Some(slot) = v.seats.get(seat_index) else {
@@ -1996,7 +2067,7 @@ impl Phase2dBridge {
     }
 
     pub fn set_remote_velocity(&self, token: HandleToken, velocity: [f32; 3]) {
-        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token).filter(|v| !v.parked) {
             v.last_state.linear_vel = velocity;
         }
     }
@@ -2009,7 +2080,7 @@ impl Phase2dBridge {
         rot: [f32; 4],
         speed_kmh: f32,
     ) {
-        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token).filter(|v| !v.parked) {
             v.remote_pose_override = Some((pos, rot, speed_kmh));
             v.last_state.pos = pos;
             v.last_state.rot = rot;
@@ -2775,7 +2846,7 @@ impl Phase2dHost for Phase2dBridge {
             // Vehicle may have been spawned in the same still-open transaction.
             return Ok(());
         };
-        if st.hidden(v) {
+        if v.parked || st.hidden(v) {
             return Err("vehicle unavailable".into());
         }
         let Some(slot) = v.seats.get(seat_index as usize) else {
@@ -3035,7 +3106,12 @@ pub fn ensure_vehicle_trunk(
         if st.coop_guest_mode {
             return None;
         }
-        st.vehicles.get(&token).filter(|v| !v.parked && owner.is_none_or(|o| v.owner == *o)).cloned()
+        // Only the host's shared inventory service (no local owner) can open a
+        // streamed-out trunk. Its transient container does not require a physics body.
+        st.vehicles.get(&token).filter(|v| match owner {
+            Some(o) => !v.parked && v.owner == *o,
+            None => v.shared(),
+        }).cloned()
     }?;
     let base = vehicle.trunk_base?;
     if let Some(tid) = vehicle.trunk_id {
@@ -3375,7 +3451,7 @@ pub(crate) fn pre_physics_vehicles(
         let seat_available = st
             .vehicles
             .get(&tok)
-            .filter(|v| v.owner == owner && !st.hidden(v))
+            .filter(|v| v.owner == owner && !v.parked && !st.hidden(v))
             .and_then(|v| v.seats.get(seat_idx as usize))
             .is_some_and(|slot| slot.is_none() || *slot == Some(actor));
         if !seat_available {
@@ -5429,6 +5505,8 @@ mod tests {
         let token = spawn(&guest, &own, 7);
         guest.set_coop_guest_mode(true);
         let rec = CoopVehicle {
+            space: None,
+            parked: false,
             pivots: Vec::new(),
             power_limit: 0.5,
             object: None,

@@ -138,6 +138,18 @@ A guest cannot grant itself ownership or set an arbitrary limit. Handle tokens
 are local. The host replicates changes to placed refs, persistent objects
 and vehicles, including to joining peers.
 
+### Parked vehicles in co-op
+
+When the host unloads a persistent vehicle's cell, guests in its worldspace
+or interior still see it at rest. A guest joining then gets the same vehicle,
+including paint and dents. Its mod can open the shared trunk within reach.
+The host checks the guest's last reported location and handles inventory moves.
+New seats and driving wait until the host loads the vehicle again. A mod that
+explicitly parks an object withdraws it from play until restored.
+
+Use matching builds. Vehicle records with a known space now carry the space
+and parking state. Older readers reject these records. Saves are unchanged.
+
 ### Placed references
 
 With `game.read`, call

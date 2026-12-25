@@ -107,7 +107,9 @@ fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)
             Vec3::new(0.0, -(v.half_extents[1].abs() + TRUNK_BEHIND), 0.0),
         );
     }
-    best.map(|(u, _)| (u, d))
+    // Keep the mod's nearest-use choice. A disabled seat must not turn into a
+    // trunk prompt on the other side of the vehicle.
+    best.filter(|(u, _)| !v.parked || *u == VehicleUse::Trunk).map(|(u, _)| (u, d))
 }
 
 /// A mod's label with its optional parts after [`crate::hud_widget::MARK`]:
@@ -179,7 +181,7 @@ fn show_vehicle_prompt(
         return;
     }
     let feet = Vec3::from_array(player.feet);
-    let vehicles = bridge.vehicles_snapshot();
+    let vehicles = bridge.vehicle_snapshots(true);
     if vehicles.iter().any(|v| {
         v.seats
             .iter()
@@ -232,6 +234,7 @@ mod tests {
             asset: "a".into(),
             linear_vel: [0.0; 3],
             speed_kmh: 0.0,
+            parked: false,
             use_prompt: VehicleUsePrompt::Default,
             seat_motions: Default::default(),
             seat_exits: Default::default(),
@@ -247,6 +250,14 @@ mod tests {
                 seat(SeatRole::Passenger, -30.0, -36.0),
             ],
         }
+    }
+
+    #[test]
+    fn a_parked_proxy_only_offers_the_trunk_at_the_trunk() {
+        let mut v = car();
+        v.parked = true;
+        assert_eq!(choose_use(&v, Vec3::new(880., 2024., 0.)), None);
+        assert_eq!(choose_use(&v, Vec3::new(1000., 1800., 0.)).unwrap().0, VehicleUse::Trunk);
     }
 
     #[test]
