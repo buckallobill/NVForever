@@ -180,7 +180,7 @@ impl State {
             clearance: 1.,
             phys: None,
             rig_ref: None,
-            riders: Default::default(),
+            riders: BTreeMap::from([(PLAYER_REF, Attachment::Seat([0.; 3]))]),
             reach: 4.,
             persist_id: None,
         };
@@ -1015,7 +1015,13 @@ impl std::fmt::Display for Misses {
         let [unloaded, no_ground, steep, uneven, blocked, hidden, rider] = self.count;
         write!(f, "collision not loaded {unloaded}, no ground {no_ground}, steep {steep}, uneven {uneven}, box touches {blocked}, out of sight {hidden}, no room for a rider {rider}")?;
         if let Some((p, why)) = self.nearest {
-            write!(f, "; nearest passed over ({:.0}, {:.0}, {:.0}): {why:?}", p.x, p.y, p.z)?;
+            write!(f, "; nearest passed over ({:.0}, {:.0}, {:.0}): ", p.x, p.y, p.z)?;
+            match why {
+                Miss::Blocked(by) => write!(f, "Blocked({by:?})")?,
+                Miss::Hidden(by) => write!(f, "Hidden({by:?})")?,
+                Miss::Rider(by) => write!(f, "Rider({by:?})")?,
+                plain => write!(f, "{plain:?}")?,
+            }
         }
         Ok(())
     }
