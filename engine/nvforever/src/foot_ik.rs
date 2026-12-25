@@ -344,7 +344,7 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
-    (bridge, riders): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::rider_pose::RiderPuppets>>),
+    (bridge, riders, knock): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::rider_pose::RiderPuppets>>, Option<Res<crate::player_knockdown::PlayerKnockdown>>),
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
@@ -362,7 +362,9 @@ pub(crate) fn place(
     todo.clear();
     // Vehicle seats keep the capsule grounded, but the ride pose already
     // places both feet. Even easing out a previous drop would move the pelvis.
-    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) {
+    // A player lying as a ragdoll keeps a grounded capsule too, but the physics places
+    // the legs, as an NPC's `Corpse`: feet raised off the ground they lay on stuck up in the air.
+    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || knock.as_deref().is_some_and(|k| k.ragdolled()) {
         if let Some(root) = body.as_deref().and_then(PlayerBody::third_person_root) {
             if let Ok(mut st) = states.get_mut(root) {
                 *st = FootIk { legs: st.legs, tilt: [Quat::IDENTITY; 2], ..default() };
@@ -640,6 +642,44 @@ mod tests {
             assert_eq!(probes, 0);
             assert!(at_rest);
         }
+    }
+
+    /// The legs of a player lying as a ragdoll are the physics' to place: not bent, and the body not lowered.
+    #[test]
+    fn a_player_lying_as_a_ragdoll_keeps_the_legs_the_physics_gave() {
+        use nvf_play::codemod_ride::{bike_frame_from_rotation, RidePose};
+        let pose = RidePose { rider: [0.0, 0.0, 70.0].into(), bike_frame: bike_frame_from_rotation(Quat::IDENTITY), ..default() };
+        let (a, root) = crate::player_body::ride::posed_test_rider(pose);
+        let run = |lying: bool| {
+            let mut app = App::new();
+            let nodes: Vec<_> = a.locals.iter().map(|&t| app.world_mut().spawn(t).id()).collect();
+            let actor = ActorRig {
+                reference: FormId::PLAYER_REF.0,
+                base: FormId::PLAYER_BASE.0,
+                body: FormId::PLAYER_BASE.0,
+                skeleton: String::new(),
+                skel: a.skel.clone(),
+                nodes: nodes.clone(),
+                base_scale: 1.0,
+            };
+            let legs = legs_of(&actor).unwrap();
+            app.world_mut().entity_mut(nodes[0]).insert((root, FootIk { legs: Some(legs), drop: -10.0, raise: [20.0, 0.0], tilt: [Quat::IDENTITY; 2], ..default() }));
+            if lying {
+                app.insert_resource(crate::player_knockdown::PlayerKnockdown::lying_for_test(nodes[0], actor.clone()));
+            }
+            // No time passes: whatever is kept of the drop and the raise is written.
+            app.init_resource::<Time>()
+                .init_resource::<FootIkStats>()
+                .insert_resource(FootIkSettings { enabled: true })
+                .insert_resource(PlayerBody::synthetic_script_models((nodes[0], actor), None))
+                .add_systems(Update, place);
+            app.update();
+            let world = app.world();
+            let moved = legs.legs.iter().flatten().chain([&legs.body]).any(|&i| *world.get::<Transform>(nodes[i]).unwrap() != a.locals[i]);
+            (moved, world.get::<FootIk>(nodes[0]).unwrap().at_rest())
+        };
+        assert_eq!(run(true), (false, true));
+        assert!(run(false).0, "a standing player's feet are placed");
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
