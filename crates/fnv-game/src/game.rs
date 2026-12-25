@@ -2900,6 +2900,13 @@ pub struct Game<'a> {
     /// in it yet. A speaker's own next line (`Game::continue_own_line`) acts only then;
     /// single player behaves as before it [design: co-op only].
     pub coop_game: bool,
+    /// What the script that killed the player owned before it did, for the co-op revive or
+    /// respawn to give back (`crate::resurrect`, "A script's own death"). Not saved.
+    pub scripted_death: Option<crate::resurrect::ScriptedDeath>,
+    /// Script runs going on, one inside the other (`Game::script_run_begins`).
+    pub(crate) script_runs: u32,
+    /// Per-instance deadlines for the holds after a co-op revive or respawn. Not saved.
+    pub scripted_holds: BTreeMap<InstKey, f64>,
     /// A co-op game in which another player is still in play: a menu or conversation of this
     /// player does not stop game time or the GameMode blocks (`Game::time_held`). Set by the
     /// co-op layer each frame; single player never sets it.
@@ -4830,6 +4837,9 @@ impl<'a> Game<'a> {
             coop_cells: BTreeSet::new(),
             own_cells: BTreeSet::new(),
             coop_game: false,
+            scripted_death: None,
+            script_runs: 0,
+            scripted_holds: BTreeMap::new(),
             world_runs_in_menu: false,
             shot_for_player: None,
             coop_effects: None,
@@ -5178,6 +5188,8 @@ impl<'a> Game<'a> {
     /// "New Game" menu starts is a separate input, scripts.md §8]; the placed actors that
     /// start as corpses are dead ([`Game::lay_out_corpses`]).
     pub fn new_game(&mut self) {
+        self.scripted_death = None;
+        self.scripted_holds.clear();
         self.clear_console_locals();
         // IsNewGame (`crate::nvse_unlisted2`): until a save is loaded.
         self.other.unlisted2.new_game = true;
@@ -5313,6 +5325,7 @@ impl<'a> Game<'a> {
         // Completed before this call, and not by a fail: a Fail Quest flag of this stage
         // leaves it so (above, #8576).
         let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
+        self.script_run_begins();
         if !self.quest(q).completed {
             self.start_quest(q);
         }
@@ -5398,6 +5411,7 @@ impl<'a> Game<'a> {
         if let Ok(stage) = u16::try_from(stage) {
             self.queue_code_mod_event(crate::code_mod::Event::QuestStage { quest: q, stage });
         }
+        self.script_run_ends();
         true
     }
 
@@ -5543,6 +5557,9 @@ impl<'a> Game<'a> {
     /// Store into a variable as given, whatever its declared type (xNVSE's SetVariable).
     pub fn store_raw(&mut self, key: InstKey, script: Option<FormId>, index: u16, v: Value) {
         self.instance(key, script).vars.insert(index, v);
+        if self.scripted_death.is_some() {
+            self.scripted_death_wrote(key, index, 0.0);
+        }
     }
 
     /// Store into a variable by its declared type: integer variables truncate (see
@@ -5564,7 +5581,7 @@ impl<'a> Game<'a> {
             None => !is_added && letter_int,
         };
         let v = if int { Value::Num(to_int_storage(v.num()) as f64) } else { v };
-        self.instance(key, script).vars.insert(index, v);
+        self.store_raw(key, script, index, v);
     }
 
     pub fn var_name(&self, script: Option<FormId>, index: u16) -> Option<String> {
@@ -5723,6 +5740,7 @@ impl<'a> Game<'a> {
             self.emit(EventKind::ScriptError { unit: unit.key(), error: format!("nesting deeper than {MAX_DEPTH}") });
             return (false, None);
         }
+        self.script_run_begins();
         self.depth += 1;
         self.open_run();
         let opts = self.opts();
@@ -5742,6 +5760,7 @@ impl<'a> Game<'a> {
         if self.depth == 0 {
             self.run_deferred_deaths();
         }
+        self.script_run_ends();
         match r {
             Ok(exit) => (exit == fnv_script::vm::Exit::Returned, wait),
             Err(e) => {
@@ -7596,6 +7615,13 @@ impl<'a> Game<'a> {
         if self.script_blocked(key, script, event) {
             return false;
         }
+        // The script that killed the player, just after the player came back (`crate::resurrect`).
+        if self.scripted_death_holds(key, event) {
+            return false;
+        }
+        self.script_run_begins();
+        // The script that killed the player runs on while the player is down.
+        self.scripted_death_goes_on(key, crate::resurrect::per_frame(event));
         let outer_quest_pass = self.guest_quest_pass;
         let quest = matches!(key, InstKey::Quest { .. });
         self.guest_quest_pass |= self.coop_guest && quest && matches!(event, event::GAME_MODE | event::MENU_MODE);
@@ -7621,6 +7647,7 @@ impl<'a> Game<'a> {
                     continue;
                 }
                 resume = self.jip.waits.remove(&key).map(|w| w.at);
+                self.scripted_death_goes_on(key, false);
             }
             self.instance(key, Some(script));
             self.cover_block(|| unit.key(), i);
@@ -7655,6 +7682,7 @@ impl<'a> Game<'a> {
                 self.cast_on_self(FormId::PLAYER_REF, spell);
             }
         }
+        self.script_run_ends();
         self.guest_quest_pass = outer_quest_pass;
         ran
     }
@@ -13150,6 +13178,23 @@ impl Host for Exec<'_, '_> {
                 Ok(self.game.var(key, index))
             }
         }
+    }
+
+    fn step_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
+        // The step counts from the value before the kill, too (`crate::resurrect`).
+        let at = match var.var {
+            VarSlot::Local { index, .. } if self.game.scripted_death.is_some() => match var.on {
+                Some(r) => Some((self.remote(r)?.0, index)),
+                None => self.inst_key().map(|k| (k, index)),
+            },
+            _ => None,
+        };
+        let gap = at.map_or(0.0, |(k, i)| self.game.scripted_death_gap(k, i));
+        self.set_var(var, value)?;
+        if let Some((k, i)) = at {
+            self.game.scripted_death_wrote(k, i, gap);
+        }
+        Ok(())
     }
 
     fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
