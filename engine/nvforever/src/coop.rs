@@ -3940,6 +3940,23 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
+/// How far (level distance, game units) a body a mod holds down in its rig lies from its
+/// character before the guests are told the body's place [design: a fall on the spot stays as it was].
+const BODY_AWAY: f32 = 256.0;
+
+/// An NPC a mod dragged off in its rig is sent where its body is (`bodies`:
+/// `MotionFrame::stunned_at`). Its character stays where it fell until it gets up, and the
+/// guests near an NPC are told by the place sent: a settler dragged 110 m behind a horse
+/// was not sent to a guest beside the horse, and was not drawn there until it got up
+/// [observed in NVForever, 2026-12-25].
+fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>) {
+    for n in npcs {
+        if let Some(&at) = bodies.get(&n.reference).filter(|at| (at[0] - n.feet[0]).hypot(at[1] - n.feet[1]) > BODY_AWAY) {
+            n.feet = at;
+        }
+    }
+}
+
 /// A host's NPCs as it draws them, for the guests (module notes).
 #[allow(clippy::type_complexity)]
 fn share_npcs(
@@ -3950,6 +3967,7 @@ fn share_npcs(
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
     (mut sim, actor_world, time, combat): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>, Option<Res<nvf_play::combat::Combat>>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
+    motion: Option<Res<nvf_play::codemod_p4a::MotionFrame>>,
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
@@ -4270,6 +4288,9 @@ fn share_npcs(
     if npcs.len().abs_diff(*told) >= 5 || (*told == 0) != npcs.is_empty() {
         *told = npcs.len();
         info!("co-op: sending the guests {} NPCs", npcs.len());
+    }
+    if let Some(m) = motion.as_deref() {
+        at_their_bodies(&mut npcs, &m.stunned_at);
     }
     // The replication build sends them on its compact stream (`replication`).
     // One not drawn here any more is not known to swim or fly; its leg stays as it was.
@@ -7436,6 +7457,22 @@ mod tests {
 
     fn lying(g: &fnv_game::Game, r: u32) -> bool {
         g.knockout(FormId(r)).is_some_and(|k| k.lying())
+    }
+
+    /// An NPC dragged far off in a mod's rig is sent at its body; one that only fell over,
+    /// or that no mod holds, where its character is.
+    #[test]
+    fn an_npc_dragged_off_in_its_rig_is_sent_where_its_body_is() {
+        let (fell, dragged) = ([100.0, 200.0, 30.0], [100.0, 9200.0, 10.0]);
+        let other = net::NpcState { reference: EDE + 1, ..ede_state(fell, 0) };
+        let mut npcs = [ede_state(fell, 0), other];
+        at_their_bodies(&mut npcs, &HashMap::from([(EDE, [160.0, 200.0, 10.0])]));
+        assert_eq!(npcs[0].feet, fell, "lying where it fell");
+        at_their_bodies(&mut npcs, &HashMap::from([(EDE, dragged)]));
+        assert_eq!(npcs[0].feet, dragged);
+        assert_eq!(npcs[1].feet, fell, "nobody else");
+        at_their_bodies(&mut npcs[1..], &HashMap::new());
+        assert_eq!(npcs[1].feet, fell, "no body known");
     }
 
     /// #6094: a guest's shot knocks the host's ED-E down on the host, so it lies on the
