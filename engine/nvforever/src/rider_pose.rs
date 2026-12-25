@@ -49,7 +49,7 @@ pub(crate) struct RiderPuppets {
 }
 
 /// The pose drawn last on a copy, for the fall that may come next.
-struct Kept {
+pub(crate) struct Kept {
     root: Entity,
     pose: RiderPose,
     laid: Vec<(u32, Transform)>,

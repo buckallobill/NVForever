@@ -978,6 +978,9 @@ fn tell_throw(tables: &mut Tables, shove: Option<[f32; 3]>) {
     tables.send(to, game::VEHICLE_SEATS, SeatMsg::Shove { actor: FormId::PLAYER_REF.0, velocity }.encode());
 }
 
+/// What the player's body plays, what it rides, and what the other players' games are told.
+type ShownRiddenTold<'w> = (Option<Res<'w, crate::idles::PlayerIdles>>, Option<ResMut<'w, RideToggle>>, Option<ResMut<'w, Tables>>);
+
 /// Start, carry on and end the player's knockdown.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn watch(
@@ -993,7 +996,7 @@ pub(crate) fn watch(
     mut kd: ResMut<PlayerKnockdown>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
-    (idles, mut ride, mut tables): (Option<Res<crate::idles::PlayerIdles>>, Option<ResMut<RideToggle>>, Option<ResMut<Tables>>),
+    (idles, mut ride, mut tables): ShownRiddenTold<'_>,
 ) {
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -1455,7 +1458,8 @@ mod tests {
     #[test]
     fn the_others_are_told_once_how_the_player_is_thrown() {
         let v = [0.0, 224.0, 155.0];
-        let mut t = Tables { on: true, host: true, ..Default::default() };
+        let mut t = Tables::default();
+        (t.on, t.host) = (true, true);
         tell_throw(&mut t, Some(v));
         assert_eq!(t.actions_out.len(), 1);
         let (to, table, blob) = t.actions_out.remove(0);
