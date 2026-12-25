@@ -69,6 +69,15 @@
 //!   a host reading its map after a talk left the guest told "someone else is talking"
 //!   [observed: reports R-LXEATMBF and R-ZTLSEJES, the refusals ran exactly while the
 //!   host's Pip-Boy was open, `menu 1002 open` to its close].
+//! - **A talking activator** (an intercom, the Sink's appliances) is talked to where it
+//!   stands. The request names the actor that speaks through it, as it always did: a host's
+//!   check on what guests send drops one that names any other placed reference before the
+//!   game sees it (`nvforever` coop/social.rs, `Party`), and that actor may stand rooms away. The host finds
+//!   the activator itself: one beside the guest whose talking actor the named one is
+//!   (`Game::party_talked_to`); the guest's game keeps the activator its player used
+//!   (`PartyState::opening_through`), so its camera and the voice are there [design, #9917]. No
+//!   message changed: a host without this refuses such a talk as too far, as before, and a guest
+//!   without it gets the talk with its own view on the speaking actor.
 //!
 //! - **Companions** ([`Game::party_pick`], #7801): a companion's own hire or fire line
 //!   (`crate::coop_companions`: its result script calls SetPlayerTeammate) is the guest's.
@@ -436,6 +445,11 @@ pub struct PartyState {
     /// A guest: the opening asked for is a script's force greet (`Game::open_dialogue`), with
     /// its topic: the host's refusal is not put on the screen (the player asked for nothing).
     pub opening_forced: Option<Option<FormId>>,
+    /// A guest: the talking activator the opening asked for goes through, if one does.
+    pub(crate) opening_through: Option<FormId>,
+    /// The host: the placed talking activators of the load order, found once
+    /// ([`Game::party_talked_to`]).
+    activators: std::sync::OnceLock<Vec<FormId>>,
     /// A guest: requests for the engine to send.
     pub out: Vec<Request>,
     /// A guest: the host refused the opening (the engine says so on screen).
@@ -927,6 +941,17 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
+        let (to, source) = self.party_where(place);
+        if within(Some(from), to, reach) {
+            return Ok(());
+        }
+        let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
+        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({source}): out of reach ({reach})");
+        Err(Refusal::OutOfReach)
+    }
+
+    /// Where the host has `place` for a guest's reach, and where that is known from.
+    fn party_where(&self, place: FormId) -> (Option<(FormId, [f32; 3])>, &'static str) {
         // A drawn place is in the space the engine draws (`party.drawn_space`), else the host
         // player's space in the world's state, else the actor's own space. The world's state
         // can keep an actor the AI walks out of one cell in the cell it left
@@ -936,19 +961,27 @@ impl Game<'_> {
         // guests (`party.undrawn`): the world's state only moves a guest's follower when its
         // leader changes space, so out in the world it keeps a place it left long ago
         // [observed: player's log, 0.10.0].
-        let (to, source) = if let Some(&feet) = self.party.drawn.get(&place) {
+        if let Some(&feet) = self.party.drawn.get(&place) {
             (self.party.drawn_space.or_else(|| self.space_pos(FormId::PLAYER_REF).map(|(space, _)| space)).or_else(|| self.space_pos(place).map(|(space, _)| space)).map(|space| (space, feet)), "drawn")
         } else if let Some(&spot) = self.party.undrawn.get(&place) {
             (Some(spot), "simulated")
         } else {
             (self.space_pos(place), "in the world's state")
-        };
-        if within(Some(from), to, reach) {
-            return Ok(());
         }
-        let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
-        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({source}): out of reach ({reach})");
-        Err(Refusal::OutOfReach)
+    }
+
+    /// What guest `guest` talks to when it asks for `actor`: `actor` itself when it is there
+    /// within [`TALK_REACH`] (or is an activator already), else a talking activator that is, and
+    /// that `actor` speaks through ([`Game::talker`]); `actor` when there is none. A guest's
+    /// request names the speaker alone (module notes, "A talking activator").
+    fn party_talked_to(&self, guest: u8, at: Option<FormId>, actor: FormId) -> FormId {
+        let Some(from) = self.party_spot(guest, at) else { return actor };
+        let near = |r: FormId| self.present(r) && within(Some(from), self.party_where(r).0, TALK_REACH);
+        if self.is_talking_activator(actor) || near(actor) {
+            return actor;
+        }
+        let all = self.party.activators.get_or_init(|| self.world.placed.refs.of_sig(b"REFR").iter().copied().filter(|&r| self.is_talking_activator(r)).collect());
+        all.iter().copied().find(|&r| near(r) && self.talker(r) == (actor, Some(r))).unwrap_or(actor)
     }
 
     /// Guest `guest` (its actor in this world `at`, its items `items`) asks to talk to
@@ -962,6 +995,7 @@ impl Game<'_> {
     /// names one (StartConversation's topic) [design: the host's world says what the
     /// guest's script asked for, #7518].
     pub fn party_open_topic(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, actor: FormId, topic: Option<FormId>) -> Reply {
+        let actor = self.party_talked_to(guest, at, actor);
         let (speaker, through) = self.talker(actor);
         let place = through.unwrap_or(speaker);
         if let Err(why) = self.party_reach(guest, at, place, TALK_REACH) {
@@ -1209,10 +1243,10 @@ impl Game<'_> {
 
     // ---- the guest -----------------------------------------------------------------
 
-    /// This game's player asks to talk to `actor` and the host runs the talk: the request
-    /// goes out and nothing opens until the answer. Called from the conversation's start in
-    /// a guest with party mode on.
-    pub(crate) fn party_ask_open(&mut self, actor: FormId) -> Result<(FormId, Option<u32>), String> {
+    /// This game's player asks to talk to `actor` (`through` a talking activator, if it used
+    /// one) and the host runs the talk: the request goes out and nothing opens until the
+    /// answer. Called from the conversation's start in a guest with party mode on.
+    pub(crate) fn party_ask_open(&mut self, actor: FormId, through: Option<FormId>) -> Result<(FormId, Option<u32>), String> {
         // A talk record with no conversation on screen is left over: it would hold every
         // later request back.
         if self.dialogue.is_none() && self.party.guest.take().is_some() {
@@ -1221,28 +1255,29 @@ impl Game<'_> {
         if self.party.opening.is_some() || self.party.guest.is_some() {
             return Err("a conversation is waiting for the host".into());
         }
-        self.party_ask_host(actor, None)
+        self.party_ask_host(actor, through, None)
     }
 
     /// A script's force greet of this player (StartConversation) on a guest with party mode
     /// on: asked of the host as [`Game::party_ask_open`], with the script's `topic` (none:
     /// the greeting). A refusal is logged, not shown: the player asked for nothing.
-    pub(crate) fn party_ask_open_topic(&mut self, actor: FormId, topic: Option<FormId>) -> Result<(FormId, Option<u32>), String> {
+    pub(crate) fn party_ask_open_topic(&mut self, actor: FormId, through: Option<FormId>, topic: Option<FormId>) -> Result<(FormId, Option<u32>), String> {
         if self.party.opening.is_some() || self.party.guest.is_some() {
             return Err("a conversation is waiting for the host".into());
         }
-        self.party_ask_host(actor, Some(topic))
+        self.party_ask_host(actor, through, Some(topic))
     }
 
     /// The open request sent to the host, at most one each [`MIN_GAP`]: `forced` is a script's
     /// force greet and its topic, `None` the player's own ask.
-    fn party_ask_host(&mut self, actor: FormId, forced: Option<Option<FormId>>) -> Result<(FormId, Option<u32>), String> {
+    fn party_ask_host(&mut self, actor: FormId, through: Option<FormId>, forced: Option<Option<FormId>>) -> Result<(FormId, Option<u32>), String> {
         if self.party.clock < self.party.next_ask {
             return Err("asked again too soon: the last request was a moment ago".into());
         }
         let now = self.party.clock;
         self.party.opening = Some((actor, now));
         self.party.opening_forced = forced;
+        self.party.opening_through = through;
         self.party.next_ask = now + MIN_GAP;
         self.party.out.push(Request::Open { actor, topic: forced.flatten() });
         Ok((FormId(0), None))
@@ -1333,6 +1368,7 @@ impl Game<'_> {
         }
         if let Then::Refused(why) = reply.then {
             if self.party.opening.take().is_some() {
+                self.party.opening_through = None;
                 if self.party.opening_forced.take().is_some() {
                     tracing::info!("party mode: the host did not open the script's force greet: {why:?}");
                 } else {
@@ -1380,10 +1416,11 @@ impl Game<'_> {
             return;
         }
         if let Some((actor, _)) = self.party.opening.take() {
+            let through = self.party.opening_through.take();
             if self.dialogue.is_some() {
                 return;
             }
-            self.dialogue = Some(Conversation { actor, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
+            self.dialogue = Some(Conversation { actor, through, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
             self.party.guest = Some(GuestTalk::default());
             let topic = self.party.opening_forced.take().flatten().or(self.data.greeting).unwrap_or(FormId(0));
             self.emit(EventKind::DialogueStarted { actor, topic });
@@ -1528,6 +1565,7 @@ impl Game<'_> {
         if self.party.opening.is_some_and(|(_, at)| (now - at).abs() > WAIT) {
             self.party.opening = None;
             self.party.opening_forced = None;
+            self.party.opening_through = None;
             self.party.notice = Some(Notice::NoAnswer);
         }
         let Some(t) = self.party.guest.as_ref() else { return };
