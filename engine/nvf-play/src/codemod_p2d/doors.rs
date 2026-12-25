@@ -8,11 +8,15 @@ use crate::{
     player::Player,
     sim::SimState,
     space,
+    script_events::Note,
     vehicle_hits::UNITS_PER_METRE as M,
     Location, Travel,
 };
 use fnv_codemod::owned_handles::HandleKind;
 use fnv_codemod::phase2d::DoorEvent;
+
+/// Said on screen when a door has nowhere to put the mount [our words].
+const NO_ROOM: &str = "There is no room for your ride beyond this door.";
 
 #[derive(Clone, Copy, Debug)]
 enum Attachment {
@@ -51,6 +55,8 @@ struct Mount {
 }
 #[derive(Clone)]
 struct Trip {
+    /// The travel has gone out: the riders are no longer where the mount still stands.
+    departed: bool,
     mount: Mount,
     event: DoorEvent,
     travel: Travel,
@@ -149,6 +155,19 @@ impl State {
         self.pending
             .as_ref()
             .is_some_and(|p| p.travel == *to && p.mount.riders.contains_key(&PLAYER_REF))
+    }
+    /// The trip's own travel is going out.
+    pub(super) fn depart(&mut self, to: &Travel) {
+        if let Some(p) = self.pending.as_mut().filter(|p| p.travel == *to) {
+            p.departed = true;
+        }
+    }
+    /// Where the rider of `t` waits while a door trip is between the two places. Held at the
+    /// mount they would be pulled back, the arrival's ground unloaded before the mount is
+    /// put down on it.
+    pub(super) fn arrival_hold(&self, t: HandleToken) -> Option<[f32; 3]> {
+        let p = self.pending.as_ref()?;
+        (p.departed && p.mount.token == t && p.event.phase != "placed").then_some(p.travel.feet)
     }
     pub(super) fn frozen(&self, t: HandleToken) -> bool {
         self.pending.as_ref().is_some_and(|p| p.mount.token == t)
@@ -801,6 +820,7 @@ impl Phase2dBridge {
                 seat_pos: mount.riders[&PLAYER_REF].world(mount.pos, mount.rot),
             };
             let trip = Trip {
+                departed: false,
                 mount,
                 event,
                 travel,
@@ -857,14 +877,26 @@ impl Phase2dBridge {
     }
 }
 
+/// How far along the door's heading a mount of this size looks for room, in metres.
+fn reach_m(half: Vec3) -> f32 {
+    (half.x.max(half.y) / M * 12.).clamp(12., 40.)
+}
+/// Every half metre along `forward`, and up to 2 m to either side there.
 fn search(
     marker: Vec3,
     forward: Vec3,
+    reach_m: f32,
     mut clear: impl FnMut(Vec3) -> Option<Vec3>,
     fallback: impl FnOnce() -> Option<Vec3>,
 ) -> Option<Vec3> {
-    (0..=24)
-        .find_map(|i| clear(marker + forward * (i as f32 * 0.5 * M)))
+    let side = forward.cross(Vec3::Z).normalize_or_zero();
+    (0..=(reach_m * 2.) as u32)
+        .find_map(|i| {
+            let along = marker + forward * (i as f32 * 0.5 * M);
+            [0., 1., -1., 2., -2.]
+                .into_iter()
+                .find_map(|s| clear(along + side * (s * M)))
+        })
         .or_else(|| {
             fallback()
                 .filter(|p| p.distance(marker) <= 20. * M)
@@ -894,6 +926,7 @@ fn placement(
     let root = search(
         marker,
         m.forward(q.to_array()),
+        reach_m(half),
         |p| {
             if !phys.ready_at(p.to_array()) {
                 return None;
@@ -919,6 +952,16 @@ fn placement(
                 rotation,
             };
             if !queries.overlap(&shape, &at, &f).ok()?.is_empty() {
+                return None;
+            }
+            // Not behind a wall: the spot is in sight of the arrival, over low clutter.
+            let from = marker + Vec3::Z * 1.5 * M;
+            let sight = Vec3::new(p.x, p.y, floor + 1.5 * M) - from;
+            if sight.length() > 1.
+                && queries
+                    .ray(from.to_array(), sight.to_array(), sight.length(), &f)
+                    .is_some_and(|h| !matches!(h.owner, fnv_phys::Owner::Character { .. } | fnv_phys::Owner::Actor { .. }))
+            {
                 return None;
             }
             let root = if m.phys.is_some() {
@@ -1063,6 +1106,9 @@ impl Phase2dBridge {
                 "no safe mounted landing for door {:08X}, returning to origin",
                 trip.event.door
             );
+            if let Some(corner) = rides.corner.as_deref_mut() {
+                corner.push(Note { text: NO_ROOM.into(), ..Note::default() });
+            }
             let forward = m.forward(m.rot);
             let back = Travel {
                 world: Some(trip.origin),
@@ -1362,6 +1408,7 @@ pub(crate) fn remote_doors(
                             seat_pos: t.feet,
                         };
                         st.doors.pending = Some(Trip {
+                            departed: false,
                             mount,
                             event,
                             travel: t,
@@ -1440,6 +1487,7 @@ pub(crate) fn remote_doors(
             seat_pos: mount.riders[&actor].world(mount.pos, mount.rot),
         };
         let trip = Trip {
+            departed: false,
             mount,
             event,
             travel,
@@ -1539,9 +1587,18 @@ pub(crate) mod tests {
         };
         let mut state = State::default();
         assert!(!state.carries_player(&to(9000.)));
-        state.pending = Some(Trip { mount, event, travel: to(9000.), origin: 1 });
+        let token = mount.token;
+        state.pending = Some(Trip { departed: false, mount, event, travel: to(9000.), origin: 1 });
         assert!(state.carries_player(&to(9000.)));
         assert!(!state.carries_player(&to(5000.)), "a fast travel meanwhile leaves the mount");
+        // The rider stays in the seat until the travel goes out, then waits at the arrival.
+        assert_eq!(state.arrival_hold(token), None);
+        state.depart(&to(5000.));
+        assert_eq!(state.arrival_hold(token), None);
+        state.depart(&to(9000.));
+        assert_eq!(state.arrival_hold(token), Some(to(9000.).feet));
+        state.pending.as_mut().unwrap().event.phase = "placed";
+        assert_eq!(state.arrival_hold(token), None, "the seat holds them again once it is down");
     }
 
     fn panel(id: u32, x: f32, y: f32) -> DoorBounds {
@@ -1819,6 +1876,7 @@ pub(crate) mod tests {
         let p = search(
             Vec3::ZERO,
             Vec3::Y,
+            12.,
             |p| {
                 attempts += 1;
                 (p.y >= 69.).then_some(p)
@@ -1826,28 +1884,55 @@ pub(crate) mod tests {
             || None,
         );
         assert_eq!(p, Some(Vec3::Y * 70.));
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts, 11);
         let mut attempts = 0;
         let p = search(
             Vec3::ZERO,
             Vec3::Y,
+            12.,
             |p| {
                 attempts += 1;
-                (p.x > 0.).then_some(p)
+                (p.x > 10. * M).then_some(p)
             },
             || Some(Vec3::X * 20. * M),
         );
         assert_eq!(p, Some(Vec3::X * 20. * M));
-        assert_eq!(attempts, 26);
+        assert_eq!(attempts, 126);
         assert_eq!(
             search(
                 Vec3::ZERO,
                 Vec3::Y,
-                |p| (p.x > 0.).then_some(p),
+                12.,
+                |p| (p.x > 10. * M).then_some(p),
                 || Some(Vec3::X * 21. * M)
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_larger_mount_looks_further_for_room() {
+        let bike = reach_m(Vec3::new(20., 75., 40.));
+        let truck = reach_m(Vec3::new(80., 190., 70.));
+        assert!((12. ..14.).contains(&bike), "{bike}");
+        assert!((30. ..35.).contains(&truck), "{truck}");
+        assert_eq!(reach_m(Vec3::new(120., 400., 90.)), 40.);
+        // Room 30 m along the street: the truck gets there, the bike's search does not.
+        let room = |p: Vec3| (p.y >= 30. * M).then_some(p);
+        assert!(search(Vec3::ZERO, Vec3::Y, truck, room, || None).is_some());
+        assert!(search(Vec3::ZERO, Vec3::Y, bike, room, || None).is_none());
+    }
+
+    #[test]
+    fn room_beside_the_line_is_taken_before_room_further_on() {
+        let p = search(
+            Vec3::ZERO,
+            Vec3::Y,
+            12.,
+            |p| (p.x.abs() > 1. || p.y >= 5. * M).then_some(p),
+            || None,
+        );
+        assert_eq!(p, Some(Vec3::new(M, 0., 0.)));
     }
     #[test]
     fn declared_and_engine_seats_follow_heading() {
