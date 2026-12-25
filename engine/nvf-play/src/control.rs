@@ -1436,7 +1436,10 @@ pub fn read_controls(
         control.sprint_held = false;
         return;
     }
-    if ride.as_deref().and_then(|r| r.pose()).is_some() {
+    // Behind another's bike, seen from the eye, the hands are free: a passenger has a riding
+    // pose too, and still draws, aims and fires.
+    let back_seat = control.pov == Pov::First && ride.as_deref().is_some_and(|r| r.riding_pillion());
+    if !back_seat && ride.as_deref().and_then(|r| r.pose()).is_some() {
         control.weapon_out = false;
         control.drop_aim();
         control.trigger = false;
@@ -3494,6 +3497,22 @@ mod tests {
         assert!(!control(&app).sneak);
         tap(&mut app, KeyCode::ControlLeft);
         assert!(control(&app).sneak);
+    }
+
+    #[test]
+    fn a_back_seat_rider_draws_and_fires_seen_from_the_eye_only() {
+        for (pov, armed) in [(Pov::First, true), (Pov::Third, false)] {
+            let mut app = app();
+            let mut ride = crate::codemod_ride::RideToggle::default();
+            ride.set_local_pillion(Some(World::new().spawn_empty().id()), Some(Default::default()));
+            app.insert_resource(ride);
+            app.world_mut().resource_mut::<PlayerControl>().pov = pov;
+            tap(&mut app, KeyCode::KeyR);
+            assert_eq!(control(&app).weapon_out, armed);
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert_eq!(control(&app).trigger, armed);
+        }
     }
 
     #[test]
