@@ -2090,8 +2090,8 @@ impl Residents {
         true
     }
 
-    /// `actor` got up on another level than the one it was knocked down on (it fell while
-    /// it lay, `knockouts`): the game has it where it stands, its walker starts there, and
+    /// `actor` got up on another level than the one it was knocked down on, or far from
+    /// there (it fell or was dragged while it lay, `knockouts`): the game has it where it stands, its walker starts there, and
     /// it takes up its package afresh as after a script's move ([`Ai::relocate`]), so the
     /// walk it was on is not kept and it is not moved back along it (#7421). False for an
     /// actor the AI does not look after.

@@ -299,8 +299,10 @@ on screen).
   feet in short pieces, so a chair or a counter beside the body is not taken for it. Before,
   a difference under 48 units kept the old height: a person dragged down a slope got up
   46 units over the ground, hung there for the clip and dropped [observed: our own film,
-  2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
-  (#7421). With no ground found it keeps the height it stood at. A co-op guest draws it
+  2026-12-24]. From 48 units on it lies on another level, and 256 units or more along
+  the ground from where it stood it was dragged or thrown away: the way it was on is gone
+  and it takes up its package afresh (#7421) [design]; a fall on the spot or a short shove
+  (up to 154 units measured) keeps it. With no ground found it keeps the height it stood at. A co-op guest draws it
   where the host does.
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
