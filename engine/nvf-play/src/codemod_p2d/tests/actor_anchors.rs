@@ -437,3 +437,55 @@ fn a_travel_outlasts_a_released_rig_and_a_mods_own_dismount() {
         assert_eq!(b.take_attachment_events(&own).last().unwrap().reason, "travel");
     }
 }
+
+/// The mod hears "travel" with the travel, once, and can seat the player again at once.
+#[test]
+fn a_travel_is_told_at_once_and_the_player_can_be_seated_again() {
+    let (mut world, b, own) = setup();
+    sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+    b.take_attachment_events(&own);
+    let to = crate::Travel { world: None, interior: None, feet: [9000., 0., 2.], heading_deg: 0., pitch_deg: None };
+    assert!(b.player_travels(&to));
+    let events = b.take_attachment_events(&own);
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].attached, events[0].reason, events[0].position), (false, "travel", to.feet));
+    assert!(!b.is_actor_seated(PLAYER_REF));
+    world.resource_mut::<PlayerSeat>().travelled();
+    world.resource_mut::<PlayerSeat>().moved_away = false;
+    b.apply_actions(&[Phase2dAction::Command {
+        owner: own.clone(),
+        command: Phase2dCommand::AttachActor {
+            token: token(4),
+            spec: AttachmentSpec {
+                actor: PLAYER_REF,
+                anchor: ActorAnchor::Rig(token(1), Some("joint".into())),
+                options: AttachmentPatch::default(),
+                carry_velocity: true,
+                gunner: false,
+                yaw_limit: 0.,
+                pitch_limit: 1.,
+                pose: None,
+                fall_speed: None,
+            },
+        },
+    }]);
+    sample(&mut world, &b, &own, [9000., 0., 20.], Quat::IDENTITY);
+    let events = b.take_attachment_events(&own);
+    assert_eq!(events.iter().map(|e| (e.attached, e.reason)).collect::<Vec<_>>(), [(true, "attached")]);
+    assert_eq!(world.resource::<PlayerSeat>().hold, Some([9000., 0., 20.]));
+}
+
+/// A crossing without a loading screen marks the seat only: that ends it too, over a rig
+/// released before.
+#[test]
+fn a_seat_marked_as_left_ends_as_a_travel_over_a_released_rig() {
+    let (mut world, b, own) = setup();
+    sample(&mut world, &b, &own, [0.; 3], Quat::IDENTITY);
+    b.lock().attachments.release(token(1));
+    world.resource_mut::<PlayerSeat>().travelled();
+    world.resource_mut::<Player>().feet = [9000., 0., 2.];
+    world.run_system_once(attachments::follow).unwrap();
+    assert_eq!(world.resource::<Player>().feet, [9000., 0., 2.]);
+    let events = b.take_attachment_events(&own);
+    assert_eq!((events[1].reason, events[1].position), ("travel", [9000., 0., 2.]));
+}
