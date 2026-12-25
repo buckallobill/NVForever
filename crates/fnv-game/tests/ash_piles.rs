@@ -215,3 +215,217 @@ fn the_default_pile_is_ash() {
     assert_eq!(g.world.peek(pile).unwrap().base, FormId(ASH));
     assert_eq!(g.misc_stat(fnv_game::misc_stats::DISINTEGRATIONS), 0.0);
 }
+
+const SET_CRITICAL_STAGE: u16 = 0x1212;
+
+/// Co-op: the host's critical stage and pile link reach a guest's game under the host's
+/// numbers, and the guest's body is culled and its pile searches that body, as on the host.
+#[test]
+fn a_guest_follows_the_hosts_critical_stage_and_pile_link() {
+    use fnv_game::ash_piles::{CriticalMark, PileLink};
+    let f = fixture();
+    let mut host = game(&f);
+    assert!(host.kill(RAIDER_REF, Some(P)));
+    call(&mut host, RAIDER_REF, ATTACH_ASH_PILE, &[num(1.0)]);
+    call(&mut host, RAIDER_REF, SET_CRITICAL_STAGE, &[num(4.0)]);
+    let pile = host.extra[&RAIDER_REF].ash_pile.unwrap();
+    assert!(host.culled(RAIDER_REF));
+    // What the host sends: the actor's stage and the pile's source, nothing else.
+    let marks = host.critical_marks();
+    assert!(marks.contains(&CriticalMark { reference: RAIDER_REF, stage: 4, source: None }));
+    assert!(marks.contains(&CriticalMark { reference: pile, stage: 0, source: Some(RAIDER_REF) }));
+    assert_eq!(marks.len(), 2);
+
+    // The guest has the pile under the host's number (the stream's `Exists`), the raider as
+    // its plugin places it, and has not culled it.
+    let mut guest = game(&f);
+    assert!(!guest.culled(RAIDER_REF));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Wait, "the pile is not made here yet");
+    guest.world.place_as(pile, FormId(ASH), Some(FormId(CELL)), [100.0, 200.0, 10.0], [0.0; 3]).unwrap();
+    assert_eq!(guest.ash_pile_source(pile), None, "made, not yet linked: searching it opens nothing");
+    assert!(guest.follow_critical_stage(RAIDER_REF, 4));
+    assert!(!guest.follow_critical_stage(RAIDER_REF, 4), "the same stage again changes nothing");
+    assert_eq!(guest.script_looks.critical_changed, vec![RAIDER_REF], "the engine is told to hide the body once");
+    assert!(guest.culled(RAIDER_REF));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(false));
+    assert_eq!(guest.ash_pile_source(pile), Some(RAIDER_REF));
+    assert_eq!(guest.extra[&RAIDER_REF].ash_pile, Some(pile));
+    // Activating it searches the raider's body, as on the host.
+    let done = guest.default_activation_by_hand(pile).unwrap().expect("not refused");
+    assert_eq!(done.activation.outcome, Outcome::OpenedContainer { container: RAIDER_REF });
+
+    // The host brings the actor back: stage none, the pile goes with it.
+    host.resurrect(RAIDER_REF, false);
+    assert!(host.critical_marks().is_empty(), "the index drops both references");
+    assert!(guest.script_looks.play(RAIDER_REF, FormId(0x850), None, |_| None));
+    assert!(guest.follow_critical_stage(RAIDER_REF, 0));
+    assert!(!guest.culled(RAIDER_REF));
+    assert!(guest.script_looks.shaders.is_empty(), "an indefinite dissolve must not hide the resurrected actor");
+    assert!(guest.world.peek(pile).unwrap().deleted());
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Wait, "no link to a pile that is gone");
+    assert_eq!(guest.extra[&RAIDER_REF].ash_pile, None);
+    assert!(!guest.follow_critical_stage(RAIDER_REF, 0), "none again changes nothing");
+}
+
+/// Piles never resolve to a body they do not belong to: a link from a number this world
+/// cannot hold, or to something that is not a pile, is refused, and a guest's own pile
+/// (numbered above the host's) is not touched by the host's.
+#[test]
+fn a_pile_link_across_id_spaces_names_only_its_own_body() {
+    use fnv_game::ash_piles::PileLink;
+    const GUEST_PILE: FormId = FormId(0xFF80_0000);
+    const HOST_PILE: FormId = FormId(0xFF00_0123);
+    let f = fixture();
+    let mut guest = game(&f);
+    let at = |g: &mut Game, id: FormId, base: u32| g.world.place_as(id, FormId(base), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    at(&mut guest, HOST_PILE, ASH);
+    at(&mut guest, GUEST_PILE, GOO);
+    // The guest's own pile of its own body.
+    guest.extra.entry(GUEST_PILE).or_default().ash_pile_source = Some(P);
+    guest.extra.entry(P).or_default().ash_pile = Some(GUEST_PILE);
+    // The host's, of the raider.
+    assert_eq!(guest.follow_ash_pile(HOST_PILE, RAIDER_REF), PileLink::Linked(true));
+    assert_eq!(guest.ash_pile_source(HOST_PILE), Some(RAIDER_REF));
+    assert_eq!(guest.ash_pile_source(GUEST_PILE), Some(P), "the guest's own pile still names its own body");
+    assert_eq!(guest.extra[&P].ash_pile, Some(GUEST_PILE));
+    assert_eq!(guest.extra[&RAIDER_REF].ash_pile, Some(HOST_PILE));
+    // Not a created reference, itself, or a reference that is not a pile: refused.
+    assert!(matches!(guest.follow_ash_pile(RAIDER_REF, P), PileLink::Refused(_)));
+    assert!(matches!(guest.follow_ash_pile(HOST_PILE, HOST_PILE), PileLink::Refused(_)));
+    let not_a_pile = FormId(0xFF00_0200);
+    at(&mut guest, not_a_pile, RAIDER);
+    assert!(matches!(guest.follow_ash_pile(not_a_pile, RAIDER_REF), PileLink::Refused(_)));
+    assert_eq!(guest.ash_pile_source(not_a_pile), None);
+    // A source this world does not have yet: wait, and no link made.
+    let later = FormId(0xFF00_0300);
+    at(&mut guest, later, ASH);
+    assert_eq!(guest.follow_ash_pile(later, FormId(0xFF00_0999)), PileLink::Wait);
+    assert_eq!(guest.ash_pile_source(later), None);
+}
+
+/// The host loaded a save from before the kill: its stream starts again and says nothing of
+/// the stage or the pile, so the guest puts both back first. When the host still has them
+/// (a lost link), they come again and hold as before.
+#[test]
+fn a_stream_started_again_puts_the_hosts_stages_and_piles_back() {
+    use fnv_game::ash_piles::PileLink;
+    const OWN: FormId = FormId(0xFF80_0000);
+    let (pile, bare_pile, own_pile) = (FormId(0xFF00_0040), FormId(0xFF00_0041), FormId(0xFF80_0001));
+    let f = fixture();
+    let mut guest = game(&f);
+    for (id, base) in [(pile, ASH), (bare_pile, GOO), (own_pile, ASH)] {
+        guest.world.place_as(id, FormId(base), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    }
+    assert!(guest.follow_critical_stage(RAIDER_REF, 4));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    // A pile of an actor in no stage, and one of this game's own.
+    guest.extra.entry(bare_pile).or_default().ash_pile_source = Some(P);
+    guest.extra.entry(P).or_default().ash_pile = Some(bare_pile);
+    guest.extra.entry(own_pile).or_default().ash_pile_source = Some(FormId(0x999));
+    assert!(guest.script_looks.play(RAIDER_REF, FormId(0x850), None, |_| None));
+
+    let changed = guest.put_back_critical_marks(OWN);
+    assert_eq!(changed, vec![RAIDER_REF, pile, bare_pile]);
+    assert!(!guest.culled(RAIDER_REF), "the living enemy is seen again");
+    assert!(guest.script_looks.shaders.is_empty());
+    for gone in [pile, bare_pile] {
+        assert!(guest.world.peek(gone).unwrap().deleted());
+        assert_eq!(guest.ash_pile_source(gone), None);
+    }
+    assert_eq!((guest.extra[&RAIDER_REF].ash_pile, guest.extra[&P].ash_pile), (None, None));
+    assert!(!guest.world.peek(own_pile).unwrap().deleted() && guest.ash_pile_source(own_pile).is_some());
+    assert!(guest.put_back_critical_marks(OWN).is_empty(), "once");
+
+    // The host still has both: the link can come before the word that the pile is there.
+    assert!(guest.follow_critical_stage(RAIDER_REF, 4));
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Wait);
+    guest.world.set_deleted(pile, false).unwrap();
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    assert!(guest.culled(RAIDER_REF));
+    assert_eq!(guest.ash_pile_source(pile), Some(RAIDER_REF));
+}
+
+/// A shader heard for an actor whose stage was over before it got here stops all the same.
+#[test]
+fn a_stage_that_is_over_stops_its_shaders_though_it_never_got_here() {
+    let f = fixture();
+    let mut guest = game(&f);
+    assert!(guest.script_looks.play(RAIDER_REF, FormId(0x850), None, |_| None));
+    assert!(!guest.follow_critical_stage(RAIDER_REF, 0));
+    assert!(guest.script_looks.shaders.is_empty());
+}
+
+#[test]
+fn a_guest_can_search_a_goo_pile_when_the_dynamic_body_arrives_last() {
+    use fnv_game::ash_piles::PileLink;
+    let f = fixture();
+    let mut guest = game(&f);
+    let (pile, body) = (FormId(0xFF00_0040), FormId(0xFF00_0001));
+    guest.world.place_as(pile, FormId(GOO), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    assert_eq!(guest.follow_ash_pile(pile, body), PileLink::Wait);
+    guest.world.place_as(body, FormId(RAIDER), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    assert!(guest.follow_critical_stage(body, 1));
+    assert!(!guest.culled(body));
+    assert!(guest.follow_critical_stage(body, 2));
+    assert!(guest.culled(body));
+    assert_eq!(guest.follow_ash_pile(pile, body), PileLink::Linked(true));
+    let done = guest.default_activation_by_hand(pile).unwrap().unwrap();
+    assert_eq!(done.activation.outcome, Outcome::OpenedContainer { container: body });
+}
+
+/// The host gave a pile's number to another reference: the pile goes with its link from
+/// both ends, and the body it was of can have a new pile. Another pile keeps its link.
+#[test]
+fn a_piles_number_given_to_another_reference_takes_its_link_away() {
+    use fnv_game::ash_piles::PileLink;
+    let f = fixture();
+    let mut guest = game(&f);
+    let (pile, other) = (FormId(0xFF00_0001), FormId(0xFF00_0002));
+    for (id, base) in [(pile, ASH), (other, GOO)] {
+        guest.world.place_as(id, FormId(base), Some(FormId(CELL)), [0.0; 3], [0.0; 3]).unwrap();
+    }
+    assert_eq!(guest.follow_ash_pile(pile, RAIDER_REF), PileLink::Linked(true));
+    guest.extra.entry(other).or_default().ash_pile_source = Some(P);
+    guest.extra.entry(P).or_default().ash_pile = Some(other);
+    assert!(guest.free_created_number(pile));
+    assert!(guest.world.peek(pile).is_none());
+    assert_eq!((guest.ash_pile_source(pile), guest.extra[&RAIDER_REF].ash_pile), (None, None));
+    assert_eq!((guest.ash_pile_source(other), guest.extra[&P].ash_pile), (Some(P), Some(other)));
+    assert!(!guest.free_created_number(pile), "once");
+    assert!(!guest.free_created_number(RAIDER_REF), "a placed reference keeps its number");
+}
+
+const PLAY_MAGIC_SHADER_VISUALS: u16 = 0x1123;
+const STOP_MAGIC_SHADER_VISUALS: u16 = 0x1125;
+
+fn form(id: u32) -> ArgValue {
+    ArgValue::Value(Value::Ref(id))
+}
+
+/// Co-op: the disintegration shaders a host's script plays on an actor in a critical stage
+/// go to the guests (play with its time, and stop); a shader on an actor in no stage does
+/// not (it is the host's own, as before).
+#[test]
+fn shaders_on_an_actor_in_a_critical_stage_go_to_the_guests() {
+    use fnv_game::sound::CoopEffect;
+    const SHADER: u32 = 0x000B_DA31;
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_effects = Some(Vec::new());
+    call(&mut g, RAIDER_REF, PLAY_MAGIC_SHADER_VISUALS, &[form(SHADER)]);
+    assert!(g.coop_effects.as_ref().unwrap().is_empty(), "no stage, nothing sent");
+    assert!(g.kill(RAIDER_REF, Some(P)));
+    call(&mut g, RAIDER_REF, SET_CRITICAL_STAGE, &[num(3.0)]);
+    call(&mut g, RAIDER_REF, PLAY_MAGIC_SHADER_VISUALS, &[form(SHADER), num(1.8)]);
+    call(&mut g, RAIDER_REF, PLAY_MAGIC_SHADER_VISUALS, &[form(SHADER)]);
+    call(&mut g, RAIDER_REF, STOP_MAGIC_SHADER_VISUALS, &[form(SHADER)]);
+    assert_eq!(
+        g.coop_effects.take().unwrap(),
+        vec![
+            CoopEffect::Shader { on: RAIDER_REF, shader: FormId(SHADER), millis: 1800 },
+            CoopEffect::Shader { on: RAIDER_REF, shader: FormId(SHADER), millis: 0 },
+            CoopEffect::ShaderStop { on: RAIDER_REF, shader: FormId(SHADER) },
+        ]
+    );
+}
