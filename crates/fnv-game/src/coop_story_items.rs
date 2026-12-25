@@ -3,8 +3,9 @@
 //!
 //! An item's script can move a story when a player gets it (an `OnAdd` block that adds a
 //! note, counts a quest variable, sets a stage or an objective: the Hidden Valley patrol
-//! holotapes [observed: FalloutNV.esm, SCPT 0x0015D9D3 to 0x0015D9D5, their source text read
-//! with a script that lists the plugin's records]). With per-player loot a guest's take runs that
+//! holotapes [observed: FalloutNV.esm, SCPT 0x0015D9D3 to 0x0015D9D5, `fnvtool script
+//! decompile`]). What the original's items do, and how it was read, is in
+//! docs/spec-notes/story-item-pickups.md. With per-player loot a guest's take runs that
 //! block in the guest's game only, and the host's story pages then overwrite what it wrote
 //! (`crate::coop::HostStory`), so the host's quest never counted it. The host therefore runs
 //! the block's story half itself when a guest takes such an item ([`Game::guest_took`]).
@@ -21,19 +22,19 @@
 //!   and a call on a named thing that is not the player (`SomeREF.Enable`). The last goes
 //!   with the story because such scripts note in the quest that the thing was done: Sunset
 //!   Sarsaparilla's star cap brings people in and marks the quest, and with the mark alone
-//!   they would never come [observed: FalloutNV.esm, SCPT 0x00169E13, read the same way];
+//!   they would never come [observed: FalloutNV.esm, SCPT 0x00169E13, story-item-pickups.md §2];
 //! - *the taker's*: every other call (on the player, or on nothing: `RemoveMe`,
 //!   `ShowMessage`, `AddAchievement`, `player.AddItem`), and a call on a named thing with the
 //!   player among its arguments (`SomeREF.StartCombat player`, `MoveTo`, `StartConversation`):
 //!   it is about the player who got the item, and here it would find the host's player,
 //!   wherever that one is. `KillActor` stays the world's: the player it names is only the
 //!   killer. Three bounty heads kill their owner so and move the quest in the same block
-//!   [observed: FalloutNV.esm, SCPT 0x000F81C1, 0x000F81C3 and 0x000F81C4, read the same way].
+//!   [observed: FalloutNV.esm, SCPT 0x000F81C1, 0x000F81C3 and 0x000F81C4, story-item-pickups.md §2].
 //!
 //! `PlaceAtMe` is told apart in an expression too (`set rNew to SomeREF.PlaceAtMe ...`): it
 //! makes something each time it is asked. The add-ons' snow globes put their statue up so
 //! [observed: SCPT xx00FE81 of DeadMoney.esm, xx00EDF4 of HonestHearts.esm, xx00CDC7 of
-//! OldWorldBlues.esm and xx004686 of LonesomeRoad.esm, read the same way].
+//! OldWorldBlues.esm and xx004686 of LonesomeRoad.esm, story-item-pickups.md §2].
 //!
 //! Conditions and the script's own variables run in both. A guest's take runs the world's
 //! half here; the taker's half ran in the guest's own game. When the host's own player later
@@ -53,7 +54,7 @@
 //! A script that takes its own item away (`RemoveMe`, `DropMe`) stops there, and its
 //! variables end with the last unit, so the next one starts afresh: the weapon schematics set
 //! a guard, remove themselves and improve the note with each further copy [observed:
-//! FalloutNV.esm, SCPT 0x000BAFF3 to 0x000BAFF9 and 0x000EFB3D, read the same way]. The world's half leaves
+//! FalloutNV.esm, SCPT 0x000BAFF3 to 0x000BAFF9 and 0x000EFB3D, story-item-pickups.md §3]. The world's half leaves
 //! the call out (the unit is the taker's) but does the same to the script
 //! ([`Game::story_item_leaves`]). The last unit is here: the host's player has none of the
 //! item, and the guest's take, if it was one, was of a single unit [design].

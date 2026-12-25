@@ -86,7 +86,7 @@ pub(super) enum Story {
 }
 
 /// How many takes out of a guest's own copies are remembered ([`State::own_take_refused`]):
-/// more than are ever under way at once.
+/// more than are ever under way at once [design].
 const OWN_TAKES_MAX: usize = 32;
 
 impl State {

@@ -218,8 +218,9 @@ moves too, once for each item of the host's world, whoever takes it (issue #6105
   the guest's copy of the quest, and the host's story pages put it back. The Hidden Valley patrol
   holotapes (0x0015D9D9, 0x0015D9D8, 0x0015D9DB) are such items: they lie on three dead bodies, not
   loose in the world [observed: FalloutNV.esm, the CNTO entries of NPC_ 0x0015A7B8, 0x0015A7B5 and
-  0x0015A7B4, and no placed reference of the three items; read with a script that lists the plugin's
-  records]. So the rule covers items on bodies and in containers as well as loose ones.
+  0x0015A7B4 (`fnvtool esm decode`), and no placed reference of the three items (`fnvtool world
+  refs`)]. So the rule covers items on bodies and in containers as well as loose ones. What these and
+  the other items' scripts do is in `docs/spec-notes/story-item-pickups.md`.
 - **Which items.** Read from the script, never from a list: an `OnAdd` block that writes a quest's
   variable or calls one of `coop_story_items::STORY_CALLS`. A script that uses the script extender's
   own statements in that block is left alone, because its parts cannot be told apart.
@@ -243,7 +244,8 @@ moves too, once for each item of the host's world, whoever takes it (issue #6105
   brought along), the script runs in full, as for any item new to the host.
 - **Who keeps the item** is as before, with Shared loot on or off. With it on, the host counts the
   takes it grants. With it off, the guest tells the host only about such items, and the host's copy
-  stays where it is.
+  stays where it is. The guest remembers the last 32 such takes it told the host of
+  (`OWN_TAKES_MAX` in nvforever `coop/loot.rs`) [design: more than are ever under way at once].
 - **The host decides.** It checks that the item is there in its own world and that the guest is in
   reach, as for any take. A guest names a reference and, for a container, an item. It never names a
   script, a quest or a variable.
