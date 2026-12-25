@@ -20,7 +20,7 @@ use bevy::prelude::*;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2a::{CameraScreen, CameraView};
-use fnv_extender::nvse_jip14::EXTRA_CAMERA_MAX;
+use fnv_game::nvse_jip14::EXTRA_CAMERA_MAX;
 use nvf_play::codemod_p2a::{fnv_codemod, Phase2aBridge};
 use nvf_play::PlayerCamera;
 use std::collections::BTreeMap;
@@ -61,13 +61,13 @@ fn triangles(mesh: &Mesh) -> Option<Vec<[usize; 3]>> {
         Some(indices) => indices.iter().collect(),
         None => (0..count).collect(),
     };
-    list.iter().all(|&i| i < count).then(|| list.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect())
+    list.iter().all(|&i| i < count).then(|| list.as_chunks::<3>().0.to_vec())
 }
 
 /// `mesh` with its picture laid flat over its face: upright along `up` (the mesh's space), its
 /// left edge at the left of someone looking at the face, or at the right with `flip`.
 fn screen_mesh(mesh: &Mesh, up: Vec3, flip: bool) -> Option<(Mesh, Face)> {
-    let VertexAttributeValues::Float32x3(at) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
+    let VertexAttributeValues::Float32x3(at) = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION).ok()? else { return None };
     let at: Vec<Vec3> = at.iter().map(|p| Vec3::from(*p)).collect();
     let mut normal = Vec3::ZERO;
     let mut sides = Vec3::ZERO;
@@ -129,13 +129,16 @@ fn looked_at(place: &GlobalTransform, face: &Face, eye: &GlobalTransform, sight:
     sight.is_none_or(|f| f.intersects_sphere(&sphere, false))
 }
 
+type Parts<'w, 's> =
+    Query<'w, 's, (&'static Mesh3d, Option<&'static GltfMaterialName>, &'static ChildOf, &'static Visibility), Without<ExtraCameraTag>>;
+
 #[derive(SystemParam)]
 pub(super) struct Objects<'w, 's> {
     vehicles: Option<Res<'w, CodemodVehiclesRenderState>>,
     meshes: Option<Res<'w, CodemodVfxState>>,
     children: Query<'w, 's, &'static Children>,
     names: Query<'w, 's, &'static Name>,
-    parts: Query<'w, 's, (&'static Mesh3d, Option<&'static GltfMaterialName>, &'static ChildOf, &'static Visibility), Without<ExtraCameraTag>>,
+    parts: Parts<'w, 's>,
     places: Query<'w, 's, &'static GlobalTransform, Without<ExtraCameraTag>>,
     shown: Query<'w, 's, &'static InheritedVisibility>,
 }
@@ -178,7 +181,7 @@ fn take_down(live: Live, commands: &mut Commands) {
     commands.entity(live.part).try_insert(live.was);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync(
     bridge: Option<Res<Phase2aBridge>>,
     scripted: Res<ExtraCameraState>,
