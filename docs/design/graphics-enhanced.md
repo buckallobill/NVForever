@@ -1842,6 +1842,12 @@ the same key, `rt-ignore-known-crash=1`, admits the adapter; the test aid does t
   `Blend meshes into ground was on, on a card with a known crash (issue #8607)` in its crash
   report's message, so it is grouped apart from other losses (player-reports.md §3.2). It
   says that the blend was on, not that it was the cause.
+- **Surface weather under the same rule** [design, a stopgap until the shader that hangs is
+  found]: the adapters the rule refuses get no `NVF_SURFACE_WEATHER` code in their shaders, so a
+  mod's wet ground, snow and dust are not drawn there; the same key admits them.
+  [observed: an RX 9070 XT, 26.12.1, Very High, outdoors, 24 Dec 2026] The device was lost 5 and
+  11 s into both runs of the merge of #8632, with no mod loaded, and in neither run of its parent.
+  [hypothesis] The rule's other cards and versions fail alike; only this one was tried.
 
 **Off** [design: `mesh_terrain_blend.rs::BlendGate`, `close_gate`;
 `terrain_surface.rs::SurfaceBakePlugin`; vendored bevy_pbr `MaterialGate` and bevy_render
@@ -6684,6 +6690,13 @@ Community Shaders code was read or used (the clean-room rule of #1503).
   them fogged like the rest, up to 23 to 26 of 255 levels apart on the skin [observed].
   Without the split (multisampling, `NVF_SSSS=0`, Subsurface scattering off) the
   material's step is the one line it was and none of this compiles.
+- **A known crash with multisampling** (#9948) [design, a stopgap until the shader that hangs is
+  found]: on the cards and drivers of §3.14's known-crash rule, a multisampled view draws skin,
+  eyes and hair without their scattering, as with the row off; without multisampling nothing
+  changes. The same key, `rt-ignore-known-crash=1`, admits the adapter. [observed: an RX 9070 XT,
+  26.12.1, outdoors, 24 Dec 2026] The device was lost 3 s after the view went to third person
+  with both on, and not lost with either off. [hypothesis] The rule's other cards and versions
+  fail alike; only this one was tried.
 - **Skin, revision of 2026-11-26** (experimental, the owner to tune by eye; the numbers
   are starting values from the owner's skin research notes, [hypothesis] unless the table
   says otherwise): the shadow is read on skin and hair to 30° past the terminator (the

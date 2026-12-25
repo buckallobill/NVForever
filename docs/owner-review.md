@@ -1122,6 +1122,9 @@ the bullet and note the ruling in the spec it links to.
   and every later one, until someone tests. (2) Players on FSR: two such runs lasted hours with
   the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
+  (4) Surface weather (#8632), left out of the shaders under the same rule: its loss was seen on
+  an RX 9070 XT alone, so the rule could name that card only. (5) Subsurface scattering in a
+  multisampled view (#9948), the same: seen on that card alone.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 - **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per

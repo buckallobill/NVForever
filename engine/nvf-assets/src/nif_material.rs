@@ -630,8 +630,49 @@ pub fn set_rtgi_surface_weather(enabled: bool) {
     let _ = RTGI_WEATHER.set(enabled);
 }
 
+static SURFACE_WEATHER_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave the surface weather code out of every pipeline specialized from now on: the run's
+/// graphics driver is known to hang with it (nvforever mesh_blend_rule.rs).
+pub fn refuse_surface_weather() {
+    SURFACE_WEATHER_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static MULTISAMPLED_SCATTERING_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leave the skin, eye and hair scattering out of every multisampled pipeline specialized from
+/// now on: the run's graphics driver is known to hang with it (nvforever mesh_blend_rule.rs).
+pub fn refuse_multisampled_scattering() {
+    MULTISAMPLED_SCATTERING_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The def of a shape's subsurface scattering (`on`: the run's [`crate::authored::sss_enabled`];
+/// graphics-enhanced.md §3.26): an eye before skin (an eye may carry a FaceGen offset, which keys
+/// it as skin); hair's strand shading only under Physical lighting (`physical`) too. None in a
+/// view of more than one sample on a refused driver.
+fn scattering_def(on: bool, physical: bool, refused: bool, samples: u32, key: &NifSurfaceKey) -> &'static [&'static str] {
+    if !on || (refused && samples > 1) {
+        &[]
+    } else if key.eye {
+        &["NVF_EYE"]
+    } else if key.skin {
+        &["NVF_SKIN_SSS"]
+    } else if key.hair && physical {
+        &["NVF_HAIR"]
+    } else {
+        &[]
+    }
+}
+
 /// Select wet ground independently after the material has chosen its bounce path.
 pub fn surface_weather_opt_in(descriptor: &mut RenderPipelineDescriptor) {
+    surface_weather_def(descriptor, SURFACE_WEATHER_REFUSED.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+fn surface_weather_def(descriptor: &mut RenderPipelineDescriptor, refused: bool) {
+    if refused {
+        return;
+    }
     if descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {
         return;
     }
@@ -1526,22 +1567,14 @@ impl MaterialExtension for NifSurface {
         // Physical lighting (graphics-enhanced.md §3.25): the shade-light mix, the hot light,
         // the ambient highlight and the environment map's weight take their physical forms.
         let physical_def: &[&str] = if crate::authored::physical_pbr() { &["NVF_PHYSICAL_PBR"] } else { &[] };
-        // Subsurface scattering (part 6 of #3828's split, graphics-enhanced.md §3.26): an eye
-        // before skin (an eye may carry a FaceGen offset, which keys it as skin); hair's strand
-        // shading only under Physical lighting too.
-        let sss_def: &[&str] = if crate::authored::sss_enabled() {
-            if key.bind_group_data.eye {
-                &["NVF_EYE"]
-            } else if key.bind_group_data.skin {
-                &["NVF_SKIN_SSS"]
-            } else if key.bind_group_data.hair && crate::authored::physical_pbr() {
-                &["NVF_HAIR"]
-            } else {
-                &[]
-            }
-        } else {
-            &[]
-        };
+        // Subsurface scattering (part 6 of #3828's split, graphics-enhanced.md §3.26).
+        let sss_def = scattering_def(
+            crate::authored::sss_enabled(),
+            crate::authored::physical_pbr(),
+            MULTISAMPLED_SCATTERING_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+            descriptor.multisample.count,
+            &key.bind_group_data,
+        );
         // Outfits and armour without an authored set, by material class, under Physical lighting.
         let outfit_def: &[&str] = if crate::authored::physical_pbr()
             && key.bind_group_data.outfit
@@ -2336,6 +2369,38 @@ mod tests {
         let before = prepass.clone();
         surface_weather_opt_in(&mut prepass);
         assert_eq!(prepass, before);
+    }
+
+    /// On a driver known to hang with it, no pipeline gets the surface weather code.
+    #[test]
+    fn a_refused_driver_gets_no_surface_weather() {
+        let mut d = main_pipeline(1, None);
+        let before = d.clone();
+        surface_weather_def(&mut d, true);
+        assert_eq!(d, before);
+        surface_weather_def(&mut d, false);
+        assert_ne!(d, before);
+    }
+
+    /// A refused driver leaves the scattering out of multisampled views alone; every other
+    /// driver and view has it.
+    #[test]
+    fn a_refused_driver_scatters_in_single_sampled_views_alone() {
+        let shape = |f: fn(&mut NifSurfaceKey)| {
+            let mut k = NifSurfaceKey::with_hdr(&NifSurface::default(), false);
+            f(&mut k);
+            k
+        };
+        for (key, def) in [(shape(|k| k.skin = true), "NVF_SKIN_SSS"), (shape(|k| (k.eye, k.skin) = (true, true)), "NVF_EYE"), (shape(|k| k.hair = true), "NVF_HAIR")] {
+            for samples in [2, 4, 8] {
+                assert_eq!(scattering_def(true, true, true, samples, &key), [""; 0], "{def}, refused, {samples} samples");
+                assert_eq!(scattering_def(true, true, false, samples, &key), [def], "{samples} samples");
+            }
+            assert_eq!(scattering_def(true, true, true, 1, &key), [def], "refused, one sample");
+            assert_eq!(scattering_def(false, true, false, 1, &key), [""; 0], "{def}, the row off");
+        }
+        assert_eq!(scattering_def(true, false, false, 1, &shape(|k| k.hair = true)), [""; 0], "hair without Physical lighting");
+        assert_eq!(scattering_def(true, true, false, 1, &shape(|_| {})), [""; 0], "none of the three");
     }
 
     #[test]
