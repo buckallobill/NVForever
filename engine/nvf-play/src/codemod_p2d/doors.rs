@@ -166,6 +166,39 @@ impl State {
     pub(super) fn follows_vehicle(&self, to: &Travel) -> bool {
         self.followed.as_ref() == Some(to)
     }
+    /// A trip under way whose travel has gone out, taking `token` to `to`.
+    #[cfg(test)]
+    pub(super) fn depart_for_test(&mut self, token: HandleToken, to: Travel) {
+        let mount = Mount {
+            mesh: None,
+            owner: super::tests::owner("test"),
+            token,
+            pos: [0.; 3],
+            rot: [0., 0., 0., 1.],
+            scale: 1.,
+            half: Vec3::ONE,
+            clearance: 1.,
+            phys: None,
+            rig_ref: None,
+            riders: Default::default(),
+            reach: 4.,
+            persist_id: None,
+        };
+        let event = DoorEvent {
+            token,
+            kind: mount.kind(),
+            persist_id: None,
+            door: 0x0011_6420,
+            from_cell: 0,
+            to_cell: 0x0012_DA5C,
+            to_worldspace: 0x0012_D94D,
+            phase: "start",
+            pos: mount.pos,
+            rot: mount.rot,
+            seat_pos: mount.pos,
+        };
+        self.pending = Some(Trip { departed: true, mount, event, travel: to, origin: 0x000D_A726 });
+    }
     /// The trip's own travel is going out.
     pub(super) fn depart(&mut self, to: &Travel) {
         if let Some(p) = self.pending.as_mut().filter(|p| p.travel == *to) {
@@ -906,6 +939,51 @@ fn search(
                 .and_then(clear)
         })
 }
+/// Why [`placement`] passed a spot over, and what stood there.
+#[derive(Clone, Copy, Debug)]
+enum Miss {
+    Unloaded,
+    NoGround,
+    Steep,
+    Uneven,
+    Blocked(Option<fnv_phys::Owner>),
+    Hidden(fnv_phys::Owner),
+    Rider(Option<fnv_phys::Owner>),
+}
+/// The spots a landing search passed over: how many for each reason, and the one nearest
+/// the arrival.
+#[derive(Default)]
+struct Misses {
+    count: [u32; 7],
+    nearest: Option<(Vec3, Miss)>,
+}
+impl Misses {
+    fn add(&mut self, from: Vec3, at: Vec3, why: Miss) {
+        let reason = match why {
+            Miss::Unloaded => 0,
+            Miss::NoGround => 1,
+            Miss::Steep => 2,
+            Miss::Uneven => 3,
+            Miss::Blocked(_) => 4,
+            Miss::Hidden(_) => 5,
+            Miss::Rider(_) => 6,
+        };
+        self.count[reason] += 1;
+        if self.nearest.is_none_or(|(p, _)| at.distance_squared(from) < p.distance_squared(from)) {
+            self.nearest = Some((at, why));
+        }
+    }
+}
+impl std::fmt::Display for Misses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [unloaded, no_ground, steep, uneven, blocked, hidden, rider] = self.count;
+        write!(f, "collision not loaded {unloaded}, no ground {no_ground}, steep {steep}, uneven {uneven}, box touches {blocked}, out of sight {hidden}, no room for a rider {rider}")?;
+        if let Some((p, why)) = self.nearest {
+            write!(f, "; nearest passed over ({:.0}, {:.0}, {:.0}): {why:?}", p.x, p.y, p.z)?;
+        }
+        Ok(())
+    }
+}
 fn placement(
     phys: &mut PhysState,
     trip: &Trip,
@@ -926,80 +1004,86 @@ fn placement(
     };
     let bounds_rotation = q;
     let rotation = Mat3::from_quat(bounds_rotation).transpose().to_cols_array();
+    let mut check = |p: Vec3| -> Result<Vec3, Miss> {
+        if !phys.ready_at(p.to_array()) {
+            return Err(Miss::Unloaded);
+        }
+        let queries = phys.world.queries_no_hitvol();
+        let mut floor = f32::NEG_INFINITY;
+        let mut low = f32::INFINITY;
+        for (x, y) in [(0., 0.), (-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
+            let ray = p + bounds_rotation * Vec3::new(x * half.x, y * half.y, 1.5 * M);
+            let Some(h) = queries.ray(ray.to_array(), [0., 0., -1.], 4. * M, &f) else {
+                return Err(Miss::NoGround);
+            };
+            if h.normal[2] < 0.72 {
+                return Err(Miss::Steep);
+            }
+            floor = floor.max(h.point[2]);
+            low = low.min(h.point[2]);
+        }
+        if floor - low > 0.65 * M {
+            return Err(Miss::Uneven);
+        }
+        let center = Vec3::new(p.x, p.y, floor + m.clearance.max(half.z) + 2.);
+        let at = fnv_collide::Iso {
+            translation: center.to_array(),
+            rotation,
+        };
+        match queries.overlap(&shape, &at, &f) {
+            Ok(hits) if hits.is_empty() => {}
+            hits => return Err(Miss::Blocked(hits.ok().and_then(|h| h.first().copied()))),
+        }
+        // Not behind a wall: the spot is in sight of the arrival, over low clutter.
+        let from = marker + Vec3::Z * 1.5 * M;
+        let sight = Vec3::new(p.x, p.y, floor + 1.5 * M) - from;
+        if sight.length() > 1. {
+            if let Some(h) = queries.ray(from.to_array(), sight.to_array(), sight.length(), &f) {
+                if !matches!(h.owner, fnv_phys::Owner::Character { .. } | fnv_phys::Owner::Actor { .. }) {
+                    return Err(Miss::Hidden(h.owner));
+                }
+            }
+        }
+        let root = if m.phys.is_some() {
+            center
+        } else {
+            center - Vec3::Z * half.z
+        };
+        for a in m.riders.values() {
+            let feet = Vec3::from_array(a.world(root.to_array(), q.to_array()));
+            let at = fnv_collide::Iso {
+                translation: (feet + Vec3::Z * 48.).to_array(),
+                rotation,
+            };
+            let body = fnv_collide::Shape::Box {
+                half_extents: [16., 16., 46.],
+            };
+            match queries.overlap(&body, &at, &f) {
+                Ok(hits) if hits.is_empty() => {}
+                hits => return Err(Miss::Rider(hits.ok().and_then(|h| h.first().copied()))),
+            }
+        }
+        Ok(root)
+    };
+    let mut misses = Misses::default();
     let root = search(
         marker,
         m.forward(q.to_array()),
         reach_m(half),
-        |p| {
-            if !phys.ready_at(p.to_array()) {
-                return None;
-            }
-            let queries = phys.world.queries_no_hitvol();
-            let mut floor = f32::NEG_INFINITY;
-            let mut low = f32::INFINITY;
-            for (x, y) in [(0., 0.), (-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
-                let ray = p + bounds_rotation * Vec3::new(x * half.x, y * half.y, 1.5 * M);
-                let h = queries.ray(ray.to_array(), [0., 0., -1.], 4. * M, &f)?;
-                if h.normal[2] < 0.72 {
-                    return None;
-                }
-                floor = floor.max(h.point[2]);
-                low = low.min(h.point[2]);
-            }
-            if floor - low > 0.65 * M {
-                return None;
-            }
-            let center = Vec3::new(p.x, p.y, floor + m.clearance.max(half.z) + 2.);
-            let at = fnv_collide::Iso {
-                translation: center.to_array(),
-                rotation,
-            };
-            if !queries.overlap(&shape, &at, &f).ok()?.is_empty() {
-                return None;
-            }
-            // Not behind a wall: the spot is in sight of the arrival, over low clutter.
-            let from = marker + Vec3::Z * 1.5 * M;
-            let sight = Vec3::new(p.x, p.y, floor + 1.5 * M) - from;
-            if sight.length() > 1.
-                && queries
-                    .ray(from.to_array(), sight.to_array(), sight.length(), &f)
-                    .is_some_and(|h| !matches!(h.owner, fnv_phys::Owner::Character { .. } | fnv_phys::Owner::Actor { .. }))
-            {
-                return None;
-            }
-            let root = if m.phys.is_some() {
-                center
-            } else {
-                center - Vec3::Z * half.z
-            };
-            for a in m.riders.values() {
-                let feet = Vec3::from_array(a.world(root.to_array(), q.to_array()));
-                let at = fnv_collide::Iso {
-                    translation: (feet + Vec3::Z * 48.).to_array(),
-                    rotation,
-                };
-                if !queries
-                    .overlap(
-                        &fnv_collide::Shape::Box {
-                            half_extents: [16., 16., 46.],
-                        },
-                        &at,
-                        &f,
-                    )
-                    .ok()?
-                    .is_empty()
-                {
-                    return None;
-                }
-            }
-            Some(root)
-        },
+        |p| check(p).map_err(|why| misses.add(marker, p, why)).ok(),
         || {
             project
                 .filter(|p| p.0 == trip.event.door)
                 .map(|p| Vec3::from_array(p.1))
         },
-    )?;
+    );
+    let Some(root) = root else {
+        warn!(
+            "door {:08X}: no landing spot for the mount around ({:.0}, {:.0}, {:.0}), half extents ({:.0}, {:.0}, {:.0}): {misses}",
+            trip.event.door, marker.x, marker.y, marker.z, half.x, half.y, half.z
+        );
+        return None;
+    };
     Some((root.to_array(), q.to_array()))
 }
 fn move_record(object: Option<&mut SavedObject>, world: u32) {
@@ -1603,6 +1687,22 @@ pub(crate) mod tests {
         assert_eq!(state.arrival_hold(token), Some(to(9000.).feet));
         state.pending.as_mut().unwrap().event.phase = "placed";
         assert_eq!(state.arrival_hold(token), None, "the seat holds them again once it is down");
+    }
+
+    #[test]
+    fn a_failed_landing_search_says_what_stood_in_the_way() {
+        // The Freeside North gate's arrival, and a spot a metre further from it.
+        let marker = Vec3::new(8288., 6896., 1008.);
+        let further = marker + Vec3::new(-45., -53., 0.);
+        let mut misses = Misses::default();
+        misses.add(marker, further, Miss::Steep);
+        misses.add(marker, marker, Miss::Unloaded);
+        misses.add(marker, further, Miss::Unloaded);
+        assert_eq!(
+            misses.to_string(),
+            "collision not loaded 2, no ground 0, steep 1, uneven 0, box touches 0, out of sight 0, \
+             no room for a rider 0; nearest passed over (8288, 6896, 1008): Unloaded"
+        );
     }
 
     fn panel(id: u32, x: f32, y: f32) -> DoorBounds {
