@@ -757,7 +757,8 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   stayed. In 192 shoved falls at 60 steps a second elbows and knees came to lie 32° from
   their middle with a pull of 0.2, 52° without, and no more joints stayed past their stops
   than in the original's falls.
-- **Scatter.** A body thrown at 150 units a second or more: each arm and leg gets a swing of
+- **Scatter.** A body thrown at 300 units a second or more, so not one
+  that is only shoved over (PushActorAway with a force of 5 gives 212): each arm and leg gets a swing of
   its own, from the actor and the number of the throw, so it repeats; somebody upright also
   turns over with the feet behind. Not somebody thrown as a whole (from a ride, the player
   off their feet) while braced: that throw swings the limbs already (§4). The mean velocity of the swings is taken out and all

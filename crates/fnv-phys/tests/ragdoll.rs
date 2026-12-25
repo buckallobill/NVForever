@@ -2421,6 +2421,20 @@ fn a_scattered_throw_is_no_bigger_and_never_twice_alike() {
     }
 }
 
+/// Somebody only shoved over is not scattered: every body starts with the shove's speed and no turn of its own.
+#[test]
+fn a_shove_scatters_nobody() {
+    let rag = person();
+    let spins = |velocity: [f32; 3]| {
+        let mut w = ground();
+        w.set_limp_feel(0x10, Some(feel(0.25, 0.2, 1.0)));
+        w.add_ragdoll(&RagdollStart { velocity, ..start(0x10, &rag, &leaning(&rag, 0, 4.0)) });
+        w.ragdoll_spins(0x10).unwrap().into_iter().flatten().map(|s| dot3(s, s).sqrt()).fold(0.0f32, f32::max)
+    };
+    assert_eq!(spins([150.0, 0.0, 150.0]), 0.0);
+    assert!(spins([600.0, 0.0, 220.0]) > 1.0);
+}
+
 /// A blast scatters a body that lies or stands there, and a cut limb and a corpse put to rest and roused keep the feel.
 #[test]
 fn a_feel_stays_through_cuts_rest_and_a_blast() {
