@@ -260,6 +260,15 @@ impl Game<'_> {
             }
             return Some(Ok(XVal::Num(f64::from(u8::from(self.jip2.told.aiming)))));
         }
+        // Whether the actor lies knocked down or knocked out, from its fall until it is up
+        // again, or is dead: `GetIsRagdolled` as scripts have it.
+        if name == "getisragdolled" {
+            let Some(actor) = subject else {
+                return Some(Err("GetIsRagdolled needs an actor".to_string()));
+            };
+            let down = self.knockout(actor).is_some() || self.is_dead(actor);
+            return Some(Ok(XVal::Num(f64::from(u8::from(down)))));
+        }
         // Whether the player's interaction with the reference is turned off, by a script or
         // a mod. The setter needs the calling mod's instance and is answered in the host.
         if name == "getinteractiondisabled" {

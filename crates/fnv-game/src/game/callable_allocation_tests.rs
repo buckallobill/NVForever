@@ -419,6 +419,27 @@ fn code_mod_is_aiming_answers_for_the_player() {
     assert!(matches!(g.invoke_gameplay_extender("IsAiming", &ctx, &[]), Some(Err(_))));
 }
 
+/// A code mod's GetIsRagdolled sees somebody PushActorAway threw, whom GetKnockedState calls
+/// standing, until they are up again; without an actor it is an error.
+#[test]
+fn code_mod_get_is_ragdolled_sees_a_pushed_player_until_they_are_up() {
+    use crate::unconscious::{Cause, KnockOut};
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let mut ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("GetIsRagdolled", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    for rising in [None, Some(3.0)] {
+        let down = KnockOut { cause: Cause::Pushed, at: 0.0, facing_up: None, left_up: None, held: false, rising, pushed: true, shove: None };
+        g.extra.entry(FormId::PLAYER_REF).or_default().knocked_out = Some(down);
+        assert_eq!(g.invoke_gameplay_extender("GetIsRagdolled", &ctx, &[]), Some(Ok(XVal::Num(1.0))), "rising: {rising:?}");
+    }
+    g.extra.entry(FormId::PLAYER_REF).or_default().knocked_out = None;
+    assert_eq!(g.invoke_gameplay_extender("GetIsRagdolled", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+    ctx.on = None;
+    assert!(matches!(g.invoke_gameplay_extender("GetIsRagdolled", &ctx, &[]), Some(Err(_))));
+}
+
 /// A code mod's HolsterWeapon asks the engine to put the player's weapon away, on the host
 /// and on a co-op guest (whose DisablePlayerControls does nothing).
 #[test]
