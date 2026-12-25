@@ -424,7 +424,7 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    attackers treat a downed player is not in our notes].
 3. **Controls**: all held (movement, looking, fighting, the Pip-Boy, POV) from the fall
    until the get-up idle is over; log `player controls: all held, the player is knocked
-   down` [design].
+   down` [design]. The mouse wheel does not move the camera either [design].
 4. **The body**: the third-person rig drops as its ragdoll, thrown with the knockdown's
    velocity, as the dead player's does (`death_cam.rs`); a push while it lies shoves it
    again; the side it comes to rest on is told to the game (IsFacingUp, §4's rule).
@@ -433,18 +433,32 @@ rules), `engine/nvforever/src/player_knockdown.rs` (on screen), `engine/nvf-play
    first person (the view leaves first person: the body is drawn whole and seen from
    there), where the third-person camera was in third person. For the getting up the view
    is the ordinary third-person camera behind the player, in first person too; a
-   first-person view comes back once the get-up clip is over.
+   first-person view comes back once the get-up clip is over. The held POV control puts the
+   player's own view in first person meanwhile, so the outside view is a state of its own
+   (`PlayerControl::knockdown_cam`), and the view from before the fall, first or third
+   person, is given back after the held controls have been applied; IsPC1stPerson reads 0
+   while the player is seen from outside [design]. The get-up camera counts the head as at
+   least 55 units above the feet (`KNOCKDOWN_HEAD`) [design]: started from the lying head, it
+   took the ground at the shoulder for a wall and stayed at the head.
 6. **Getting up**: after `PLAYER_KNOCKDOWN_DOWN` = 2.4 s [observed; NPCs'
-   `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the ragdoll
-   leaves the world, the character stands on the ground under the ragdoll's pelvis, and the
+   `KNOCKDOWN_DOWN` is the same 2.4 s, observed §5.5] (`KnockOut::rising`) the
    IDLE `GetUpFaceUp` or `GetUpFaceDown` (§1) is asked for on the player as PlayIdle would
-   (`Game::ask_idle`), so `idles.rs` plays its clip on the third-person body. Two frames
-   into it the character is turned and moved so that the clip's pelvis and pelvis → head
-   line lie where the ragdoll's did (the NPCs' rule, §4); when the idle has played (or
+   (`Game::ask_idle`), so `idles.rs` plays its clip on the third-person body, without its
+   fade in: that would show the body upright first [design]. Once it shows, the ragdoll
+   leaves the world and the character stands on the ground under its pelvis, facing the way
+   the head lies when face down and the way the feet lie when face up [design]. In this
+   engine the two clips lie that way: with the character turned head first for both sides, its
+   log on 2026-12-24 gave a turn onto the ragdoll of about 0° face down and about 180° face up
+   (the latter on main `ddbd3c1662`, issue #9964). The original turns the player too as the
+   get-up begins (the second run below); which way, against how the body lies, was not
+   measured. In that same frame, the camera still held, the
+   character and the drawn body are turned and moved so that the clip's pelvis and pelvis →
+   head line lie where the ragdoll's did (the NPCs' rule, §4); when the idle has played (or
    after 4 s of real time) the rules are told (`finish_getting_up`), and the controls and
    the view are the player's again. Without a ragdoll the player stays where they are
    until the knockdown's time is over.
-7. **Death while down**: the death camera takes over (its own ragdoll drop).
+7. **Death while down**: the death camera takes over (its own ragdoll drop), from outside if
+   the knockdown was seen from outside [design].
 
 Log lines: `player knockdown: the player falls (<cause>, <first|third> person[, the view
 leaves first person]): ragdoll thrown at (x, y, z) units/s`, `player knockdown: the player
