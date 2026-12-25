@@ -185,10 +185,11 @@ pub fn remove_all_items(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     no_hand_out(g, to_player, |g| story_items(g, ctx, |g| remove_all_items_now(g, ctx, a)))
 }
 
-/// Co-op: a guest's own script running Dead Money's strip or its way out. The guest's gear
-/// goes to the same hold the host's word uses (`Game::coop_check_in`), so whichever comes
-/// second takes nothing and gives nothing, and the host's container is never touched. True
-/// when this was such a call and is done.
+/// Co-op: a guest's own script running a whole-gear strip (Dead Money's, Hidden Valley's) or
+/// Dead Money's way out. The guest's gear goes to the same hold the host's word uses
+/// (`Game::coop_check_in`), so whichever comes second takes nothing and gives nothing, and the
+/// host's container is never touched. A link without weapon checks takes nothing. True when
+/// this was such a call and is done.
 ///
 /// Not counted as the host's story (`story_items`): the hold gives the gear back, and the
 /// guest's save would give it back a second time for a story that took it [design].
@@ -197,15 +198,14 @@ fn guest_story_strip(g: &mut Game, ctx: &Ctx, a: &Args) -> bool {
         return false;
     }
     let (Ok(from), Some(to)) = (ctx.subject(), a.opt_form(0)) else { return false };
-    let Some(container) = g.coop_dead_money_strip() else { return false };
-    if from == FormId::PLAYER_REF && to == container {
-        if !g.coop_skip_weapon_checks && !g.coop_checked.contains_key(&container) {
-            g.coop_check_in(container, -1, None);
+    if from == FormId::PLAYER_REF && to != from && g.is_strip_container(to) {
+        if !g.coop_skip_weapon_checks && !g.coop_checked.contains_key(&to) {
+            g.coop_check_in(to, -1, None);
         }
         return true;
     }
-    if from == container && to == FormId::PLAYER_REF {
-        g.coop_check_out_at_way_out(container);
+    if to == FormId::PLAYER_REF && to != from && g.is_strip_container(from) {
+        g.coop_check_out_at_way_out(from);
         return true;
     }
     false
@@ -228,8 +228,8 @@ fn no_hand_out(g: &mut Game, to_player: bool, f: impl FnOnce(&mut Game) -> Resul
 
 /// The Tops trigger (SCPT 0x001287E2) returns the player's locker 0x00127D84
 /// with RemoveAllItems. Its typed companion returns can also target the player.
-/// On a guest, consume only a local check and leave every checkpoint locker alone,
-/// even on a repeat activation after the check is gone.
+/// On a guest, consume only its personal check or strip and leave checkpoint lockers
+/// alone, even if the host has already returned that player's gear.
 fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
     if !g.coop_guest {
         return false;
@@ -238,20 +238,7 @@ fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
         g.coop_check_out(from);
         return true;
     }
-    if skip_guest_strip(g, from) {
-        return true;
-    }
-    ctx.self_ref.and_then(|r| g.ref_script(r)).is_some_and(|s| g.coop_services().checkpoints.contains(&s))
-}
-
-/// A local line on a mixed link must neither strand a guest's gear in a host
-/// locker nor take the host's copy on the way out. Existing holds return above.
-fn skip_guest_strip(g: &mut Game, container: FormId) -> bool {
-    if !g.coop_guest || !g.coop_skip_weapon_checks {
-        return false;
-    }
-    let data = g.data;
-    g.strip_containers.get_or_insert_with(|| crate::coop::strip_containers_of(data)).contains(&container)
+    g.is_strip_container(from) || ctx.self_ref.and_then(|r| g.ref_script(r)).is_some_and(|s| g.coop_services().checkpoints.contains(&s))
 }
 
 fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -261,9 +248,6 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
     let mut added = Vec::new();
     let stacks = match a.opt_form(0) {
         Some(to) => {
-            if from == FormId::PLAYER_REF && skip_guest_strip(g, to) {
-                return none();
-            }
             if to == FormId::PLAYER_REF && guest_checkpoint_return(g, ctx, from) {
                 return none();
             }
@@ -273,10 +257,11 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
             if to == FormId::PLAYER_REF && !g.coop_guest && (g.coop_checkpoint_holds.remove(&from) || (g.coop_effects.is_some() && g.coop_dead_money_strip() == Some(from))) {
                 g.coop_checkpoints.push((from, -1, None, true));
             }
-            // The host announces Dead Money's strip, whose own script gives the gear back.
-            // Hidden Valley's footlocker is emptied by hand, so a guest's gear would have no
-            // way back from it: that strip is not announced.
-            if from == FormId::PLAYER_REF && to != from && !g.coop_guest && g.coop_effects.is_some() && g.coop_dead_money_strip() == Some(to) {
+            // The host announces its player's strip into a container the scripts strip the player
+            // into (`Game::is_strip_container`: Hidden Valley's and Dead Money's among them). Only
+            // those give a guest's gear back when they are opened, so a call with a target the
+            // scan cannot name (a mod's stash in a variable) takes no guest's gear.
+            if from == FormId::PLAYER_REF && to != from && !g.coop_guest && g.coop_effects.is_some() && g.is_strip_container(to) {
                 g.coop_checkpoints.push((to, -1, None, false));
                 g.coop_checkpoint_holds.insert(to);
             }
@@ -906,6 +891,21 @@ mod add_item_to_leveled_list_tests {
 
     fn game(f: &Fixture) -> Game<'_> {
         Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() })
+    }
+
+    #[test]
+    fn a_failed_host_strip_does_not_queue_a_guest_checkpoint() {
+        use fnv_script::vm::ArgValue;
+
+        let f = fixture();
+        let mut g = game(&f);
+        g.coop_effects = Some(Vec::new());
+        let target = FormId(0x0BAD);
+        let ctx = Ctx { unit: "test".into(), opcode: 0x10AD, on: Some(FormId::PLAYER_REF), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        let args = [ArgValue::Value(Value::Ref(target.0))];
+        assert!(remove_all_items(&mut g, &ctx, &Args(&args)).is_err());
+        assert!(g.coop_checkpoints.is_empty());
+        assert!(!g.coop_checkpoint_holds.contains(&target));
     }
 
     #[test]
