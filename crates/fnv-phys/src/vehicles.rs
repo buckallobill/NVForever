@@ -440,6 +440,9 @@ const GEAR_FORCE_MULT: [f32; 5] = [1.00, 0.74, 0.56, 0.44, 0.35];
 const REVERSE_RATIO: f32 = 3.10;
 const IDLE_RPM: f32 = 850.0;
 const REDLINE_RPM: f32 = 6200.0;
+// Off the throttle the box shifts up from here, so a car rolling downhill does not sit in first.
+// High enough that the next gear lands above the downshift point: no hunting.
+const COAST_UPSHIFT_RPM: f32 = 3600.0;
 
 fn track_target(throttle: f32, steer: f32, x: f32, top: f32) -> f32 {
     let turn = steer * top.min(3.0);
@@ -1790,8 +1793,9 @@ impl PhysWorld {
                     let wheel_omega_est = (fwd_speed_mps.max(0.0) / wheel_r_avg).max(0.0);
                     let implied_rpm =
                         wheel_omega_est * GEAR_RATIOS[g_idx] * final_drive * (60.0 / std::f32::consts::TAU);
+                    let up_rpm = if controls.throttle > 0.1 { 5600.0 } else { COAST_UPSHIFT_RPM };
                     if shift_timer <= 0.0 {
-                        if g_idx + 1 < GEAR_RATIOS.len() && implied_rpm > 5600.0 && controls.throttle > 0.1 {
+                        if g_idx + 1 < GEAR_RATIOS.len() && implied_rpm > up_rpm {
                             gear += 1;
                             shift_timer = 0.15;
                         } else if g_idx > 0
