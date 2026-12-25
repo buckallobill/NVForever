@@ -2485,6 +2485,33 @@ fn a_shove_scatters_nobody() {
     assert!(spins([600.0, 0.0, 220.0]) > 1.0);
 }
 
+/// A thrown body flies until it has landed, also over the top of its throw; one that is only shoved, or that nobody
+/// asked for, never does.
+#[test]
+fn a_thrown_body_flies_until_it_lands() {
+    let rag = person();
+    let flown = |f: Option<LimpFeel>, velocity: [f32; 3]| {
+        let mut w = ground();
+        w.set_limp_feel(0x10, f);
+        w.add_ragdoll(&RagdollStart { velocity, ..start(0x10, &rag, &leaning(&rag, 0, 4.0)) });
+        let flies: Vec<bool> = (0..300)
+            .map(|_| {
+                w.step();
+                w.limp_flies(0x10)
+            })
+            .collect();
+        let steps = flies.iter().filter(|f| **f).count();
+        assert!(flies[..steps].iter().all(|f| *f), "in one go");
+        steps
+    };
+    let soft = || Some(feel(0.25, 0.2, 1.0));
+    // Up at 430 units a second it is in the air for a second and a quarter.
+    let steps = flown(soft(), [200.0, 0.0, 430.0]);
+    assert!((70..180).contains(&steps), "{steps}");
+    assert_eq!(flown(soft(), [150.0, 0.0, 150.0]), 0, "shoved");
+    assert_eq!(flown(None, [200.0, 0.0, 430.0]), 0, "off");
+}
+
 /// A throw that comes a moment after the fall began (a co-op guest hears of it late) is the same throw: the whole body
 /// gets that speed on top of what it has, and the limbs scatter.
 #[test]

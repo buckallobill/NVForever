@@ -769,6 +769,9 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   turns over with the feet behind. Not somebody thrown as a whole (from a ride, the player
   off their feet) while braced: that throw swings the limbs already (§4). The mean velocity of the swings is taken out and all
   speeds are scaled down to the energy the throw had.
+- **The crowded time limit counts from the landing** (`PhysWorld::limp_flies`,
+  `fresh_limit`): of eight people a grenade threw, five were held at 3 s still moving, one with
+  a leg in the air, as the flight had taken half of it. Never past 8 s in all (§4).
 - **Blasts throw whom they kill**, with the Settings row on only. An explosion pushes
   only bodies that are loose already, so somebody a blast killed dropped where they stood. Their
   body now starts with 300 units a second away from the blast at its edge to 600 at its middle,
