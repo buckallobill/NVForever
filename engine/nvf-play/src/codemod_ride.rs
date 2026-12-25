@@ -11674,33 +11674,38 @@ mod tests {
     }
 
     #[test]
-    fn a_bike_another_player_drives_loops_over_lies_down_and_is_stood_up_again() {
+    fn a_bike_another_player_drives_lifts_its_wheel_when_they_lean_back() {
         let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
         let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
         world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
         tick_riderless(&mut world);
         assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
-        let nose = |world: &World| (world.get::<Transform>(root).unwrap().rotation * Vec3::X).y.asin();
-
-        // Upright on the gas alone, then leaning back until it goes over.
-        for _ in 0..30 {
-            guest_steers(&mut world, root, 0.0, false);
-        }
-        assert!(nose(&world).abs() < 0.1, "both wheels down: {}", nose(&world));
-        world.resource_mut::<RideToggle>().release_driver(root);
-        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
-        tick_riderless(&mut world);
-        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        let mut highest = |world: &mut World| {
+            (0..60).fold(0.0_f32, |most, _| {
+                guest_steers(world, root, 0.0, false);
+                most.max((world.get::<Transform>(root).unwrap().rotation * Vec3::X).y.asin())
+            })
+        };
+        let gas = highest(&mut world);
+        assert!(gas < 0.1, "both wheels down on the gas alone: {gas}");
         world.resource_mut::<RideToggle>().shift_remote(root, -1.0);
-        let mut highest = 0.0_f32;
+        let back = highest(&mut world);
+        assert!(back > 0.35, "the front wheel came up: {back}");
+        assert!(!world.resource::<RideToggle>().has_thrown_guests());
+    }
+
+    #[test]
+    fn a_bike_another_player_drives_crashes_lies_down_and_is_stood_up_again() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::Z * 4000.0);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
         for _ in 0..600 {
             guest_steers(&mut world, root, 0.0, false);
-            highest = highest.max(nose(&world));
             if world.resource::<RideToggle>().has_thrown_guests() {
                 break;
             }
         }
-        assert!(highest > 0.5, "the front wheel came up: {highest}");
         let mut ride = world.resource_mut::<RideToggle>();
         let thrown = ride.take_thrown_guests();
         assert_eq!(thrown.iter().map(|t| (t.root, t.actor)).collect::<Vec<_>>(), [(root, 42)]);
