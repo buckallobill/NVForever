@@ -130,6 +130,9 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// The guest and host agreed to casino weapon checks.
 pub const WEAPON_CHECK_FEATURE: u32 = features::WEAPON_CHECK;
+/// Negotiated: a guest tells the host which terminal item it chose
+/// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
+pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
