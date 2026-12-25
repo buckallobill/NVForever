@@ -4906,17 +4906,18 @@ pub const KNOCK_MELEE_DAMAGE: f32 = 15.0;
 // (deathclaw, giant radscorpion...): no body size reaches the combat code.
 pub const KNOCK_LARGE_CREATURE_DAMAGE: f32 = 25.0;
 // [design] The rider's throw: horizontal and upward speed (u/s) from a base plus a share
-// of the force, capped. Explosions launch higher and further than blows.
+// of the force, capped. Explosions launch higher than blows, but a frag grenade lifts the
+// rider about a metre, not onto a roof.
 const KNOCK_MELEE_BASE: f32 = 260.0;
 const KNOCK_MELEE_PER_FORCE: f32 = 6.0;
 const KNOCK_MELEE_MAX: f32 = 700.0;
 const KNOCK_MELEE_UP: f32 = 140.0;
 const KNOCK_MELEE_UP_PER_FORCE: f32 = 1.5;
-const KNOCK_BLAST_BASE: f32 = 420.0;
-const KNOCK_BLAST_PER_FORCE: f32 = 1.0;
+const KNOCK_BLAST_BASE: f32 = 300.0;
+const KNOCK_BLAST_PER_FORCE: f32 = 0.25;
 const KNOCK_BLAST_MAX: f32 = 1400.0;
-const KNOCK_BLAST_UP: f32 = 380.0;
-const KNOCK_BLAST_UP_PER_FORCE: f32 = 0.8;
+const KNOCK_BLAST_UP: f32 = 200.0;
+const KNOCK_BLAST_UP_PER_FORCE: f32 = 0.2;
 const KNOCK_UP_MAX: f32 = 1000.0;
 // [design] Tumble away from the hit, rad/s; and the share of the rider's push the bike gets.
 const KNOCK_SPIN: f32 = 5.0;
@@ -8815,15 +8816,18 @@ mod tests {
     }
 
     #[test]
-    fn knock_explosion_behind_launches_forward_and_up_more_than_melee() {
+    fn knock_explosion_behind_launches_forward_and_higher_than_melee() {
         let blast = console_knock(true, -100.0, 0.0, 30.0);
         let melee = console_knock(false, -100.0, 0.0, 30.0);
         assert!(blast.knocks_off() && melee.knocks_off());
         let (vb, vm) = (knock_vel(&blast), knock_vel(&melee));
         assert!(vb.x > 0.0 && vm.x > 0.0, "forward: {vb:?} {vm:?}");
-        assert!(vb.x > vm.x, "further: {vb:?} vs {vm:?}");
         assert!(vb.z > vm.z, "higher: {vb:?} vs {vm:?}");
         assert!(vb.y.abs() < 1.0);
+        // A frag grenade's force: the rider rises about a metre.
+        let frag = knock_vel(&console_knock(true, -100.0, 0.0, 375.0));
+        assert!(frag.x > 300.0 && frag.x < 450.0, "{frag:?}");
+        assert!(frag.z > 200.0 && frag.z < 300.0, "{frag:?}");
     }
 
     #[test]
