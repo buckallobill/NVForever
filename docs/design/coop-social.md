@@ -221,6 +221,14 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
   `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
   player carry their effects.
+- [design] A blast's knockdown and its limb damage (the torso and the legs) are decided by
+  the game that applies the hit, as for a blast of its own: by its own EXPL record's flags,
+  the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
+  guest's blast has them only with a weapon that can set that explosion off. A blast's hit
+  fills the message's place with the blast's centre and its way with the push on that target,
+  for the way the body is thrown. The message's layout is the same, and a game from before
+  this drops both for a blast; without them the body is thrown level away from the shooter.
+- As before, the scripts' hit blocks read no place for a blast.
 - The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
   form must be an explosion and the poison form an item a player can carry; a point must lie within
   `BLAST_REACH` (30000 units) of the guest's feet, and is only used within `HIT_POINT_REACH`
