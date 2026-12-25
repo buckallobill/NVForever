@@ -407,6 +407,7 @@ mod shared_table_tests {
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
         ("localized-dt-dr", "Gameplay"),
+        ("experimental-ragdolls", "Gameplay"),
         ("grass-fire", "Gameplay"),
         ("quick-loot", "Gameplay"),
         ("quick-loot-scale", "Gameplay"),
@@ -964,7 +965,7 @@ mod shared_table_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..20], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "experimental-ragdolls", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
@@ -1033,6 +1034,7 @@ mod shared_table_tests {
         assert_eq!(at("poker-tables"), "NVF Features > Gameplay");
         assert_eq!(at("caravan-tips"), "Display > Interface");
         assert_eq!(at("localized-dt-dr"), "Gameplay > Rules", "#3843");
+        assert_eq!(at("experimental-ragdolls"), "Gameplay > Rules");
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Rules", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Display > Interface", "#3799");
@@ -1086,7 +1088,7 @@ mod shared_table_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "experimental-ragdolls", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);
@@ -1414,7 +1416,7 @@ mod android_profile_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..20], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "experimental-ragdolls", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
@@ -1456,7 +1458,7 @@ mod android_profile_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "", "[Rules]", "reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "experimental-ragdolls", "sneak-bounding-box", "bed-lie-down", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);

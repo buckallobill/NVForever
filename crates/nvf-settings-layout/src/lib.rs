@@ -196,7 +196,7 @@ pub const SECTIONS: &[Section] = &[
     // How the world's rules work beside the original's: #2688's sound cover (a bigger gameplay
     // change: NVF Features is the owner's call, recommended to them, not moved there). Lie
     // down in beds: #7423.
-    section("Gameplay", Some("Rules"), &["reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "sneak-bounding-box", "bed-lie-down"]),
+    section("Gameplay", Some("Rules"), &["reload-slows", "sound-cover", "npc-weapon-mods", "localized-dt-dr", "experimental-ragdolls", "sneak-bounding-box", "bed-lie-down"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the

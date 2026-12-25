@@ -103,6 +103,7 @@ mod bindings {
             "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,
+            "nvforever:api/limp-bodies@0.4.0": nvforever_codemod::v04::limp_bodies,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/rig-joints@0.4.0": nvforever_codemod::v04::rig_joints,

@@ -1612,6 +1612,43 @@ interface item-looks {
     set-held-shown: func(actor: u32, weapon: u32, shown: bool) -> result<_, error>;
 }
 
+// Gated by `physics.write` (api = "0.4"). How an actor's body falls while it is limp: a
+// corpse, knocked out (`physics-movement.set-ragdoll`), or the limp bodies of a
+// `physical-rig`. Per actor, and before the player's setting Experimental ragdolls, which has
+// everyone fall the same way; without either, the original game's fall. Gameplay tier.
+// An interface of its own: `set-ragdoll` is in the 0.2 package, which stays as it is, and
+// `physical-rig` needs `physics.rig` and a rig, which a corpse has not.
+interface limp-bodies {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Where the joint above `bone` (the end of the bone's name, "L Calf") rests, radians:
+    /// `bend` from straight for a knee or an elbow, else how far the limb is forward of
+    /// hanging and `out` to its side. Kept within the joint's own limits. For a skeleton
+    /// without a person's legs and trunk only the bends count.
+    record relaxed-joint { bone: string, bend: f32, out: f32 }
+
+    /// Each part is off at 0.
+    record limp-feel {
+        /// The share (to 0.5) of a joint's range at each limit over which it slows, instead
+        /// of meeting the limit at full speed.
+        soft: f32,
+        /// A pull to the relaxed pose, a share (to 0.33) of the limb's own weight: it lifts
+        /// nothing, and fades as the body comes to rest.
+        pull: f32,
+        /// How much a blast or a hard hit swings the limbs, each its own way, the feet of
+        /// somebody standing behind (0 to 1). The throw as a whole gets no bigger. A body
+        /// already flying when this is set is scattered then.
+        scatter: f32,
+        /// At most 32. A joint not named rests in the middle of its range.
+        relaxed: list<relaxed-joint>,
+    }
+
+    /// Kept, whether the actor is limp or not, until `none`, the mod's end, or this mod has
+    /// asked for 64 others since. Of two mods the last to ask has the actor. In co-op every
+    /// player's game works out the fall itself, so set it in each.
+    set-limp-feel: func(actor: u32, feel: option<limp-feel>) -> result<_, error>;
+}
+
 // Gated by `ui.overlay` (api = "0.4"). No 0.4 interface covered the HUD, and `hud-overlay`
 // belongs to the 0.2 package, which stays as it is. To keep the crosshair off, or to hold
 // the player's shot, a mod calls `input-camera.consume-control` with "crosshair" or
@@ -1703,6 +1740,7 @@ world code-mod-host-v04 {
     import crosshair;
     import water;
     import container-rules;
+    import limp-bodies;
 }
 
 world code-mod-v04 {
@@ -1737,6 +1775,7 @@ world code-mod-v04 {
     import crosshair;
     import water;
     import container-rules;
+    import limp-bodies;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

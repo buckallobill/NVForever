@@ -104,7 +104,7 @@ pub use bindings::nvforever::api0_4_0::{
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
     dust, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, crosshair,
-    item_looks, surface, water, container_rules,
+    item_looks, limp_bodies, surface, water, container_rules,
 };
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};

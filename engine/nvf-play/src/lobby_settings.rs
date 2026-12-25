@@ -312,6 +312,10 @@ pub struct LobbySettings {
 /// while the difficulty lock is Custom.
 pub const CUSTOM_KEY: &str = "difficulty-lock-custom";
 
+/// The host's Settings row Experimental ragdolls (its INI key too), sent with the lobby's rows
+/// though it is none of them: bodies fall in every player's own game, so all must fall alike.
+pub const RAGDOLLS_KEY: &str = "experimental-ragdolls";
+
 /// Requirements are followed this deep (a table that loops stops being on) [design: longer
 /// than any chain in the table, so only a loop reaches it].
 const DEPTH: u8 = 8;
@@ -391,7 +395,7 @@ impl LobbySettings {
 
     /// The host's values reached this guest, or the session ended (`None`).
     pub fn set_host(&mut self, host: Option<Vec<(String, String)>>) {
-        self.host = host.map(|v| v.into_iter().filter(|(k, _)| Self::spec(ROWS, k).is_some() || k == CUSTOM_KEY).collect());
+        self.host = host.map(|v| v.into_iter().filter(|(k, _)| Self::spec(ROWS, k).is_some() || k == CUSTOM_KEY || k == RAGDOLLS_KEY).collect());
     }
 
     pub fn host(&self) -> Option<&BTreeMap<String, String>> {

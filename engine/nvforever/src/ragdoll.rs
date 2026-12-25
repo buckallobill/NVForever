@@ -530,14 +530,56 @@ impl Corpse {
     }
 }
 
+/// The Settings row Experimental ragdolls, off by default: every limp body (the dead, the
+/// knocked down, the thrown, the player) falls with `fnv_phys::LimpFeel::natural`. In co-op
+/// the host's counts ([`experimental_ragdolls`]). A code mod may ask for the same of one actor
+/// with the row off (`limp-bodies`, `crate::codemod_rig`).
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExperimentalRagdolls(pub bool);
+
+/// The row's note, NVForever's own words [design].
+pub(crate) const EXPERIMENTAL_NOTE: &str = "Experimental. On: bodies fall heavier: joints slow before they lock, limbs come to rest in a natural pose, blasts swing each limb its own way. Off: as before. In co-op the host decides.";
+
+/// Whether limp bodies fall the new way in this game: its own row, or as a guest the host's
+/// (off until the host's word, and with a host whose game has no such row).
+fn experimental_ragdolls(own: bool, lobby: Option<&nvf_play::lobby_settings::LobbySettings>) -> bool {
+    match lobby.and_then(|l| l.host()) {
+        Some(host) => host.get(nvf_play::lobby_settings::RAGDOLLS_KEY).is_some_and(|v| v == "1"),
+        None => own,
+    }
+}
+
+/// Give the physics world the setting; a new place's world starts without it.
+fn follow_setting(on: Res<ExperimentalRagdolls>, lobby: Option<Res<nvf_play::lobby_settings::LobbySettings>>, mut phys: ResMut<PhysState>) {
+    let on = experimental_ragdolls(on.0, lobby.as_deref());
+    if phys.world.limp_feel_of_all().is_some() != on {
+        info!("ragdolls: experimental ragdolls {}", if on { "on" } else { "off" });
+        phys.world.set_limp_feel_of_all(on.then(fnv_phys::LimpFeel::natural));
+    }
+}
+
 pub struct RagdollPlugin;
 
 impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Ragdolls>()
             .add_systems(Update, pose.after(nvf_play::PlaySet::Physics).run_if(resource_exists::<PhysState>))
-            .add_systems(PostUpdate, start.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<PhysState>))
-            .add_systems(Last, report);
+            .add_systems(PostUpdate, (follow_setting, start).chain().after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<PhysState>))
+            .add_systems(Last, report)
+            .init_resource::<ExperimentalRagdolls>();
+        nvf_play::settings::add_setting(
+            app,
+            nvf_play::settings::Setting {
+                key: nvf_play::lobby_settings::RAGDOLLS_KEY,
+                group: nvf_play::pause::GROUP_MENUS,
+                label: "Experimental ragdolls",
+                note: EXPERIMENTAL_NOTE,
+                switches: "",
+                get: |w| w.resource::<ExperimentalRagdolls>().0,
+                set: |w, on| w.resource_mut::<ExperimentalRagdolls>().0 = on,
+                slider: None,
+            },
+        );
         app.world_mut().resource_mut::<Ragdolls>().fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
         app.world_mut().resource_mut::<Ragdolls>().probe_on = std::env::var("NVF_PLAY_TEST_RAGDOLL_PROBE").is_ok_and(|v| v == "1");
     }
@@ -1833,5 +1875,40 @@ pub(crate) mod tests {
         run_start(&mut world);
         assert!((up(&world, e) - Vec3::Z).length() < 1e-6);
         assert!(world.get::<Corpse>(e).unwrap().laid_out && world.get::<Dying>(e).unwrap().clip.is_none());
+    }
+}
+
+#[cfg(test)]
+mod experimental_tests {
+    use super::*;
+    use nvf_play::lobby_settings::{LobbySettings, RAGDOLLS_KEY};
+
+    /// A game's own row counts alone and as the host; a guest has the host's word, and the
+    /// physics world follows, one made anew too.
+    #[test]
+    fn the_row_reaches_the_physics_world_and_a_guest_has_the_hosts() {
+        assert_eq!(nvf_play::settings::note_over_budget(EXPERIMENTAL_NOTE), None);
+        let mut app = App::new();
+        app.init_resource::<PhysState>().init_resource::<ExperimentalRagdolls>().init_resource::<LobbySettings>().add_systems(Update, follow_setting);
+        let on = |app: &mut App| {
+            app.update();
+            app.world().resource::<PhysState>().world.limp_feel_of_all().is_some()
+        };
+        assert!(!on(&mut app), "off at first");
+        app.world_mut().resource_mut::<ExperimentalRagdolls>().0 = true;
+        assert!(on(&mut app));
+        app.insert_resource(PhysState::default());
+        assert!(on(&mut app), "a new physics world");
+        let host = |app: &mut App, rows: Option<&[(&str, &str)]>| {
+            let rows = rows.map(|r| r.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+            app.world_mut().resource_mut::<LobbySettings>().set_host(rows);
+        };
+        host(&mut app, Some(&[]));
+        assert!(!on(&mut app), "the host has it off, or its game has none");
+        app.world_mut().resource_mut::<ExperimentalRagdolls>().0 = false;
+        host(&mut app, Some(&[(RAGDOLLS_KEY, "1")]));
+        assert!(on(&mut app), "the host has it on");
+        host(&mut app, None);
+        assert!(!on(&mut app), "the session is over: the player's own");
     }
 }
