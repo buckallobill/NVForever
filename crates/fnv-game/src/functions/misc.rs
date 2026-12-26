@@ -1088,6 +1088,13 @@ pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Va
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
     let duration = a.num(1).ok().filter(|d| *d > 0.0);
+    if g.extra.get(&on).is_some_and(|e| e.critical_stage != 0) {
+        // The disintegration and goo shaders: every guest shows them as the host does
+        // (the stage itself goes with the actor, `nvf_coop::repl::Value::Critical`).
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::Shader { on, shader, millis: duration.map_or(0, |d| (d * 1000.0).round().clamp(1.0, 600_000.0) as u32) });
+        }
+    }
     let data = g.data;
     g.script_looks.play(on, shader, duration, |s| hologram_colour(&data.load_order, data.edid_of.get(&s).map(String::as_str), s));
     none()
@@ -1098,6 +1105,11 @@ pub fn play_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Va
 pub fn stop_magic_shader_visuals(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject_or_player();
     let shader = a.form(0)?;
+    if g.extra.get(&on).is_some_and(|e| e.critical_stage != 0) {
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::ShaderStop { on, shader });
+        }
+    }
     g.script_looks.stop(on, shader);
     none()
 }

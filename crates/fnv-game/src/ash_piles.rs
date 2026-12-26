@@ -34,6 +34,27 @@ pub enum CritEffect {
     NotApplied,
 }
 
+/// One reference's critical stage and pile link, for co-op ([`Game::critical_marks`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CriticalMark {
+    pub reference: FormId,
+    /// Its SetCriticalStage code (0: none).
+    pub stage: u16,
+    /// On a pile: the actor it came from.
+    pub source: Option<FormId>,
+}
+
+/// What [`Game::follow_ash_pile`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PileLink {
+    /// Linked (true), or already so (false).
+    Linked(bool),
+    /// The pile or its source is not in this world yet, or the pile is still deleted here.
+    Wait,
+    /// Not a pile link this world can hold; never asked again.
+    Refused(&'static str),
+}
+
 impl Game<'_> {
     /// The pile base `AttachAshPile type` places: 2 the goo pile, anything else the ash
     /// pile [documented: GECK wiki AttachAshPile, 1 normal ash pile, 2 plasma goo pile;
@@ -107,6 +128,128 @@ impl Game<'_> {
             return CritEffect::NotApplied;
         }
         CritEffect::Applied(self.apply_magic_item(target, spell, caster, false))
+    }
+
+    /// Co-op host: every reference this world holds a critical stage or an ash pile link
+    /// for, as [`CriticalMark`]s, for the guests (`nvf_coop::repl::Value::Critical`,
+    /// `Value::Pile`). The stage is the host's own; the link is one-way (pile to source).
+    pub fn critical_marks(&mut self) -> Vec<CriticalMark> {
+        self.extra.refresh_index();
+        self.extra.index.critical.iter().map(|&reference| {
+            let e = &self.extra[&reference];
+            CriticalMark { reference, stage: e.critical_stage, source: e.ash_pile_source }
+        }).collect()
+    }
+
+    /// A script and a co-op update cross the same visibility boundaries.
+    pub(crate) fn change_critical_stage(&mut self, actor: FormId, stage: u16) -> bool {
+        let previous = self.extra.get(&actor).map_or(0, |e| e.critical_stage);
+        if previous == stage {
+            return false;
+        }
+        self.extra.entry(actor).or_default().critical_stage = stage;
+        if crate::functions::critical_stage_culls(previous) != crate::functions::critical_stage_culls(stage) {
+            self.script_looks.critical_changed.push(actor);
+        }
+        true
+    }
+
+    /// Co-op guest: the host put `actor` in critical `stage` (SetCriticalStage there). The
+    /// stage is kept as a script's SetCriticalStage keeps it, so the ends cull the body
+    /// here too (`Game::culled`) and `script_looks.critical_changed` names it for the
+    /// engine to hide or draw again. Back to none (the host resurrected the actor) takes
+    /// its pile link away as `ResurrectActor` does, and stops the stage's shaders even when
+    /// the stage itself never got here. Whether the stage changed.
+    pub fn follow_critical_stage(&mut self, actor: FormId, stage: u16) -> bool {
+        if stage == 0 {
+            self.script_looks.stop_all(actor);
+        }
+        if !self.change_critical_stage(actor, stage) {
+            return false;
+        }
+        if stage == 0 {
+            self.remove_ash_pile(actor);
+        }
+        true
+    }
+
+    /// Co-op guest: the host's stream starts again, and it tells only what holds in its
+    /// world now, not what no longer does (it loaded a save from before a kill). So every
+    /// critical stage and pile here goes first: the bodies are drawn, their shaders stop and
+    /// their piles are taken away, until the host tells them again. This game's own save may
+    /// have brought some of them; the world shown is the host's all the same. References
+    /// numbered from `own` up are this game's own and stay. The references changed.
+    pub fn put_back_critical_marks(&mut self, own: FormId) -> Vec<FormId> {
+        let marks: Vec<CriticalMark> = self.critical_marks().into_iter().filter(|m| m.reference < own).collect();
+        for m in &marks {
+            if m.stage != 0 {
+                // Clear the stage here. Only the pile's own entry below can authorize deletion.
+                self.script_looks.stop_all(m.reference);
+                self.change_critical_stage(m.reference, 0);
+            }
+            // This includes a pile whose actor was in no stage.
+            if self.ash_pile_source(m.reference).is_some() {
+                if let Some(e) = m.source.and_then(|s| self.extra.get_mut(&s)).filter(|e| e.ash_pile == Some(m.reference)) {
+                    e.ash_pile = None;
+                }
+                self.extra.entry(m.reference).or_default().ash_pile_source = None;
+                let _ = self.world.set_deleted(m.reference, true);
+            }
+        }
+        marks.into_iter().map(|m| m.reference).collect()
+    }
+
+    /// Co-op guest: the host says `pile` is the ash or goo pile of `source`. Both must be
+    /// in this world, under the host's numbers, and the pile a created reference of an
+    /// activator (any: JIP's AttachAshPileEx names its own); then the two are linked both ways as `attach_ash_pile` links them, so
+    /// activating the pile searches `source`'s body (`ash_pile_source`) here as on the host.
+    /// [`PileLink::Wait`]: one of them is not made here yet (the host's reference arrives
+    /// in its own time); ask again.
+    pub fn follow_ash_pile(&mut self, pile: FormId, source: FormId) -> PileLink {
+        if pile == source || !pile.is_dynamic() {
+            return PileLink::Refused("a pile is a created reference other than its source");
+        }
+        let Some(state) = self.world.peek(pile) else { return PileLink::Wait };
+        // Taken away here ([`Game::put_back_critical_marks`]) and not brought back yet: the
+        // host's word that it is there comes with its place, on another item.
+        if state.deleted() {
+            return PileLink::Wait;
+        }
+        let base = state.base;
+        if self.world.peek(source).is_none() && self.world.placed.get(source).is_none() {
+            return PileLink::Wait;
+        }
+        if !self.world.forms.get(base).is_some_and(|b| matches!(b.data, fnv_sim::forms::BaseData::Activator)) {
+            return PileLink::Refused("the reference is no activator here");
+        }
+        if self.extra.get(&pile).and_then(|e| e.ash_pile_source) == Some(source) && self.extra.get(&source).and_then(|e| e.ash_pile) == Some(pile) {
+            return PileLink::Linked(false);
+        }
+        self.extra.entry(pile).or_default().ash_pile_source = Some(source);
+        self.extra.entry(source).or_default().ash_pile = Some(pile);
+        PileLink::Linked(true)
+    }
+
+    /// Co-op guest: the host gave the number of created reference `id` to another reference
+    /// (its game loaded a save and numbers what it creates from there again). What this game
+    /// has under it goes whole, its pile links from both ends too, so the host's can be made
+    /// (`World::place_as`). Whether there was one.
+    pub fn free_created_number(&mut self, id: FormId) -> bool {
+        if !self.world.remove_created(id) {
+            return false;
+        }
+        if let Some(e) = self.extra.remove(&id) {
+            if let Some(source) = e.ash_pile_source.and_then(|s| self.extra.get_mut(&s)).filter(|s| s.ash_pile == Some(id)) {
+                source.ash_pile = None;
+            }
+            if let Some(pile) = e.ash_pile.and_then(|p| self.extra.get_mut(&p)).filter(|p| p.ash_pile_source == Some(id)) {
+                pile.ash_pile_source = None;
+            }
+        }
+        self.instances.remove(&crate::game::InstKey::Ref { reference: id });
+        self.script_looks.stop_all(id);
+        self.moved.remove(&id);
+        true
     }
 
     /// ResurrectActor of an actor that left a pile, or its cell's reset bringing it back:

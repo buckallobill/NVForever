@@ -2355,6 +2355,19 @@ impl PhysState {
         }
     }
 
+    /// Created reference `id` is gone and its number may be another's by now (a co-op host
+    /// that loaded a save gives its numbers again): the old one's collision goes, so the
+    /// next [`Self::sync_ref`] adds the new one's.
+    pub fn forget_created(&mut self, id: u32) {
+        self.static_piles.remove(&id);
+        self.pile_grounds.retain(|g| g.0 != id);
+        self.world.remove_ref(id);
+        if self.created.remove(&id).is_some() {
+            self.bump_ref_cell_or_created();
+        }
+        self.move_created(id, None);
+    }
+
     /// Monotonic revision bumped whenever `ref_cell` or `created` changes membership [design].
     pub fn ref_cell_or_created_rev(&self) -> u64 {
         self.ref_cell_or_created_rev

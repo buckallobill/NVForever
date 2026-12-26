@@ -468,6 +468,26 @@ fn terminal_choices_are_optional_and_need_both_sides() {
     }
 }
 
+/// The ash and goo pile records (#6000) travel in the core's change and effect items, which
+/// a game that does not know them drops whole: a lobby does not admit a mixed pair.
+#[test]
+fn a_lobby_does_not_admit_a_mixed_pair_for_ash_piles() {
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let older = if old_host { &mut host.offer } else { &mut guest.offer };
+        older.without_feature(6000);
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(6000))]);
+        assert_eq!(guest.id(), None);
+        assert!(host.peers.is_empty());
+    }
+}
+
 #[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {

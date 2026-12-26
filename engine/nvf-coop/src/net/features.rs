@@ -60,6 +60,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         LISTEN => Some("Listen to Conversation"),
         5574 => Some("Destruction Stages"),
         5213 => Some("Casino Tables"),
+        6000 => Some("Ash and Goo Piles"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
