@@ -1765,6 +1765,8 @@ impl PhysWorld {
             moved = kcc.move_shape(dt, &q, c.shape.as_ref(), &pos, Vector::new(0.0, 0.0, desired.z) * k, |hit| collisions.push(hit));
             touched_handles.extend(collisions.iter().map(|h| h.handle));
         }
+        // The no-step bodies' sides met so far; the sweeps below forget them.
+        let mut sides = if beside_no_step { self.no_step_sides(collisions, walkable) } else { Vec::new() };
         // rapier 0.36 drops the whole remaining horizontal motion when its sweep meets an
         // exactly level surface and the slide's tangent comes out a hair below horizontal
         // (the slope tangent direction is degenerate for a vertical normal): about one step
@@ -1803,28 +1805,25 @@ impl PhysWorld {
         // Along a body no character steps onto. rapier 0.36 takes the nudge off a wall out
         // again where the body is kinematic [documented: `detect_grounded_status_and_apply_friction`],
         // so its sweeps along the side can meet the same side over and over and end short.
-        // The rest of the slide is made here, leaning off the side by `SIDE_LEAN`.
+        // The rest of the slide is made here, leaning off the side by `SIDE_LEAN`. It leans off
+        // the ground as well: an exactly level one takes the whole of it, as above.
         if beside_no_step {
-            let want = Vector::new(horizontal[0], horizontal[1], 0.0) * k;
-            let sides: Vec<Vector> = collisions
-                .iter()
-                .filter(|h| h.hit.normal1.z.abs() < walkable && self.no_step_hit(h.handle))
-                .filter_map(|h| Vector::new(h.hit.normal1.x, h.hit.normal1.y, 0.0).try_normalize())
-                .collect();
-            if let Some(&side) = sides.iter().find(|n| want.dot(**n) < 0.0) {
-                let slide = want - side * want.dot(side);
-                let open = sides.iter().all(|n| slide.dot(*n) >= -1e-3 * slide.length());
-                if let Some(along) = slide.try_normalize().filter(|_| open) {
-                    let done = Vector::new(moved.translation.x, moved.translation.y, 0.0).dot(along);
-                    let rest = slide.length() - done;
-                    if rest > 1e-3 * want.length() {
-                        let from = Pose::from_translation(pos.translation + moved.translation);
-                        #[cfg(test)]
-                        let q = view!();
-                        let more = kcc.move_shape(dt, &q, c.shape.as_ref(), &from, (along + side * SIDE_LEAN) * rest, |hit| collisions.push(hit));
-                        touched_handles.extend(collisions.iter().map(|h| h.handle));
-                        moved.translation += more.translation;
-                    }
+            sides.extend(self.no_step_sides(collisions, walkable));
+        }
+        let want = Vector::new(horizontal[0], horizontal[1], 0.0) * k;
+        if let Some(&side) = sides.iter().find(|n| want.dot(**n) < 0.0) {
+            let slide = want - side * want.dot(side);
+            let open = sides.iter().all(|n| slide.dot(*n) >= -1e-3 * slide.length());
+            if let Some(along) = slide.try_normalize().filter(|_| open) {
+                let done = Vector::new(moved.translation.x, moved.translation.y, 0.0).dot(along);
+                let rest = slide.length() - done;
+                if rest > 1e-3 * want.length() {
+                    let from = Pose::from_translation(pos.translation + moved.translation);
+                    #[cfg(test)]
+                    let q = view!();
+                    let more = kcc.move_shape(dt, &q, c.shape.as_ref(), &from, (along + (side + Vector::Z) * SIDE_LEAN) * rest, |hit| collisions.push(hit));
+                    touched_handles.extend(collisions.iter().map(|h| h.handle));
+                    moved.translation += more.translation;
                 }
             }
         }
@@ -2933,8 +2932,8 @@ const UPRIGHT: f32 = 0.01;
 /// [`wedged`], game units [engineering choice].
 const WALL_MARGIN: f32 = 0.5;
 
-/// How far a slide along a [`PhysWorld::set_ref_no_step`] body leans off it, in shares of
-/// its length [engineering choice: under 0.1 units in a running step].
+/// How far a slide along a [`PhysWorld::set_ref_no_step`] body leans off it and off the
+/// ground, in shares of its length [engineering choice: under 0.1 units in a running step].
 const SIDE_LEAN: f32 = 0.01;
 
 /// Below this horizontal motion (game units x scale) `wedged` answers no.
