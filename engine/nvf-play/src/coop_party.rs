@@ -529,6 +529,12 @@ struct Held {
     last_mechanism: Option<u32>,
 }
 
+// Other Party requests can use the high bit for host-initiated replies.
+// Compare the low 31 bits on both builds, keeping the full sequence for replies.
+fn newer_press(seq: u32, last: u32) -> bool {
+    matches!(seq.wrapping_sub(last) & 0x7fff_ffff, 1..=0x3fff_ffff)
+}
+
 pub struct CoopPartyPlugin;
 
 impl Plugin for CoopPartyPlugin {
@@ -710,7 +716,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 if from == 0 || !tables.mechanism_peers.contains(&from) {
                     continue;
                 }
-                if held.mechanisms.get(&from).is_some_and(|&last| seq.wrapping_sub(last) as i32 <= 0) {
+                if held.mechanisms.get(&from).is_some_and(|&last| !newer_press(seq, last)) {
                     continue;
                 }
                 held.mechanisms.insert(from, seq);
@@ -1041,6 +1047,17 @@ mod tests {
 
     fn choice(topic: u32, info: u32) -> Choice {
         Choice { topic: FormId(topic), info: FormId(info), chars: 12, prompt: false, goodbye: false, darkened: false, challenge: None, dumb: false }
+    }
+
+    #[test]
+    fn mechanism_wire_tag_and_request_wrap() {
+        let press = Msg::Mechanism { seq: 1, reference: 2 };
+        assert_eq!(press.encode(), [12, 1, 0, 0, 0, 2, 0, 0, 0]);
+        assert!(newer_press(1, 0x7fff_ffff));
+        assert!(newer_press(0, u32::MAX));
+        assert!(newer_press(0x8000_0000, 0x7fff_ffff));
+        assert!(!newer_press(1, 1));
+        assert!(!newer_press(0x7fff_ffff, 1));
     }
 
     #[test]

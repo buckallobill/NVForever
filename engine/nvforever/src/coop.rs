@@ -2978,6 +2978,10 @@ fn take_events(
     for e in link.events() {
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
             coop.started_over.push(id);
         }
         match e {
