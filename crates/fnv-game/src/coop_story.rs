@@ -244,18 +244,31 @@ impl CoopStory {
         if let Some(inv) = s.sim.refs.get_mut(&p).and_then(|r| r.inventory.as_mut()) {
             for &(item, extra, n) in &self.items {
                 if n > 0 {
+                    // Set the character's own units aside first, so that one of them
+                    // does not end the search while another unit is still there.
                     let mut took = 0;
-                    for (unit, count) in inv.take_like(item, n, extra) {
-                        let mut keep = 0;
-                        if unit.mods != extra.mods {
-                            let row = fnv_sim::inventory::Pick::row(None, unit.mods);
-                            let before = original.map_or(0, |old| old.count_at(item, row));
-                            keep = (before - inv.count_at(item, row)).clamp(0, count);
-                            if keep > 0 {
-                                inv.add_extra(item, keep, unit);
-                            }
+                    let mut own: Vec<(Extra, i32)> = Vec::new();
+                    while took < n {
+                        let units = inv.take_like(item, n - took, extra);
+                        if units.is_empty() {
+                            break;
                         }
-                        took += count - keep;
+                        for (unit, count) in units {
+                            let mut keep = 0;
+                            if unit.mods != extra.mods {
+                                let row = fnv_sim::inventory::Pick::row(None, unit.mods);
+                                let before = original.map_or(0, |old| old.count_at(item, row));
+                                let aside: i32 = own.iter().filter(|(u, _)| u.mods == unit.mods).map(|&(_, c)| c).sum();
+                                keep = (before - inv.count_at(item, row) - aside).clamp(0, count);
+                                if keep > 0 {
+                                    own.push((unit, keep));
+                                }
+                            }
+                            took += count - keep;
+                        }
+                    }
+                    for (unit, count) in own {
+                        inv.add_extra(item, count, unit);
                     }
                     if took > 0 {
                         undone.took(item, took);
