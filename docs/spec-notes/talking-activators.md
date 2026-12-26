@@ -16,6 +16,16 @@ package aimed at one: `a_dialogue_package_aimed_at_a_talking_activator_talks_to_
 `talking-activator-intercom`. Capture job: `tools/capture/probes/actor_changes.toml` ac6
 (run 2026-10-18 on nvftest: every answer the same as ours).
 
+## Party mode [design, #9950]
+
+The host runs a guest's use of a talking activator if its script handles activation,
+reads a button and does not open a separate screen menu. With feature
+9950 agreed, the guest gets the talk or box from the object's next GameMode run.
+The host can offer the same box again without trading, and keeps its own pending
+activation when the guest trades. A talk can lead straight to one more talk.
+The guest finishes the previous lines first. A load discards old screens while
+keeping item changes. See [the Party rules](../design/coop-quest-sync.md) §8.
+
 ## 1. What the data does [observed]
 
 - 87 TACT records in FalloutNV.esm: stations, intercoms ("Intercom", "Security

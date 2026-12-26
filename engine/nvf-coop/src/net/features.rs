@@ -20,6 +20,10 @@ pub(super) const REWARD_EARLY: u32 = 8652;
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// Party mode: the host opens a talk or a box for the guest whose use of an object led to it
+/// (#9950, `nvf_play::coop_party::Msg::Show`, party message 11). A guest without it is never
+/// sent one.
+pub(super) const PARTY_USE: u32 = 9950;
 /// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const STEALTH: u32 = 9147;
@@ -66,6 +70,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8167 => Some("Party Host Busy"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        PARTY_USE => Some("Party Talks From Objects"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
