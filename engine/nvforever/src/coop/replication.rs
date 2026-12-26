@@ -3385,7 +3385,7 @@ mod tests {
         receive(&mut coop, &mut sim, None, &changes, poses, 1.0);
         assert!(!coop.npcs.contains_key(&OFF), "an ordinary disable still wins");
         let child = FormId(CHILD);
-        place_like_host(&mut sim.world, &mut game, &coop.npcs, &coop.host_disabled, 0.0, 1.1);
+        place_like_host(&mut sim.world, &mut game, &coop.npcs, &coop.host_disabled, 0.0, 1.1, |_| false);
         assert_eq!(sim.world.peek(child).map(|s| (s.cell, s.pos)), Some((Some(FormId(HERE)), feet)));
         assert!(game.take_teleported().contains(&child));
         assert!(!sim.world.present(child), "still waiting for its parent");
