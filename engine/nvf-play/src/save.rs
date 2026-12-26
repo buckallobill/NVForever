@@ -1505,9 +1505,8 @@ fn report_written(world: &mut World) {
         let line = match &d.result {
             Ok(WrittenBody { bytes, shot, trunks, unprojected }) => {
                 if let Some(n) = unprojected {
-                    let note = format!("Save size limit reached. Shared trunk history omitted. {n} units have no pack copy.");
-                    warn!("save: {note}");
-                    say_in_the_corner(world, note);
+                    warn!("save: over the size limit: written without the shared trunk history ({n} units were in it alone)");
+                    say_in_the_corner(world, "The save was too big to keep the shared trunk history.".into());
                 }
                 if !trunks.is_empty() {
                     if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {

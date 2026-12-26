@@ -1322,7 +1322,7 @@ pub(crate) fn sync(
         Role::Off => {}
     }
     if let Some((net, n, reason)) = share.journal.notice.take() {
-        let line = format!("{n} refused from one stack. {reason}");
+        let line = format!("{n} not moved: {reason}");
         // In the trunk's own menu, or in the corner once that is closed.
         let view = share.view.as_ref().filter(|v| v.net == net).map(|v| v.container);
         if let Some(m) = active_menu.as_deref_mut().and_then(|a| a.0.as_mut())
@@ -1335,6 +1335,12 @@ pub(crate) fn sync(
 }
 
 impl CoopVehicles {
+    /// The load a guest left for did not happen: it is still in the host's world, and its
+    /// shared vehicles and trunks go on.
+    pub fn stayed(&mut self) {
+        self.departing = false;
+    }
+
     /// A guest may get a replacement host stream without spending a frame offline.
     pub fn host_stream_reset(&mut self) {
         self.journal.end_link();

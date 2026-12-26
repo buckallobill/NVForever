@@ -10,13 +10,18 @@ pub(super) const TAG: u8 = 25;
 type Groups = Vec<(Extra, i32)>;
 
 /// [design] This game's journal is full of transfers that are not in both saves yet.
-const JOURNAL_FULL: &str = "Both players should save.";
+const JOURNAL_FULL: &str = "both players need to save first.";
 /// [design] The host's no before an offer. It does not say which of the two it was.
-const HOST_DECLINED: &str = "Move closer or save both games.";
-const INVALID_GROUP: &str = "This item cannot be shared.";
-const TOO_MANY: &str = "Try a smaller stack.";
-const SHORT_TAKE: &str = "Check the trunk again.";
-const SHORT_STORE: &str = "Check space and distance.";
+const HOST_DECLINED: &str = "out of reach, or both players need to save first.";
+const INVALID_GROUP: &str = "this item cannot be shared.";
+const TOO_MANY: &str = "that is too many at once.";
+const SHORT_TAKE: &str = "look in the trunk again.";
+const SHORT_STORE: &str = "the trunk is full or out of reach.";
+
+/// [design] How often a transfer that was already settled is asked for again on one link.
+/// A host that went back to an older save answers the first it hears. One that never had
+/// the transfer (another host, or a row it gave up) never does.
+const REPLAYS: u32 = 8;
 
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -231,12 +236,13 @@ impl Row {
 
     // Whether the host may still have something to tell this guest. A confirmed take
     // waits for the guest's own save; a store for the host's save. On a new link each is
-    // asked for again until the exchange completes, in case the host rolled back.
+    // asked for again until the exchange completes, in case the host rolled back, but no
+    // more than [`REPLAYS`] times once it was settled.
     fn unanswered(&self) -> bool {
         match &self.step {
             Step::Accepted | Step::Returning(_) => true,
             Step::Done(g) => !self.confirmed || !g.is_empty()
-                && (self.replay != Replay::Idle || self.ask.store.is_some() && !self.peer_saved),
+                && (self.replay != Replay::Idle && self.polls < REPLAYS || self.ask.store.is_some() && !self.peer_saved),
             _ => false,
         }
     }
@@ -1134,6 +1140,13 @@ mod tests {
                 assert_eq!(sim.world.inspect_inventory(FormId::PLAYER_REF).unwrap().count(ITEM), 0);
                 world.remove_resource::<crate::save::LeaveSave>();
             }
+            // The load it left for did not happen: it is a guest again, and the answer counts.
+            world.resource_mut::<CoopVehicles>().stayed();
+            world.resource_mut::<Tables>().actions_in.push((0, 0, game::VEHICLES, Msg::Journal(answer).encode()));
+            world.run_system_once(sync).unwrap();
+            assert!(matches!(world.resource::<CoopVehicles>().journal.rows[&ID].step, Step::Done(_)));
+            let sim = world.resource::<crate::sim::SimState>();
+            assert_eq!(sim.world.inspect_inventory(FormId::PLAYER_REF).unwrap().count(ITEM), if store { 3 } else { 2 });
         }
     }
 
@@ -1646,6 +1659,25 @@ mod tests {
         assert!(out.out.is_empty());
         assert!(rollback.rows[&ID].recovery().is_empty());
         assert_eq!(pack.count(ITEM), 2);
+    }
+
+    #[test]
+    fn a_host_without_the_transfer_is_not_asked_for_ever() {
+        let (_, mut g, _) = offered(false);
+        let r = g.rows.get_mut(&ID).unwrap();
+        (r.step, r.ticket, r.confirmed) = (Step::Done(vec![(worn(), 2)]), 1, true);
+        g.end_link();
+        let (mut out, at) = (GuestTrunks::default(), Instant::now());
+        let mut asked = 0;
+        for i in 0..100 {
+            g.poll(&mut out, at + GRANT_AGAIN * (20 * i));
+            asked += out.out.drain(..).count();
+        }
+        assert_eq!(asked, REPLAYS as usize);
+        // Another link may be to a host that has it.
+        g.end_link();
+        g.poll(&mut out, at + GRANT_AGAIN * 2000);
+        assert_eq!(out.out.len(), 1);
     }
 
     #[test]

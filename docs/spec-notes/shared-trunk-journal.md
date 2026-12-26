@@ -38,8 +38,9 @@ The guest keeps that remainder until it fits, including after the deadline. A
 local refund without a pack copy survives disabling the provider. At capacity
 keep an unproved source copy and decline new work if no safe slot remains.
 
-[design] If an invalid pose or the vehicle limit omits a live destination from
-this run, copy its actual cargo once into the host snapshot where space permits.
+[design] If an invalid pose or the vehicle limit omits a live vehicle, copy its actual
+cargo once into the player's pack in the snapshot where space permits, opened or not,
+with what a guest without the journal took and never said it had.
 Do not reconstruct spent cargo from a decision or look up a restored handle.
 A same-definition sibling cannot prove the skipped destination was written.
 
@@ -50,7 +51,19 @@ its projection, omission and confirmation flags and nothing it does not know.
 units depend on it. A guest that never heard such an answer gets a held store back
 after the week. A row that moved units goes only once both sides have said they saved
 it. That stays true when the link ends. On a new link the guest asks for each decision
-once more, in case the host went back to an older save, and lets go of none for that.
+again, in case the host went back to an older save, until the host has answered and heard
+the receipt. It stops after eight tries for a transfer that was already settled: another
+host never has it. It lets go of none for that.
+
+[design] A guest that leaves stops taking answers with its last save: a receipt after it
+would end the claim for units that save does not have. The game waits for that very
+save. If the load it left for does not start, the trunks go on.
+
+[design] The journal takes no item or owner a code mod made in this run. Their numbers
+can name something else in the next one.
+
+[design] A save over the size limit is tried without its thumbnail, then without the
+journal. Such a save proves nothing to the other side.
 
 [design] A refused request says so in the trunk's menu, or in the corner once that is
 closed. The host's refusal does not tell a full journal from a trunk out of reach, so

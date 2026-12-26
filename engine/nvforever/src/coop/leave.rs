@@ -183,13 +183,20 @@ pub(super) fn guest_leaves(
     real: Res<Time<Real>>,
     mut coop: ResMut<Coop>,
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
-    leave: Option<Res<nvf_play::save::LeaveSave>>,
+    (leave, mut stays, vehicles): (Option<Res<nvf_play::save::LeaveSave>>, MessageReader<nvf_play::loading::Uncover>, Option<ResMut<nvf_play::coop_vehicles::CoopVehicles>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
+    // The new run of a load did not start (`crate::handoff::leave`): this game goes on,
+    // and with a lobby that was kept for the load it is still a guest.
+    if stays.read().last().is_some() && matches!(coop.leaving, Leaving::No) {
+        if let Some(mut v) = vehicles {
+            v.stayed();
+        }
+    }
     // Only a guest that was in a host's world has a game of its own to keep.
     let in_world = solo.as_deref().is_some_and(|s| s.0.is_some());
     // A load of another save asked while a guest in the host's world: its own game is saved
@@ -382,6 +389,7 @@ mod tests {
             .add_message::<LoadRequest>()
             .add_message::<SaveRequest>()
             .add_message::<SaveDone>()
+            .add_message::<nvf_play::loading::Uncover>()
             .add_systems(Update, guest_leaves);
         app.update();
         app.world_mut().write_message(SaveDone { path: "autosave.nvfsave".into(), result: Ok(()) });
