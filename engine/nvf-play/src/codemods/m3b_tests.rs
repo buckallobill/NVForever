@@ -277,6 +277,9 @@ fn a_failed_live_load_is_absent_from_the_mod_list() {
     assert!(sync_live_session(world));
     assert!(bridge.local_manifests().is_empty());
     assert!(!Launch::vehicle_mods_on(world.get_resource::<Launch>(), world.get_resource::<ScriptState>(), true));
+    world.resource_mut::<crate::phys::PhysState>().world.mod_physics = true;
+    world.run_system_once(crate::phys::follow_mods).unwrap();
+    assert!(!world.resource::<crate::phys::PhysState>().world.mod_physics);
 }
 
 #[test]

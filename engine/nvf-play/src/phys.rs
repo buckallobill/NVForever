@@ -3621,12 +3621,21 @@ fn init_phys(
     };
 }
 
-/// A code mod switched on or off during the game. The ground that is loaded already keeps
-/// its grip until it is loaded again.
-fn follow_mods(launch: Option<Res<crate::codemods::Launch>>, mut phys: ResMut<PhysState>) {
-    let Some(on) = launch.filter(|l| l.is_changed()).map(|l| l.any_enabled()) else { return };
+/// A code mod switched on or off during the game, or one that did not start. The ground that
+/// is loaded already keeps its grip until it is loaded again.
+pub(crate) fn follow_mods(
+    launch: Option<Res<crate::codemods::Launch>>,
+    script: Option<Res<crate::script::ScriptState>>,
+    mut phys: ResMut<PhysState>,
+    staged: Option<ResMut<StagedPhys>>,
+) {
+    let Some(launch) = launch else { return };
+    let on = crate::codemods::Launch::vehicle_mods_on(Some(&launch), script.as_deref(), false);
     if phys.world.mod_physics != on {
         phys.world.mod_physics = on;
+        if let Some(next) = staged.and_then(|s| s.into_inner().0.as_deref_mut()) {
+            next.world.mod_physics = on;
+        }
     }
 }
 
