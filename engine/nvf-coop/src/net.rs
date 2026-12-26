@@ -141,6 +141,8 @@ pub const MECHANISMS_FEATURE: u32 = features::MECHANISMS;
 /// Negotiated: a guest tells the host which terminal item it chose
 /// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
 pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
+/// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
+pub const LISTEN_FEATURE: u32 = features::LISTEN;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// The guest and host agreed to casino weapon checks.

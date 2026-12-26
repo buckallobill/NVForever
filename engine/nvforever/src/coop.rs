@@ -968,7 +968,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (second_listener, draw, one_body_each, scene::hide_players_in_scene, scene::hide_speaker_while_listening, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
                     // Publish the get-up deadline before draw can retire a lying root.
                     .after(downed)

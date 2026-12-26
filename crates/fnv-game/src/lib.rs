@@ -99,6 +99,7 @@ pub mod coop_terminal;
 pub mod coop_story_items;
 pub mod coop_rewards;
 pub mod coop_kills;
+pub mod coop_listen;
 pub mod coop_services;
 pub mod coop_sneak;
 pub mod coop_standing;

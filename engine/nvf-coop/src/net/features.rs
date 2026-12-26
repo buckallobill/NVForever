@@ -14,6 +14,9 @@ pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
 pub(super) const MECHANISMS: u32 = 9023;
+/// Listen to Conversation (#5218). A peer without it is told nothing of it: it is no
+/// listener and nobody listens to it.
+pub(super) const LISTEN: u32 = 5218;
 /// Early quest completion rewards (#8652): host-only [`super::Msg::RewardEarly`] on the
 /// kind-32 lane, sent in three copies so guests get quest XP/caps at once, and the award
 /// number on the reliable [`crate::progress::Progress::Reward`] that pays the rest.
@@ -54,6 +57,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         JOIN_DIAG => Some("Join Diagnostics"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
+        LISTEN => Some("Listen to Conversation"),
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
@@ -318,6 +322,30 @@ mod tests {
         older.features.retain(|f| f.id != 7447);
         assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
+
+    #[test]
+    fn listen_to_conversation_is_optional_and_selected_only_by_both() {
+        let current = Offer::default();
+        let id = 5218;
+        assert!(current.features.iter().any(|f| f.id == id && f.revision == 5 && !f.required));
+        assert!(current.select(&current).unwrap().has(id));
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == id).unwrap().revision = 4;
+        assert!(!current.select(&older).unwrap().has(id));
+        assert!(!older.select(&current).unwrap().has(id));
+        older.without(id);
+        // A game without it joins, either way round, and the pair goes without.
+        for (host, guest) in [(&current, &older), (&older, &current)] {
+            assert!(!host.select(guest).unwrap().has(id));
+        }
+        // The test builds that had it as a required feature (revisions 1 and 2) are refused:
+        // they send another layout of the party stats.
+        let mut test_build = older.clone();
+        test_build.features.push(Feature { id, revision: 2, required: true });
+        test_build.features.sort_by_key(|f| f.id);
+        assert_eq!(current.select(&test_build), Err(Mismatch::Required(id)));
+        assert_eq!(test_build.select(&current), Err(Mismatch::Required(id)));
     }
 
     #[test]

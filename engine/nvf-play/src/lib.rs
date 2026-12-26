@@ -89,6 +89,7 @@ pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
 pub mod coop_audio;
+pub mod coop_listen;
 pub mod coop_tables;
 pub mod coop_party;
 pub mod darts_foes;
@@ -687,6 +688,8 @@ impl Plugin for PlayPlugin {
             .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin, coop_skip::CoopSkipPlugin))
             // Co-op text chat: the line, the host's checks, the bubbles' text (#8124).
             .add_plugins(coop_chat::CoopChatPlugin)
+            // Listen to Conversation (#5218).
+            .add_plugins(coop_listen::CoopListenPlugin)
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
             .add_plugins(book_menu::BookMenuPlugin)
             .add_plugins(credits::CreditsPlugin)

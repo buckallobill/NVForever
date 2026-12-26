@@ -3887,6 +3887,13 @@ name = "Español"
 "And {n} more." = "Y {n} más."
 "To load them, install or turn on what they need, or move them below it in the load order, then start NVForever again. This is not shown again until the list changes." = "Para cargarlos, instala o activa lo que necesitan, o muévelos por debajo de ello en el orden de carga, y vuelve a iniciar NVForever. Este aviso no se muestra de nuevo hasta que cambie la lista."
 
+# [design; engine/nvf-play/src/coop_listen.rs, lobby_settings.rs] Listen to Conversation (#5218): the prompt and the Lobby menu rows.
+"Listen to Conversation" = "Escuchar la conversación"
+"Listen to Conversations" = "Escuchar conversaciones"
+"On: you can listen in to another player's conversation, and they to yours. Off: neither; others see Wait for you." = "Sí: puedes escuchar la conversación de otro jugador y ellos la tuya. No: ninguna de las dos; los demás ven Esperar a ti."
+"Listeners' skills count in conversations" = "Las habilidades de los oyentes cuentan en las conversaciones"
+"On: a listener's higher skills and S.P.E.C.I.A.L. count in the checks of the conversation it listens to. Off: only the speaker's own count. The host's choice counts for all." = "Sí: las habilidades y atributos S.P.E.C.I.A.L. más altos de un oyente cuentan en las pruebas de la conversación que escucha. No: solo los de quien habla. El anfitrión elige para todos."
+
 # [design, #6511] The pause menu's Load and Save pages (engine/nvf-play/src/save_words.rs, pause.rs, pause/save_rename.rs). {n}, {h} and {m} are numbers, {ago} and {time} the lines above them, {kind} "manual", "quick", "auto" or "system", {name} a save's name.
 "{h} h {m} min" = "{h} h {m} min"
 "{n} min ago" = "hace {n} min"
