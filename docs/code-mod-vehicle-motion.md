@@ -263,7 +263,8 @@ wants to do something first, such as walk the player to its side, holds the pres
   is taken or the player is too far, dead, held or already seated. A co-op guest's mod asks
   the host (`asked`), who gives the seat. The host player gets seat 1, behind, only by asking
   for it, on the mod's own ride, while a guest drives it and the seat is free. They get off
-  when that guest does, and with the bike's crash.
+  when that guest does, and a crash throws them as it throws the guest. Behind another
+  player, host or guest, Activate gets off only up to a walking pace.
 - `vehicles.get_ride_place(handle)` is where a held ride stands on this side now: ground
   point, heading and seat points, front first.
 - `vehicles.get_ride_rotation(handle)` is how it lies there, `{ x, y, z, w }`. A declared

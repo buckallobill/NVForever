@@ -966,7 +966,8 @@ impl RemoteBike {
     }
 }
 
-/// A rider thrown off a bike this game moves for them: another player.
+/// Somebody thrown off a bike this game moves for another player: that player, or whoever sat
+/// behind them, the local player too.
 #[derive(Clone, Copy, Debug)]
 pub struct ThrownGuest {
     pub root: Entity,
@@ -1042,11 +1043,14 @@ struct HostPillion {
     driver_generation: u32,
     markers: (Entity, Option<Entity>),
     chase: Chase,
+    /// The bike threw them off, and [`RideToggle::take_thrown_guests`] says so: they stay as
+    /// they sat until the fall starts.
+    thrown: bool,
 }
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
-    /// Other players thrown off since [`RideToggle::take_thrown_guests`].
+    /// Riders thrown off other players' bikes since [`RideToggle::take_thrown_guests`].
     thrown_guests: Vec<ThrownGuest>,
     /// Wheelbases of the bikes that lie where they fell, for whoever stands one up.
     lying: std::collections::HashMap<Entity, f32>,
@@ -1927,7 +1931,7 @@ impl RideToggle {
         !self.thrown_guests.is_empty()
     }
 
-    /// The other players thrown off their bikes since the last call.
+    /// The riders thrown off other players' bikes since the last call.
     pub fn take_thrown_guests(&mut self) -> Vec<ThrownGuest> {
         std::mem::take(&mut self.thrown_guests)
     }
@@ -2252,6 +2256,28 @@ impl RideToggle {
 
     pub fn host_pillion_root(&self) -> Option<Entity> {
         self.host_pillion.as_ref().map(|rear| rear.root)
+    }
+
+    /// The bike threw the local player off behind another player, and the fall has not started.
+    pub fn host_pillion_thrown(&self, root: Entity) -> bool {
+        self.host_pillion.as_ref().is_some_and(|rear| rear.thrown && rear.root == root)
+    }
+
+    /// The local player, knocked down off the seat behind another player: gives the seat up
+    /// where the bike threw them, and how they sat.
+    pub fn fall_off_host_pillion(
+        &mut self,
+        seat: Option<&mut PlayerSeat>,
+        phys: Option<&mut PhysState>,
+        bridge: Option<&crate::codemod_p2d::Phase2dBridge>,
+    ) -> Option<RidePose> {
+        let pose = self.local_pillion_pose;
+        // No spot beside the bike: the body goes from the seat.
+        self.leave_host_pillion(seat, None, None, bridge);
+        if let Some(c) = phys.and_then(|p| p.player.as_mut()) {
+            c.carrier = None;
+        }
+        pose
     }
 
     /// Leave only our own reservation. A load or travel already chose the new feet.
@@ -3696,6 +3722,9 @@ const CHASSIS_BOXES: [([f32; 3], [f32; 3]); 3] = [
 
 /// A bike slower than this, game units/s, stands: its driver steps off.
 const LEAVE_SPEED: f32 = 8.0;
+/// [design] Behind somebody the bike is not the player's to stop. They step off up to a walking
+/// pace, game units/s, the host as any other player.
+const STEP_OFF_SPEED: f32 = 175.0;
 
 /// Feet on a bike, from its middle: forward and sideways reach, least and greatest height.
 const UNDERFOOT: [f32; 4] = [90.0, 32.0, 15.0, 110.0];
@@ -4083,6 +4112,13 @@ fn step_parked(
         ride.remote_bikes.remove(&guest.root);
         ride.downed.insert(guest.root, bike);
         ride.thrown_guests.push(guest);
+        // Whoever sits behind comes off with them, as fast.
+        if let Some(actor) = ride.pillion(guest.root) {
+            if let Some(rear) = ride.host_pillion.as_mut().filter(|r| r.root == guest.root && actor == FormId::PLAYER_REF.0) {
+                rear.thrown = true;
+            }
+            ride.thrown_guests.push(ThrownGuest { actor, ..guest });
+        }
     }
     for (root, pos, yaw, vel) in folded {
         let Some(suspension) = ride.parked.remove(&root) else { continue };
@@ -8304,6 +8340,9 @@ fn sync_seat(
     mut rider: Rider,
     time: Option<Res<Time>>,
 ) {
+    if ride.host_pillion.as_ref().is_some_and(|rear| rear.thrown) {
+        return;
+    }
     if ride.host_pillion.is_some() {
         if rider.seat.hold.is_none() || !rider.snap_pillion(&mut ride, &bikes) {
             rider.leave_pillion(&mut ride);
@@ -8376,13 +8415,16 @@ fn activate(
         input.just_pressed(Control::Activate)
     };
     if let Some(pillion_root) = ride.local_pillion {
+        // Behind somebody there is no brake to pull, and nobody steps off at speed.
+        if ride.riding_pillion() && (rider.seat.aloft || rider.seat.speed > STEP_OFF_SPEED) {
+            return pressed;
+        }
         if ride.host_pillion.is_some() {
             if pressed {
                 rider.leave_pillion(&mut ride);
             }
             return pressed;
         }
-        // Behind somebody there is no brake to pull.
         let rolls = ride.guest_driver_speed.is_some_and(|kmh| kmh.abs() / 3.6 * UNITS_PER_M > LEAVE_SPEED);
         if !ride.gets_off(pressed, rolls) {
             return pressed;
@@ -8537,6 +8579,7 @@ fn seat_for_mod(
         let (actor, driver_generation) = (driver.actor, driver.generation);
         ride.host_pillion = Some(HostPillion {
             root, token, driver_generation, markers: (mesh.rider, mesh.seat_rear), chase: default(),
+            thrown: false,
         });
         ride.set_pillion(root, Some(FormId::PLAYER_REF.0));
         ride.set_local_pillion(Some(root), None);
@@ -9851,6 +9894,51 @@ mod tests {
         let feet = Vec3::from_array(app.world().resource::<Player>().feet);
         assert!((feet.z - bike.z - 24.0).abs() < 0.01, "{feet} beside {bike}");
         assert!((feet.truncate().distance(bike.truncate()) - GET_OFF_SIDE).abs() < 0.01);
+    }
+
+    #[test]
+    fn nobody_steps_off_from_behind_above_a_walking_pace() {
+        // The host behind a guest.
+        let (mut app, root, bridge) = guest_at_bars();
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+        for (speed, stays) in [(STEP_OFF_SPEED + 1.0, true), (STEP_OFF_SPEED - 1.0, false)] {
+            app.world_mut().resource_mut::<RideToggle>().remote_bikes.get_mut(&root).unwrap().speed = speed;
+            use_frame(&mut app, true);
+            assert_eq!(app.world().resource::<RideToggle>().host_pillion_root().is_some(), stays, "{speed}");
+        }
+        // A guest behind the host or another guest. One at the bars brakes as before.
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.set_coop_guest(true);
+        ride.set_local_pillion(Some(root), None);
+        for (speed, off) in [(STEP_OFF_SPEED + 1.0, None), (STEP_OFF_SPEED - 1.0, Some(root))] {
+            app.world_mut().resource_mut::<PlayerSeat>().speed = speed;
+            use_frame(&mut app, true);
+            assert_eq!(app.world_mut().resource_mut::<RideToggle>().take_guest_bike_toggle(), off, "{speed}");
+        }
+    }
+
+    #[test]
+    fn the_host_thrown_off_the_back_falls_from_the_seat() {
+        let (mut app, root, bridge) = guest_at_bars();
+        assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
+        let world = app.world_mut();
+        let sat = world.resource::<RideToggle>().pose().unwrap();
+        let feet = world.resource::<Player>().feet;
+        assert!(!world.resource::<RideToggle>().host_pillion_thrown(root));
+        // The crash took the driver away. The seat holds until the fall starts.
+        let mut ride = world.resource_mut::<RideToggle>();
+        ride.remote_bikes.remove(&root);
+        ride.host_pillion.as_mut().unwrap().thrown = true;
+        world.run_system_cached(sync_seat).unwrap();
+        assert!(world.resource::<RideToggle>().host_pillion_thrown(root));
+        assert!(world.resource::<PlayerSeat>().hold.is_some());
+        let mut seat = world.remove_resource::<PlayerSeat>().unwrap();
+        let mut ride = world.resource_mut::<RideToggle>();
+        let pose = ride.fall_off_host_pillion(Some(&mut seat), None, Some(&bridge)).unwrap();
+        assert_eq!(pose.rider, sat.rider);
+        assert!(!ride.carries_player() && ride.pillion(root).is_none() && !ride.host_pillion_thrown(root));
+        assert!(seat.hold.is_none() && !seat.seated && !seat.game);
+        assert_eq!(world.resource::<Player>().feet, feet, "not put beside the bike");
     }
 
     #[test]
@@ -12693,6 +12781,7 @@ mod tests {
         let (mut world, root) = bare_bike_world(&floor, Vec3::Z * 4000.0);
         world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
         assert!(world.resource_mut::<RideToggle>().reserve_driver(root, 42));
+        world.resource_mut::<RideToggle>().set_pillion(root, Some(43));
         for _ in 0..600 {
             guest_steers(&mut world, root, 0.0, false);
             if world.resource::<RideToggle>().has_thrown_guests() {
@@ -12701,7 +12790,9 @@ mod tests {
         }
         let mut ride = world.resource_mut::<RideToggle>();
         let thrown = ride.take_thrown_guests();
-        assert_eq!(thrown.iter().map(|t| (t.root, t.actor)).collect::<Vec<_>>(), [(root, 42)]);
+        assert_eq!(thrown.iter().map(|t| (t.root, t.actor)).collect::<Vec<_>>(), [(root, 42), (root, 43)]);
+        assert_eq!((thrown[0].velocity, thrown[0].spin), (thrown[1].velocity, thrown[1].spin), "as fast as the driver");
+        ride.set_pillion(root, None);
         assert!(ride.remote_driver(root).is_none() && ride.downed.contains_key(&root));
         assert!(!ride.has_thrown_guests());
 

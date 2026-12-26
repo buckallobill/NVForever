@@ -1747,7 +1747,7 @@ pub fn drive_passengers(
     // A leave and re-entry can arrive together. Reconcile the reservation
     // before publishing the table, even when the driver actor is unchanged.
     if let Some(ride) = world_p.ride.as_deref_mut() {
-        if let Some(root) = ride.host_pillion_root().filter(|_| !ride.host_pillion_live()) {
+        if let Some(root) = ride.host_pillion_root().filter(|&root| !ride.host_pillion_live() && !ride.host_pillion_thrown(root)) {
             ride.leave_host_pillion(
                 world_p.player_seat.as_deref_mut(), world_p.player.as_deref_mut(),
                 world_p.phys.as_deref_mut(), world_p.bridge2d.as_deref(),

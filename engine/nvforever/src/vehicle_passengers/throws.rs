@@ -265,22 +265,46 @@ impl ThrowWorld<'_, '_> {
         }
     }
 
-    /// On the host: a player whose bike it moves came off it.
+    /// On the host: a player whose bike it moves came off it, or somebody behind them.
     fn guest_off(&mut self, bridge: &Phase2dBridge, thrown: ThrownGuest) {
         let ThrownGuest { root, actor, velocity, spin, out } = thrown;
-        let Some(peer) = self.state.peer_of(actor) else { return };
+        let own = actor == PLAYER_REF;
+        if own && !self.ride.as_deref().is_some_and(|r| r.host_pillion_thrown(root)) {
+            return;
+        }
+        let Some(peer) = (if own { Some(0) } else { self.state.peer_of(actor) }) else { return };
         let key = self.tokens.get(root).ok().and_then(|t| bridge.bound_ride_key(t.0));
         let seat = VehicleOccupant::Player(peer);
         let vehicle_id = key.map(|key| mount_seat_id(&key))
             .or_else(|| self.state.seats.iter().find_map(|(&(vid, sidx), &occ)| (sidx == 0 && occ == seat).then_some(vid)));
+        // Not knocked down, they step off as from a bike that stands.
+        if own && (vehicle_id.is_none() || !self.knock_down(PLAYER_REF, velocity)) {
+            if let Some(ride) = self.ride.as_deref_mut() {
+                ride.leave_host_pillion(self.seat.as_deref_mut(), self.player.as_deref_mut(), self.phys.as_deref_mut(), Some(bridge));
+            }
+            self.state.seats.retain(|_, occ| *occ != seat);
+            return;
+        }
         let Some(vehicle_id) = vehicle_id else { return };
         self.state.seats.retain(|&(vid, _), occ| vid != vehicle_id || *occ != seat);
+        if let Some(ride) = self.ride.as_deref_mut().filter(|r| !own && r.pillion(root) == Some(actor)) {
+            ride.set_pillion(root, None);
+        }
         info!("vehicle seat: {actor:08X} thrown off their bike at ({:.0}, {:.0}, {:.0}) units/s", velocity[0], velocity[1], velocity[2]);
-        if let Some(chassis) = self.ride.as_deref().and_then(|r| r.chassis_ref(root)) {
-            self.mark(actor, Some(chassis), out, spin);
+        let chassis = self.ride.as_deref().and_then(|r| r.chassis_ref(root));
+        if own {
+            let pose = self.ride.as_deref_mut()
+                .and_then(|r| r.fall_off_host_pillion(self.seat.as_deref_mut(), self.phys.as_deref_mut(), Some(bridge)));
+            self.player_falls(pose.map(|pose| Seated { pose, root, age: 0.0 }), chassis, out, (velocity, spin), None);
+        } else if chassis.is_some() {
+            self.mark(actor, chassis, out, spin);
         }
         if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
-            t.replica_shoves.insert(actor, (velocity, 2.0));
+            if own {
+                t.own_throw_told = true;
+            } else {
+                t.replica_shoves.insert(actor, (velocity, 2.0));
+            }
             let msg = SeatWireMsg::Throw { vehicle_id, peer, actor, velocity, spin, out };
             t.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
         }
