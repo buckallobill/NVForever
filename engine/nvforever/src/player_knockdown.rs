@@ -462,8 +462,10 @@ fn hold_pose(
             Some(p) => {
                 let from = p.player.as_ref().map_or(player.feet, |c| c.feet);
                 let to = [from[0] + step.x, from[1] + step.y, from[2]];
-                p.place_player(to, 60.0, 1000.0);
-                player.feet = p.player.as_ref().map_or(to, |c| c.feet);
+                if !move_on_support(p, player, to) {
+                    // No ground or no room there: the player stays, and the foot slides that much instead.
+                    plant.at -= space::to_bevy([step.x, step.y, 0.0]);
+                }
             }
             None => player.feet = [player.feet[0] + step.x, player.feet[1] + step.y, player.feet[2]],
         }
@@ -955,6 +957,19 @@ fn up_spots(feet: [f32; 3], from: Option<[f32; 3]>) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Put the player at `to` if they can stand there, on the very ground that was found: no higher or lower than a step,
+/// or than a slope of 45 degrees over that way. Looked for again from higher and farther, it could be another storey's.
+fn move_on_support(p: &mut PhysState, player: &mut Player, to: [f32; 3]) -> bool {
+    let Some(c) = p.player.as_ref() else { return false };
+    let Ok(spot) = p.world.character_spot(c, to) else { return false };
+    let way = (to[0] - c.feet[0]).hypot(to[1] - c.feet[1]);
+    if (spot[2] - c.feet[2]).abs() > c.params.step_height.max(way) {
+        return false;
+    }
+    nvf_play::codemod_p2d::place_dismounted_player(p, player, spot);
+    true
+}
+
 /// Whether the player's shape has somewhere to stand at `feet`. Nothing to stand on there
 /// counts as room: there is no saying, so the player is left where they are.
 fn has_room(p: &mut PhysState, feet: [f32; 3]) -> bool {
@@ -1315,7 +1330,9 @@ pub(crate) fn watch(
                             player.heading = heading;
                             kd.relaid = true;
                             if let Some(p) = phys.as_deref_mut() {
-                                if !d.modded || has_room(p, feet) {
+                                if d.modded {
+                                    move_on_support(p, &mut player, feet);
+                                } else {
                                     p.place_player(feet, 60.0, 1000.0);
                                     player.feet = p.player.as_ref().map_or(feet, |c| c.feet);
                                 }
@@ -2132,6 +2149,18 @@ mod tests {
             assert!(off, "{dt}: the car has gone");
             assert!(climb < 12.0, "{dt}: climbed {climb}");
         }
+    }
+
+    #[test]
+    fn an_unsupported_getup_step_does_not_move_the_player() {
+        let mut p = PhysState::default();
+        let mut player = Player { feet: [0.0; 3], heading: 0.0, pitch: 0.0, eye_height: 100.0, body_eye: None, body_view: None, placed: None };
+        let at = [2.0, 3.0, 50.0];
+        player.feet = at;
+        p.place_player(at, 1.0, 1.0);
+        assert!(!move_on_support(&mut p, &mut player, [9.0, 3.0, 50.0]));
+        assert_eq!(player.feet, at);
+        assert_eq!(p.player.as_ref().unwrap().feet, at);
     }
 
     /// With no room under the body, a thrown player looks back the way they came first and
