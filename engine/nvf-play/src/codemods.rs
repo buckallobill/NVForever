@@ -626,9 +626,6 @@ impl Launch {
         if let Some(bridge) = self.phase2a.clone() {
             self.set_phase2a_bridge(bridge);
         }
-        if let Some(bridge) = self.phase3a.clone() {
-            self.set_phase3a_bridge(bridge);
-        }
         if let Some(bridge) = self.phase4a.clone() {
             self.set_phase4a_bridge(bridge);
         }
@@ -705,16 +702,17 @@ impl Launch {
 
     pub fn set_phase3a_bridge(&mut self, bridge: crate::codemod_p3a::Phase3aBridge) {
         self.phase3a = Some(bridge);
-        self.tell_net_mods();
+        self.tell_net_mods(|_| true);
     }
 
     /// Give the co-op side the mods that are on and what each may do. Again whenever that
-    /// changes: the other players compare their mods with these.
-    fn tell_net_mods(&self) {
+    /// changes: the other players compare their mods with these. `active`: whether a planned mod
+    /// runs; one that did not start is not listed and may do nothing with an inventory.
+    fn tell_net_mods(&self, active: impl Fn(&str) -> bool) {
         let Some(bridge) = &self.phase3a else { return };
         let mut manifests = Vec::new();
         let mut inventory_permissions = std::collections::BTreeMap::new();
-        for id in &self.plan.order {
+        for id in self.plan.order.iter().filter(|id| active(id)) {
             if let Some(package) = self.discovery.packages.get(id) {
                 if package.manifest.permissions.contains("net.sync") {
                     if let Ok(sha256) = package.package_digest(Some(&self.vfs)) {
@@ -1180,6 +1178,7 @@ pub(crate) fn sync_live_session(world: &mut World) -> bool {
                                     PlannedState::Enabled
                                 };
                             }
+                            launch.tell_net_mods(|id| session.loaded_version(id).is_some());
                             applied = true;
                         }
                     } else {
@@ -1195,9 +1194,6 @@ pub(crate) fn sync_live_session(world: &mut World) -> bool {
                 });
             }
         });
-        if applied {
-            launch.tell_net_mods();
-        }
     });
     applied
 }
@@ -1448,6 +1444,7 @@ impl Session {
                     Err(error) => warn!("codemod[host]: initialization failed: {error:#}"),
                 }
             }
+            launch.tell_net_mods(|id| session.loaded_version(id).is_some());
         }
         if let (Some(bytes), Some(bridge)) = (saved_place_v1.as_deref(), session.phase4c_world.as_ref()) {
             if let Err(err) = bridge.restore_place_state_v1(bytes) {
@@ -2018,6 +2015,7 @@ pub fn refresh_mods(
         ..Refreshed::default()
     };
     let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()), sim) else {
+        launch.tell_net_mods(|_| true);
         return Some(Ok(done));
     };
     done.live = true;
@@ -2040,6 +2038,7 @@ pub fn refresh_mods(
                         status.state = PlannedState::Faulted(error);
                     }
                 }
+                launch.tell_net_mods(|id| session.loaded_version(id).is_some());
             }
             None => {
                 let records = rt

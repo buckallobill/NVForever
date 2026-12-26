@@ -253,6 +253,26 @@ fn live_toggle_retires_guest_box_and_keeps_shutdown_write() {
 }
 
 #[test]
+fn a_failed_live_load_is_absent_from_the_mod_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = EngineHome::new(tmp.path());
+    // Valid component, missing the gameplay exports.
+    let dir = installed(&home, "missing-exports", &["net.sync"], &wat::parse_str("(component)").unwrap());
+    let file = dir.join("codemod.toml");
+    let manifest = fs::read_to_string(&file).unwrap().replace(r#"api = "0.1""#, r#"api = "0.3""#);
+    fs::write(file, manifest).unwrap();
+    let mut launch = discover(&home);
+    let bridge = crate::codemod_p3a::Phase3aBridge::new();
+    launch.set_phase3a_bridge(bridge.clone());
+    let mut app = script_app(launch, ScriptState::over_no_plugins());
+    let world = app.world_mut();
+    world.resource_mut::<Launch>().set_enabled("missing-exports", Some("net.sync")).unwrap();
+    assert!(world.resource::<Launch>().any_enabled());
+    assert!(sync_live_session(world));
+    assert!(bridge.local_manifests().is_empty());
+}
+
+#[test]
 fn codemod_live_toggle_syncs_session_without_save_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let home = EngineHome::new(tmp.path());
