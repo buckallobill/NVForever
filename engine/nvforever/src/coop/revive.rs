@@ -14,7 +14,7 @@
 //!   got up differ (each game runs its own ragdoll): the difference is taken off over the
 //!   second half of the clip, while the body rises, so the puppet ends on its player
 //!   without a snap [design: adjust discrepancies while they get up, try not
-//!   to snap/teleport] ([`BLEND_FROM`]). A corpse that stays down is left where it lies. It starts when the revived player's own body starts (its state stops
+//!   to snap/teleport] ([`gap_left`]). A corpse that stays down is left where it lies. It starts when the revived player's own body starts (its state stops
 //!   saying `flag::LYING`), so both screens see it get up together. Without a body, a ragdoll pose or a clip, the puppet is drawn anew
 //!   standing, as before. Log: `co-op: <name> gets up face up (<clip>, 2.3 s)`.
 //! - **Reviving one.** This player's revive waits for the downed player's game to take it
@@ -29,7 +29,7 @@ use super::{label, Coop, Puppet};
 use fnv_sim::FormId;
 use fnv_util::words::{tr, trf};
 use nvf_coop::net::revive_answer;
-use crate::knockouts::{bone, face_up, pelvis_head};
+use crate::knockouts::{bone, face_up, gap_left, pelvis_head};
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Locomotion};
 use crate::ragdoll::{Corpse, Ragdolls};
@@ -136,23 +136,8 @@ pub(super) enum Rising {
     Align { pelvis: Vec3, head: Vec3, length: f32 },
     /// The clip plays from `start` for `length` seconds (of `Time`); `turn` and `shift`
     /// are what laying it over the body added to the puppet's standing transform, taken
-    /// off from [`BLEND_FROM`] of the clip on.
+    /// off over the rising part of the clip ([`gap_left`]).
     Up { start: f32, length: f32, turn: Quat, shift: Vec3 },
-}
-
-/// The share of the get-up clip after which the puppet is moved from where its body lay
-/// toward its player, finished at the clip's end [design: the lying part of the clip is
-/// not slid along the ground; the rising part hides the move].
-const BLEND_FROM: f32 = 0.4;
-
-/// How much of the lay-over is left at time `t` of a get-up of `length` seconds: 1 until
-/// [`BLEND_FROM`] of it, then down to 0 at its end, eased.
-fn left(t: f32, length: f32) -> f32 {
-    if length <= 0.0 {
-        return 0.0;
-    }
-    let u = ((t / length - BLEND_FROM) / (1.0 - BLEND_FROM)).clamp(0.0, 1.0);
-    1.0 - u * u * (3.0 - 2.0 * u)
 }
 
 /// A get-up that has not started this long after the revive is given up: the puppet is
@@ -255,7 +240,7 @@ pub(super) fn bodies(
                 // Toward where its player stands now (as the puppet will be drawn when
                 // the clip ends), the lay-over taken off as the body rises.
                 if let Some((_, feet, yaw, _)) = p.pose(now - super::DELAY) {
-                    let k = left(now - start, length);
+                    let k = gap_left(now - start, length);
                     t.rotation = (Quat::IDENTITY.slerp(turn, k) * Quat::from_rotation_z(-yaw)).normalize();
                     t.translation = Vec3::from_array(feet) + shift * k;
                 }
@@ -392,16 +377,16 @@ mod tests {
     /// clip's end: no jump when the puppet follows its player again.
     #[test]
     fn the_lay_over_is_taken_off_while_the_body_rises() {
-        assert_eq!(left(0.0, 2.0), 1.0);
-        assert_eq!(left(0.8, 2.0), 1.0, "still lying: not slid along the ground");
-        let mid = left(1.4, 2.0);
+        assert_eq!(gap_left(0.0, 2.0), 1.0);
+        assert_eq!(gap_left(0.8, 2.0), 1.0, "still lying: not slid along the ground");
+        let mid = gap_left(1.4, 2.0);
         assert!(mid > 0.0 && mid < 1.0, "half way through the rise: {mid}");
-        assert!(left(1.9, 2.0) < 0.05, "nearly there at the end");
-        assert_eq!(left(2.0, 2.0), 0.0, "on its player when the clip ends");
-        assert_eq!(left(5.0, 2.0), 0.0);
+        assert!(gap_left(1.9, 2.0) < 0.05, "nearly there at the end");
+        assert_eq!(gap_left(2.0, 2.0), 0.0, "on its player when the clip ends");
+        assert_eq!(gap_left(5.0, 2.0), 0.0);
         let mut last = 1.0;
         for i in 0..=40 {
-            let k = left(i as f32 * 0.05, 2.0);
+            let k = gap_left(i as f32 * 0.05, 2.0);
             assert!(k <= last, "never back");
             assert!(last - k < 0.1, "no step larger than a tenth in 0.05 s");
             last = k;
