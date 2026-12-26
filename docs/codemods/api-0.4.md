@@ -760,6 +760,41 @@ objects, depth 64, 128 joints of up to 96 bytes, 192 parts, 120000 vertices,
 240000 triangles and 64 texture roles. Private DDS files have a 32 MiB
 combined budget per rig, 4096 pixels per side (1024 for cubes).
 
+## Rig cutouts
+
+[documented: `rig-joints.set-rig-cutouts` in `schemas/codemod/wit-v04/world.wit`,
+`engine/nvforever/src/codemod_anim_ik/cutouts.rs`] Gameplay 0.4 with
+`anim.rig` in both lists. Use a local owned rig on each machine.
+
+```luau
+type RigCutout = {center: Vec3, half_extents: Vec3}
+-- anim_ik.set_rig_cutouts(rig: AnimIkOwnedHandle, joint: string,
+--     volumes: {RigCutout}) -> (boolean?, HostError?)
+local ok, err = anim_ik.set_rig_cutouts(rig, "Panel", {
+    {center={x=0,y=0,z=20}, half_extents={x=10,y=3,z=16}},
+})
+-- Restore the original meshes.
+anim_ik.set_rig_cutouts(rig, "Panel", {})
+```
+
+[documented: `crates/fnv-codemod/src/phase3e.rs`] Each call replaces the
+rig's entire list with up to four axis-aligned boxes. Use finite centers
+within ±100000 per axis and half extents from 0.001 to 8192. Include the
+joint in the NIF spawn selection. Coordinates use the joint's original local
+axes and units (Z up for NIF, Y up for glTF), before the rig's scale and pose.
+
+[documented: `cutouts.rs`, `engine/nvf-play/src/codemod_p3e.rs`] The last
+write per rig before a draw wins. Success acknowledges staging. The renderer
+clips rigid triangle lists under the joint in bind pose and interpolates
+vertex attributes on the edges. The openings move with the parts in colour,
+depth and shadow passes. Skinned and morphing primitives are skipped. No
+caps are added. Specify collision shapes separately. Weapon target bounds
+are unchanged. Unknown joints, unsupported streams or exceeding the budget
+(120000 source vertices, 240000 triangles, 120000 new vertices per edit)
+log a warning and leave the previous result in place. Submit at spawn when
+possible. A later first edit can reopen the NIF. Clearing or destroying the
+rig releases its cached originals. No save or network state is added.
+
 ## Rigs drawn between writes, and joints held at a bone
 
 A mod writes its rig once a movement step; the screen draws more often than that,

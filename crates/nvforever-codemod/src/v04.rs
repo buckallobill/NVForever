@@ -98,7 +98,7 @@ pub mod bindings {
 
 pub use anim_events::AnimKey;
 pub use rig_chains::{RigChainDrive, RigChainSpec};
-pub use rig_joints::{JointTie, NifRigSpec, RigDrawing};
+pub use rig_joints::{JointTie, NifRigSpec, RigCutout, RigDrawing};
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,

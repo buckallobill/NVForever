@@ -277,6 +277,23 @@ pub struct ActiveRagdollSpec {
     pub max_angle_deg: f32,
 }
 
+/// A box in the named joint's bind axes, before the world transform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RigCutout {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+pub fn validate_cutouts(volumes: &[RigCutout]) -> Result<(), String> {
+    if volumes.len() > 4 || volumes.iter().any(|v| {
+        v.center.iter().any(|x| !x.is_finite() || x.abs() > 100_000.)
+            || v.half_extents.iter().any(|x| !(0.001..=8192.).contains(x))
+    }) {
+        return Err("expected up to four boxes, centers within +/-100000 and half extents 0.001..8192".into());
+    }
+    Ok(())
+}
+
 /// Committed Phase 3E command emitted by a guest call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3eCommand {
@@ -316,6 +333,7 @@ pub enum Phase3eCommand {
         joint_name: String,
     },
     RigChain { token: HandleToken, id: String, change: ChainChange },
+    SetRigCutouts { token: HandleToken, joint: String, volumes: Vec<RigCutout> },
     SetRigDrawing { token: HandleToken, drawing: RigDrawing },
     /// What the rig is struck as ([`crate::phase2d::hit_material`]).
     SetRigHitMaterial { token: HandleToken, material: Option<&'static str> },

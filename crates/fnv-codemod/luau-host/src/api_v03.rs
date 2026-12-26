@@ -958,6 +958,23 @@ fn install_rig_joints(lua: &Lua, aik: &Table) -> Result<()> {
             Err(e) => multi_err(lua, e),
         }
     })?)?;
+    aik.set("set_rig_cutouts", lua.create_function(|lua, (handle, joint, list): (Value, String, Table)| {
+        let count = list.pairs::<Value, Value>().take(5).count();
+        let volumes = list.sequence_values::<Table>().take(5).map(|item| {
+            let item = item?;
+            Ok(rig_joints::RigCutout {
+                center: parse_vec3(&item.get::<Value>("center")?, "center")?,
+                half_extents: parse_vec3(&item.get::<Value>("half_extents")?, "half_extents")?,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        if volumes.len() != count {
+            return Err(Error::runtime("volumes must be a dense array"));
+        }
+        match rig_joints::set_rig_cutouts(extract_anim_ik_handle(&handle)?, &joint, &volumes) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
     aik.set("set_rig_drawing", lua.create_function(|lua, (handle, drawing): (Value, String)| {
         let drawing = match drawing.as_str() {
             "ahead" => rig_joints::RigDrawing::Ahead,

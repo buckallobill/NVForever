@@ -2236,6 +2236,7 @@ impl ScopeState {
                     | Phase3eCommand::SetRigJointOverride { .. }
                     | Phase3eCommand::ClearRigJointOverride { .. }
                     | Phase3eCommand::RigChain { .. }
+                    | Phase3eCommand::SetRigCutouts { .. }
                     | Phase3eCommand::SetRigDrawing { .. }
                     | Phase3eCommand::SetRigHitMaterial { .. }
                     | Phase3eCommand::TieRigJoint { .. }

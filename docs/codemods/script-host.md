@@ -18,7 +18,7 @@ Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts.
 
 For API 0.4, [owned rigs and moving spaces](api-0.4.md#walking-on-an-owned-rig-experimental)
 use the gameplay instance. Include `anim.rig` in both permission lists for
-`anim_ik.spawn_nif_rig`. Add `world.walk` to both for `rig_collision.enter_space`,
+`anim_ik.spawn_nif_rig` and [`anim_ik.set_rig_cutouts`](api-0.4.md#rig-cutouts). Add `world.walk` to both for `rig_collision.enter_space`,
 `drive_space`, `space_state` and `leave_space`. For co-op add `net.sync` to both lists and
 use `rig_collision.draw_walker(rig, peer, ticket, pose)` on each machine,
 including the host. See [co-op walkers](api-0.4.md#co-op-walkers) for the

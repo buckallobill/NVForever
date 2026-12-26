@@ -39,6 +39,7 @@ use fnv_codemod::phase3e::{
 };
 
 mod chains;
+mod cutouts;
 mod nif;
 mod ties;
 
@@ -265,8 +266,8 @@ impl WriteLag {
 
 #[derive(Default)]
 pub(crate) struct RigTracks {
-    /// Interpret joint deltas on the source NIF's Z-up axes.
-    nif_axes: bool,
+    /// Keep the original request for a first cut after render-only upload.
+    nif: Option<(String, fnv_codemod::phase3e::NifSelection)>,
     drawing: RigDrawing,
     lag: WriteLag,
     root: TickTrack<PoseSample>,
@@ -833,7 +834,7 @@ fn evaluate_rig_blend_tree(rig: &LiveSkinnedRig, clock: Option<TickClock>, autho
     for (&node_idx, ov) in &rig.joint_overrides {
         if let Some(tf) = out.get_mut(&node_idx) {
             let mut ov = rig.tracks.joint(node_idx, *ov, clock);
-            if rig.tracks.nif_axes {
+            if rig.tracks.nif.is_some() {
                 ov = nif::joint_sample(ov);
             }
             let w = ov.weight.clamp(0.0, 1.0);
@@ -1091,7 +1092,7 @@ fn resolve_actor_entity(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
-    mut nif_assets: nif::RigAssets,
+    (mut nif_assets, cut_sources): (nif::RigAssets, Query<&cutouts::Originals>),
     mounts: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
@@ -1164,7 +1165,7 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
-                            tracks: RigTracks { nif_axes: nif.is_some(), ..default() },
+                            tracks: RigTracks { nif: nif.map(|n| (spec.asset_path, n)), ..default() },
                             morphs: spawned.morphs,
                             vats_ref_id: None,
                             hit_material: None,
@@ -1280,6 +1281,30 @@ fn drain_anim_ik_ops(
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     rig.tracks.drawing = drawing;
                 }
+            }
+            Phase3eEngineOp::SetRigCutouts { owner, token, joint, volumes } => {
+                let Some(rig) = runtime.rigs.get(&(owner, token)) else { continue };
+                let Some(node) = rig.find_node_index(&joint) else {
+                    warn!("codemod[anim-ik]: unknown cutout joint {joint:?}");
+                    continue;
+                };
+                let cached = cut_sources.get(rig.root).ok();
+                if cached.is_some_and(|c| c.matches(node, &volumes)) { continue; }
+                // A cut in the spawn callback can read the fresh meshes directly.
+                let mut reload = None;
+                if let Some((path, selection)) = &rig.tracks.nif {
+                    if !volumes.is_empty() && cached.is_none() && transforms.get(rig.root).is_ok() {
+                        let Some(b2a) = p2a.as_deref() else { continue };
+                        match nif_assets.prepare(b2a, &rig.owner.mod_id, path, selection, &mut images) {
+                            Ok(model) => reload = Some(model.parts),
+                            Err(e) => {
+                                warn!("codemod[anim-ik]: cannot reopen {path:?} for cutouts: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                }
+                cutouts::queue(&mut commands, rig, node, volumes, reload);
             }
             Phase3eEngineOp::SetRigHitMaterial { owner, token, material } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
@@ -2561,7 +2586,7 @@ mod tests {
         assert_eq!(at(6, 0.5, -0.25), 0.625);
     }
 
-    fn bare_rig(owner: OwnerScope) -> LiveSkinnedRig {
+    pub(super) fn bare_rig(owner: OwnerScope) -> LiveSkinnedRig {
         LiveSkinnedRig {
             owner,
             root: Entity::PLACEHOLDER,

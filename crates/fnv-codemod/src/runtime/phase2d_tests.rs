@@ -1376,7 +1376,7 @@ end
 fn moving_space_writes_are_scoped_and_bounded_on_host_and_guest() {
     use crate::phase2d::SpaceEdit;
     let component = super::script_host::bundled();
-    for name in ["moving-spaces@0.4.0", "spawn-nif-rig", "draw-walker"] {
+    for name in ["moving-spaces@0.4.0", "spawn-nif-rig", "set-rig-cutouts", "draw-walker"] {
         assert!(component.windows(name.len()).any(|w| w == name.as_bytes()), "rebuild the bundled Luau host for {name}");
     }
     for guest in [false, true] {

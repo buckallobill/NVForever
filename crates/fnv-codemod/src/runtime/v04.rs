@@ -3475,6 +3475,26 @@ impl rig_joints::Host for Data {
         self.queue_rig(rig, Some(nif))
     }
 
+    fn set_rig_cutouts(
+        &mut self,
+        rig: super::v03::anim_ik::OwnedHandle,
+        joint: String,
+        volumes: Vec<rig_joints::RigCutout>,
+    ) -> Result<(), types::Error> {
+        self.rig_drawing_change(rig, |token| {
+            let joint = phase3e::validate_name("joint", &joint)?;
+            if volumes.len() > 4 {
+                return Err("at most four rig cutouts".into());
+            }
+            let volumes: Vec<_> = volumes.into_iter().map(|v| phase3e::RigCutout {
+                center: from_vec3(v.center),
+                half_extents: from_vec3(v.half_extents),
+            }).collect();
+            phase3e::validate_cutouts(&volumes)?;
+            Ok(phase3e::Phase3eCommand::SetRigCutouts { token, joint, volumes })
+        })
+    }
+
     fn set_rig_drawing(
         &mut self,
         handle: super::v03::anim_ik::OwnedHandle,

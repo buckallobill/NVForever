@@ -28,7 +28,7 @@ pub(super) fn failed(
     }
 }
 
-fn basis() -> Quat {
+pub(super) fn basis() -> Quat {
     Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)
 }
 
@@ -59,9 +59,17 @@ impl RigAssets<'_> {
         path: &str, selection: &NifSelection, root_transform: Transform,
         meshes: &mut Assets<Mesh>, images: &mut Assets<Image>,
     ) -> Result<SpawnedGltfRig, String> {
+        let model = self.prepare(bridge, owner, path, selection, images)?;
+        let materials = self.materials.as_deref_mut().ok_or("NIF materials unavailable")?;
+        Ok(spawn_parts(commands, root_transform, model, meshes, materials))
+    }
+
+    pub(super) fn prepare(
+        &mut self, bridge: &Phase2aBridge, owner: &str, path: &str,
+        selection: &NifSelection, images: &mut Assets<Image>,
+    ) -> Result<rig::Prepared, String> {
         selection.validate(path)?;
         let data = self.data.as_deref().ok_or("game archives unavailable")?;
-        let materials = self.materials.as_deref_mut().ok_or("NIF materials unavailable")?;
         let textures = self.textures.as_deref_mut().ok_or("texture cache unavailable")?;
         let private = path.starts_with("assets/");
         let bytes = if private {
@@ -71,15 +79,14 @@ impl RigAssets<'_> {
                 .ok_or_else(|| format!("no mounted NIF {path:?}"))?
                 .map_err(|e| format!("bounded NIF read: {e}"))?
         };
-        let model = rig::prepare(
+        rig::prepare(
             &bytes, selection.root_node.as_deref(), selection.joints.as_deref(), data,
             (textures, images, self.formats.as_deref()),
             |name, limit| {
                 if !private || !name.ends_with(".dds") { return Ok(None); }
                 bridge.read_optional_mod_dds(owner, name, limit)
             },
-        )?;
-        Ok(spawn_parts(commands, root_transform, model, meshes, materials))
+        )
     }
 }
 

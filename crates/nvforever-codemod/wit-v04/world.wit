@@ -1551,6 +1551,13 @@ interface rig-joints {
     }
     spawn-nif-rig: func(spec: nif-rig-spec) -> result<owned-handle, error>;
 
+    /// Replace bind-local openings on rigid geometry under this joint. Empty restores.
+    record rig-cutout {
+        center: vec3,
+        half-extents: vec3,
+    }
+    set-rig-cutouts: func(rig: owned-handle, joint: string, volumes: list<rig-cutout>) -> result<_, error>;
+
     /// Where the rig is drawn between the mod's writes (its place, joints and IK targets).
     enum rig-drawing {
         /// Between the writes, and on along the last movement for at most two steps while

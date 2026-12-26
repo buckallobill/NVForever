@@ -303,6 +303,7 @@ fn inherited_anim_ik_has_no_chain_or_joint_calls_before_v04() {
 function on_init()
     assert(type(anim_ik.spawn_skinned_rig) == "function")
     assert(anim_ik.spawn_nif_rig == nil)
+    assert(anim_ik.set_rig_cutouts == nil)
     assert(not rig_collision or (not rig_collision.enter_space and not rig_collision.drive_space
         and not rig_collision.space_state and not rig_collision.leave_space and not rig_collision.draw_walker))
     assert(anim_ik.set_rig_chain == nil)
@@ -537,6 +538,43 @@ end
 "#));
     let (_, rec, _) = run_pkg(tmp.path(), pkg);
     assert!(rec.commands().is_empty());
+}
+
+#[test]
+fn cutouts_require_a_live_owned_rig_and_bounded_dense_boxes() {
+    use crate::phase3e::{RigCutout, validate_cutouts};
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "openings", "0.4", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local p = {x=0,y=0,z=0}
+    local r = assert(anim_ik.spawn_nif_rig({asset_path="meshes/panel.nif", pos=p}))
+    local b = {center=p,half_extents={x=2,y=3,z=4}}
+    assert(not anim_ik.set_rig_cutouts(r,"",{b}))
+    assert(not anim_ik.set_rig_cutouts(r,"Panel",{b,b,b,b,b}))
+    assert(not anim_ik.set_rig_cutouts(r,"Panel",{{center=p,half_extents=p}}))
+    assert(not pcall(function() anim_ik.set_rig_cutouts(r,"Panel",{bad=b}) end))
+    assert(anim_ik.set_rig_cutouts(r,"Panel",{b}))
+    assert(anim_ik.set_rig_cutouts(r,"Panel",{}))
+    assert(anim_ik.destroy_skinned_rig(r))
+    assert(not anim_ik.set_rig_cutouts(r,"Panel",{b}))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    let commands = rec.commands();
+    let [Phase3eCommand::SpawnSkinnedRig { token, .. },
+         Phase3eCommand::SetRigCutouts { token: cut, joint, volumes },
+         Phase3eCommand::SetRigCutouts { token: clear, volumes: empty, .. },
+         Phase3eCommand::DestroySkinnedRig { .. }] = commands.as_slice()
+    else { panic!("{commands:?}") };
+    assert!(token == cut && token == clear && joint == "Panel" && empty.is_empty());
+    let b = RigCutout { center: [0.; 3], half_extents: [2., 3., 4.] };
+    assert_eq!(volumes.as_slice(), &[b]);
+    assert!(validate_cutouts(&[b; 4]).is_ok());
+    for invalid in [f32::NAN, f32::INFINITY, -1., 0., 8193.] {
+        assert!(validate_cutouts(&[RigCutout { half_extents: [invalid; 3], ..b }]).is_err());
+    }
+    assert!(validate_cutouts(&[RigCutout { center: [f32::NAN; 3], ..b }]).is_err());
 }
 
 #[test]
