@@ -58,9 +58,16 @@ use nvf_play::script::ScriptState;
 use nvf_play::{space, PlayerCamera};
 use std::collections::HashMap;
 
-/// Real seconds the getting up may take at most before the game is told it is over
+/// Seconds (clip time for careful falls) the getting up may take before the game is told it is over
 /// anyway (a clip that never started) [design: the clips last 2 s].
 pub const RISE_MAX: f32 = 4.0;
+
+/// How much of a frame of `dt` seconds the get-up clip plays (`idles.rs`): none while a menu holds the world, unless the
+/// body plays on under it, and at most a tenth of a second.
+fn rise_step(dt: f32, held: bool, under_menu: bool) -> f32 {
+    if held && !under_menu { 0.0 } else { dt.min(0.1) }
+}
+
 /// The get-up idles, by side (face up, face down) [observed: FalloutNV.esm IDLE records,
 /// unconscious.md §1].
 pub const GETUP_IDLES: [&str; 2] = ["GetUpFaceUp", "GetUpFaceDown"];
@@ -1361,6 +1368,12 @@ pub(crate) fn watch(
             if kd.clip.is_some() && idles.as_deref().and_then(|i| i.third.playing()).is_some_and(|p| Some(FormId(p.idle)) == *idle && stood(p.play.time(), p.play.keys.length)) {
                 rt.game.gaps.idle_stop_pov.push((me, fnv_game::idles::IdlePov::Third));
             }
+            // Discount time the body did not play, as in idles::drive and advance_player.
+            if d.modded {
+                let held = rt.game.menu.is_some() && !rt.game.world_runs_in_menu;
+                let under_menu = idles.as_deref().is_some_and(|i| i.under_menu);
+                *since += real.delta_secs() - rise_step(time.delta_secs(), held, under_menu);
+            }
             let over = (*seen && playing != *idle) || d.real - *since > RISE_MAX;
             if over {
                 if let Some(h) = kd.hold.as_mut() {
@@ -1586,6 +1599,14 @@ mod tests {
             last = now.rotation;
         }
         assert!(last.angle_between(to.rotation) < 0.001);
+    }
+
+    #[test]
+    fn the_rise_watchdog_counts_only_time_the_body_can_play() {
+        assert_eq!(rise_step(5.0, true, false), 0.0);
+        assert_eq!(rise_step(5.0, true, true), 0.1);
+        assert_eq!(rise_step(5.0, false, false), 0.1);
+        assert_eq!(rise_step(0.025, false, false), 0.025);
     }
 
     #[test]
