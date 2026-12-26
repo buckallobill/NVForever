@@ -89,7 +89,7 @@ pub(super) struct State {
     rig_intent: Option<u32>,
     arrivals: Vec<(u32, crate::coop_vehicles::Msg)>,
     outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
-    remote: Option<(HandleToken, u32, u8, u32)>,
+    remote: std::collections::VecDeque<(HandleToken, u32, u8, u32)>,
     follow: Option<Travel>,
     /// Co-op guest: the last trip asked for to stay with the host's vehicle.
     followed: Option<Travel>,
@@ -258,6 +258,7 @@ impl State {
         if self.policies.remove(&t).is_some_and(|p| p.enabled) {
             self.any_enabled = self.policies.values().any(|p| p.enabled);
         }
+        self.remote.retain(|&(token, ..)| token != t);
         self.rigs.remove(&t);
         self.colliders.remove(&t);
         self.bounds.remove(&t);
@@ -862,7 +863,7 @@ impl Phase2dBridge {
             .pending
             .as_ref()
             .map(|t| t.event.door)
-            .or_else(|| st.doors.remote.map(|r| r.3));
+            .or_else(|| st.doors.remote.front().map(|r| r.3));
         if st.doors.project.map(|p| p.0) == door {
             return;
         }
@@ -1461,7 +1462,7 @@ impl Phase2dBridge {
     }
     pub(crate) fn queue_rig_door(&self, actor: u32, peer: u8, door: u32) {
         let mut st = self.lock();
-        if st.coop_guest_mode || st.doors.remote.is_some() {
+        if st.coop_guest_mode || st.doors.remote.iter().any(|r| r.2 == peer) {
             return;
         }
         let mut rigs =
@@ -1472,7 +1473,7 @@ impl Phase2dBridge {
             return;
         };
         if rigs.next().is_none() {
-            st.doors.remote = Some((token, actor, peer, door));
+            st.doors.remote.push_back((token, actor, peer, door));
         }
     }
     pub(crate) fn follow_declared(
@@ -1591,8 +1592,8 @@ impl Phase2dBridge {
     }
     pub fn queue_driver_door(&self, t: HandleToken, actor: u32, peer: u8, door: u32) {
         let mut st = self.lock();
-        if !st.coop_guest_mode && st.doors.remote.is_none() {
-            st.doors.remote = Some((t, actor, peer, door));
+        if !st.coop_guest_mode && !st.doors.remote.iter().any(|r| r.2 == peer) {
+            st.doors.remote.push_back((t, actor, peer, door));
         }
     }
     pub fn follow_vehicle_door(&self, t: HandleToken, world: u32, pos: [f32; 3], rot: [f32; 4]) {
@@ -1699,10 +1700,13 @@ pub(crate) fn remote_doors(
             }
             return;
         }
-        let Some((token, actor, peer, door)) = st.doors.remote.take() else {
+        if st.doors.pending.is_some() {
+            return;
+        }
+        let Some((token, actor, peer, door)) = st.doors.remote.pop_front() else {
             return;
         };
-        if st.doors.pending.is_some() || here.interior.is_some() {
+        if here.interior.is_some() {
             return;
         }
         let Some(mount) = st.mount_for(token, actor) else {
@@ -2117,7 +2121,7 @@ pub(crate) mod tests {
             st.doors.replicate(&m, 42, 2, pos, rot);
         }
         bridge.queue_rig_door(99, 1, 42);
-        assert!(bridge.lock().doors.remote.is_none());
+        assert!(bridge.lock().doors.remote.is_empty());
         assert!(bridge.take_door_placement().is_none());
         let arrivals = bridge.take_declared_arrivals();
         assert_eq!(arrivals.len(), 1);
@@ -2207,6 +2211,27 @@ pub(crate) mod tests {
         let travel = Travel { world: Some(2), interior: None, feet: [500., 600., 10.], heading_deg: 0., pitch_deg: None };
         assert!(bridge.confirm_door(&mut sim, None, 42, travel, true));
         assert!(bridge.lock().doors.carries_player(&travel), "the trip takes them and the horse");
+    }
+
+    #[test]
+    fn three_drivers_can_request_doors_in_one_frame() {
+        let bridge = Phase2dBridge::new();
+        let owner = super::super::tests::owner("test");
+        let t = HandleToken::new(7).unwrap();
+        {
+            let mut st = bridge.lock();
+            st.doors.configure(owner.clone(), t, true, 4.);
+            st.doors.rider(owner, t, 99, Some([0.; 3]));
+        }
+        bridge.queue_rig_door(99, 1, 42);
+        bridge.queue_rig_door(99, 1, 42);
+        bridge.queue_driver_door(HandleToken::new(8).unwrap(), 100, 2, 43);
+        bridge.queue_driver_door(HandleToken::new(9).unwrap(), 101, 3, 44);
+        let mut st = bridge.lock();
+        assert_eq!(st.doors.remote.pop_front(), Some((t, 99, 1, 42)));
+        assert_eq!(st.doors.remote.pop_front().unwrap().2, 2);
+        assert_eq!(st.doors.remote.pop_front().unwrap().2, 3);
+        assert!(st.doors.remote.is_empty());
     }
 
     #[test]
