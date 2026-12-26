@@ -1016,6 +1016,11 @@ impl script::Host for Data {
                     _ => ParamKind::Any,
                 };
                 let value = host.call_function(game, &name, &ctx, args)?;
+                if name.eq_ignore_ascii_case("SetRideWobble")
+                    && game.gaps.ride_wobble_request.is_some_and(|pair| pair[0] > 0.0)
+                {
+                    game.gaps.ride_wobble_owner = Some(instance_id);
+                }
                 bridge::to_wit(value, kind).map_err(Into::into)
             })
             .await)

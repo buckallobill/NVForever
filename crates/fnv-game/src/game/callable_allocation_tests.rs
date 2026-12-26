@@ -396,6 +396,15 @@ fn a_code_mod_camera_ease_files_the_move() {
     }
     assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
     assert_eq!(g.gaps.ride_wobble_request, Some([0.0; 2]));
+    assert!(g.gaps.ride_wobble_clear, "asked for once and kept until the engine takes it");
+    // The mod that set it last takes it along, another one does not.
+    assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &wobble), Some(Ok(XVal::Num(0.0))));
+    (g.gaps.ride_wobble_owner, g.gaps.ride_wobble_clear) = (Some(3), false);
+    g.code_mod_purge_boxes(4);
+    assert_eq!((g.gaps.ride_wobble_request, g.gaps.ride_wobble_clear), (Some([650.0, 1600.0]), false));
+    g.code_mod_purge_boxes(3);
+    assert_eq!((g.gaps.ride_wobble_request, g.gaps.ride_wobble_owner), (None, None));
+    assert!(g.gaps.ride_wobble_clear);
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(10.0), XVal::Num(4.0), XVal::Num(0.8)]), Some(Ok(XVal::from_value(Value::ZERO))));
     assert_eq!(g.gaps.ride_rider_request, Some([10.0, 4.0, 0.8]));
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(-4.0)]), Some(Ok(XVal::from_value(Value::ZERO))));

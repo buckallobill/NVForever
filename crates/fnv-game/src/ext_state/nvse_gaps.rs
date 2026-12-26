@@ -89,6 +89,10 @@ pub struct GapsState {
     /// SetRideWobble's ask: the hit, in units a second lost, that starts a wobble and the one
     /// that counts full.
     pub ride_wobble_request: Option<[f32; 2]>,
+    /// Last writer, retained after the engine consumes the request.
+    pub ride_wobble_owner: Option<u64>,
+    /// Cancellation must survive a second request in the same frame.
+    pub ride_wobble_clear: bool,
     /// SetRideRider's ask: the rider's torso roll (degrees), hip shift (units) and head level share.
     pub ride_rider_request: Option<[f32; 3]>,
     /// SetNextHolsterSpeed's ask, for the engine to take: how fast the player's next

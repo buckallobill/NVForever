@@ -8732,6 +8732,11 @@ impl<'a> Game<'a> {
     /// Discard an instance's pending boxes and replies without choosing a button, and turn
     /// back on what it had the player's interaction turned off for.
     pub fn code_mod_purge_boxes(&mut self, instance_id: u64) {
+        if self.gaps.ride_wobble_owner == Some(instance_id) {
+            self.gaps.ride_wobble_owner = None;
+            self.gaps.ride_wobble_request = None;
+            self.gaps.ride_wobble_clear = true;
+        }
         self.gaps.mod_interaction_disabled.remove(&instance_id);
         let Some(state) = &mut self.code_mod_events else {
             return;

@@ -711,7 +711,8 @@ ground and a long drive downhill is no fall.
 
 [design] `script.call("SetRideWobble", nil, { from, full })` sets the thresholds for all
 ridden bikes on the host, including bikes other players drive. The setting starts off and
-lasts across rides until changed or the session ends. Reapply it after loading a save.
+lasts across rides until changed, the last writer unloads or the session ends.
+Reapply it after loading a save.
 Use finite values with `0 < from < full <= 10000` that stay distinct at single precision.
 A hit short of a throw starts a wobble at `from` and reaches full strength at `full`.
 The speeds are in game units per second, measured into the surface with a slope discount,

@@ -974,6 +974,11 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
             ride.set_rider_style(style);
         }
     }
+    if std::mem::take(&mut g.gaps.ride_wobble_clear) {
+        if let Some(ride) = ride.as_deref_mut() {
+            ride.set_wobble([0.0; 2]);
+        }
+    }
     if let Some(limits) = g.gaps.ride_wobble_request.take() {
         if let Some(ride) = ride.as_deref_mut() {
             ride.set_wobble(limits);

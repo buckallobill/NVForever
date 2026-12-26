@@ -457,6 +457,8 @@ impl Game<'_> {
                     }
                     _ => return Some(Err(usage.to_string())),
                 };
+                self.gaps.ride_wobble_clear |= limits[0] == 0.0;
+                self.gaps.ride_wobble_owner = None;
                 self.gaps.ride_wobble_request = Some(limits);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
