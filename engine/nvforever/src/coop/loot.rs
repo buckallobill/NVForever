@@ -345,14 +345,27 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
 fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, menu: Option<(u32, &mut MenuModel)>, on: bool, inbox: Vec<(u8, Loot)>) {
+    for l in guest_exchange(st, sim, menu, on, inbox) {
+        send(link, None, &l);
+    }
+}
+
+fn guest_exchange(st: &mut State, sim: &mut nvf_play::sim::SimState, menu: Option<(u32, &mut MenuModel)>, on: bool, inbox: Vec<(u8, Loot)>) -> Vec<Loot> {
     let (current, mut active) = menu.unzip();
-    let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
     if !on {
         st.guest.clear();
-        return;
+        return Vec::new();
     }
-    // The host's words first: the copies follow them, and the player's moves since the last
-    // read are read after.
+    // Record local moves before a stock or delta can overwrite them.
+    // Keep the watch alive until refusals and results have been heard.
+    let mut out = Vec::new();
+    if !inbox.is_empty() {
+        for reference in st.guest.open_ones().collect::<Vec<_>>() {
+            let local = local_items(&mut sim.world, reference);
+            out.extend(st.guest.frame(reference, &local));
+        }
+    }
+    let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
     for l in &words {
         let fixes = st.guest.hear(l);
         apply_fixes(st, sim, active.as_deref_mut(), &fixes);
@@ -363,9 +376,8 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, me
         let revert = st.guest.revert_refused(reference, &local);
         apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
-    for l in guest_reads(st, sim, current) {
-        send(link, None, &l);
-    }
+    out.extend(guest_reads(st, sim, current));
+    out
 }
 
 /// A guest's words to the host for this frame, in the order they go out: `current` is the
@@ -664,6 +676,26 @@ mod tests {
         // The session ends: the guest's own row again.
         guest.set_host(None);
         assert!(is_on(Some(&guest)));
+    }
+
+    #[test]
+    fn a_racing_delta_does_not_hide_the_second_guests_take() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let (mut h, mut g) = (State::default(), State::default());
+        let mut model = MenuModel::open_container(&mut guest.world, FormId(CAN)).unwrap();
+        let open = guest_exchange(&mut g, &mut guest, guest_menu(None, Some(&mut model)), true, vec![]);
+        let stock = decide(&mut h, &mut host, true, vec![(0, open[0].clone()), (1, open[0].clone())]);
+        let for_one = |out: Vec<Out>| out.into_iter().filter(|(id, _)| *id == 1).collect::<Vec<_>>();
+        assert!(guest_exchange(&mut g, &mut guest, guest_menu(None, Some(&mut model)), true, for_one(stock)).is_empty());
+        let delta = decide(&mut h, &mut host, true, vec![(0, Loot::Request { reference: CAN, moves: vec![(STIMPAK, -2)] })]);
+        guest.world.transfer(FormId(CAN), FormId::PLAYER_REF, FormId(STIMPAK), 2).unwrap();
+        let ask = guest_exchange(&mut g, &mut guest, guest_menu(None, Some(&mut model)), true, for_one(delta));
+        assert_eq!(ask, [Loot::Request { reference: CAN, moves: vec![(STIMPAK, -2)] }]);
+        let result = decide(&mut h, &mut host, true, vec![(1, ask[0].clone())]);
+        guest_exchange(&mut g, &mut guest, None, true, for_one(result));
+        assert_eq!(guest.world.item_count(FormId::PLAYER_REF, FormId(STIMPAK)).unwrap(), 0);
+        assert!(!held(&mut host, CAN).contains_key(&STIMPAK));
     }
 
     #[test]
