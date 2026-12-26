@@ -307,6 +307,23 @@ fn a_callers_next_stage_survives_the_killing_result() {
 }
 
 #[test]
+fn a_later_terminal_stage_keeps_its_outcome_after_a_killing_failure() {
+    for flag in [fnv_game::quest::STAGE_COMPLETE, fnv_game::quest::STAGE_FAIL] {
+        let mut f = fixture();
+        f.data.quests.get_mut(&QUEST).unwrap().stages.get_mut(&20).unwrap()[0].flags = flag;
+        let mut g = game(&f, true);
+        assert!(g.set_stage(QUEST, 10));
+        assert!(g.is_dead(FormId::PLAYER_REF) && g.quest_state(QUEST).failed);
+        assert!(g.set_stage(QUEST, 20));
+        g.resurrect_coop_player();
+        let q = g.quest_state(QUEST);
+        assert!(q.completed && q.stages_done.contains(&20));
+        assert_eq!(q.failed, flag == fnv_game::quest::STAGE_FAIL);
+        assert!(!g.set_stage(QUEST, 20));
+    }
+}
+
+#[test]
 fn only_the_killing_entry_of_a_repeatable_stage_is_held() {
     for repeat in [false, true] {
         let mut f = fixture();
@@ -409,6 +426,28 @@ fn the_hold_stops_only_the_script_that_killed() {
     assert!(!g.is_dead(FormId::PLAYER_REF));
     assert!(!g.quest_state(QUEST).running);
     assert!(g.scripted_death.is_none());
+}
+
+#[test]
+fn a_reset_retires_the_killing_instance_even_with_the_same_script() {
+    let f = fixture();
+    let key = InstKey::Quest { quest: QUEST };
+    for after_revive in [false, true] {
+        let mut g = game(&f, true);
+        play_to_the_blast(&mut g);
+        if after_revive {
+            revive(&mut g);
+            assert!(g.scripted_holds.contains_key(&key));
+        }
+        g.run_source("ResetQuest SynthFuseQuest", Default::default()).unwrap();
+        g.store_raw(key, Some(SCRIPT), 2, Value::Num(9.0));
+        if !after_revive {
+            g.resurrect_coop_player();
+        }
+        assert_eq!(fuse(&g), 9.0);
+        assert!(!g.scripted_holds.contains_key(&key));
+        assert!(g.quest_state(QUEST).running);
+    }
 }
 
 #[test]

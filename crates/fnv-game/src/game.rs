@@ -5421,6 +5421,7 @@ impl<'a> Game<'a> {
                 self.coop_rewards.stage = outer;
             }
             if e.flags & STAGE_COMPLETE != 0 {
+                self.scripted_stage_outcome(q, false);
                 let s = self.quest(q);
                 if !s.completed {
                     s.completed = true;
@@ -5439,6 +5440,7 @@ impl<'a> Game<'a> {
             if e.flags & STAGE_FAIL != 0 && was_completed {
                 tracing::info!("quest: {q} stage {stage} has the Fail Quest flag, but the quest was already completed: it stays completed");
             } else if e.flags & STAGE_FAIL != 0 {
+                self.scripted_stage_outcome(q, true);
                 // A Fail Quest stage also reads as completed (GetQuestCompleted 1)
                 // [observed: VMS16's fail stage 110, `L5.quest.stage_order`].
                 let s = self.quest(q);

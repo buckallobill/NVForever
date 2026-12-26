@@ -515,6 +515,17 @@ impl Game<'_> {
         (quest, vars)
     }
 
+    /// [design] A later reset retires the old instance even if the same
+    /// script immediately starts again. A reset inside the killing run
+    /// still belongs to that run.
+    pub(crate) fn scripted_quest_reset(&mut self, q: FormId) {
+        let key = InstKey::Quest { quest: q };
+        self.scripted_holds.remove(&key);
+        if self.scripted_death.as_ref().is_some_and(|d| d.after.is_some() && d.owns(key)) {
+            self.scripted_death = None;
+        }
+    }
+
     /// One wait per instance. Replacing it also replaces its ownership.
     pub(crate) fn scripted_death_waits(&mut self, key: InstKey) {
         if let Some(d) = self.scripted_death.as_mut().filter(|d| d.owns(key)) {
@@ -561,6 +572,17 @@ impl Game<'_> {
         if *k == key {
             before.vars.insert(index, restored);
             after.insert(index, now);
+        }
+    }
+
+    /// [design] A later stage owns its outcome even if the killing run
+    /// already set the same bit. Its stage number survives the revive too.
+    pub(crate) fn scripted_stage_outcome(&mut self, q: FormId, failed: bool) {
+        if let Some(ScriptedDeath { quest: Some((id, before)), after: Some(_), .. }) = &mut self.scripted_death {
+            if *id == q {
+                before.completed = true;
+                before.failed |= failed;
+            }
         }
     }
 
