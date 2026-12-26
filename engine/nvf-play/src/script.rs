@@ -1056,7 +1056,7 @@ impl ScriptPlace<'_> {
 /// The physics state and the [`Place`], for a system that does not hold the physics
 /// state otherwise.
 #[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct ScriptReach<'w> {
+pub struct ScriptReach<'w> {
     phys: Option<ResMut<'w, PhysState>>,
     place: ScriptPlace<'w>,
 }

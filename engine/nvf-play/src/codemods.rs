@@ -128,6 +128,41 @@ pub fn dispatch_event_v03(
     });
 }
 
+/// Dispatch a frame's API 0.3 events (messages, shared state and objects, peers) in order,
+/// with the ray caster and the spatial queries lent once for all of them: a message
+/// handler's ray, ground height or actor search answers as it does in the mod's tick.
+/// Without a physics world only the world is lent, and those find nothing.
+pub fn dispatch_events_v03(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: &mut crate::script::ScriptReach<'_>,
+    events: &[fnv_codemod::phase3a::EventV03],
+) {
+    if events.is_empty() || rt.codemods.as_deref().is_none_or(|s| s.host.is_none()) {
+        return;
+    }
+    dispatch_events_v03_at(rt, sim, reach.get(), events);
+}
+
+fn dispatch_events_v03_at(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+    events: &[fnv_codemod::phase3a::EventV03],
+) {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    crate::script::with_script_world(rt, sim, reach, |rt| {
+        for event in events {
+            guard.dispatch_event_v03(Some(&mut rt.game), event.clone());
+        }
+    });
+}
+
 /// Dispatch an API 0.3.1 extension event (`events-v031`) to loaded API 0.3.1 mods.
 pub fn dispatch_event_v031(
     rt: &mut crate::script::Runtime,
@@ -2008,6 +2043,9 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod m3b_tests;
+
+#[cfg(test)]
+mod message_queries_tests;
 
 #[cfg(test)]
 mod refresh_tests;

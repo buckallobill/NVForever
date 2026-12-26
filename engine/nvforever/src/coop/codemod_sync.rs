@@ -30,6 +30,7 @@ pub(super) fn pump(
     rides: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
+    mut reach: nvf_play::script::ScriptReach,
 ) {
     let Some(bridge) = bridge else {
         coop.codemod.inbound_rel.clear();
@@ -59,7 +60,7 @@ pub(super) fn pump(
         }
         // Still drain any solo local pending events cleanly.
         let pending = bridge.drain_pending_events();
-        dispatch_events(&pending, script.as_deref_mut(), sim.as_deref_mut());
+        dispatch_events(&pending, script.as_deref_mut(), sim.as_deref_mut(), &mut reach);
         return;
     }
 
@@ -187,6 +188,7 @@ pub(super) fn pump(
         &events_to_dispatch,
         script.as_deref_mut(),
         sim.as_deref_mut(),
+        &mut reach,
     );
 
     // Flush outbound packets over the active nvf-coop Link.
@@ -226,6 +228,7 @@ fn dispatch_events(
     events: &[EventV03],
     script: Option<&mut nvf_play::script::ScriptState>,
     sim: Option<&mut nvf_play::sim::SimState>,
+    reach: &mut nvf_play::script::ScriptReach<'_>,
 ) {
     if events.is_empty() {
         return;
@@ -236,7 +239,5 @@ fn dispatch_events(
     let Some(rt) = script.rt.as_mut() else {
         return;
     };
-    for event in events {
-        nvf_play::codemods::dispatch_event_v03(rt, sim, event.clone());
-    }
+    nvf_play::codemods::dispatch_events_v03(rt, sim, reach, events);
 }
