@@ -1533,7 +1533,7 @@ fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
 
 /// What applying a command reads besides the model: the combat records, the co-op lobby and
 /// what code mods say of their containers.
-type InputSources<'w> = (Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::lobby::LobbyState>>, Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>);
+type InputSources<'w> = (Option<Res<'w, crate::combat::Combat>>, Option<Res<'w, crate::lobby::LobbyState>>, Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>, Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>);
 
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
@@ -1549,7 +1549,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (combat, coop, codemods): InputSources,
+    (combat, coop, codemods, vehicles): InputSources,
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1618,6 +1618,7 @@ fn apply_input(
                 m.teammate_capacity = cap;
                 // What a code mod lets into its own container, the newest rules each time.
                 m.container_rules = codemods.as_deref().and_then(|mods| mods.container_rules(c.0));
+                m.trunk_limit = vehicles.as_deref().zip(sim.world.peek(c)).and_then(|(v, r)| v.trunk_limit(r.base.0));
                 if matches!(cmd, Command::One | Command::Select(..)) {
                     let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
                     m.companion_carry = cap.filter(|_| tweak);

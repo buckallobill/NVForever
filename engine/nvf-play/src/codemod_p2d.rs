@@ -2294,15 +2294,12 @@ impl Phase2dBridge {
         }
     }
 
-    /// Effective trunk capacity (including storage upgrade bonus) for `token`.
-    pub fn vehicle_trunk_capacity(&self, token: HandleToken) -> Option<f32> {
+    /// What the trunk whose container is made from `base` holds at most, the bought storage
+    /// tier included. A co-op guest's view of the host's trunk has its vehicle's base too.
+    pub(crate) fn trunk_limit(&self, base: u32) -> Option<f32> {
         let st = self.lock();
-        let v = st.vehicles.get(&token)?;
-        let base = v.spec.trunk_capacity?;
-        Some(crate::vehicle_custom::effective_trunk_capacity(
-            base,
-            v.storage_tier,
-        ))
+        let v = st.vehicles.values().chain(&st.returning).find(|v| v.trunk_base == Some(base))?;
+        Some(crate::vehicle_custom::effective_trunk_capacity(v.spec.trunk_capacity?, v.storage_tier))
     }
 
     /// Return the current ownership of `token` (defaults to `VehicleOwner::None`).
@@ -3202,6 +3199,20 @@ pub(crate) fn trunk_refuses(
         .count();
     let most = fnv_save::MAX_CODEMOD_TRUNK_ITEMS;
     (new > 0 && inv.groups().count() + new > most).then(|| format!("This trunk holds {most} different stacks at most."))
+}
+
+/// How many of `count` of `item` go into `trunk` under `limit` beside what it holds and
+/// `held`, the (item, count) on their way into it. What weighs nothing always does.
+pub(crate) fn trunk_fits(
+    world: &fnv_sim::World<'_>, trunk: FormId, limit: f32, held: &[(u32, i32)], item: u32, count: i32,
+) -> i32 {
+    use crate::menu::model::{item_unit_weight, weight_fits};
+    let unit = item_unit_weight(world, trunk, FormId(item));
+    if unit <= 0.0 {
+        return count;
+    }
+    let coming: f64 = held.iter().map(|&(i, n)| f64::from(item_unit_weight(world, trunk, FormId(i))) * f64::from(n)).sum();
+    weight_fits(limit, world.inspect_carried_weight(trunk).unwrap_or(0.0) + coming, unit, count)
 }
 
 fn existing_trunk(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option<FormId> {
@@ -5641,6 +5652,12 @@ mod tests {
             paint: None,
         };
         assert_eq!(guest.coop_apply_host_vehicle(&rec), CoopBind::Bound(token));
+        // The guest's menu goes by the storage tier the host says was bought.
+        let base = guest.lock().vehicles[&token].trunk_base.unwrap();
+        assert_eq!(guest.trunk_limit(base), Some(250.0));
+        guest.coop_apply_host_vehicle(&CoopVehicle { storage_tier: 2, ..rec.clone() });
+        assert_eq!(guest.trunk_limit(base), Some(500.0));
+        assert_eq!(guest.trunk_limit(base + 100), None, "no vehicle's trunk");
         guest.apply_actions(&[Phase2dAction::Command {
             owner: own.clone(),
             command: Phase2dCommand::OpenVehicleTrunk { token },

@@ -1113,6 +1113,8 @@ declare vehicles: {
         com_offset: Vec3?,
         wheels: { { mount: Vec3, radius: number, travel: number, stiffness: number, damping: number, steerable: boolean, driven: boolean, max_steer_rad: number, grip: number } },
         seats: { { role: "driver" | "passenger" | "gunner", local_pos: Vec3, exit_offset: Vec3 } },
+        -- Pounds, more with the storage tier bought. The trunk menu takes nothing over it.
+        -- Without one the vehicle has no trunk.
         trunk_capacity: number?,
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),

@@ -385,9 +385,26 @@ fn units_pick(&(_, at, mods): &Units) -> Pick {
 /// How many of `want` units weighing `unit` each fit under `cap` beside `carried`. A load
 /// exactly at the cap still fits [hypothesis]; the small slack keeps a sum such as 0.1 × 10
 /// from falling a unit short.
-fn weight_fits(cap: f32, carried: f64, unit: f32, want: i32) -> i32 {
+pub(crate) fn weight_fits(cap: f32, carried: f64, unit: f32, want: i32) -> i32 {
     let room = f64::from(cap) - carried + 1e-4;
     ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
+}
+
+/// What one unit of `item`, without weapon mods, weighs in `holder`.
+pub(crate) fn item_unit_weight(world: &World<'_>, holder: FormId, item: FormId) -> f32 {
+    let Some(it) = world.resolve_item(item) else { return 0.0 };
+    let w = world.item_override(item).and_then(|o| o.weight).or(it.weight).unwrap_or(0.0).max(0.0);
+    unit_weight(world, holder, w, Some(it.kind))
+}
+
+fn unit_weight(world: &World<'_>, holder: FormId, w: f32, kind: Option<ItemKind>) -> f32 {
+    let rules = world.weight_rules(holder);
+    let ammo_has_weight = rules.ammo_weight.unwrap_or(world.config().hardcore);
+    match kind {
+        Some(ItemKind::Ammo) if !ammo_has_weight => 0.0,
+        Some(k) => rules.effective_unit(w, k, false, false),
+        None => w,
+    }
 }
 
 /// The most of `count` units weighing `weight` each that fit in `room` (at least one, so
@@ -1096,6 +1113,8 @@ pub struct MenuModel {
     /// What a code mod lets the player put into this container of its own (set by
     /// `crate::menu` before every command that moves items).
     pub container_rules: Option<Arc<ContainerRules>>,
+    /// The container is a vehicle's trunk that holds this weight (set as `container_rules`).
+    pub trunk_limit: Option<f32>,
     /// The mod's line for what `container_rules` just refused, drawn until the next command.
     pub refusal: Option<String>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
@@ -1687,6 +1706,7 @@ impl MenuModel {
             companion_carry: None,
             teammate_capacity: None,
             container_rules: None,
+            trunk_limit: None,
             refusal: None,
             moved_items: false,
             take_all_stays: false,
@@ -2672,14 +2692,7 @@ impl MenuModel {
     /// (ammo outside Hardcore mode and the weightless kinds weigh nothing), as the row's
     /// authored weight gives it.
     fn unit_weight_for(world: &World<'_>, holder: FormId, r: &Row) -> f32 {
-        let rules = world.weight_rules(holder);
-        let ammo_has_weight = rules.ammo_weight.unwrap_or(world.config().hardcore);
-        let w = r.weight.unwrap_or(0.0).max(0.0);
-        match r.kind {
-            Some(ItemKind::Ammo) if !ammo_has_weight => 0.0,
-            Some(k) => rules.effective_unit(w, k, false, false),
-            None => w,
-        }
+        unit_weight(world, holder, r.weight.unwrap_or(0.0).max(0.0), r.kind)
     }
 
     /// How many of `want` units of `r` the teammate `c` still has room for under its Carry
@@ -2701,7 +2714,15 @@ impl MenuModel {
         if let Some(line) = crate::codemod_p2d::trunk_refuses(world, c, r.item, r.pick()) {
             return (0, Some(line));
         }
-        let Some(rules) = self.container_rules.as_deref() else { return (want, None) };
+        let unit = Self::unit_weight_for(world, c, r);
+        let (mut fits, mut why) = (want, None);
+        if let (Some(cap), true) = (self.trunk_limit, unit > 0.0) {
+            fits = weight_fits(cap, world.inspect_carried_weight(c).unwrap_or(0.0), unit, want);
+            if fits < want {
+                why = Some(format!("This trunk holds {cap} pounds at most."));
+            }
+        }
+        let Some(rules) = self.container_rules.as_deref() else { return (fits, why) };
         let line = |own: &Option<String>, other: &Option<String>| {
             // [design: our own words, for a mod that gives none]
             Some(own.as_ref().or(other.as_ref()).cloned().unwrap_or_else(|| "That does not go in here.".into()))
@@ -2709,7 +2730,6 @@ impl MenuModel {
         if rules.quest_text.is_some() && world.is_quest_item(r.item) {
             return (0, line(&rules.quest_text, &None));
         }
-        let (mut fits, mut why) = (want, None);
         if let Some(only) = &rules.only {
             let Some(row) = only.iter().find(|o| o.item == r.item.0) else { return (0, line(&rules.text, &None)) };
             if let Some(most) = row.most {
@@ -2720,7 +2740,6 @@ impl MenuModel {
                 }
             }
         }
-        let unit = Self::unit_weight_for(world, c, r);
         if let (Some(cap), true) = (rules.max_weight, unit > 0.0) {
             let room = weight_fits(cap, world.inspect_carried_weight(c).unwrap_or(0.0), unit, fits);
             if room < fits {

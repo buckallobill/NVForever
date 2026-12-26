@@ -2000,6 +2000,41 @@ fn a_full_trunk_refuses_one_more_stack() {
     }
 }
 
+/// A trunk takes no more than its weight limit; one already over it keeps what it has.
+#[test]
+fn a_trunk_stops_at_its_weight_limit() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    // It holds 260: 260.5 leaves room for one aid (0.5) of two and for no pistol (3).
+    m.trunk_limit = Some(260.5);
+    let line = Some("This trunk holds 260.5 pounds at most.");
+    select(&mut m, Side::Player, "Pistol");
+    for cmd in [Command::One, Command::OneSingle, Command::Stack] {
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed, "{cmd:?}");
+        assert_eq!(m.refusal.as_deref(), line);
+    }
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(m.refusal.as_deref(), line);
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID), count(&mut w, 0x14, PISTOL)), (1, 1, 1));
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205, "weightless");
+    // Over the limit: nothing heavy goes in, what is there stays and comes out.
+    m.trunk_limit = Some(100.0);
+    select(&mut m, Side::Player, "Aid");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!(count(&mut w, BOX_REF, AID), 1);
+    select(&mut m, Side::Container, "Aid");
+    assert!(m.apply(&mut w, Command::One).changed);
+    // A bigger trunk, and one without a limit.
+    for limit in [Some(350.0), None] {
+        m.trunk_limit = limit;
+        select(&mut m, Side::Player, "Aid");
+        assert!(m.apply(&mut w, Command::OneSingle).changed, "{limit:?}");
+    }
+}
+
 /// A mod's container takes only what its rules name: the rest never leaves the player, with
 /// the mod's line in the menu until the next command.
 #[test]
