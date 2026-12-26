@@ -2105,7 +2105,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             continue;
                         }
                         if let Value::Item { base, .. } = &c.value {
-                            if occupied_drop(&sim.world, r, FormId(c.reference), FormId(*base)) {
+                            // One the host's last run sent gives way to its new one (`number_reused`).
+                            let streamed = (r.host_items.contains(&c.reference) || r.shared.contains_key(&c.reference)) && replaceable(&sim.world, FormId(c.reference));
+                            if !streamed && occupied_drop(&sim.world, r, FormId(c.reference), FormId(*base)) {
                                 if r.item_conflicts.insert(c.reference) {
                                     warn!("replication: host item {:#010X} conflicts with another local base", c.reference);
                                 }
