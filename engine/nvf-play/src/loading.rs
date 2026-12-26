@@ -425,6 +425,11 @@ impl Loading {
         self.trip.is_some_and(|t| !t.sent)
     }
 
+    /// Whether a finished screen waits for a press ([`Loading::click_to_exit`]), which it says.
+    pub fn waits_for_press(&self) -> bool {
+        self.waiting_click
+    }
+
     /// Whether the travel up goes on behind black ([`Loading::black_next`]).
     pub fn behind_black(&self) -> bool {
         self.trip.is_some_and(|t| t.black)
@@ -478,6 +483,12 @@ impl Loading {
     pub fn starting_for_test(settling: bool) -> Loading {
         Loading { start: Some(StartHold { started: 0.0, ready: settling.then_some((0.0, 0)) }), ..default() }
     }
+
+    /// A finished screen that waits for a press, for the tests of who follows it.
+    #[cfg(test)]
+    pub(crate) fn waiting_for_press_for_test() -> Loading {
+        Loading { waiting_click: true, ..default() }
+    }
 }
 
 /// The loading screens of the plugins.
@@ -485,7 +496,11 @@ impl Loading {
 struct Screens(Vec<LoadScreen>);
 
 #[derive(Component)]
-struct LoadingRoot;
+pub(crate) struct LoadingRoot;
+
+/// What lies over the game in a loading screen's layer: the screen, its picture kept over
+/// the first frames, or a seamless door's black.
+pub(crate) type OverGame = Or<(With<LoadingRoot>, With<ArrivalPicture>, With<BlackTravel>)>;
 
 /// The picture of a screen that is down ([`finish`]), kept over the game's first frames in
 /// the place: the scripts' OnLoad blocks run in the first, and what they do to the bodies
@@ -493,7 +508,7 @@ struct LoadingRoot;
 /// dresses was seen changing 10 ms after the screen (player report, #9164). The game goes
 /// on under it; it goes by [`picture_stays`].
 #[derive(Component)]
-struct ArrivalPicture {
+pub(crate) struct ArrivalPicture {
     since: f64,
     frames: u32,
 }
@@ -756,7 +771,7 @@ fn destination_text(to: &Destination) -> String {
 /// The black a seamless door's travel goes on behind ([`Loading::black_next`]), and since
 /// when it clears (real seconds) once that travel is over.
 #[derive(Component)]
-struct BlackTravel {
+pub(crate) struct BlackTravel {
     down: Option<f64>,
 }
 
