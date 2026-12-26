@@ -7560,6 +7560,34 @@ End)"#,
     }
 
     #[test]
+    fn the_move_to_the_vats_view_ends_while_the_world_stands_still() {
+        use crate::{view_ease::{ViewEase, ViewEasePlugin}, PlayerCamera};
+        let mut app = classic_two_targets(vec![(limb("Torso", "EnduranceCondition", 80), 0.0, 75.0, 110.0, 12.0)]);
+        app.add_plugins(ViewEasePlugin).insert_resource(crate::pause::Paused(false));
+        let (chase, close) = (Transform::from_xyz(110.0, 160.0, 300.0), Transform::from_xyz(0.0, 112.0, 0.0));
+        let cam = app.world_mut().spawn((PlayerCamera, chase)).id();
+        app.update();
+        app.world_mut().resource_mut::<VatsMode>().keys.toggle = true;
+        app.world_mut().resource_mut::<ViewEase>().ask(0.4, false);
+        let mut step = |paused: bool| {
+            app.world_mut().resource_mut::<crate::pause::Paused>().0 = paused;
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(50));
+            *app.world_mut().get_mut::<Transform>(cam).unwrap() = close;
+            app.update();
+            assert!(app.world().resource::<VatsMode>().holds_view());
+            assert_eq!(app.world().resource::<Time>().delta_secs(), 0.0);
+            app.world().get::<Transform>(cam).unwrap().translation
+        };
+        let first = step(false);
+        assert!(first.distance(chase.translation) < 30.0, "no jump: {first}");
+        assert_eq!(step(true), first, "a menu over it holds the move");
+        for _ in 0..8 {
+            step(false);
+        }
+        assert_eq!(step(false), close.translation);
+    }
+
+    #[test]
     fn classic_entry_and_target_switch_build_preview_and_select_part_on_same_frame() {
         // Part 0 = Head (low base chance 15), Part 1 = Torso (high base chance 80): best part is index 1, not 0.
         let mut app = classic_two_targets(vec![(limb("Head", "PerceptionCondition", 15), 0.0, 130.0, 145.0, 8.0), (limb("Torso", "EnduranceCondition", 80), 0.0, 75.0, 110.0, 12.0)]);

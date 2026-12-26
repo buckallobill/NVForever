@@ -538,8 +538,13 @@ fn lead(
 }
 
 /// After every camera has had the frame: the move's share of the way is laid on it.
+///
+/// VATS stops or slows the game's clock, and takes the view in real time. A move asked for as
+/// it takes or gives back the view goes by that clock too, or it would stand where it began
+/// and keep the old view's place and turn under the zoom.
 fn ease_view(
-    time: Res<Time>,
+    (time, real): (Res<Time>, Option<Res<Time<Real>>>),
+    (vats, paused): (Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::pause::Paused>>),
     control: Option<Res<PlayerControl>>,
     player: Option<Res<Player>>,
     mut ease: ResMut<ViewEase>,
@@ -560,7 +565,9 @@ fn ease_view(
         Some(asked) if ease.moving && ease.drawn == Some(now) => asked,
         _ => now,
     };
-    let out = ease.step(target, time.delta_secs());
+    let vats_view = vats.is_some_and(|v| v.active() || v.holds_view()) && !paused.is_some_and(|p| p.0);
+    let dt = real.filter(|_| vats_view).map_or(time.delta_secs(), |r| r.delta_secs().min(0.25));
+    let out = ease.step(target, dt);
     if out != now {
         let before = camera.compute_affine();
         camera.translation = out.at;
