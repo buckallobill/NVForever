@@ -622,7 +622,9 @@ struct Phase2dState {
     /// Those a mod let go of meanwhile, on their way into `saved_vehicles` once their trunks
     /// are read ([`Phase2dBridge::keep_own_trunks`]).
     returning: Vec<LiveVehicle>,
-    guest_positions: BTreeMap<HandleToken, [f32; 3]>,
+    /// Co-op guest: where the host last had each of its mounts, and whether a player rides it
+    /// in this guest's own place.
+    guest_positions: BTreeMap<HandleToken, ([f32; 3], bool)>,
     /// Co-op guest: the objects its mods hold that are the host's. Any other is its own.
     guest_copies: std::collections::BTreeSet<HandleToken>,
     object_events: std::collections::VecDeque<(OwnerScope, ObjectStreamed)>,
@@ -1662,7 +1664,17 @@ impl Phase2dBridge {
                 .then_some(token)
         });
         if let Some(token) = token {
-            st.guest_positions.insert(token, pos);
+            st.guest_positions.entry(token).or_default().0 = pos;
+        }
+    }
+
+    /// Co-op guest: which of the host's mounts a player in this guest's place rides, by the
+    /// key of [`Self::receive_mount_position`].
+    pub fn set_ridden_mounts(&self, ridden: impl Fn(&str) -> bool) {
+        let st = &mut *self.lock();
+        for (token, mount) in &mut st.guest_positions {
+            mount.1 = st.bindings.get(token)
+                .is_some_and(|b| ridden(&format!("object:{}/{}", b.owner.mod_id, b.object.persist_id)));
         }
     }
 

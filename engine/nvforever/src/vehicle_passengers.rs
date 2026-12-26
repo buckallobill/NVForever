@@ -537,6 +537,8 @@ pub struct VehiclePassengersState {
     local_peer_id: u8,
     /// Mapping `peer_id -> actor reference` (host stand-in FormID or guest puppet ref).
     peer_refs: HashMap<u8, u32>,
+    /// The players seen in this player's own cell or worldspace.
+    peers_here: std::collections::BTreeSet<u8>,
     /// Authoritative seat table `(vehicle_id, seat_index) -> occupant`.
     /// On solo/host this is owned locally; on a guest this mirrors the host's snapshot.
     seats: BTreeMap<(u32, usize), VehicleOccupant>,
@@ -757,6 +759,18 @@ impl VehiclePassengersState {
 
     pub fn set_peer_refs(&mut self, refs: HashMap<u8, u32>) {
         self.peer_refs = refs;
+    }
+
+    pub(crate) fn set_peers_here(&mut self, here: std::collections::BTreeSet<u8>) {
+        self.peers_here = here;
+    }
+
+    /// The vehicles the seat table puts a player in who is in this place too.
+    fn ridden_here(&self) -> std::collections::BTreeSet<u32> {
+        self.seats.iter().filter(|(_, rider)| match rider {
+            VehicleOccupant::Player(id) => *id == self.local_peer_id || self.peers_here.contains(id),
+            VehicleOccupant::Npc(_) => false,
+        }).map(|(&(vehicle, _), _)| vehicle).collect()
     }
 
     pub(crate) fn forget_rider(&mut self, peer: u8, actors: [u32; 2]) {
@@ -2320,6 +2334,10 @@ fn handle_guest_coop_sync(
         }
         state.replicas.entry(vehicle_id).or_default().push_host(t, pos, rot, speed_kmh, velocity);
     }
+    if let Some(bridge) = world_p.bridge2d.as_deref() {
+        let ridden = state.ridden_here();
+        bridge.set_ridden_mounts(|key| ridden.contains(&mount_seat_id(key)));
+    }
     // All cars share one source clock. Reliable bursts retain their original spacing.
     state.replica_clock =
         crate::vehicle_replica::advance_clock(state.replica_clock, &mut state.newest_pose, latest, f64::from(dt));
@@ -3882,6 +3900,18 @@ mod tests {
         ];
         assert_eq!(rank_free_seats(&seats, [0., -100., 0.], true, false), Some(2));
         assert_eq!(choose_nearest_free_seat(&seats, [0., -100., 0.], true), Some(1));
+    }
+
+    #[test]
+    fn only_a_rider_in_this_place_keeps_a_far_mount_drawn() {
+        let mut s = VehiclePassengersState::default();
+        s.set_coop_role::<true>(true, false, 2);
+        s.put_in_seat((7, 0), VehicleOccupant::Player(1));
+        s.put_in_seat((8, 0), VehicleOccupant::Player(2));
+        s.put_in_seat((9, 0), VehicleOccupant::Npc(99));
+        assert!(s.ridden_here().into_iter().eq([8]), "player 1 is somewhere else");
+        s.set_peers_here([1].into());
+        assert!(s.ridden_here().into_iter().eq([7, 8]));
     }
 
     #[test]

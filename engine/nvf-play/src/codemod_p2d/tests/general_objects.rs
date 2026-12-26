@@ -244,7 +244,7 @@ fn persistent_world_ref() {
 }
 
 #[test]
-fn a_hosts_mount_stays_on_a_guest_with_no_physics_under_it() {
+fn a_ridden_mount_of_the_hosts_stays_on_a_guest_with_no_physics_under_it() {
     let b = Phase2dBridge::new();
     b.set_object_backend(Arc::new(TestBackend));
     let own = owner("sample");
@@ -265,7 +265,20 @@ fn a_hosts_mount_stays_on_a_guest_with_no_physics_under_it() {
     b.receive_mount_position(|key| key == "object:sample/ride", [30_000.0, 0.0, 0.0]);
     let outside = SavedObjectSpace::Exterior(5);
     b.lock().reconcile_objects(outside, |_| false);
-    assert!(b.lock().bindings[&token].loaded, "no physics there, still drawn");
+    assert!(!b.lock().bindings[&token].loaded, "nobody on it, no physics there");
+    b.set_ridden_mounts(|key| key == "object:sample/ride");
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(b.lock().bindings[&token].loaded, "no physics there, still drawn under its rider");
+    b.receive_mount_position(|key| key == "object:sample/ride", [30_100.0, 0.0, 0.0]);
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(b.lock().bindings[&token].loaded, "a new pose keeps the rider");
     b.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| false);
     assert!(!b.lock().bindings[&token].loaded, "not in another space");
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(b.lock().bindings[&token].loaded);
+    b.set_ridden_mounts(|_| false);
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(!b.lock().bindings[&token].loaded, "its rider got off");
+    b.lock().reconcile_objects(outside, |_| true);
+    assert!(b.lock().bindings[&token].loaded, "with physics it is drawn as any object");
 }

@@ -351,11 +351,11 @@ impl Phase2dState {
                 ObjectSpec::WorldRef { .. } => false,
             };
             // A guest's copy of the host's mount is posed by the host and has no collider of its
-            // own: it is drawn wherever its rider is, with or without physics loaded there.
-            let resident = if self.guest_positions.contains_key(&token) {
-                home == space
-            } else {
-                b.spec.resident(home, space, ready)
+            // own: it is drawn wherever its rider is, with or without physics loaded there. With
+            // no rider it goes as any object does, or one whose removal was missed would stay.
+            let resident = match self.guest_positions.get(&token) {
+                Some(&(pos, ridden)) => home == space && (ridden || ready(pos)),
+                None => b.spec.resident(home, space, ready),
             };
             let wanted = (!self.coop_guest_mode || guest_mount) && !b.object.held && resident;
             let mut next = token;
@@ -396,8 +396,8 @@ impl Phase2dState {
             ));
         }
         for (old, owner, event) in changes {
-            if let Some(pos) = self.guest_positions.remove(&old) {
-                self.guest_positions.insert(event.token, pos);
+            if let Some(mount) = self.guest_positions.remove(&old) {
+                self.guest_positions.insert(event.token, mount);
             }
             if self.guest_copies.remove(&old) { self.guest_copies.insert(event.token); }
             if old != event.token {

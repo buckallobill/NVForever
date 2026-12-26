@@ -5814,6 +5814,9 @@ fn peer_lights<const MODDED: bool>(
                 .map(|(&id, p)| (id, p.reference(id)))
                 .collect();
             vp.set_peer_refs(peer_refs);
+            vp.set_peers_here(coop.peers.iter()
+                .filter(|(_, p)| !p.lost && p.samples.back().is_some_and(|(_, s)| visible_vehicle_state(s)))
+                .map(|(&id, _)| id).collect());
             if !is_host {
                 if let Some(host) = host_vehicle_state() {
                     vp.guest_apply_host_seats(host.vehicle_seats());
