@@ -415,13 +415,20 @@ fn laid_over(stood: Transform, world: Affine3A, pose: (Vec3, Vec3), lay: (Vec3, 
     Some((t, angle, shift.length()))
 }
 
+/// What [`lay_over`] puts an actor on, and whether code mods run.
+type LaidOn<'w> = (
+    Option<ResMut<'w, PhysState>>,
+    Option<ResMut<'w, crate::residents::Residents>>,
+    Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>,
+);
+
 /// An actor about to get up, in the frame its clip's first pose is on its bones: laid over
 /// where its ragdoll lay before that frame is drawn. Until then root and bones lie as they
 /// did, whichever of [`show_knockouts`] and `locomotion::drive` ran first.
 fn lay_over(
     (time, mut commands): (Res<Time>, Commands),
     mut script: Option<ResMut<ScriptState>>,
-    (mut phys, mut residents, mods): (Option<ResMut<PhysState>>, Option<ResMut<crate::residents::Residents>>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>),
+    (mut phys, mut residents, mods): LaidOn<'_>,
     mut rising: Query<(Entity, &RefVisual, &ActorRig, &BlendPlayer, &mut KnockedOut)>,
     mut transforms: Query<&mut Transform>,
     globals: Query<&GlobalTransform>,
