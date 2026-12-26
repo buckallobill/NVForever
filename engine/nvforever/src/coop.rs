@@ -2650,6 +2650,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     flags |= if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId::PLAYER_REF)) { flag::DOWN } else { 0 };
     let lying = doing.knockdown.as_ref().is_some_and(|k| k.lying());
     flags |= if lying { flag::LYING } else { 0 };
+    s.face_up = doing.knockdown.as_ref().and_then(|k| k.face_up());
     // The body falls and slides away from the character, which stays where it was until the
     // get-up: the others' copies follow the body ([`fallen`]).
     let body = doing.knockdown.as_ref().filter(|k| k.ragdolled() && !k.revive_lying())
@@ -6069,6 +6070,23 @@ fn respawn_taken(just_downed: bool, pressed: bool) -> bool {
     pressed && !just_downed
 }
 
+/// The copy `r` of another player falls (`lying`) or gets up, as that player's own body does:
+/// from the side its own game says it lies on, if that tells. The copy's ragdoll is this
+/// game's own and may lie on the other one. Whether anything changed.
+fn knocked(g: &mut fnv_game::Game, r: FormId, lying: bool, face_up: Option<bool>) -> bool {
+    let at = g.time;
+    let e = g.extra.entry(r).or_default();
+    e.unconscious = lying;
+    if lying {
+        e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
+        return true;
+    }
+    let Some(k) = e.knocked_out.as_mut().filter(|k| k.lying()) else { return false };
+    k.rising = Some(at);
+    k.facing_up = face_up.or(k.facing_up);
+    true
+}
+
 /// [`downed`]'s work once the game runs in a session.
 #[allow(clippy::too_many_arguments)]
 fn downed_body(
@@ -6122,19 +6140,15 @@ fn downed_body(
             if !lying {
                 p.getup_until = now + KNOCK_GETUP_SECS;
             }
-            let r = FormId(p.reference(id));
-            let at = g.time;
-            let e = g.extra.entry(r).or_default();
             if lying {
                 p.fallen = default();
-                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
-                e.unconscious = true;
-                info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
-            } else {
-                e.unconscious = false;
-                if let Some(k) = e.knocked_out.as_mut().filter(|k| k.lying()) {
-                    k.rising = Some(at);
-                    info!("co-op: {} gets up from being knocked down: its body gets up here too", label(id, &p.name));
+            }
+            if knocked(g, FormId(p.reference(id)), lying, s.face_up) {
+                if lying {
+                    info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
+                } else {
+                    let side = s.face_up.map_or("", |up| if up { ", face up" } else { ", face down" });
+                    info!("co-op: {} gets up from being knocked down{side}: its body gets up here too", label(id, &p.name));
                 }
             }
         }
@@ -7770,6 +7784,26 @@ mod tests {
 
     fn lying(g: &fnv_game::Game, r: u32) -> bool {
         g.knockout(FormId(r)).is_some_and(|k| k.lying())
+    }
+
+    /// Another player's copy whose ragdoll lies face up here gets up face down when its own
+    /// game says so, and as it lies here when that game (an older one) does not say.
+    #[test]
+    fn a_players_copy_gets_up_from_the_side_its_own_game_says() {
+        let r = FormId(PUPPET_REF + 1);
+        for (told, seen, want) in [(Some(false), Some(true), Some(false)), (Some(true), Some(false), Some(true)), (None, Some(false), Some(false)), (None, None, None)] {
+            let mut g = bare_game();
+            assert!(!knocked(&mut g, r, false, told), "it did not lie");
+            assert!(knocked(&mut g, r, true, told));
+            assert!(lying(&g, r.0) && g.extra.get(&r).is_some_and(|e| e.unconscious));
+            if let Some(up) = seen {
+                g.set_knocked_side(r, up);
+            }
+            assert!(knocked(&mut g, r, false, told));
+            let k = g.knockout(r).unwrap();
+            assert!(!k.lying() && !g.extra.get(&r).is_some_and(|e| e.unconscious));
+            assert_eq!(k.facing_up, want, "{told:?} {seen:?}");
+        }
     }
 
     #[test]

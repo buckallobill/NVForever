@@ -22,6 +22,8 @@ pub(super) const PEER_CHARACTER: u32 = 10037;
 /// The push that threw a player down, for the others' picture of the fall.
 pub(super) const SHOVE: u32 = 10038;
 pub(super) const TRUNK_JOURNAL: u32 = 10039;
+/// The side a knocked-down player lies on, in `Msg::State`, for the others' picture of the get-up.
+pub(super) const GET_UP_SIDE: u32 = 10040;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -60,6 +62,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RIDER_POSE => Some("Riding Poses"),
         PEER_CHARACTER => Some("Guest Character"),
         SHOVE => Some("Ragdoll Shove"),
+        GET_UP_SIDE => Some("Get-Up Side"),
         TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         TRUNK_JOURNAL => Some("Shared Trunk Journal"),
         _ => None,
@@ -82,7 +85,7 @@ pub struct Offer {
 
 impl Default for Offer {
     fn default() -> Self {
-        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| !matches!(f.id, RIDER_POSE | SHOVE | TRUNK_JOURNAL)).collect() }
+        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| !matches!(f.id, RIDER_POSE | SHOVE | TRUNK_JOURNAL | GET_UP_SIDE)).collect() }
     }
 }
 
@@ -100,7 +103,7 @@ impl Offer {
             RIDER_POSE => poses == Some(true),
             TRUNK_JOURNAL => false,
             PEER_CHARACTER => poses.is_some(),
-            // SHOVE is offered without mods too: the host can turn Experimental ragdolls on at any time.
+            // SHOVE and GET_UP_SIDE are offered without mods too: players are knocked down there as well, and the host can turn Experimental ragdolls on at any time.
             _ => true,
         }).collect();
     }

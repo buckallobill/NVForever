@@ -709,6 +709,12 @@ impl PlayerKnockdown {
         self.revive_lying() || self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying))
     }
 
+    /// The side the body was seen lying on, and gets up from: for the others' copies of it
+    /// (`PlayerState::face_up`).
+    pub(crate) fn face_up(&self) -> Option<bool> {
+        self.down.as_ref().and_then(|d| d.face_up)
+    }
+
     /// Whether a code mod asked for the view of the player's knockdowns.
     pub(crate) fn lends_view(&self) -> bool {
         self.lends_view
@@ -1285,6 +1291,7 @@ pub(crate) fn watch(
                 ragdolls.rest.remove(&me.0);
             }
             let side = usize::from(d.face_up.or(k.facing_up) == Some(false));
+            d.face_up = Some(side == 0);
             let idle = d.body.as_ref().and_then(|_| rt.game.data.by_edid(GETUP_IDLES[side]).or_else(|| rt.game.data.by_edid(GETUP_IDLES[1 - side])));
             if let Some((pelvis, head)) = lay {
                 // Stand on the ground under the pelvis, facing along the body (the clip's
@@ -2037,6 +2044,19 @@ mod tests {
 
     fn rising() -> Phase {
         Phase::Rising { idle: None, lay: None, aligned: false, frames: 0, since: 0.0, seen: false }
+    }
+
+    /// The others are told the side from when it is seen until the player is up.
+    #[test]
+    fn the_side_is_told_while_lying_and_getting_up() {
+        for phase in [Phase::Lying, rising()] {
+            let mut kd = down(None, true, phase);
+            assert_eq!(kd.face_up(), None, "not seen yet");
+            kd.down.as_mut().unwrap().face_up = Some(false);
+            assert_eq!(kd.face_up(), Some(false));
+            kd.down = None;
+            assert_eq!(kd.face_up(), None, "up");
+        }
     }
 
     #[test]

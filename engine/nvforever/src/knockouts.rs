@@ -200,6 +200,13 @@ pub(crate) fn left_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Opti
     left_side_up(&points)
 }
 
+/// Which get-up clip a body plays, 0 face up or 1 face down: `told` is the game's word (a
+/// co-op player's own game says it, `coop.rs`; else what was seen here), `seen` how its
+/// ragdoll lies here.
+fn getup_side(told: Option<bool>, seen: Option<bool>) -> usize {
+    usize::from(told.or(seen) == Some(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_knockouts(
     time: Res<Time>,
@@ -330,7 +337,7 @@ fn show_knockouts(
                     ragdolls.rest.remove(&r.0);
                     commands.entity(e).remove::<Corpse>();
                 }
-                let side = usize::from(ko.face_up == Some(false));
+                let side = getup_side(rt.game.knockout(id).and_then(|k| k.facing_up), ko.face_up);
                 let clip: Option<Arc<_>> = lo.and_then(|lo| lo.set.getup[side].clone().or_else(|| lo.set.getup[1 - side].clone()));
                 shows.got_up += 1;
                 match (clip, lying) {
@@ -809,6 +816,16 @@ mod lay_over_tests {
 #[cfg(test)]
 mod side_tests {
     use super::*;
+
+    /// A co-op player's own game says which side it gets up from, however its copy's ragdoll
+    /// lies here; without its word, as it lies here.
+    #[test]
+    fn a_get_up_goes_by_what_was_told_before_what_is_seen() {
+        assert_eq!(getup_side(Some(false), Some(true)), 1);
+        assert_eq!(getup_side(Some(true), Some(false)), 0);
+        assert_eq!(getup_side(None, Some(false)), 1);
+        assert_eq!(getup_side(None, None), 0);
+    }
 
     #[test]
     fn side_pairs_match_left_and_right_bones() {

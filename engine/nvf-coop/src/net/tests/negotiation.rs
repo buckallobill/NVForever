@@ -1114,7 +1114,9 @@ fn only_code_mods_offer_what_they_need() {
     assert!(of_mods.iter().all(|&f| !host.supports(addr(2), f) && !plain.supports(addr(1), f)));
     assert!(host.supports(addr(2), features::SHOVE));
     assert!(plain.supports(addr(1), features::SHOVE));
+    assert!(host.supports(addr(2), features::GET_UP_SIDE) && plain.supports(addr(1), features::GET_UP_SIDE));
     let old = features::Offer::default();
+    assert!(!plain.offer.select(&old).unwrap().has(features::GET_UP_SIDE));
     assert!(!plain.offer.select(&old).unwrap().has(features::SHOVE));
     assert!(!old.select(&plain.offer).unwrap().has(features::SHOVE));
 }

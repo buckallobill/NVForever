@@ -636,6 +636,9 @@ impl VehiclePaintSync {
 /// Trailing tag byte marking the optional claimed-pose block at the end of `Msg::State`.
 const RIDER_POSE_TAG: u8 = 0x59;
 
+/// Trailing tag byte marking the side a knocked-down player lies on ([`PlayerState::face_up`]).
+const FACE_UP_TAG: u8 = 0x5A;
+
 /// Most bones one claimed pose carries.
 pub const MAX_POSE_BONES: usize = 24;
 
@@ -1010,6 +1013,9 @@ pub struct PlayerState {
     /// and wear stage. Omitted on the wire when `vehicle_paints_len == 0`.
     pub vehicle_paints: [VehiclePaintSync; MAX_VEHICLE_PAINTS],
     pub vehicle_paints_len: u8,
+    /// Knocked down, whether the body lies face up, and so which get-up it plays: while it
+    /// lies, once seen, and until it is up. Omitted on the wire when `None`.
+    pub face_up: Option<bool>,
 }
 
 /// A player's flashlight as it goes to the others: the light the sender's own game draws
@@ -1127,6 +1133,7 @@ impl PlayerState {
             rider_pose: None,
             vehicle_paints: [VehiclePaintSync::default(); MAX_VEHICLE_PAINTS],
             vehicle_paints_len: 0,
+            face_up: None,
         }
     }
 
@@ -2548,11 +2555,25 @@ impl Session {
             return;
         }
         // A peer without the claimed pose lane gets the state without it (and without the
-        // riding bit its guard does not know).
+        // riding bit its guard does not know), and one without the get-up side a state
+        // without that: it would drop the whole state for a block it does not know.
         let bytes = match msg {
-            Msg::State { id, seq, state } if state.more & more_flag::RIDING != 0 && !self.supports(to, features::RIDER_POSE) => {
-                let stripped = PlayerState { rider_pose: None, more: state.more & !more_flag::RIDING, ..**state };
-                encode(&Msg::State { id: *id, seq: *seq, state: Box::new(stripped) })
+            Msg::State { id, seq, state } => {
+                let no_pose = state.more & more_flag::RIDING != 0 && !self.supports(to, features::RIDER_POSE);
+                let no_side = state.face_up.is_some() && !self.supports(to, features::GET_UP_SIDE);
+                if no_pose || no_side {
+                    let mut stripped = **state;
+                    if no_pose {
+                        stripped.rider_pose = None;
+                        stripped.more &= !more_flag::RIDING;
+                    }
+                    if no_side {
+                        stripped.face_up = None;
+                    }
+                    encode(&Msg::State { id: *id, seq: *seq, state: Box::new(stripped) })
+                } else {
+                    encode(msg)
+                }
             }
             _ => encode(msg),
         };
@@ -4088,6 +4109,9 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                     b.push(vp.stage);
                 }
             }
+            if let Some(up) = state.face_up {
+                b.extend_from_slice(&[FACE_UP_TAG, u8::from(up)]);
+            }
             if let Some(rp) = state.rider_pose.filter(|rp| rp.len > 0 && state.more & more_flag::RIDING != 0) {
                 b.push(RIDER_POSE_TAG);
                 for v in rp.root {
@@ -4418,6 +4442,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             let mut seen_vlights = false;
             let mut seen_vseats = false;
             let mut seen_vpaints = false;
+            let mut seen_side = false;
             while !r.0.is_empty() {
                 match r.u8()? {
                     VEHICLE_LIGHTS_TAG if !seen_vlights => {
@@ -4474,6 +4499,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                             *vp = entry;
                         }
                         state.vehicle_paints_len = pn as u8;
+                    }
+                    FACE_UP_TAG if !seen_side => {
+                        seen_side = true;
+                        state.face_up = match r.u8()? {
+                            0 => Some(false),
+                            1 => Some(true),
+                            _ => return None,
+                        };
                     }
                     // Last on the wire. A block that is malformed or too long is left out and
                     // the state still stands: the pose is a look, never worth the whole state.
@@ -4869,6 +4902,8 @@ mod tests {
             },
             Msg::State { id: 0, seq: 3, state: Box::new(PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) }) },
             Msg::State { id: 1, seq: 4, state: Box::new(PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) }) },
+            Msg::State { id: 1, seq: 5, state: Box::new(PlayerState { flags: flag::LYING, face_up: Some(false), ..state(7.0) }) },
+            Msg::State { id: 1, seq: 6, state: Box::new(PlayerState { face_up: Some(true), ..state(8.0) }) },
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 300, what: acts::What::Reload { round: true } }]),
@@ -6071,6 +6106,49 @@ mod tests {
         let seen = run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(20), |seen| seen[1].iter().any(|e| matches!(e, Event::State { id: 0, .. })));
         let Some(Event::State { state, .. }) = seen[1].iter().find(|e| matches!(e, Event::State { id: 0, .. })) else { panic!() };
         assert_eq!((state.rider_pose, state.more & more_flag::RIDING), (None, 0), "no block and no riding bit for an old peer");
+    }
+
+    /// The side a player lies on goes both ways between two games that know it, and between
+    /// guests through the host. A game that does not know it gets plain states: the block is
+    /// one its reader would refuse the whole state for.
+    #[test]
+    fn the_get_up_side_reaches_who_knows_it_and_the_others_get_plain_states() {
+        let side = |events: &[Event], from: u8| events.iter().rev().find_map(|e| match e {
+            Event::State { id, state } if *id == from => Some(state.face_up),
+            _ => None,
+        });
+        let lies = |x: f32, up: bool| PlayerState { flags: flag::LYING, face_up: Some(up), ..state(x) };
+        let (host, mut guests, _addr) = host_and(3);
+        let (old, b, a) = (guests.pop().unwrap(), guests.pop().unwrap(), guests.pop().unwrap());
+        // The third offers no such feature (`Offer::default`): a game from before it.
+        assert!(!old.offer.has(features::GET_UP_SIDE));
+        let (mut host, mut a, mut b, mut old) = (host.with_game_mods(None), a.with_game_mods(None), b.with_game_mods(None), old);
+        let mut clock = Instant::now();
+        run(&mut [&mut host, &mut a, &mut b, &mut old], &mut clock, Duration::from_millis(20), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        let (from_a, from_old) = (a.id().unwrap(), old.id().unwrap());
+        host.set_state(lies(1.0, false));
+        a.set_state(lies(2.0, true));
+        old.set_state(state(3.0));
+        let seen = run(&mut [&mut host, &mut a, &mut b, &mut old], &mut clock, Duration::from_millis(20), |seen| {
+            side(&seen[0], from_a) == Some(Some(true)) && side(&seen[1], 0) == Some(Some(false)) && side(&seen[2], from_a) == Some(Some(true))
+                && side(&seen[3], 0).is_some() && side(&seen[3], from_a).is_some() && side(&seen[0], from_old).is_some()
+        });
+        assert_eq!(side(&seen[2], 0), Some(Some(false)), "the host's, to the other guest");
+        assert_eq!((side(&seen[3], 0), side(&seen[3], from_a)), (Some(None), Some(None)), "without it, and the states still come");
+        assert_eq!(side(&seen[0], from_old), Some(None));
+    }
+
+    #[test]
+    fn a_get_up_side_that_is_none_refuses_the_state() {
+        let good = encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { face_up: Some(true), ..state(1.0) }) });
+        assert_eq!(&good[good.len() - 2..], &[FACE_UP_TAG, 1]);
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() = 2;
+        assert!(decode(&bad).is_none());
+        let mut twice = good.clone();
+        twice.extend_from_slice(&[FACE_UP_TAG, 0]);
+        assert!(decode(&twice).is_none());
+        assert!(decode(&good[..good.len() - 1]).is_none());
     }
 
     #[test]

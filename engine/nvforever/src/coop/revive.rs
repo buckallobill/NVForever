@@ -233,7 +233,9 @@ pub(super) fn bodies(
             Rising::Start { since } if now - since < START_WAIT && (now - since < MIN_LIE || p.samples.back().is_some_and(|(_, s)| s.has(nvf_coop::net::flag::LYING))) => {}
             Rising::Start { since } => {
                 let lying = pelvis_head(rig, &globals);
-                let side = usize::from(face_up(rig, &globals) == Some(false));
+                // As its own game says, where that tells ([`super::knocked`]).
+                let told = p.samples.back().and_then(|(_, s)| s.face_up);
+                let side = usize::from(told.or_else(|| face_up(rig, &globals)) == Some(false));
                 let clip: Option<Arc<_>> = lo.and_then(|lo| lo.set.getup[side].clone().or_else(|| lo.set.getup[1 - side].clone()));
                 let (Some(clip), Some((pelvis, head)), true) = (clip, lying, corpse) else {
                     if now - since > START_WAIT || !corpse {
