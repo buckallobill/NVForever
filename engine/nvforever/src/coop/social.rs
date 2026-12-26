@@ -629,6 +629,11 @@ fn takes_action(enabled: bool, game_id: u8) -> bool {
     enabled || !matches!(game_id, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES)
 }
 
+fn host_withdrawal(host: bool, table: u32, g: u8, blob: &[u8]) -> bool {
+    host && table == game::EVERYONE && g == game::VEHICLES
+        && matches!(nvf_play::coop_vehicles::Msg::decode(blob), Some(nvf_play::coop_vehicles::Msg::Gone { .. }))
+}
+
 /// Nothing here throws bodies any more: what waited is dropped. A guest's way out of its seat stays.
 fn discard_disabled_throws(tables: &mut Tables) {
     tables.replica_shoves.clear();
@@ -705,7 +710,8 @@ pub(super) fn pump(
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
         // How a body is thrown goes out without mods too ([`on_foot`]), and a guest's way out of
         // its seat after the last one went off.
-        if !takes(g) && !(g == game::VEHICLE_SEATS && match nvf_play::coop_vehicle_seats::Msg::decode(&blob) {
+        if !takes(g) && !host_withdrawal(host, table, g, &blob)
+            && !(g == game::VEHICLE_SEATS && match nvf_play::coop_vehicle_seats::Msg::decode(&blob) {
             Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }) => true,
             Some(nvf_play::coop_vehicle_seats::Msg::Leave { .. }) => !host && table == 0,
             _ => false,
@@ -846,6 +852,9 @@ mod tests {
         }
         assert!(takes_action(false, game::CHAT));
         assert!(takes_action(false, game::PARTY));
+        let gone = nvf_play::coop_vehicles::Msg::Gone { net: 7 }.encode();
+        assert!(host_withdrawal(true, game::EVERYONE, game::VEHICLES, &gone));
+        assert!(!host_withdrawal(false, game::EVERYONE, game::VEHICLES, &gone));
     }
 
     #[test]

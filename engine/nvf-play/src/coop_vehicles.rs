@@ -1232,6 +1232,7 @@ type SyncWorld<'w> = (
     Option<Res<'w, Phase2dBridge>>,
     Option<ResMut<'w, crate::sim::SimState>>,
     Option<Res<'w, crate::codemods::Launch>>,
+    Option<Res<'w, crate::script::ScriptState>>,
 );
 
 /// The open menu and the container-open message [`sync`] drives for a guest.
@@ -1248,13 +1249,13 @@ type SyncPlayState<'w> = (
 
 /// The shared vehicles and trunks, each frame (module notes).
 pub(crate) fn sync(
-    (time, mut share, mut tables, bridge, mut sim, launch): SyncWorld,
+    (time, mut share, mut tables, bridge, mut sim, launch, script): SyncWorld,
     (mut active_menu, mut open_container): SyncUi,
     (state, mut next_state): SyncPlayState,
 ) {
     let share = &mut *share;
     let role = match tables.as_deref() {
-        Some(t) if t.on && t.me.is_some() && crate::codemods::Launch::mods_on(launch.as_deref(), bridge.is_some()) => {
+        Some(t) if t.on && t.me.is_some() && crate::codemods::Launch::vehicle_mods_on(launch.as_deref(), script.as_deref(), bridge.is_some()) => {
             if t.host {
                 Role::Host
             } else {
@@ -1280,7 +1281,12 @@ pub(crate) fn sync(
     if role != share.role {
         match share.role {
             Role::Guest => leave_guest(share, sim, active_menu.as_deref_mut(), &state, &mut next_state),
-            Role::Host => leave_host(share, bridge, sim),
+            Role::Host => {
+                if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host) {
+                    withdraw_vehicles(share, t);
+                }
+                leave_host(share, bridge, sim);
+            }
             Role::Off => {}
         }
         share.role = role;
@@ -1310,6 +1316,12 @@ impl CoopVehicles {
     pub fn guest_restarted(&mut self, peer: u8, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
         self.synced.remove(&peer);
         self.trunks.peer_left(&mut HostStore { bridge, sim }, peer);
+    }
+}
+
+fn withdraw_vehicles(share: &CoopVehicles, tables: &mut Tables) {
+    for &net in share.sent.keys() {
+        send_all(tables, &Msg::Gone { net });
     }
 }
 
@@ -1979,6 +1991,11 @@ mod tests {
             bobble_marker: Some("dash_bobble".into()),
             paint: Some(VehiclePaintSpec { rgb: [200, 10, 10], stage: 2, material: "highwayman_atlas".into(), dir: "assets/textures-paint-highwayman".into() }),
         };
+        let mut share = CoopVehicles::default();
+        share.sent.insert(NET, vehicle.clone());
+        let mut tables = Tables { on: true, host: true, ..default() };
+        withdraw_vehicles(&share, &mut tables);
+        assert_eq!(tables.actions_out, [(game::EVERYONE, game::VEHICLES, Msg::Gone { net: NET }.encode())]);
         let msgs = vec![
             Msg::ObjectOwner { mod_id: "sample".into(), id: "one".into(), owner: VehicleOwner::Faction(7) },
             Msg::RefOwner { reference: 42, owner: FormId::PLAYER_BASE.0, peer: Some(2) },
