@@ -3907,7 +3907,16 @@ fn step_parked(
                 r.bank.handling = handling;
                 r.bank.integrate_scaled(
                     phys.world.params.gravity, &mut to, &mut heading, &mut r.speed,
-                    RideStep { controls, reversing, up: suspension.is_up(), top, accel_mult, feel: suspension.feel, dt },
+                    RideStep {
+                        // As this player's own bike, or a friend's stoppie would be shorter.
+                        controls: RideControls { brake: controls.brake * suspension.brake_share(), ..controls },
+                        reversing,
+                        up: suspension.is_up(),
+                        top,
+                        accel_mult,
+                        feel: suspension.feel,
+                        dt,
+                    },
                 );
                 r.slide.apply(controls, handling, &mut r.speed, &mut heading, &mut r.slip, dt);
             }
@@ -14481,24 +14490,28 @@ mod tests {
 
     /// Brakes full from `speed` with the stick at `weight_shift`, until the bike has stood for a
     /// second and a half. The highest lift in degrees, the seconds the rear was up, and the lift
-    /// at the end; nobody is thrown.
-    fn full_stoppie(weight_shift: f32, speed: f32, slope: f32) -> (f32, f32, f32) {
+    /// at the end, and the time up while still moving. Nobody is thrown.
+    fn full_stoppie(weight_shift: f32, speed: f32, slope: f32) -> (f32, f32, f32, f32) {
         let dt = 1.0 / 60.0;
         let mut s = Suspension { comp: SAG, handling: handling(), grade: slope, pitch: slope, ..default() };
-        let rise = s.half_wheelbase_u() * slope.sin();
         let mut z = 0.0;
         let mut input = PitchInput { brake: 1.0, weight_shift, speed, top_speed: DEFAULT_TOP_SPEED, ..default() };
         let (mut most, mut up, mut stood) = (0.0_f32, 0.0, 0.0);
+        let mut moving = 0.0;
         while stood < 1.5 {
+            // Match the axle probes and the brake share at the start of the drive step.
+            let rise = s.half_wheelbase_u() * s.pitch.cos() * slope.tan();
+            let brake = input.brake * s.brake_share();
             let out = s.step_with_pitch(&mut z, [Some(rise), Some(-rise)], input, 686.0, dt);
             assert_eq!(out.flip, None, "stick {weight_shift} from {speed} on {slope}: {} u/s", input.speed);
             assert!(!out.landing_crash, "stick {weight_shift} from {speed} on {slope}");
             most = most.max(-s.rel_pitch().to_degrees());
             up += if s.is_stoppie() { dt } else { 0.0 };
+            moving += if s.is_stoppie() && input.speed > 0.0 { dt } else { 0.0 };
             stood += if input.speed <= 0.0 { dt } else { 0.0 };
-            input.speed = next_speed(input.speed, 0.0, input.brake * s.brake_share(), false, input.top_speed, dt);
+            input.speed = next_speed(input.speed, 0.0, brake, false, input.top_speed, dt);
         }
-        (most, up, -s.rel_pitch().to_degrees())
+        (most, up, -s.rel_pitch().to_degrees(), moving)
     }
 
     #[test]
@@ -14506,7 +14519,7 @@ mod tests {
         for weight_shift in [0.0, 0.5, 1.0] {
             for speed in [400.0, 700.0, 1320.0, 2200.0] {
                 for slope in [-0.15, 0.0, 0.15] {
-                    let (_, _, end) = full_stoppie(weight_shift, speed, slope);
+                    let (_, _, end, _) = full_stoppie(weight_shift, speed, slope);
                     assert!(end.abs() < 3.0, "stick {weight_shift} from {speed} on {slope}: {end}");
                 }
             }
@@ -14545,7 +14558,8 @@ mod tests {
     #[test]
     fn a_stoppie_lasts_longer_than_plain_braking() {
         // From 68 km/h, where the brakes alone stop the bike in 0.9 s.
-        let (high, up, _) = full_stoppie(1.0, 1320.0, 0.0);
+        let (high, up, _, moving) = full_stoppie(1.0, 1320.0, 0.0);
+        assert!(moving > 1320.0 / BRAKE_DECEL, "{moving} s while moving");
         assert!(up > 1.3 && high > 50.0, "{up} s, {high} degrees");
         let mut s = Suspension { handling: handling(), pitch_mode: PitchMode::Stoppie, pitch: -0.5, ..default() };
         assert_eq!(s.brake_share(), STOPPIE_BRAKE);
