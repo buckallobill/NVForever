@@ -2974,7 +2974,9 @@ impl Plugin for PlayerBodyPlugin {
     fn build(&self, app: &mut App) {
         crate::idles::install_inspect_cancellation(app);
         crate::idles::install_activate_idle_hold(app);
-        crate::idles::install_player_clock(app);
+        if app.world().contains_resource::<nvf_play::codemod_p2d::Phase2dBridge>() {
+            crate::idles::install_player_clock(app);
+        }
         // Furniture (`furniture.rs`) says what the body plays before it is posed.
         app.insert_resource(PlayerBody { first_person_body: self.first_person_body, weapon_sway: self.weapon_sway, head_bob: self.head_bob, weapon_lower: self.weapon_lower, true_iron_sights: self.true_iron_sights, third_motion: ThirdMotionSettings { on: self.third_motion, ..default() }, ..default() })
             .init_resource::<crate::furniture::BodyOverride>()
@@ -2985,7 +2987,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_message::<crate::anim_sounds::PlayerFootstep>()
             .add_systems(Update, (collect_blows, collect_footsteps).in_set(nvf_play::player::BodySet).before(drive_body))
             .init_resource::<crate::script_sequences::PlayerSequences>()
-            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_new_body_shapes, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
+            .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, warm_new_body_shapes.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>), drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
@@ -3023,7 +3025,7 @@ impl Plugin for PlayerBodyPlugin {
                     .before(ride::lock_rendered_seat)
                     .before(bevy::transform::TransformSystems::Propagate),
             )
-            .add_systems(PostUpdate, fade_own_body.after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
+            .add_systems(PostUpdate, fade_own_body.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>).after(ViewEaseSet).before(VisibilitySystems::CheckVisibility))
             .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).after(follow_script_nodes).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
@@ -4613,6 +4615,7 @@ struct Frame {
     /// How much faster than usual the holster playing now goes (`equip_rate` has it
     /// already); 1 with none.
     holster_speed: f32,
+    modded: bool,
     /// The weapon starts to spin up this frame: its attack clip plays from the start.
     spin_now: bool,
     /// A pull starts a shot that leaves at the clip's `Hit` key (a throw's release): the
@@ -5183,7 +5186,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     for (c, tag, w, mode) in want.iter().filter(|_| !covered) {
         let quicker = if *tag == TAG_EQUIP { f.holster_speed } else { 1.0 };
         let fade = if *tag == TAG_HOLSTER { 0.0 } else { fade_for(*tag).unwrap_or_else(|| c.fade() / quicker) };
-        let fresh = !a.layers.iter().any(|l| l.tag == *tag && Arc::ptr_eq(&l.clip, &c.clip));
+        let fresh = f.modded && *tag == TAG_HOLSTER && !a.layers.iter().any(|l| l.tag == *tag && Arc::ptr_eq(&l.clip, &c.clip));
         let l = a.want(&c.clip, *tag, *w, *mode, fade);
         if *tag == TAG_HOLSTER && fresh {
             a.layers[l].time = holster_from(f.hands.phase, c.clip.length());
@@ -5357,7 +5360,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     // picture: the jump loop, of the same priority, left over from before a fall out of the
     // saddle and fading out, put the pelvis half way up, and the get-up was laid over the
     // ragdoll from there, 32 units off.
-    if rig.view == View::Third && covered && special.cur.as_ref().is_some_and(|c| c.play.keys.blend_in <= 0.0) {
+    if f.modded && rig.view == View::Third && covered && special.cur.as_ref().is_some_and(|c| c.play.keys.blend_in <= 0.0) {
         a.cut_unasked(TAG_SPECIAL);
     }
     a.end();
@@ -7599,6 +7602,7 @@ fn drive_body(
         attack_rate: if anim.attack_rate > 0.0 { anim.attack_rate } else { 1.0 },
         equip_rate: eq * holster_speed,
         holster_speed,
+        modded: phase2d.is_some(),
         spin_now,
         wind_now,
         throw_held: anim.throw_held,

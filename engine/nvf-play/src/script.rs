@@ -3773,7 +3773,8 @@ pub(crate) fn run_scripts(
         }
     }
     let door_holds = seamless.as_deref().is_some_and(|s| s.holds_world());
-    if hold.holds() || covered || door_holds {
+    let stopped = if code_mods.is_some() { hold.holds() } else { paused.0 && !hold.world_runs() };
+    if stopped || covered || door_holds {
         // Under a loading screen the game is held for everyone, not only for the
         // scripts: the AI (`nvforever` residents: packages, Dialogue packages' force
         // greets, hellos, combat) reads `Game::loading` and does nothing until the

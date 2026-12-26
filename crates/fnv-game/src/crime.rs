@@ -567,7 +567,7 @@ impl Game<'_> {
         let state = self.world.get(r).map_err(|e| e.to_string())?;
         state.extra.owner = owner;
         state.owner_peer = peer.filter(|_| owner == Some(FormId::PLAYER_BASE));
-        state.owner_edited = true;
+        state.owner_edited |= peer.is_some() || self.code_mod_runtime.is_some() || self.code_mods_may_attach || self.code_mod_events.is_some();
         self.showoff.temp_owners.remove(&r);
         Ok(())
     }

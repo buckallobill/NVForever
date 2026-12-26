@@ -1645,12 +1645,16 @@ fn keep_solo(world: &mut World) {
     let engine = engine_snapshot(world);
     let header = header(world, SaveKind::Auto, &game, &engine);
     let objects = OwnedObjects::take(world);
-    info!(
-        "save: this game kept as the co-op guest's own: {} at {:?}, with {} code mod object(s) and {} look(s); its saves come back here",
-        header.location, header.place.feet,
-        objects.vehicles.as_ref().map_or(0, |s| s.vehicles.len()),
-        objects.surfaces.as_ref().map_or(0, |s| s.surfaces.len()),
-    );
+    if world.contains_resource::<crate::codemod_p2d::Phase2dBridge>() {
+        info!(
+            "save: this game kept as the co-op guest's own: {} at {:?}, with {} code mod object(s) and {} look(s); its saves come back here",
+            header.location, header.place.feet,
+            objects.vehicles.as_ref().map_or(0, |s| s.vehicles.len()),
+            objects.surfaces.as_ref().map_or(0, |s| s.surfaces.len()),
+        );
+    } else {
+        info!("save: this game kept as the co-op guest's own: {} at {:?}; its saves come back here", header.location, header.place.feet);
+    }
     world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header, objects }))));
     // Its guest saves add only what it finds from here on, never what an earlier save of
     // this run found (#7744).

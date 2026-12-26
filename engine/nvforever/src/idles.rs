@@ -1324,7 +1324,7 @@ fn cancel_inspect(
 }
 
 /// Who lies fallen, whose rig is down, and [`drive`]'s own maps.
-type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>);
+type DownAndScratch<'w, 's> = (Query<'w, 's, (), crate::furniture::Fallen>, Query<'w, 's, (), With<crate::codemod_rig::RigDown>>, Local<'s, DriveScratch>, Option<Res<'w, nvf_play::codemod_p2d::Phase2dBridge>>);
 
 /// Take the idles asked for, run the collections, start and advance what plays.
 #[allow(clippy::too_many_arguments)]
@@ -1345,7 +1345,7 @@ pub fn drive(
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
     // One parameter for two: a system takes at most 16.
-    (fallen, rig_down, mut scratch): DownAndScratch,
+    (fallen, rig_down, mut scratch, mods): DownAndScratch,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1367,6 +1367,7 @@ pub fn drive(
     // played out behind the menu; hypothesis: the original's menu mode stops it].
     // ... except the player's body at a menu played in the world (`PlayerIdles::under_menu`).
     let dt = if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { dt };
+    let body_dt = if pi.under_menu { time.delta_secs().min(0.1) } else { dt };
     // Between frames the game being played keeps its world in the simulation
     // (`nvf_play::script::with_world`); conditions are evaluated with it put back.
     let mut with_world = |game: &mut Game<'static>, f: &mut dyn FnMut(&mut Game<'static>)| match sim.as_deref_mut().filter(|_| played) {
@@ -1547,9 +1548,11 @@ pub fn drive(
         busy.insert(v.0, idle.0.playing().is_some());
     }
     // Down in a code mod's rig: nothing new of its own is picked for it.
-    for (e, v, ..) in &actors {
-        if rig_down.contains(e) {
-            busy.insert(v.0, true);
+    if mods.is_some() {
+        for (e, v, ..) in &actors {
+            if rig_down.contains(e) {
+                busy.insert(v.0, true);
+            }
         }
     }
     // The player stands still with a weapon ready in third person: may fidget [design,
@@ -2075,7 +2078,7 @@ pub fn drive(
             };
             // The player's get-up clip begins lying where the ragdoll lay. Fading into it
             // from the standing pose the body is given first stood them up for a moment.
-            if actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying()) {
+            if mods.is_some() && actor == FormId::PLAYER_REF && game.knockout(actor).is_some_and(|k| !k.lying()) {
                 play.keys.blend_in = 0.0;
             }
             let rel_path = strip_meshes_prefix(&resolved_path);
@@ -2229,6 +2232,10 @@ pub fn drive(
             }
             None => {}
         }
+    }
+    if mods.is_none() {
+        pi.first.advance(dt);
+        pi.third.advance(body_dt);
     }
     if let Some(p) = pi.first.playing().or(pi.third.playing()) {
         now.insert(player_ref, p.idle);

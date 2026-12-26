@@ -265,6 +265,7 @@ fn neutral_frame(dt: f32) -> Frame {
         attack_rate: 1.0,
         equip_rate: 1.0,
         holster_speed: 1.0,
+        modded: false,
         spin_now: false,
         wind_now: false,
         throw_held: false,
