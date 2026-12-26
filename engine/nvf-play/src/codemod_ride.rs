@@ -3410,6 +3410,8 @@ const LANDING_CLEARANCE: f32 = 50.0;
 // Phase 2D uses 6000..7000 and its trunks use 7000..8000.
 const RIDE_IDS: std::ops::Range<u32> = 0xFE7F_F000..0xFE7F_F100;
 const HALF: [f32; 3] = [80.5, 28.0, 38.5]; // [design] 2.3 x 0.8 x 1.1 m
+/// Chassis half extents along the right, forward and up axes of the rendered ride frame.
+pub const RIDE_HALF_EXTENTS: Vec3 = Vec3::new(HALF[1], HALF[0], HALF[2]);
 // [design] Compound boxes in bike-local game units (+X forward, +Y left, +Z up; 70 u/m)
 // matching the motorcycle body (lower frame/wheels, tank/fairing, handlebars) while
 // staying within HALF.
@@ -7938,11 +7940,15 @@ fn activate(
             }
         }
     }
-    let pressed = input.just_pressed(Control::Activate);
     let bridge = rider.vehicles.as_deref();
-    if bridge.is_some_and(|b| b.reserve_activate() && !b.ride_dismount()) {
-        return false;
-    }
+    // A gate owns the tap. Its hold threshold supplies one press, then the stop
+    // must keep advancing even while the gate still owns Activate.
+    let reserved = bridge.is_some_and(|b| b.reserve_activate());
+    let pressed = if reserved {
+        bridge.is_some_and(|b| b.ride_dismount())
+    } else {
+        input.just_pressed(Control::Activate)
+    };
     if let Some(pillion_root) = ride.local_pillion {
         // Behind somebody there is no brake to pull.
         let rolls = ride.guest_driver_speed.is_some_and(|kmh| kmh.abs() / 3.6 * UNITS_PER_M > LEAVE_SPEED);
@@ -7954,17 +7960,16 @@ fn activate(
     }
     if let Some(m) = ride.mounted.as_ref() {
         let rolls = m.speed.abs() > LEAVE_SPEED;
-        if !bridge.is_some_and(|b| b.ride_dismount()) && !ride.gets_off(pressed, rolls) {
+        if !ride.gets_off(pressed, rolls) {
             return pressed;
         }
-        ride.leaving = false;
         rider.dismount(&mut ride);
         return true;
     }
     if ride.leaving {
         ride.leaving = false;
     }
-    if rider.vehicle_took_seat()
+    if reserved || rider.vehicle_took_seat()
         || rider.seat.hold.is_some()
         || rider.seat.on.is_some()
         || rider.seat.moved_away
@@ -9361,6 +9366,31 @@ mod tests {
         let mut ride = app.world_mut().resource_mut::<RideToggle>();
         assert_eq!(ride.take_guest_bike_toggle(), Some(root));
         assert!(ride.mounted.is_none());
+    }
+
+    #[test]
+    fn a_gate_hold_brakes_once_and_finishes_with_the_gate_in_focus() {
+        use crate::codemod_p2d::doors::tests::{gate_input, mounted_target};
+        let (mut app, root) = aimed_owner_bike();
+        use_frame(&mut app, true);
+        app.world_mut().resource_mut::<RideToggle>().mounted.as_mut().unwrap().speed = 700.0;
+        let gate = mounted_target(42);
+        app.world_mut().insert_resource(gate.clone());
+        gate_input(&gate, true, true, 0.01);
+        use_frame(&mut app, true);
+        assert!(!app.world().resource::<RideToggle>().leaving, "the gate owns the tap");
+        gate_input(&gate, false, true, crate::activate::HOLD_ACTIVATE);
+        use_frame(&mut app, false);
+        let ride = app.world().resource::<RideToggle>();
+        assert!(ride.leaving && ride.mounted_root() == Some(root));
+        gate_input(&gate, false, true, 0.01);
+        use_frame(&mut app, false);
+        let ride = app.world().resource::<RideToggle>();
+        assert!(ride.leaving && ride.is_braking());
+        app.world_mut().resource_mut::<RideToggle>().mounted.as_mut().unwrap().speed = 0.0;
+        use_frame(&mut app, false);
+        assert!(gate.reserve_activate());
+        assert!(app.world().resource::<RideToggle>().mounted.is_none());
     }
 
     #[test]

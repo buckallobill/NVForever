@@ -2050,15 +2050,16 @@ pub(crate) mod tests {
         assert!(st.mount_for(token, PLAYER_REF).is_none());
     }
 
+    pub(crate) fn gate_input(bridge: &Phase2dBridge, pressed: bool, down: bool, dt: f32) {
+        let mut st = bridge.lock();
+        let mount = st.mount_for(HandleToken::new(7).unwrap(), PLAYER_REF);
+        activate_mount(&mut st, mount, pressed, down, dt);
+    }
+
     #[test]
     fn mesh_door_reserves_activate_for_tap_and_dismounts_once_on_hold() {
         let bridge = mounted_target(42);
-        let token = HandleToken::new(7).unwrap();
-        let input = |pressed, down, dt| {
-            let mut st = bridge.lock();
-            let mount = st.mount_for(token, PLAYER_REF);
-            activate_mount(&mut st, mount, pressed, down, dt);
-        };
+        let input = |pressed, down, dt| gate_input(&bridge, pressed, down, dt);
         input(true, true, 0.01);
         assert!(bridge.reserve_activate());
         assert!(!bridge.ride_dismount());
