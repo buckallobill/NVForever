@@ -2554,6 +2554,40 @@ impl Host {
         allowed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// A conservative preflight for the engine's direct vehicle event batch.
+    /// Other event kinds may have dedicated callbacks. Leave those to dispatch.
+    pub fn wants_vehicle_event(&self, event: &crate::phase2b::EventV02) -> bool {
+        use crate::phase2b::EventV02;
+        let owner = match event {
+            EventV02::VehicleImpact { owner_mod_id, .. }
+            | EventV02::VehicleAiArrived { owner_mod_id, .. }
+            | EventV02::VehicleJointBroken { owner_mod_id, .. } => owner_mod_id.as_deref(),
+            EventV02::MovementTick { .. } => None,
+            _ => return true,
+        };
+        self.mods.iter().filter_map(|m| m.gameplay.as_ref()).any(|tier| {
+            let data = tier.store.data();
+            tier.on_event_v02.is_some() && data.permissions.contains("events")
+                && owner.is_none_or(|id| id == data.id.as_str())
+                && data.extensions.events_v02_mask & event.kind().bit() != 0
+        })
+    }
+
+    /// Check the network event's recipient and subscription before gathering the scene.
+    pub fn wants_network_event(&self, event: &crate::phase3a::EventV03) -> bool {
+        let kind = event.kind();
+        if !kind.is_network() {
+            return true;
+        }
+        self.mods.iter().filter_map(|m| m.gameplay.as_ref()).any(|tier| {
+            let data = tier.store.data();
+            tier.on_event_v03.is_some() && data.permissions.contains("events")
+                && data.permissions.contains("net.sync")
+                && event.target_mod_id().is_none_or(|id| id == data.id.as_str())
+                && data.extensions.events_v03_mask & kind.bit() != 0
+        })
+    }
+
     /// Deliver one Phase 2B event to subscribed API 0.2 mods.
     pub fn dispatch_event_v02(
         &mut self,

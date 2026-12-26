@@ -19,7 +19,7 @@ function on_init()
     events_v02.subscribe("movement-tick")
 end
 function on_event_v03(ev) if ev.kind == "net-message" and ev.channel == "ask" then look() end end
-function on_event_v02(ev) if ev.kind == "movement-tick" then look() end end
+function on_event_v02(kind) if kind == "movement-tick" then look() end end
 "#;
 
 fn ask() -> EventV03 {

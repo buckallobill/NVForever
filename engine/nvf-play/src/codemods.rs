@@ -129,8 +129,8 @@ pub fn dispatch_event_v03(
 }
 
 /// Dispatch a frame's API 0.3 events (messages, shared state and objects, peers) in order,
-/// with the ray caster and the spatial queries lent once for all of them: a message
-/// handler's ray, ground height or actor search answers as it does in the mod's tick.
+/// sharing the spatial snapshot until a handler changes which references are present.
+/// A handler's ray, ground height or actor search answers as it does in the mod's tick.
 /// Without a physics world only the world is lent, and those find nothing.
 pub fn dispatch_events_v03(
     rt: &mut crate::script::Runtime,
@@ -150,11 +150,8 @@ fn dispatch_events_v03_at(
     reach: Option<crate::script::WorldReach<'_>>,
     events: &[fnv_codemod::phase3a::EventV03],
 ) {
-    dispatch_with_queries(rt, sim, reach, |host, game| {
-        for event in events {
-            host.dispatch_event_v03(Some(&mut *game), event.clone());
-        }
-    });
+    dispatch_with_queries(rt, sim, reach, events.iter().cloned(), Host::wants_network_event,
+        |host, game, event| host.dispatch_event_v03(Some(game), event));
 }
 
 /// As [`dispatch_events_v03`], a frame's API 0.2 events.
@@ -164,18 +161,17 @@ pub(crate) fn dispatch_events_v02(
     reach: Option<crate::script::WorldReach<'_>>,
     events: Vec<fnv_codemod::phase2b::EventV02>,
 ) {
-    dispatch_with_queries(rt, sim, reach, |host, game| {
-        for event in events {
-            host.dispatch_event_v02(Some(&mut *game), event);
-        }
-    });
+    dispatch_with_queries(rt, sim, reach, events, Host::wants_vehicle_event,
+        |host, game, event| host.dispatch_event_v02(Some(game), event));
 }
 
-fn dispatch_with_queries(
+fn dispatch_with_queries<E>(
     rt: &mut crate::script::Runtime,
     sim: &mut crate::sim::SimState,
-    reach: Option<crate::script::WorldReach<'_>>,
-    f: impl FnOnce(&mut Host, &mut Game<'_>),
+    mut reach: Option<crate::script::WorldReach<'_>>,
+    events: impl IntoIterator<Item = E>,
+    subscribed: impl Fn(&Host, &E) -> bool,
+    dispatch: impl Fn(&mut Host, &mut Game<'_>, E),
 ) {
     let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
         return;
@@ -183,7 +179,26 @@ fn dispatch_with_queries(
     let Ok(mut guard) = host.try_lock() else {
         return;
     };
-    crate::script::with_script_world(rt, sim, reach, |rt| f(&mut guard, &mut rt.game));
+    let mut events = events.into_iter();
+    while let Some(first) = events.next() {
+        // Held events must still reach the host's queue, even without a subscriber yet.
+        let loan = if guard.is_held() {
+            None
+        } else {
+            if !subscribed(&guard, &first) {
+                continue;
+            }
+            reach.as_mut().map(|r| crate::script::WorldReach { phys: &mut *r.phys, place: r.place })
+        };
+        crate::script::with_script_world(rt, sim, loan, |rt| {
+            let serial = rt.game.world.presence_serial();
+            dispatch(&mut guard, &mut rt.game, first);
+            while rt.game.world.presence_serial() == serial {
+                let Some(next) = events.next() else { break };
+                dispatch(&mut guard, &mut rt.game, next);
+            }
+        });
+    }
 }
 
 /// Dispatch an API 0.3.1 extension event (`events-v031`) to loaded API 0.3.1 mods.
