@@ -210,11 +210,18 @@ fn hex_sha256(bytes: &[u8; 32]) -> String {
 }
 
 impl Phase3aInner {
-    fn push_outbound(&mut self, pkt: OutboundPacket) {
+    /// False when it could not be taken: the queue holds nothing but exchanges.
+    fn push_outbound(&mut self, pkt: OutboundPacket) -> bool {
         if self.outbound.len() >= MAX_OUTBOUND_QUEUE {
-            self.outbound.pop_front();
+            // Snapshots can be refreshed. An exchange has no other copy.
+            let Some(index) = self.outbound.iter().position(|p| !inventory::exchange_packet(&p.wire)) else {
+                warn!("outbound queue contains only exchanges, refusing packet");
+                return false;
+            };
+            self.outbound.remove(index);
         }
         self.outbound.push_back(pkt);
+        true
     }
 
     /// Take away what the host had time to say again and did not.

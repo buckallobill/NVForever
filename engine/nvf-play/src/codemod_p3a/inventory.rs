@@ -19,6 +19,11 @@ fn asks(wire: &CodemodWireMsg, id: &str) -> bool {
     matches!(Msg::decode(bytes), Some(Msg::Apply { owner, .. }) if owner == id)
 }
 
+pub(super) fn exchange_packet(wire: &CodemodWireMsg) -> bool {
+    let CodemodWireMsg::Inventory(bytes) = wire else { return false };
+    matches!(Msg::decode(bytes), Some(Msg::Apply { .. } | Msg::Receipt { .. }))
+}
+
 struct Ticket {
     owner: String,
     peer: u32,
@@ -97,8 +102,9 @@ impl Transactions {
 impl Phase3aInner {
     fn inventory_packet(&mut self, to: Option<u8>, msg: Msg) -> Result<(), String> {
         let bytes = msg.encode().ok_or("inventory message too large")?;
-        self.push_outbound(OutboundPacket { to, reliable: true, wire: CodemodWireMsg::Inventory(bytes) });
-        Ok(())
+        self.push_outbound(OutboundPacket { to, reliable: true, wire: CodemodWireMsg::Inventory(bytes) })
+            .then_some(())
+            .ok_or_else(|| "guest inventory busy".into())
     }
 
     fn guest(&self, owner: &str, peer: u32) -> Result<&(u64, Instant, BTreeMap<u32, i32>), String> {
@@ -132,7 +138,9 @@ impl Phase3aInner {
         let session = self.guest(owner, peer)?.0;
         let to = u8::try_from(peer).map_err(|_| "invalid peer")?;
         let tx = &mut self.transactions;
-        tx.tickets.retain(|_, t| t.result.is_none() || t.since.elapsed() < RECEIPT_WAIT + TIMEOUT);
+        if tx.tickets.values().filter(|t| t.peer == peer).count() >= PER_GUEST {
+            tx.tickets.retain(|_, t| t.peer != peer || t.result.is_none() || t.since.elapsed() < RECEIPT_WAIT + TIMEOUT);
+        }
         if tx.tickets.values().filter(|t| t.peer == peer).count() >= PER_GUEST || tx.tickets.values().any(|t|
             t.peer == peer && t.result.is_none() && t.since.elapsed() < RECEIPT_WAIT)
         {
@@ -231,6 +239,13 @@ impl Phase3aBridge {
                 tx.guests.insert(peer, (session, Instant::now(), counts.into_iter().collect()));
             }
             Some(Msg::Apply { session, ticket, owner, exchange }) if inner.is_client() => {
+                // Even if the link is wedged, never spend without room for the answer.
+                if inner.outbound.len() >= MAX_OUTBOUND_QUEUE
+                    && inner.outbound.iter().all(|p| exchange_packet(&p.wire))
+                {
+                    warn!("no room for an inventory answer, not applying ticket {ticket}");
+                    return;
+                }
                 if !inner.transactions.accept(session, ticket) { return; }
                 // Refused is answered too: the host waits for as long as this guest is there.
                 if !inner.peer_matches_local_mod(0, &owner)
@@ -462,7 +477,52 @@ mod tests {
             host.lock().transactions.tickets.get_mut(&ticket).unwrap().since = long_ago;
         }
         assert!(ask(2).unwrap_err().contains("busy"));
+        let ticket = ask(3).unwrap();
+        {
+            let mut inner = host.lock();
+            let t = inner.transactions.tickets.get_mut(&ticket).unwrap();
+            t.result = Some(Ok(()));
+            t.since = long_ago.checked_sub(TIMEOUT).expect("the clock runs that long");
+        }
+        // An answer nobody has asked for yet stays while its guest has room.
         assert!(ask(3).is_ok());
+        assert_eq!(host.exchange_status("test", ticket), Ok(true));
+    }
+
+    #[test]
+    fn a_full_queue_loses_no_exchange_and_says_when_it_takes_no_more() {
+        let host = Phase3aBridge::new();
+        let peer = PeerInfo { peer_id: 2, name: String::new(), is_host: false, ping_ms: 0 };
+        host.update_lobby_meta(true, true, 0, vec![peer]);
+        host.set_local_manifests(vec![LocalModManifest {
+            mod_id: "test".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        host.set_inventory_permissions(BTreeMap::from([("test".into(), (true, true))]));
+        let list = host.lock().handshake_wire();
+        host.ingest_wire(2, true, list);
+        host.lock().transactions.guests.insert(2, (7, Instant::now(), BTreeMap::new()));
+        let ask = || host.guest_exchange("test", 2, Exchange { take: vec![(0x801, 1)], give: vec![] });
+        ask().unwrap();
+        for _ in 0..=MAX_OUTBOUND_QUEUE {
+            let mut inner = host.lock();
+            let wire = inner.handshake_wire();
+            assert!(inner.push_outbound(OutboundPacket { to: None, reliable: true, wire }));
+        }
+        {
+            let mut inner = host.lock();
+            assert_eq!(inner.outbound.len(), MAX_OUTBOUND_QUEUE);
+            assert!(inner.outbound.iter().any(|p| asks(&p.wire, "test")));
+            let answer = Msg::Receipt { session: 7, ticket: 1, result: Ok(()) }.encode().unwrap();
+            inner.outbound.clear();
+            inner.outbound.extend((0..MAX_OUTBOUND_QUEUE).map(|_| OutboundPacket {
+                to: None, reliable: true, wire: CodemodWireMsg::Inventory(answer.clone()),
+            }));
+            inner.transactions.tickets.clear();
+        }
+        // The mod hears it at once and has no ticket to wait for.
+        assert!(ask().unwrap_err().contains("busy"));
+        assert!(host.lock().transactions.tickets.is_empty());
+        assert_eq!(host.lock().outbound.len(), MAX_OUTBOUND_QUEUE);
     }
 
     #[test]
