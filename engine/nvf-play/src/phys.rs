@@ -3526,7 +3526,8 @@ impl Plugin for PhysPlugin {
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
             .add_systems(Startup, init_phys)
-            .add_systems(PreUpdate, follow_mods)
+            // Before the scripts' own input, which writes the script state this reads.
+            .add_systems(PreUpdate, follow_mods.before(crate::script_input::ScriptInputSet))
             .add_systems(Last, (frame_times, report).chain())
             .add_message::<crate::RefRepose>()
             .add_message::<StageEvent>()
