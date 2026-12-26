@@ -4293,7 +4293,7 @@ mod tests {
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let bevy_world = bevy::ecs::world::World::new();
         let mut commands = Commands::new(&mut queue, &bevy_world);
-        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None), now)
+        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None, None), now)
     }
 
     /// The same through the guest's whole receive step ([`guest_side`]), joined to a real
