@@ -10,6 +10,8 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// stays open while the guest is there: it has paid by the time it answers, so giving up early
 /// takes its payment for nothing. An answer nobody asked for is kept this long and [`TIMEOUT`].
 const RECEIPT_WAIT: Duration = Duration::from_secs(60);
+/// The most exchanges kept for one guest: one that never answers leaves the others their room.
+const PER_GUEST: usize = 256 / nvf_coop::net::MAX_GUESTS;
 
 /// Whether this packet asks a guest for an exchange of the mod `id`.
 fn asks(wire: &CodemodWireMsg, id: &str) -> bool {
@@ -131,7 +133,7 @@ impl Phase3aInner {
         let to = u8::try_from(peer).map_err(|_| "invalid peer")?;
         let tx = &mut self.transactions;
         tx.tickets.retain(|_, t| t.result.is_none() || t.since.elapsed() < RECEIPT_WAIT + TIMEOUT);
-        if tx.tickets.len() >= 256 || tx.tickets.values().any(|t|
+        if tx.tickets.values().filter(|t| t.peer == peer).count() >= PER_GUEST || tx.tickets.values().any(|t|
             t.peer == peer && t.result.is_none() && t.since.elapsed() < RECEIPT_WAIT)
         {
             return Err("guest inventory busy".into());
@@ -437,6 +439,30 @@ mod tests {
         assert!(host.exchange_status("test", ticket).is_err());
         assert!(!waits());
         assert!(buy().is_ok());
+    }
+
+    #[test]
+    fn a_guest_that_never_answers_leaves_the_others_their_room() {
+        let host = Phase3aBridge::new();
+        let peer = |peer_id| PeerInfo { peer_id, name: String::new(), is_host: false, ping_ms: 0 };
+        host.update_lobby_meta(true, true, 0, vec![peer(2), peer(3)]);
+        host.set_local_manifests(vec![LocalModManifest {
+            mod_id: "test".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        host.set_inventory_permissions(BTreeMap::from([("test".into(), (true, true))]));
+        let long_ago = Instant::now().checked_sub(RECEIPT_WAIT).expect("the clock runs that long");
+        for id in [2, 3] {
+            let list = host.lock().handshake_wire();
+            host.ingest_wire(id, true, list);
+            host.lock().transactions.guests.insert(id.into(), (7, Instant::now(), BTreeMap::new()));
+        }
+        let ask = |peer| host.guest_exchange("test", peer, Exchange { take: vec![(0x801, 1)], give: vec![] });
+        for _ in 0..PER_GUEST {
+            let ticket = ask(2).unwrap();
+            host.lock().transactions.tickets.get_mut(&ticket).unwrap().since = long_ago;
+        }
+        assert!(ask(2).unwrap_err().contains("busy"));
+        assert!(ask(3).is_ok());
     }
 
     #[test]
