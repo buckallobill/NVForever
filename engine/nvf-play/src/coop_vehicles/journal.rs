@@ -997,6 +997,41 @@ mod tests {
     }
 
     #[test]
+    fn a_departing_guest_neither_credits_nor_receipts_a_late_answer() {
+        use bevy::ecs::{message::Messages, system::RunSystemOnce};
+        for store in [false, true] {
+            let (mut host, mut journal, ready) = offered(store);
+            let accept = journal.guest(ready, &mut Inventory::new()).unwrap();
+            let answer = host.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+            let play = crate::script_draw::tests::play_over(&[]);
+            let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+            sim.world.get(FormId::PLAYER_REF).unwrap().inventory = Some(Inventory::new());
+            let mut share = CoopVehicles { journal, role: Role::Guest, ..default() };
+            share.before_save(&mut sim);
+            let mut world = World::new();
+            world.insert_resource(share);
+            world.insert_resource(sim);
+            world.insert_resource(Phase2dBridge::new());
+            world.insert_resource(State::new(crate::PlayState::Playing));
+            world.init_resource::<NextState<crate::PlayState>>();
+            world.init_resource::<Messages<crate::OpenContainer>>();
+            world.init_resource::<Time>();
+            world.init_resource::<crate::save::LeaveSave>();
+            world.insert_resource(Tables { on: true, me: Some(1), trunk_peers: vec![0], ..default() });
+            for _ in 0..2 {
+                let bytes = Msg::Journal(answer.clone()).encode();
+                world.resource_mut::<Tables>().actions_in.push((0, 0, game::VEHICLES, bytes));
+                world.run_system_once(sync).unwrap();
+                assert!(world.resource::<Tables>().actions_out.is_empty());
+                assert_eq!(world.resource::<CoopVehicles>().journal.rows[&ID].step, Step::Accepted);
+                let sim = world.resource::<crate::sim::SimState>();
+                assert_eq!(sim.world.inspect_inventory(FormId::PLAYER_REF).unwrap().count(ITEM), 0);
+                world.remove_resource::<crate::save::LeaveSave>();
+            }
+        }
+    }
+
+    #[test]
     fn missing_ask_ready_or_accept_and_late_cancel_cannot_commit() {
         for put in [false, true] {
             for lost in 0..3 {

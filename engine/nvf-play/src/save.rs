@@ -965,6 +965,8 @@ fn snapshot(world: &mut World, r: &SaveRequest, leave: Option<LeaveReply>) -> Re
     };
     let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
         if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
+            // Sync may already have run before this frame's departure request.
+            share.departing |= leave.is_some();
             share.before_save(&mut sim);
         }
         // Before the player is written: what a trunk cannot keep in a save goes to them.

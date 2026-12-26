@@ -1034,6 +1034,8 @@ pub struct CoopVehicles {
     // Guest.
     heard: BTreeMap<u64, CoopVehicle>,
     heard_dents: BTreeMap<u64, Vec<Dent>>,
+    // Stay off through hand-off, even if the lobby tables lag the disconnect.
+    pub(crate) departing: bool,
     guest: GuestTrunks,
     view: Option<View>,
     missing: BTreeSet<u64>,
@@ -1248,6 +1250,7 @@ type SyncWorld<'w> = (
     Option<Res<'w, Phase2dBridge>>,
     Option<ResMut<'w, crate::sim::SimState>>,
     Option<Res<'w, crate::codemods::Launch>>,
+    Option<Res<'w, crate::save::LeaveSave>>,
 );
 
 /// The open menu, the container-open message and the corner lines [`sync`] drives for a guest.
@@ -1265,7 +1268,7 @@ type SyncPlayState<'w> = (
 
 /// The shared vehicles and trunks, each frame (module notes).
 pub(crate) fn sync(
-    (time, mut share, mut tables, bridge, mut sim, launch): SyncWorld,
+    (time, mut share, mut tables, bridge, mut sim, launch, leave): SyncWorld,
     (mut active_menu, mut open_container, corner): SyncUi,
     (state, mut next_state): SyncPlayState,
 ) {
@@ -1280,6 +1283,10 @@ pub(crate) fn sync(
         }
         _ => Role::Off,
     };
+    // [design] Close the view and drop late answers exactly as on disconnect.
+    // A receipt for a credit after the final snapshot could cancel the only refund.
+    share.departing = role == Role::Guest && (share.departing || leave.is_some());
+    let role = if share.departing { Role::Off } else { role };
     if role == Role::Off {
         // No mod here takes these; they would pile up.
         let waiting = tables.as_deref().is_some_and(|t| t.actions_in.iter().any(|a| a.2 == game::VEHICLES));
