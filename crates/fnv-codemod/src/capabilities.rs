@@ -172,7 +172,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
     v02("world.collide", "Make owned rigs solid", &["rig-collision", "local-rig-colliders"]),
     v02("actors.attach", "Attach actors to moving anchors", &["attachments"]),
-    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash", "vehicle-motion"]),
+    v02("vehicles.control", "Spawn and drive vehicles, including exterior door travel", &["vehicles", "ride-crash", "vehicle-motion", "vehicle-impacts"]),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -455,6 +455,7 @@ const V04_GATED: &[&str] = &[
     "container-rules",
     "limp-bodies",
     "local-rig-colliders",
+    "vehicle-impacts",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -586,7 +587,7 @@ pub(crate) fn import_any_permissions(
         "dialogue-audio" => &["dialogue.write"],
         "rig-collision" | "local-rig-colliders" => &["world.collide"],
         "attachments" => &["actors.attach"],
-        "vehicles" | "ride-crash" | "vehicle-motion" => &["vehicles.control"],
+        "vehicles" | "ride-crash" | "vehicle-motion" | "vehicle-impacts" => &["vehicles.control"],
         "coop-net" | "coop-players" => &["net.sync"],
         "world-builder" => &["world.build"],
         "actor-query" => &["game.read"],
@@ -724,6 +725,9 @@ mod tests {
         assert!(import_rule(ApiVersion::V031, (0, 4, 0), "limp-bodies").is_err());
         assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "limp-bodies").unwrap(), ImportRule::Gated);
         assert_eq!(import_permission("limp-bodies", None), Some("physics.write"));
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "vehicle-impacts").is_err());
+        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "vehicle-impacts").unwrap(), ImportRule::Gated);
+        assert_eq!(import_permission("vehicle-impacts", None), Some("vehicles.control"));
     }
 
     #[test]

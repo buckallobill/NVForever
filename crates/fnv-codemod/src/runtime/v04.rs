@@ -102,7 +102,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
     dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
-    crosshair, water, container_rules, limp_bodies, local_rig_colliders,
+    crosshair, water, container_rules, limp_bodies, local_rig_colliders, vehicle_impacts,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -2043,6 +2043,18 @@ fn seat_motion(m: vehicle_motion::SeatMotion) -> crate::phase2d::SeatMotion {
             pos: from_vec3(k.pos),
             lift: k.lift,
         }).collect(),
+    }
+}
+
+impl vehicle_impacts::Host for Data {
+    fn set_hit_dismember(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-impacts", "vehicles.control")?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
+        if host.is_guest() { return Err(invalid_arg("only the host decides what vehicle hits do")); }
+        state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetHitDismember { enabled });
+        Ok(())
     }
 }
 

@@ -576,6 +576,26 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 - The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
   game's collision material nearest to the name.
 
+## Limbs lost to a vehicle
+
+Who a vehicle kills stays in one piece. With `vehicles.control` a mod can change that, on
+the world host (`vehicle-impacts@0.4.0`):
+
+```luau
+if vehicles.set_hit_dismember then
+    assert(vehicles.set_hit_dismember(true))
+end
+```
+
+- A person or creature the hit kills, or a corpse it runs over, can then lose a limb or be
+  torn apart. The chance grows with the vehicle's mass and speed and with how light the
+  body is, up to 88 %. For a grown person it starts at about 52 km/h with a car of 1,750 kg
+  and about 153 km/h with a motorcycle of 200 kg.
+- It counts for every vehicle and motorcycle in the game, not only the mod's own, as long
+  as one mod has it on. It ends with `false`, or when the mod stops. It is not saved.
+- Players never lose limbs this way.
+- A co-op guest gets `nil` and an error: the host's game decides what its vehicles do.
+
 ## A rig only the own player bumps into
 
 `rig_collision.set_rig_colliders` is the world host's. For a rig that each game draws for

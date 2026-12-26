@@ -3972,6 +3972,12 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_hit_dismember", lua.create_function(|lua, enabled: bool| {
+            match nvforever_codemod::v04::vehicle_impacts::set_hit_dismember(enabled) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("remote_seat", lua.create_function(|lua, (v, peer): (Value, u8)| {
             match vehicle_motion::remote_seat(handle(&v)?, peer) {
                 Ok(seat) => Ok(MultiValue::from_iter([seat.map_or(Value::Nil, |i| Value::Number(i as f64))])),

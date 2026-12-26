@@ -189,6 +189,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
                 Phase2dCommand::SetHitMaterial { vehicle_key, material } => format!("hit:{vehicle_key}:{material:?}"),
+                Phase2dCommand::SetHitDismember { enabled } => format!("hit-dismember:{enabled}"),
                 Phase2dCommand::Surface { .. } => "surface".into(),
                 Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
                 Phase2dCommand::AttachActor { .. } => "attach-actor".into(),
@@ -536,6 +537,8 @@ function on_init()
     assert(set == nil and whynot.message:find("leather") and whynot.message:find("hollow_metal"))
     assert(vehicles.set_hit_material("", "metal") == nil)
     assert(vehicles.set_hit_material("buggy"))
+    assert(vehicles.set_hit_dismember(true))
+    assert(vehicles.set_hit_dismember(false))
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)
@@ -571,6 +574,11 @@ end
         _ => None,
     }).collect();
     assert_eq!(struck, [Some("metal"), None]);
+    let limbs: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetHitDismember { enabled }, .. } => Some(enabled),
+        _ => None,
+    }).collect();
+    assert_eq!(limbs, [true, false]);
     let poses: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetPassengerPose { seat, local_pos, .. }, .. } => {
             Some((seat, local_pos))

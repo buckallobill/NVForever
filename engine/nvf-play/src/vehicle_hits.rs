@@ -53,7 +53,6 @@ const HIGH_BAND_MIN_SPEED_MPS: f32 = 8.0;
 
 /// Maximum gore probability even at extreme top-band energies (chance, not certainty) [design].
 pub const MAX_GORE_CHANCE: f32 = 0.88;
-const VEHICLE_DISMEMBERMENT_ENABLED: bool = false;
 
 /// Maximum fraction of speed lost in a single momentum exchange (never an instant stop) [design].
 pub const MAX_MOMENTUM_LOSS_FRAC: f32 = 0.65;
@@ -345,6 +344,7 @@ pub fn evaluate_impact(
         actor_vel_mps,
         target_mass_kg,
         normal,
+        false,
         rng,
     )
 }
@@ -355,6 +355,7 @@ fn evaluate_contact(
     actor_vel_mps: [f32; 3],
     target_mass_kg: f32,
     normal: Vec3,
+    dismember: bool,
     rng: &mut SplitMix,
 ) -> Option<ImpactOutcome> {
     let vehicle = Vec3::from_array(vehicle_vel_mps);
@@ -427,7 +428,7 @@ fn evaluate_contact(
         }
     };
 
-    let (gore_chance, gib_share, gore) = if VEHICLE_DISMEMBERMENT_ENABLED {
+    let (gore_chance, gib_share, gore) = if dismember {
         let (chance, share) = gore_probabilities(band, effective_energy_j);
         (
             chance,
@@ -834,6 +835,8 @@ pub(crate) fn apply_vehicle_hits(
         return;
     }
 
+    // Off unless a code mod asks for it (`vehicle-impacts`). A player is revived whole.
+    let dismember = p2d.as_deref().is_some_and(|b| b.hit_dismember());
     for hit in pending {
         let target = FormId(hit.actor_id);
         let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else {
@@ -891,6 +894,7 @@ pub(crate) fn apply_vehicle_hits(
             actor_vel_mps,
             target_mass_kg,
             normal,
+            dismember && !remote && target != FormId::PLAYER_REF,
             &mut state.rng,
         ) else {
             continue;
@@ -1102,7 +1106,7 @@ mod tests {
     #[test]
     fn closing_speed_ignores_tangents_and_separation() {
         let mut rng = SplitMix(4);
-        let mut contact = |v, a| evaluate_contact(1600.0, v, a, 80.0, Vec3::NEG_Y, &mut rng);
+        let mut contact = |v, a| evaluate_contact(1600.0, v, a, 80.0, Vec3::NEG_Y, false, &mut rng);
         assert!(contact([20.0, 0.0, 0.0], [0.0; 3]).is_none());
         assert!(contact([0.0; 3], [0.0, -6.0, 0.0]).is_none());
         assert!(contact([0.0, 8.0, 0.0], [0.0, 9.0, 0.0]).is_none());
@@ -1275,6 +1279,21 @@ mod tests {
             roll_gore(hit.band, hit.effective_energy_j, 0.0, 0.0),
             GoreOutcome::Gib
         );
+    }
+
+    #[test]
+    fn limbs_go_by_speed_and_mass_once_a_mod_turns_it_on() {
+        let hits = |mass, speed, on| {
+            let mut rng = SplitMix(7);
+            (0..400)
+                .filter_map(|_| evaluate_contact(mass, [0.0, speed, 0.0], [0.0; 3], 80.0, Vec3::NEG_Y, on, &mut rng))
+                .filter(|hit| hit.gore != GoreOutcome::None)
+                .count()
+        };
+        assert_eq!(hits(TRUCK_MASS, 25.0, false), 0);
+        assert_eq!(hits(TRUCK_MASS, 5.0, true), 0, "a slow hit leaves a whole body");
+        let (car, truck) = (hits(HIGHWAYMAN_MASS, 15.5, true), hits(TRUCK_MASS, 25.0, true));
+        assert!(car < truck && truck > 0 && truck < 400, "{car} {truck}");
     }
 
     #[test]

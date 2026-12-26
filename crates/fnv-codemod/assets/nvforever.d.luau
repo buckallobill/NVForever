@@ -1086,6 +1086,9 @@ declare vehicles: {
     -- What this mod's vehicles of that key are struck as, once defined: the game's effect, sound and
     -- debris on them, and none of its decals. None: struck as dirt, as without it.
     set_hit_material: ((vehicle_key: string, material: HitMaterial?) -> (boolean?, HostError?))?,
+    -- Host only. Whether who a vehicle kills can lose limbs, by its speed and mass. Off unless a mod
+    -- turns it on, for every vehicle of the game; never a player. Older engines lack it.
+    set_hit_dismember: ((enabled: boolean) -> (boolean?, HostError?))?,
     get_track_speeds: ((handle: OwnedHandle) -> ({ left: number, right: number }?, HostError?))?,
     -- The steering its driver gives it, -1 to 1, positive right, whichever player drives.
     get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,

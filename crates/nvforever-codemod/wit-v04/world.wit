@@ -1745,6 +1745,18 @@ interface container-rules {
     set-rules: func(container: u32, rules: option<rules>) -> result<_, error>;
 }
 
+// Gated by `vehicles.control` (api = "0.4"). What a vehicle that hits somebody does to them.
+// `vehicle-motion` stays as it is.
+interface vehicle-impacts {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Whether a person or creature killed by a vehicle, or a corpse it runs over, can lose a
+    /// limb or be torn apart: the likelier the heavier and faster the vehicle is. Off until a
+    /// mod turns it on, and on while any mod has it on. For every vehicle of this game, and
+    /// never for a player. The world host's: refused on a co-op guest. Not saved.
+    set-hit-dismember: func(enabled: bool) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -1780,6 +1792,7 @@ world code-mod-host-v04 {
     import container-rules;
     import limp-bodies;
     import local-rig-colliders;
+    import vehicle-impacts;
 }
 
 world code-mod-v04 {
@@ -1817,6 +1830,7 @@ world code-mod-v04 {
     import container-rules;
     import limp-bodies;
     import local-rig-colliders;
+    import vehicle-impacts;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

@@ -648,6 +648,8 @@ pub enum Phase2dCommand {
         vehicle_key: String,
         material: Option<&'static str>,
     },
+    /// Whether a vehicle's hit can take limbs off who it killed, for as long as the mod runs.
+    SetHitDismember { enabled: bool },
     SpawnVehicle {
         token: HandleToken,
         vehicle_key: String,

@@ -645,6 +645,8 @@ struct Phase2dState {
     model_transforms: BTreeMap<(String, String), ModelTransform>,
     /// What each `(mod_id, vehicle_key)` is struck as (`fnv_combat::fx::body_material`).
     hit_materials: BTreeMap<(String, String), u32>,
+    /// The mods that let a vehicle's hit take limbs off who it killed.
+    hit_dismember: std::collections::BTreeSet<OwnerScope>,
     /// Co-op guest: the host vehicles (`coop_net`) whose trunk the local mod opened.
     guest_trunk_requests: Vec<u64>,
     /// Co-op guest: the host vehicles (`coop_net`) the local mod repaired.
@@ -977,6 +979,13 @@ impl Phase2dState {
                     None => {
                         self.hit_materials.remove(&key);
                     }
+                }
+            }
+            Phase2dCommand::SetHitDismember { enabled } => {
+                if enabled {
+                    self.hit_dismember.insert(owner);
+                } else {
+                    self.hit_dismember.remove(&owner);
                 }
             }
             Phase2dCommand::SpawnVehicle { token, vehicle_key, pos, rot } => {
@@ -1329,6 +1338,7 @@ impl Phase2dState {
                 self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.model_transforms.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.hit_materials.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.hit_dismember.remove(&owner);
                 if self.def_owners.get(owner.mod_id.as_ref()) == Some(&owner) {
                     self.def_owners.remove(owner.mod_id.as_ref());
                 }
@@ -1377,6 +1387,11 @@ impl Phase2dBridge {
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether a mod lets a vehicle's hit take limbs off who it killed (`vehicle_hits`).
+    pub fn hit_dismember(&self) -> bool {
+        !self.lock().hit_dismember.is_empty()
     }
 
     pub fn attachments_active(&self) -> bool {
@@ -2595,6 +2610,7 @@ impl Phase2dBridge {
         st.ride = None;
         st.defs.clear();
         st.hit_materials.clear();
+        st.hit_dismember.clear();
         st.def_owners.clear();
         st.mesh = default();
         st.pending_mount.clear();
@@ -5447,6 +5463,30 @@ mod tests {
             },
         }]);
         token
+    }
+
+    #[test]
+    fn vehicle_hits_take_limbs_while_any_mod_has_it_on() {
+        let bridge = Phase2dBridge::new();
+        let (a, b) = (owner("cars"), owner("gore"));
+        let set = |own: &OwnerScope, enabled| {
+            bridge.lock().apply_command(own.clone(), Phase2dCommand::SetHitDismember { enabled });
+        };
+        assert!(!bridge.hit_dismember());
+        set(&a, false);
+        assert!(!bridge.hit_dismember());
+        set(&a, true);
+        set(&a, true);
+        set(&b, true);
+        set(&b, false);
+        assert!(bridge.hit_dismember());
+        set(&a, false);
+        assert!(!bridge.hit_dismember());
+        set(&b, true);
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: b, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
+        })]);
+        assert!(!bridge.hit_dismember(), "gone with the mod");
     }
 
     #[test]
