@@ -2307,12 +2307,27 @@ impl Phase2dBridge {
         }
     }
 
+    /// The effective limit for a vehicle handle.
+    pub fn vehicle_trunk_capacity(&self, token: HandleToken) -> Option<f32> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        Some(crate::vehicle_custom::effective_trunk_capacity(v.spec.trunk_capacity?, v.storage_tier))
+    }
+
     /// What the trunk whose container is made from `base` holds at most, the bought storage
     /// tier included. A co-op guest's view of the host's trunk has its vehicle's base too.
     pub(crate) fn trunk_limit(&self, base: u32) -> Option<f32> {
+        self.trunk_terms(base).map(|(_, cap)| cap)
+    }
+
+    pub(crate) fn trunk_terms(&self, base: u32) -> Option<(u64, f32)> {
+        if !(CODEMOD_VEHICLE_TRUNK_FORM_BASE..CODEMOD_VEHICLE_TRUNK_FORM_END).contains(&base) {
+            return None;
+        }
         let st = self.lock();
         let v = st.vehicles.values().chain(&st.returning).find(|v| v.trunk_base == Some(base))?;
-        Some(crate::vehicle_custom::effective_trunk_capacity(v.spec.trunk_capacity?, v.storage_tier))
+        let cap = crate::vehicle_custom::effective_trunk_capacity(v.spec.trunk_capacity?, v.storage_tier);
+        Some((v.coop_net.unwrap_or(v.token.get()), cap))
     }
 
     /// Return the current ownership of `token` (defaults to `VehicleOwner::None`).
@@ -3207,6 +3222,7 @@ pub(crate) fn trunk_stacks(inv: &fnv_sim::Inventory, held: &std::collections::BT
 /// would hold more stacks than a save keeps. `None` when they do, or `to` is no trunk.
 pub(crate) fn trunk_refuses(
     world: &fnv_sim::World<'_>, to: FormId, item: FormId, pick: fnv_sim::inventory::Pick,
+    reserved: &[(u32, i32)],
 ) -> Option<String> {
     use fnv_sim::inventory::Extra;
     let trunk = CODEMOD_VEHICLE_TRUNK_FORM_BASE..CODEMOD_VEHICLE_TRUNK_FORM_END;
@@ -3214,26 +3230,28 @@ pub(crate) fn trunk_refuses(
         return None;
     }
     let inv = world.inspect_inventory(to).ok()?;
+    let held: std::collections::BTreeSet<_> = reserved.iter().map(|&(base, _)| base).collect();
     let new = world.inspect_inventory(FormId(PLAYER_REF)).ok()?.groups()
         .filter(|g| g.0 == item && g.1.picked(pick))
         .map(|g| Extra { equipped: false, ..g.1 })
+        .filter(|e| *e != Extra::default() || !held.contains(&item.0))
         .filter(|e| !inv.groups().any(|h| h.0 == item && h.1 == *e))
         .count();
     let most = fnv_save::MAX_CODEMOD_TRUNK_ITEMS;
-    (new > 0 && inv.groups().count() + new > most).then(|| format!("This trunk holds {most} different stacks at most."))
+    (new > 0 && trunk_stacks(inv, &held) + new > most).then(|| format!("This trunk holds {most} different stacks at most."))
 }
 
 /// How many of `count` of `item` go into `trunk` under `limit` beside what it holds and
 /// `held`, the (item, count) on their way into it. What weighs nothing always does.
 pub(crate) fn trunk_fits(
-    world: &fnv_sim::World<'_>, trunk: FormId, limit: f32, held: &[(u32, i32)], item: u32, count: i32,
+    world: &fnv_sim::World<'_>, trunk: FormId, limit: f32, held: &[(u32, i32)], item: u32, mods: u8, count: i32,
 ) -> i32 {
     use crate::menu::model::{item_unit_weight, weight_fits};
-    let unit = item_unit_weight(world, trunk, FormId(item));
+    let unit = item_unit_weight(world, trunk, FormId(item), mods);
     if unit <= 0.0 {
         return count;
     }
-    let coming: f64 = held.iter().map(|&(i, n)| f64::from(item_unit_weight(world, trunk, FormId(i))) * f64::from(n)).sum();
+    let coming: f64 = held.iter().map(|&(i, n)| f64::from(item_unit_weight(world, trunk, FormId(i), 0)) * f64::from(n)).sum();
     weight_fits(limit, world.inspect_carried_weight(trunk).unwrap_or(0.0) + coming, unit, count)
 }
 

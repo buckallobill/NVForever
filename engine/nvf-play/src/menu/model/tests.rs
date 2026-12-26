@@ -1993,11 +1993,33 @@ fn a_full_trunk_refuses_one_more_stack() {
     // One stack out makes room for one, and that one grows on.
     w.transfer(trunk, PLAYER, FormId(VEST), 1).unwrap();
     m.refresh(&mut w).unwrap();
+    m.trunk_held.push((CAPS, 1));
+    select(&mut m, Side::Player, "Aid");
+    assert!(m.apply(&mut w, Command::OneSingle).refused);
+    m.trunk_held.clear();
     for left in (0..mine).rev() {
         select(&mut m, Side::Player, "Aid");
         assert!(m.apply(&mut w, Command::OneSingle).changed);
         assert_eq!(count(&mut w, 0x14, AID), left);
     }
+}
+
+#[test]
+fn a_trunk_reserves_guest_weight_and_counts_live_overrides() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.trunk_limit = Some(261.0);
+    m.trunk_held.push((AID, 1));
+    select(&mut m, Side::Player, "Aid");
+    assert!(m.apply(&mut w, Command::Stack).refused);
+    assert_eq!(count(&mut w, BOX_REF, AID), 1);
+    m.trunk_held.clear();
+    m.trunk_limit = Some(261.5);
+    w.mutate_item_override(FormId(AID), |o| o.weight = Some(1.0));
+    select(&mut m, Side::Player, "Aid");
+    assert!(m.apply(&mut w, Command::OneSingle).refused);
+    assert_eq!(count(&mut w, BOX_REF, AID), 1);
 }
 
 /// A trunk takes no more than its weight limit; one already over it keeps what it has.

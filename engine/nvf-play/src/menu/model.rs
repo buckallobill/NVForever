@@ -390,11 +390,13 @@ pub(crate) fn weight_fits(cap: f32, carried: f64, unit: f32, want: i32) -> i32 {
     ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
 }
 
-/// What one unit of `item`, without weapon mods, weighs in `holder`.
-pub(crate) fn item_unit_weight(world: &World<'_>, holder: FormId, item: FormId) -> f32 {
+/// Match Inventory::totals_with_overrides for a unit after transfer (unequipped).
+pub(crate) fn item_unit_weight(world: &World<'_>, holder: FormId, item: FormId, mods: u8) -> f32 {
     let Some(it) = world.resolve_item(item) else { return 0.0 };
-    let w = world.item_override(item).and_then(|o| o.weight).or(it.weight).unwrap_or(0.0).max(0.0);
-    unit_weight(world, holder, w, Some(it.kind))
+    let Some(base) = world.item_override(item).and_then(|o| o.weight).or(it.weight) else { return 0.0 };
+    let authored = it.weight.unwrap_or(base);
+    let delta = authored - it.weight_with_mods(mods).unwrap_or(authored);
+    unit_weight(world, holder, (base - delta).max(0.0), Some(it.kind))
 }
 
 fn unit_weight(world: &World<'_>, holder: FormId, w: f32, kind: Option<ItemKind>) -> f32 {
@@ -1115,6 +1117,7 @@ pub struct MenuModel {
     pub container_rules: Option<Arc<ContainerRules>>,
     /// The container is a vehicle's trunk that holds this weight (set as `container_rules`).
     pub trunk_limit: Option<f32>,
+    pub(super) trunk_held: Vec<(u32, i32)>,
     /// The mod's line for what `container_rules` just refused, drawn until the next command.
     pub refusal: Option<String>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
@@ -1707,6 +1710,7 @@ impl MenuModel {
             teammate_capacity: None,
             container_rules: None,
             trunk_limit: None,
+            trunk_held: Vec::new(),
             refusal: None,
             moved_items: false,
             take_all_stays: false,
@@ -2711,13 +2715,12 @@ impl MenuModel {
     /// How many of `want` units of `r` the container's rules let in, with the line for the
     /// rest.
     fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
-        if let Some(line) = crate::codemod_p2d::trunk_refuses(world, c, r.item, r.pick()) {
+        if let Some(line) = crate::codemod_p2d::trunk_refuses(world, c, r.item, r.pick(), &self.trunk_held) {
             return (0, Some(line));
         }
-        let unit = Self::unit_weight_for(world, c, r);
         let (mut fits, mut why) = (want, None);
-        if let (Some(cap), true) = (self.trunk_limit, unit > 0.0) {
-            fits = weight_fits(cap, world.inspect_carried_weight(c).unwrap_or(0.0), unit, want);
+        if let Some(cap) = self.trunk_limit {
+            fits = crate::codemod_p2d::trunk_fits(world, c, cap, &self.trunk_held, r.item.0, r.mods, want);
             if fits < want {
                 why = Some(format!("This trunk holds {cap} pounds at most."));
             }
@@ -2740,6 +2743,7 @@ impl MenuModel {
                 }
             }
         }
+        let unit = Self::unit_weight_for(world, c, r);
         if let (Some(cap), true) = (rules.max_weight, unit > 0.0) {
             let room = weight_fits(cap, world.inspect_carried_weight(c).unwrap_or(0.0), unit, fits);
             if room < fits {

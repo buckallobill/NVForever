@@ -581,7 +581,10 @@ pub trait TrunkStore {
     fn room(&mut self, net: u64, held: &BTreeSet<u32>) -> bool;
     /// How many of `count` of `base` it holds under its weight limit beside `held`, the
     /// (item, count) that may still go in.
-    fn fits(&mut self, net: u64, held: &[(u32, i32)], base: u32, count: i32) -> i32;
+    /// Older stores without a weight policy accept the full count.
+    fn fits(&mut self, _net: u64, _held: &[(u32, i32)], _base: u32, count: i32) -> i32 {
+        count
+    }
 }
 
 /// One transfer granted and not yet acknowledged.
@@ -1025,6 +1028,11 @@ pub struct CoopVehicles {
 }
 
 impl CoopVehicles {
+    /// Space for outstanding deposits and for withdrawals we may have to return.
+    pub(crate) fn reserved_for(&self, net: u64) -> impl Iterator<Item = (u32, i32)> + '_ {
+        self.trunks.waiting.values().filter(move |w| w.net == net).map(|w| (w.base, w.count))
+    }
+
     /// A guest's save is taken now: what it holds for the host goes back to its character.
     pub(crate) fn before_save(&mut self, sim: &mut crate::sim::SimState) {
         let back = self.guest.refund_deposits(&mut PlayerInventory(sim));
@@ -1112,8 +1120,13 @@ impl TrunkStore for HostStore<'_> {
 
     fn fits(&mut self, net: u64, held: &[(u32, i32)], base: u32, count: i32) -> i32 {
         let Some(fid) = self.trunk(net) else { return 0 };
+        // Settlement adds this item directly. A list would roll different items.
+        let id = FormId(base);
+        if self.sim.world.resolve_item(id).is_none() || self.sim.forms.leveled(id).is_some() {
+            return 0;
+        }
         let limit = self.sim.world.peek(fid).and_then(|r| self.bridge.trunk_limit(r.base.0));
-        limit.map_or(count, |limit| crate::codemod_p2d::trunk_fits(&self.sim.world, fid, limit, held, base, count))
+        limit.map_or(0, |limit| crate::codemod_p2d::trunk_fits(&self.sim.world, fid, limit, held, base, 0, count))
     }
 }
 
