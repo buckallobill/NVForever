@@ -56,9 +56,14 @@
 //!   camera node drives its view or a script drives its camera, the other players' bodies
 //!   are not drawn on its screen ([`hide_players_in_scene`]).
 //!
-//! Not shared: what the host's scripts put on or take from the host's player (story gear
-//! and checkpoints are the progress side's; [`SceneView::worn`] goes empty), and the
-//! player packages its scripts give the host's
+//! - **Hand-outs worn.** What the host's scripts put on the host's player and it still wears
+//!   ([`SceneView::worn`]): a guest puts on the ones among them its host's quests just handed
+//!   it, locked on as the host's are (`fnv_game::Game::coop_wear_hand_outs`; Dead Money's
+//!   collar). An older host sends none and an older guest ignores them: the hand-out is then
+//!   carried and not worn.
+//!
+//! Not shared: anything else the host's scripts put on or take from the host's player
+//! (checkpoints are the progress side's), and the player packages its scripts give the host's
 //! player (the guests' copies of the host are drawn where the host is, and a guest held
 //! still needs no package).
 //!
@@ -168,7 +173,8 @@ fn shared_modifiers(held: bool, active: &[(FormId, f64)], script: &std::collecti
 
 /// A host's scene now: its scripts' locks, and its screen's modifiers while one is held.
 /// (A host holds nothing for another: `coop_host_locks` is clear.)
-pub(super) fn scene_view(g: &fnv_game::Game) -> SceneView {
+/// `gear` is what its scripts put on it ([`fnv_game::Game::story_gear_in`]).
+pub(super) fn scene_view(g: &fnv_game::Game, gear: &[(FormId, bool)]) -> SceneView {
     // Its scripts' locks only [design]: the host's own menus and the things it uses hold
     // the host alone. (On a host `coop_host_locks` is clear, so these are its own.)
     let locks = lock_bits(g.controls_locked());
@@ -178,8 +184,7 @@ pub(super) fn scene_view(g: &fnv_game::Game) -> SceneView {
     let active: Vec<(FormId, f64)> = g.image_modifiers.iter().map(|m| (m.modifier, m.elapsed)).collect();
     let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| is_brief(d.animatable, d.duration));
     let mods = shared_modifiers(locks != 0, &active, &g.script_image_modifiers, animated);
-    // Story gear is the progress side's (piece 3): none sent.
-    let worn = Vec::new();
+    let worn = gear.iter().map(|&(item, locked)| (item.0, locked)).take(net::SCENE_MODS_MAX).collect();
     let swaps = if locks == 0 { Vec::new() } else { scene_swaps(&g.texture_swaps) };
     SceneView { locks, mods, worn, swaps }
 }
@@ -289,6 +294,7 @@ pub(super) fn share_scene(
     mut travel: MessageWriter<TravelRequest>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     beside_trip: Option<ResMut<BesideHost>>,
 ) {
     let now = time.elapsed_secs();
@@ -299,7 +305,8 @@ pub(super) fn share_scene(
         rt.game.coop_host_locks = [false; 7];
         coop.scene = Shared::default();
         if let Some(link) = coop.link.as_ref() {
-            link.set_scene(scene_view(&rt.game));
+            let gear = sim.as_deref().map_or_else(Vec::new, |s| rt.game.story_gear_in(&s.world));
+            link.set_scene(scene_view(&rt.game, &gear));
         }
         return;
     }
@@ -313,6 +320,16 @@ pub(super) fn share_scene(
     let heard = s.heard.as_ref().filter(|(_, at)| guest && !lost && solo.is_some() && now - at < STALE).map(|(v, _)| v.clone());
     if !guest {
         s.heard = None;
+    }
+    // Hand-outs the host's script also put on its player (module notes). Not heard: no word
+    // of the host's either way.
+    let played = if rt.game.coop_gear_missing() || rt.game.coop_hand_outs_wait() { sim.as_deref_mut() } else { None };
+    if let (Some(view), Some(sim)) = (heard.as_ref(), played) {
+        let gear: Vec<(FormId, bool)> = view.worn.iter().map(|&(item, locked)| (FormId(item), locked)).collect();
+        nvf_play::script::with_world(rt, sim, |rt| {
+            rt.game.coop_lend_missing_gear();
+            rt.game.coop_wear_hand_outs(&gear);
+        });
     }
     let view = heard.unwrap_or_default();
     let g = &mut rt.game;
