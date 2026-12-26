@@ -66,6 +66,10 @@ pub struct KnockedOut {
 }
 
 impl KnockedOut {
+    pub(crate) fn down(stood: Transform) -> Self {
+        Self { stood, face_up: None, left_up: None, phase: Phase::Down }
+    }
+
     /// It lies, or is not yet laid over its ragdoll to get up: nothing but a script's move
     /// may put its root elsewhere, or turn it.
     pub(crate) fn stays_put(&self) -> bool {
@@ -81,6 +85,34 @@ impl KnockedOut {
         let left = left.clamp(0.0, 1.0);
         lift * left * left * (3.0 - 2.0 * left)
     }
+
+    /// Down, not getting up: its body is its ragdoll's.
+    pub(crate) fn lies(&self) -> bool {
+        matches!(self.phase, Phase::Down)
+    }
+
+    /// Getting up on a co-op guest: where it was laid over its ragdoll to do so (feet and
+    /// heading, game space), and how much of the way there from the host's place is left at
+    /// `now` ([`gap_left`]).
+    pub(crate) fn rising(&self, now: f32) -> Option<([f32; 3], f32, f32)> {
+        let Phase::Rising { until, at, heading, length, .. } = self.phase else { return None };
+        Some((at.to_array(), heading, gap_left(now - (until - length), length)))
+    }
+}
+
+/// The share of a get-up clip after which an actor is moved from where its body lay toward
+/// where another game has it, there at the clip's end [design: the lying part of the clip is
+/// not slid along the ground; the rising part hides the move].
+const GAP_FROM: f32 = 0.4;
+
+/// How much of the way between the two places is left at time `t` of a get-up of `length`
+/// seconds: 1 until [`GAP_FROM`] of it, then down to 0 at its end, eased.
+pub(crate) fn gap_left(t: f32, length: f32) -> f32 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    let u = ((t / length - GAP_FROM) / (1.0 - GAP_FROM)).clamp(0.0, 1.0);
+    1.0 - u * u * (3.0 - 2.0 * u)
 }
 
 enum Phase {
@@ -89,10 +121,10 @@ enum Phase {
     /// pelvis and head were there (world space).
     Align { lay: (Vec3, Vec3), clip: Arc<BoundClip>, until: f32 },
     /// The clip plays until then (`Time::elapsed_secs`); the actor stands where it was
-    /// put to start it (`at`) and must not be moved by anything until the end. Its body
-    /// began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]);
+    /// put to start it (`at`, turned to `heading`) and must not be moved by anything until
+    /// the end, but for a co-op guest's ([`KnockedOut::rising`]). Its body began `lift` over (or under) the ground its feet come to ([`KnockedOut::lift`]);
     /// the clip takes `length` seconds.
-    Rising { until: f32, at: Vec3, lift: f32, length: f32 },
+    Rising { until: f32, at: Vec3, heading: f32, lift: f32, length: f32 },
 }
 
 /// What [`show_knockouts`] reads of an actor.
@@ -176,13 +208,21 @@ fn show_knockouts(
     globals: Query<&GlobalTransform>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
+    mut drawn_up: Local<std::collections::HashMap<u32, (f32, f32)>>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let now = time.elapsed_secs();
+    let guest = rt.game.coop_guest;
+    let mut up_now = std::collections::HashMap::new();
     for (e, r, rig, lo, mut t, gt, ko, dying, corpse, dressed) in &mut actors {
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
+        // A co-op guest's: how long it has been drawn here before it went down.
+        let drawn = crate::deaths::drawn_alive(drawn_up.get(&r.0).copied(), down && ko.is_none(), now).filter(|_| guest);
+        if let Some(d) = drawn {
+            up_now.insert(r.0, d);
+        }
         let Some(mut ko) = ko else {
             // Knocked out now (a corpse already shown is not).
             if !down || dying || rt.game.is_dead(id) {
@@ -206,11 +246,22 @@ fn show_knockouts(
             shows.fell += 1;
             shows.ragdolls += usize::from(falls);
             let mut ec = commands.entity(e);
-            ec.insert((Dying { clip, t: 0.0 }, KnockedOut { stood, face_up: None, left_up: None, phase: Phase::Down }));
+            ec.insert((Dying { clip, t: 0.0 }, KnockedOut::down(stood)));
             ec.remove::<Flinch>();
             if let Some(mut c) = body {
+                // A player slot can return from another place, or belong to a new
+                // guest. Start with the bones on screen, never a previous visit's.
+                if crate::coop::is_puppet(r.0) || rt.game.coop_actors.contains_key(&id) {
+                    ragdolls.rest.remove(&r.0);
+                    ragdolls.falling.remove(&r.0);
+                }
+                // The visual may be gone when it rises (ragdoll::pose).
+                ragdolls.knocked.insert(r.0);
                 // Not falling, it lies without its ragdoll already (`ragdoll::unbuilt`).
                 c.laid_out = !falls;
+                // One that lay before this player came is laid where the host's lies there and
+                // then, as the dead are (`coop::lies`, `coop::replication::corpses_in`).
+                c.fell_here = crate::deaths::death_seen(drawn);
                 ec.insert(c);
             }
             continue;
@@ -234,6 +285,7 @@ fn show_knockouts(
                 ec.insert(Dying { clip, t: 0.0 });
                 if let Some(mut c) = body {
                     c.laid_out = !falls;
+                    c.fell_here = true;
                     ec.insert(c);
                 }
             }
@@ -270,9 +322,11 @@ fn show_knockouts(
                     if let Some(p) = phys.as_deref_mut() {
                         p.world.remove_ragdoll(r.0);
                     }
-                    ragdolls.rest.remove(&r.0);
                     commands.entity(e).remove::<Corpse>();
                 }
+                // However it lay: its next fall does not start in this pose.
+                ragdolls.rest.remove(&r.0);
+                ragdolls.falling.remove(&r.0);
                 let side = usize::from(ko.face_up == Some(false));
                 let clip: Option<Arc<_>> = lo.and_then(|lo| lo.set.getup[side].clone().or_else(|| lo.set.getup[1 - side].clone()));
                 shows.got_up += 1;
@@ -314,6 +368,7 @@ fn show_knockouts(
             }
         }
     }
+    *drawn_up = up_now;
 }
 
 /// `bone`'s place under `root`, as its transforms have it now.
@@ -430,7 +485,7 @@ fn lay_over(
         if let Ok(mut root) = transforms.get_mut(e) {
             *root = t;
         }
-        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, lift, length };
+        ko.phase = Phase::Rising { until: time.elapsed_secs() + length, at: t.translation, heading: crate::nav::tr_heading(&t), lift, length };
     }
 }
 
@@ -457,7 +512,7 @@ const GROUND_PIECE: f32 = 12.0;
 
 /// Whether a body whose ground lies at `ground` lies on another level than the one it
 /// stood on at `stood` ([`GOT_UP_ELSEWHERE`]).
-fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
+pub(crate) fn got_up_elsewhere(ground: f32, stood: f32) -> bool {
     (ground - stood).abs() >= GOT_UP_ELSEWHERE
 }
 
@@ -554,11 +609,29 @@ mod got_up_tests {
     fn the_height_goes_over_while_the_clip_plays() {
         let length = 2.4;
         let ko = |phase| KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase };
-        let rising = ko(Phase::Rising { until: 10.0 + length, at: Vec3::ZERO, lift: 20.0, length });
+        let rising = ko(Phase::Rising { until: 10.0 + length, at: Vec3::ZERO, heading: 0.0, lift: 20.0, length });
         assert_eq!((rising.lift(10.0), rising.lift(10.0 + length), rising.lift(11.0 + length)), (20.0, 0.0, 0.0));
         let steps: Vec<f32> = (0..=60).map(|i| rising.lift(10.0 + length * i as f32 / 60.0)).collect();
         assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.6), "{steps:?}");
         assert_eq!(ko(Phase::Down).lift(10.0), 0.0);
+    }
+
+    /// A co-op guest's copy keeps the place it was laid at while it still lies in the clip,
+    /// and is at the host's when the clip ends, with no jump on the way.
+    #[test]
+    fn the_way_to_the_hosts_place_is_gone_when_the_clip_ends() {
+        let length = 2.0;
+        let ko = KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase: Phase::Rising { until: 10.0 + length, at: Vec3::new(1.0, 2.0, 3.0), heading: 0.5, lift: 0.0, length } };
+        let left = |t: f32| ko.rising(10.0 + t).map(|(at, heading, left)| {
+            assert_eq!((at, heading), ([1.0, 2.0, 3.0], 0.5));
+            left
+        });
+        assert_eq!((left(0.0), left(0.78), left(2.0), left(5.0)), (Some(1.0), Some(1.0), Some(0.0), Some(0.0)));
+        let steps: Vec<f32> = (0..=120).map(|i| left(i as f32 / 60.0).unwrap()).collect();
+        assert!(steps.windows(2).all(|w| w[0] >= w[1] && w[0] - w[1] < 0.03), "{steps:?}");
+        let down = KnockedOut { stood: Transform::IDENTITY, face_up: None, left_up: None, phase: Phase::Down };
+        assert!(down.lies() && down.rising(10.0).is_none() && !ko.lies());
+        assert_eq!(gap_left(1.0, 0.0), 0.0, "no clip");
     }
 }
 

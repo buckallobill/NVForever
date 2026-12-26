@@ -227,7 +227,7 @@ impl GameRule for Social {
             Msg::TradeSold { item, units, count, each, groups, .. } => priced(item, &units, count, each) && groups.iter().map(|g| u32::from(g.1)).sum::<u32>() == u32::from(count) && groups.iter().all(|(d, n)| *n >= 1 && data_ok(item, d)),
             Msg::DuelFreeze { delay_ms, .. } => (DELAY_MS.0..=DELAY_MS.1).contains(&delay_ms),
             Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == u8::MAX, // 255: nobody
-            Msg::Thrown { velocity, .. } => velocity.iter().all(|v| v.abs() <= THROW_MAX),
+            Msg::Thrown { velocity, .. } => velocity.iter().all(|v| (-THROW_MAX..=THROW_MAX).contains(v)),
             // A Caravan deck: card forms this load order has, at most what a deck holds.
             Msg::CaravanDeck { cards, .. } => cards.len() <= nvf_play::coop_social::wire::DECK_PAGE && cards.iter().all(|&c| ctx.forms.is_none_or(|f| f.caravan_card(c))),
             // A move's side is one of the two, its track and cards within the board's.
@@ -1255,6 +1255,7 @@ mod tests {
         let thrown = |velocity| Msg::Thrown { nonce, velocity }.encode();
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([-226, 226, 180]), now), Verdict::Accept);
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([0, 0, 50_000]), now), Verdict::Drop(Reason::Bounds), "faster than a duel throws");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([i32::MIN, 0, 0]), now), Verdict::Drop(Reason::Bounds));
         assert_eq!(check(&acts, 3, game::SOCIAL, 0, thrown([0, 0, 10]), now), NO_SUCH, "not in the duel");
     }
 

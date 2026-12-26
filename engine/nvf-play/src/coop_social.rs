@@ -25,8 +25,8 @@
 //! The messages ride the players' actions ([`wire`], `crate::coop_tables`); nvforever
 //! `coop.rs` fills [`SocialMates`] with where the others are each frame. The loser's own
 //! game knocks it down and throws it (`Social::fall`); the other players see it lying
-//! through its ordinary state (`nvforever::coop`), not thrown the same: the
-//! throw's velocity is told ([`wire::Msg::Thrown`]) and logged, and nothing more.
+//! through its ordinary state. As with any other knockdown, `player_knockdown`
+//! tells the shove when it takes it. Older peers' [`wire::Msg::Thrown`] only log.
 //!
 //! An invitation is answered with Y or N (Enter and Esc too; on a controller Y and X),
 //! as the pause menu's questions are.
@@ -1135,13 +1135,6 @@ fn duel_step(
             let down = crate::script::with_world(rt, &mut sim, |rt| rt.game.knock_down(FormId::PLAYER_REF, None, shove));
             s.thrown = down.then_some(shove);
             info!("co-op social: duel: this player is thrown back ({shove:?}): {}", if down { "knocked down" } else { "could not be knocked down" });
-            // Every player's copy of this body is thrown the same.
-            if down {
-                let nonce = s.duel.as_ref().map_or(0, |d| d.nonce);
-                for m in mates.mates.iter().filter(|m| Some(m.id) != mates.me) {
-                    out.push((m.id, Msg::Thrown { nonce, velocity: shove.map(|v| v.round() as i32) }));
-                }
-            }
         }
     }
     for (to, m) in out {

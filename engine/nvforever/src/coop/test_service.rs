@@ -33,6 +33,8 @@
 //! - `NVF_COOP_TEST_GUEST_DOWN=<from>:<to>`: from `from` to `to` seconds after it is let in,
 //!   the guest says it is down (`flag::DOWN`); after, up again as a revived player is, so the
 //!   host's run can check the downed stand-in stays in its world and is drawn (#6095).
+//! - `NVF_COOP_TEST_GUEST_THROW=<from>:<to>`: a guest falls with a single
+//!   throw at the start of the window and gets up at its end.
 //! - `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: that long after it was let in, the test guest
 //!   restarts with the same key (a guest's load restarts its game) and goes straight back
 //!   to the host's address, as the game does: it is in again with no second ask.
@@ -198,7 +200,8 @@ impl GuestEmote {
 
 /// `NVF_COOP_TEST_GUEST`: the host's lobby has `code`; a guest joins it on a thread.
 pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
-    let Some(name) = std::env::var(GUEST_ENV).ok().filter(|n| !n.trim().is_empty()) else { return };
+    let throw_window = std::env::var("NVF_COOP_TEST_GUEST_THROW").ok().and_then(|v| window(&v));
+    let Some(name) = std::env::var(GUEST_ENV).ok().filter(|n| !n.trim().is_empty()).or_else(|| throw_window.map(|_| std::process::id().to_string())) else { return };
     let Some(service) = service() else {
         warn!("co-op test guest: no matchmaking service");
         return;
@@ -253,7 +256,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 <[f32; 5]>::try_from(n).ok().filter(|w| w[4] > 0.0)
             });
             let mut last_walk = Instant::now();
-            let mut sent: Option<(bool, bool)> = None;
+            let mut sent: Option<(bool, bool, bool)> = None;
             let mut host_at: Option<nvf_coop::net::PlayerState> = None;
             let mut chosen = false;
             let initial_state = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
@@ -303,7 +306,8 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                     let secs = (now - at).as_secs_f32();
                     let in_menu = menu_window.is_some_and(|(from, to)| secs >= from && secs < to);
                     let down = down_window.is_some_and(|(from, to)| secs >= from && secs < to);
-                    if sent != Some((in_menu, down)) {
+                    let lying = throw_window.is_some_and(|(from, to)| secs >= from && secs < to);
+                    if sent != Some((in_menu, down, lying)) {
                         let mut state = initial_state.unwrap_or_else(|| nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(0x000D_A726), [0.0, 0.0, 100.0], 0.0));
                         if in_menu {
                             state.more |= nvf_coop::net::more_flag::IN_MENU;
@@ -311,14 +315,21 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                         if down {
                             state.flags |= nvf_coop::net::flag::DOWN;
                         }
+                        if lying {
+                            state.flags |= nvf_coop::net::flag::LYING;
+                            if sent.is_none_or(|(_, _, was)| !was) {
+                                let fall = nvf_coop::acts::FallId::local(1);
+                                guest.send_own_act(1, nvf_coop::acts::What::PlayerThrow { fall, place: state.place, again: false, velocity: [200, 0, 100] });
+                            }
+                        }
                         guest.set_state(state);
-                        if sent.is_none_or(|(m, _)| m != in_menu) {
+                        if sent.is_none_or(|(m, ..)| m != in_menu) {
                             info!("co-op test guest: {name} is {} a menu", if in_menu { "in" } else { "not in" });
                         }
-                        if down_window.is_some() && sent.is_none_or(|(_, d)| d != down) {
+                        if down_window.is_some() && sent.is_none_or(|(_, d, _)| d != down) {
                             info!("co-op test guest: {name} is {}", if down { "down" } else { "up" });
                         }
-                        sent = Some((in_menu, down));
+                        sent = Some((in_menu, down, lying));
                     }
                 }
                 if let (Some(at), Some([cx, cy, cz, r, lap])) = (welcomed, walk) {
