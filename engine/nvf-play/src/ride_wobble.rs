@@ -181,7 +181,7 @@ mod tests {
     fn a_short_late_correction_saves_it_and_steering_into_it_does_not() {
         for start in [0.4, 0.5, 0.8] {
             let tap = move |t: f32, _: f32| {
-                if t >= start && t < start + 0.3 {
+                if (start..start + 0.3).contains(&t) {
                     -1.0
                 } else {
                     0.0
