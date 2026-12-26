@@ -27,7 +27,9 @@ advances the body only when a packet arrives. A one-frame step starts a gait
 at zero weight and the next still frame can reverse it before it shows.
 
 [design] Keep the sample before the draw time too, while estimating the rate
-from the newest eight as before. Bound the history even for a burst of packets.
+from the newest eight as before. Bound the history even for a burst of packets. Poses heard
+together are spaced back from the time they were heard, never into the future, so a stop
+after a stall is drawn on time and a pause still counts as one [design].
 [hypothesis] This can explain a short slide on approach in #9588. The later
 reports have no frame trace to establish which transition the guests saw.
 
@@ -35,3 +37,9 @@ reports have no frame trace to establish which transition the guests saw.
 followed NPC's stance: the guest's own packages no longer crouch it, which could pick a set
 without a walk. A step that counted as walking keeps a gait when the NPC's size or pace puts it
 under the standing speed in the clip's own units.
+
+The host sends the stance of an NPC it does not draw from its own sneak rule, so the guest's
+copy stays crouched when the host walks away [design].
+
+A push moves an NPC whose poses both say it stands. The speed floor does not start a walk for
+it. A walk already playing keeps the floor until its last interval is drawn [design].

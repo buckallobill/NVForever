@@ -570,6 +570,8 @@ pub struct Locomotion {
     /// in `step_body`. A local person waits for the fade to end to avoid dropping
     /// the old set's pose (half crouched, say) in one frame [design, #3670].
     pub set_off_across_sets: bool,
+    /// Both delayed poses say the host is standing (#9588).
+    pub(crate) remote_idle_span: bool,
 }
 
 /// [design, #2352] The creature set's pose-only idle below movement, stance, aim,
@@ -631,7 +633,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false, remote_idle_span: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -837,7 +839,10 @@ impl Locomotion {
         // [design, #9588] A followed step already cleared the correction
         // threshold in world units. Scale and pace can put it below the
         // standing threshold in clip units. A rejected step has zero speed.
-        let speed = if remote && speed > 0.0 { speed.max(fnv_actor::locomotion::STAND_SPEED) } else { speed };
+        // A push can also clear that threshold. Don't start a new gait
+        // solely on the floor if neither pose reports movement.
+        let promote = remote && speed > 0.0 && (!self.remote_idle_span || self.blend.cur.mv.is_moving());
+        let speed = if promote { speed.max(fnv_actor::locomotion::STAND_SPEED) } else { speed };
         let (mut choice, mut dir) = choose_with_speed(|m| set.info(m), v, speed, self.turn);
         // [design, docs/spec-notes/guest-npc-gait.md] A remote strafe
         // without a matching clip still needs a gait under the moving body.
@@ -1995,6 +2000,19 @@ mod tests {
         lo.velocity = [0.0; 2];
         lo.step_body(dt, true);
         assert_eq!(lo.blend.cur.mv, Move::Idle);
+    }
+
+    #[test]
+    fn guest_npc_floor_does_not_start_a_walk_for_a_standing_push() {
+        let mut lo = Locomotion::new(set(), 0.0);
+        lo.velocity = [0.0, 17.5 / 2.0];
+        lo.pace = 2.0;
+        lo.remote_idle_span = true;
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+        lo.remote_idle_span = false;
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
     }
 
     #[test]
