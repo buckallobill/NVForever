@@ -788,6 +788,69 @@ fn tally(items: impl Iterator<Item = (FormId, i32)>) -> BTreeMap<u32, i32> {
     out
 }
 
+#[derive(Debug)]
+struct Crossing {
+    mount: fnv_codemod::owned_handles::HandleToken,
+    actor: u32,
+    game: u8,
+    blob: Vec<u8>,
+    sent: bool,
+}
+
+/// One current trip per rider. An enqueue holds only for this stream.
+#[derive(Default, Debug)]
+pub struct Crossings {
+    riders: BTreeMap<u8, Crossing>,
+    received: Option<(u8, Vec<u8>)>,
+    reset: bool,
+}
+
+impl Crossings {
+    pub fn queue(
+        &mut self, peer: u8, mount: fnv_codemod::owned_handles::HandleToken,
+        actor: u32, game: u8, blob: Vec<u8>,
+    ) {
+        self.riders.insert(peer, Crossing { mount, actor, game, blob, sent: false });
+    }
+
+    pub fn forget(&mut self, peer: u8) {
+        self.riders.remove(&peer);
+    }
+
+    pub fn stream_reset(&mut self, peer: u8) {
+        if peer == 0 {
+            self.reset = true;
+        } else if let Some(trip) = self.riders.get_mut(&peer) {
+            trip.sent = false;
+        }
+    }
+
+    pub fn flush(
+        &mut self,
+        mut aboard: impl FnMut(u8, fnv_codemod::owned_handles::HandleToken, u32) -> bool,
+        mut send: impl FnMut(u8, u8, &[u8]) -> bool,
+    ) {
+        self.riders.retain(|&peer, trip| {
+            if !aboard(peer, trip.mount, trip.actor) {
+                return false;
+            }
+            if !trip.sent {
+                trip.sent = send(peer, trip.game, &trip.blob);
+            }
+            true
+        });
+    }
+
+    /// Only a stream change can repeat a delivered unicast. Ordinary trips
+    /// through the same door can legitimately have identical destinations.
+    pub fn accept(&mut self, game: u8, blob: &[u8]) -> bool {
+        let replay = std::mem::take(&mut self.reset)
+            && self.received.as_ref().is_some_and(|(g, b)| *g == game && b == blob);
+        self.received = Some((game, blob.to_vec()));
+        !replay
+    }
+}
+
 // ---- The game side ----------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1106,9 +1169,9 @@ fn host_tick(
     dt: f32,
 ) {
     let me = tables.me.unwrap_or(0);
-    for (actor,msg) in bridge.take_declared_arrivals() {
-        if let Some((&peer,_))=tables.actors.iter().find(|(_,id)|**id==actor){
-            send_to(tables,peer,&msg);
+    for (actor, msg, token) in bridge.take_declared_arrivals() {
+        if let Some((&peer, _)) = tables.actors.iter().find(|(_, id)| **id == actor) {
+            tables.crossings.queue(peer, token, actor, game::VEHICLES, msg.encode());
         }
     }
     let guests: BTreeSet<u8> = tables.names.keys().copied().filter(|&id| id != me && id != 0).collect();

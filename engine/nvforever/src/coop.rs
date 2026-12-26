@@ -3043,6 +3043,9 @@ fn take_events(
                         id, tables.as_deref_mut(), passengers.as_deref_mut(),
                         bridge.as_deref(), ride.as_deref_mut(),
                     );
+                    if let Some(t) = tables.as_deref_mut() {
+                        t.crossings.forget(id);
+                    }
                     if let (Some(v), Some(b), Some(s)) = (vehicles.as_deref_mut(), bridge.as_deref(), sim.as_deref_mut()) {
                         v.guest_restarted(id, b, s);
                     }
@@ -3145,6 +3148,9 @@ fn take_events(
                 }
             }
             Event::Left(id) => {
+                if let Some(t) = tables.as_deref_mut() {
+                    t.crossings.forget(id);
+                }
                 let reference = coop.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id));
                 fighters.set_puppet(reference, None);
                 if let Some(w) = actor_world.as_deref() {
@@ -3488,6 +3494,9 @@ fn take_events(
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
                 if let Event::RelReset { id } = &e {
+                    if let Some(t) = tables.as_deref_mut() {
+                        t.crossings.stream_reset(*id);
+                    }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).

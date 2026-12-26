@@ -2017,9 +2017,20 @@ fn handle_host_coop_messages(
         }
     }
 
-    if let Some((token,world,pos,rot))=world_p.bridge2d.as_deref().and_then(Phase2dBridge::take_door_placement) {
-        if let (Some(v),Some(tables))=(vehicles.iter().find(|v|matches!(v.kind,LiveVehicleRef::Car(t) if t==token)),world_p.tables.as_deref_mut()) {
-            tables.send(game::EVERYONE,game::VEHICLE_SEATS,SeatWireMsg::DoorPlaced{vehicle_id:v.vehicle_id,world,pos,rot}.encode());
+    if let (Some(bridge), Some(tables)) = (world_p.bridge2d.as_deref(), world_p.tables.as_deref_mut()) {
+        if let Some((token, world, pos, rot)) = bridge.take_door_placement() {
+            let vehicle_id = crate::vehicle_lights::car_id(bridge.seat_net(token));
+            let blob = SeatWireMsg::DoorPlaced { vehicle_id, world, pos, rot }.encode();
+            for peer in tables.names.keys().copied().filter(|&id| id != 0).collect::<Vec<_>>() {
+                let actor = state.peer_refs.get(&peer).copied()
+                    .unwrap_or(nvf_play::coop_downed::PUPPET_BASE + u32::from(peer));
+                if bridge.still_riding(token, actor) {
+                    tables.crossings.queue(peer, token, actor, game::VEHICLE_SEATS, blob.clone());
+                } else {
+                    // Observers also move the proxy, but have no trip to replay.
+                    tables.send(u32::from(peer), game::VEHICLE_SEATS, blob.clone());
+                }
+            }
         }
     }
     // Periodically broadcast host-authoritative vehicle poses for occupied or moving vehicles.

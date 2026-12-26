@@ -572,8 +572,23 @@ fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
     }
 }
 
+fn send_crossings(
+    crossings: &mut nvf_play::coop_vehicles::Crossings,
+    aboard: impl FnMut(u8, nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken, u32) -> bool,
+    mut send: impl FnMut(u8, Vec<u8>) -> bool,
+) {
+    crossings.flush(aboard, |peer, game, blob| {
+        Action { game, from: 0, table: u32::from(peer), blob: blob.to_vec() }
+            .encode().is_some_and(|item| send(peer, item))
+    });
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
-pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
+pub(super) fn pump(
+    mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>,
+    arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
+    bridge: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+) {
     let coop = &mut *coop;
     coop.social_open.set_extra(coop.extra_games);
     coop.social_open.set_arm_table(arm.and_then(|a| a.table));
@@ -611,6 +626,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.spots = spots;
     }
     if !on {
+        tables.crossings = default();
         tables.actions_out.clear();
         return;
     }
@@ -628,7 +644,13 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         if g == game::CHAT && !chat {
             continue;
         }
-        let action = Action { game: g, from, table, blob };
+        // A placement for an observer keeps the original broadcast table on
+        // the wire. Only a rider receives a replayable, addressed trip.
+        let observer = host && g == game::VEHICLE_SEATS && table != game::EVERYONE
+            && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&blob),
+                Some(nvf_play::coop_vehicle_seats::Msg::DoorPlaced { .. }));
+        let wire_table = if observer { game::EVERYONE } else { table };
+        let action = Action { game: g, from, table: wire_table, blob };
         let Some(item) = action.encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
@@ -637,7 +659,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
         // So is the host's answer about a shared vehicle's trunk (`nvf_play::coop_vehicles`);
         // its table [`game::EVERYONE`] goes to all.
-        let to = (host && (g == game::PARTY || g == game::CHAT || g == game::VEHICLES || g == game::SURFACES)).then(|| u8::try_from(table).ok()).flatten();
+        let to = (observer || host && matches!(g, game::PARTY | game::CHAT | game::VEHICLES | game::SURFACES))
+            .then(|| u8::try_from(table).ok()).flatten();
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -645,6 +668,11 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             warn!("co-op actions: the stream refused an action of game {g} (full)");
             retry_trunk_transfer(&mut tables, action);
         }
+    }
+    if host && bridge.is_some() {
+        send_crossings(&mut tables.crossings, |peer, token, actor| {
+            coop.peers.contains_key(&peer) && bridge.as_deref().is_some_and(|b| b.still_riding(token, actor))
+        }, |peer, item| link.send_reliable(Some(peer), item));
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
@@ -672,6 +700,15 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         } else {
             a
         };
+        if !host && a.from == 0 && a.table != game::EVERYONE
+            && (a.game == game::VEHICLE_SEATS && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&a.blob),
+                Some(nvf_play::coop_vehicle_seats::Msg::DoorPlaced { .. }))
+                || a.game == game::VEHICLES && matches!(nvf_play::coop_vehicles::Msg::decode(&a.blob),
+                    Some(nvf_play::coop_vehicles::Msg::RiderArrival { .. })))
+            && !tables.crossings.accept(a.game, &a.blob)
+        {
+            continue;
+        }
         if !heard.contains(&a.game) {
             heard.push(a.game);
             info!("co-op actions: the first of game {} heard, from player {}", a.game, a.from + 1);
@@ -706,6 +743,58 @@ mod tests {
         retry_trunk_transfer(&mut tables, refused(0, ack.clone()));
         retry_trunk_transfer(&mut tables, refused(game::EVERYONE, Vehicle::Gone { net: 7 }));
         assert_eq!(tables.actions_out, vec![(0, game::VEHICLES, ack.encode())]);
+    }
+
+    #[test]
+    fn a_full_rider_stream_retries_alone_and_a_reset_replays_only_its_current_trip() {
+        use nvf_coop::rel::{MAX_UNACKED, Reliable};
+        use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
+        use nvf_play::coop_vehicle_seats::Msg::DoorPlaced;
+        use nvf_play::coop_vehicles::{Crossings, Msg::RiderArrival};
+        let mut streams = [Reliable::new(), Reliable::new(), Reliable::new()];
+        for _ in 0..MAX_UNACKED {
+            assert!(streams[1].push(vec![1]));
+        }
+        let mut trips = Crossings::default();
+        let token = HandleToken::new(7).unwrap();
+        let rot = [0., 0., 0., 1.];
+        let car = DoorPlaced { vehicle_id: 7, world: 2, pos: [0.; 3], rot }.encode();
+        for peer in 1..=3 {
+            trips.queue(peer, token, u32::from(peer), game::VEHICLE_SEATS, car.clone());
+        }
+        let pump = |trips: &mut Crossings, streams: &mut [Reliable; 3]| {
+            send_crossings(trips, |_, _, _| true, |id, item| streams[usize::from(id - 1)].push(item));
+        };
+        pump(&mut trips, &mut streams);
+        assert_eq!(streams.each_ref().map(Reliable::pending), [1, MAX_UNACKED, 1]);
+        streams[1].acked(MAX_UNACKED as u32);
+        pump(&mut trips, &mut streams);
+        assert_eq!(streams.each_ref().map(Reliable::pending), [1, 1, 1]);
+        let read = |stream: &mut Reliable| Action::decode(&stream.frames(Instant::now(), 1)[0].items[0]).unwrap();
+        let mut guest = Crossings::default();
+        let first = read(&mut streams[1]);
+        assert_eq!((first.table, &first.blob), (2, &car));
+        assert!(guest.accept(first.game, &first.blob));
+        streams[1] = Reliable::new();
+        trips.stream_reset(2);
+        guest.stream_reset(0);
+        pump(&mut trips, &mut streams);
+        let copy = read(&mut streams[1]);
+        assert!(!guest.accept(copy.game, &copy.blob));
+        streams[1].acked(1);
+        let rig = RiderArrival {
+            mod_id: "test".into(), id: "one".into(), door: 42, world: 3,
+            pos: [0.; 3], rot, feet: [0.; 3],
+        }.encode();
+        trips.queue(2, token, 2, game::VEHICLES, rig.clone());
+        send_crossings(&mut trips, |_, _, _| true, |_, _| false);
+        trips.stream_reset(2);
+        pump(&mut trips, &mut streams);
+        assert_eq!(read(&mut streams[1]).blob, rig);
+        trips.stream_reset(2);
+        send_crossings(&mut trips, |peer, _, _| peer != 2, |_, _| panic!("dismounted"));
+        pump(&mut trips, &mut streams);
+        assert_eq!(streams.each_ref().map(Reliable::pending), [1, 1, 1]);
     }
 
     #[test]

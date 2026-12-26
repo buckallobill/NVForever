@@ -87,7 +87,7 @@ pub(super) struct State {
     project: Option<Projection>,
     intent: Option<(HandleToken, u32)>,
     rig_intent: Option<u32>,
-    arrivals: Vec<(u32, crate::coop_vehicles::Msg)>,
+    arrivals: Vec<(u32, crate::coop_vehicles::Msg, HandleToken)>,
     outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
     remote: std::collections::VecDeque<(HandleToken, u32, u8, u32)>,
     follow: Option<Travel>,
@@ -1530,9 +1530,9 @@ impl State {
         if m.phys.is_some() {
             self.outgoing = Some((m.token, world, pos, rot));
         }
-        self.arrivals.clear();
         for (&actor, &a) in &m.riders {
             if actor != PLAYER_REF && matches!(a, Attachment::Declared(_)) {
+                self.arrivals.retain(|r| r.0 != actor);
                 self.arrivals.push((
                     actor,
                     crate::coop_vehicles::Msg::RiderArrival {
@@ -1544,6 +1544,7 @@ impl State {
                         rot,
                         feet: a.world(pos, rot),
                     },
+                    m.token,
                 ));
             }
         }
@@ -1586,7 +1587,14 @@ impl Phase2dBridge {
         }
     }
 
-    pub(crate) fn take_declared_arrivals(&self) -> Vec<(u32, crate::coop_vehicles::Msg)> {
+    pub fn still_riding(&self, token: HandleToken, actor: u32) -> bool {
+        let st = self.lock();
+        st.vehicles.get(&token).is_some_and(|v| v.seats.contains(&Some(actor)))
+            || st.doors.policies.get(&token).is_some_and(|p| p.enabled && p.riders.contains_key(&actor))
+            || st.doors.ride.is_some_and(|r| r.token == token && r.passenger.is_some_and(|p| p.0 == actor))
+    }
+
+    pub(crate) fn take_declared_arrivals(&self) -> Vec<(u32, crate::coop_vehicles::Msg, HandleToken)> {
         std::mem::take(&mut self.lock().doors.arrivals)
     }
     pub(crate) fn take_rig_intent(&self) -> Option<u32> {
