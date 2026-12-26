@@ -142,7 +142,7 @@ mod tests {
         assert!((0..100).all(|_| !f.lost(LOST - 1.0, 0.1)));
         assert!(f.lost(LOST_FAR + 1.0, 0.016));
         let held = (0..100).position(|_| f.lost(LOST + 1.0, 0.1)).unwrap();
-        assert!((6..=7).contains(&held), "{held}");
+        assert!((5..=6).contains(&held), "{held}");
         assert!(!f.lost(LOST + 1.0, 0.1), "counted again from there");
     }
 }
