@@ -57,6 +57,9 @@ const PLAY_GROUP: u16 = 0x1013;
 const IS_ANIM_PLAYING: u16 = 0x1128;
 const IS_ACTION_REF: u16 = 0x1069;
 const GET_ACTION_REF: u16 = 0x10CD;
+const GET_LINKED_REF: u16 = 0x116B;
+const GET_DISABLED: u16 = 0x1023;
+const GET_IS_REFERENCE: u16 = 0x1088;
 
 fn local(v: &VarRef) -> Option<u16> {
     match v {
@@ -121,24 +124,57 @@ fn reads_mechanism(body: &[Stmt], writes: &BTreeSet<u16>) -> bool {
     })
 }
 
+fn own_link(c: &Call) -> bool {
+    c.on.is_none() && c.opcode == GET_LINKED_REF && c.args.is_empty()
+}
+
+// Only query a local this program assigns exclusively from its own link.
+// Check all branches and events, including writes in the press itself.
+fn link_slots(unit: &Compiled) -> BTreeSet<u32> {
+    let mut links = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    unit.program.walk(&mut |s| {
+        let Stmt::Set { target, expr } = s else { return };
+        let Some(i) = local(target).map(u32::from) else { return };
+        if matches!(&expr.0[..], [Token::Call { call }] if own_link(call)) {
+            links.insert(i);
+        } else {
+            other.insert(i);
+        }
+    });
+    links.retain(|i| !other.contains(i));
+    links
+}
+
+fn link_query(unit: &Compiled, links: &BTreeSet<u32>, c: &Call) -> bool {
+    let Some(RefSlot::Local(i)) = c.on.and_then(|r| unit.unit.slot(r)) else { return false };
+    links.contains(&i) && match (c.opcode, &c.args[..]) {
+        (GET_DISABLED, []) | (IS_ANIM_PLAYING, [Arg::Enum(_)]) => true,
+        (GET_IS_REFERENCE, [Arg::Ref(r)]) => matches!(unit.unit.slot(*r), Some(RefSlot::Form(id)) if id != 0 && id != FormId::PLAYER_REF.0),
+        _ => false,
+    }
+}
+
 // No character is seated for a later block. Permit the mechanism's
 // bookkeeping and a linked counter, but no deferred commands on a player.
-fn world_block(unit: &Compiled, body: &[Stmt]) -> bool {
+fn world_block(unit: &Compiled, links: &BTreeSet<u32>, event_id: u16, body: &[Stmt]) -> bool {
     let counter = |v: &VarRef| matches!(v.var, VarSlot::Local { .. }) && v.on.is_none_or(|r| match unit.unit.slot(r) {
         Some(RefSlot::Form(id)) => id != FormId::PLAYER_REF.0,
         Some(RefSlot::Local(_)) => true,
         _ => false,
     });
-    let expr = |e: &Expr| e.0.iter().all(|t| match t {
+    let expr = |e: &Expr, guard: bool| e.0.iter().all(|t| match t {
         Token::Num { .. } | Token::Op { .. } => true,
         Token::Var { var } => counter(var),
-        Token::Call { call } => own_playback(call) || (call.on.is_none() && call.opcode == 0x116B && call.args.is_empty()),
+        Token::Call { call } => own_playback(call) || own_link(call) || (guard && event_id == event::GAME_MODE && link_query(unit, links, call)),
         _ => false,
     });
     body.iter().all(|s| match s {
-        Stmt::If { arms, otherwise } => arms.iter().all(|a| expr(&a.cond) && world_block(unit, &a.body))
-            && otherwise.as_deref().is_none_or(|b| world_block(unit, b)),
-        Stmt::Set { target, expr: value } => counter(target) && expr(value),
+        Stmt::If { arms, otherwise } => arms.iter().all(|a| expr(&a.cond, true) && world_block(unit, links, event_id, &a.body))
+            && otherwise.as_deref().is_none_or(|b| world_block(unit, links, event_id, b)),
+        Stmt::Set { target, expr: value } => counter(target) && expr(value, false),
+        Stmt::Call { call } => matches!(event_id, event::GAME_MODE | event::ON_LOAD)
+            && call.on.is_none() && call.opcode == PLAY_GROUP && matches!(&call.args[..], [Arg::Enum(_), Arg::Int(_)]),
         Stmt::Return => true,
         _ => false,
     })
@@ -173,7 +209,11 @@ fn mechanism_script(unit: &Compiled) -> bool {
             _ => safe = false,
         });
         let other = || unit.program.blocks.iter().filter(|b| b.event != event::ON_ACTIVATE);
-        if !safe || !plays || !other().all(|b| world_block(unit, &b.body)) || !other().any(|b| reads_mechanism(&b.body, &writes)) {
+        if !safe || !plays || !other().any(|b| reads_mechanism(&b.body, &writes)) {
+            return false;
+        }
+        let links = link_slots(unit);
+        if !other().all(|b| world_block(unit, &links, b.event, &b.body)) {
             return false;
         }
         // The first press precedes the guest's grant of local ticks for a travel panel or menu.
@@ -644,6 +684,44 @@ mod mechanisms {
 
     fn playback(on: Option<RefIndex>) -> Stmt {
         branch(Token::Call { call: call(IS_ANIM_PLAYING, on, vec![]) }, vec![Stmt::Return])
+    }
+
+    #[test]
+    fn linked_valve_can_resume_motion_but_cannot_charge_the_player() {
+        let pipe = VarRef { on: None, var: VarSlot::Local { index: 8, letter: VarLetter::Float } };
+        let linked = Some(RefIndex(3));
+        let start = Stmt::Set { target: pipe, expr: Expr(vec![Token::Call { call: call(GET_LINKED_REF, None, vec![]) }]) };
+        let resume = |on| Stmt::Call { call: call(PLAY_GROUP, on, vec![Arg::Enum(7), Arg::Int(0)]) };
+        let query = |op, args| branch(Token::Call { call: call(op, linked, args) }, vec![Stmt::Return]);
+        let accepts = |extra: Stmt| {
+            let mut unit = valve(vec![play()], vec![
+                playback(None), start.clone(), query(GET_DISABLED, vec![]),
+                query(GET_IS_REFERENCE, vec![Arg::Ref(RefIndex(1))]), query(IS_ANIM_PLAYING, vec![Arg::Enum(6)]),
+                branch(Token::Var { var: pipe }, vec![resume(None), extra]),
+            ]);
+            unit.unit.refs.push(RefSlot::Local(8));
+            mechanism_script(&unit)
+        };
+        assert!(accepts(Stmt::Return));
+        assert!(!accepts(resume(linked)));
+        assert!(!accepts(query(GET_IS_REFERENCE, vec![Arg::Ref(RefIndex(2))])));
+        assert!(!accepts(Stmt::Set { target: pipe, expr: Expr(vec![Token::Num { value: 0.0, text: "0".into() }]) }));
+        let gauge = VarRef { on: Some(RefIndex(1)), ..pipe };
+        let reading = Expr(vec![Token::Call { call: call(GET_DISABLED, linked, vec![]) }]);
+        assert!(!accepts(Stmt::Set { target: gauge, expr: reading }));
+        for on in [linked, Some(RefIndex(2))] {
+            assert!(!accepts(Stmt::Call { call: call(0x1052, on, vec![Arg::Ref(RefIndex(1)), Arg::Int(1)]) }));
+        }
+    }
+
+    #[test]
+    fn load_blocks_can_replay_only_on_self() {
+        for (on, expected) in [(None, true), (Some(RefIndex(2)), false)] {
+            let mut unit = valve(vec![play()], vec![playback(None)]);
+            let replay = Stmt::Call { call: call(PLAY_GROUP, on, vec![Arg::Enum(9), Arg::Int(1)]) };
+            unit.program.blocks.push(Block { event: event::ON_LOAD, params: None, body: vec![replay] });
+            assert_eq!(mechanism_script(&unit), expected);
+        }
     }
 
     #[test]

@@ -356,6 +356,13 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    panels, button and screen menus, and existing guest grants. This is a syntactic
    test. It does not prove which branch runs or what later world scripts do.
 
+   [design] Check every later branch too. Alongside bookkeeping, allow literal
+   group playback on self in frame and load blocks. Frame conditions may query
+   playback, disabled state or identity against a fixed non-player reference
+   on a local assigned only from the object's link. This checks assignments
+   in this script, not the live contents of a saved local. No remote commands
+   or inventory calls are allowed.
+
    [design] The host checks the sender, reach, space, current placement, script,
    availability, loaded cell and drawn rig. It runs only the reference blocks with
    the player as subject and action reference. Hand callbacks already ran on the
