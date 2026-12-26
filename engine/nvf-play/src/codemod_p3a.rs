@@ -86,7 +86,11 @@ struct EntityPose {
 impl EntityPose {
     /// Whether it was sent after `seq`, the counter's wrap included.
     fn after(&self, seq: u32) -> bool {
-        (1..1 << 31).contains(&self.seq.wrapping_sub(seq))
+        Self::newer(self.seq, seq)
+    }
+
+    fn newer(seq: u32, previous: u32) -> bool {
+        (1..1 << 31).contains(&seq.wrapping_sub(previous))
     }
 }
 
@@ -1033,7 +1037,7 @@ impl Phase3aBridge {
                     inner.unsaid.entities.remove(&key);
                 }
                 if let Some(existing) = inner.entities.get_mut(&key) {
-                    if seq < existing.seq {
+                    if seq != existing.seq && !EntityPose::newer(seq, existing.seq) {
                         return events;
                     }
                     existing.kind = kind;
@@ -2418,6 +2422,12 @@ mod tests {
         update(false, 2.0, 1);
         update(true, 1.0, u32::MAX);
         assert_eq!(drawn().pos[0], 2.0, "past the counter's wrap");
+        update(false, 3.0, u32::MAX);
+        assert_eq!(drawn().seq, 1, "one from before the wrap that comes late stays old");
+        remove();
+        update(true, 1.0, u32::MAX);
+        update(false, 2.0, 1);
+        assert_eq!(drawn().seq, 1, "the wrap after the registration");
         remove();
         update(false, 30.0, 30);
         for _ in 0..30 {
