@@ -12,7 +12,7 @@ use fnv_codemod::phase3a::{
 };
 use fnv_codemod::ScopeEvent;
 use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire, CODEMOD_REL_MAX_MSG};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -92,6 +92,18 @@ impl EntityPose {
 
 /// Seconds an update waits for its entity's registration.
 const EARLY_KEPT: f32 = 5.0;
+/// How long a host has to say again what it has, on a new stream (seconds) [design].
+const SAID_AGAIN: f32 = 5.0;
+
+/// Client: what the host has not said again since its stream broke, and for how long it still
+/// may (seconds). It says everything it has on the new stream; what it took away meanwhile it
+/// cannot say.
+#[derive(Default)]
+struct Unsaid {
+    state: BTreeSet<(String, String, String)>,
+    entities: BTreeSet<(String, String)>,
+    left: f32,
+}
 
 #[derive(Default)]
 struct Phase3aInner {
@@ -112,6 +124,7 @@ struct Phase3aInner {
     /// Client: the newest update of an entity whose registration has not come yet (it is sent
     /// unreliably and can overtake it), with its age in seconds.
     early: BTreeMap<(String, String), (EntityPose, f32)>,
+    unsaid: Unsaid,
     /// Handle token -> `(mod_id, entity_key)` for host-owned entities.
     entity_tokens: BTreeMap<HandleToken, (String, String)>,
     /// Handle token -> owning `OwnerScope` for finished-handle reclamation.
@@ -199,6 +212,30 @@ impl Phase3aInner {
             self.outbound.pop_front();
         }
         self.outbound.push_back(pkt);
+    }
+
+    /// Take away what the host had time to say again and did not.
+    fn drop_unsaid(&mut self, dt: f32) {
+        if self.unsaid.state.is_empty() && self.unsaid.entities.is_empty() {
+            return;
+        }
+        self.unsaid.left -= dt;
+        if self.unsaid.left > 0.0 {
+            return;
+        }
+        let gone = std::mem::take(&mut self.unsaid);
+        for key in gone.state {
+            // Out of the table already when a snapshot came without it, which tells no mod.
+            self.replicated_state.remove(&key);
+            let (target_mod_id, table_key, entry_key) = key;
+            self.pending_events.push_back(EventV03::ReplicatedStateChanged { target_mod_id, table_key, entry_key, value: None });
+        }
+        for key in gone.entities {
+            if self.entities.remove(&key).is_some() {
+                let (target_mod_id, entity_key) = key;
+                self.pending_events.push_back(EventV03::ReplicatedEntityUpdated { target_mod_id, entity_key, removed: true, state: None });
+            }
+        }
     }
 
     fn is_client(&self) -> bool {
@@ -574,6 +611,14 @@ impl Phase3aBridge {
         inner.peer_manifests.remove(&u32::from(peer_id));
         inner.mod_sync = Default::default();
         inner.early.clear();
+        // Nothing vanishes for a moment that the host still has: a rider would fall.
+        if inner.is_client() && peer_id == 0 {
+            inner.unsaid = Unsaid {
+                state: inner.replicated_state.keys().cloned().collect(),
+                entities: inner.entities.keys().cloned().collect(),
+                left: SAID_AGAIN,
+            };
+        }
         if !inner.local_manifests.is_empty() {
             let wire = inner.handshake_wire();
             let to = if inner.is_host { Some(peer_id) } else { None };
@@ -618,6 +663,7 @@ impl Phase3aBridge {
         inner.inbound_limiter.clear();
         inner.outbound.clear();
         inner.early.clear();
+        inner.unsaid = Unsaid::default();
         if was_client {
             inner.replicated_state.clear();
             inner.entities.clear();
@@ -643,6 +689,7 @@ impl Phase3aBridge {
             *age += dt;
             *age < EARLY_KEPT
         });
+        inner.drop_unsaid(dt);
         let alpha = 1.0 - (-INTERP_SPEED * dt).exp();
         for ent in inner.entities.values_mut() {
             ent.since_update = (ent.since_update + dt).min(MAX_EXTRAP_SECS);
@@ -907,6 +954,7 @@ impl Phase3aBridge {
                 {
                     return events;
                 }
+                inner.unsaid.state.remove(&key);
                 inner.replicated_state.insert(key, value.clone());
                 events.push(EventV03::ReplicatedStateChanged {
                     target_mod_id: mod_id,
@@ -927,6 +975,7 @@ impl Phase3aBridge {
                     return events;
                 }
                 let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
+                inner.unsaid.state.remove(&key);
                 if inner.replicated_state.remove(&key).is_some() {
                     events.push(EventV03::ReplicatedStateChanged {
                         target_mod_id: mod_id,
@@ -947,10 +996,9 @@ impl Phase3aBridge {
                 for (table_key, entry_key, value) in
                     entries.into_iter().take(MAX_REPLICATED_ENTRIES_PER_MOD)
                 {
-                    inner.replicated_state.insert(
-                        (mod_id.clone(), table_key.clone(), entry_key.clone()),
-                        value.clone(),
-                    );
+                    let key = (mod_id.clone(), table_key.clone(), entry_key.clone());
+                    inner.unsaid.state.remove(&key);
+                    inner.replicated_state.insert(key, value.clone());
                     events.push(EventV03::ReplicatedStateChanged {
                         target_mod_id: mod_id.clone(),
                         table_key,
@@ -980,6 +1028,10 @@ impl Phase3aBridge {
                 };
                 let rot = sanitize_quat(rot);
                 let key = (mod_id.clone(), entity_key.clone());
+                // A pose sent unreliably can be older than its removal.
+                if reliable {
+                    inner.unsaid.entities.remove(&key);
+                }
                 if let Some(existing) = inner.entities.get_mut(&key) {
                     if seq < existing.seq {
                         return events;
@@ -2239,6 +2291,51 @@ mod tests {
             after_buckets <= before_buckets + 1,
             "unknown mod_ids must not allocate per-id inbound_limiter entries (before={before_buckets}, after={after_buckets})"
         );
+    }
+
+    #[test]
+    fn what_the_host_does_not_say_again_after_a_break_goes_and_the_rest_stays() {
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        let list = guest.lock().handshake_wire();
+        let horse = |key: &str, reliable: bool, seq: u32| {
+            guest.ingest_wire(0, reliable, CodemodWireMsg::EntityUpdate {
+                mod_id: "ride".into(), entity_key: key.into(), kind: ReplicatedEntityKind::Vehicle.to_wire(),
+                pos: [0.; 3], rot: [0., 0., 0., 1.], vel: [0.; 3], meta: Vec::new(), seq,
+            })
+        };
+        let entry = |key: &str| {
+            guest.ingest_wire(0, true, CodemodWireMsg::StateSet {
+                mod_id: "ride".into(), table_key: "t".into(), entry_key: key.into(), value: vec![1],
+            })
+        };
+        let there = |key: &str| guest.get_replicated_entity("ride", key).is_some();
+        guest.ingest_wire(0, true, list.clone());
+        for key in ["kept", "sold"] {
+            horse(key, true, 1);
+            entry(key);
+        }
+        guest.on_rel_reset(0);
+        guest.ingest_wire(0, true, list);
+        horse("kept", true, 1);
+        entry("kept");
+        horse("sold", false, 2);
+        for _ in 0..18 {
+            guest.tick(0.25);
+            assert!(there("kept") && there("sold"), "nothing vanishes at once");
+        }
+        for _ in 0..4 {
+            guest.tick(0.25);
+        }
+        assert!(there("kept") && !there("sold"));
+        assert_eq!(guest.replicated_state_count("ride"), 1);
+        let told = guest.drain_pending_events();
+        assert_eq!(told.len(), 2);
+        assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedEntityUpdated { entity_key, removed: true, .. } if entity_key == "sold")));
+        assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedStateChanged { entry_key, value: None, .. } if entry_key == "sold")));
     }
 
     /// A horse taken through a gate slid to the other side for half a second on a guest,
