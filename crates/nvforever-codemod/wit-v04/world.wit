@@ -1757,6 +1757,24 @@ interface vehicle-impacts {
     set-hit-dismember: func(enabled: bool) -> result<_, error>;
 }
 
+// Gated by `vehicles.control` (api = "0.4"). What of a vehicle's model stands out of its chassis
+// box, for weapon fire. `vehicles` and its spec stay as they are.
+interface vehicle-shot-boxes {
+    use nvforever:api/types@0.1.0.{error, vec3};
+
+    /// In the vehicle's own axes (x right, y ahead, z up) about its origin, in game units, as
+    /// `vehicle-spec.half-extents` is.
+    record shot-box { center: vec3, half-extents: vec3 }
+
+    /// Boxes, at most 4, that weapon fire meets on this mod's vehicles of `vehicle-key` as it
+    /// does the chassis: guns, projectiles, and the fire of others. Nothing else does: no body,
+    /// blow, blast, prompt or line of sight, and they weigh nothing. They shield nobody in the
+    /// vehicle: fire at or by who sits there passes them. After the vehicle is defined; an
+    /// empty list takes them away. In co-op every player's mod sets it, as it defines the
+    /// vehicle.
+    set-shot-boxes: func(vehicle-key: string, boxes: list<shot-box>) -> result<_, error>;
+}
+
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
     import ride-crash;
@@ -1793,6 +1811,7 @@ world code-mod-host-v04 {
     import limp-bodies;
     import local-rig-colliders;
     import vehicle-impacts;
+    import vehicle-shot-boxes;
 }
 
 world code-mod-v04 {
@@ -1831,6 +1850,7 @@ world code-mod-v04 {
     import limp-bodies;
     import local-rig-colliders;
     import vehicle-impacts;
+    import vehicle-shot-boxes;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};
     // Motion tier (docs/design/code-mods-0.4-animation.md §4-5). Only called on

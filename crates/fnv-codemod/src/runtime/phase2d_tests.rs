@@ -189,6 +189,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("model:{vehicle_key}:{:?}:{:?}", transform.scale, transform.forward)
                 }
                 Phase2dCommand::SetHitMaterial { vehicle_key, material } => format!("hit:{vehicle_key}:{material:?}"),
+                Phase2dCommand::SetShotBoxes { vehicle_key, boxes } => format!("shot-boxes:{vehicle_key}:{}", boxes.len()),
                 Phase2dCommand::SetHitDismember { enabled } => format!("hit-dismember:{enabled}"),
                 Phase2dCommand::Surface { .. } => "surface".into(),
                 Phase2dCommand::RigColliders { .. } => "rig-colliders".into(),
@@ -539,6 +540,15 @@ function on_init()
     assert(vehicles.set_hit_material("buggy"))
     assert(vehicles.set_hit_dismember(true))
     assert(vehicles.set_hit_dismember(false))
+    local cabin = {center={x=0,y=-10,z=60}, half_extents={x=40,y=50,z=15}}
+    assert(vehicles.set_shot_boxes("buggy", {cabin, {center={x=0,y=0,z=90}, half_extents={x=1,y=2,z=3}}}))
+    assert(vehicles.set_shot_boxes("", {cabin}) == nil)
+    local many, why = vehicles.set_shot_boxes("buggy", {cabin, cabin, cabin, cabin, cabin})
+    assert(many == nil and why.message:find("at most 4"))
+    assert(vehicles.set_shot_boxes("buggy", {{center={x=0,y=0,z=0}, half_extents={x=1,y=0,z=1}}}) == nil)
+    assert(vehicles.set_shot_boxes("buggy", {{center={x=0/0,y=0,z=0}, half_extents={x=1,y=1,z=1}}}) == nil)
+    assert(not pcall(vehicles.set_shot_boxes, "buggy", {{center={x=0,y=0,z=0}}}))
+    assert(vehicles.set_shot_boxes("buggy"))
     -- A declared vehicle's mod has its Activate already; it names the seat.
     assert(vehicles.hold_use(h, true) == nil)
     assert(vehicles.seat_player(h) == nil)
@@ -579,6 +589,15 @@ end
         _ => None,
     }).collect();
     assert_eq!(limbs, [true, false]);
+    let boxes: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
+        Phase2dAction::Command { command: Phase2dCommand::SetShotBoxes { vehicle_key, boxes }, .. } => Some((vehicle_key, boxes)),
+        _ => None,
+    }).collect();
+    let shot_box = |center, half_extents| crate::phase2d::ShotBox { center, half_extents };
+    assert_eq!(boxes, [
+        ("buggy".to_owned(), vec![shot_box([0.0, -10.0, 60.0], [40.0, 50.0, 15.0]), shot_box([0.0, 0.0, 90.0], [1.0, 2.0, 3.0])]),
+        ("buggy".to_owned(), vec![]),
+    ]);
     let poses: Vec<_> = rec.snapshot().into_iter().filter_map(|action| match action {
         Phase2dAction::Command { command: Phase2dCommand::SetPassengerPose { seat, local_pos, .. }, .. } => {
             Some((seat, local_pos))

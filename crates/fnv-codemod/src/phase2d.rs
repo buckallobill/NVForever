@@ -648,6 +648,8 @@ pub enum Phase2dCommand {
         vehicle_key: String,
         material: Option<&'static str>,
     },
+    /// What of the mod's vehicles of `vehicle_key` weapon fire meets beside their chassis.
+    SetShotBoxes { vehicle_key: String, boxes: Vec<ShotBox> },
     /// Whether a vehicle's hit can take limbs off who it killed, for as long as the mod runs.
     SetHitDismember { enabled: bool },
     SpawnVehicle {
@@ -1067,6 +1069,33 @@ pub fn hit_material(name: Option<&str>) -> Result<Option<&'static str>, String> 
         let shown: String = name.chars().take(32).collect();
         format!("unknown hit material {shown:?}: it is one of {}", HIT_MATERIALS.join(", "))
     })
+}
+
+/// The most shot boxes a vehicle has, and how large one, or how far out, may be, game units.
+pub const MAX_SHOT_BOXES: usize = 4;
+pub const MAX_SHOT_BOX_EXTENT: f32 = 1000.0;
+
+/// A box of a vehicle that only weapon fire meets, in the vehicle's own axes about its origin,
+/// as its chassis' half extents are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotBox {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+pub fn validate_shot_boxes(boxes: &[ShotBox]) -> Result<(), String> {
+    if boxes.len() > MAX_SHOT_BOXES {
+        return Err(format!("a vehicle has at most {MAX_SHOT_BOXES} shot boxes, not {}", boxes.len()));
+    }
+    for (i, b) in boxes.iter().enumerate() {
+        if !b.center.iter().all(|c| c.abs() <= MAX_SHOT_BOX_EXTENT) {
+            return Err(format!("shot box {}: center must be within {MAX_SHOT_BOX_EXTENT} units of the vehicle", i + 1));
+        }
+        if !b.half_extents.iter().all(|h| *h > 0.0 && *h <= MAX_SHOT_BOX_EXTENT) {
+            return Err(format!("shot box {}: half_extents must be over 0 and at most {MAX_SHOT_BOX_EXTENT} units", i + 1));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_key(key: &str, label: &str) -> Result<(), String> {

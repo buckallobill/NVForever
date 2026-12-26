@@ -98,6 +98,7 @@ mod bindings {
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
             "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
             "nvforever:api/vehicle-impacts@0.4.0": nvforever_codemod::v04::vehicle_impacts,
+            "nvforever:api/vehicle-shot-boxes@0.4.0": nvforever_codemod::v04::vehicle_shot_boxes,
             "nvforever:api/balance-game@0.4.0": nvforever_codemod::v04::balance_game,
             "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
             "nvforever:api/item-looks@0.4.0": nvforever_codemod::v04::item_looks,

@@ -3972,6 +3972,17 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?)?;
+        lib.set("set_shot_boxes", lua.create_function(|lua, (key, boxes): (String, Option<Vec<Table>>)| {
+            use nvforever_codemod::v04::vehicle_shot_boxes::{set_shot_boxes, ShotBox};
+            let boxes = boxes.unwrap_or_default().iter().map(|t| Ok(ShotBox {
+                center: parse_vec3_value(&t.get::<Value>("center")?, "center")?,
+                half_extents: parse_vec3_value(&t.get::<Value>("half_extents")?, "half_extents")?,
+            })).collect::<Result<Vec<_>>>()?;
+            match set_shot_boxes(&key, &boxes) {
+                Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?)?;
         lib.set("set_hit_dismember", lua.create_function(|lua, enabled: bool| {
             match nvforever_codemod::v04::vehicle_impacts::set_hit_dismember(enabled) {
                 Ok(()) => Ok(MultiValue::from_iter([Value::Boolean(true)])),

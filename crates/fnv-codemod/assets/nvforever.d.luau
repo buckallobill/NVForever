@@ -1089,6 +1089,11 @@ declare vehicles: {
     -- What this mod's vehicles of that key are struck as, once defined: the game's effect, sound and
     -- debris on them, and none of its decals. None: struck as dirt, as without it.
     set_hit_material: ((vehicle_key: string, material: HitMaterial?) -> (boolean?, HostError?))?,
+    -- Up to 4 boxes that shots meet on this mod's vehicles of that key, once defined, as they meet
+    -- the chassis: for a cabin that stands out of half_extents. Same units and axes, about the
+    -- vehicle's origin. Nothing but weapon fire meets them, and they shield nobody inside. None:
+    -- the chassis alone. Older engines lack it.
+    set_shot_boxes: ((vehicle_key: string, boxes: { { center: Vec3, half_extents: Vec3 } }?) -> (boolean?, HostError?))?,
     -- Host only. Whether who a vehicle kills can lose limbs, by its speed and mass. Off unless a mod
     -- turns it on, for every vehicle of the game; never a player. Older engines lack it.
     set_hit_dismember: ((enabled: boolean) -> (boolean?, HostError?))?,

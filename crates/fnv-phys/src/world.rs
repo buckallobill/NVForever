@@ -2179,7 +2179,7 @@ impl PhysWorld {
     /// Scene queries on the current state (updates the broad phase first if needed).
     pub fn queries(&mut self) -> Queries<'_> {
         self.update_queries();
-        Queries { world: self, skip_hit_volumes: false, rig_boxes: false, character: None }
+        Queries { world: self, skip_hit_volumes: false, rig_boxes: false, shot_boxes: None, character: None }
     }
 
     /// Scene queries for callers that ignore `Owner::Actor` hit volumes (e.g. sight rays,
@@ -2187,7 +2187,7 @@ impl PhysWorld {
     /// so actor pose writes do not trigger redundant full-world broad-phase rebuilds [design].
     pub fn queries_no_hitvol(&mut self) -> Queries<'_> {
         self.update_queries_no_hitvol();
-        Queries { world: self, skip_hit_volumes: true, rig_boxes: false, character: None }
+        Queries { world: self, skip_hit_volumes: true, rig_boxes: false, shot_boxes: None, character: None }
     }
 
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
@@ -2608,6 +2608,8 @@ pub struct Queries<'a> {
     pub(crate) world: &'a PhysWorld,
     skip_hit_volumes: bool,
     rig_boxes: bool,
+    /// Rays meet vehicles' shot boxes, but not those of a vehicle one of these sits in.
+    shot_boxes: Option<Vec<u32>>,
     character: Option<(crate::layers::LayerSet, bool)>,
 }
 
@@ -2621,6 +2623,14 @@ impl Queries<'_> {
     /// weapon fire: every other ray passes them.
     pub fn meeting_rig_boxes(mut self) -> Self {
         self.rig_boxes = true;
+        self
+    }
+
+    /// Let [`Self::ray`] stop on the shot boxes of vehicles ([`PhysWorld::set_vehicle_shot_boxes`]),
+    /// as on their chassis. Only for weapon fire: every other query passes them. Fire of
+    /// `shooters` (actor references, the player's 0x14) passes those of the vehicle they sit in.
+    pub fn meeting_shot_boxes(mut self, shooters: impl IntoIterator<Item = u32>) -> Self {
+        self.shot_boxes = self.world.has_shot_boxes().then(|| shooters.into_iter().collect());
         self
     }
 
@@ -2679,7 +2689,7 @@ impl Queries<'_> {
         let ray = Ray::new(vec3(origin) * self.world.k, dir);
         let w = &self.world.w;
         let inside = self.ray_boxes(ray.origin);
-        let (c, hit) = self.with_filter_boxes(filter, inside.as_deref(), |f| {
+        let found = self.with_filter_boxes(filter, inside.as_deref(), |f| {
             let qp = w.query_pipeline_with_filter(f);
             let found = first_hit(
                 qp.bvh,
@@ -2690,8 +2700,12 @@ impl Queries<'_> {
                 |a, ha, b, hb| tie_key(qp.colliders, a).cmp(&tie_key(qp.colliders, b)).then_with(|| ha.normal.to_array().map(f32::to_bits).cmp(&hb.normal.to_array().map(f32::to_bits))).then(ha.subshape.cmp(&hb.subshape)).is_lt(),
             )?;
             Some((qp.colliders.get_unknown_gen(found.0)?.1, found.1))
-        })?;
-        Some(self.ray_hit(c, &ray, hit))
+        });
+        let found = found.map(|(c, hit)| self.ray_hit(c, &ray, hit));
+        match &self.shot_boxes {
+            Some(shooters) => self.world.meet_shot_boxes(&ray, max_distance, filter, shooters, found),
+            None => found,
+        }
     }
 
     fn ray_hit(&self, c: ColliderHandle, ray: &Ray, hit: RayIntersection) -> RayHit {

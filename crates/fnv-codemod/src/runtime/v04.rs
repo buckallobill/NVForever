@@ -103,6 +103,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     world_destruct,
     dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
     crosshair, water, container_rules, limp_bodies, local_rig_colliders, vehicle_impacts,
+    vehicle_shot_boxes,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -2054,6 +2055,21 @@ impl vehicle_impacts::Host for Data {
         let host = state.phase2d().ok_or_else(|| invalid_arg("vehicle host unavailable"))?;
         if host.is_guest() { return Err(invalid_arg("only the host decides what vehicle hits do")); }
         state.record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetHitDismember { enabled });
+        Ok(())
+    }
+}
+
+impl vehicle_shot_boxes::Host for Data {
+    fn set_shot_boxes(&mut self, vehicle_key: String, boxes: Vec<vehicle_shot_boxes::ShotBox>) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-shot-boxes", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let boxes: Vec<_> = boxes.into_iter().map(|b| crate::phase2d::ShotBox {
+            center: [b.center.x, b.center.y, b.center.z],
+            half_extents: [b.half_extents.x, b.half_extents.y, b.half_extents.z],
+        }).collect();
+        crate::phase2d::validate_shot_boxes(&boxes).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(&owner, crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes });
         Ok(())
     }
 }

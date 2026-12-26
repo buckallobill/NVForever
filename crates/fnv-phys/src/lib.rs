@@ -78,7 +78,7 @@ pub use placed::{ref_collision, ref_collision_with, ModelCollision, RefCollision
 pub use quarantine::{QuarantineReport, Remedy};
 pub use swim::Stroke;
 pub use vehicles::{
-    DriveKind, SweptActorHit, VehicleActorHit, VehicleAiArrived, VehicleAiDrive, VehicleControls,
+    DriveKind, ShotBox, SweptActorHit, VehicleActorHit, VehicleAiArrived, VehicleAiDrive, VehicleControls,
     VehicleImpact, VehicleJointBreakReason, VehicleJointBroken, VehicleJointKind, VehicleJointSpec,
     VehicleJointTarget, VehicleSpawnSpec, VehicleTelemetry, VehicleTuning, WheelSpec,
     WheelSurface, WheelTelemetry, MAX_AI_WAYPOINTS, MAX_VEHICLES_IN_WORLD, MAX_VEHICLE_JOINTS_IN_WORLD,

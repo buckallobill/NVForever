@@ -573,7 +573,8 @@ pub fn drive_codemod_projectiles(
         if step_len > 1e-3 {
             if let Some(phys_mut) = phys.as_deref_mut() {
                 let dir = step / step_len;
-                if let Some(hit) = phys_mut.world.queries().ray(
+                let by = proj.spec.shooter;
+                if let Some(hit) = phys_mut.world.queries().meeting_shot_boxes(by).ray(
                     proj.pos.to_array(),
                     dir.to_array(),
                     step_len,

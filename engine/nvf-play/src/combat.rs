@@ -4363,6 +4363,8 @@ struct PhysView<'a> {
     seat_car: Option<[u32; 2]>,
     /// The others in that car ([`PhysState::seat_mates`]): passed by them too.
     seat_mates: &'a [u32],
+    /// Rays meet the vehicles' shot boxes: a shot's do, a swing's do not.
+    shot_boxes: bool,
 }
 
 impl PhysView<'_> {
@@ -4377,7 +4379,7 @@ impl PhysView<'_> {
     /// The same view for a melee swing's rays: they stop on the transparent layers, which
     /// only projectiles pass (`layers::melee_ignores`; #2340).
     fn for_melee(self) -> Self {
-        PhysView { passes: layers::melee_ignores(), ..self }
+        PhysView { passes: layers::melee_ignores(), shot_boxes: false, ..self }
     }
 }
 
@@ -4445,7 +4447,11 @@ impl CombatWorld for PhysView<'_> {
             }
         }
         // Weapon fire is what a mod rig's box is there for.
-        let h = physics.queries_for_ray(from, d, len, &f).meeting_rig_boxes().ray(from, d, len, &f)?;
+        let mut queries = physics.queries_for_ray(from, d, len, &f).meeting_rig_boxes();
+        if self.shot_boxes {
+            queries = queries.meeting_shot_boxes(ignore.iter().map(|&a| if a == PLAYER { FormId::PLAYER_REF.0 } else { a as u32 }));
+        }
+        let h = queries.ray(from, d, len, &f)?;
         let player_hit = can_hit_player && self.player == Some(h.owner.key());
         Some(WorldHit {
             point: h.point,
@@ -4624,7 +4630,7 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car: phys.seat_car, seat_mates: &phys.seat_mates }
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held, seat_car: phys.seat_car, seat_mates: &phys.seat_mates, shot_boxes: true }
 }
 
 fn coop_blocks_hit(script: Option<&ScriptState>, by: Option<FormId>, target: FormId) -> bool {
@@ -10769,6 +10775,29 @@ mod tests {
         phys.world.remove_actor_volume(0x4321);
         phys.world.update_queries();
         assert_eq!(shot(&mut phys, PLAYER), Some((None, 300.0)));
+    }
+
+    /// A shot stops on a car's shot box as on the car, a swing passes it, and so do the shots
+    /// of the player who sits in the car.
+    #[test]
+    fn shots_meet_a_vehicles_shot_boxes_and_swings_do_not() {
+        let car = fnv_phys::VEHICLE_PHYS_ID_BASE + 5;
+        let mut phys = PhysState::default();
+        phys.world.add_vehicle(car, fnv_phys::VehicleSpawnSpec {
+            drive_kind: fnv_phys::DriveKind::Wheeled, mass: 1000.0, half_extents: [70.0, 180.0, 28.0], com_offset: [0.0; 3],
+            wheels: Vec::new(), tuning: Default::default(), position: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+        assert!(phys.world.set_vehicle_shot_boxes(car, &[fnv_phys::ShotBox { center: [0.0, 0.0, 60.0], half_extents: [50.0, 80.0, 20.0] }]));
+        let (from, to) = ([400.0, 0.0, 60.0], [-400.0, 0.0, 60.0]);
+        for by in [PLAYER, 0x99] {
+            let hit = view(&mut phys, None, None).ray(from, to, &[by]).expect("the box");
+            assert_eq!((hit.actor, hit.object, hit.distance.round()), (None, Some(u64::from(car)), 350.0));
+            assert!(view(&mut phys, None, None).for_melee().ray(from, to, &[by]).is_none());
+        }
+        assert!(view(&mut phys, None, None).cover_ray(from, to).is_none(), "a blast goes by the chassis");
+        assert!(phys.world.set_vehicle_occupants(car, [FormId::PLAYER_REF.0]));
+        assert!(view(&mut phys, None, None).ray(from, to, &[PLAYER]).is_none());
+        assert!(view(&mut phys, None, None).ray(from, to, &[0x99]).is_some());
     }
 
     #[test]

@@ -576,6 +576,32 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 - The `projectile-hit` event gives a material code for such a body. Code mod 32 is the
   game's collision material nearest to the name.
 
+## What of a vehicle stops a shot
+
+A vehicle's body is one box, `half_extents`, and shots pass whatever of the model stands out
+of it, a car's cabin say. A larger body would drive differently. With `vehicles.control` a
+mod gives the vehicle boxes for weapon fire alone (`vehicle-shot-boxes@0.4.0`):
+
+```luau
+if vehicles.set_shot_boxes then
+    assert(vehicles.set_shot_boxes("buggy", {
+        { center = { x = 0, y = -14, z = 95 }, half_extents = { x = 50, y = 80, z = 14 } },
+    }))
+end
+```
+
+- Call it after `define_vehicle`, with at most 4 boxes: game units, in the vehicle's own axes
+  (x right, y ahead, z up) about its origin. It counts for every vehicle of that key, also
+  those already there. `nil` or an empty list takes the boxes away.
+- Guns, projectiles, `spawn_projectile` and the fire of others meet them. The hit is one on
+  the vehicle, with its hit material, and `vehicle-hit` comes as for the body.
+- Nothing else meets them: no body, blow, blast, prompt, camera or line of sight. So an NPC, and
+  V.A.T.S., still take somebody behind the cabin to be in the open.
+- They shield nobody in the vehicle. A shot that would strike somebody who sits there passes
+  them, and so does the fire of who sits there, or fire that starts inside one of them. A
+  projectile of `spawn_projectile` is the exception: it stops on them with somebody inside too.
+- In co-op, call it in every player's game.
+
 ## Limbs lost to a vehicle
 
 Who a vehicle kills stays in one piece. With `vehicles.control` a mod can change that, on

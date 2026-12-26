@@ -645,6 +645,8 @@ struct Phase2dState {
     model_transforms: BTreeMap<(String, String), ModelTransform>,
     /// What each `(mod_id, vehicle_key)` is struck as (`fnv_combat::fx::body_material`).
     hit_materials: BTreeMap<(String, String), u32>,
+    /// What of each `(mod_id, vehicle_key)` weapon fire meets beside its chassis.
+    shot_boxes: BTreeMap<(String, String), std::sync::Arc<[fnv_phys::ShotBox]>>,
     /// The mods that let a vehicle's hit take limbs off who it killed.
     hit_dismember: std::collections::BTreeSet<OwnerScope>,
     /// Co-op guest: the host vehicles (`coop_net`) whose trunk the local mod opened.
@@ -713,6 +715,13 @@ impl Phase2dState {
             return None;
         }
         self.hit_materials.get(&(v.owner.mod_id.to_string(), v.vehicle_key.clone())).copied()
+    }
+
+    fn shot_boxes(&self, v: &LiveVehicle) -> Option<std::sync::Arc<[fnv_phys::ShotBox]>> {
+        if self.shot_boxes.is_empty() {
+            return None;
+        }
+        self.shot_boxes.get(&(v.owner.mod_id.to_string(), v.vehicle_key.clone())).cloned()
     }
 
     /// The space a vehicle is simulated and drawn in: its registered door world,
@@ -979,6 +988,18 @@ impl Phase2dState {
                     None => {
                         self.hit_materials.remove(&key);
                     }
+                }
+            }
+            // Of the definition too.
+            Phase2dCommand::SetShotBoxes { vehicle_key, boxes } => {
+                let key = (owner.mod_id.to_string(), vehicle_key);
+                if boxes.is_empty() {
+                    self.shot_boxes.remove(&key);
+                } else if self.defs.contains_key(&key) {
+                    let boxes = boxes.iter().map(|b| fnv_phys::ShotBox { center: b.center, half_extents: b.half_extents });
+                    self.shot_boxes.insert(key, boxes.collect());
+                } else {
+                    warn!("codemod[vehicles]: shot boxes for {}, which {} has not defined", key.1, key.0);
                 }
             }
             Phase2dCommand::SetHitDismember { enabled } => {
@@ -1338,6 +1359,7 @@ impl Phase2dState {
                 self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.model_transforms.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.hit_materials.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.shot_boxes.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.hit_dismember.remove(&owner);
                 if self.def_owners.get(owner.mod_id.as_ref()) == Some(&owner) {
                     self.def_owners.remove(owner.mod_id.as_ref());
@@ -2632,6 +2654,7 @@ impl Phase2dBridge {
         st.ride = None;
         st.defs.clear();
         st.hit_materials.clear();
+        st.shot_boxes.clear();
         st.hit_dismember.clear();
         st.def_owners.clear();
         st.mesh = default();
@@ -3476,6 +3499,7 @@ pub(crate) fn pre_physics_vehicles(
         let home = st.vehicles.get(&tok).and_then(|v| st.home_space(v));
         let away = home.is_some_and(|home| home != space);
         let hit_material = st.vehicles.get(&tok).and_then(|v| st.hit_material(v));
+        let shot_boxes = st.vehicles.get(&tok).and_then(|v| st.shot_boxes(v));
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         if away {
             v.pending_forces.clear();
@@ -3538,6 +3562,7 @@ pub(crate) fn pre_physics_vehicles(
             v.tuning_dirty = false;
         }
         phys.world.set_body_material(v.phys_id, hit_material);
+        phys.world.set_vehicle_shot_boxes(v.phys_id, shot_boxes.as_deref().unwrap_or_default());
         if guest {
             // The host's vehicle: a kinematic proxy where the host says it is, never driven here.
             phys.world.set_vehicle_proxy_pose(v.phys_id, v.last_state.pos, v.last_state.rot);
@@ -5509,6 +5534,37 @@ mod tests {
             owner: b, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
         })]);
         assert!(!bridge.hit_dismember(), "gone with the mod");
+    }
+
+    #[test]
+    fn shot_boxes_are_the_definitions_on_a_guests_proxy_too() {
+        let own = owner("sample");
+        let cabin = fnv_codemod::phase2d::ShotBox { center: [0.0, 5.0, 60.0], half_extents: [40.0, 50.0, 15.0] };
+        let set = |bridge: &Phase2dBridge, boxes| {
+            bridge.lock().apply_command(own.clone(), Phase2dCommand::SetShotBoxes { vehicle_key: "buggy".into(), boxes });
+        };
+        let has = |bridge: &Phase2dBridge| {
+            let st = bridge.lock();
+            st.vehicles.values().map(|v| st.shot_boxes(v).map(|b| (b.len(), b[0].center))).collect::<Vec<_>>()
+        };
+        let one = Some((1, cabin.center));
+        let host = Phase2dBridge::new();
+        set(&host, vec![cabin]);
+        define(&host, &own, false);
+        spawn(&host, &own, 1);
+        assert_eq!(has(&host), [None], "set before there was such a vehicle");
+        set(&host, vec![cabin]);
+        assert_eq!(has(&host), [one]);
+
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        set(&guest, vec![cabin]);
+        guest.set_coop_guest_mode(true);
+        guest.coop_apply_host_vehicle(&host.coop_host_vehicles()[0].0);
+        assert_eq!(has(&guest), [one]);
+
+        set(&host, vec![]);
+        assert_eq!(has(&host), [None]);
     }
 
     #[test]
