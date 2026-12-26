@@ -786,4 +786,6 @@ it, bit for bit. In co-op a guest follows the host's row (`Effect::Lobby`).
   and passes it on. It knocks nobody down, waits up to 2 s for the lying body, and is used once,
   before the body falls or as it falls. A throw the others were told of already (a mod's launch, a
   way out of a moving vehicle) is not told again (`Tables::own_throw_told`). A host without this
-  drops a guest's word, and that copy falls as before.
+  drops a guest's word, and that copy falls as before. Without code mods the throws are told and
+  taken only while the row is on; the feature (`features::SHOVE`) is offered always, as the host can
+  turn the row on during a game.

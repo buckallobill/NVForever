@@ -94,7 +94,8 @@ impl Offer {
     pub(super) fn game_mods(&mut self, poses: Option<bool>) {
         self.features = LOCAL.iter().copied().filter(|f| match f.id {
             RIDER_POSE => poses == Some(true),
-            SHOVE | PEER_CHARACTER => poses.is_some(),
+            PEER_CHARACTER => poses.is_some(),
+            // SHOVE is offered without mods too: the host can turn Experimental ragdolls on at any time.
             _ => true,
         }).collect();
     }

@@ -1656,23 +1656,7 @@ pub fn drive_passengers(
     // exactly once, including when the replica has already started falling.
     if let Some(tables) = world_p.tables.as_deref_mut() {
         let rt = actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut());
-        let mut game = rt.map(|rt| &mut rt.game);
-        let mut phys = world_p.phys.as_deref_mut();
-        give_told_throws(&mut tables.replica_shoves, dt, state.coop_connected, |actor, velocity| {
-            let Some(k) = game.as_deref_mut()
-                .and_then(|g| g.extra.get_mut(&FormId(actor)))
-                .and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying())
-            else {
-                return false;
-            };
-            // The body falls already: the whole of it is thrown, as if it had started so.
-            if phys.as_deref_mut().is_some_and(|p| p.world.throw_ragdoll(actor, velocity)) {
-                info!("co-op: {actor:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s as it falls", velocity[0], velocity[1], velocity[2]);
-            } else {
-                k.shove = Some(velocity);
-            }
-            true
-        });
+        deliver_throws(tables, dt, state.coop_connected, rt.map(|rt| &mut rt.game), world_p.phys.as_deref_mut());
     }
 
     // Re-collect if guest applied remote vehicle poses or mounts mutated seat occupancy.
@@ -1699,6 +1683,28 @@ pub fn drive_passengers(
     state.motion.collect(&vehicles, world_p.vehicles2d.as_deref());
 }
 
+/// The throws the others told of, given to the bodies that lie here ([`give_told_throws`]).
+pub(crate) fn deliver_throws(
+    tables: &mut Tables, dt: f32, connected: bool,
+    mut game: Option<&mut fnv_game::Game<'_>>, mut phys: Option<&mut PhysState>,
+) {
+    give_told_throws(&mut tables.replica_shoves, dt, connected, |actor, velocity| {
+        let Some(k) = game.as_deref_mut()
+            .and_then(|g| g.extra.get_mut(&FormId(actor)))
+            .and_then(|e| e.knocked_out.as_mut()).filter(|k| k.lying())
+        else {
+            return false;
+        };
+        // The body falls already: the whole of it is thrown, as if it had started so.
+        if phys.as_deref_mut().is_some_and(|p| p.world.throw_ragdoll(actor, velocity)) {
+            info!("co-op: {actor:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s as it falls", velocity[0], velocity[1], velocity[2]);
+        } else {
+            k.shove = Some(velocity);
+        }
+        true
+    });
+}
+
 /// Hand each throw the others told of ([`Tables::replica_shoves`]) to its body, once. `give`
 /// says whether the body lay to take it; one whose body does not lie in time is dropped.
 fn give_told_throws(told: &mut HashMap<u32, ([f32; 3], f32)>, dt: f32, connected: bool, mut give: impl FnMut(u32, [f32; 3]) -> bool) {
@@ -1710,7 +1716,7 @@ fn give_told_throws(told: &mut HashMap<u32, ([f32; 3], f32)>, dt: f32, connected
 
 /// The host's word to everyone of how guest `peer` says its own body is thrown: about that
 /// guest's stand-in, whomever the guest named. Its own game has no such stand-in.
-fn guests_throw(peer: u8, velocity: [f32; 3]) -> Option<([f32; 3], SeatWireMsg)> {
+pub(crate) fn guests_throw(peer: u8, velocity: [f32; 3]) -> Option<([f32; 3], SeatWireMsg)> {
     use fnv_phys::movement_mod::{clamp_vec3_length, MAX_CHAR_SPEED};
     let velocity = clamp_vec3_length(velocity, MAX_CHAR_SPEED)?;
     Some((velocity, SeatWireMsg::Shove { actor: nvf_play::coop_downed::PUPPET_BASE + u32::from(peer), velocity }))

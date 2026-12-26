@@ -1079,7 +1079,7 @@ fn only_code_mods_offer_what_they_need() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret())).with_game_mods(Some(true));
     let mut plain = guest(&hub, 2).with_game_mods(None);
-    let of_mods = [features::PEER_CHARACTER, features::SHOVE, features::RIDER_POSE];
+    let of_mods = [features::PEER_CHARACTER, features::RIDER_POSE];
     assert!(of_mods.iter().all(|&f| host.offer.has(f) && !plain.offer.has(f)));
     assert!(!guest(&hub, 3).with_game_mods(Some(false)).offer.has(features::RIDER_POSE), "no mod with poses");
     let now = Instant::now();
@@ -1088,4 +1088,9 @@ fn only_code_mods_offer_what_they_need() {
     plain.tick(now);
     assert_eq!(plain.id(), Some(1), "it joins");
     assert!(of_mods.iter().all(|&f| !host.supports(addr(2), f) && !plain.supports(addr(1), f)));
+    assert!(host.supports(addr(2), features::SHOVE));
+    assert!(plain.supports(addr(1), features::SHOVE));
+    let old = features::Offer::default();
+    assert!(!plain.offer.select(&old).unwrap().has(features::SHOVE));
+    assert!(!old.select(&plain.offer).unwrap().has(features::SHOVE));
 }

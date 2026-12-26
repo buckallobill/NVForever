@@ -599,11 +599,38 @@ fn send_crossings(
     });
 }
 
+/// How a body is thrown (`Msg::Shove`), heard in a game without code mods, where nothing else of the vehicles' messages
+/// is taken: the host's word of anybody's, or on the host a guest's of its own, passed on to all. It waits for its body
+/// as with code mods ([`crate::vehicle_passengers::deliver_throws`]).
+fn on_foot(tables: &mut Tables, from: u8, blob: &[u8]) {
+    use nvf_play::coop_downed::PUPPET_BASE;
+    let Some(nvf_play::coop_vehicle_seats::Msg::Shove { actor, velocity }) =
+        nvf_play::coop_vehicle_seats::Msg::decode(blob) else { return };
+    let (target, velocity) = if tables.host {
+        if from == 0 || actor != fnv_sim::FormId::PLAYER_REF.0 {
+            return;
+        }
+        let Some((v, msg)) = crate::vehicle_passengers::guests_throw(from, velocity) else { return };
+        tables.send(game::EVERYONE, game::VEHICLE_SEATS, msg.encode());
+        (tables.actors.get(&from).copied().unwrap_or(PUPPET_BASE + u32::from(from)), v)
+    } else {
+        if from != 0 {
+            return;
+        }
+        (if actor == fnv_sim::FormId::PLAYER_REF.0 { PUPPET_BASE } else { actor }, velocity)
+    };
+    tables.replica_shoves.insert(target, (velocity, 2.0));
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pump(
     mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>,
     arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
     bridge: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+    time: Option<Res<Time>>,
+    mut script: Option<ResMut<nvf_play::script::ScriptState>>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
 ) {
     let coop = &mut *coop;
     coop.social_open.set_extra(coop.extra_games);
@@ -710,7 +737,16 @@ pub(super) fn pump(
         });
     }
     for (id, item) in inbox {
-        let Some(a) = Action::decode(&item).filter(|a| takes(a.game)) else { continue };
+        let Some(a) = Action::decode(&item) else { continue };
+        if !takes(a.game) {
+            if a.game == game::VEHICLE_SEATS
+                && link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
+                && phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some())
+            {
+                on_foot(&mut tables, if host { id } else { 0 }, &a.blob);
+            }
+            continue;
+        }
         if a.game == game::VEHICLE_SEATS && !link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
             && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&a.blob), Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. })) {
             continue;
@@ -754,11 +790,39 @@ pub(super) fn pump(
         }
         tables.actions_in.push((a.from, a.table, a.game, a.blob));
     }
+    if bridge.is_none() && !tables.replica_shoves.is_empty() {
+        if phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some()) {
+            let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
+            crate::vehicle_passengers::deliver_throws(&mut tables, time.as_deref().map_or(0.0, |t| t.delta_secs().min(0.1)), on, game, phys.as_deref_mut());
+        } else {
+            tables.replica_shoves.clear();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_throw_without_a_vehicle_bridge_names_the_right_body() {
+        use nvf_play::coop_vehicle_seats::Msg as Seat;
+        let mut t = Tables::default();
+        (t.on, t.host) = (true, false);
+        let v = [100.0, 0.0, 150.0];
+        let own = Seat::Shove { actor: 0x14, velocity: v }.encode();
+        on_foot(&mut t, 0, &own);
+        assert_eq!(t.replica_shoves[&nvf_play::coop_downed::PUPPET_BASE].0, v);
+        on_foot(&mut t, 0, &Seat::Shove { actor: 42, velocity: v }.encode());
+        assert_eq!(t.replica_shoves[&42], (v, 2.0));
+        t.host = true;
+        t.actors.insert(2, 70);
+        on_foot(&mut t, 2, &own);
+        assert_eq!(t.replica_shoves[&70].0, v);
+        assert_eq!(t.actions_out.len(), 1);
+        crate::vehicle_passengers::deliver_throws(&mut t, 2.1, true, None, None);
+        assert!(t.replica_shoves.is_empty());
+    }
 
     /// Plain units: no condition, no mods.
     const P: Units = Units { at: None, mods: 0 };

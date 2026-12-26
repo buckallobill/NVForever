@@ -1126,7 +1126,8 @@ pub(crate) fn watch(
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
         let crash = ride.as_deref_mut().and_then(RideToggle::take_crash);
         let shove = rt.game.take_shove(me);
-        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && mods.is_some()) {
+        let experimental = phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some());
+        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && (mods.is_some() || experimental)) {
             tell_throw(t, shove);
         }
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
