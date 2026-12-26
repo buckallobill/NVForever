@@ -660,14 +660,20 @@ impl PlayerKnockdown {
         self.leaving = None;
     }
 
-    /// A new knockdown: a get-up under way ends, and the fall starts afresh. One that still lies goes on.
-    fn fall_again(&mut self) {
-        if self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. })) {
+    /// A new knockdown: a get-up under way ends (whether one did), and the fall starts afresh. One
+    /// that still lies goes on. Without careful falls the get-up plays on, as in the plain game.
+    fn fall_again(&mut self, careful: bool) -> bool {
+        if !careful {
+            return false;
+        }
+        let rising = self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. }));
+        if rising {
             self.down = None;
         }
         if self.down.is_none() {
             self.cancel_rise();
         }
+        rising
     }
 
     /// Whether a hand-over is moving the player under a foot that stays where it is.
@@ -1074,10 +1080,9 @@ pub(crate) fn watch(
     if rt.game.is_dead(me) || death.down() {
         kd.cancel_rise();
     } else if knocked.is_some_and(|k| k.lying()) {
-        if kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. })) {
+        if kd.fall_again(phys.as_deref().is_some_and(|p| p.world.careful_falls())) {
             rt.game.stop_idle(me);
         }
-        kd.fall_again();
     }
     // Killed while down, or the knockdown gone (a load, ResurrectActor): let go.
     if kd.down.is_some() && (rt.game.is_dead(me) || death.down() || knocked.is_none()) {
@@ -1127,7 +1132,8 @@ pub(crate) fn watch(
         let crash = ride.as_deref_mut().and_then(RideToggle::take_crash);
         let shove = rt.game.take_shove(me);
         let experimental = phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some());
-        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && (mods.is_some() || experimental)) {
+        let sharing = phys.as_deref().map_or(mods.is_some(), |p| p.world.careful_falls());
+        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && sharing) {
             tell_throw(t, shove);
         }
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
@@ -1163,7 +1169,6 @@ pub(crate) fn watch(
             let (c, p) = (space::to_game(held?.translation), space::to_game(pelvis));
             Some(Vec2::new(c[0] - p[0], c[1] - p[1]))
         };
-        let experimental = phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some());
         let follow = follow_body(reviving, experimental, crash.is_some());
         let chase = follow.then(from_camera).flatten().or(follow.then_some(Vec2::NEG_Y))
             .filter(|_| body.is_some()).map(|back| (back.try_normalize().unwrap_or(Vec2::NEG_Y), None));
@@ -2029,10 +2034,12 @@ mod tests {
         kd.clip = Some(FormId(123));
         kd.hold = Some(PoseHold::new(std::iter::empty(), None));
         kd.relaid = true;
-        kd.fall_again();
+        assert!(!kd.fall_again(false));
+        assert!(kd.active() && kd.clip.is_some() && kd.hold.is_some() && kd.relaid);
+        assert!(kd.fall_again(true));
         assert!(!kd.active() && kd.clip.is_none() && kd.hold.is_none() && !kd.relaid);
         let mut lying = down(None, true, Phase::Lying);
-        lying.fall_again();
+        assert!(!lying.fall_again(true));
         assert!(lying.active());
     }
 

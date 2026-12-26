@@ -214,7 +214,8 @@ fn show_knockouts(
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
         // A new fall while rising starts in the pose on screen, without waiting
         // for the old clip to expire. The normal fall path replaces both components.
-        let again = down && !rt.game.is_dead(id) && ko.as_deref().is_some_and(|k| !matches!(k.phase, Phase::Down));
+        let again = down && !rt.game.is_dead(id) && phys.as_deref().is_some_and(|p| p.world.careful_falls())
+            && ko.as_deref().is_some_and(|k| !matches!(k.phase, Phase::Down));
         let ko = ko.filter(|_| !again);
         let Some(mut ko) = ko else {
             // Knocked out now (a corpse already shown is not).
