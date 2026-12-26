@@ -666,15 +666,23 @@ fn player_dead(world: &World) -> bool {
 /// menu, a conversation or a script that turned saving off, so what it earned beside the host
 /// (XP, level, perks) reaches its own save [design]. Still refused: a loading screen, a
 /// dead player. Present only while that autosave is asked for.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 pub struct LeaveSave {
-    snapshot: Option<std::time::Instant>,
+    asked: std::time::Instant,
+    /// The autosave taken since, once it is on disk.
     pub written: Option<PathBuf>,
 }
 
 impl LeaveSave {
+    /// The leave autosave is asked for now.
+    pub fn now() -> LeaveSave {
+        LeaveSave { asked: std::time::Instant::now(), written: None }
+    }
+
+    /// Any autosave taken since then has all the player did here. An earlier one lacks some
+    /// of it, and a manual save is another file.
     fn complete(&mut self, kind: SaveKind, start: std::time::Instant, path: &std::path::Path) {
-        if kind == SaveKind::Auto && self.snapshot == Some(start) {
+        if kind == SaveKind::Auto && start >= self.asked {
             self.written = Some(path.to_owned());
         }
     }
@@ -1004,11 +1012,6 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
                 .and_then(|sim| b.build_save_section(sim))
         });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
-    if r.kind == SaveKind::Auto {
-        if let Some(mut leave) = world.get_resource_mut::<LeaveSave>() {
-            leave.snapshot.get_or_insert(t0);
-        }
-    }
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
         header,
@@ -2042,15 +2045,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_requested_exit_snapshot_completes_a_leave() {
+    fn only_an_autosave_taken_since_the_request_completes_a_leave() {
         let old = std::time::Instant::now();
         let new = old + std::time::Duration::from_secs(1);
-        let mut leave = LeaveSave { snapshot: Some(new), written: None };
+        let mut leave = LeaveSave { asked: new, written: None };
         let slot = std::path::Path::new("auto");
         leave.complete(SaveKind::Auto, old, slot);
         leave.complete(SaveKind::Manual, new, slot);
         assert!(leave.written.is_none());
-        leave.complete(SaveKind::Auto, new, slot);
+        // A travel autosave taken after the request, then the leave's own: either will do.
+        leave.complete(SaveKind::Auto, new + std::time::Duration::from_millis(5), slot);
         assert_eq!(leave.written.as_deref(), Some(slot));
     }
 
