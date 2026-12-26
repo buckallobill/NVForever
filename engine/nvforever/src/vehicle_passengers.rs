@@ -1272,6 +1272,7 @@ pub struct PassengerWorldParams<'w, 's> {
     pub tables: Option<ResMut<'w, Tables>>,
     pub custom: Option<Res<'w, nvf_play::vehicle_custom::VehicleCustomState>>,
     pub handle_tokens: Query<'w, 's, &'static nvf_play::vehicle_custom::VehicleHandleToken>,
+    vats: Option<Res<'w, nvf_play::vats_mode::VatsMode>>,
 }
 
 #[derive(SystemParam)]
@@ -3476,7 +3477,10 @@ fn apply_seated_actor_poses(
                     }
                     if let Some(p) = world_p.player.as_deref_mut() {
                         p.feet = pos;
-                        p.heading = heading;
+                        // The classic VATS turns the look onto its target, as on the host.
+                        if !world_p.vats.as_deref().is_some_and(|v| v.holds_view()) {
+                            p.heading = heading;
+                        }
                     }
                 }
                 continue;
