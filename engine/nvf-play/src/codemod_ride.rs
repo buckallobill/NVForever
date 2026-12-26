@@ -3529,10 +3529,12 @@ fn step_parked(
                 .unwrap_or_default();
             suspension.handling = *handling;
             let rising = r.stand.as_ref().is_some_and(Settle::lying);
-            let mut c = if rising { RideControls::HELD } else { r.controls.limited(r.speed, limit) };
-            c.weight_shift = if rising || r.age > 0.4 { 0.0 } else { r.weight };
+            // Nothing heard from its driver for a while: it brakes, and no longer steers as last told.
+            let mut c = if rising || r.age > 0.4 { RideControls::HELD } else {
+                RideControls { weight_shift: r.weight, ..r.controls.limited(r.speed, limit) }
+            };
             let clutch_pop = r.assist.step(r.speed, c, dt).1;
-            let stop = c.handbrake || r.age > 0.4;
+            let stop = c.handbrake;
             let before = r.speed;
             let flying = suspension.airborne();
             let grounded = !flying && !stop;
