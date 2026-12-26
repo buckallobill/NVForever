@@ -1170,27 +1170,24 @@ fn check_riders(
     Ok(())
 }
 
-fn placement(
-    phys: &mut PhysState,
-    trip: &Trip,
-    project: Option<&Projection>,
-) -> Option<([f32; 3], [f32; 4])> {
-    let m = &trip.mount;
-    let marker = Vec3::from_array(trip.travel.feet);
-    let heading = -trip.travel.heading_deg.to_radians();
-    let q = Quat::from_rotation_z(if m.mesh.is_some() {
-        heading + std::f32::consts::FRAC_PI_2
-    } else {
-        heading
-    });
+/// Searching can lift a mount onto the ground. A correction (`fixed`) keeps the height the
+/// callback gave it: on a slope that is below the highest ground under the footprint, so
+/// only the body box is lifted over it, as the search does.
+fn landing_check<'a>(
+    phys: &'a mut PhysState, m: &'a Mount, marker: Vec3, q: Quat, fixed: bool,
+) -> impl FnMut(Vec3) -> Result<Vec3, Miss> + 'a {
     let f = m.filter(phys);
     let half = m.half;
     let shape = fnv_collide::Shape::Box {
         half_extents: half.to_array(),
     };
-    let bounds_rotation = q;
+    let bounds_rotation = if fixed {
+        Quat::from_rotation_z(super::rig_box::yaw(q.to_array()))
+    } else {
+        q
+    };
     let rotation = Mat3::from_quat(bounds_rotation).transpose().to_cols_array();
-    let mut check = |p: Vec3| -> Result<Vec3, Miss> {
+    move |p: Vec3| -> Result<Vec3, Miss> {
         if !phys.ready_at(p.to_array()) {
             return Err(Miss::Unloaded);
         }
@@ -1211,7 +1208,14 @@ fn placement(
         if floor - low > 0.65 * M {
             return Err(Miss::Uneven);
         }
-        let center = Vec3::new(p.x, p.y, floor + m.clearance.max(half.z) + 2.);
+        let center = if fixed {
+            if (p.z - floor).abs() > 0.65 * M {
+                return Err(Miss::Uneven);
+            }
+            Vec3::new(p.x, p.y, floor.max(p.z) + m.clearance.max(half.z) + 2.)
+        } else {
+            Vec3::new(p.x, p.y, floor + m.clearance.max(half.z) + 2.)
+        };
         let at = fnv_collide::Iso {
             translation: center.to_array(),
             rotation,
@@ -1230,14 +1234,33 @@ fn placement(
                 }
             }
         }
-        let root = if m.phys.is_some() {
+        let root = if fixed {
+            p
+        } else if m.phys.is_some() {
             center
         } else {
             center - Vec3::Z * half.z
         };
         check_riders(&queries, &f, m, root.to_array(), q.to_array())?;
         Ok(root)
-    };
+    }
+}
+
+fn placement(
+    phys: &mut PhysState,
+    trip: &Trip,
+    project: Option<&Projection>,
+) -> Option<([f32; 3], [f32; 4])> {
+    let m = &trip.mount;
+    let marker = Vec3::from_array(trip.travel.feet);
+    let heading = -trip.travel.heading_deg.to_radians();
+    let q = Quat::from_rotation_z(if m.mesh.is_some() {
+        heading + std::f32::consts::FRAC_PI_2
+    } else {
+        heading
+    });
+    let half = m.half;
+    let mut check = landing_check(phys, m, marker, q, false);
     let mut misses = Misses::default();
     let root = search(
         marker,
@@ -1273,11 +1296,20 @@ impl Phase2dState {
         if !self.doors.adopt_pose(m, &mut candidate, rider) {
             return false;
         }
-        let filter = m.filter(destination);
-        if check_riders(&destination.world.queries_no_hitvol(), &filter, m, candidate.pos, candidate.rot).is_err() {
+        let q = Quat::from_array(candidate.rot);
+        let root = Vec3::from_array(candidate.pos);
+        let marker = self.doors.pending.as_ref().map_or(event.pos, |t| t.travel.feet);
+        let mut corrected = m.clone();
+        if let Some(&bounds) = self.doors.bounds.get(&m.token) {
+            let body = super::rig_box::rig_box(candidate.rot, m.scale, Some(bounds));
+            corrected.half = corrected.half.max(body.footing());
+        }
+        if !q.is_normalized() || !root.is_finite()
+            || landing_check(destination, &corrected, Vec3::from_array(marker), q, true)(root).is_err()
+        {
             // The callback already wrote the rig. Restore the checked landing too.
             if !self.relocate(destination, m, event.to_worldspace, event.pos, event.rot) {
-                warn!("door: could not restore the rig after a blocked seat correction");
+                warn!("door: could not restore the rig after a blocked correction");
             }
             return false;
         }
@@ -1328,6 +1360,7 @@ impl Phase2dState {
                 if let ObjectSpec::Rig(r) = &mut b.spec {
                     r.pos = pos;
                     r.rot = rot;
+                    r.scale = m.scale;
                 }
                 move_record(Some(&mut b.object), world);
             }
@@ -2139,6 +2172,81 @@ pub(crate) mod tests {
         state.replicate(&trip.mount, e.door, 2, e.pos, e.rot);
         let crate::coop_vehicles::Msg::RiderArrival { feet, rot: sent, .. } = &state.arrivals[0].1 else { panic!() };
         assert_eq!((*feet, *sent), ([10., 60., 70.], rot));
+    }
+
+    #[test]
+    fn a_placed_turn_needs_room_for_the_rig_and_ground_under_its_corners() {
+        use fnv_codemod::phase3e::SkinnedRigSpec;
+        struct Backend;
+        impl ObjectBackend for Backend {
+            fn stream(&self, _: &OwnerScope, t: HandleToken, _: &ObjectSpec, _: StreamAction) -> Option<HandleToken> {
+                Some(t)
+            }
+            fn move_rig(&self, _: &OwnerScope, _: HandleToken, _: [f32; 3], _: [f32; 4], _: f32) -> bool {
+                true
+            }
+        }
+        // The callback stands the rig on its own idea of the ground, a little under ours.
+        for (wall, cliff, sink, accepted) in [
+            (true, false, 0., false),
+            (false, true, 0., false),
+            (false, false, 0., true),
+            (false, false, 12., true),
+            (false, false, 80., false),
+        ] {
+            let mut phys = PhysState::default();
+            let marker = [500., 500., 0.];
+            let cell = phys.cell_at(marker);
+            phys.cells.insert(cell, default());
+            let width = if cliff { 50. } else { 200. };
+            assert!(phys.world.add_static_box(500, [500., 500., -10.], [width, 200., 10.]));
+            if wall {
+                assert!(phys.world.add_static_box(501, [565., 500., 20.], [6., 6., 12.]));
+            }
+            let bridge = Phase2dBridge::new();
+            bridge.set_object_backend(Arc::new(Backend));
+            let token = HandleToken::new(7).unwrap();
+            let mut st = bridge.lock();
+            st.doors.depart_for_test(token, Travel {
+                world: Some(2), interior: None, feet: marker, heading_deg: 0., pitch_deg: None,
+            });
+            let mut trip = st.doors.pending.take().unwrap();
+            trip.mount.half = Vec3::new(20., 90., 40.);
+            trip.mount.riders = BTreeMap::from([
+                (PLAYER_REF, Attachment::Declared([0., 0., 60.])),
+                (99, Attachment::Declared([0., -20., 60.])),
+            ]);
+            let (pos, rot) = placement(&mut phys, &trip, None).unwrap();
+            let m = &trip.mount;
+            st.bind(m.owner.clone(), token, "one".into(), None, ObjectSpec::Rig(SkinnedRigSpec {
+                asset_path: "assets/rig.glb".into(), pos, rot, scale: 1.,
+                initial_clip: None, looping: true, speed: 1.,
+            }));
+            assert!(st.relocate(&mut phys, m, 2, pos, rot));
+            trip.event.pos = pos;
+            trip.event.rot = rot;
+            trip.event.to_worldspace = 2;
+            trip.event.phase = "placed";
+            st.doors.pending = Some(trip.clone());
+            st.doors.begin_placement(m, false);
+            drop(st);
+            let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2).to_array();
+            let put = [pos[0], pos[1], pos[2] - sink];
+            bridge.capture_rig(token, put, turn, 1.);
+            let mut st = bridge.lock();
+            st.doors.landing = false;
+            let filter = m.filter(&phys);
+            assert!(sink > 40. || check_riders(&phys.world.queries_no_hitvol(), &filter, m, put, turn).is_ok());
+            assert_eq!(st.adopt_clear_pose(&mut phys, m, &mut trip.event, PLAYER_REF), accepted);
+            let expected = if accepted { (put, turn) } else { (pos, rot) };
+            assert_eq!((st.doors.rigs[&token].0, st.doors.rigs[&token].1), expected);
+            let ObjectSpec::Rig(rig) = &st.bindings[&token].spec else { panic!() };
+            assert_eq!((rig.pos, rig.rot), expected);
+            let e = &trip.event;
+            st.doors.replicate(m, e.door, 2, e.pos, e.rot);
+            let crate::coop_vehicles::Msg::RiderArrival { rot, feet, .. } = &st.doors.arrivals[0].1 else { panic!() };
+            assert_eq!((*rot, *feet), (expected.1, m.riders[&99].world(expected.0, expected.1)));
+        }
     }
 
     #[test]
