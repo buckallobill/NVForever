@@ -15,8 +15,8 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3e::{
-    ActiveRagdollSpec, IkTargetSpec, JointTie, Phase3eAction, Phase3eCommand, Phase3eHost,
-    RagdollBoneGroup, RigDrawing, SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
+    ActiveRagdollSpec, ChainChange, ChainRegistry, IkTargetSpec, JointTie, Phase3eAction, Phase3eCommand,
+    Phase3eHost, RagdollBoneGroup, RigDrawing, SkinnedRigSpec, IK_LAYER_TARGET_PREFIX, RAGDOLL_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
 use std::collections::BTreeMap;
@@ -65,6 +65,7 @@ pub enum Phase3eEngineOp {
         token: HandleToken,
         joint_name: String,
     },
+    RigChain { owner: OwnerScope, token: HandleToken, id: String, change: ChainChange },
     SetRigDrawing { owner: OwnerScope, token: HandleToken, drawing: RigDrawing },
     SetRigHitMaterial { owner: OwnerScope, token: HandleToken, material: Option<&'static str> },
     TieRigJoint { owner: OwnerScope, token: HandleToken, joint: String, tie: Option<JointTie> },
@@ -114,11 +115,15 @@ pub struct ActiveRagdollLayer {
 type BoneKey = (OwnerScope, u32, String);
 type BonePose = fnv_codemod::phase3e::BonePose;
 
+type ChainValidator = dyn Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync;
+
 #[derive(Default)]
 struct Inner {
     bone_requests: std::collections::BTreeSet<BoneKey>,
     bone_samples: BTreeMap<BoneKey, BonePose>,
     rigs: BTreeMap<(OwnerScope, HandleToken), String>,
+    chain_registries: BTreeMap<(OwnerScope, HandleToken), ChainRegistry>,
+    validator: Option<Arc<ChainValidator>>,
     ik_layers: BTreeMap<(OwnerScope, LayerName), IkTargetSpec>,
     ragdoll_layers: BTreeMap<(OwnerScope, LayerName), ActiveRagdollSpec>,
     engine_ops: Vec<Phase3eEngineOp>,
@@ -128,6 +133,7 @@ struct Inner {
 impl Inner {
     fn remove_rig(&mut self, owner: &OwnerScope, token: HandleToken) -> bool {
         let key = (owner.clone(), token);
+        self.chain_registries.remove(&key);
         self.rigs.remove(&key).is_some()
     }
 }
@@ -139,6 +145,11 @@ pub struct Phase3eBridge {
 }
 
 impl Phase3eBridge {
+    /// Looks a chain's bones up in the rig's model when a mod declares it.
+    pub fn set_chain_validator(&self, f: impl Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync + 'static) {
+        self.lock().validator = Some(Arc::new(f));
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -255,6 +266,19 @@ impl Phase3eHost for Phase3eBridge {
         inner.bone_samples.get(&key).copied()
     }
 
+    fn chains(&self, owner: &OwnerScope, token: HandleToken) -> Option<ChainRegistry> {
+        let inner = self.lock();
+        let key = (owner.clone(), token);
+        let path = inner.rigs.get(&key)?.clone();
+        let ids = inner.chain_registries.get(&key).map(|r| r.ids.clone()).unwrap_or_default();
+        Some(ChainRegistry { path, ids })
+    }
+
+    fn validate_chain_path(&self, owner: &OwnerScope, path: &str, bones: &[String]) -> Result<(), String> {
+        let validate = self.lock().validator.clone();
+        validate.map_or(Ok(()), |validate| validate(&owner.mod_id, path, bones))
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         let mut inner = self.lock();
         for action in actions {
@@ -338,6 +362,26 @@ impl Phase3eHost for Phase3eBridge {
                                 token: *token,
                                 joint_name: joint_name.clone(),
                             });
+                    }
+                    Phase3eCommand::RigChain { token, id, change } => {
+                        let key = (owner.clone(), *token);
+                        if inner.rigs.contains_key(&key) {
+                            match change {
+                                ChainChange::Set(_) => inner.chain_registries.entry(key).or_default().apply(id, change),
+                                ChainChange::Clear => {
+                                    if let Some(registry) = inner.chain_registries.get_mut(&key) {
+                                        registry.apply(id, change);
+                                        if registry.ids.is_empty() {
+                                            inner.chain_registries.remove(&key);
+                                        }
+                                    }
+                                }
+                                ChainChange::Drive(_) => {}
+                            }
+                            inner.engine_ops.push(Phase3eEngineOp::RigChain {
+                                owner: owner.clone(), token: *token, id: id.clone(), change: change.clone(),
+                            });
+                        }
                     }
                     Phase3eCommand::SetRigDrawing { token, drawing } => {
                         inner.engine_ops.push(Phase3eEngineOp::SetRigDrawing {

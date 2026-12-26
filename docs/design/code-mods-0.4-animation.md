@@ -1277,6 +1277,18 @@ overhaul; kept here as the design for the native or generic replacement.
   `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; the mod's smoke
   `codemod-motion-overhaul-slide-first-person` [observed 2026-12-12, on the fork].
 
+## Secondary chains
+
+[design] `rig-chains@0.4.0` has `set-rig-chain`, `drive-rig-chain` and `clear-rig-chain`
+([use and bounds](../codemods/api-0.4.md#secondary-chains)). `anim-ik@0.3.0` is frozen, so they
+have their own interface. `codemod_anim_ik/chains.rs` swings each chain in `PostUpdate` after the
+bone overrides and before the transforms are propagated, on top of the pose the rig was given that
+frame. Position-based dynamics in a frame that moves with the first joint: up to 6 steps of
+1/120 s, 5 passes, a cone of 0.30 rad per joint, 16 rigs at most. The menu, a loading screen, the
+pause and photo mode hold it still, and a first joint faster than 40 m/s starts it over. A
+declaration is checked against the names in the model file, which is read once for all chains of a
+model.
+
 ## Rigs drawn between writes, and joints held at a bone
 
 [design] `rig-joints@0.4.0` also has `set-rig-drawing`, `tie-rig-joint` and

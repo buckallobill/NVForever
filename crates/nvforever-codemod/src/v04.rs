@@ -97,13 +97,14 @@ pub mod bindings {
 
 
 pub use anim_events::AnimKey;
+pub use rig_chains::{RigChainDrive, RigChainSpec};
 pub use rig_joints::{JointTie, RigDrawing};
 pub use bindings::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
-    dust, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, crosshair,
+    dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, crosshair,
     item_looks, limp_bodies, surface, water, container_rules,
 };
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};

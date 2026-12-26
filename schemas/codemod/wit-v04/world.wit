@@ -1511,6 +1511,30 @@ interface surface {
     mirror: func(handle: object-handle, persist-id: option<string>) -> result<_, error>;
 }
 
+// Gameplay only, under anim.rig. Hair, tails and straps of a rig that swing after its own motion.
+interface rig-chains {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/anim-ik@0.3.0.{owned-handle};
+
+    record rig-chain-spec {
+        id: string,
+        bones: list<string>,
+        stiffness: f32,
+        damping: f32,
+        drag: f32,
+        gravity: f32,
+        wind-scale: f32,
+    }
+    record rig-chain-drive {
+        accel: option<vec3>,
+        wind-scale: option<f32>,
+        agitation: option<f32>,
+    }
+    set-rig-chain: func(handle: owned-handle, spec: rig-chain-spec) -> result<_, error>;
+    drive-rig-chain: func(handle: owned-handle, id: string, drive: rig-chain-drive) -> result<_, error>;
+    clear-rig-chain: func(handle: owned-handle, id: string) -> result<_, error>;
+}
+
 // Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
 interface rig-joints {
     use nvforever:api/types@0.1.0.{vec3, quat, error};
@@ -1721,6 +1745,7 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import rig-joints;
+    import rig-chains;
     import surface;
     import motion-debug;
     import radio-audio;
@@ -1756,6 +1781,7 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import rig-joints;
+    import rig-chains;
     import surface;
     import motion-debug;
     import radio-audio;

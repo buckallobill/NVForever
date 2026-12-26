@@ -101,7 +101,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
-    dust, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
+    dust, rig_chains, rig_joints, ride_crash, vehicle_motion, balance_game, coop_players, item_looks, surface,
     crosshair, water, container_rules, limp_bodies,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -3378,6 +3378,24 @@ impl dialogue_v04::Host for Data {
 }
 
 impl Data {
+    fn rig_chain_change(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        change: phase3e::ChainChange,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("rig-chains", "anim.rig")?;
+        let token = super::v03::parse_rig_handle(handle)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::SkinnedRig)
+            .map_err(handle_error)?;
+        state.validate_rig_chain(&owner, token, &id, &change).map_err(invalid_arg)?;
+        state.record_phase3e_command(&owner, phase3e::Phase3eCommand::RigChain { token, id, change });
+        Ok(())
+    }
+
     fn rig_drawing_change(
         &mut self,
         handle: super::v03::anim_ik::OwnedHandle,
@@ -3393,6 +3411,46 @@ impl Data {
             .map_err(handle_error)?;
         state.record_phase3e_command(&owner, command);
         Ok(())
+    }
+}
+
+impl rig_chains::Host for Data {
+    fn set_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        spec: rig_chains::RigChainSpec,
+    ) -> Result<(), types::Error> {
+        let chain = phase3e::ChainSpec {
+            bones: spec.bones,
+            stiffness: spec.stiffness,
+            damping: spec.damping,
+            drag: spec.drag,
+            gravity: spec.gravity,
+            wind_scale: spec.wind_scale,
+        };
+        self.rig_chain_change(handle, spec.id, phase3e::ChainChange::Set(chain))
+    }
+
+    fn drive_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        drive: rig_chains::RigChainDrive,
+    ) -> Result<(), types::Error> {
+        let drive = phase3e::ChainDrive {
+            accel: drive.accel.map(from_vec3).unwrap_or_default(),
+            wind_scale: drive.wind_scale,
+            agitation: drive.agitation.unwrap_or_default(),
+        };
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Drive(drive))
+    }
+
+    fn clear_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+    ) -> Result<(), types::Error> {
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Clear)
     }
 }
 
@@ -3521,25 +3579,29 @@ mod tests {
     }
 
     #[test]
-    fn rig_joints_claim_is_denied_below_api_04() {
-        for api in [crate::ApiVersion::V03, crate::ApiVersion::V031] {
+    fn rig_interfaces_are_denied_below_api_04() {
+        for (api, interface) in [crate::ApiVersion::V03, crate::ApiVersion::V031]
+            .into_iter()
+            .flat_map(|api| [(api, "rig-joints"), (api, "rig-chains")])
+        {
             let data = rig_data(api);
             // The permission is held (inherited anim.rig), so only the api gate can refuse.
             assert!(data.permissions.contains("anim.rig"));
             let err = data
-                .v04_claim_stage("rig-joints", "anim.rig")
+                .v04_claim_stage(interface, "anim.rig")
                 .expect_err("a pre-0.4 api must be refused");
             assert!(matches!(err.code, ErrorCode::Denied), "wrong code for {}", api.as_str());
             assert_eq!(
                 err.message,
                 format!(
-                    "rig-joints requires api = \"0.4\" (manifest declares api = \"{}\")",
+                    "{interface} requires api = \"0.4\" (manifest declares api = \"{}\")",
                     api.as_str()
                 )
             );
         }
         let data = rig_data(crate::ApiVersion::V04);
         assert!(data.v04_claim_stage("rig-joints", "anim.rig").is_ok());
+        assert!(data.v04_claim_stage("rig-chains", "anim.rig").is_ok());
     }
 
     #[test]

@@ -38,6 +38,7 @@ use fnv_codemod::phase3e::{
     IkLimb, IkSolver, IkSubject, RagdollBoneGroup, RigDrawing, MAX_ACTIVE_CLIPS_PER_RIG,
 };
 
+mod chains;
 mod ties;
 
 const PLAYER_REF: u32 = FormId::PLAYER_REF.0;
@@ -88,7 +89,15 @@ impl Plugin for CodemodAnimIkPlugin {
                     .after(bevy::transform::TransformSystems::Propagate)
                     .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
                     .run_if(|runtime: Res<AnimIkRuntime>| !runtime.ties.is_empty()),
+            )
+            .add_systems(
+                PostUpdate,
+                chains::simulate
+                    .after(BoneOverrideSystems::Apply)
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .run_if(|runtime: Res<AnimIkRuntime>| !runtime.chains.is_empty()),
             );
+        chains::check_new_chains(app.world());
     }
 }
 
@@ -541,6 +550,8 @@ const RIG_VATS_REF_BASE: u32 = 0x7EA0_0000;
 #[derive(Resource, Default)]
 pub struct AnimIkRuntime {
     pub rigs: BTreeMap<(OwnerScope, HandleToken), LiveSkinnedRig>,
+    /// The chains that swing on each rig, by the mod's name for them.
+    chains: BTreeMap<(OwnerScope, HandleToken), BTreeMap<String, chains::Chain>>,
     /// The joints each rig has at actors' bones, by the joint's node.
     ties: BTreeMap<(OwnerScope, HandleToken), BTreeMap<usize, ties::Tie>>,
     pub springs: HashMap<(u32, RagdollBoneGroup), ActiveRagdollSpring>,
@@ -1134,6 +1145,7 @@ fn drain_anim_ik_ops(
                         runtime.next_rig_ref_seq = runtime.next_rig_ref_seq.wrapping_add(1);
                         live.vats_ref_id = Some(ref_id);
                         let key = (owner, token);
+                        runtime.chains.remove(&key);
                         runtime.ties.remove(&key);
                         let bounds = live.bounds;
                         if let Some(m)=mounts.as_deref() { m.bind_mount_collider(token,ref_id); m.set_rig_bounds(token,bounds); }
@@ -1211,6 +1223,12 @@ fn drain_anim_ik_ops(
                     rig.stop_clip(&clip_name, blend_out_secs);
                 }
             }
+            Phase3eEngineOp::RigChain { owner, token, id, change } => {
+                let key = (owner, token);
+                if runtime.rigs.contains_key(&key) {
+                    chains::change(&mut runtime, key, id, change);
+                }
+            }
             Phase3eEngineOp::SetRigDrawing { owner, token, drawing } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     rig.tracks.drawing = drawing;
@@ -1255,6 +1273,7 @@ fn drain_anim_ik_ops(
             }
             Phase3eEngineOp::DestroySkinnedRig { owner, token } => {
                 let key = (owner, token);
+                runtime.chains.remove(&key);
                 runtime.ties.remove(&key);
                 if let Some(rig) = runtime.rigs.remove(&key) {
                     commands.entity(rig.root).try_despawn();
@@ -1302,6 +1321,7 @@ fn drain_anim_ik_ops(
                     .cloned()
                     .collect();
                 for key in to_remove {
+                    runtime.chains.remove(&key);
                     runtime.ties.remove(&key);
                     if let Some(rig) = runtime.rigs.remove(&key) {
                         commands.entity(rig.root).try_despawn();

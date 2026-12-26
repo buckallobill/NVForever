@@ -206,7 +206,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "anim.rig",
         "Load skinned glTF rigs, declare riders for exterior door travel, set IK targets and blend ragdolls",
-        &["anim-ik", "anim-ik-ext", "anim-ik-v04", "rig-joints"],
+        &["anim-ik", "anim-ik-ext", "anim-ik-v04", "rig-joints", "rig-chains"],
     ),
     v03(
         "ui.menus",
@@ -424,6 +424,7 @@ const V04_UNGATED: &[&str] = &["motion-types"];
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
     "rig-joints",
+    "rig-chains",
     "surface",
     "pose-control",
     "movement-control",
@@ -614,7 +615,7 @@ pub(crate) fn import_any_permissions(
             _ => &["interop.call"],
         },
         "surface" => &["render.material"],
-        "anim-ik" | "anim-ik-ext" | "rig-joints" => &["anim.rig"],
+        "anim-ik" | "anim-ik-ext" | "rig-joints" | "rig-chains" => &["anim.rig"],
         "ui-menus" | "balance-game" => &["ui.menus"],
         "world-sim" => &["world.sim"],
         "events-v03" => &["events"],
@@ -687,10 +688,14 @@ mod tests {
     fn new_rig_interfaces_require_v04_even_with_the_inherited_rig_permission() {
         for api in [ApiVersion::V03, ApiVersion::V031] {
             validate_permission(api, "anim.rig").unwrap();
-            assert!(import_rule(api, (0, 4, 0), "rig-joints").is_err());
+            for interface in ["rig-joints", "rig-chains"] {
+                assert!(import_rule(api, (0, 4, 0), interface).is_err());
+            }
         }
-        assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), "rig-joints").unwrap(), ImportRule::Gated);
-        assert_eq!(import_permission("rig-joints", None), Some("anim.rig"));
+        for interface in ["rig-joints", "rig-chains"] {
+            assert_eq!(import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(), ImportRule::Gated);
+            assert_eq!(import_permission(interface, None), Some("anim.rig"));
+        }
     }
 
     #[test]

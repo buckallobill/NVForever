@@ -106,6 +106,7 @@ mod bindings {
             "nvforever:api/limp-bodies@0.4.0": nvforever_codemod::v04::limp_bodies,
             "nvforever:api/ride-crash@0.4.0": nvforever_codemod::v04::ride_crash,
             "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
+            "nvforever:api/rig-chains@0.4.0": nvforever_codemod::v04::rig_chains,
             "nvforever:api/rig-joints@0.4.0": nvforever_codemod::v04::rig_joints,
             "nvforever:api/surface@0.4.0": nvforever_codemod::v04::surface,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
