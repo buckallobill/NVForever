@@ -66,6 +66,15 @@ fn tell_throws(tables: &mut Tables, blown: &HashMap<u32, [f32; 3]>) {
     }
 }
 
+/// The blast that throws actor `id` as it dies, unless something else has the body (`taken`: a script's push, a code
+/// mod's rig). Then it is dropped from `blown`, so that the others are not told of it either ([`tell_throws`]).
+fn own_blast(blown: &mut HashMap<u32, [f32; 3]>, id: u32, taken: bool) -> Option<[f32; 3]> {
+    if taken {
+        blown.remove(&id);
+    }
+    blown.get(&id).copied()
+}
+
 /// On a guest whose host has Experimental ragdolls on: the throws the host told of
 /// ([`tell_throws`]), waiting for their bodies ([`Tables::replica_shoves`]).
 fn told_throws<'a>(tables: Option<&'a mut ResMut<Tables>>, phys: &PhysState) -> Option<&'a mut HashMap<u32, ([f32; 3], f32)>> {
@@ -198,10 +207,7 @@ fn show_hits_and_deaths(
     (vats, kill_cam, mut dismembered, feedback, mut tables): DeathNews,
 ) {
     // Whom a blast killed this frame, and how it throws them (Experimental ragdolls).
-    let blown = feedback.filter(|f| !f.blown.is_empty()).map(|mut f| std::mem::take(&mut f.blown)).unwrap_or_default();
-    if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host && !blown.is_empty()) {
-        tell_throws(t, &blown);
-    }
+    let mut blown = feedback.filter(|f| !f.blown.is_empty()).map(|mut f| std::mem::take(&mut f.blown)).unwrap_or_default();
     // Actors whose code mod's rig reacts to hits in place of the engine (`codemod_rig.rs`),
     // and those whose mod plays their deaths on it, for how long.
     let own_reactions = motion.as_deref().map(|m| m.own_reactions.clone()).unwrap_or_default();
@@ -253,6 +259,7 @@ fn show_hits_and_deaths(
                 info!("death hold: {:08X}: killed, its code mod's rig plays the death for {secs:.1} s", r.0);
                 commands.entity(e).insert(DeathHeld { until: now + secs });
                 held_now.insert(r.0);
+                own_blast(&mut blown, r.0, true);
                 continue;
             }
             let mut corpse = corpse;
@@ -264,7 +271,7 @@ fn show_hits_and_deaths(
             if let Some((v, _)) = told {
                 info!("co-op: {:08X} thrown at ({:.0}, {:.0}, {:.0}) units/s by the host's blast as it dies", r.0, v[0], v[1], v[2]);
             }
-            let blast = blown.get(&r.0).copied().or(told.map(|(v, _)| v));
+            let blast = own_blast(&mut blown, r.0, released.is_some() || shove.is_some()).or(told.map(|(v, _)| v));
             if let (Some(v), None, None, Some(c)) = (blast, released, shove, corpse.as_mut().filter(|_| falls)) {
                 c.velocity = v;
             }
@@ -337,6 +344,10 @@ fn show_hits_and_deaths(
                 reacted.write(HitReacted { form_id: r.0, location: h.location });
             }
         }
+    }
+    // Those not drawn here too: a guest beside them sees them thrown.
+    if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host && !blown.is_empty()) {
+        tell_throws(t, &blown);
     }
     if let Some(m) = motion.as_deref_mut() {
         m.death_held = held_now;
@@ -428,6 +439,19 @@ mod tests {
         let mut post = app.world_mut().resource_mut::<Schedules>().remove(PostUpdate).unwrap();
         post.initialize(app.world_mut()).unwrap();
         assert!(post.systems().unwrap().any(|(_, s)| s.name().ends_with("ragdoll::start")));
+    }
+
+    /// Of a blast that did not throw the body here, because a script's push or a mod's rig did, the others hear nothing.
+    #[test]
+    fn a_blast_that_did_not_throw_the_body_is_not_told() {
+        let v = [340.0, 0.0, 90.0];
+        let mut blown = HashMap::from([(42, v), (43, v), (44, v)]);
+        assert_eq!(own_blast(&mut blown, 42, false), Some(v));
+        assert_eq!(own_blast(&mut blown, 43, true), None);
+        assert_eq!(own_blast(&mut blown, 45, false), None);
+        let mut told: Vec<u32> = blown.into_keys().collect();
+        told.sort();
+        assert_eq!(told, [42, 44], "44 is not drawn on the host");
     }
 
     /// The host's word of a throw reaches a guest whole, and never one of a player's body.
