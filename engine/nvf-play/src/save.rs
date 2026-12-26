@@ -1637,6 +1637,10 @@ fn keep_solo(world: &mut World) {
         return;
     }
     let game = world.resource_scope(|world, mut sim: Mut<SimState>| {
+        // As in a save: what a trunk cannot keep in one goes to the player.
+        for line in world.get_resource::<crate::codemod_p2d::Phase2dBridge>().map(|b| b.spill_trunks(&mut sim, &[])).unwrap_or_default() {
+            info!("save: {line}");
+        }
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut()?;
         Some(crate::script::with_world(rt, &mut sim, |rt| rt.game.snapshot()))

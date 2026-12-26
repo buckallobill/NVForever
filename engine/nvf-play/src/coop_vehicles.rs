@@ -37,12 +37,22 @@
 //!   come back from there.
 //!
 //! Items cross as (item, count): a weapon's condition and mods do not ride a trunk move yet
-//! (the trunk's save keeps them).
+//! (the trunk's save keeps them). What the host refuses comes back as it was: the guest
+//! keeps the exact units of each store until it is answered.
+//!
+//! **Answers that go missing.** The host says each grant again every [`GRANT_AGAIN`] until it
+//! is acknowledged, and a new stream says all of them ([`CoopVehicles::replay_grants`]). The
+//! guest answers one it has applied with the same [`Msg::Ack`], and one it no longer waits
+//! for (a save gave the units back) with [`Msg::Cancel`]. Still open: two games that save
+//! while the link between them is down for longer than [`ANSWER_WAIT`] each save what they
+//! know, so a transfer applied by the guest whose acknowledgement never arrived is in both
+//! saves (a take) or in neither (a store). Closing that needs a journal in both saves.
 
 use bevy::prelude::*;
 use fnv_save::SavedObjectSpace;
+use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::codemod_p2d::{CoopBind, CoopVehicle, Phase2dBridge};
@@ -71,6 +81,12 @@ const REBIND_EVERY: f32 = 1.0;
 /// How long a save waits for the other side to answer a trunk transfer. A guest that
 /// dropped out keeps its place, and its transfers, for two minutes (`nvf_coop::net::GRACE`).
 const ANSWER_WAIT: Duration = Duration::from_secs(10);
+/// How often the host says an unacknowledged grant again, for [`ANSWER_WAIT`] at most.
+const GRANT_AGAIN: Duration = Duration::from_secs(2);
+/// A guest's trunk messages go at this rate, after a burst: each request costs the host's
+/// budget for a guest (320 at once, 80 a second) its acknowledgement too.
+const REQUEST_BURST: f32 = 100.0;
+const REQUESTS_PER_SEC: f32 = 30.0;
 /// How long a trunk view waits for its menu to show before it is given up (seconds).
 const VIEW_OPEN_WAIT: f32 = 3.0;
 
@@ -111,6 +127,8 @@ pub enum Msg {
     Put { net: u64, req: u32, base: u32, count: i32 },
     /// Guest -> host: the grant of `req` arrived.
     Ack { req: u32 },
+    /// Guest -> host: it no longer waits for `req`; the grant is off.
+    Cancel { req: u32 },
     /// Guest -> host: its mechanic repaired `net`.
     Repair { net: u64 },
 }
@@ -134,6 +152,7 @@ const TAG_PUT: u8 = 13;
 const TAG_ACK: u8 = 14;
 const TAG_REPAIR: u8 = 15;
 const TAG_RIG_DOOR_INTENT: u8 = 20;
+const TAG_CANCEL: u8 = 24;
 
 fn write_pivots(w: &mut W, nodes: &[(String, [f32; 4])]) {
     w.u8(nodes.len() as u8);
@@ -336,6 +355,9 @@ impl Msg {
             Msg::Ack { req } => {
                 w.u8(TAG_ACK).u32(*req);
             }
+            Msg::Cancel { req } => {
+                w.u8(TAG_CANCEL).u32(*req);
+            }
         }
         w.0
     }
@@ -535,6 +557,7 @@ impl Msg {
                 }
             }
             TAG_ACK => Msg::Ack { req: r.u32()? },
+            TAG_CANCEL => Msg::Cancel { req: r.u32()? },
             _ => return None,
         };
         r.done().then_some(msg)
@@ -562,18 +585,36 @@ pub trait TrunkStore {
 }
 
 /// One transfer granted and not yet acknowledged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Waiting {
     net: u64,
     base: u32,
     count: i32,
     put: bool,
     since: Instant,
+    /// A guest's store: its units as they were, `count` together.
+    groups: Vec<(Extra, i32)>,
 }
 
 impl Waiting {
     fn new(net: u64, base: u32, count: i32, put: bool) -> Self {
-        Self { net, base, count, put, since: Instant::now() }
+        Self { net, base, count, put, since: Instant::now(), groups: Vec::new() }
+    }
+
+    /// Give `back` units of a store back as they were, those with a condition or mods first:
+    /// the trunk keeps neither. How many went in.
+    fn refund(&self, inv: &mut impl GuestInventory, mut back: i32) -> i32 {
+        let mut given = 0;
+        for plain in [false, true] {
+            for &(extra, n) in self.groups.iter().filter(|g| g.0.is_plain() == plain) {
+                let n = n.min(back);
+                if n > 0 {
+                    back -= n;
+                    given += inv.give(self.base, extra, n);
+                }
+            }
+        }
+        given
     }
 }
 
@@ -680,6 +721,25 @@ impl HostTrunks {
         Some(w.net)
     }
 
+    /// Guest `peer` no longer waits for `req`: a take goes back into the trunk, a store never
+    /// went in. Whether the trunk changed.
+    pub fn cancel(&mut self, store: &mut impl TrunkStore, peer: u8, req: u32) -> bool {
+        self.waiting.remove(&(peer, req)).is_some_and(|w| !w.put && store.add(w.net, w.base, w.count) > 0)
+    }
+
+    /// The grants to say again now, `dt` after the last look: those on every
+    /// [`GRANT_AGAIN`] of their wait, for [`ANSWER_WAIT`].
+    fn grants_again(&self, now: Instant, dt: Duration) -> Vec<(u8, Msg)> {
+        self.waiting.iter()
+            .filter(|(_, w)| {
+                let age = now.saturating_duration_since(w.since);
+                let turn = |t: Duration| t.as_millis() / GRANT_AGAIN.as_millis();
+                age < ANSWER_WAIT && turn(age) > turn(age.saturating_sub(dt))
+            })
+            .map(|(&(peer, req), w)| (peer, Msg::Granted { req, count: w.count }))
+            .collect()
+    }
+
     /// Guest `peer` left: it views nothing, its waiting takes go back into their trunks and
     /// its waiting stores are refused (it gives those back to itself). The units put back.
     pub fn peer_left(&mut self, store: &mut impl TrunkStore, peer: u8) -> i32 {
@@ -706,6 +766,10 @@ impl HostTrunks {
 pub trait GuestInventory {
     /// Put `n` of `base` in; how many went in.
     fn add(&mut self, base: u32, n: i32) -> i32;
+    /// As [`Self::add`], units with the extra data they had.
+    fn give(&mut self, base: u32, _extra: Extra, n: i32) -> i32 {
+        self.add(base, n)
+    }
 }
 
 /// A guest's trunk requests waiting for the host's answer (module notes).
@@ -713,8 +777,12 @@ pub trait GuestInventory {
 pub struct GuestTrunks {
     next_req: u32,
     waiting: BTreeMap<u32, Waiting>,
-    // Positive grants already applied in this session. A reset can lose their Ack.
+    // Positive grants already applied. A reset can lose their Ack, so they outlive the
+    // link; a request's number is never used again by this game.
     receipts: BTreeSet<u32>,
+    /// What still goes to the host, in order, at the rate it takes.
+    out: VecDeque<Msg>,
+    spent: f32,
 }
 
 impl GuestTrunks {
@@ -722,6 +790,28 @@ impl GuestTrunks {
         self.next_req = self.next_req.wrapping_add(1);
         self.receipts.remove(&self.next_req);
         self.next_req
+    }
+
+    /// `msg` goes to the host after what is already on its way there.
+    fn say(&mut self, msg: Msg) {
+        self.out.push_back(msg);
+    }
+
+    /// What goes to the host now, `dt` seconds after the last look. A request given up
+    /// meanwhile never goes.
+    fn due(&mut self, dt: f32) -> Vec<Msg> {
+        self.spent = (self.spent - REQUESTS_PER_SEC * dt).max(0.0);
+        let mut due = Vec::new();
+        while self.spent <= REQUEST_BURST - 1.0 {
+            let Some(msg) = self.out.pop_front() else { break };
+            if let Msg::Take { req, .. } | Msg::Put { req, .. } = msg {
+                let Some(w) = self.waiting.get_mut(&req) else { continue };
+                w.since = Instant::now();
+            }
+            self.spent += 1.0;
+            due.push(msg);
+        }
+        due
     }
 
     /// A take of `count` of `base` from the trunk of `net` (the units already out of the
@@ -739,30 +829,33 @@ impl GuestTrunks {
     /// A store of `count` of `base` into the trunk of `net` (the units already out of the
     /// player's world, held here): the request to send.
     pub fn put(&mut self, net: u64, base: u32, count: i32) -> Option<Msg> {
-        if count <= 0 || count > TRANSFER_MAX {
-            return None;
-        }
+        self.put_groups(net, base, vec![(Extra::default(), count)])
+    }
+
+    /// As [`Self::put`], the units as they are, no more than [`TRANSFER_MAX`] together.
+    fn put_groups(&mut self, net: u64, base: u32, groups: Vec<(Extra, i32)>) -> Option<Msg> {
+        let count = groups.iter().map(|g| i64::from(g.1)).sum::<i64>();
+        let count = i32::try_from(count).ok().filter(|n| (1..=TRANSFER_MAX).contains(n))?;
         let req = self.next();
-        self.waiting.insert(req, Waiting::new(net, base, count, true));
+        self.waiting.insert(req, Waiting { groups, ..Waiting::new(net, base, count, true) });
         Some(Msg::Put { net, req, base, count })
     }
 
     /// The host granted `count` of request `req`: a take's units go into the inventory, a
-    /// store's ungranted rest comes back. The acknowledgement to send, when the host has a
-    /// grant waiting for it.
+    /// store's ungranted rest comes back as it was. The answer to send, when the host has a
+    /// grant waiting for it: units that could not be taken in stay the host's.
     pub fn granted(&mut self, inv: &mut impl GuestInventory, req: u32, count: i32) -> Option<Msg> {
         if count > 0 && self.receipts.contains(&req) {
             return Some(Msg::Ack { req });
         }
-        let w = self.waiting.remove(&req)?;
+        let Some(w) = self.waiting.remove(&req) else {
+            return (count > 0).then_some(Msg::Cancel { req });
+        };
         let n = count.clamp(0, w.count);
         if w.put {
-            let back = w.count - n;
-            if back > 0 {
-                inv.add(w.base, back);
-            }
-        } else if n > 0 {
-            inv.add(w.base, n);
+            w.refund(inv, w.count - n);
+        } else if n > 0 && inv.add(w.base, n) <= 0 {
+            return Some(Msg::Cancel { req });
         }
         if n == 0 {
             return None;
@@ -772,13 +865,13 @@ impl GuestTrunks {
     }
 
     /// A save that does not wait for the host any longer: unanswered puts are called off
-    /// and come back. A grant that still arrives is not acknowledged, so the host never
-    /// stores them. The units given back.
+    /// and come back. A grant that still arrives is called off, so the host never stores
+    /// them. The units given back.
     fn refund_deposits(&mut self, inv: &mut impl GuestInventory) -> i32 {
         let mut back = 0;
         self.waiting.retain(|_, w| {
             if w.put {
-                back += inv.add(w.base, w.count);
+                back += w.refund(inv, w.count);
             }
             !w.put
         });
@@ -789,8 +882,8 @@ impl GuestTrunks {
     /// not acknowledged), unanswered takes get nothing (the host puts them back). The units
     /// given back.
     pub fn link_lost(&mut self, inv: &mut impl GuestInventory) -> i32 {
-        self.receipts.clear();
-        std::mem::take(&mut self.waiting).into_values().filter(|w| w.put).map(|w| inv.add(w.base, w.count)).sum()
+        self.out.clear();
+        std::mem::take(&mut self.waiting).into_values().filter(|w| w.put).map(|w| w.refund(inv, w.count)).sum()
     }
 
     /// Requests waiting for the host.
@@ -909,6 +1002,9 @@ pub struct CoopVehicles {
     pub(crate) motions: Vec<Msg>,
     props: props::PropShare,
     role: Role,
+    /// Real time, menus included, for what the other side waits on.
+    looked: Option<Instant>,
+    passed: Duration,
     since: f32,
     // Host.
     resend: f32,
@@ -972,7 +1068,7 @@ impl HostStore<'_> {
     fn contents(&mut self, net: u64) -> Vec<(u32, i32)> {
         let Some(fid) = self.trunk(net) else { return Vec::new() };
         let Ok(inv) = self.sim.world.inspect_inventory(fid) else { return Vec::new() };
-        let mut items: Vec<(u32, i32)> = tally(inv.iter()).into_iter().collect();
+        let mut items: Vec<(u32, i32)> = tally(inv.iter()).into_iter().map(|(base, n)| (base, n.min(TRANSFER_MAX))).collect();
         if items.len() > TRUNK_ITEMS_MAX {
             warn!("vehicle share: the trunk of {net} holds {} stacks; the guests see the first {TRUNK_ITEMS_MAX}", items.len());
             items.truncate(TRUNK_ITEMS_MAX);
@@ -1034,6 +1130,16 @@ impl GuestInventory for PlayerInventory<'_> {
             return 0;
         }
         self.0.world.add_item(FormId::PLAYER_REF, FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
+    }
+
+    fn give(&mut self, base: u32, extra: Extra, n: i32) -> i32 {
+        match self.0.world.add_item_extra(FormId::PLAYER_REF, FormId(base), n, extra) {
+            Ok(_) => n,
+            Err(e) => {
+                warn!("vehicle share: {base:#010X} x{n} could not come back: {e}");
+                0
+            }
+        }
     }
 }
 
@@ -1161,6 +1267,8 @@ pub(crate) fn sync(
     }
     let Some(mut tables) = tables else { return };
     let dt = time.delta_secs();
+    let now = Instant::now();
+    share.passed = share.looked.replace(now).map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
     match role {
         Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
         Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
@@ -1267,6 +1375,9 @@ fn host_tick(
                 }
             }
         }
+        for (peer, grant) in share.trunks.grants_again(Instant::now(), share.passed) {
+            send_to(tables, peer, &grant);
+        }
         for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
             if !guests.contains(&from) {
                 continue;
@@ -1302,6 +1413,9 @@ fn host_tick(
                 }
                 Msg::Ack { req } => {
                     touched |= share.trunks.ack(&mut store, from, req).is_some();
+                }
+                Msg::Cancel { req } => {
+                    touched |= share.trunks.cancel(&mut store, from, req);
                 }
                 Msg::Repair { net } => {
                     if bridge.coop_repair(net) {
@@ -1463,7 +1577,10 @@ fn drop_view(sim: &mut crate::sim::SimState, container: FormId) {
 }
 
 fn set_view(sim: &mut crate::sim::SimState, container: FormId, items: &BTreeMap<u32, i32>) {
-    let _ = sim.world.remove_all_items(container);
+    // RemoveAllItems would leave what no player can carry, to be counted as stored.
+    if let Ok(inv) = sim.world.inventory_mut(container) {
+        *inv = fnv_sim::Inventory::new();
+    }
     for (&base, &n) in items {
         if n > 0 {
             if let Err(e) = sim.world.add_item(container, FormId(base), n) {
@@ -1483,29 +1600,68 @@ fn close_view_menu(menu: Option<&mut ActiveMenu>, container: FormId, state: &Sta
     }
 }
 
+/// What the player moved in a view that held the plain units `baseline`: the units taken out
+/// of it, and those stored in it as they are.
+fn view_moves(baseline: &BTreeMap<u32, i32>, inv: &fnv_sim::Inventory) -> (Vec<(u32, i32)>, BTreeMap<u32, Vec<(Extra, i32)>>) {
+    let mut taken = Vec::new();
+    let mut stored: BTreeMap<u32, Vec<(Extra, i32)>> = BTreeMap::new();
+    for (item, extra, n) in inv.groups().filter(|g| g.0 .0 != 0 && !g.1.is_plain()) {
+        stored.entry(item.0).or_default().push((extra, n));
+    }
+    let plain = tally(inv.groups().filter(|g| g.1.is_plain()).map(|(item, _, n)| (item, n)));
+    for (base, d) in moved(baseline, &plain) {
+        if d < 0 {
+            taken.push((base, -d));
+        } else {
+            stored.entry(base).or_default().push((Extra::default(), d));
+        }
+    }
+    (taken, stored)
+}
+
+/// The units of `groups` one store may carry, and the rest.
+fn one_transfer(groups: Vec<(Extra, i32)>) -> (Vec<(Extra, i32)>, Vec<(Extra, i32)>) {
+    let (mut go, mut stay) = (Vec::new(), Vec::new());
+    let mut room = TRANSFER_MAX;
+    for (extra, n) in groups {
+        let now = n.min(room);
+        room -= now;
+        if now > 0 {
+            go.push((extra, now));
+        }
+        if n > now {
+            stay.push((extra, n - now));
+        }
+    }
+    (go, stay)
+}
+
 /// A guest: what the player moved in the trunk view since the last frame becomes requests
 /// to the host, and the view is put back as the host has it (module notes).
-fn reconcile_view(share: &mut CoopVehicles, tables: &mut Tables, sim: &mut crate::sim::SimState, menu: Option<&mut ActiveMenu>) {
+fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu: Option<&mut ActiveMenu>) {
     let Some(v) = share.view.as_ref() else { return };
     let (net, container) = (v.net, v.container);
     let Ok(inv) = sim.world.inspect_inventory(container) else { return };
-    let now = tally(inv.iter());
-    let changes = moved(&v.baseline, &now);
-    if changes.is_empty() {
+    let (taken, stored) = view_moves(&v.baseline, inv);
+    if taken.is_empty() && stored.is_empty() {
         return;
     }
     let baseline = v.baseline.clone();
-    for (base, d) in changes {
-        let req = if d < 0 {
-            // Taken: the menu put the units in the inventory; out again until the host grants them.
-            let n = sim.world.remove_item(FormId::PLAYER_REF, FormId(base), -d).unwrap_or(0);
-            share.guest.take(net, base, n)
-        } else {
-            // Stored: held out of the world until the host takes them.
-            share.guest.put(net, base, d)
-        };
-        if let Some(req) = req {
-            send_to(tables, 0, &req);
+    for (base, n) in taken {
+        // The menu put the units in the inventory; out again until the host grants them.
+        let n = sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0);
+        if let Some(req) = share.guest.take(net, base, n) {
+            share.guest.say(req);
+        }
+    }
+    for (base, groups) in stored {
+        // Held out of the world until the host takes them.
+        let (go, stay) = one_transfer(groups);
+        for (extra, n) in stay {
+            PlayerInventory(sim).give(base, extra, n);
+        }
+        if let Some(req) = share.guest.put_groups(net, base, go) {
+            share.guest.say(req);
         }
     }
     set_view(sim, container, &baseline);
@@ -1523,7 +1679,7 @@ fn guest_tick(
 ) {
     let me = tables.me.unwrap_or(0);
     // 1. The player's moves in the view, before the host's word puts the view back.
-    reconcile_view(share, tables, sim, menu.as_deref_mut());
+    reconcile_view(share, sim, menu.as_deref_mut());
 
     if let Some(door)=bridge.take_rig_intent(){send_to(tables,0,&Msg::RigDoorIntent{door});}
     share.props.expire(dt);
@@ -1593,24 +1749,27 @@ fn guest_tick(
             }
             Msg::Trunk { net, items } => {
                 let Some(v) = share.view.as_mut().filter(|v| v.net == net) else { continue };
-                v.baseline = items.into_iter().collect();
-                let (container, baseline) = (v.container, v.baseline.clone());
-                set_view(sim, container, &baseline);
+                let container = v.container;
+                set_view(sim, container, &items.into_iter().collect());
+                // What this game does not know is not shown, and not missed either.
+                v.baseline = sim.world.inspect_inventory(container).map(|inv| tally(inv.iter())).unwrap_or_default();
                 refresh_menu(menu.as_deref_mut(), sim, Some(container));
             }
             Msg::Granted { req, count } => {
-                let refused = share.guest.waiting.get(&req).is_some_and(|w| w.put && count < w.count);
+                let seen = share.view.as_ref().map(|v| (v.net, v.container));
+                let refused = share.guest.waiting.get(&req)
+                    .is_some_and(|w| w.put && count < w.count && seen.is_some_and(|(net, _)| net == w.net));
                 if let Some(ack) = share.guest.granted(&mut PlayerInventory(sim), req, count) {
                     send_to(tables, 0, &ack);
                 }
                 info!("vehicle share: the host answered request {req}: {count} granted");
                 refresh_menu(menu.as_deref_mut(), sim, share.view.as_ref().map(|v| v.container));
                 // The trunk's menu says it, as one of the player's own trunks would.
-                if let Some(m) = menu.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| refused && matches!(m.mode, Mode::Container(_))) {
+                if let Some(m) = menu.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| refused && matches!(m.mode, Mode::Container(id) if seen.is_some_and(|(_, view)| view == id))) {
                     m.refusal = Some(if count > 0 { PART_STORED } else { NOT_STORED }.into());
                 }
             }
-            Msg::Open { .. } | Msg::Close { .. } | Msg::Take { .. } | Msg::Put { .. } | Msg::Ack { .. } | Msg::Repair { .. } => {}
+            Msg::Open { .. } | Msg::Close { .. } | Msg::Take { .. } | Msg::Put { .. } | Msg::Ack { .. } | Msg::Cancel { .. } | Msg::Repair { .. } => {}
         }
     }
 
@@ -1633,7 +1792,7 @@ fn guest_tick(
             continue;
         }
         if let Some(v) = share.view.take() {
-            send_to(tables, 0, &Msg::Close { net: v.net });
+            share.guest.say(Msg::Close { net: v.net });
             close_view_menu(menu.as_deref_mut(), v.container, state, next);
             drop_view(sim, v.container);
         }
@@ -1641,7 +1800,7 @@ fn guest_tick(
         let Some(container) = place_view(sim, base, &name, pos) else { continue };
         info!("vehicle share: opening the host's trunk of vehicle {net}");
         share.view = Some(View { net, container, baseline: BTreeMap::new(), shown: false, age: 0.0 });
-        send_to(tables, 0, &Msg::Open { net });
+        share.guest.say(Msg::Open { net });
         if *state.get() == crate::PlayState::Playing {
             open.write(crate::OpenContainer { container: container.0 });
         }
@@ -1666,10 +1825,15 @@ fn guest_tick(
     };
     if done {
         if let Some(v) = share.view.take() {
-            send_to(tables, 0, &Msg::Close { net: v.net });
+            share.guest.say(Msg::Close { net: v.net });
             close_view_menu(menu, v.container, state, next);
             drop_view(sim, v.container);
         }
+    }
+
+    // 6. The trunk messages in their order, no faster than the host takes them.
+    for msg in share.guest.due(share.passed.as_secs_f32()) {
+        send_to(tables, 0, &msg);
     }
 }
 
@@ -1819,6 +1983,7 @@ mod tests {
             Msg::Take { net: NET, req: 1, base: STIMPAK, count: 3 },
             Msg::Put { net: NET, req: 2, base: STIMPAK, count: 2 },
             Msg::Ack { req: 2 },
+            Msg::Cancel { req: 3 },
             Msg::Repair { net: NET },
         ];
         for m in msgs {
@@ -1906,12 +2071,14 @@ mod tests {
         // The host's save has the take still in the trunk and nothing of the store.
         assert_eq!(host.unanswered_takes(), [(NET, 7, 2)]);
         assert!(guest.unanswered_takes().is_empty());
-        // The guest's save has the store back, once, and a late grant changes nothing.
+        // The guest's save has the store back, once, and a late grant is called off.
         let mut pack = Pack::default();
         assert_eq!(guest.guest.refund_deposits(&mut pack), 3);
         assert_eq!(guest.guest.refund_deposits(&mut pack), 0);
-        assert_eq!(guest.guest.granted(&mut pack, req, n), None);
+        assert_eq!(guest.guest.granted(&mut pack, req, n), Some(Msg::Cancel { req }));
         assert_eq!((pack.count(7), pack.count(8)), (0, 3));
+        assert!(!host.trunks.cancel(&mut store, 1, req), "a store never went in");
+        assert_eq!(host.trunks.waiting_for(1), 1);
         assert_eq!(host.trunks.peer_left(&mut store, 1), 2);
         assert_eq!((store.count(NET, 7), store.count(NET, 8)), (2, 0));
     }
@@ -2074,7 +2241,8 @@ mod tests {
         guest.refund_deposits(&mut pack);
         assert_eq!(pack.count(7), 2);
         assert_eq!(guest.waiting(), 1);
-        assert_eq!(guest.granted(&mut pack, req, 2), None);
+        assert_eq!(guest.granted(&mut pack, req, 2), Some(Msg::Cancel { req }));
+        assert_eq!(guest.granted(&mut pack, req, 0), None);
         assert_eq!(guest.link_lost(&mut pack), 0);
         assert_eq!(pack.count(7), 2);
     }
@@ -2112,6 +2280,127 @@ mod tests {
         assert_eq!(guest.link_lost(&mut pack), 1);
         assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 4));
         assert_eq!(host.peers().len(), 0);
+    }
+
+    #[test]
+    fn a_lost_acknowledgement_is_asked_for_again_and_changes_nothing_twice() {
+        let mut trunks = Trunks::with(NET, &[(7, 2)]);
+        let mut host = HostTrunks::default();
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack(BTreeMap::from([(8, 3)]));
+        host.open(&mut trunks, 1, NET);
+        let held = pack.remove(8, 3);
+        for req in [guest.take(NET, 7, 2).unwrap(), guest.put(NET, 8, held).unwrap()] {
+            let (req, n) = granted(&host_answers(&mut host, &mut trunks, 1, req));
+            assert!(guest.granted(&mut pack, req, n).is_some(), "this answer is lost");
+        }
+        // The link drops too: what was applied stays known.
+        assert_eq!(guest.link_lost(&mut pack), 0);
+        let start = Instant::now();
+        let step = Duration::from_millis(100);
+        assert!(host.grants_again(start + step, step).is_empty());
+        let mut times = 0;
+        for i in 1..200 {
+            times += host.grants_again(start + step * i, step).len();
+        }
+        assert_eq!(times, 2 * 4, "every two seconds for ten");
+        let again: Vec<Msg> = (1..30).flat_map(|i| host.grants_again(start + step * i, step)).map(|(_, m)| m).collect();
+        assert_eq!(again.len(), 2);
+        for m in again {
+            let (req, n) = granted(&m);
+            assert_eq!(guest.granted(&mut pack, req, n), Some(Msg::Ack { req }));
+            assert_eq!(host.ack(&mut trunks, 1, req), Some(NET));
+        }
+        assert_eq!((trunks.count(NET, 7), trunks.count(NET, 8)), (0, 3));
+        assert_eq!((pack.count(7), pack.count(8), host.waiting_for(1)), (2, 0, 0));
+        // A grant the guest cannot use goes back into the trunk.
+        let mut trunks = Trunks::with(NET, &[(7, 2)]);
+        assert_eq!(host.take(&mut trunks, 1, NET, 90, 7, 2), 2);
+        assert_eq!(guest.granted(&mut pack, 90, 2), Some(Msg::Cancel { req: 90 }));
+        assert!(host.cancel(&mut trunks, 1, 90));
+        assert_eq!(trunks.count(NET, 7), 2);
+    }
+
+    #[test]
+    fn a_refused_store_comes_back_as_it_was() {
+        #[derive(Default)]
+        struct Exact(Vec<(u32, Extra, i32)>);
+        impl GuestInventory for Exact {
+            fn add(&mut self, base: u32, n: i32) -> i32 {
+                self.give(base, Extra::default(), n)
+            }
+            fn give(&mut self, base: u32, extra: Extra, n: i32) -> i32 {
+                self.0.push((base, extra, n));
+                n
+            }
+        }
+        let worn = Extra { condition: Some(0.25), mods: 3, magazine: Some(7), ..Default::default() };
+        let groups = vec![(Extra::default(), 2), (worn, 1)];
+        let req = |m: Option<Msg>| match m { Some(Msg::Put { req, count: 3, .. }) => req, m => panic!("{m:?}") };
+        for (granted, back) in [
+            (0, vec![(9, worn, 1), (9, Extra::default(), 2)]),
+            (1, vec![(9, worn, 1), (9, Extra::default(), 1)]),
+            (3, vec![]),
+        ] {
+            let (mut guest, mut pack) = (GuestTrunks::default(), Exact::default());
+            let r = req(guest.put_groups(NET, 9, groups.clone()));
+            guest.granted(&mut pack, r, granted);
+            assert_eq!(pack.0, back, "{granted} stored");
+        }
+        for save in [true, false] {
+            let (mut guest, mut pack) = (GuestTrunks::default(), Exact::default());
+            req(guest.put_groups(NET, 9, groups.clone()));
+            assert_eq!(if save { guest.refund_deposits(&mut pack) } else { guest.link_lost(&mut pack) }, 3);
+            assert_eq!(pack.0, vec![(9, worn, 1), (9, Extra::default(), 2)]);
+        }
+        // More than one store may carry: the rest never leaves the player.
+        let (go, stay) = one_transfer(vec![(worn, 2), (Extra::default(), TRANSFER_MAX + 5)]);
+        assert_eq!(go, vec![(worn, 2), (Extra::default(), TRANSFER_MAX - 2)]);
+        assert_eq!(stay, vec![(Extra::default(), 7)]);
+        assert!(GuestTrunks::default().put_groups(NET, 9, go).is_some());
+    }
+
+    #[test]
+    fn a_worn_unit_swapped_for_a_plain_one_is_a_take_and_a_store() {
+        let worn = Extra { condition: Some(0.5), ..Default::default() };
+        let mut inv = fnv_sim::Inventory::new();
+        inv.add(FormId(9), 2);
+        inv.add_extra(FormId(9), 1, worn);
+        inv.add(FormId(8), 4);
+        let (taken, stored) = view_moves(&BTreeMap::from([(9, 3), (8, 1)]), &inv);
+        assert_eq!(taken, vec![(9, 1)]);
+        assert_eq!(stored, BTreeMap::from([(9, vec![(worn, 1)]), (8, vec![(Extra::default(), 3)])]));
+    }
+
+    #[test]
+    fn a_big_store_goes_at_the_rate_the_host_takes_and_in_order() {
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack::default();
+        guest.say(Msg::Open { net: NET });
+        for i in 0..500 {
+            let m = guest.put(NET, 100 + i, 1).unwrap();
+            guest.say(m);
+        }
+        guest.say(Msg::Close { net: NET });
+        let first = guest.due(0.02);
+        assert_eq!(first.len(), REQUEST_BURST as usize);
+        assert_eq!(first[0], Msg::Open { net: NET });
+        // The host's budget with every request acknowledged: 320 at once, 80 a second.
+        let (mut sent, mut secs, mut last) = (first.len(), 0.0, first.last().cloned());
+        while !guest.out.is_empty() && secs < 60.0 {
+            let m = guest.due(0.05);
+            secs += 0.05;
+            sent += m.len();
+            assert!(2.0 * sent as f32 <= 320.0 + 80.0 * secs);
+            last = m.last().cloned().or(last);
+        }
+        assert_eq!((sent, last), (502, Some(Msg::Close { net: NET })));
+        // One given up before its turn never goes.
+        let m = guest.put(NET, 7, 1).unwrap();
+        guest.say(m);
+        guest.refund_deposits(&mut pack);
+        assert!(guest.due(10.0).is_empty());
+        assert_eq!(pack.count(7), 1);
     }
 
     #[test]

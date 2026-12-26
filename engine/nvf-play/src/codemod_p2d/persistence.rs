@@ -11,13 +11,13 @@ pub(super) struct OwnObjects {
     pub live: Vec<LiveVehicle>,
 }
 
-/// What `v`'s trunk holds, for a save.
+/// All that `v`'s trunk holds, as a save keeps it. The save itself bounds the stacks.
 pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<SavedVehicleTrunkItem> {
     if v.trunk_base.is_none() {
         return Vec::new();
     }
     if !v.trunk_initialized {
-        return v.restored_trunk_items.iter().take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS).cloned().collect();
+        return v.restored_trunk_items.clone();
     }
     let Some(Ok(inv)) = v.trunk_id.map(|id| sim.world.inspect_inventory(FormId(id))) else { return Vec::new() };
     saved_stacks(inv)
@@ -35,7 +35,6 @@ pub(super) fn put_back(rows: &mut Vec<SavedVehicleTrunkItem>, item: u32, count: 
 pub(super) fn saved_stacks(inv: &fnv_sim::Inventory) -> Vec<SavedVehicleTrunkItem> {
     inv.groups()
         .filter(|(id, _, n)| id.0 != 0 && *n > 0)
-        .take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS)
         .map(|(id, e, n)| SavedVehicleTrunkItem {
             item: id.0, count: n as u32, condition: e.condition,
             owner: e.owner.map(|id| id.0), mods: e.mods, magazine: e.magazine,

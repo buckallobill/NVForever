@@ -555,7 +555,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // still be heard: the stream does not send it again.]
     a.register(game::VEHICLE_SEATS, Rate { burst: 176.0, per_sec: 48.0 }, Box::new(VehicleSeats));
     // [design: a trunk move is one request per item kind moved and its acknowledgement; a
-    // "take all" or "store all" of a full trunk is a burst of up to a hundred or more.]
+    // "take all" or "store all" of a full trunk is a burst of up to a hundred or more, which a
+    // guest spreads to stay under this (`nvf_play::coop_vehicles`).]
     a.register(game::VEHICLES, Rate { burst: 320.0, per_sec: 80.0 }, Box::new(VehicleShare));
     // [design: a guest sends at most two wipes and a question each 0.2 s.]
     a.register(game::SURFACES, Rate { burst: 40.0, per_sec: 20.0 }, Box::new(Surfaces));
@@ -568,7 +569,7 @@ fn retry_trunk_transfer(tables: &mut Tables, action: Action) {
     use nvf_play::coop_vehicles::Msg as Vehicle;
     if action.game == game::VEHICLES && action.table != game::EVERYONE
         && matches!(Vehicle::decode(&action.blob),
-            Some(Vehicle::Put { .. } | Vehicle::Granted { .. } | Vehicle::Ack { .. }))
+            Some(Vehicle::Take { .. } | Vehicle::Put { .. } | Vehicle::Granted { .. } | Vehicle::Ack { .. } | Vehicle::Cancel { .. }))
     {
         tables.send(action.table, action.game, action.blob);
     }

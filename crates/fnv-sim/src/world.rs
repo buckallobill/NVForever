@@ -1869,6 +1869,18 @@ impl<'a> World<'a> {
         Ok(n)
     }
 
+    /// Move one whole group, the units of `item` with exactly this extra data; returns how
+    /// many moved.
+    pub fn transfer_group(&mut self, from: FormId, to: FormId, item: FormId, extra: Extra) -> Result<i32, SimError> {
+        self.inventory(to)?;
+        let n = self.inventory(from)?.take_group(item, extra);
+        self.prune_equip_locks(from);
+        if n > 0 {
+            self.inventory(to)?.add_extra(item, n, Extra { equipped: false, ..extra });
+        }
+        Ok(n)
+    }
+
     /// Whether RemoveAllItems leaves `item` with `from`: non-playable biped items
     /// ([`Item::non_playable_biped`]), and the player's quest items [documented: GECK
     /// wiki RemoveAllItems, the exceptions are unplayable biped items and, "If the calling

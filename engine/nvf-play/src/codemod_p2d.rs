@@ -2415,7 +2415,6 @@ impl Phase2dBridge {
     /// gives the rest to the player, `owed` as in [`Self::save_section_with`]. A line for the
     /// player for each such trunk.
     pub(crate) fn spill_trunks(&self, sim: &mut crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Vec<String> {
-        use fnv_sim::inventory::Pick;
         let st = self.lock();
         let mut lines = Vec::new();
         if st.coop_guest_mode {
@@ -2424,15 +2423,16 @@ impl Phase2dBridge {
         for v in st.vehicles.values().chain(&st.returning).filter(|v| v.trunk_initialized) {
             let Some(id) = existing_trunk(v, sim) else { continue };
             let Ok(inv) = sim.world.inspect_inventory(id) else { continue };
-            let held = owed.iter().filter(|o| o.0 == v.token.get()).map(|o| o.1).collect();
+            let held: std::collections::BTreeSet<u32> = owed.iter().filter(|o| o.0 == v.token.get()).map(|o| o.1).collect();
             let over = trunk_stacks(inv, &held).saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
-            let kept = inv.groups().count().saturating_sub(over);
-            let rest: Vec<_> = inv.groups().skip(kept).collect();
+            // Plain units a guest may give more of back stay: their stack is saved either way.
+            let mut free: Vec<_> = inv.groups()
+                .filter(|(item, extra, _)| !extra.live && !(extra.is_plain() && held.contains(&item.0)))
+                .collect();
+            let rest = free.split_off(free.len().saturating_sub(over));
             let mut moved = 0;
             for (item, extra, _) in rest {
-                // One look and one set of mods at a time: stacks alike but for owner or rounds go together.
-                let pick = Pick::row(Some(extra.condition_or_whole()), extra.mods);
-                moved += sim.world.transfer_at(id, FormId(PLAYER_REF), item, i32::MAX, pick).unwrap_or(0);
+                moved += sim.world.transfer_group(id, FormId(PLAYER_REF), item, extra).unwrap_or(0);
             }
             if moved > 0 {
                 lines.push(format!("The {} trunk was too full to save: you now carry {moved} of its items.", v.spec.name));
@@ -2485,7 +2485,6 @@ impl Phase2dBridge {
             for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
                 persistence::put_back(&mut items, item, count as u32);
             }
-            items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             vehicles.push(objects::vehicle_snapshot(v, items));
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
@@ -2507,9 +2506,15 @@ impl Phase2dBridge {
                     .iter()
                     .any(|v| v.object.is_none() && v.mod_id == saved.mod_id && v.vehicle_key == saved.vehicle_key)
             {
-                let mut entry = saved.clone();
-                entry.trunk_items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
-                vehicles.push(entry);
+                vehicles.push(saved.clone());
+            }
+        }
+        // A save holds no more than this; [`Self::spill_trunks`] has made it so before.
+        for v in &mut vehicles {
+            let over = v.trunk_items.len().saturating_sub(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
+            if over > 0 {
+                warn!("codemod[vehicles]: the trunk of {}:{} has {over} stacks more than a save keeps", v.mod_id, v.vehicle_key);
+                v.trunk_items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
             }
         }
         if vehicles.is_empty() && st.ride_power.is_empty() {

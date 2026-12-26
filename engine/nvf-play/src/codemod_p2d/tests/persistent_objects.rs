@@ -183,6 +183,22 @@ fn a_save_gives_the_player_what_a_trunk_has_over_its_limit() {
     assert_eq!(b.spill_trunks(&mut sim, &[(t.get(), item(most).0, 1)]).len(), 1);
     assert_eq!((stacks(&sim), carried(&mut sim, most - 1)), (most - 1, 2));
     assert_eq!(b.build_save_section(&sim).unwrap().vehicles[0].trunk_items.len(), most - 1);
+    // The last stacks may still get more of the same back: others go, whole and as they are,
+    // and the saved trunk has every unit there and on its way.
+    let last = item(most - 2);
+    let worn = fnv_sim::inventory::Extra { condition: Some(0.5), magazine: Some(4), ..Default::default() };
+    for (n, extra) in [(3, worn), (2, fnv_sim::inventory::Extra { magazine: Some(5), ..worn })] {
+        sim.world.add_item_extra(id, item(0), n, extra).unwrap();
+    }
+    assert_eq!(stacks(&sim), most + 1);
+    let owed = [(t.get(), last.0, 4), (t.get(), item(most).0, 1)];
+    assert_eq!(b.spill_trunks(&mut sim, &owed).len(), 1);
+    assert_eq!(sim.world.item_count(id, last).unwrap(), 2);
+    assert_eq!((carried(&mut sim, most - 3), carried(&mut sim, most - 4)), (2, 2));
+    let saved = b.save_section_with(&sim, &owed).unwrap().vehicles.remove(0).trunk_items;
+    assert_eq!(saved.len(), most);
+    let units = |i: FormId| saved.iter().filter(|s| s.item == i.0).map(|s| s.count).sum::<u32>();
+    assert_eq!((units(last), units(item(most)), units(item(0))), (6, 1, 7));
 }
 
 #[test]

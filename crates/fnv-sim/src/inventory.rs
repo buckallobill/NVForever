@@ -405,6 +405,21 @@ impl Inventory {
         out
     }
 
+    /// Remove the whole group of `item` with exactly this extra data (never a live one,
+    /// [`Extra::live`]); returns its count, 0 when there is none.
+    pub fn take_group(&mut self, item: FormId, extra: Extra) -> i32 {
+        let Some(s) = self.items.get_mut(&item).filter(|_| !extra.live) else { return 0 };
+        let Some(i) = s.groups.iter().position(|g| g.0 == extra) else { return 0 };
+        let (_, n) = s.groups.remove(i);
+        if s.groups.is_empty() {
+            self.items.remove(&item);
+        }
+        if extra.equipped {
+            self.sync_equipped(item);
+        }
+        n
+    }
+
     /// Remove up to `n` of `item`; returns how many were removed.
     pub fn remove(&mut self, item: FormId, n: i32) -> i32 {
         self.take(item, n).iter().map(|g| g.1).sum()
