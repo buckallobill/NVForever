@@ -328,6 +328,20 @@ fn ticker_start_failure_keeps_gameplay_initialized() {
 }
 
 #[test]
+fn the_memory_line_comes_every_five_minutes_and_only_with_mods() {
+    let mut host = host();
+    let start = Instant::now();
+    assert_eq!(host.memory_line(start), None, "no mods");
+    let wasm = fixture("", "", "i32.const 5 memory.grow drop", "i32.const 2 memory.grow drop", "");
+    host.load(&Manifest::parse(MANIFEST).unwrap(), &wasm).unwrap();
+    let page = 64 * 1024;
+    assert_eq!(host.memory_line(start), Some(format!("hello {}", 6 * page)));
+    host.config_changed("hello", "x").unwrap();
+    assert_eq!(host.memory_line(start + MEMORY_LOG_EVERY / 2), None);
+    assert_eq!(host.memory_line(start + MEMORY_LOG_EVERY), Some(format!("hello {}", 8 * page)));
+}
+
+#[test]
 fn visual_and_gameplay_share_memory_and_gameplay_keeps_priority() {
     let manifest = || {
         Manifest::parse(&format!(

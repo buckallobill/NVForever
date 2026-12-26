@@ -608,7 +608,13 @@ pub struct Host {
     /// Events that came while it did, for the next stage.
     held_events: Vec<HeldEvent>,
     held_sound_stops: Vec<u64>,
+    /// When the mods' memory was last logged ([`MEMORY_LOG_EVERY`]).
+    memory_logged: Option<Instant>,
 }
+
+/// How often the log says how much linear memory each mod holds: it grows and never
+/// shrinks, and a script cannot see it.
+const MEMORY_LOG_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// The most events kept over a hold; the oldest go first past it [design].
 const MAX_HELD_EVENTS: usize = 4096;
@@ -813,7 +819,32 @@ impl Host {
             held: false,
             held_events: Vec::new(),
             held_sound_stops: Vec::new(),
+            memory_logged: None,
         })
+    }
+
+    /// The linear memory each running mod holds, bytes, all its instances together.
+    pub fn guest_memory(&self) -> Vec<(&str, usize)> {
+        self.mods.iter()
+            .filter_map(|m| {
+                let tier = m.gameplay.as_ref().or(m.motion.as_ref())?;
+                Some((m.id.as_str(), tier.store.data().limits.total.used.load(Ordering::Relaxed)))
+            })
+            .collect()
+    }
+
+    /// The log line due at `now`, if one is.
+    fn memory_line(&mut self, now: Instant) -> Option<String> {
+        if self.memory_logged.is_some_and(|at| now.saturating_duration_since(at) < MEMORY_LOG_EVERY) {
+            return None;
+        }
+        let held = self.guest_memory();
+        if held.is_empty() {
+            return None;
+        }
+        let line = held.iter().map(|(id, bytes)| format!("{id} {bytes}")).collect::<Vec<_>>().join(", ");
+        self.memory_logged = Some(now);
+        Some(line)
     }
 
     /// Hold every mod, or let them go on: photo mode or the pause menu stands the game still.
@@ -3014,6 +3045,9 @@ impl Host {
                 module.last_frame_time = std::mem::take(&mut module.frame_time);
             }
             self.engine_frame = Some(frame);
+            if let Some(line) = self.memory_line(Instant::now()) {
+                tracing::info!("codemods: wasm memory held, bytes: {line}");
+            }
         }
         self.begin_frame(time);
     }
