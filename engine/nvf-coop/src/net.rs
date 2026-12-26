@@ -1485,6 +1485,9 @@ impl Session {
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
+        // Filter before numbering items, including targeted relays. Skipping a
+        // feature must never leave a hole in another peer's reliable stream.
+        let radio = crate::action::is_audio(&item);
         let spawn = crate::progress::is_spawn(&item);
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
@@ -1493,6 +1496,9 @@ impl Session {
             let unturned = crate::repl::blast_without_turn(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
+                if radio && !p.agreed.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)) {
+                    continue;
+                }
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
@@ -1502,9 +1508,17 @@ impl Session {
                 all &= p.rel.push(item.clone());
             }
             all
+        } else if radio && !self.radio_sync() {
+            true
         } else {
             !spawn && self.rel.push(item)
         }
+    }
+
+    fn radio_sync(&self) -> bool {
+        // Pre-stream items survive repeated Welcomes. Wait for the agreed
+        // stream so a new host agreement cannot inherit queued radio actions.
+        self.is_host() || (self.host_epoch.is_some() && self.host_agreement.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)))
     }
 
     /// Send an unreliable code-mod datagram: host to guest `to` (None: every guest),
@@ -2577,6 +2591,9 @@ impl Session {
                 p.last_heard = now;
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     // Each item passes the host's rules for its kind before the game has it.
                     match self.guard.admit_item(id, &item, now) {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
@@ -3003,6 +3020,9 @@ impl Session {
                     }
                 }
                 for item in self.rel.receive_at(frame, now) {
+                    if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
                         continue;
                     }
@@ -3359,6 +3379,11 @@ impl Link {
 
     pub fn is_host(&self) -> bool {
         self.with(|s| s.is_host())
+    }
+
+    /// Hosts publish their timeline. Guests follow only an agreed radio stream.
+    pub fn radio_sync(&self) -> bool {
+        self.with(|s| s.radio_sync())
     }
 
     /// [`Session::kick`].
