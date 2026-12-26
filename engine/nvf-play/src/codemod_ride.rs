@@ -9541,6 +9541,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_can_take_another_player_who_drives_off_its_bike() {
+        use crate::codemod_p2d::Phase2dBridge;
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
+
+        let (mut app, root) = aimed_owner_bike();
+        let world = app.world_mut();
+        let bridge = Phase2dBridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(1), TierKind::Gameplay);
+        world.insert_resource(bridge.clone());
+        world.entity_mut(root).insert((RideOwner(owner.clone()), crate::vehicle_custom::VehicleHandleToken(7)));
+        {
+            let mut ride = world.resource_mut::<RideToggle>();
+            ride.parked.entry(root).or_default();
+            assert!(ride.reserve_driver(root, 42));
+        }
+        world.run_system_cached(sync_ride_state).unwrap();
+        // The mod hears who drives, and names them with that generation.
+        let told = bridge.take_mount_events(&owner);
+        assert!(told.iter().any(|e| e.mounted && e.mount.actor == 42), "{told:?}");
+        let m = bridge.actor_ride(&owner, 42).unwrap();
+        assert_eq!(world.resource::<RideToggle>().remote_generation(root), Some(m.generation));
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: owner.clone(),
+            command: Phase2dCommand::ForceMeshExit { token: m.token, actor: 42, generation: m.generation },
+        }]);
+        assert!(bridge.mesh_exit_requested(42, 7, m.generation));
+        // As the host's seats do then (`vehicle_passengers::release_mesh_passengers`).
+        world.resource_mut::<RideToggle>().release_driver(root);
+        bridge.confirm_mesh_exit(42, m.generation);
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert!(bridge.actor_ride(&owner, 42).is_none());
+        let told = bridge.take_mount_events(&owner);
+        assert!(told.iter().any(|e| e.forced && !e.mounted && e.mount.actor == 42), "{told:?}");
+    }
+
+    #[test]
     fn guest_ride_snapshot_preserves_reverse_and_seat_frame() {
         use crate::codemod_p2d::Phase2dBridge;
         use fnv_codemod::phase2d::Phase2dHost;
