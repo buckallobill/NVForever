@@ -483,6 +483,8 @@ impl FallCounts {
                     return false;
                 }
             }
+            // A resend of the departing fall cannot fill a vacant slot.
+            self.vacant = false;
             self.fall = Some(fall);
             self.last = [None; 2];
         }
@@ -490,7 +492,6 @@ impl FallCounts {
         if last.is_some_and(|was| !newer(a.count, was)) {
             return false;
         }
-        self.vacant = false;
         *last = Some(a.count);
         true
     }
@@ -876,6 +877,9 @@ mod tests {
         let back = Act { what: player_throw(FallId { number: 3, ..fall }, Place::Interior(1), false, [5.0; 3]).unwrap(), ..launch };
         assert!(r.take(vec![back], now).is_empty(), "a Hello is not a departure");
         r.vacate(1);
+        // A reordered rest for the old fall may still reach another guest.
+        let delayed = Act { count: 0, ..rest };
+        let _ = r.take(vec![delayed], now);
         assert_eq!(r.take(vec![late, back, back, restarted], now), [back]);
     }
 
