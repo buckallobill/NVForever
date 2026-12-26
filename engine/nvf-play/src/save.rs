@@ -992,7 +992,15 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     // A co-op guest's are its own game's, as the world around them is.
     let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => solo.objects.clone(),
-        None => OwnedObjects::take(world),
+        None => {
+            let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes()).unwrap_or_default();
+            if let Some(name) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>()
+                .and_then(|bridge| bridge.overfull_trunk(world.resource::<SimState>(), &owed))
+            {
+                return Err(format!("Reduce the {name} trunk to {} stacks", fnv_save::MAX_CODEMOD_TRUNK_ITEMS));
+            }
+            OwnedObjects::take(world)
+        }
     };
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;

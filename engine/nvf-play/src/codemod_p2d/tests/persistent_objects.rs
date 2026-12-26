@@ -149,6 +149,29 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
 }
 
 #[test]
+fn trunk_overflow_is_detected_before_the_snapshot_is_queued() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    for i in 0..=fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
+        assert!(b.overfull_trunk(&sim, &[]).is_none());
+        let item = FormId(0x1000 + i as u32);
+        sim.forms.upsert_runtime_base(misc_item(item));
+        sim.world.add_item(id, item, 1).unwrap();
+    }
+    assert!(b.overfull_trunk(&sim, &[]).is_some());
+    sim.world.remove_item(id, FormId(0x1000), 1).unwrap();
+    assert!(b.overfull_trunk(&sim, &[]).is_none());
+    // One the save would add for a guest that has not answered counts; more of a stack does not.
+    assert!(b.overfull_trunk(&sim, &[(t.get(), 0x1000, 1)]).is_some());
+    assert!(b.overfull_trunk(&sim, &[(t.get(), 0x1001, 1), (t.get() + 1, 0x1000, 1)]).is_none());
+}
+
+#[test]
 fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);

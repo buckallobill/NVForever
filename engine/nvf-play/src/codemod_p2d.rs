@@ -2401,6 +2401,27 @@ impl Phase2dBridge {
         }
     }
 
+    /// The vehicle whose trunk has more stacks than a save keeps, `owed` as in
+    /// [`Self::save_section_with`].
+    pub(crate) fn overfull_trunk(&self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Option<String> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            return None;
+        }
+        for v in st.vehicles.values().chain(&st.returning).filter(|v| v.trunk_initialized) {
+            let Some(id) = existing_trunk(v, sim) else { continue };
+            if let Ok(inv) = sim.world.inspect_inventory(id) {
+                let plain = |item: u32| inv.groups().any(|(id, e, _)| id.0 == item && e == fnv_sim::inventory::Extra::default());
+                let new: std::collections::BTreeSet<u32> = owed.iter()
+                    .filter(|o| o.0 == v.token.get() && !plain(o.1)).map(|o| o.1).collect();
+                if inv.groups().count() + new.len() > fnv_save::MAX_CODEMOD_TRUNK_ITEMS {
+                    return Some(v.spec.name.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// This game's own objects. A co-op guest's are those it had when it joined, never the
     /// host's.
     pub fn build_save_section(&self, sim: &crate::sim::SimState) -> Option<CodemodVehiclesSection> {
