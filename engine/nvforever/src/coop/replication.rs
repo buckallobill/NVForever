@@ -1453,8 +1453,12 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }) {
                 vals.push(p.clone());
             }
+            // Life precedes Pose. A new life can rest in the very same pose.
+            let mut life_changed = false;
             for v in vals {
-                if shadow.take(n.reference, &v) || forced.contains(&n.reference) {
+                let changed = shadow.take(n.reference, &v);
+                life_changed |= changed && matches!(v, Value::Life { .. });
+                if changed || forced.contains(&n.reference) || (life_changed && matches!(v, Value::Pose { .. })) {
                     changes.push(Change { reference: n.reference, value: v });
                 }
             }
@@ -2021,6 +2025,11 @@ fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, resi
             r.host_took.remove(&c.reference);
             r.shared.insert(c.reference, (s.base.0, s.count));
         }
+    }
+    // [design] Death bypasses knockdown matching. Retire both queues
+    // before the new life's pose arrives, never on a forced repeat.
+    if matches!(c.value, Value::Life { .. }) {
+        r.forget_pose(c.reference);
     }
     if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. } | Value::Item { .. }) && !sim.is_actor(c.reference) {
         r.refreshed.push(c.reference);
@@ -6004,6 +6013,30 @@ mod tests {
         w.resource_mut::<Coop>().repl.slow.entry(BODY).or_default().dead = true;
         tell_pose(&mut w, vec![]);
         assert!(corpses_frame(&mut w, 0.1));
+    }
+
+    #[test]
+    fn death_retires_a_knockdown_pose_but_a_life_resend_keeps_the_corpse_pose() {
+        let (mut w, _) = guest_by_a_body(true, 0, -300.0);
+        w.insert_resource(nvf_play::script::ScriptState::over_plugins(&[]));
+        tell_down(&mut w, true);
+        tell_pose(&mut w, vec![]);
+        assert!(!corpses_frame(&mut w, 0.1));
+        assert!(w.resource::<Coop>().repl.waits_to_lay(BODY));
+        tell_pose(&mut w, vec![]);
+
+        let mut sim = gun_world();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let world = World::new();
+        let mut commands = Commands::new(&mut queue, &world);
+        let life = Change { reference: BODY, value: Value::Life { dead: true } };
+        let mut coop = w.resource_mut::<Coop>();
+        let r = &mut coop.repl;
+        assert!(apply_heard(&mut sim, r, &life, None, &mut commands));
+        assert!(!r.waits_to_lay(BODY) && !r.poses_in.contains_key(&BODY));
+        r.poses_in.insert(BODY, (0.1, vec![]));
+        assert!(!apply_heard(&mut sim, r, &life, None, &mut commands));
+        assert!(r.poses_in.contains_key(&BODY));
     }
 
     #[test]

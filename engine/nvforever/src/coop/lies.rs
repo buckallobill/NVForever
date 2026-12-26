@@ -263,13 +263,16 @@ pub(super) struct Heard {
     count: Option<u16>,
     /// After a rise or another push a whole pose may belong to the fall before.
     again: bool,
+    /// [design] An early rest is ambiguous until a periodic resend confirms it.
+    confirm_after: Option<f32>,
 }
 
 impl Heard {
     pub fn told(&mut self, lie: &Lie, count: u16, now: f32) {
-        if self.newest.is_none() && self.count == Some(count) {
+        if self.newest.is_none() && self.count == Some(count) && self.confirm_after.is_none_or(|at| now < at) {
             return; // A repeat of the state we just retired.
         }
+        self.confirm_after = None;
         let mut at = now;
         if let Some(&(last, _)) = self.kept.back() {
             if now - last > HOLD || (!lie.at_rest && self.newest.is_some_and(|l| l.at_rest)) {
@@ -300,6 +303,7 @@ impl Heard {
     /// A rise ends the fall. On another push the new motion can beat the throw here.
     pub fn restart(&mut self, pushed: bool, now: f32) {
         self.again = true;
+        self.confirm_after = None;
         if pushed && self.kept.back().is_some_and(|(at, _)| now - at <= HOLD) && self.lies(0.0, now).is_none() {
             return;
         }
@@ -327,6 +331,9 @@ impl Heard {
     pub fn began(&mut self, now: f32) {
         if self.again && self.newest.is_some_and(|l| l.at_rest) && self.kept.back().is_some_and(|(at, _)| *at < now) {
             self.restart(false, now);
+            // A final get-up sample is sent once. A continuing rest is sent
+            // every second with the same count. Ignore the initial burst.
+            self.confirm_after = Some(now + HOLD);
         }
     }
 
@@ -727,6 +734,26 @@ mod tests {
         assert_eq!(c.next(2.5, true, true), None, "nothing to play");
         assert!(!c.had_throw(0.0));
         assert!(acts::CopyActs::default().lies.lies(0.0, 2.5).is_none());
+    }
+
+    #[test]
+    fn a_repeated_rest_can_confirm_the_second_fall() {
+        let mut heard = Heard::default();
+        let old = lie([5.0; 3], Quat::IDENTITY, true);
+        let new = lie([90.0; 3], Quat::IDENTITY, true);
+        heard.told(&old, 1, 0.0);
+        heard.restart(false, 0.1);
+        heard.told(&new, 2, 1.0);
+        heard.began(1.1);
+        heard.told(&new, 2, 1.1);
+        assert!(heard.lies(1.1, 1.1).is_none());
+        heard.told(&new, 2, 2.0);
+        assert_eq!(heard.lies(1.1, 2.0), Some(new));
+        assert!(heard.accepts(Some(&new.pelvis), 2.0));
+        assert!(!heard.accepts(Some(&old.pelvis), 2.0));
+        heard.restart(false, 2.1);
+        heard.told(&new, 2, 3.0);
+        assert!(heard.lies(2.1, 3.0).is_none());
     }
 
     #[test]
