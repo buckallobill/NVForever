@@ -188,17 +188,39 @@ these go in one.
 
 ## A player's fall
 
-[design] Feature 5983 revision 1 is optional on each link. Its kind-32 body holds
-one player act. Tags 7 and 8 on 6398 remain the host's NPCs'. The host checks
-the sender, drops copies and relays to the other subscribers, even when it
-cannot see the player. The usual act rate and packet limits apply.
-The host counts accepted acts per slot and tag on relay, so other guests
-can follow a player whose own game started counting from zero again.
+[design] Feature 5983 revision 1 is optional per link. Tags 1–8 on 6398
+stay unchanged. Kind 32 on 5983 starts with a byte selecting the body.
+For 255, send a challenge and nonce (u64 each) and generation (u32).
+A guest asks with a fresh challenge, its session nonce and generation zero.
+The host echoes the challenge with its own random nonce and the assigned
+generation. Until answered, retry the request and send pings in place of
+state. The lobby admission token stays private to the handshake.
+
+[design] A new occupant or a recognized restart advances the generation.
+A repeated Hello retains it. A different guest process reusing both token
+and address must return the offered generation in a valid state or act
+before displacing the active one. A host change invalidates every old stream.
+
+[observed: net.rs, decode] The core state reader rejects extra bytes.
+[design] For byte 0, send the 16-byte identity below followed by the
+kind-4 fields starting at the player id. Zero in the fall number means
+no ordinary knockdown, including during revival, death or loading.
+A plain state never authorizes a shove. Older links keep the core packet.
+The host supplies the generation even when relaying an older guest's state,
+with no fall number. Within a generation, take only newer state sequences.
+A new generation retires the previous puppet even if the goodbye was lost.
+
+[design] Byte 1 is the act count. The two acts travel singly on 5983
+under the usual rate, size and ownership checks. Relay the owner's counts unchanged. Compare counts per
+fall and tag, independently of reliable stream resets. Only the exact fall
+in the latest lying state can use a queued act, including one heard before
+the roster. A new lying state can name a different fall even without a
+standing sample in between.
 
 | Tag | After the player and wrapping count |
 |---|---|
-| 9 | Place as in player state, then 0 for a launch or 1 for another push, then three signed 16-bit velocities in whole game units per second |
-| 10 | Place, then the tag 8 body at rest |
+| 9 | Host run (u64), slot generation and fall number (u32 each), place, 0 for launch or 1 for a further push, then three signed 16-bit velocities in whole game units per second |
+| 10 | Same identity and place, then the tag 8 body at rest |
 
 [design] The player's game tells each shove it takes once, whatever caused it.
 Skip a zero or non-finite shove. Limit each axis to 4096 units/s and reject
@@ -210,8 +232,11 @@ With a lost packet or no agreement, the ordinary fall still works.
 
 [design] While lying still, tell the resting pose again for late arrivals.
 Move a copy as one piece only if it lay before it was drawn here or out of
-sight, within 4096 units of its player's feet. A resting pose never launches
-a body. Discard pending work on departure, loading, loss or a change of place.
+sight for half a second of consecutive eligible checks, within 4096 units
+of its player's feet. Wait for loaded collision and rebuild awake to settle
+on local ground. A resting pose never launches a body. Discard pending
+work on departure, loading, loss or a change of place. Retire the live
+body and its cached pose before a reference passes to another occupant.
 Start the get-up over the local body and close the gap to the player's feet
 and heading during the rising part of the clip.
 

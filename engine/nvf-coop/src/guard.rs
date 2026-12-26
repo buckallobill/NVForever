@@ -558,6 +558,7 @@ impl Guard {
                     None => Ok(None),
                 }
             }
+            Msg::FallRun { run, .. } => bounded(*run == 0),
             Msg::Ping | Msg::Bye { .. } => Ok(None),
         }
     }

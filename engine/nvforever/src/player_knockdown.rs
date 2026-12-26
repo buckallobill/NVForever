@@ -88,6 +88,12 @@ impl PlayerKnockdown {
         self.revive_lying() || self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Lying))
     }
 
+    /// [design] Count the transition here even when no shove or rig exists.
+    /// Reviving also reports lying but cannot authorize a launch or a rest.
+    pub(crate) fn fall_number(&self) -> Option<u32> {
+        (self.lying() && !self.revive_lying()).then_some(self.shown)
+    }
+
     /// The body lies as a ragdoll: `player_body.rs` leaves it alone. A duel's loser is
     /// left lying until the get-up clip shows in full (the clip runs meanwhile,
     /// `idles.rs`): the body would stand for a moment under the camera first (#5983).
@@ -305,7 +311,10 @@ fn watch(
         let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
         let shove = rt.game.take_shove(me);
-        tell.shove(shove, false);
+        kd.shown += 1;
+        if !kd.reviving {
+            tell.shove(kd.shown, shove, false);
+        }
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
             c.velocity = v;
         }
@@ -327,7 +336,6 @@ fn watch(
                 (None, _) => ": no ragdoll, the player stays where they are".into(),
             }
         );
-        kd.shown += 1;
         // The camera as the player fell (the eye in first person): it stays there.
         let held = cams.single().ok().copied();
         // A co-op revive: followed from the side the camera already looks from.
@@ -354,7 +362,9 @@ fn watch(
     match &mut d.phase {
         Phase::Lying if k.lying() => {
             if let Some(dv) = rt.game.take_shove(me) {
-                tell.shove(Some(dv), true);
+                if !d.revive {
+                    tell.shove(kd.shown, Some(dv), true);
+                }
                 if let Some((pelvis, _)) = d.body.as_ref().and_then(|(_, rig)| pelvis_head(rig, &globals)) {
                     pushes.write(nvf_play::combat::ActorPush { form_id: me.0, point: pelvis, dv });
                 }

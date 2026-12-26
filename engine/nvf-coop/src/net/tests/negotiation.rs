@@ -96,6 +96,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let mut clock = Instant::now();
     let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
     run(&mut [&mut host, &mut new, &mut old, &mut other], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    host.receive(clock);
     let ids = [&new, &old, &other].map(|g| g.id().unwrap());
     let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { from, acts } = e { Some((from, acts)) } else { None }).collect::<Vec<_>>();
     let power = Act { who: Who::Npc(9), count: 4, what: What::Attack(Attack { kind: attack::POWER_FORWARD, ..Attack::default() }) };
@@ -179,7 +180,12 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
     let mut now = Instant::now();
     run(&mut [&mut host, &mut a, &mut b, &mut old], &mut now, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| s.iter().any(|e| matches!(e, Event::Welcomed(_)))));
     let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
-    let what = acts::player_throw(state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
+    host.receive(now);
+    a.receive(now);
+    b.receive(now);
+    let fall = a.fall_id(1).unwrap();
+    assert!(old.fall_id(1).is_none());
+    let what = acts::player_throw(fall, state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
     let own = |id| Act { who: Who::Player(id), count: 1, what };
     let id = a.id().unwrap();
     let msg = Msg::Acts(vec![own(id)]);
@@ -196,35 +202,156 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
     a.send_own_act(1, what);
     host.receive(now);
     assert_eq!(heard(&mut host), [own(id)]);
-    host.send_own_act(1, what);
+    let host_fall = host.fall_id(1).unwrap();
+    let host_launch = acts::player_throw(host_fall, state(0.0).place, false, [200.0, 0.0, 100.0]).unwrap();
+    host.send_own_act(1, host_launch);
     assert_eq!(host.sent.borrow().get(&addr(4)).copied(), before);
     for g in [&mut a, &mut b, &mut old] {
         g.receive(now);
     }
-    assert_eq!(heard(&mut a), [own(0)]);
-    assert_eq!(heard(&mut b), [own(id), own(0)]);
+    let launched = Act { what: host_launch, ..own(0) };
+    assert_eq!(heard(&mut a), [launched]);
+    assert_eq!(heard(&mut b), [own(id), launched]);
     assert!(heard(&mut old).is_empty());
     old.send_own_act(1, what);
     host.receive(now);
     assert!(heard(&mut host).is_empty());
-    // Its game restarts in the same slot. Only the host knows the sender started over.
-    host.acts_in.forget(id);
-    a.send_own_act(1, what);
+    // A repeated Hello does reset the reliable stream. It cannot make a
+    // further push new, even to a guest hearing the host relay it.
+    let push = acts::player_throw(fall, state(0.0).place, true, [5.0; 3]).unwrap();
+    a.send_own_act(2, push);
     host.receive(now);
     b.receive(now);
-    assert_eq!(heard(&mut b), [Act { count: 2, ..own(id) }]);
+    let pushed = Act { count: 2, what: push, ..own(id) };
+    assert_eq!(heard(&mut host), [pushed]);
+    assert_eq!(heard(&mut b), [pushed]);
+    let Role::Guest { token, .. } = &a.role else { panic!() };
+    let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: String::new(), offer: a.offer.clone() });
+    host.handle(&hello(*token), addr(2), now);
+    a.send_own_act(2, push);
+    host.receive(now);
+    b.receive(now);
+    assert!(heard(&mut host).is_empty() && heard(&mut b).is_empty());
+    // The first delivery of an old act cannot claim the restarted slot.
+    host.handle(&hello(*token ^ 0x5555), addr(2), now);
+    a.send_own_act(3, push);
+    host.receive(now);
+    b.receive(now);
+    assert!(heard(&mut host).is_empty() && heard(&mut b).is_empty());
     // A late subscriber gets the ordinary lying state and no old impulse.
     let mut late = guest(&hub, 5);
-    host.set_state(PlayerState { flags: flag::LYING, ..state(1.0) });
+    host.set_state(PlayerState { fall: Some(host_fall), flags: flag::LYING, ..state(1.0) });
     run(&mut [&mut host, &mut late], &mut now, Duration::from_millis(10), |seen| {
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Acts { .. })));
-        seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state } if state.has(flag::LYING)))
+        seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state } if state.has(flag::LYING) && state.fall == Some(host_fall)))
     });
     let lie = acts::Lie { pelvis: crate::repl::PoseBone::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: None, left_up: None };
-    let rest = acts::What::PlayerRest { place: state(1.0).place, lie };
+    let rest = acts::What::PlayerRest { fall: host_fall, place: state(1.0).place, lie };
     host.send_own_act(1, rest);
     late.receive(now);
     assert_eq!(heard(&mut late), [Act { what: rest, ..own(0) }]);
+    old.receive(now);
+    assert!(old.take_events().iter().any(|e| matches!(e, Event::State { state, .. } if state.has(flag::LYING) && state.fall.is_none())));
+}
+
+#[test]
+fn a_run_request_alone_cannot_replace_the_current_player() {
+    let (_, mut host, guest, now) = host_with_raw_guest();
+    let old = guest.fall_id(1).unwrap();
+    let nonce = guest.fall_client.wrapping_add(1).max(1);
+    let ask = |nonce| encode(&Msg::FallRun { challenge: 11, nonce, run: 0 });
+    let tell = |fall, seq| encode(&Msg::State { id: 1, seq, state: PlayerState { fall: Some(fall), flags: flag::LYING, ..state(1.0) } });
+    host.handle(&ask(nonce), addr(2), now);
+    let (_, run) = host.peers[0].fall_offer.unwrap();
+    host.handle(&ask(nonce), addr(2), now);
+    assert_eq!(host.fall_runs[1], old.run);
+    assert!(host.take_events().is_empty());
+    let next = FallId { run, ..old };
+    host.handle(&tell(next, 1), addr(2), now);
+    assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+    host.handle(&ask(guest.fall_client), addr(2), now);
+    host.handle(&tell(old, 100), addr(2), now);
+    assert!(host.take_events().is_empty());
+    host.handle(&tell(next, 2), addr(2), now);
+    assert!(matches!(host.take_events().as_slice(), [Event::State { state, .. }] if state.fall == Some(next)));
+}
+
+#[test]
+fn an_older_guest_or_host_keeps_the_ordinary_lying_state() {
+    for older_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let (mut sender, mut observer) = (guest(&hub, 2), guest(&hub, 3));
+        if older_host {
+            host.offer.without_feature(features::PLAYER_THROW);
+        } else {
+            sender.offer.without_feature(features::PLAYER_THROW);
+        }
+        let lying = PlayerState { flags: flag::LYING, ..state(1.0) };
+        sender.set_state(lying);
+        host.set_state(lying);
+        let mut now = Instant::now();
+        run(&mut [&mut host, &mut sender, &mut observer], &mut now, Duration::from_millis(10), |seen| {
+            seen[1].contains(&Event::State { id: 0, state: lying })
+                && seen[2].iter().any(|e| matches!(e, Event::State { id, state } if *id != 0 && *state == lying))
+        });
+        assert!(sender.fall_id(1).is_none());
+    }
+}
+
+#[test]
+fn numbered_states_cannot_rewind_across_falls_slots_or_host_loads() {
+    let (_, host, mut observer, now) = host_with_raw_guest();
+    let first = FallId { host: host.fall_host, run: 1, number: 1 };
+    let packet = |stamp, seq| Msg::State { id: 2, seq, state: PlayerState { fall: Some(stamp), flags: flag::LYING, ..state(1.0) } };
+    let old = packet(first, 1);
+    let bytes = encode(&old);
+    assert_eq!(extension(&bytes).unwrap().0, features::PLAYER_THROW);
+    assert_eq!(decode(&bytes), Some(old));
+    assert!((0..bytes.len()).all(|end| decode(&bytes[..end]).is_none()));
+    let push = |fall| encode(&Msg::Acts(vec![Act {
+        who: Who::Player(2), count: 1, what: acts::player_throw(fall, state(1.0).place, true, [4.0; 3]).unwrap(),
+    }]));
+    // A relay need not wait for a roster entry. It makes no peer.
+    observer.handle(&push(first), addr(1), now);
+    assert!(!observer.peers.iter().any(|p| p.id == 2));
+    assert!(observer.take_events().iter().any(|e| matches!(e, Event::Acts { .. })));
+    observer.handle(&bytes, addr(1), now);
+    observer.handle(&encode(&packet(FallId { number: 2, ..first }, 500)), addr(1), now);
+    observer.take_events();
+    observer.handle(&bytes, addr(1), now);
+    assert!(observer.take_events().is_empty(), "no large-gap restart on a tagged state");
+    // A missed Bye and a new occupant, then a late state and push.
+    let next = FallId { run: 2, ..first };
+    observer.handle(&encode(&packet(next, 100)), addr(1), now);
+    let events = observer.take_events();
+    assert!(events.contains(&Event::Restarted { id: 2 }));
+    assert!(events.iter().any(|e| matches!(e, Event::State { state, .. } if state.fall == Some(next))));
+    observer.handle(&encode(&packet(first, 501)), addr(1), now);
+    observer.handle(&push(first), addr(1), now);
+    assert!(observer.take_events().is_empty());
+    observer.handle(&push(next), addr(1), now);
+    assert!(observer.take_events().iter().any(|e| matches!(e, Event::Acts { .. })));
+    observer.handle(&encode(&Msg::Restarting), addr(1), now);
+    assert!(observer.peers.iter().all(|p| p.last_seq.is_none()));
+    let id = observer.id().unwrap();
+    let Role::Guest { token, .. } = observer.role else { panic!() };
+    observer.handle(&encode(&Msg::Welcome { id, proof: secret().answer(token, Some(id)), agreed: Offer::default() }), addr(1), now);
+    let challenge = observer.fall_query.unwrap().0;
+    let fresh = FallId { host: first.host.wrapping_add(1).max(1), ..first };
+    let answer = |challenge, nonce| encode(&Msg::FallRun { challenge, nonce, run: 1 });
+    observer.handle(&answer(challenge ^ 1, first.host), addr(1), now);
+    assert!(observer.fall_id(1).is_none());
+    observer.handle(&answer(challenge, fresh.host), addr(1), now);
+    observer.take_events();
+    observer.handle(&bytes, addr(1), now);
+    observer.handle(&push(first), addr(1), now);
+    assert!(observer.take_events().is_empty());
+    observer.handle(&encode(&packet(fresh, 1)), addr(1), now);
+    observer.handle(&push(fresh), addr(1), now);
+    let events = observer.take_events();
+    assert!(events.iter().any(|e| matches!(e, Event::State { state, .. } if state.fall == Some(fresh))));
+    assert!(events.iter().any(|e| matches!(e, Event::Acts { .. })));
 }
 
 #[test]

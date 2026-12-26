@@ -66,7 +66,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::acts::{self, Act, Receiver as ActsReceiver, Who};
+use crate::acts::{self, Act, FallId, Receiver as ActsReceiver, Who};
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
 use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::sneak::{self, Receiver as SneakReceiver, Sender as SneakSender, SneakView};
@@ -592,6 +592,9 @@ pub mod attack {
 /// state's counter is still higher, and the other side plays one more of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerState {
+    /// On 5983 only. A zero number carries the slot generation on the wire
+    /// but is removed before the game sees the state.
+    pub fall: Option<FallId>,
     pub place: Place,
     /// Feet position, game units, Z up.
     pub feet: [f32; 3],
@@ -717,7 +720,7 @@ pub mod more_flag {
 impl PlayerState {
     /// A state with nothing in hand and nothing worn.
     pub fn at(place: Place, feet: [f32; 3], yaw: f32) -> Self {
-        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
+        Self { fall: None, place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -827,6 +830,10 @@ pub enum Msg {
     /// What some actors did ([`crate::acts`]), optional kind-32 lane: the host's NPCs' to
     /// each guest near them, and a player's to every other player.
     Acts(Vec<Act>),
+    /// With run zero the guest asks with its session nonce and a fresh
+    /// challenge. The host echoes the challenge with its own nonce and
+    /// the generation it assigned this guest.
+    FallRun { challenge: u64, nonce: u64, run: u32 },
     /// What the host's NPCs know of the receiving guest's player ([`crate::sneak`]),
     /// optional kind-32 lane: from the host to that guest only, the newest wins.
     Sneak(SneakView),
@@ -848,7 +855,7 @@ impl Msg {
             Msg::Who => Kind::Who,
             Msg::Kicked { .. } => Kind::Kicked,
             Msg::State { .. } => Kind::State,
-            Msg::Ping => Kind::Ping,
+            Msg::Ping | Msg::FallRun { .. } => Kind::Ping,
             Msg::Bye { .. } => Kind::Bye,
             Msg::Restarting => Kind::Restarting,
             Msg::Names { .. } => Kind::Names,
@@ -1031,6 +1038,11 @@ struct Peer {
     /// The host's record of a guest: its address and token. Unused for a guest's peers.
     addr: Option<SocketAddr>,
     token: u64,
+    /// A guest can start a new process with the same admission token.
+    fall_client: Option<u64>,
+    /// Another process must use its offer before it can displace the
+    /// current one. A delayed request alone proves nothing.
+    fall_offer: Option<(u64, u32)>,
     last_heard: Instant,
     last_seq: Option<u32>,
     lost: bool,
@@ -1052,7 +1064,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, fall_client: None, fall_offer: None, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1218,9 +1230,13 @@ pub struct Session {
     /// The out-cold lane (#9276): the host's snapshot numbers, a guest's order check.
     out_cold_seq: u16,
     out_cold_in: OutColdReceiver,
-    /// Other guests keep hearing this slot through a restart of its game.
-    /// Count accepted pushes and rests separately for them across that restart.
-    fall_counts: [[u16; 2]; MAX_GUESTS + 1],
+    /// [design] On the host, the generation assigned to each slot. On a
+    /// guest, the generation of its own slot and the newest seen for each peer.
+    fall_runs: [u32; MAX_GUESTS + 1],
+    fall_serial: u32,
+    fall_host: u64,
+    fall_client: u64,
+    fall_query: Option<(u64, Option<Instant>)>,
 }
 
 impl Session {
@@ -1253,6 +1269,10 @@ impl Session {
 
     fn with(transport: Box<dyn Transport>, admission: Box<dyn Admission>, role: Role) -> Self {
         Self {
+            fall_host: if matches!(role, Role::Host) { new_token() } else { 0 },
+            fall_runs: [0; MAX_GUESTS + 1],
+            fall_serial: 1,
+            fall_client: new_token(),
             offer: Offer::default(),
             host_agreement: None,
             transport,
@@ -1294,7 +1314,7 @@ impl Session {
             stealth_in: StealthReceiver::default(),
             out_cold_seq: 0,
             out_cold_in: OutColdReceiver::default(),
-            fall_counts: [[0; 2]; MAX_GUESTS + 1],
+            fall_query: None,
         }
     }
 
@@ -1436,6 +1456,14 @@ impl Session {
             Role::Guest { host, .. } => *host,
             Role::Host => None,
         }
+    }
+
+    /// Name this player's knockdown without exposing the admission token.
+    pub fn fall_id(&self, number: u32) -> Option<FallId> {
+        let id = self.id()?;
+        let run = if id == 0 { 1 } else { self.fall_runs[usize::from(id)] };
+        (run != 0 && self.fall_host != 0 && self.fall_query.is_none() && self.supports_peer(0, features::PLAYER_THROW))
+            .then_some(FallId { host: self.fall_host, run, number })
     }
 
     /// This game's newest player state; [`Session::tick`] sends it at [`SEND_HZ`].
@@ -2022,14 +2050,25 @@ impl Session {
                 return;
             }
         }
+        if let Some((challenge, sent)) = self.fall_query {
+            if sent.is_none_or(|at| now.saturating_duration_since(at) >= HELLO_EVERY) {
+                self.to_all(&Msg::FallRun { challenge, nonce: self.fall_client, run: 0 });
+                self.fall_query = Some((challenge, Some(now)));
+            }
+        }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
         if let (true, Some(id)) = (due, self.id()) {
             let msg = match self.state {
-                Some(state) => {
+                Some(mut state) if self.fall_query.is_none() => {
+                    // Never relabel a saved sample from an earlier agreement.
+                    let stamp = self.fall_id(0);
+                    state.fall = state.fall.filter(|f| {
+                        stamp == Some(FallId { number: 0, ..*f }) && !state.loading() && !state.has(flag::DOWN) && state.has(flag::LYING)
+                    }).or(stamp);
                     self.seq = self.seq.wrapping_add(1);
                     Msg::State { id, seq: self.seq, state }
                 }
-                None => Msg::Ping,
+                _ => Msg::Ping,
             };
             self.to_all(&msg);
             self.last_send = Some(now);
@@ -2203,6 +2242,9 @@ impl Session {
         if matches!(msg, Msg::RewardEarly(_)) && !self.supports(to, features::REWARD_EARLY) {
             return;
         }
+        if matches!(msg, Msg::FallRun { .. }) && !self.supports(to, features::PLAYER_THROW) {
+            return;
+        }
         if matches!(msg, Msg::Acts(a) if !self.supports(to, act_feature(a))) {
             return;
         }
@@ -2218,7 +2260,12 @@ impl Session {
         if matches!(msg, Msg::OutCold(_)) && !self.supports(to, features::OUT_COLD) {
             return;
         }
-        let bytes = encode(msg);
+        let bytes = match msg {
+            Msg::State { id, seq, state } if state.fall.is_some() && !self.supports(to, features::PLAYER_THROW) => {
+                encode(&Msg::State { id: *id, seq: *seq, state: PlayerState { fall: None, ..*state } })
+            }
+            _ => encode(msg),
+        };
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
         let _ = self.transport.send_to(&bytes, to);
@@ -2249,8 +2296,30 @@ impl Session {
             }
             return;
         };
+        // Check the run before a stale state can affect movement checks or
+        // an old act can advance the current occupant's count.
+        let stamp = match &msg {
+            Msg::State { state, .. } => {
+                if state.fall.is_none() && self.supports(from, features::PLAYER_THROW) {
+                    return;
+                }
+                state.fall
+            }
+            Msg::Acts(a) => a.first().and_then(Act::fall),
+            _ => None,
+        };
+        if let Some(fall) = stamp {
+            if fall.host != self.fall_host || self.fall_query.is_some() {
+                return;
+            }
+            if let Msg::Acts(a) = &msg {
+                if matches!(a[0].who, Who::Player(id) if !self.is_host() && fall.run < self.fall_runs[usize::from(id)]) {
+                    return;
+                }
+            }
+        }
         if self.is_host() {
-            self.host_handle(msg, from, now);
+            self.host_handle(msg, stamp, from, now);
         } else {
             self.guest_handle(msg, from, now);
         }
@@ -2351,10 +2420,30 @@ impl Session {
         self.events.push(e);
     }
 
-    fn host_handle(&mut self, mut msg: Msg, from: SocketAddr, now: Instant) {
+    fn host_handle(&mut self, mut msg: Msg, stamp: Option<FallId>, from: SocketAddr, now: Instant) {
         // The sender is the guest its address belongs to, whatever id the message names.
         let peer = self.peer_at(from);
+        let mut change = None;
+        if let Some(fall) = stamp {
+            let Some(id) = peer else { return };
+            if fall.run != self.fall_runs[usize::from(id)] {
+                let Some(i) = self.peers.iter().position(|p| p.id == id) else { return };
+                let Some((nonce, run)) = self.peers[i].fall_offer else { return };
+                if run != fall.run {
+                    return;
+                }
+                change = Some((i, id, nonce, run));
+            }
+        }
         if self.guard.check(from, peer, &mut msg, now) == Verdict::Accept {
+            if let Some((i, id, nonce, run)) = change {
+                let p = &mut self.peers[i];
+                p.fall_client = Some(nonce);
+                p.fall_offer = None;
+                p.last_seq = None;
+                self.fall_runs[usize::from(id)] = run;
+                self.push_event(Event::Restarted { id });
+            }
             self.host_take(msg, peer, from, now);
         }
     }
@@ -2399,6 +2488,7 @@ impl Session {
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    let changed = p.agreed.as_ref().is_some_and(|a| a.has(features::PLAYER_THROW) != agreed.has(features::PLAYER_THROW));
                     p.agreed = Some(agreed.clone());
                     // A known token from another port on this PC is the same game's next
                     // run: split screen's player 2 hands over to a new process with its
@@ -2406,12 +2496,20 @@ impl Session {
                     // its port. A network guest at a new address may be the same game a
                     // router moved, so only a new token says so there [design].
                     let next_run = p.token == token && from.ip().is_loopback() && p.addr.is_some_and(|a| a != from);
-                    let restarted = p.token != token || next_run;
+                    let restarted = p.token != token || next_run || changed;
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
-                    // A game started again counts its states from the start.
-                    p.last_seq = None;
+                    // A duplicate Hello cannot roll back a numbered fall.
+                    if restarted || !agreed.has(features::PLAYER_THROW) {
+                        p.last_seq = None;
+                    }
+                    if restarted {
+                        p.fall_client = None;
+                        p.fall_offer = None;
+                        self.fall_serial += 1;
+                        self.fall_runs[usize::from(p.id)] = self.fall_serial;
+                    }
                     p.name = name;
                     let id = p.id;
                     // A Hello starts the reliable stream again (the guest may have started
@@ -2454,6 +2552,8 @@ impl Session {
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
                 let send_diag = agreed.has(features::JOIN_DIAG);
                 self.guard.drop_guest(id);
+                self.fall_serial += 1;
+                self.fall_runs[usize::from(id)] = self.fall_serial;
                 self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
@@ -2481,6 +2581,19 @@ impl Session {
                 }
             }
             Msg::JoinDiag(_) => {}
+            Msg::FallRun { challenge, nonce, .. } => {
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                let run = if *p.fall_client.get_or_insert(nonce) == nonce {
+                    self.fall_runs[usize::from(p.id)]
+                } else if let Some((_, run)) = p.fall_offer.filter(|&(client, _)| client == nonce) {
+                    run
+                } else {
+                    self.fall_serial += 1;
+                    p.fall_offer = Some((nonce, self.fall_serial));
+                    self.fall_serial
+                };
+                self.sock_send(&Msg::FallRun { challenge, nonce: self.fall_host, run }, from);
+            }
             Msg::State { seq, state, .. } => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
                     self.sock_send(&Msg::Who, from);
@@ -2490,7 +2603,7 @@ impl Session {
                 let id = p.id;
                 let block_hits = p.block_hits;
                 let back = std::mem::take(&mut p.lost);
-                let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
+                let stale = p.last_seq.is_some_and(|s| if state.fall.is_some() { !newer(seq, s) } else { !fresh(seq, s) });
                 if !stale {
                     p.last_seq = Some(seq);
                 }
@@ -2501,11 +2614,15 @@ impl Session {
                     return;
                 }
                 // The blows its block took are the host's count, not the guest's.
-                let state = PlayerState { blocks: block_hits, ..state };
+                // Even an older sender occupies a new generation. It cannot
+                // authorize an act on a newer observer.
+                let stamp = FallId { host: self.fall_host, run: self.fall_runs[usize::from(id)], number: 0 };
+                let mut state = PlayerState { blocks: block_hits, fall: state.fall.or(Some(stamp)), ..state };
                 let relay = Msg::State { id, seq, state };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
                 }
+                state.fall = state.fall.filter(|f| f.number != 0);
                 self.push_event(Event::State { id, state });
             }
             Msg::Ping => {
@@ -2657,15 +2774,7 @@ impl Session {
             // state would get there first.
             Msg::Acts(acts) => {
                 if let Some(from) = peer {
-                    let mut acts = self.acts_in.take(acts, now);
-                    if let [a] = acts.as_mut_slice() {
-                        if a.player_fall() {
-                            let rest = matches!(a.what, acts::What::PlayerRest { .. });
-                            let count = &mut self.fall_counts[usize::from(from)][usize::from(rest)];
-                            *count = count.wrapping_add(1);
-                            a.count = *count;
-                        }
-                    }
+                    let acts = self.acts_in.take(acts, now);
                     if !acts.is_empty() {
                         self.relay_from(from, &Msg::Acts(acts.clone()));
                         self.push_event(Event::Acts { from, acts });
@@ -2797,7 +2906,12 @@ impl Session {
                 self.host_build = Some(build.clone());
                 return;
             }
-            Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
+            Msg::Welcome { agreed, id: given, .. } => {
+                if self.host_agreement.as_ref().is_none_or(|old| old.has(features::PLAYER_THROW) != agreed.has(features::PLAYER_THROW)) || *id != Some(*given) {
+                    self.fall_query = agreed.has(features::PLAYER_THROW).then(|| (new_token(), None));
+                }
+                self.host_agreement = Some(agreed.clone());
+            }
             Msg::Full { .. } | Msg::Kicked { .. } => {}
             Msg::Bye { id: 0 } if *restarting => {}
             _ if self.host_agreement.is_none() => return,
@@ -2809,6 +2923,11 @@ impl Session {
             // the game need a restart notice; first-time guests simply resume joining.
             if id.is_some() || self.pending_welcome.is_some() {
                 *restarting = true;
+                for peer in &mut self.peers {
+                    peer.last_seq = None;
+                }
+                self.fall_host = 0;
+                self.fall_runs.fill(0);
                 *last_heard = now;
                 self.pending_welcome = None;
                 self.host_agreement = None;
@@ -2901,15 +3020,51 @@ impl Session {
                 self.push_event(Event::HostGone);
             }
             _ if self.pending_welcome.is_some() => {}
-            Msg::State { id: peer, seq, state } => {
+            Msg::FallRun { challenge, nonce: host, run } => {
+                let Some(id) = me else { return };
+                if run == 0 || self.fall_query.is_none_or(|(asked, _)| asked != challenge) {
+                    return;
+                }
+                self.fall_query = None;
+                self.last_send = None;
+                if self.fall_host != host {
+                    self.fall_runs.fill(0);
+                    if self.fall_host != 0 {
+                        // The restart notice itself may have been lost.
+                        for p in &mut self.peers {
+                            p.last_seq = None;
+                        }
+                        for id in self.peers.iter().map(|p| p.id).collect::<Vec<_>>() {
+                            self.push_event(Event::Restarted { id });
+                        }
+                    }
+                    self.fall_host = host;
+                }
+                self.fall_runs[usize::from(id)] = run;
+            }
+            Msg::State { id: peer, seq, mut state } => {
                 if Some(peer) == me || peer as usize > MAX_GUESTS {
                     return;
+                }
+                if let Some(fall) = state.fall {
+                    let run = &mut self.fall_runs[usize::from(peer)];
+                    if fall.run < *run {
+                        return;
+                    }
+                    let replaced = *run != 0 && *run != fall.run;
+                    *run = fall.run;
+                    if replaced {
+                        if let Some(p) = self.peers.iter_mut().find(|p| p.id == peer) {
+                            p.last_seq = None;
+                            self.push_event(Event::Restarted { id: peer });
+                        }
+                    }
                 }
                 let joined = self.guest_peer(peer, now);
                 let p = self.peers.iter_mut().find(|p| p.id == peer).expect("just made");
                 p.last_heard = now;
                 let back = std::mem::take(&mut p.lost);
-                let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
+                let stale = p.last_seq.is_some_and(|s| if state.fall.is_some() { !newer(seq, s) } else { !fresh(seq, s) });
                 if !stale {
                     p.last_seq = Some(seq);
                 }
@@ -2920,6 +3075,7 @@ impl Session {
                     self.push_event(Event::Back(peer));
                 }
                 if !stale {
+                    state.fall = state.fall.filter(|f| f.number != 0);
                     self.push_event(Event::State { id: peer, state });
                 }
             }
@@ -3366,6 +3522,10 @@ impl Link {
         self.with(|s| s.move_host(to))
     }
 
+    pub fn fall_id(&self, number: u32) -> Option<FallId> {
+        self.with(|s| s.fall_id(number))
+    }
+
     pub fn set_state(&self, state: PlayerState) {
         self.with(|s| s.set_state(state));
     }
@@ -3724,6 +3884,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Who => b.push(6),
         Msg::Kicked { banned } => b.extend_from_slice(&[40, u8::from(*banned)]),
         Msg::Ping => b.push(7),
+        Msg::FallRun { challenge, nonce, run } => {
+            b.push(32);
+            b.extend_from_slice(&features::PLAYER_THROW.to_le_bytes());
+            b.extend_from_slice(&21u16.to_le_bytes());
+            b.push(255);
+            b.extend_from_slice(&challenge.to_le_bytes());
+            b.extend_from_slice(&nonce.to_le_bytes());
+            b.extend_from_slice(&run.to_le_bytes());
+        }
         Msg::Names { names } => {
             let names: Vec<_> = names.iter().take(MAX_GUESTS + 1).collect();
             b.extend_from_slice(&[21, names.len() as u8]);
@@ -3739,7 +3908,17 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(look);
         }
         Msg::State { id, seq, state } => {
-            b.extend_from_slice(&[4, *id]);
+            if let Some(fall) = state.fall {
+                // Zero and 255 cannot be act counts. Keep the core state
+                // layout (and all its validation) in one place.
+                b.push(32);
+                b.extend_from_slice(&features::PLAYER_THROW.to_le_bytes());
+                b.extend_from_slice(&[0, 0, 0]);
+                fall.write(&mut b);
+                b.push(*id);
+            } else {
+                b.extend_from_slice(&[4, *id]);
+            }
             b.extend_from_slice(&seq.to_le_bytes());
             let (kind, form) = match state.place {
                 Place::Interior(f) => (0u8, f),
@@ -3773,6 +3952,11 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 for v in [l.range, l.brightness, l.outer_deg, l.softness] {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
+            }
+            if state.fall.is_some() {
+                let len = MAGIC.len() + 5;
+                let size = (b.len() - len - 2) as u16;
+                b[len..len + 2].copy_from_slice(&size.to_le_bytes());
             }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
@@ -4022,7 +4206,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
 
 /// A player's knockdown travels alone. Never accept one smuggled over the older lane.
 fn act_feature(acts: &[Act]) -> u32 {
-    if acts.iter().any(Act::player_fall) { features::PLAYER_THROW } else { features::ACTS }
+    if acts.iter().any(|a| a.fall().is_some()) { features::PLAYER_THROW } else { features::ACTS }
 }
 
 /// [design] One optional feature payload per datagram, with no trailing bytes.
@@ -4038,6 +4222,18 @@ fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
 pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
     let rest = b.strip_prefix(&MAGIC)?;
     let (&kind, rest) = rest.split_first()?;
+    let (kind, rest, fall) = match extension(b) {
+        Some((features::PLAYER_THROW, [0, bytes @ ..])) => {
+            let (fall, state) = FallId::read(bytes)?;
+            (4, state, Some(fall))
+        }
+        Some((features::PLAYER_THROW, [255, bytes @ ..])) => {
+            let mut r = Reader(bytes);
+            let (challenge, nonce, run) = (r.u64()?, r.u64()?, r.u32()?);
+            return (challenge != 0 && nonce != 0 && r.0.is_empty()).then_some(Msg::FallRun { challenge, nonce, run });
+        }
+        _ => (kind, rest, None),
+    };
     let mut r = Reader(rest);
     let msg = match kind {
         1 => {
@@ -4067,6 +4263,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             let mut state = PlayerState::at(place, feet, yaw);
             state.pitch = pitch;
             state.flags = r.u8()?;
+            state.fall = fall;
             state.weapon = r.u32()?;
             state.attacks = r.u16()?;
             state.attack_kind = r.u8()?;
@@ -4083,6 +4280,9 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             state.pipboy = r.u8()?;
             state.furniture = r.u32()?;
             state.more = r.u8()?;
+            if fall.is_some_and(|f| f.number != 0) && (!state.has(flag::LYING) || state.has(flag::DOWN) || state.loading()) {
+                return None;
+            }
             state.emote = EmoteState { id: r.u8()?, variant: r.u8()?, phase: r.u8()?, step: r.u8()?, t: r.finite()? };
             if state.has(flag::LIGHT) {
                 let (kind, shadows) = (r.u8()?, r.u8()?);
@@ -5742,9 +5942,10 @@ mod tests {
         }
         raw.send_to(b"not a packet", addr(1)).unwrap();
         // A state naming guest 2, far away in the same place.
-        raw.send_to(&encode(&Msg::State { id: 2, seq: 1000, state: state(90_000.0) }), addr(1)).unwrap();
+        let tagged = |x| PlayerState { fall: a.fall_id(0), ..state(x) };
+        raw.send_to(&encode(&Msg::State { id: 2, seq: 1000, state: tagged(90_000.0) }), addr(1)).unwrap();
         // A plausible one naming guest 2: it is guest 1's.
-        raw.send_to(&encode(&Msg::State { id: 2, seq: 1001, state: state(5.0) }), addr(1)).unwrap();
+        raw.send_to(&encode(&Msg::State { id: 2, seq: 1001, state: tagged(5.0) }), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         let events = host.take_events();
