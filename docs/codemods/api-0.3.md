@@ -319,7 +319,9 @@ See [the choice handler](../../engine/nvf-play/src/codemod_p2c.rs#L2312-L2364).
   another actor is an error. On a co-op guest it answers for the guest.
 - **Is a use prompt on screen (`GetIsActivationPromptShown`, Luau, through `script.call`):**
   `script.call("GetIsActivationPromptShown", nil, {})` returns 1 while the thing under this
-  machine's crosshair shows its prompt and no menu is open. On a co-op guest it answers for
+  machine's crosshair shows its prompt and no menu is open. A mod's own prompt counts, also
+  the asking mod's: an interactable, a portal. The game's scripts asking the same are told
+  of the game's own prompts only. On a co-op guest it answers for
   the guest.
 - **Is somebody knocked down (`GetIsRagdolled`, Luau, through `script.call`):**
   `script.call("GetIsRagdolled", actor, {})` returns 1 from the moment `actor` (the player,

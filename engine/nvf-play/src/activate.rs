@@ -425,6 +425,10 @@ pub(crate) fn find_target(
         }
     }
     if let Some(m)=mounts {m.door_target(&sim,&play,&mut new);}
+    // What a code mod asking for the prompt is told: its own and other mods' too.
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.senses.any_prompt_shown = Some(new.as_ref().is_some_and(Targeted::prompted));
+    }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
     // (`crate::coop_social`) takes back a target this pick finds again every frame.

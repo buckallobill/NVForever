@@ -639,6 +639,54 @@ fn activation_prompt_shown_tracks_promoted_door_and_interaction_disabled_targets
     assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
 }
 
+/// A horse's own "Ride" stood on the screen twice: the mod that put it up asked whether a
+/// prompt was shown, was told no, and drew its line as well.
+#[test]
+fn a_code_mod_is_told_of_its_own_prompt_and_a_game_script_is_not() {
+    use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+    use fnv_codemod::phase3b::Phase3bHost as _;
+    let mut app = scene(&[]);
+    app.insert_resource(ScriptState::over_no_plugins());
+    app.insert_resource(State::new(PlayState::Playing));
+    app.insert_resource(crate::Location { world: 0, interior: None });
+    let bridge = crate::codemod_p3b::Phase3bBridge::new();
+    let owner = OwnerScope::new(SessionEpoch(1), "ride", InstanceGeneration(1), TierKind::Gameplay);
+    let id = bridge.register_interactable(&owner, fnv_codemod::phase3b::Interaction {
+        key: "horse".into(),
+        label: "Horse".into(),
+        action: "Ride".into(),
+        world: 0,
+        interior: None,
+        rig: None,
+        position: [60.0, 0.0, 100.0],
+        radius: 10.0,
+    }).unwrap();
+    app.insert_resource(bridge);
+    let asked = |app: &mut App| {
+        let ctx = fnv_game::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        script.rt.as_mut().unwrap().game.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]).unwrap().unwrap()
+    };
+    app.update();
+    assert_eq!(target(&app).map(|t| t.0), Some(id));
+    assert_eq!(asked(&mut app), XVal::Num(1.0));
+    assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
+
+    // The game's own prompt: both are told.
+    set_ray_target(&mut app, None, Some(CHEST_REF));
+    app.update();
+    assert_eq!(target(&app).map(|t| t.0), Some(CHEST_REF));
+    assert_eq!(asked(&mut app), XVal::Num(1.0));
+    assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+
+    // Neither: the player looks away.
+    set_ray_target(&mut app, Some(CHEST_REF), None);
+    app.world_mut().resource_mut::<Player>().heading += std::f32::consts::PI;
+    app.update();
+    assert_eq!(target(&app), None);
+    assert_eq!(asked(&mut app), XVal::Num(0.0));
+}
+
 /// Dynamic Interaction Prompts asks GetIsActivationPromptShown inside its OnCrosshairOn
 /// handler (`DIP_HandlerUDF.gek`) and shows its own prompt only when it answers 1. The
 /// answer is the new target's, never the last frame's: a look from nothing to a chest

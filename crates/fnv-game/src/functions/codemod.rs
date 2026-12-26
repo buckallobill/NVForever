@@ -252,11 +252,12 @@ impl Game<'_> {
             self.stop_idle(actor);
             return Some(Ok(XVal::from_value(Value::ZERO)));
         }
-        // Keep the same prompt semantics as the gameplay query in nvse_showoff5.
+        // As the gameplay query in nvse_showoff5, and a code mod's own prompt counts too.
         if name == "getisactivationpromptshown" {
             let shown = self
                 .senses
-                .activation_prompt_shown
+                .any_prompt_shown
+                .or(self.senses.activation_prompt_shown)
                 .unwrap_or(self.senses.crosshair_ref.is_some())
                 && self.menu.is_none();
             return Some(Ok(XVal::Num(f64::from(u8::from(shown)))));

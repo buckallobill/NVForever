@@ -66,6 +66,11 @@ pub struct Senses {
     /// when supplied by the play loop, `None` falling back to `crosshair_ref.is_some()`
     /// for headless callers) [design].
     pub activation_prompt_shown: Option<bool>,
+    /// The same with the prompts code mods put up themselves (their interactables and
+    /// portals), for a code mod that asks. Scripts of the game's own kind are not told of
+    /// those: one that draws a prompt for the crosshair's reference would draw it for a
+    /// reference that has none [design].
+    pub any_prompt_shown: Option<bool>,
     /// The reference the player holds with the grab (`nvf-play` grab.rs), told by the
     /// engine ([`Game::set_player_grab`]); `None` while the player holds nothing. Not
     /// part of the saved state: a grab ends with the frame the game is saved in.
@@ -117,7 +122,7 @@ impl Reticle {
 
 impl Default for Senses {
     fn default() -> Senses {
-        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, activation_prompt_shown: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new(), camera_movement: [0.0; 2] }
+        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, activation_prompt_shown: None, any_prompt_shown: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new(), camera_movement: [0.0; 2] }
     }
 }
 
@@ -831,6 +836,15 @@ mod player_grab_event_tests {
         // A code mod's script.call asks the same.
         let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
         assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+        g.menu = Some(1002);
+        assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
+        g.menu = None;
+
+        // It counts a code mod's own prompt, which the game's scripts do not know.
+        g.senses.activation_prompt_shown = Some(false);
+        g.senses.any_prompt_shown = Some(true);
+        assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+        assert_eq!(q(&mut g, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
         g.menu = Some(1002);
         assert_eq!(g.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(0.0))));
     }
