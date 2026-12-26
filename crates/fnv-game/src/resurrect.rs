@@ -148,7 +148,7 @@ pub struct ScriptedDeath {
     after: Option<(QuestState, BTreeMap<u16, Value>)>,
     /// Depth of the event, stage or standalone script that owns the open run.
     owner: u32,
-    /// The result of a repeatable stage has temporary locals only.
+    /// The killing stage entry, whether or not the quest allows repeats.
     result: Option<crate::data::UnitId>,
     /// The instance's current ScriptWait belongs to the killing run.
     waits: bool,
@@ -481,8 +481,7 @@ impl Game<'_> {
         if quest.is_none() && instance.is_none() {
             return None;
         }
-        let result = ctx.quest.filter(|q| self.data.quests.get(q).is_some_and(|d| d.repeated_stages()))
-            .and_then(|_| self.data.unit_by_key.get(ctx.unit.as_ref()).copied())
+        let result = ctx.quest.and_then(|_| self.data.unit_by_key.get(ctx.unit.as_ref()).copied())
             .filter(|&u| matches!(self.data.unit(u).unit.owner, fnv_script::UnitOwner::QuestStage { .. }));
         Some(ScriptedDeath { quest, instance, after: None, owner: self.script_runs, result, waits: false })
     }
@@ -515,13 +514,16 @@ impl Game<'_> {
         (quest, vars)
     }
 
-    /// [design] A later reset retires the old instance even if the same
+    /// [design] A later reset retires the old instance or stage result even if the same
     /// script immediately starts again. A reset inside the killing run
     /// still belongs to that run.
     pub(crate) fn scripted_quest_reset(&mut self, q: FormId) {
         let key = InstKey::Quest { quest: q };
         self.scripted_holds.remove(&key);
-        if let Some(d) = self.scripted_death.as_ref().filter(|d| d.after.is_some() && d.owns(key)) {
+        if let Some(d) = self.scripted_death.as_ref().filter(|d| {
+            let stage = d.result.is_some() && d.quest.as_ref().is_some_and(|(id, _)| *id == q);
+            d.after.is_some() && (d.owns(key) || stage)
+        }) {
             // A replacement wait belongs to another run. Only retire ours.
             if d.waits {
                 self.jip.waits.remove(&key);
@@ -610,10 +612,10 @@ impl Game<'_> {
                 }
             }
             tracing::info!("resurrect: the player's death was a script's: quest {q} is back as it stood before the kill (running {} -> {})", was.running, self.quest_state(q).running);
-        }
-        if let Some(unit) = kept.result {
-            self.scripted_stage_holds.retain(|_, until| now < *until);
-            self.scripted_stage_holds.insert(unit, now + SCRIPTED_DEATH_HOLD);
+            if let Some(unit) = kept.result.filter(|_| self.data.quests.get(&q).is_some_and(|d| d.repeated_stages())) {
+                self.scripted_stage_holds.retain(|_, until| now < *until);
+                self.scripted_stage_holds.insert(unit, now + SCRIPTED_DEATH_HOLD);
+            }
         }
         if let Some((k, before)) = kept.instance {
             // A finished effect has already dropped its instance. A replacement script

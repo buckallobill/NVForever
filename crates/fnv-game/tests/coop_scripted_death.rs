@@ -92,6 +92,10 @@ fn fixture() -> Fixture {
 
 /// The fixture with `source` as the quest's script.
 fn fixture_of(source: &str) -> Fixture {
+    fixture_with_result(source, "player.KillActor\n")
+}
+
+fn fixture_with_result(source: &str, result: &str) -> Fixture {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
     let path = root.join("script/functions.json");
     let table = FunctionTable::load(&path).unwrap();
@@ -106,7 +110,7 @@ fn fixture_of(source: &str) -> Fixture {
     let mut q = vec![sub(b"EDID", z("SynthFuseQuest")), sub(b"SCRI", SCRIPT.0.to_le_bytes().to_vec()), sub(b"DATA", data8)];
     q.push(sub(b"INDX", 10i16.to_le_bytes().to_vec()));
     q.push(sub(b"QSDT", vec![fnv_game::quest::STAGE_FAIL]));
-    q.extend(script_unit(&table, 0, "player.KillActor\n"));
+    q.extend(script_unit(&table, 0, result));
     q.push(sub(b"QSDT", vec![0]));
     q.extend(script_unit(&table, 0, "set SynthBeeps to SynthBeeps + 1\n"));
     for stage in [20i16, 30, 40] {
@@ -343,6 +347,59 @@ fn only_the_killing_entry_of_a_repeatable_stage_is_held() {
         assert_eq!(g.set_stage(QUEST, 10), repeat);
         assert_eq!(g.is_dead(FormId::PLAYER_REF), repeat);
     }
+}
+
+#[test]
+fn a_later_reset_retires_the_killing_stage_result() {
+    for repeat in [false, true] {
+        let mut f = fixture_with_result(SOURCE, "if SynthNear == 1\nplayer.KillActor\nStopQuest SynthFuseQuest\nendif\n");
+        // Off by default, so the reset and the killing result both leave it stopped.
+        f.data.quests.get_mut(&QUEST).unwrap().flags = if repeat { fnv_game::quest::ALLOW_REPEATED_STAGES } else { 0 };
+        let mut g = game(&f, true);
+        g.world.set_global(NEAR, 1.0).unwrap();
+        assert!(g.set_stage(QUEST, 20));
+        assert!(g.set_stage(QUEST, 10));
+        assert!(g.is_dead(FormId::PLAYER_REF));
+        assert!(!g.quest_state(QUEST).running);
+        g.run_source("ResetQuest SynthFuseQuest", Default::default()).unwrap();
+        g.resurrect_coop_player();
+        assert!(!g.is_dead(FormId::PLAYER_REF));
+        let q = g.quest_state(QUEST);
+        assert!(!q.running, "revive restarted the reset quest");
+        assert!(!q.completed && !q.failed);
+        assert!(q.stages_done.is_empty());
+        assert_eq!(q.stage(), 0);
+
+        // Only a repeat consults the hold. Record the stage safely first.
+        g.world.set_global(NEAR, 0.0).unwrap();
+        assert!(g.set_stage(QUEST, 10));
+        assert!(!g.is_dead(FormId::PLAYER_REF));
+        assert!(g.quest_state(QUEST).stages_done.contains(&10));
+        g.world.set_global(NEAR, 1.0).unwrap();
+        assert_eq!(g.set_stage(QUEST, 10), repeat);
+        assert_eq!(g.is_dead(FormId::PLAYER_REF), repeat);
+    }
+}
+
+#[test]
+fn a_reset_inside_the_killing_stage_is_undone_on_revive() {
+    let mut f = fixture_with_result(SOURCE, "player.KillActor\nStopQuest SynthFuseQuest\nResetQuest SynthFuseQuest\n");
+    f.data.quests.get_mut(&QUEST).unwrap().flags = fnv_game::quest::ALLOW_REPEATED_STAGES;
+    let mut g = game(&f, true);
+    assert!(g.set_stage(QUEST, 20));
+    assert!(g.set_stage(QUEST, 10));
+    assert!(g.is_dead(FormId::PLAYER_REF));
+    assert!(!g.quest_state(QUEST).running);
+    assert!(g.quest_state(QUEST).stages_done.is_empty());
+
+    g.resurrect_coop_player();
+    let q = g.quest_state(QUEST);
+    assert!(q.running && !q.completed && !q.failed);
+    assert_eq!(q.stages_done.into_iter().collect::<Vec<_>>(), [10, 20]);
+    assert!(g.set_stage(QUEST, 10));
+    assert!(!g.is_dead(FormId::PLAYER_REF));
+    assert!(!g.quest_state(QUEST).failed);
+    assert_eq!(glob(&g, BEEPS), 2.0);
 }
 
 #[test]
