@@ -456,6 +456,18 @@ impl Game<'_> {
         }
     }
 
+    /// A mod released an ordinary knockdown. Keep the rising state until
+    /// the renderer finishes the clip, even on a repeated release.
+    pub fn release_knockdown(&mut self, r: FormId) -> bool {
+        let Some(k) = self.knockout(r).filter(|k| k.cause.knockdown()) else { return false };
+        if k.lying() && !self.is_dead(r) && !self.paralysis_holds(r)
+            && !self.extra.get(&r).is_some_and(|e| e.unconscious)
+        {
+            self.begin_getting_up(r, k);
+        }
+        true
+    }
+
     /// The engine finished playing the actor's get-up clip: the knockout is over and it
     /// may move again.
     pub fn finish_getting_up(&mut self, r: FormId) {

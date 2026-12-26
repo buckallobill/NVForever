@@ -2808,6 +2808,8 @@ pub fn set_ragdoll(
         }
         let shove = phys.codemod_get_velocity(target_ref.0).unwrap_or_default();
         Ok(game.knock_down(target_ref, None, shove))
+    } else if game.release_knockdown(target_ref) {
+        Ok(true)
     } else if game.knockout(target_ref).is_some() {
         game.end_knockout(target_ref);
         Ok(true)
@@ -5862,6 +5864,11 @@ mod tests {
         assert_eq!(game.take_shove(actor), Some([200.0, -50.0, 370.0]));
         assert_eq!(game.take_shove(actor), None);
         assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, false), Ok(true));
+        assert!(game.knockout(actor).is_some_and(|k| !k.lying()));
+        assert_eq!(phys.codemod_set_ragdoll(&sim, game, actor, false), Ok(true));
+        assert!(game.knockout(actor).is_some_and(|k| !k.lying()));
+        game.finish_getting_up(actor);
+        assert!(game.knockout(actor).is_none());
     }
 
     #[test]

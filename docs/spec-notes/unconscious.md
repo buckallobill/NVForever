@@ -403,7 +403,11 @@ Code: `crates/fnv-game/src/unconscious.rs` (`Game::push_actor_away`, `Game::knoc
    script) stays where it is, as before, and so do the robots in their pods, whose
    packages are no Sleep (§5.1). A save made before this rule has no such note: the actor
    lies down once its OnLoad block runs again.
-7. **Searching**: activating an actor that lies pushed down opens its inventory, as a
+7. **A code mod lets go** (`physics.set_ragdoll(actor, false)`, `Game::release_knockdown`): somebody
+   pushed or knocked down begins to get up at once, with the clip, as when their time is over
+   [design]. Before, the knockdown was simply gone and they stood. Held by SetUnconscious or a
+   Paralysis effect they stay down; asked again while getting up, nothing changes.
+8. **Searching**: activating an actor that lies pushed down opens its inventory, as a
    corpse's does, until it begins to get up [documented: §5.1].
 
 ### 5.3 On screen
