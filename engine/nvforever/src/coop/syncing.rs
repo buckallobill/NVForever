@@ -114,6 +114,7 @@ pub(super) fn syncing(
         st.up = true;
         st.since = now;
     }
+    coop.repl.sync_ask_due = st.up && st.asked.is_none();
     if !st.up {
         screen.0 = false;
         return;

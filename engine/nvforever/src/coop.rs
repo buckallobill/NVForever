@@ -2745,7 +2745,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     }
     link.set_state(s);
     *last = Some(s);
-    if std::mem::take(&mut *was_loading) && !link.is_host() {
+    if tells_area(std::mem::take(&mut *was_loading), link.is_host(), coop.repl.sync_ask_due) {
         // A short trip can end in the same cell. Ask for its NPCs again too.
         for item in nvf_coop::repl::pack_effects(&[nvf_coop::repl::Effect::Sync { serial: 0, done: false }], 1000) {
             let _ = link.send_reliable(None, item);
@@ -2758,6 +2758,13 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     let custom = nvf_coop::prefs::username_set();
     let name = overhead_name(custom.as_deref(), character, doing.p2.is_some());
     link.set_look(encode_look(look, name));
+}
+
+/// Whether a guest that is out of its loading screen asks for its NPCs again. Not with the
+/// syncing screen's own ask still to come, which brings them too: the host takes one ask in
+/// five seconds (`nvf_coop::guard`), so that one was dropped and every such join waited 5 s.
+fn tells_area(was_loading: bool, host: bool, sync_ask_due: bool) -> bool {
+    was_loading && !host && !sync_ask_due
 }
 
 fn overhead_name<'a>(custom: Option<&'a str>, character: &'a str, player_two: bool) -> &'a str {
@@ -8542,6 +8549,13 @@ mod tests {
             assert_eq!(v.weapon, h.weapon.map_or(0, |w| w.0));
             assert_eq!(format!("{:?}", relayed_hit(&v)), format!("{h:?}"));
         }
+    }
+
+    #[test]
+    fn a_travel_is_told_unless_the_syncing_screens_ask_is_to_come() {
+        assert!(tells_area(true, false, false));
+        assert!(!tells_area(true, false, true), "it would use up the ask");
+        assert!(!tells_area(false, false, false) && !tells_area(true, true, false));
     }
 
     #[test]
