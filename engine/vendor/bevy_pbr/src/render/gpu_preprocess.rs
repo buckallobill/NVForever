@@ -1804,6 +1804,24 @@ impl PreprocessPhasePipelines {
 mod nvf_chain_gate_tests {
     use super::*;
 
+    #[test]
+    fn occlusion_work_needs_matching_lists_and_a_live_dispatch_slot() {
+        assert_eq!(MeshInputUniform::min_size().get(), 112);
+        assert_eq!(PreviousMeshInputUniform::min_size().get(), 48);
+        assert_eq!(PreprocessWorkItem::min_size().get(), 8);
+        assert_eq!(MeshUniform::min_size().get(), 176);
+        assert_eq!(LatePreprocessWorkItemIndirectParameters::min_size().get(), 32);
+        assert!(!occlusion_work_is_ready(0, 0, 0, 1));
+        assert!(!occlusion_work_is_ready(0, 0, 0, 0));
+        for n in [1, 63, 64, 65] {
+            assert!(occlusion_work_is_ready(n, n, 1, 2));
+            assert!(!occlusion_work_is_ready(n, n - 1, 1, 2));
+            assert!(!occlusion_work_is_ready(n, n + 1, 1, 2));
+            assert!(!occlusion_work_is_ready(n, n, 2, 2));
+            assert!(!occlusion_work_is_ready(n, n, u32::MAX, 2));
+        }
+    }
+
     fn pipeline_id(n: usize) -> Option<CachedComputePipelineId> {
         Some(CachedComputePipelineId::new(n))
     }
@@ -3029,6 +3047,19 @@ struct PreprocessBindGroupBuilder<'a> {
     data_buffer: &'a Buffer,
 }
 
+// NVForever: a zero byte range becomes None (the whole retained allocation).
+// Require a live dispatch record and one late slot per early item before binding either.
+fn occlusion_work_is_ready(early: usize, late: usize, slot: u32, records: usize) -> bool {
+    if early == 0 && late == 0 {
+        return false;
+    }
+    if early != late || slot as usize >= records {
+        warn_once!("Skipping inconsistent occlusion work (early {early}, late {late}, slot {slot} of {records})");
+        return false;
+    }
+    true
+}
+
 impl<'a> PreprocessBindGroupBuilder<'a> {
     /// Creates the bind groups for mesh preprocessing when GPU frustum culling
     /// and GPU occlusion culling are both disabled.
@@ -3093,33 +3124,58 @@ impl<'a> PreprocessBindGroupBuilder<'a> {
 
         let (view_depth_pyramid, previous_view_uniform_offset) =
             view_depth_pyramids.get(self.view).ok()?;
+        let indexed = occlusion_work_is_ready(
+            indexed_work_item_buffer.len(),
+            late_indexed_work_item_buffer.len(),
+            gpu_occlusion_culling_work_item_buffers.late_indirect_parameters_indexed_offset,
+            self.late_indexed_indirect_parameters_buffer.len(),
+        );
+        let non_indexed = occlusion_work_is_ready(
+            non_indexed_work_item_buffer.len(),
+            late_non_indexed_work_item_buffer.len(),
+            gpu_occlusion_culling_work_item_buffers.late_indirect_parameters_non_indexed_offset,
+            self.late_non_indexed_indirect_parameters_buffer.len(),
+        );
 
         Some(PhasePreprocessBindGroups::IndirectOcclusionCulling {
-            early_indexed: self.create_indirect_occlusion_culling_early_indexed_bind_group(
-                view_depth_pyramid,
-                previous_view_uniform_offset,
-                indexed_work_item_buffer,
-                late_indexed_work_item_buffer,
-            ),
-
-            early_non_indexed: self.create_indirect_occlusion_culling_early_non_indexed_bind_group(
-                view_depth_pyramid,
-                previous_view_uniform_offset,
-                non_indexed_work_item_buffer,
-                late_non_indexed_work_item_buffer,
-            ),
-
-            late_indexed: self.create_indirect_occlusion_culling_late_indexed_bind_group(
-                view_depth_pyramid,
-                previous_view_uniform_offset,
-                late_indexed_work_item_buffer,
-            ),
-
-            late_non_indexed: self.create_indirect_occlusion_culling_late_non_indexed_bind_group(
-                view_depth_pyramid,
-                previous_view_uniform_offset,
-                late_non_indexed_work_item_buffer,
-            ),
+            early_indexed: if indexed {
+                self.create_indirect_occlusion_culling_early_indexed_bind_group(
+                    view_depth_pyramid,
+                    previous_view_uniform_offset,
+                    indexed_work_item_buffer,
+                    late_indexed_work_item_buffer,
+                )
+            } else {
+                None
+            },
+            early_non_indexed: if non_indexed {
+                self.create_indirect_occlusion_culling_early_non_indexed_bind_group(
+                    view_depth_pyramid,
+                    previous_view_uniform_offset,
+                    non_indexed_work_item_buffer,
+                    late_non_indexed_work_item_buffer,
+                )
+            } else {
+                None
+            },
+            late_indexed: if indexed {
+                self.create_indirect_occlusion_culling_late_indexed_bind_group(
+                    view_depth_pyramid,
+                    previous_view_uniform_offset,
+                    late_indexed_work_item_buffer,
+                )
+            } else {
+                None
+            },
+            late_non_indexed: if non_indexed {
+                self.create_indirect_occlusion_culling_late_non_indexed_bind_group(
+                    view_depth_pyramid,
+                    previous_view_uniform_offset,
+                    late_non_indexed_work_item_buffer,
+                )
+            } else {
+                None
+            },
         })
     }
 

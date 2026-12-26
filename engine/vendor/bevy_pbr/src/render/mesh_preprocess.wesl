@@ -166,13 +166,13 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     // index, bail.
     let instance_index = global_invocation_id.x;
 
+    // Both phases must fit the bound list, including the last partial workgroup.
+    if (instance_index >= arrayLength(&work_items)) {
+        return;
+    }
 @if(LATE_PHASE)
     if (instance_index >= late_preprocess_work_item_indirect_parameters[
             immediates.late_preprocess_work_item_indirect_offset].work_item_count) {
-        return;
-    }
-@else   // LATE_PHASE
-    if (instance_index >= arrayLength(&work_items)) {
         return;
     }
 
@@ -332,6 +332,10 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         // this frame.
         let output_work_item_index = atomicAdd(&late_preprocess_work_item_indirect_parameters[
             immediates.late_preprocess_work_item_indirect_offset].work_item_count, 1u);
+        // The reservation count can exceed capacity. Don't enqueue or dispatch excess work.
+        if (output_work_item_index >= arrayLength(&late_preprocess_work_items)) {
+            return;
+        }
         if (output_work_item_index % 64u == 0u) {
             // Our workgroup size is 64, and the indirect parameters for the
             // late mesh preprocessing phase are counted in workgroups, so if

@@ -68,6 +68,67 @@ fn assert_spirv_position_invariant(compiled: &Compiled) {
     );
 }
 
+// The indexed and non-indexed classes share each of these four preprocess pipelines.
+#[test]
+fn mesh_preprocess_checks_work_list_lengths() {
+    use naga::{BinaryOperator, Expression, ShaderStage};
+
+    let mut compiler = Compiler::for_mesh_preprocess();
+    for phase in ["direct", "frustum", "EARLY_PHASE", "LATE_PHASE"] {
+        let mut defs = vec!["WRITE_INDIRECT_PARAMETERS_METADATA"];
+        if phase != "direct" {
+            defs.extend(["INDIRECT", "FRUSTUM_CULLING"]);
+        }
+        if phase.ends_with("_PHASE") {
+            defs.extend(["OCCLUSION_CULLING", phase]);
+        }
+        let shader = compiler.compile("bevy_pbr/render/mesh_preprocess.wesl", &defs);
+        let module = &shader.module;
+        let entry = module.entry_points.iter().find(|e| e.stage == ShaderStage::Compute).unwrap();
+        assert_eq!(entry.workgroup_size, [64, 1, 1]);
+        let stride = |binding| module.global_variables.iter().find_map(|(_, var)| {
+            if var.binding != Some(naga::ResourceBinding { group: 0, binding }) {
+                return None;
+            }
+            match module.types[var.ty].inner {
+                naga::TypeInner::Array { stride, .. } => Some(stride),
+                _ => None,
+            }
+        });
+        assert_eq!(stride(3), Some(112));
+        assert_eq!(stride(4), Some(48));
+        assert_eq!(stride(5), Some(8));
+        assert_eq!(stride(6), Some(176));
+        assert_eq!(stride(12), (phase == "EARLY_PHASE").then_some(8));
+        assert_eq!(stride(13), phase.ends_with("_PHASE").then_some(32));
+        let expressions = &entry.function.expressions;
+        let guarded = |binding| expressions.iter().any(|(_, expr)| {
+            let Expression::Binary { op: BinaryOperator::GreaterEqual, right, .. } = *expr else {
+                return false;
+            };
+            let Expression::ArrayLength(array) = expressions[right] else { return false };
+            let Expression::GlobalVariable(var) = expressions[array] else { return false };
+            module.global_variables[var].binding == Some(naga::ResourceBinding { group: 0, binding })
+        });
+        assert!(guarded(5), "{phase} work list");
+        assert_eq!(guarded(12), phase == "EARLY_PHASE");
+        naga::back::spv::write_vec(module, &shader.info, &Default::default(), None).unwrap();
+    }
+}
+
+#[test]
+fn mesh_preprocess_partial_group_never_reaches_excess_work() {
+    for capacity in [0u32, 1, 63, 64, 65] {
+        for requested in [0u32, 1, 63, 64, 65, 129] {
+            let accepted = requested.min(capacity);
+            let groups = (0..requested).filter(|&i| i < capacity && i.is_multiple_of(64)).count() as u32;
+            assert_eq!(groups, accepted.div_ceil(64));
+            let lanes = (0..groups * 64).filter(|&i| i < capacity && i < requested);
+            assert!(lanes.eq(0..accepted));
+        }
+    }
+}
+
 #[test]
 fn production_mesh_and_prepass_positions_are_invariant() {
     let mut compiler = Compiler::new(&[]);

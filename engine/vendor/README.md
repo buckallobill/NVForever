@@ -1195,6 +1195,10 @@ Graphics pass 2026-11-23, four more changes:
   count only`): each cluster's header counts the entries extracted for it. Upstream copies the
   assignment's counts, also where an object is then left out (a room's probe whose first cube
   is not made yet), and the shader reads into the next cluster's entries.
+- Occlusion work lists (`src/render/gpu_preprocess.rs` `occlusion_work_is_ready`,
+  `src/render/mesh_preprocess.wesl`): no bind groups for an empty or inconsistent list, whose
+  zero size binds the whole old buffer, and the shader stays inside the late list both when it
+  writes and when it reads it.
 - Merged scene unpacking (`src/render/unpack_bins.wesl`, `src/render/allocate_uniforms.wesl`
   and the bind groups and dispatches in `src/render/gpu_preprocess.rs`, with bevy_render's
   `SceneUnpackingClassBuffers` below; comments start `NVForever merged scene unpacking`):

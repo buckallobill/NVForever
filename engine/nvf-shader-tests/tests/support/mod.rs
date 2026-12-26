@@ -64,7 +64,11 @@ impl Compiler {
     /// As [`Self::with_ambient_occlusion_hook`] (Display lighting), with `source` registered in
     /// place of the production file `name` (e.g. `nvforever/physical_aerial.wesl`).
     pub fn with_ambient_occlusion_hook_and_source(name: &str, source: &str) -> Self {
-        Self::build_with_overrides(&[], true, false, false, false, false, &[(name, source)])
+        Self::build_with_overrides::<false>(&[], true, false, false, false, false, &[(name, source)])
+    }
+
+    pub fn for_mesh_preprocess() -> Self {
+        Self::build_with_overrides::<true>(&[], false, false, false, false, false, &[])
     }
 
     /// As [`Self::with_ambient_occlusion_hook`] (the reflection gate is in every display-value
@@ -137,11 +141,11 @@ impl Compiler {
         rt_shadows_hook: bool,
         sss: bool,
     ) -> Self {
-        Self::build_with_overrides(remove_invariance, all_assets, reflection_gate, physical_pbr, rt_shadows_hook, sss, &[])
+        Self::build_with_overrides::<false>(remove_invariance, all_assets, reflection_gate, physical_pbr, rt_shadows_hook, sss, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_with_overrides(
+    fn build_with_overrides<const IMMEDIATES: bool>(
         remove_invariance: &[&str],
         all_assets: bool,
         reflection_gate: bool,
@@ -169,6 +173,9 @@ impl Compiler {
                 if wgsl.contains("binding_array<") || wgsl.contains("enable wgpu_binding_array") {
                     capabilities |= naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
                         | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+                }
+                if IMMEDIATES {
+                    capabilities |= naga::valid::Capabilities::IMMEDIATES;
                 }
                 let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
                     .validate(&module)
