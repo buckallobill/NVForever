@@ -380,7 +380,22 @@ fn a_code_mod_camera_ease_files_the_move() {
     let wobble = [XVal::Num(650.0), XVal::Num(1600.0)];
     assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &wobble), Some(Ok(XVal::Num(0.0))));
     assert!(matches!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
+    for bad in [
+        vec![], vec![650.0], vec![650.0, 650.0], vec![650.0, 400.0],
+        vec![650.0, 650.000001], vec![1.0, 10001.0], vec![1.0, f64::NAN],
+        vec![f64::INFINITY, 1000.0], vec![1.0, 2.0, 3.0],
+    ] {
+        let args: Vec<_> = bad.into_iter().map(XVal::Num).collect();
+        assert!(matches!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &args), Some(Err(_))));
+    }
     assert_eq!(g.gaps.ride_wobble_request, Some([650.0, 1600.0]));
+    for pair in [[9999.5, 10000.0], [0.0, 0.0]] {
+        let args = pair.map(XVal::Num);
+        assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &args), Some(Ok(XVal::Num(0.0))));
+        assert_eq!(g.gaps.ride_wobble_request, Some(pair.map(|v| v as f32)));
+    }
+    assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.ride_wobble_request, Some([0.0; 2]));
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(10.0), XVal::Num(4.0), XVal::Num(0.8)]), Some(Ok(XVal::from_value(Value::ZERO))));
     assert_eq!(g.gaps.ride_rider_request, Some([10.0, 4.0, 0.8]));
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(-4.0)]), Some(Ok(XVal::from_value(Value::ZERO))));

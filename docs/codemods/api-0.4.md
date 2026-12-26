@@ -502,12 +502,19 @@ that is: a car or bike by its own wheels, a mount the engine only carries the pl
 its mod says. Waiting, fast travel, scripts and falls all go by this, so a parked car is on the
 ground and a long drive downhill is no fall.
 
-A mod tells the engine about its own mount with `script.call`, while the player is on it; both are
-forgotten when the player gets off.
+[design] `script.call("SetRideWobble", nil, { from, full })` sets the thresholds for all
+ridden bikes on the host, including bikes other players drive. The setting starts off and
+lasts across rides until changed or the session ends. Reapply it after loading a save.
+Use finite values with `0 < from < full <= 10000` that stay distinct at single precision.
+A hit short of a throw starts a wobble at `from` and reaches full strength at `full`.
+The speeds are in game units per second, measured into the surface with a slope discount,
+or as speed lost to heavy loose objects. Countersteer or ease off to recover.
+Passing `{ 0 }` or a zero first value with a second value in range cancels active wobbles.
+
+The following two calls describe the current mount and are forgotten on dismount.
 
 | Call | What it says |
 | --- | --- |
-| `script.call("SetRideWobble", nil, { from, full })` | A bike hit short of a throw that loses at least `from` units a second wobbles the bike; steering against the lean saves it. 0 ends it. |
 | `script.call("SetRideAirborne", nil, { 1 })` | The mount is off the ground (a jump); `{ 0 }` when it lands. |
 | `script.call("SetRideWaitText", nil, { text })` | What the Wait key answers on this mount, up to 160 characters; `""` for the engine's own "You cannot wait while in a vehicle." |
 

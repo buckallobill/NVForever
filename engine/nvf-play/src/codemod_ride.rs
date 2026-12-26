@@ -660,6 +660,23 @@ enum Sweep {
     Loose(f32, f32, f32, fnv_phys::SweepHit),
 }
 
+impl Sweep {
+    fn wobble(&self, w: &mut Wobble, loss: f32, limits: [f32; 2], yaw: f32, dt: f32) {
+        if limits[0] <= 0.0 {
+            return;
+        }
+        match self {
+            Self::Hit(_, _, hit) => w.hit(loss, limits, toward_left(hit.normal, yaw)),
+            Self::Loose(_, _, mass, hit) => {
+                let loss = if *mass >= LOOSE_THROWS { loss } else { 0.0 };
+                w.hit(loss, limits, toward_left(hit.normal, yaw));
+            }
+            Self::Clear(_) => w.clear_road(dt),
+            _ => {}
+        }
+    }
+}
+
 struct Mount {
     /// Yaw, lean and pitch before the last physics step, and what this frame draws between
     /// that step's two ends.
@@ -806,6 +823,12 @@ struct RemoteBike {
     wheels: [Option<(Entity, Transform)>; 2],
     wheel_speed: [f32; 2],
     spin: [f32; 2],
+}
+
+// [design] Draw and send the same turn within the existing steering range.
+fn bars_with_wobble(angle: f32, wobble: Wobble) -> f32 {
+    let shake = wobble.bars();
+    if shake == 0.0 { angle } else { (angle + shake).clamp(-BARS_MOST, BARS_MOST) }
 }
 
 impl RemoteBike {
@@ -1523,6 +1546,14 @@ impl RideToggle {
     /// `SetRideWobble`: hits short of a throw that still kick the bike.
     pub fn set_wobble(&mut self, limits: [f32; 2]) {
         self.wobble_limits = limits;
+        if limits[0] == 0.0 {
+            if let Some(m) = &mut self.mounted {
+                m.wobble = default();
+            }
+            for bike in self.remote_bikes.values_mut() {
+                bike.wobble = default();
+            }
+        }
     }
 
     /// The rider's pose in a turn: torso roll (degrees), hip shift (units) and head level share.
@@ -1844,10 +1875,10 @@ impl RideToggle {
     /// How far the bars of `root` are turned, radians, positive to the left, whoever rides it.
     pub fn bars_turn(&self, root: Entity) -> f32 {
         if let Some(m) = self.mounted.as_ref().filter(|m| m.root == root) {
-            return m.bar_angle;
+            return bars_with_wobble(m.bar_angle, m.wobble);
         }
         if let Some(r) = self.remote_bikes.get(&root) {
-            return r.bar_angle;
+            return bars_with_wobble(r.bar_angle, r.wobble);
         }
         self.parked.get(&root).map_or(0.0, Suspension::bars_turn)
     }
@@ -3563,11 +3594,6 @@ fn step_parked(
                     ));
                 }
             }
-            if let Some((node, rest)) = r.bars {
-                if let Ok(mut bar) = bars.get_mut(node) {
-                    bar.rotation = rest * Quat::from_rotation_y(r.bar_angle + r.wobble.bars());
-                }
-            }
             for (wheel, (node, name)) in r.wheels.iter_mut()
                 .zip([(mesh.wheel_f, "bike_wheel_f"), (mesh.wheel_r, "bike_wheel_r")])
             {
@@ -3604,7 +3630,16 @@ fn step_parked(
             };
             let (road, normal, _) = probe_axles_with_normal(&mut phys, to, heading,
                 suspension.pitch, half, bike, 4096.0);
+            let steering = r.bars;
+            let mut draw_bars = |angle| {
+                if let Some((node, rest)) = steering {
+                    if let Ok(mut bar) = bars.get_mut(node) {
+                        bar.rotation = rest * Quat::from_rotation_y(angle);
+                    }
+                }
+            };
             if road == [None; 2] {
+                draw_bars(bars_with_wobble(r.bar_angle, r.wobble));
                 r.speed = 0.0;
                 r.wheel_speed = [0.0; 2];
                 continue;
@@ -3634,23 +3669,22 @@ fn step_parked(
                 (evaluate_air_landing(heading, suspension.pitch, r.lean, r.flight_yaw, went, normal), fell)
             });
             let step = GuestStep { outcome, landed, struck, speed: Vec2::new(went, rose).length() };
+            let shaking = r.wobble.bars() != 0.0 || r.wobble.lean() != 0.0;
             let crash = guest_crash(suspension, r.lean, limits, &step).filter(|_| !rising).or_else(|| {
                 if rising {
                     return None;
                 }
-                if let Sweep::Hit(_, _, hit) | Sweep::Loose(_, _, _, hit) = &sweep {
-                    if struck.2.is_none_or(|mass| mass >= LOOSE_THROWS) {
-                        r.wobble.hit(struck.0, *wobble_limits, toward_left(hit.normal, heading));
-                    }
-                }
-                r.wobble.step(c.steer, c.gas, r.speed, suspension.airborne(), dt).then(|| {
-                    r.lean += r.wobble.lean();
-                    r.wobble = default();
+                sweep.wobble(&mut r.wobble, struck.0, *wobble_limits, heading, dt);
+                let input = if r.age > 0.4 { RideControls::HELD } else { r.controls };
+                r.wobble.step(input.steer, input.gas, r.speed, suspension.airborne(), dt).then(|| {
                     info!("mod ride: another player's bike crashed by its wobble");
                     (CrashKind::Impact, went.abs().max(CRASH_IMPACT_SPEED))
                 })
             });
             if let Some((kind, lost)) = crash {
+                // Once settled, the next rider can read this node as the rest turn.
+                draw_bars(if shaking { 0.0 } else { r.bar_angle });
+                r.lean += r.wobble.lean();
                 let forward = Quat::from_rotation_z(heading) * Vec3::X;
                 let velocity = bike_horizontal_velocity(heading, r.slip, went, r.flight_yaw) + Vec3::Z * rose;
                 let spin = bike_angular_velocity(heading, turn, r.bank.velocity, suspension.pitch_rate);
@@ -3688,6 +3722,7 @@ fn step_parked(
                 ));
                 continue;
             }
+            draw_bars(bars_with_wobble(r.bar_angle, r.wobble));
             if landed.is_some() {
                 suspension.touch_down(&mut to.z, road, (r.lean, fell, went));
             }
@@ -6303,7 +6338,7 @@ fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> 
     let pre_linvel =
         bike_horizontal_velocity(m.yaw, m.slip, m.speed, m.flight_yaw) + Vec3::Z * m.suspension.vz;
     let pre_angvel = bike_angular_velocity(m.yaw, m.yaw_rate, m.bank.velocity, m.pitch_rate);
-    let start_lean = m.pose.lean;
+    let start_lean = m.pose.lean + m.wobble.lean();
     let lost = pre_linvel.length();
     if let Some((node, rest)) = crash_mounted(
         ride,
@@ -6797,9 +6832,6 @@ fn drive(
                         hit.normal, hit.owner
                     );
                     kick = lost;
-                    if !matches!(m.sweep, Sweep::Loose(_, _, mass, _) if mass < LOOSE_THROWS) {
-                        m.wobble.hit(impact_normal_loss, wobble_limits, toward_left(hit.normal, m.yaw));
-                    }
                     // A heavy loose thing shakes the bars.
                     if let Sweep::Loose(_, _, mass, _) = m.sweep {
                         let side = if m.bank.angle.abs() > 1e-3 { m.bank.angle.signum() } else { 1.0 };
@@ -7065,6 +7097,8 @@ fn drive(
                     info!(
                         "mod ride: crash cause=impact normal_loss={impact_normal_loss:.0} fall={fall:.0}"
                     );
+                } else {
+                    m.sweep.wobble(&mut m.wobble, impact_normal_loss, wobble_limits, m.yaw, dt);
                 }
             }
         } else {
@@ -7074,17 +7108,15 @@ fn drive(
             m.sweep = Sweep::Error;
         }
         if crash_lost.is_none()
-            && m.wobble.step(controls.steer, controls.gas, m.speed, m.suspension.airborne(), dt)
+            && m.wobble.step(m.controls.steer, m.controls.gas, m.speed, m.suspension.airborne(), dt)
         {
-            // It falls from where it is drawn.
-            m.pose.lean += m.wobble.lean();
-            m.wobble = default();
             crash_kind = CrashKind::Impact;
             crash_lost = Some(pre_linvel.length().max(CRASH_IMPACT_SPEED));
-            info!("mod ride: crash cause=wobble lean={:.1}", m.pose.lean.to_degrees());
+            info!("mod ride: crash cause=wobble lean={:.1}", (m.pose.lean + m.wobble.lean()).to_degrees());
         }
         if let Some(lost) = crash_lost {
-            let start_lean = m.pose.lean;
+            // Every crash starts from the visible wobble, including a harder follow-up hit.
+            let start_lean = m.pose.lean + m.wobble.lean();
             let delta = m.pos - start;
             root.translation = space::to_bevy(m.pos.to_array());
             root.rotation = bike_rotation(m.yaw, m.suspension.pitch, start_lean);
@@ -7208,7 +7240,7 @@ fn drive(
                         static ON: std::sync::Once = std::sync::Once::new();
                         ON.call_once(|| info!("mod ride: steering bars on"));
                     }
-                    tf.rotation = rest * Quat::from_rotation_y(m.bar_angle + m.wobble.bars());
+                    tf.rotation = rest * Quat::from_rotation_y(bars_with_wobble(m.bar_angle, m.wobble));
                 }
             }
             // The body sinks into its give; the wheels above stay where they were.
@@ -7872,6 +7904,7 @@ impl DoorPlacement<'_, '_> {
                 ..default()
             };
             m.bank = default();
+            m.wobble = default();
             m.slip = 0.;
             m.throttle_cut = 0.;
             m.contact = None;
@@ -8479,7 +8512,7 @@ fn bike_command(
                 + Vec3::Z * m.suspension.vz;
             let pre_angvel =
                 bike_angular_velocity(m.yaw, m.yaw_rate, m.bank.velocity, m.pitch_rate);
-            let start_lean = m.pose.lean;
+            let start_lean = m.pose.lean + m.wobble.lean();
             let lost = pre_linvel.length();
             if let Some((node, rest)) = crash_mounted(
                 &mut ride,
@@ -8924,6 +8957,33 @@ mod tests {
     }
 
     #[test]
+    fn wobble_off_cancels_both_riders_and_repeating_limits_keeps_their_progress() {
+        let (mut app, _) = air_test_scene();
+        let other = app.world_mut().spawn_empty().id();
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.parked.insert(other, Suspension::default());
+        assert!(ride.reserve_driver(other, 42));
+        let limits = [100.0, 400.0];
+        ride.set_wobble(limits);
+        let mut w = Wobble::default();
+        w.hit(400.0, limits, true);
+        assert!(!w.step(0.0, 1.0, 900.0, false, 0.02));
+        ride.mounted.as_mut().unwrap().wobble = w;
+        ride.remote_bikes.get_mut(&other).unwrap().wobble = w;
+        ride.set_wobble(limits);
+        assert!(ride.mounted.as_ref().unwrap().wobble.lean() > 0.0);
+        assert!(ride.remote_bikes[&other].wobble.lean() > 0.0);
+        ride.set_wobble([0.0; 2]);
+        ride.set_wobble(limits);
+        for mut state in [ride.mounted.as_ref().unwrap().wobble, ride.remote_bikes[&other].wobble] {
+            for _ in 0..300 {
+                assert!(!state.step(0.0, 1.0, 900.0, false, 0.02));
+                assert_eq!((state.lean(), state.bars()), (0.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
     fn door_placement_keeps_the_scaled_marker_and_chase_on_the_same_root() {
         fn place(mut placement: DoorPlacement, mut player: ResMut<Player>) {
             let root = placement.ride.as_ref().unwrap().mounted_root().unwrap();
@@ -8942,6 +9002,9 @@ mod tests {
             let mut ride = world.resource_mut::<RideToggle>();
             let m = ride.mounted.as_mut().unwrap();
             m.speed = 500.;
+            m.wobble.hit(400.0, [100.0, 400.0], true);
+            m.wobble.step(0.0, 1.0, m.speed, false, 0.05);
+            assert!(m.wobble.lean() > 0.0 && m.wobble.bars() > 0.0);
             m.suspension.vz = 300.;
             m.chase = Some(Chase { yaw: 2., ..default() });
         }
@@ -8958,6 +9021,11 @@ mod tests {
         let m = world.resource::<RideToggle>().mounted.as_ref().unwrap();
         assert_eq!(m.pos, Vec3::from_array(snapshot.pos));
         assert_eq!((m.speed, m.suspension.vz), (0., 0.));
+        assert_eq!((m.wobble.lean(), m.wobble.bars()), (0.0, 0.0));
+        let mut fresh = m.wobble;
+        fresh.hit(400.0, [100.0, 400.0], true);
+        fresh.step(0.0, 1.0, 500.0, false, 0.05);
+        assert!(fresh.lean() > 0.0);
         assert_eq!(m.chase.as_ref().unwrap().yaw, m.yaw);
         assert!(m.pose.rider.distance(Vec3::new(200., 300., 50.)) < 0.001);
         assert!((m.pose.heading - FRAC_PI_2).abs() < 0.001);
@@ -11728,6 +11796,40 @@ mod tests {
     }
 
     #[test]
+    fn wobble_to_the_right_is_kept_when_a_wall_throws_either_driver() {
+        let mut wobble = Wobble::default();
+        wobble.hit(400.0, [100.0, 400.0], false);
+        for _ in 0..12 {
+            assert!(!wobble.step(0.0, 1.0, 1500.0, false, 1.0 / 60.0));
+        }
+        assert!(wobble.lean() < -0.1);
+        let wall = (500, [102.0, 0.0, 50.0], [2.0, 100.0, 50.0]);
+        let (mut app, root) = air_test_scene();
+        let w = app.world_mut();
+        assert!(w.resource_mut::<PhysState>().world.add_static_box(wall.0, wall.1, wall.2));
+        let mut ride = w.resource_mut::<RideToggle>();
+        ride.set_wobble([100.0, 400.0]);
+        let m = ride.mounted.as_mut().unwrap();
+        m.speed = 1500.0;
+        m.wobble = wobble;
+        step_air_scene(w, default());
+        let down = &w.resource::<RideToggle>().downed[&root];
+        assert!(down.start_lean < -0.1 && down.target_lean < 0.0);
+
+        let (mut world, root) = bare_bike_world(&[LEDGE_BOXES[0], wall], Vec3::ZERO);
+        let mut ride = world.resource_mut::<RideToggle>();
+        ride.set_wobble([100.0, 400.0]);
+        ride.parked.insert(root, Suspension::default());
+        assert!(ride.reserve_driver(root, 42));
+        let remote = ride.remote_bikes.get_mut(&root).unwrap();
+        remote.speed = 1500.0;
+        remote.wobble = wobble;
+        guest_steers(&mut world, root, 0.0, false);
+        let down = &world.resource::<RideToggle>().downed[&root];
+        assert!(down.start_lean < -0.1 && down.target_lean < 0.0);
+    }
+
+    #[test]
     fn a_bike_just_got_off_goes_onto_its_stand_from_the_lean_it_had_with_the_bars() {
         let (mut world, root) = bare_bike_world(&LEDGE_BOXES[..1], Vec3::ZERO);
         let left = Quat::from_rotation_y(0.18);
@@ -11771,6 +11873,37 @@ mod tests {
     fn guest_steers(world: &mut World, root: Entity, steer: f32, brake: bool) {
         world.resource_mut::<RideToggle>().drive_remote(root, if brake { 0.0 } else { 1.0 }, steer, 0.0, brake);
         tick_riderless(world);
+    }
+
+    #[test]
+    fn wobble_requires_clear_road_between_impacts() {
+        let mut w = Wobble::default();
+        let limits = [100.0, 400.0];
+        let dt = 1.0 / 60.0;
+        let hit = |object| fnv_phys::SweepHit {
+            owner: fnv_phys::Owner::Ref { form_id: 42, object, layer: 0 },
+            fraction: 0.0, point: [0.0; 3], normal: [0.0, 1.0, 0.0],
+        };
+        for i in 0..360 {
+            let sweep = match i % 6 {
+                1 => Sweep::Idle,
+                2 => Sweep::Clear(0.1),
+                3 => Sweep::Loose(0.0, 300.0, LOOSE_THROWS, hit(1)),
+                _ => Sweep::Hit(0.0, 300.0, hit(0)),
+            };
+            sweep.wobble(&mut w, 300.0, limits, 0.0, dt);
+            assert!(!w.step(0.0, 1.0, if i < 180 { 900.0 } else { 0.0 }, false, dt));
+            if i == 4 {
+                assert!(w.lean() > 0.0);
+            }
+        }
+        assert_eq!((w.lean(), w.bars()), (0.0, 0.0));
+        for _ in 0..18 {
+            Sweep::Clear(10.0).wobble(&mut w, 0.0, limits, 0.0, dt);
+        }
+        Sweep::Hit(0.0, 300.0, hit(0)).wobble(&mut w, 300.0, limits, 0.0, dt);
+        assert!(!w.step(0.0, 1.0, 900.0, false, dt));
+        assert!(w.lean() > 0.0);
     }
 
     #[test]
@@ -11942,6 +12075,50 @@ mod tests {
             turned |= (world.get::<Transform>(root).unwrap().rotation * Vec3::Y).y < 0.0;
         }
         assert!(turned, "it went upside down");
+    }
+
+    #[test]
+    fn wobble_turn_reaches_the_wire_and_leaves_the_bars_straight_after_a_throw() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let bar = world.spawn((Transform::default(), ChildOf(root))).id();
+        world.get_mut::<RideMesh>(root).unwrap().steer = Some(bar);
+        let mut ride = world.resource_mut::<RideToggle>();
+        let limits = [100.0, 400.0];
+        ride.set_wobble(limits);
+        ride.parked.insert(root, Suspension::default());
+        assert!(ride.reserve_driver(root, 42));
+        let r = ride.remote_bikes.get_mut(&root).unwrap();
+        r.speed = 900.0;
+        r.wobble.hit(500.0, limits, true);
+        for i in 0..180 {
+            guest_steers(&mut world, root, 0.0, false);
+            let ride = world.resource::<RideToggle>();
+            let angle = world.get::<Transform>(bar).unwrap().rotation.to_scaled_axis().y;
+            if ride.has_thrown_guests() {
+                assert_eq!(angle, 0.0);
+                assert!(ride.downed.contains_key(&root));
+                assert_eq!(world.resource_mut::<RideToggle>().take_thrown_guests().len(), 1);
+                return;
+            }
+            if i == 3 {
+                assert!(angle.abs() > 0.05);
+            }
+            assert!((ride.parts(root).open().steer * BARS_MOST - angle).abs() < 0.003);
+        }
+        panic!("the unattended wobble should throw the guest");
+    }
+
+    #[test]
+    fn wobble_turn_of_the_host_bike_is_sent_too() {
+        let (mut app, root) = air_test_scene();
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        let m = ride.mounted.as_mut().unwrap();
+        m.wobble.hit(400.0, [100.0, 400.0], true);
+        m.wobble.step(0.0, 1.0, 900.0, false, 0.04);
+        let shake = m.wobble.bars();
+        assert!(shake > 0.04);
+        assert!((ride.parts(root).open().steer * BARS_MOST - shake).abs() < 0.003);
     }
 
     #[test]
@@ -13849,6 +14026,49 @@ mod tests {
         w.run_schedule(FixedUpdate);
     }
 
+    #[test]
+    fn wobble_uses_the_riders_throttle_through_a_cut_at_any_display_rate() {
+        use std::time::Duration;
+
+        // Two seconds at a fixed 64 Hz, including a frame with no virtual time.
+        for (fps, hitch) in [(30_u64, false), (60, false), (144, false), (60, true)] {
+            for gas in [0.0, 1.0] {
+                let (mut app, _) = air_test_scene();
+                app.add_plugins(bevy::time::TimePlugin);
+                let world = app.world_mut();
+                world.insert_resource(Time::<Fixed>::from_hz(64.0));
+                let mut ride = world.resource_mut::<RideToggle>();
+                let limits = [100.0, 400.0];
+                ride.set_wobble(limits);
+                let m = ride.mounted.as_mut().unwrap();
+                m.speed = 900.0;
+                m.throttle_cut = 0.4;
+                m.controls = RideControls { gas, ..default() };
+                m.wobble.hit(400.0, limits, true);
+                let mut elapsed = 0;
+                for frame in 1..=2 * fps {
+                    if hitch && (2..=15).contains(&frame) {
+                        continue;
+                    }
+                    let end = frame * 1_000_000_000 / fps;
+                    let dt = Duration::from_nanos(end - elapsed);
+                    elapsed = end;
+                    world.resource_mut::<Time<bevy::time::Virtual>>().advance_by(dt);
+                    world.run_schedule(RunFixedMainLoop);
+                    if frame == fps / 2 {
+                        let before = world.resource::<RideToggle>().mounted.as_ref().unwrap().wobble;
+                        assert!(before.lean().abs() > 0.01);
+                        world.resource_mut::<Time<bevy::time::Virtual>>().advance_by(Duration::ZERO);
+                        world.run_schedule(RunFixedMainLoop);
+                        let after = world.resource::<RideToggle>().mounted.as_ref().unwrap().wobble;
+                        assert_eq!((after.lean(), after.bars()), (before.lean(), before.bars()));
+                    }
+                }
+                assert_eq!(world.resource::<RideToggle>().is_mounted(), gas == 0.0, "{fps} fps, gas {gas}");
+            }
+        }
+    }
+
     /// The plugin's own schedules at uneven frame times: a ridden bike at speed moves with each frame's time, none
     /// standing still between steps, and the shift the camera adds is the drawn bike's.
     #[test]
@@ -14165,6 +14385,23 @@ mod tests {
         }
         let (view, _) = first_person_frame(w, 0.016);
         assert!(view.abs() < 3_f32.to_radians(), "{}", view.to_degrees());
+    }
+
+    #[test]
+    fn wobble_request_does_not_cross_pilot_runs() {
+        let (mut app, _) = air_test_scene();
+        let world = app.world_mut();
+        let mut ride = world.resource_mut::<RideToggle>();
+        let limits = [100.0, 400.0];
+        ride.set_wobble(limits);
+        let w = &mut ride.mounted.as_mut().unwrap().wobble;
+        w.hit(400.0, limits, true);
+        w.step(0.0, 1.0, 900.0, false, 0.02);
+        assert!(w.lean() > 0.0);
+        crate::save::reset_ride_wobble(world);
+        let ride = world.resource::<RideToggle>();
+        assert_eq!(ride.wobble_limits, [0.0; 2]);
+        assert_eq!(ride.mounted.as_ref().unwrap().wobble.lean(), 0.0);
     }
 
     #[test]

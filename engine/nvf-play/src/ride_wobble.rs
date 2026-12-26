@@ -40,29 +40,47 @@ pub(crate) struct Wobble {
     side: f32,
     since: f32,
     clock: f32,
+    /// Clear riding still needed before another contact can kick the bike.
+    contact: f32,
     /// Drawn lean and energy, which come over to the ones above rather than jump.
     shown: [f32; 2],
 }
 
 impl Wobble {
+    pub(crate) fn clear_road(&mut self, dt: f32) {
+        self.contact = (self.contact - dt).max(0.0);
+    }
+
     /// A hit that took `lost` from the speed and did not throw. `toward_left` is the way it
     /// pushes the bike. `[from, full]` of zero ignore every hit.
     pub(crate) fn hit(&mut self, lost: f32, [from, full]: [f32; 2], toward_left: bool) {
-        if from <= 0.0 || !lost.is_finite() || lost < from {
+        if from <= 0.0 || full <= from {
             return;
         }
-        // One contact is one hit, however many ticks it lasts.
-        if self.energy > 0.0 && self.since < ONE_HIT {
+        // Keep one latch through changes of collider, idle ticks and the visual tail.
+        if self.contact > 0.0 {
+            self.contact = ONE_HIT;
             return;
         }
-        let share = (lost - from) / (full - from).max(1.0);
+        if !lost.is_finite() || lost < from {
+            return;
+        }
+        self.contact = ONE_HIT;
+        let share = (lost - from) / (full - from);
         let severity = (LEAST + (1.0 - LEAST) * share).min(MOST);
         // A second hit makes the wobble it finds worse, from whichever side it comes.
         if self.energy <= OVER {
-            self.side = if toward_left { 1.0 } else { -1.0 };
+            let side = if toward_left { 1.0 } else { -1.0 };
+            if side != self.side {
+                // Keep the displayed bank in world space as the new target changes side.
+                self.shown[0] = -self.shown[0];
+                self.lean = 0.0;
+                self.side = side;
+            }
         }
         self.energy = (self.energy + severity).min(ENERGY_MOST);
-        self.lean += severity * KICK;
+        // [design] Another kick raises the pressure but still leaves time to react.
+        self.lean = (self.lean + severity * KICK).min(TIP - SETTLE * GRACE);
         self.since = 0.0;
     }
 
@@ -84,7 +102,10 @@ impl Wobble {
         self.shown[1] += (self.energy - self.shown[1]) * ease;
         if self.energy == 0.0 && self.lean == 0.0 {
             if self.shown[0].abs() < 0.002 && self.shown[1].abs() < 0.002 {
-                *self = Self::default();
+                *self = Self {
+                    contact: self.contact,
+                    ..Self::default()
+                };
             }
             return false;
         }
@@ -112,9 +133,10 @@ impl Wobble {
         };
         self.lean = (self.lean + fall * dt).max(0.0);
         let dies = if self.energy > CALM + 0.05 { 0.15 } else { 0.5 };
-        let dies = dies + 2.0 * save + if eased { 0.2 } else { 0.0 };
+        // [design] A deliberate lift can bleed off a full kick during the recovery window.
+        let dies = dies + 2.0 * save + if eased { 1.5 } else { 0.0 };
         self.energy = (self.energy - dies * dt).max(0.0);
-        self.lean >= TIP && self.energy > OVER
+        self.since >= GRACE && self.lean >= TIP && self.energy > OVER
     }
 
     /// What to add to the lean the bike is drawn at, radians, positive to the left.
@@ -141,6 +163,33 @@ mod tests {
 
     const LIMITS: [f32; 2] = [650.0, 1600.0];
 
+    #[test]
+    fn wobble_gives_a_second_hit_time_to_be_saved_by_either_control() {
+        let limits = [100.0, 400.0];
+        let dt = 1.0 / 60.0;
+        for (steer, gas, falls) in [
+            (0.0, 1.0, true),
+            (1.0, 1.0, true),
+            (-1.0, 1.0, false),
+            (0.0, 0.0, false),
+        ] {
+            let mut w = Wobble::default();
+            w.hit(500.0, limits, true);
+            for _ in 0..15 {
+                w.clear_road(dt);
+                assert!(!w.step(0.0, 1.0, 900.0, false, dt));
+            }
+            w.hit(500.0, limits, true);
+            let tip = (1..=300).find(|_| w.step(steer, gas, 900.0, false, dt));
+            assert_eq!(tip.is_some(), falls);
+            if let Some(tick) = tip {
+                assert!(tick as f32 * dt >= GRACE);
+            } else {
+                assert_eq!((w.lean(), w.bars()), (0.0, 0.0));
+            }
+        }
+    }
+
     /// Ride for `seconds` with the steering `steer` gives for the time and the side leaned
     /// to; the time it tipped, if it did.
     fn ride(
@@ -151,6 +200,7 @@ mod tests {
         let (mut w, dt) = (Wobble::default(), 1.0 / 60.0);
         let mut hits = hits.iter().copied().peekable();
         for i in 0..(seconds / dt) as u32 {
+            w.clear_road(dt);
             let t = i as f32 * dt;
             while let Some((_, lost)) = hits.next_if(|h| h.0 <= t) {
                 w.hit(lost, LIMITS, true);
@@ -194,11 +244,36 @@ mod tests {
     }
 
     #[test]
+    fn wobble_reaches_full_strength_across_a_fractional_interval() {
+        let mut w = Wobble::default();
+        w.hit(100.5, [100.0, 100.5], true);
+        assert_eq!(w.energy, 1.0);
+    }
+
+    #[test]
     fn a_scrape_or_an_unasked_bike_does_nothing() {
         let mut w = Wobble::default();
         w.hit(137.0, LIMITS, true);
         w.hit(1400.0, [0.0; 2], true);
         assert!(!w.step(0.0, 1.0, 1800.0, false, 0.016) && w.lean() == 0.0 && w.bars() == 0.0);
+    }
+
+    #[test]
+    fn wobble_does_not_mirror_the_previous_lean_on_an_opposite_hit() {
+        let mut w = Wobble::default();
+        w.hit(500.0, [100.0, 400.0], true);
+        for _ in 0..22 {
+            w.clear_road(1.0 / 60.0);
+            w.step(0.0, 0.0, 100.0, false, 1.0 / 60.0);
+        }
+        let before = w.lean();
+        assert!(before > 0.05 && w.energy <= OVER);
+        w.hit(400.0, [100.0, 400.0], false);
+        assert_eq!(w.lean(), before);
+        for _ in 0..12 {
+            w.step(0.0, 1.0, 900.0, false, 1.0 / 60.0);
+        }
+        assert!(w.lean() < 0.0);
     }
 
     #[test]

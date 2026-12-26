@@ -1,0 +1,12 @@
+id = "wobble-probe"
+name = "Ride wobble probe"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Exercise the ride wobble thresholds."
+permissions = ["script.functions", "game.write"]
+script-permissions = ["script.functions", "game.write"]
+function-prefix = "WobbleProbe_"
