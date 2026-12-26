@@ -236,7 +236,7 @@ impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
         if let Msg::Journal(p) = self {
-            return p.from_host();
+            return p.is_from_host();
         }
         matches!(self, Msg::Pivots { .. } | Msg::Prop { .. } | Msg::Mount { .. } | Msg::ObjectOwner { .. } | Msg::RefOwner { .. } | Msg::RiderArrival { .. } | Msg::ObjectData { .. } | Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }

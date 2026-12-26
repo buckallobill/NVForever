@@ -73,7 +73,7 @@ pub enum Packet {
 }
 
 impl Packet {
-    pub(super) fn from_host(&self) -> bool {
+    pub(super) fn is_from_host(&self) -> bool {
         matches!(self, Self::Ready(..) | Self::Decision(..) | Self::Confirm(..))
     }
 
