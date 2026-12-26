@@ -114,7 +114,8 @@ pub enum Msg {
     /// `source`: the stage or line the karma and perks came from, when a claimed stage's replay
     /// runs it again.
     Traits { karma: f32, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)>, source: Option<Source> },
-    /// The host's answer to an [`Msg::Activate`], [`Msg::Mechanism`] or [`Msg::Button`].
+    /// The host's answer to an [`Msg::Activate`], [`Msg::Mechanism`], [`Msg::Button`] or
+    /// [`Msg::Terminal`].
     MenuReply { seq: u32, reply: MenuReply },
     /// The host opens something this guest did not ask for: its answer of sequence `seq`
     /// ([`SHOWN`]) follows, a [`Msg::Reply`] of a talk with `actor` (`through` an activator, 0
@@ -159,7 +160,7 @@ const PERKS_MAX: usize = fnv_game::coop_party::PERKS_MAX;
 const REPS_MAX: usize = fnv_game::coop_party::REPS_MAX;
 /// The host's report of a script's change to a guest's character (#8660).
 const T_TRAITS: u8 = 8;
-/// A guest's use of a shared mechanism (#9023). 9 to 11 are for #9790, #9524 and #9950.
+/// A guest's use of a shared mechanism (#9023). 11, 13 and 14 are for #9950, #9524 and #9790.
 const T_MECHANISM: u8 = 12;
 /// A [`Msg::Traits`]' source: none, a quest's stage, a line's script.
 const S_NONE: u8 = 0;
@@ -1630,7 +1631,7 @@ mod tests {
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
         assert_eq!(Msg::Listeners { seq: 1, refresh: true, lent: vec![] }.encode()[0], T_LISTENERS);
-        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_SHOW, T_LISTENERS, T_TERMINAL_CHOICE, T_REPLY, T_MENU_REPLY];
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_SHOW, T_MECHANISM, T_LISTENERS, T_TERMINAL_CHOICE, T_REPLY, T_MENU_REPLY];
         assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.

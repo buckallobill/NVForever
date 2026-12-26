@@ -46,8 +46,9 @@
 //! A talk the script begins, and a box it shows later than that, are `crate::coop_party_use`'s
 //! (#9950).
 //!
-//! Shared mechanisms (#9023) use this object route with either Party setting. The guest
+//! Shared mechanisms (#9023) use the object route with either Party setting. The guest
 //! waits for the world's animation, so even a lost answer cannot leave a local latch set.
+//! Their scripts change no quest and read no button, so none is also one of the above.
 
 use crate::coop_party::{Notice, Refusal, Request, PICK_REACH, TALK_REACH, WAIT};
 use crate::data::Compiled;

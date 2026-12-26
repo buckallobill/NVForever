@@ -336,7 +336,8 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    `party_menu_object`, `guest_panel_activated` and `run_frame_blocks`, #9023]. The menu relay applies
    only to the guest player's hand use in Party mode. It skips placed actors and references
    already running for the guest. The script must have an `OnActivate` block, call
-   `GetButtonPressed` somewhere and have no call recognised by `opens_screen_menu`.
+   `GetButtonPressed` somewhere and have no call recognised by `opens_screen_menu`, or
+   change a story quest ("Quest panels and terminals" below, #10012).
    The guest runs a crafting station's own button and screen menu locally. A linked panel
    that activates its door with the player also gets local frame time after its local press,
    so the guest travels. Both grants start **after** the routing decision on the first press.
