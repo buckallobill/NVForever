@@ -244,6 +244,12 @@ pub fn revived_black(from: f32, t: f32) -> f32 {
     from * (1.0 - smoothstep((t - REVIVED_HOLD) / REVIVED_FADE))
 }
 
+/// Whether the player dies in a fall that goes on: knocked down already, the body has its ragdoll. A new one started
+/// from the same pose without its speed.
+fn keep_fall(c: Option<&Corpse>, careful: bool) -> bool {
+    careful && c.is_some_and(|c| c.live)
+}
+
 /// Start the death camera when the player dies, end it when the player lives again, and
 /// keep the clock's slow motion.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -260,6 +266,7 @@ pub(crate) fn watch(
     mut scale: Option<ResMut<ClockScale>>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     (keys, mouse, tweaks): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>, Option<Res<nvf_play::tweaks::TweakSettings>>),
+    falling: Query<&Corpse, With<PlayerRig>>,
 ) {
     let player = FormId::PLAYER_REF.0;
     let dead = nvf_play::combat::is_dead(script.as_deref(), player);
@@ -268,13 +275,14 @@ pub(crate) fn watch(
         (None, true) => {
             cam.revived = None;
             let third = control.third_person_view();
-            // A pose kept from an earlier death would put the body back at rest there.
-            ragdolls.rest.remove(&player);
-            let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
-            let corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
-            let body = corpse.map(|(root, c, rig)| {
-                commands.entity(root).insert((PlayerRig(rig.clone()), c));
-                (root, rig)
+            let body = body.third_rig().and_then(|(root, rig)| {
+                if !keep_fall(falling.get(root).ok(), phys.as_deref().is_some_and(|p| p.world.careful_falls())) {
+                    ragdolls.rest.remove(&player);
+                    let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
+                    let c = ragdolls.corpse(data.as_deref()?, &rig, &templates)?;
+                    commands.entity(root).insert((PlayerRig(rig.clone()), c));
+                }
+                Some((root, rig))
             });
             let played = match (cam.imod, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
                 (Some(m), Some(rt)) => {
@@ -530,6 +538,16 @@ fn report(mut exit: MessageReader<AppExit>, cam: Res<DeathCam>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn death_in_flight_inherits_only_a_live_fall() {
+        let mut c = Corpse::default();
+        assert!(!keep_fall(None, true));
+        assert!(!keep_fall(Some(&c), true));
+        c.live = true;
+        assert!(keep_fall(Some(&c), true));
+        assert!(!keep_fall(Some(&c), false));
+    }
 
     #[test]
     fn a_view_is_turned_off_the_body_only_as_far_as_it_needs() {
