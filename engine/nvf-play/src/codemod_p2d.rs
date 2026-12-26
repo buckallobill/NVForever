@@ -2404,6 +2404,12 @@ impl Phase2dBridge {
     /// This game's own objects. A co-op guest's are those it had when it joined, never the
     /// host's.
     pub fn build_save_section(&self, sim: &crate::sim::SimState) -> Option<CodemodVehiclesSection> {
+        self.save_section_with(sim, &[])
+    }
+
+    /// As [`Self::build_save_section`], with the units guests took and never said they had
+    /// still in their trunks (`CoopVehicles::unanswered_takes`).
+    pub(crate) fn save_section_with(&self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
             let own = st.own_at_join.as_ref()?;
@@ -2435,7 +2441,12 @@ impl Phase2dBridge {
                 );
                 continue;
             }
-            vehicles.push(objects::vehicle_snapshot(v, persistence::trunk_items(v, sim)));
+            let mut items = persistence::trunk_items(v, sim);
+            for &(_, item, count) in owed.iter().filter(|o| o.0 == v.token.get() && o.1 != 0 && o.2 > 0) {
+                persistence::put_back(&mut items, item, count as u32);
+            }
+            items.truncate(fnv_save::MAX_CODEMOD_TRUNK_ITEMS);
+            vehicles.push(objects::vehicle_snapshot(v, items));
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
         for saved in saved_records.iter().filter(|s| s.object.is_none()) {

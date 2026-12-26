@@ -41,6 +41,16 @@ fn trunk_round_trip_keeps_separate_item_groups() {
     let inv = sim.world.inspect_inventory(id).unwrap();
     assert_eq!(inv.count(item), 3);
     assert!(inv.groups().any(|g| g == (item, worn, 1)));
+    // What a guest took and never said it had: in the saved trunk, not in the one here.
+    let rows = |owed: &[_]| b.save_section_with(&sim, owed).unwrap().vehicles.remove(0).trunk_items;
+    let kept = rows(&[]);
+    assert_eq!(kept.iter().map(|r| r.count).sum::<u32>(), 3);
+    assert_eq!(rows(&[(t.get() + 1, item.0, 4)]), kept);
+    let owed = rows(&[(t.get(), item.0, 4), (t.get(), 0x4321, 1)]);
+    assert_eq!(owed.len(), kept.len() + 1);
+    assert_eq!(owed.iter().filter(|r| r.item == item.0 && r.condition.is_none()).map(|r| r.count).collect::<Vec<_>>(), [6]);
+    assert!(owed.contains(&SavedVehicleTrunkItem { item: 0x4321, count: 1, ..Default::default() }));
+    assert_eq!(rows(&[]), kept);
 }
 
 #[test]
@@ -435,7 +445,8 @@ fn a_reset_after_a_trunk_grant_repeats_the_receipt_without_moving_units_twice() 
             }).unwrap();
         let lost = guest.granted(&mut pack, reply.0, reply.1).unwrap();
         let host = world.resource::<CoopVehicles>();
-        assert_eq!(host.deposit_pending(), put);
+        assert!(host.transfer_pending());
+        assert_eq!(host.unanswered_takes().len(), usize::from(!put));
         let mut reset = Tables { on: true, ..default() };
         host.replay_grants(2, &mut reset);
         assert!(reset.actions_out.is_empty());
@@ -449,7 +460,7 @@ fn a_reset_after_a_trunk_grant_repeats_the_receipt_without_moving_units_twice() 
             world.resource_mut::<Tables>().actions_in.push((1, 0, game::VEHICLES, ack.encode()));
         }
         world.run_system_once(sync).unwrap();
-        assert!(!world.resource::<CoopVehicles>().deposit_pending());
+        assert!(!world.resource::<CoopVehicles>().transfer_pending());
         let trunk = FormId(bridge.test_trunk_id(token).unwrap());
         let stored = world.resource_mut::<crate::sim::SimState>().world.item_count(trunk, item).unwrap();
         assert_eq!((stored, pack.0), if put { (2, 0) } else { (0, 2) });

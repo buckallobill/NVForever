@@ -43,6 +43,7 @@ use bevy::prelude::*;
 use fnv_save::SavedObjectSpace;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use crate::codemod_p2d::{CoopBind, CoopVehicle, Phase2dBridge};
 use crate::coop_tables::{game, Tables, R, W};
@@ -67,6 +68,9 @@ const RESEND_EVERY: f32 = 5.0;
 /// How often a guest stands the host's vehicles up again (seconds): a vehicle its mod
 /// spawns after the host's word binds then, and the host's look wins over the local mod's.
 const REBIND_EVERY: f32 = 1.0;
+/// How long a save waits for the other side to answer a trunk transfer. A guest that
+/// dropped out keeps its place, and its transfers, for two minutes (`nvf_coop::net::GRACE`).
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
 /// How long a trunk view waits for its menu to show before it is given up (seconds).
 const VIEW_OPEN_WAIT: f32 = 3.0;
 
@@ -558,6 +562,13 @@ struct Waiting {
     base: u32,
     count: i32,
     put: bool,
+    since: Instant,
+}
+
+impl Waiting {
+    fn new(net: u64, base: u32, count: i32, put: bool) -> Self {
+        Self { net, base, count, put, since: Instant::now() }
+    }
 }
 
 /// The host's side of the shared trunks: who views which, and the grants waiting for the
@@ -624,7 +635,7 @@ impl HostTrunks {
         }
         let n = store.remove(net, base, want.min(there)).max(0);
         if n > 0 {
-            self.waiting.insert((peer, req), Waiting { net, base, count: n, put: false });
+            self.waiting.insert((peer, req), Waiting::new(net, base, n, false));
         }
         n
     }
@@ -635,7 +646,7 @@ impl HostTrunks {
         if count <= 0 || count > TRANSFER_MAX || self.waiting.contains_key(&(peer, req)) || !self.views(peer, net) || !store.has(net) {
             return 0;
         }
-        self.waiting.insert((peer, req), Waiting { net, base, count, put: true });
+        self.waiting.insert((peer, req), Waiting::new(net, base, count, true));
         count
     }
 
@@ -704,7 +715,7 @@ impl GuestTrunks {
         }
         let count = count.min(TRANSFER_MAX);
         let req = self.next();
-        self.waiting.insert(req, Waiting { net, base, count, put: false });
+        self.waiting.insert(req, Waiting::new(net, base, count, false));
         Some(Msg::Take { net, req, base, count })
     }
 
@@ -715,7 +726,7 @@ impl GuestTrunks {
             return None;
         }
         let req = self.next();
-        self.waiting.insert(req, Waiting { net, base, count, put: true });
+        self.waiting.insert(req, Waiting::new(net, base, count, true));
         Some(Msg::Put { net, req, base, count })
     }
 
@@ -743,14 +754,18 @@ impl GuestTrunks {
         Some(Msg::Ack { req })
     }
 
-    /// An exit snapshot cannot wait for the host. Refuse only unanswered puts.
-    fn refund_deposits(&mut self, inv: &mut impl GuestInventory) {
+    /// A save that does not wait for the host any longer: unanswered puts are called off
+    /// and come back. A grant that still arrives is not acknowledged, so the host never
+    /// stores them. The units given back.
+    fn refund_deposits(&mut self, inv: &mut impl GuestInventory) -> i32 {
+        let mut back = 0;
         self.waiting.retain(|_, w| {
             if w.put {
-                inv.add(w.base, w.count);
+                back += inv.add(w.base, w.count);
             }
             !w.put
         });
+        back
     }
 
     /// The link to the host is gone: held stores come back (the host refuses what it had
@@ -897,13 +912,32 @@ pub struct CoopVehicles {
 }
 
 impl CoopVehicles {
-    pub(crate) fn before_leave_save(&mut self, sim: &mut crate::sim::SimState) {
-        self.guest.refund_deposits(&mut PlayerInventory(sim));
+    /// A guest's save is taken now: what it holds for the host goes back to its character.
+    pub(crate) fn before_save(&mut self, sim: &mut crate::sim::SimState) {
+        let back = self.guest.refund_deposits(&mut PlayerInventory(sim));
+        if back > 0 {
+            info!("vehicle share: the host did not answer before the save: {back} stored units are back in the inventory");
+        }
     }
 
-    /// A held deposit is in neither inventory until the grant settles.
-    pub(crate) fn deposit_pending(&self) -> bool {
-        self.trunks.waiting.values().chain(self.guest.waiting.values()).any(|w| w.put)
+    /// Whether a save should wait: a transfer between a trunk and a player is on its way,
+    /// so its units are in neither inventory. One the other side leaves unanswered for
+    /// [`ANSWER_WAIT`] holds up no save; it is saved as if it had not been asked for
+    /// ([`Self::before_save`], [`Self::unanswered_takes`]).
+    pub(crate) fn transfer_pending(&self) -> bool {
+        self.transfer_pending_at(Instant::now())
+    }
+
+    fn transfer_pending_at(&self, now: Instant) -> bool {
+        self.trunks.waiting.values().chain(self.guest.waiting.values())
+            .any(|w| now.saturating_duration_since(w.since) < ANSWER_WAIT)
+    }
+
+    /// Host: the units taken out of its trunks that no guest has said it received, as
+    /// (vehicle, item, count). A save keeps them in their trunks, where they go back when
+    /// the guest leaves without answering ([`HostTrunks::peer_left`]).
+    pub(crate) fn unanswered_takes(&self) -> Vec<(u64, u32, i32)> {
+        self.trunks.waiting.values().filter(|w| !w.put).map(|w| (w.net, w.base, w.count)).collect()
     }
 }
 
@@ -1788,23 +1822,70 @@ mod tests {
     }
 
     #[test]
+    fn shared_save_waits_for_a_take_even_after_close() {
+        let mut store = Trunks::with(NET, &[(7, 1)]);
+        let mut host = CoopVehicles::default();
+        let mut guest = CoopVehicles::default();
+        assert!(host.trunks.open(&mut store, 1, NET));
+        let take = guest.guest.take(NET, 7, 1).unwrap();
+        let (req, n) = granted(&host_answers(&mut host.trunks, &mut store, 1, take));
+        host.trunks.close(1, NET);
+        let mut pack = Pack::default();
+        assert_eq!(store.count(NET, 7) + pack.count(7), 0);
+        assert!(host.transfer_pending() && guest.transfer_pending());
+        assert_eq!(guest.guest.granted(&mut pack, req, n), Some(Msg::Ack { req }));
+        assert!(host.transfer_pending() && !guest.transfer_pending());
+        host.trunks.ack(&mut store, 1, req);
+        assert!(!host.transfer_pending());
+        assert_eq!(store.count(NET, 7) + pack.count(7), 1);
+    }
+
+    #[test]
+    fn a_guest_that_never_answers_does_not_hold_up_saves_for_good() {
+        let mut store = Trunks::with(NET, &[(7, 2)]);
+        let mut host = CoopVehicles::default();
+        let mut guest = CoopVehicles::default();
+        assert!(host.trunks.open(&mut store, 1, NET));
+        let take = guest.guest.take(NET, 7, 2).unwrap();
+        let put = guest.guest.put(NET, 8, 3).unwrap();
+        granted(&host_answers(&mut host.trunks, &mut store, 1, take));
+        let (req, n) = granted(&host_answers(&mut host.trunks, &mut store, 1, put));
+        let late = Instant::now() + ANSWER_WAIT;
+        for side in [&host, &guest] {
+            assert!(side.transfer_pending());
+            assert!(!side.transfer_pending_at(late));
+        }
+        // The host's save has the take still in the trunk and nothing of the store.
+        assert_eq!(host.unanswered_takes(), [(NET, 7, 2)]);
+        assert!(guest.unanswered_takes().is_empty());
+        // The guest's save has the store back, once, and a late grant changes nothing.
+        let mut pack = Pack::default();
+        assert_eq!(guest.guest.refund_deposits(&mut pack), 3);
+        assert_eq!(guest.guest.refund_deposits(&mut pack), 0);
+        assert_eq!(guest.guest.granted(&mut pack, req, n), None);
+        assert_eq!((pack.count(7), pack.count(8)), (0, 3));
+        assert_eq!(host.trunks.peer_left(&mut store, 1), 2);
+        assert_eq!((store.count(NET, 7), store.count(NET, 8)), (2, 0));
+    }
+
+    #[test]
     fn shared_save_waits_for_a_deposit_even_after_the_view_closes() {
         let mut store = Trunks::with(NET, &[]);
         let mut host = CoopVehicles::default();
         let mut guest = CoopVehicles::default();
         assert!(host.trunks.open(&mut store, 1, NET));
-        assert!(!host.deposit_pending());
+        assert!(!host.transfer_pending());
         let put = guest.guest.put(NET, 7, 1).unwrap();
-        assert!(guest.deposit_pending());
+        assert!(guest.transfer_pending());
         let (req, n) = granted(&host_answers(&mut host.trunks, &mut store, 1, put));
         host.trunks.close(1, NET);
         let mut pack = Pack::default();
         assert_eq!(guest.guest.granted(&mut pack, req, n), Some(Msg::Ack { req }));
-        assert!(!guest.deposit_pending());
-        assert!(host.deposit_pending());
+        assert!(!guest.transfer_pending());
+        assert!(host.transfer_pending());
         assert_eq!(store.count(NET, 7), 0);
         assert_eq!(host.trunks.ack(&mut store, 1, req), Some(NET));
-        assert!(!host.deposit_pending());
+        assert!(!host.transfer_pending());
         assert_eq!(store.count(NET, 7), 1);
     }
 
@@ -1844,9 +1925,9 @@ mod tests {
         share.synced.insert(1);
         assert!(share.trunks.open(&mut store, 1, NET));
         assert_eq!(share.trunks.put(&mut store, 1, NET, 1, 7, 1), 1);
-        assert!(share.deposit_pending());
+        assert!(share.transfer_pending());
         share.guest_restarted(1, &Phase2dBridge::new(), &mut sim);
-        assert!(!share.deposit_pending());
+        assert!(!share.transfer_pending());
         assert!(!share.synced.contains(&1));
         assert!(!share.trunks.views(1, NET));
         assert!(share.trunks.open(&mut store, 1, NET));

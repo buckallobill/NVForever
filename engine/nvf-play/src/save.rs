@@ -346,7 +346,10 @@ impl OwnedObjects {
         }
         let Some(bridge) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>() else { return Self::default() };
         Self {
-            vehicles: world.get_resource::<SimState>().and_then(|sim| bridge.build_save_section(sim)),
+            vehicles: world.get_resource::<SimState>().and_then(|sim| {
+                let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes());
+                bridge.save_section_with(sim, &owed.unwrap_or_default())
+            }),
             surfaces: bridge.build_surfaces_section(),
         }
     }
@@ -779,11 +782,11 @@ pub fn not_now(world: &World) -> Option<String> {
     };
     let leaving = world.contains_resource::<LeaveSave>();
     refusal(facts, leaving).or_else(|| {
-        // A leaving guest is not held up: losing its save costs more than the deposit.
+        // A leaving guest is not held up: losing its save costs more than the wait saves.
         (!leaving
             && world.get_resource::<crate::coop_vehicles::CoopVehicles>()
-                .is_some_and(crate::coop_vehicles::CoopVehicles::deposit_pending))
-        .then(|| "a vehicle trunk deposit is in progress".into())
+                .is_some_and(crate::coop_vehicles::CoopVehicles::transfer_pending))
+        .then(|| "a vehicle trunk transfer is in progress".into())
     })
 }
 
@@ -916,10 +919,8 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         _ => None,
     };
     let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
-        if world.contains_resource::<LeaveSave>() {
-            if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
-                share.before_leave_save(&mut sim);
-            }
+        if let Some(mut share) = world.get_resource_mut::<crate::coop_vehicles::CoopVehicles>() {
+            share.before_save(&mut sim);
         }
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;

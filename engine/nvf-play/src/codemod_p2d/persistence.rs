@@ -23,6 +23,15 @@ pub(super) fn trunk_items(v: &LiveVehicle, sim: &crate::sim::SimState) -> Vec<Sa
     saved_stacks(inv)
 }
 
+/// Add `count` units of `item` to a trunk as it is saved.
+pub(super) fn put_back(rows: &mut Vec<SavedVehicleTrunkItem>, item: u32, count: u32) {
+    let plain = SavedVehicleTrunkItem { item, count, ..Default::default() };
+    match rows.iter_mut().find(|r| **r == SavedVehicleTrunkItem { count: r.count, ..plain }) {
+        Some(r) => r.count = r.count.saturating_add(count).min(i32::MAX as u32),
+        None => rows.push(plain),
+    }
+}
+
 pub(super) fn saved_stacks(inv: &fnv_sim::Inventory) -> Vec<SavedVehicleTrunkItem> {
     inv.groups()
         .filter(|(id, _, n)| id.0 != 0 && *n > 0)
