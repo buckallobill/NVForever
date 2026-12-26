@@ -32,3 +32,16 @@ that did arrive.
 [design] A store given up that does not fit back into the pack is kept and tried again;
 no late answer takes it on. A host's save without the vehicle is no proof for a store.
 A confirmed take is asked about again only after the guest's own save or on a new link.
+
+[design] A partial store records its answer even when its remainder cannot fit.
+The guest keeps that remainder until it fits, including after the deadline. A
+local refund without a pack copy survives disabling the provider. At capacity
+keep an unproved source copy and decline new work if no safe slot remains.
+
+[design] If an invalid pose or the vehicle limit omits a live destination from
+this run, copy its actual cargo once into the host snapshot where space permits.
+Do not reconstruct spent cargo from a decision or look up a restored handle.
+A same-definition sibling cannot prove the skipped destination was written.
+
+[design] Ignore repeated top-level journal fields together. A v1 row requires
+its projection, omission and confirmation flags and nothing it does not know.

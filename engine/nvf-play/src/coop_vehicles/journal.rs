@@ -95,6 +95,8 @@ impl Packet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Step {
     Asking,
+    /// A store decision arrived, but its refused units do not fit yet.
+    Returning(Groups),
     /// A store given up that does not fit back into the pack yet.
     Refund,
     Offered,
@@ -103,6 +105,7 @@ enum Step {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     id: Id,
     ask: Proposal,
@@ -112,11 +115,12 @@ struct Row {
     step: Step,
     peer_saved: bool,
     /// In a save: its units are in the pack too ([`Row::owed`]).
-    #[serde(default)]
     projected: bool,
     /// In a save: the vehicle this store went into is not in it.
-    #[serde(default)]
     omitted: bool,
+    /// Made in this run, so its handle still names the vehicle.
+    #[serde(skip)]
+    local_handle: bool,
     #[serde(skip)]
     saved: bool,
     #[serde(skip)]
@@ -126,7 +130,6 @@ struct Row {
     /// How often it was asked for on this link.
     #[serde(skip)]
     polls: u32,
-    #[serde(default)]
     confirmed: bool,
 }
 
@@ -135,6 +138,7 @@ impl Row {
         let host = peer.is_some();
         Self {
             id, ask, host, peer, born: now(), saved: false, peer_saved: false,
+            local_handle: host,
             ticket: if host { nvf_coop::net::new_token() } else { 0 },
             step: if host { Step::Offered } else { Step::Asking },
             last: Some(Instant::now()), polls: 0, confirmed: false, projected: false, omitted: false,
@@ -167,6 +171,10 @@ impl Row {
     // has them in the pack too, for a game that does not know the journal or has its
     // mod off: the other side may have ended without a save, whatever it said.
     fn owed(&self) -> Groups {
+        if let (Step::Returning(g), Some(e)) = (&self.step, self.ask.store) {
+            let n = if self.peer_saved { self.ask.count - total(g) } else { self.ask.count };
+            return vec![(e, n)];
+        }
         if self.peer_saved {
             return Vec::new();
         }
@@ -186,16 +194,18 @@ impl Row {
         rest.get(..n).filter(|id| !id.is_empty() && !name.is_empty())
     }
 
-    // Every answer that could change anything has been given.
+    // Every answer that could change anything has been given, and what arrived is in
+    // both games' saves. A take's guest needs its own alone: nothing is owed to it.
     fn settled(&self) -> bool {
-        self.confirmed && matches!(self.step, Step::Done(_))
+        self.confirmed && matches!(&self.step, Step::Done(g)
+            if g.is_empty() || self.saved && (self.peer_saved || !self.host && self.ask.store.is_none()))
     }
 
     // Whether the host may still have something to tell this guest. A confirmed take
     // waits for the guest's own save, or a new link; a store for the host's save.
     fn unanswered(&self) -> bool {
         match &self.step {
-            Step::Accepted => true,
+            Step::Accepted | Step::Returning(_) => true,
             Step::Done(g) => !self.confirmed || self.ask.store.is_some() && !self.peer_saved && !g.is_empty(),
             _ => false,
         }
@@ -218,9 +228,17 @@ impl Row {
                     None => groups.clone(),
                 };
                 if !give(inv, self.ask.base, &credit) {
+                    if self.ask.store.is_some() {
+                        self.step = Step::Returning(groups);
+                        self.peer_saved |= saved;
+                    }
                     return None;
                 }
                 self.step = Step::Done(groups);
+            }
+            Step::Returning(old) if old == &groups => {
+                self.peer_saved |= saved;
+                return None;
             }
             Step::Done(old) if old == &groups => {}
             _ => return None,
@@ -250,7 +268,7 @@ pub(super) struct Journal {
 
 impl Journal {
     // A full journal gives up its oldest settled row, one both games have saved
-    // before any other. It never gives up one that still owes somebody units.
+    // before any other. With none settled it takes on nothing new.
     fn room(&mut self) -> bool {
         if self.rows.len() < CAP {
             return true;
@@ -390,7 +408,8 @@ impl Journal {
         }
         self.sweep = Some(at);
         let wall = now();
-        if !self.rows.values().any(|r| matches!(r.step, Step::Asking | Step::Refund) || wall.saturating_sub(r.born) >= WEEK) {
+        if !self.rows.values().any(|r| matches!(r.step, Step::Asking | Step::Refund | Step::Returning(_))
+            || wall.saturating_sub(r.born) >= WEEK) {
             for r in self.rows.values_mut().filter(|r| r.step == Step::Offered && (force || r.timed_out(at))) {
                 r.step = Step::Done(Vec::new());
             }
@@ -402,6 +421,14 @@ impl Journal {
 
     fn expire(&mut self, guest: &mut GuestTrunks, inv: &mut fnv_sim::Inventory, at: Instant, wall: u64, force: bool) {
         self.rows.retain(|id, r| {
+            if let (Step::Returning(g), Some(e)) = (&r.step, r.ask.store) {
+                if !give(inv, r.ask.base, &[(e, r.ask.count - total(g))]) {
+                    return true;
+                }
+                r.step = Step::Done(g.clone());
+                r.last = None;
+                r.polls = 0;
+            }
             if r.step == Step::Refund {
                 return !give(inv, r.ask.base, &r.recovery());
             }
@@ -576,6 +603,12 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
                 }
                 r.saved = !r.omitted;
             }
+            Step::Returning(groups) if !r.host && r.ask.store.is_some() => {
+                groups.iter_mut().for_each(|g| clear_missing(&mut g.0));
+                if !r.ask.accepts(groups) || total(groups) >= r.ask.count {
+                    continue;
+                }
+            }
             Step::Refund if !r.host && !r.peer_saved && r.ask.store.is_some() => {}
             Step::Accepted if !r.host && !r.peer_saved => {}
             _ => continue,
@@ -609,12 +642,13 @@ impl CoopVehicles {
 
     /// The journal into a save. Never a reason not to save: what does not fit
     /// into the pack is in the journal alone.
-    pub(crate) fn save_trunks(&self, body: &mut crate::save::SaveBody) {
+    pub(crate) fn save_trunks(&self, body: &mut crate::save::SaveBody, skipped: &BTreeMap<u64, fnv_sim::Inventory>) {
         body.engine.extra.remove(KEY);
         body.shared_trunks_v1 = None;
         // Old readers see unacknowledged units in the source player's pack.
         // New readers take them out again before the scripts see the save.
         let mut rows = Vec::new();
+        let mut rescued = BTreeSet::new();
         for mut r in self.journal.rows.values().cloned() {
             let owed = r.owed();
             r.projected = !owed.is_empty()
@@ -630,7 +664,25 @@ impl CoopVehicles {
                 Step::Asking => r.step = Step::Refund,
                 _ => {}
             }
-            r.omitted |= !r.saved && missing_destination(&r, body.codemod_vehicles_v1.as_ref());
+            // A definition can name several anonymous vehicles. Only compare
+            // handles from this run. A restored handle can belong to another car.
+            let skipped_here = r.host && r.local_handle && r.ask.store.is_some()
+                && matches!(&r.step, Step::Done(g) if !g.is_empty()) && skipped.contains_key(&r.id.net);
+            r.omitted |= skipped_here || missing_destination(&r, body.codemod_vehicles_v1.as_ref());
+            if skipped_here && rescued.insert(r.id.net) {
+                // Move the skipped trunk's actual contents into the snapshot
+                // once. Spent items must never be reconstructed from receipts.
+                let pack = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut());
+                if let Some(pack) = pack {
+                    for (base, e, n) in skipped[&r.id.net].groups() {
+                        if !give(pack, base, &[(e, n)]) {
+                            warn!("vehicle share: no room to rescue {n} units of {base} in this save");
+                        }
+                    }
+                } else {
+                    warn!("vehicle share: no saved pack for the omitted trunk");
+                }
+            }
             rows.push(r);
         }
         match serde_json::to_value(&rows) {
@@ -646,8 +698,20 @@ impl CoopVehicles {
         body.engine.extra.remove(KEY);
         let Some(value) = body.shared_trunks_v1.take() else { return };
         let journal = restore_rows(&value, |r, fallback| {
-            if !r.provider().is_some_and(&enabled) {
-                return false;
+            let Some(provider) = r.provider() else { return false };
+            if !enabled(provider) {
+                // There is no fallback to expose for an unprojected local
+                // refund. It needs only pack space, never a vehicle or a poll.
+                if !fallback.is_empty() {
+                    return false;
+                }
+                if let Step::Returning(g) = &r.step {
+                    r.ask.count -= total(g);
+                    r.step = Step::Refund;
+                    r.ticket = 0;
+                    r.peer_saved = false;
+                }
+                return r.step == Step::Refund;
             }
             r.omitted |= missing_destination(r, body.codemod_vehicles_v1.as_ref());
             if fallback.is_empty() {
@@ -834,6 +898,26 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_take_before_and_after_the_receipt_at_the_deadline() {
+        let (mut h, mut g, ready) = offered(false);
+        let mut guest = Inventory::new();
+        let accept = g.guest(ready, &mut guest).unwrap();
+        let answer = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+        let mut before = reload(&h);
+        let receipt = g.guest(answer, &mut guest).unwrap();
+        replay(&mut h, receipt).unwrap();
+        let mut after = reload(&h);
+        for (source, returned) in [(&mut before, 2), (&mut after, 0)] {
+            let mut pack = Inventory::new();
+            for _ in 0..2 {
+                source.expire(&mut GuestTrunks::default(), &mut pack, Instant::now(), now() + WEEK, false);
+            }
+            assert_eq!(pack.count(ITEM), returned);
+            assert_eq!(guest.count(ITEM), 2);
+        }
+    }
+
+    #[test]
     fn expired_sources_return_only_what_nobody_said_arrived() {
         for put in [false, true] {
             for heard in [false, true] {
@@ -897,6 +981,37 @@ mod tests {
     }
 
     #[test]
+    fn omitted_live_trunk_saves_actual_cargo_once_without_proving_a_sibling() {
+        let mut scripts = crate::script::ScriptState::over_no_plugins();
+        let game = &mut scripts.rt.as_mut().unwrap().game;
+        game.world.get(FormId::PLAYER_REF).unwrap().inventory = Some(Inventory::new());
+        let mut body = crate::save::SaveBody::new(game.snapshot(), fnv_save::EngineSnapshot::new());
+        let mut share = CoopVehicles::default();
+        for req in [1, 2] {
+            let id = Id { req, ..ID };
+            let a = Proposal { car: key("mod", None, "cart"), ..ask(true) };
+            let mut r = Row::new(id, a, Some(1));
+            r.step = Step::Done(vec![(worn(), 2)]);
+            share.journal.rows.insert(id, r);
+        }
+        let sibling = fnv_save::SavedCodemodVehicle {
+            mod_id: "mod".into(), vehicle_key: "cart".into(), ..default()
+        };
+        body.codemod_vehicles_v1 = Some(fnv_save::CodemodVehiclesSection {
+            version: 1, vehicles: vec![sibling], ..default()
+        });
+        let mut actual = Inventory::new();
+        actual.add_extra(ITEM, 3, worn()); // One of four was used.
+        share.save_trunks(&mut body, &BTreeMap::from([(ID.net, actual)]));
+        assert!(CoopVehicles::written_trunks(&body).is_empty());
+        CoopVehicles::unproject(&mut body, |_| true);
+        let pack = body.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
+        assert_eq!(pack.groups().collect::<Vec<_>>(), [(ITEM, worn(), 3)]);
+        share.load_trunks(&body.engine);
+        assert!(share.journal.rows.values().all(|r| !r.saved && !r.local_handle));
+    }
+
+    #[test]
     fn save_projection_legacy_load_and_written_receipts() {
         let mut scripts = crate::script::ScriptState::over_no_plugins();
         let game = &mut scripts.rt.as_mut().unwrap().game;
@@ -904,19 +1019,19 @@ mod tests {
         let mut body = crate::save::SaveBody::new(game.snapshot(), fnv_save::EngineSnapshot::new());
         let mut share = CoopVehicles::default();
         let untouched = serde_json::to_vec(&body).unwrap();
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(serde_json::to_vec(&body).unwrap(), untouched, "no shared trunk used: nothing written or read");
         let (mut h, g, ready) = offered(true);
         share.journal = g;
         // Not accepted yet: in the save it never began, and the units are in the pack.
         let mut early = body.clone();
-        share.save_trunks(&mut early);
+        share.save_trunks(&mut early, &BTreeMap::new());
         assert!(early.shared_trunks_v1.is_none());
         assert_eq!(early.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().count(ITEM), 5);
         let mut pack = Inventory::new();
         let accept = share.journal.guest(ready, &mut pack).unwrap();
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         let bytes = serde_json::to_vec(&body).unwrap();
         let mut raw: crate::save::SaveBody = serde_json::from_slice(&bytes).unwrap();
         let count = |b: &crate::save::SaveBody| b.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().count(ITEM);
@@ -948,7 +1063,7 @@ mod tests {
         share.mark_written(&earlier);
         assert!(!share.journal.rows[&ID].saved);
         body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory = Some(pack);
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         assert_eq!(count(&body), 5, "three refused, and two the host has not saved");
         share.mark_written(&CoopVehicles::written_trunks(&body));
         CoopVehicles::unproject(&mut body, |_| true);
@@ -959,7 +1074,7 @@ mod tests {
 
         // The host's save without the vehicle is no proof that it has the units.
         share.journal = h;
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         assert!(CoopVehicles::written_trunks(&body).is_empty());
         CoopVehicles::unproject(&mut body, |_| true);
         share.load_trunks(&body.engine);
@@ -974,7 +1089,7 @@ mod tests {
         let receipt = g.guest(result, &mut Inventory::new()).unwrap();
         replay(&mut h, receipt).unwrap();
         share.journal = h;
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         assert_eq!(count(&body), 5);
         CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(count(&body), 3);
@@ -984,12 +1099,78 @@ mod tests {
         // No room for the copy: the save is written all the same and the journal has it.
         let inv = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
         inv.add(ITEM, i32::MAX - 3);
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &BTreeMap::new());
         assert_eq!(count(&body), i32::MAX);
         CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(count(&body), i32::MAX);
         share.load_trunks(&body.engine);
         assert_eq!(total(&share.journal.rows[&ID].owed()), 2);
+    }
+
+    #[test]
+    fn partial_store_waits_for_only_the_refused_units() {
+        for saved in [false, true] {
+            let (_, mut g, ready) = offered(true);
+            let mut inv = Inventory::new();
+            let accept = g.guest(ready, &mut inv).unwrap();
+            let Packet::Accept(_, t) = accept else { panic!() };
+            inv.add(ITEM, i32::MAX);
+            let answer = Packet::Decision(ID, t, vec![(worn(), 2)], saved);
+            assert!(g.guest(answer.clone(), &mut inv).is_none());
+            let mut g = reload(&g);
+            assert!(g.guest(answer, &mut inv).is_none());
+            assert_eq!(total(&g.rows[&ID].owed()), if saved { 3 } else { 5 });
+            let mut out = GuestTrunks::default();
+            g.expire(&mut out, &mut inv, Instant::now(), now() + WEEK, false);
+            assert!(g.rows.contains_key(&ID));
+            inv.remove(ITEM, 5);
+            for _ in 0..2 {
+                g.expire(&mut out, &mut inv, Instant::now(), now() + WEEK, false);
+            }
+            assert_eq!(inv.count(ITEM), i32::MAX - 2);
+            assert_eq!(inv.take_group(ITEM, worn()), 3);
+            assert!(g.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn incomplete_or_future_rows_leave_the_fallback_in_place() {
+        let (_, mut g, ready) = offered(true);
+        g.guest(ready, &mut Inventory::new()).unwrap();
+        let mut row = serde_json::to_value(&g.rows[&ID]).unwrap();
+        row["projected"] = true.into();
+        assert_eq!(restored(&serde_json::json!([row])).rows.len(), 1);
+        row["version"] = 2.into();
+        assert!(restored(&serde_json::json!([row])).rows.is_empty());
+        let obj = row.as_object_mut().unwrap();
+        obj.remove("version");
+        obj.remove("projected");
+        assert!(restored(&serde_json::json!([row])).rows.is_empty());
+    }
+
+    #[test]
+    fn pressure_keeps_positive_decisions_until_they_are_safe_to_forget() {
+        for put in [false, true] {
+            let (mut h, mut g, ready) = offered(put);
+            let mut inv = Inventory::new();
+            let accept = g.guest(ready, &mut inv).unwrap();
+            let answer = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+            let receipt = g.guest(answer, &mut inv).unwrap();
+            let confirm = replay(&mut h, receipt).unwrap();
+            assert!(g.guest(confirm, &mut inv).is_none());
+            let source = if put { &mut g } else { &mut h };
+            for req in 2..=CAP as u32 {
+                let id = Id { req, ..ID };
+                source.rows.insert(id, Row::new(id, ask(true), None));
+            }
+            assert!(!source.room());
+            assert_eq!(total(&source.rows[&ID].owed()), 2);
+            source.rows.get_mut(&ID).unwrap().saved = true;
+            assert!(!source.room());
+            source.rows.get_mut(&ID).unwrap().peer_saved = true;
+            assert!(source.room());
+            assert!(!source.rows.contains_key(&ID));
+        }
     }
 
     #[test]
@@ -1009,6 +1190,30 @@ mod tests {
         assert_eq!(pack.count(ITEM), i32::MAX);
         assert_eq!(pack.take_group(ITEM, worn()), 5);
         assert!(g.rows.is_empty());
+    }
+
+    #[test]
+    fn disabled_provider_keeps_a_refund_that_did_not_fit() {
+        let mut scripts = crate::script::ScriptState::over_no_plugins();
+        let game = &mut scripts.rt.as_mut().unwrap().game;
+        let mut inv = Inventory::new();
+        inv.add(ITEM, i32::MAX);
+        let (_, mut g, _) = offered(true);
+        g.expire(&mut GuestTrunks::default(), &mut inv, Instant::now(), now(), true);
+        game.world.get(FormId::PLAYER_REF).unwrap().inventory = Some(inv);
+        let mut body = crate::save::SaveBody::new(game.snapshot(), fnv_save::EngineSnapshot::new());
+        let mut share = CoopVehicles { journal: g, ..default() };
+        share.save_trunks(&mut body, &BTreeMap::new());
+        CoopVehicles::unproject(&mut body, |_| false);
+        share.load_trunks(&body.engine);
+        let pack = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        pack.remove(ITEM, 5);
+        for _ in 0..2 {
+            share.journal.expire(&mut share.guest, pack, Instant::now(), now(), true);
+        }
+        assert_eq!(pack.count(ITEM), i32::MAX);
+        assert_eq!(pack.take_group(ITEM, worn()), 5);
+        assert!(share.guest.out.is_empty());
     }
 
     #[test]

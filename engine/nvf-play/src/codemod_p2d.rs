@@ -2471,6 +2471,13 @@ impl Phase2dBridge {
     /// As [`Self::build_save_section`], with the units guests took and never said they had
     /// still in their trunks (`CoopVehicles::unanswered_takes`).
     pub(crate) fn save_section_with(&self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)]) -> Option<CodemodVehiclesSection> {
+        self.save_with_omissions(sim, owed, |_, _| {})
+    }
+
+    pub(crate) fn save_with_omissions(
+        &self, sim: &crate::sim::SimState, owed: &[(u64, u32, i32)],
+        mut skipped: impl FnMut(u64, &fnv_sim::Inventory),
+    ) -> Option<CodemodVehiclesSection> {
         let st = self.lock();
         let (saved_records, bound, mut live): (_, _, Vec<&LiveVehicle>) = if st.coop_guest_mode {
             let own = st.own_at_join.as_ref()?;
@@ -2488,14 +2495,21 @@ impl Phase2dBridge {
         vehicles.extend(bound);
         live.sort_by_key(|v| v.object.is_none());
         for v in live {
-            if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
-                break;
-            }
             // The host's vehicle, kept in the host's save.
             if v.coop_proxy {
                 continue;
             }
-            if !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot) {
+            if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES
+                || !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot)
+            {
+                if !st.coop_guest_mode {
+                    if let Some(inv) = existing_trunk(v, sim).and_then(|id| sim.world.inspect_inventory(id).ok()) {
+                        skipped(v.token.get(), inv);
+                    }
+                }
+                if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
+                    continue;
+                }
                 warn!(
                     "codemod[vehicles]: omitting vehicle {}:{} from save due to non-finite or overflowing pose (pos={:?}, rot={:?})",
                     v.owner.mod_id, v.vehicle_key, v.last_state.pos, v.last_state.rot

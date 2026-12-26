@@ -493,7 +493,14 @@ fn engine_save_writer_omits_non_finite_vehicle_pose_and_reader_recovers_corrupt_
     assert_eq!(recovered_reordered.runtime_forms_v1.as_ref().unwrap().bindings.len(), 1);
 
     // A syntactically valid optional value can still fail Value decoding.
-    for bad in ["[1e400]".to_owned(), format!("{}0{}", "[".repeat(150), "]".repeat(150))] {
+    for bad in [
+        "[1e400]".to_owned(),
+        format!("{}0{}", "[".repeat(150), "]".repeat(150)),
+        r#"[],"shared_trunks_v1":[1e400]"#.to_owned(),
+        format!("[{}]", "0,".repeat(1024) + "0"),
+        format!(r#"["{}"]"#, "x".repeat(2 * 1024 * 1024)),
+        r#"{"version":2}"#.to_owned(),
+    ] {
         let mut damaged = raw_body.clone();
         damaged["shared_trunks_v1"] = serde_json::json!("journal-placeholder");
         let bytes = serde_json::to_string(&damaged).unwrap().replace("\"journal-placeholder\"", &bad);
@@ -503,6 +510,14 @@ fn engine_save_writer_omits_non_finite_vehicle_pose_and_reader_recovers_corrupt_
             assert!(recovered.shared_trunks_v1.is_none());
             assert_eq!(recovered.runtime_forms_v1.unwrap().bindings.len(), 1);
         }
+    }
+
+    let bad = serde_json::to_string(&raw_body).unwrap().replacen(
+        '{', r#"{"shared_trunks_v1":[],"shared_trunks_v1":[],"format":"bad","#, 1,
+    );
+    fnv_save::write(&corrupt_opt_path, &saved_file.header, &[], bad.as_bytes(), false).unwrap();
+    for order in [&plugins[..], &reordered[..]] {
+        assert!(read_for_load(&corrupt_opt_path, order).is_err());
     }
 
     // 3. Mandatory/base corruption remains an error in `read_for_load`.

@@ -342,6 +342,10 @@ pub struct OwnedObjects {
 
 impl OwnedObjects {
     fn take(world: &World) -> Self {
+        Self::take_with_omissions(world, |_, _| {})
+    }
+
+    fn take_with_omissions(world: &World, skipped: impl FnMut(u64, &fnv_sim::Inventory)) -> Self {
         // With code mods switched off there is no bridge to hydrate or snapshot.
         if let Some(parked) = world.get_resource::<ScriptState>()
             .and_then(|st| st.rt.as_ref()?.codemods.as_deref()?.parked_objects.as_ref())
@@ -352,7 +356,7 @@ impl OwnedObjects {
         Self {
             vehicles: world.get_resource::<SimState>().and_then(|sim| {
                 let owed = world.get_resource::<crate::coop_vehicles::CoopVehicles>().map(|c| c.unanswered_takes());
-                bridge.save_section_with(sim, &owed.unwrap_or_default())
+                bridge.save_with_omissions(sim, &owed.unwrap_or_default(), skipped)
             }),
             surfaces: bridge.build_surfaces_section(),
         }
@@ -1007,14 +1011,17 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
         .and_then(|b| b.export_world_section());
     // A co-op guest's are its own game's, as the world around them is.
+    let mut skipped = BTreeMap::new();
     let objects = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => solo.objects.clone(),
-        None => OwnedObjects::take(world),
+        None => OwnedObjects::take_with_omissions(world, |net, inv| {
+            skipped.insert(net, inv.clone());
+        }),
     };
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
     // Even a visiting player's journal belongs to the live character.
     if let Some(share) = world.get_resource::<CoopVehicles>() {
-        share.save_trunks(&mut body);
+        share.save_trunks(&mut body, &skipped);
     }
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
@@ -1816,6 +1823,51 @@ struct RemappableGame {
     fields: serde_json::Map<String, serde_json::Value>,
 }
 
+// Serde rejects a duplicate struct field before its optional decoder runs.
+// On this error alone retry without either journal, preserving raw sibling
+// values (including large RNG positions) and rejecting other duplicates.
+fn read_snapshot<T: serde::de::DeserializeOwned>(bytes: &mut [u8], repaired: &mut Vec<String>) -> Result<T, String> {
+    use serde::de::{Error, MapAccess, Visitor};
+    use serde::Deserializer;
+
+    struct WithoutJournal;
+    impl<'de> Visitor<'de> for WithoutJournal {
+        type Value = BTreeMap<String, &'de serde_json::value::RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a save body")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            let mut journals = 0;
+            while let Some((key, raw)) = map.next_entry::<String, &'de serde_json::value::RawValue>()? {
+                if key == "shared_trunks_v1" {
+                    journals += 1;
+                } else if fields.insert(key, raw).is_some() {
+                    return Err(A::Error::custom("duplicate save field"));
+                }
+            }
+            if journals < 2 {
+                return Err(A::Error::custom("no duplicate journal"));
+            }
+            Ok(fields)
+        }
+    }
+
+    match null_floats::from_slice(bytes, repaired) {
+        Err(e) if e.contains("duplicate field `shared_trunks_v1`") => {
+            let mut de = serde_json::Deserializer::from_slice(bytes);
+            let fields = de.deserialize_map(WithoutJournal).map_err(|_| e.clone())?;
+            de.end().map_err(|_| e)?;
+            let mut clean = serde_json::to_vec(&fields).map_err(|err| err.to_string())?;
+            warn!("save: discarded duplicate shared trunk journals");
+            null_floats::from_slice(&mut clean, repaired)
+        }
+        other => other,
+    }
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1848,13 +1900,13 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        let body: SaveBody = read_snapshot(&mut f.body, &mut repaired).map_err(with_path)?;
         said(&repaired);
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
     }
     let mut split: fnv_save::RemappableSaveBody<RemappableGame> =
-        null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        read_snapshot(&mut f.body, &mut repaired).map_err(with_path)?;
     let game = serde_json::Value::Object(std::mem::take(&mut split.game.fields));
     let aid_ingestions =
         fnv_game::game::aid_ingestions_before_remap(&game, &split.game.aid_ingestions_v1);
