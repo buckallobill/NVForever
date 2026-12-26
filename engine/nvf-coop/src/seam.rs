@@ -299,14 +299,72 @@ pub mod loopback {
     use std::net::{SocketAddr, UdpSocket};
 
     /// A non-blocking UDP socket on this PC's loopback.
-    pub struct Udp(UdpSocket);
+    pub struct Udp(UdpSocket, Option<Box<Link>>);
+
+    /// Test aid, off unless `NVF_TEST_LINK_GAP_MS` is set: this PC's own link made as bad as one over the internet.
+    /// Each datagram comes 90 to 150 ms late and 2 in 100 not at all; with a time in it (Unix milliseconds) nothing
+    /// at all comes for the two seconds from then on. 0: no such gap.
+    struct Link {
+        gap_ms: u128,
+        seed: u64,
+        due: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, SocketAddr, Vec<u8>)>>,
+    }
+
+    impl Link {
+        fn new(gap_ms: u128, port: u16) -> Self {
+            Self { gap_ms, seed: u64::from(port), due: Default::default() }
+        }
+
+        fn draw(&mut self) -> u32 {
+            self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (self.seed >> 32) as u32
+        }
+
+        fn receive(&mut self, sock: &UdpSocket, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+            use std::cmp::Reverse;
+            use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+            let now = Instant::now();
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+            let gap = self.gap_ms..self.gap_ms.saturating_add(2000);
+            for _ in 0..128 {
+                let (n, addr) = match sock.recv_from(buf) {
+                    Ok(packet) => packet,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e),
+                };
+                let delay = Duration::from_millis(90 + u64::from(self.draw() % 61));
+                if self.draw() % 100 < 2 || gap.contains(&(wall + delay.as_millis())) || self.due.len() >= 2048 {
+                    continue;
+                }
+                self.due.push(Reverse((now + delay, addr, buf[..n].to_vec())));
+            }
+            while self.due.peek().is_some_and(|Reverse((due, _, _))| *due <= now) {
+                let Some(Reverse((_, addr, bytes))) = self.due.pop() else { break };
+                if gap.contains(&wall) {
+                    continue;
+                }
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                return Ok(Some((n, addr)));
+            }
+            Ok(None)
+        }
+    }
 
     impl Udp {
         /// A socket on `127.0.0.1:port` (0 picks a free one).
         pub fn host(port: u16) -> std::io::Result<Self> {
             let sock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
             sock.set_nonblocking(true)?;
-            Ok(Self(sock))
+            let link = std::env::var("NVF_TEST_LINK_GAP_MS").ok()
+                .and_then(|v| v.parse::<u128>().ok())
+                .map(|gap_ms| {
+                    log::warn!("co-op: test aid: a slow, lossy link on this PC (gap at {gap_ms})");
+                    Box::new(Link::new(gap_ms, sock.local_addr().map_or(port, |a| a.port())))
+                });
+            Ok(Self(sock, link))
         }
 
         /// A socket on a free loopback port.
@@ -325,6 +383,9 @@ pub mod loopback {
         }
 
         fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+            if let Some(link) = &mut self.1 {
+                return link.receive(&self.0, buf);
+            }
             loop {
                 match self.0.recv_from(buf) {
                     Ok(got) => return Ok(Some(got)),
@@ -340,6 +401,27 @@ pub mod loopback {
         fn local_addr(&self) -> std::io::Result<SocketAddr> {
             self.0.local_addr()
         }
+    }
+
+    #[test]
+    fn the_test_link_is_late_and_loses_little() {
+        use std::time::{Duration, Instant};
+        let (tx, mut rx) = (Udp::guest().unwrap(), Udp::guest().unwrap());
+        let to = rx.local_addr().unwrap();
+        rx.1 = Some(Box::new(Link::new(0, to.port())));
+        let sent = Instant::now();
+        for i in 0..64u8 {
+            tx.send_to(&[i], to).unwrap();
+        }
+        let (mut buf, mut got) = ([0u8; 8], std::collections::HashSet::new());
+        while got.len() < 64 && sent.elapsed() < Duration::from_secs(1) {
+            while let Some((n, _)) = rx.recv_from(&mut buf).unwrap() {
+                assert!(n == 1 && got.insert(buf[0]), "each once");
+                assert!(sent.elapsed() >= Duration::from_millis(90));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.len() >= 48, "{} of 64", got.len());
     }
 }
 
