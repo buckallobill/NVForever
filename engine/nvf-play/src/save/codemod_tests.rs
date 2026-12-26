@@ -163,6 +163,20 @@ fn inactive_code_mod_records_survive_load_remapping_and_a_second_save() {
     assert_eq!(resaved.codemods, body.codemods);
 }
 
+#[test]
+fn disabled_mod_objects_survive_a_save_without_a_bridge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = play_world(dir.path());
+    let objects = guests_objects("carts");
+    let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+    let mut body = SaveBody::new(game.snapshot(), EngineSnapshot::new());
+    body.codemod_vehicles_v1 = Some(objects.clone());
+    restore_codemods(&mut world, None, SaveHeader::new(SaveKind::Manual), body);
+    let path = write_now(&mut world, "inactive", &[]);
+    let (_, saved, _) = read_for_load(&path, &[]).unwrap();
+    assert_eq!(saved.codemod_vehicles_v1, Some(objects));
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 

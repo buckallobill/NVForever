@@ -338,6 +338,12 @@ pub struct OwnedObjects {
 
 impl OwnedObjects {
     fn take(world: &World) -> Self {
+        // With code mods switched off there is no bridge to hydrate or snapshot.
+        if let Some(parked) = world.get_resource::<ScriptState>()
+            .and_then(|st| st.rt.as_ref()?.codemods.as_deref()?.parked_objects.as_ref())
+        {
+            return parked.clone();
+        }
         let Some(bridge) = world.get_resource::<crate::codemod_p2d::Phase2dBridge>() else { return Self::default() };
         Self {
             vehicles: world.get_resource::<SimState>().and_then(|sim| bridge.build_save_section(sim)),

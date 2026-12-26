@@ -1166,6 +1166,7 @@ pub fn restore_place_key_from_records(
 pub(crate) struct Session {
     pub(crate) host: Option<Arc<Mutex<Host>>>,
     parked: Records,
+    pub(crate) parked_objects: Option<crate::save::OwnedObjects>,
     status: BTreeMap<String, ModStatus>,
     dev: Option<(String, PinnedPackage)>,
     pinned: BTreeMap<String, PinnedPackage>,
@@ -1193,7 +1194,9 @@ impl Session {
         saved: Saved,
         game: &mut Game<'_>,
     ) -> Option<Box<Self>> {
-        if launch.is_none() && saved.records.is_empty() && saved.versions.is_empty() {
+        if launch.is_none() && saved.records.is_empty() && saved.versions.is_empty()
+            && saved.codemod_vehicles_v1.is_none() && saved.surfaces_v1.is_none()
+        {
             return None;
         }
         let mut saved_records = saved.records;
@@ -1203,6 +1206,10 @@ impl Session {
         let mut session = Box::new(Self {
             host: None,
             parked: saved_records,
+            parked_objects: launch.and_then(Launch::phase2d_bridge).is_none().then_some(crate::save::OwnedObjects {
+                vehicles: saved.codemod_vehicles_v1,
+                surfaces: saved.surfaces_v1,
+            }),
             status: BTreeMap::new(),
             dev: None,
             pinned: BTreeMap::new(),
