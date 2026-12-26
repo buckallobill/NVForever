@@ -8137,7 +8137,7 @@ mod tests {
             while !lying || received.is_empty() {
                 for event in link.events() {
                     match event {
-                        Event::State { id: 0, state } if state.has(flag::LYING) => lying = true,
+                        Event::State { id: 0, state, .. } if state.has(flag::LYING) => lying = true,
                         Event::Acts { acts, .. } => received.extend(acts.into_iter().filter(|a| matches!(a.what, What::PlayerThrow { .. }))),
                         _ => {}
                     }

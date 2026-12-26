@@ -367,7 +367,7 @@ fn player_throws_use_only_the_agreed_lane_and_relay_once_without_echo() {
     host.set_state(PlayerState { flags: flag::LYING, ..state(1.0) });
     run(&mut [&mut host, &mut late], &mut now, Duration::from_millis(10), |seen| {
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Acts { .. })));
-        seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state } if state.has(flag::LYING)))
+        seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state, .. } if state.has(flag::LYING)))
     });
     let lie = acts::Lie { pelvis: crate::repl::PoseBone::new([0.0; 3], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: true, face_up: None, left_up: None };
     let rest = acts::What::PlayerRest { fall: host_fall, place: state(1.0).place, lie };
@@ -394,8 +394,8 @@ fn an_older_guest_or_host_keeps_the_ordinary_lying_state() {
         host.set_state(lying);
         let mut now = Instant::now();
         run(&mut [&mut host, &mut sender, &mut observer], &mut now, Duration::from_millis(10), |seen| {
-            seen[1].contains(&Event::State { id: 0, state: lying })
-                && seen[2].iter().any(|e| matches!(e, Event::State { id, state } if *id != 0 && *state == lying))
+            seen[1].iter().any(|e| matches!(e, Event::State { id: 0, state, .. } if *state == lying))
+                && seen[2].iter().any(|e| matches!(e, Event::State { id, state, .. } if *id != 0 && *state == lying))
         });
         assert!(!sender.supports_peer(0, features::PLAYER_THROW));
     }

@@ -410,7 +410,6 @@ pub(super) struct Repl {
     /// has carried since that word ([`corpses_in`]).
     rest_told: HashMap<u32, Vec<Option<fnv_collide::Iso>>>,
     carried: HashSet<u32>,
-    poses_in: Vec<(u32, Vec<Option<PoseBone>>)>,
     /// The host's: per guest, the actors it was sent a critical stage of and not yet that
     /// the stage is over (kept through a wiped shadow, which no longer says so).
     stages_held: HashMap<u8, BTreeSet<u32>>,
