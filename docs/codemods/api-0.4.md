@@ -36,6 +36,7 @@ checks.
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
+| `game.read` *(0.1+)* | `forms-v04` | Apparel stats of an ARMO form in one call |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -108,6 +109,7 @@ permissions = ["events", "audio.radio"]
 | `vfx-render-v04` | `nvf.vfx_render_v04` | `v04::vfx_render_v04` |
 | `anim-ik-v04` | `nvf.anim_ik_v04` | `v04::anim_ik_v04` |
 | `dialogue-v04` | `nvf.dialogue_v04` | `v04::dialogue_v04` |
+| `forms-v04` | `nvf.forms_v04` | `v04::forms_v04` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -245,3 +247,47 @@ are Wasm-only.
   `close-dialogue-scene`.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
+
+### 11. Apparel stats (`forms-v04`, `game.read`)
+- `apparel(form)` answers for an ARMO form: `damage-threshold`,
+  `damage-resistance` (percent), `slots`, `full-condition` (item health in full
+  repair) and `bonuses`. The figures are the ones the game uses now, so a change
+  that a script made to the form this session shows.
+- Each entry of `bonuses` is one actor value that the piece's enchantment holds
+  changed while it is worn: `actor-value` (a name that `actors.get-av` takes),
+  `magnitude` (negative for a detrimental effect) and `conditional` (the effect
+  has conditions and holds only while they pass). An actor value can come more
+  than once. Effects that restore, damage or run a script are left out.
+- An unknown form answers `not-found`, a form that is no armour `wrong-type`.
+- In Luau, `slots` is a list of names such as `"upper-body"`:
+
+```lua
+local coat, err = nvf.forms_v04.apparel(forms.by_editor_id("MyCoat"))
+if coat then
+    for _, bonus in coat.bonuses do
+        log.info(bonus.actor_value .. " " .. bonus.magnitude)
+    end
+end
+```
+
+### 12. `forms` and `ui` calls new to Luau
+A Luau mod with `api = "0.4"` also has the rest of the `0.1` calls that show a
+form or drive a menu. Wasm mods have had them since `0.1`; older `api` values
+keep their tables as they were. Like the other functions of these two tables,
+they raise an error instead of returning one.
+
+| Luau | Permission | Answer |
+| --- | --- | --- |
+| `forms.name(id)` | `game.read` | The displayed name, or `nil` |
+| `forms.editor_id(id)` | `game.read` | The editor ID, or `nil` |
+| `forms.form_type(id)` | `game.read` | The record type, such as `"ARMO"`; raises for an unknown form |
+| `ui.show_message_box(text, buttons)` | `ui` | The box's id |
+| `ui.set_text(path, value)` | `ui` | |
+| `ui.set_float(path, value)` | `ui` | |
+| `ui.get_float(path)` | `ui` | The number |
+
+`ui.show_message_box` takes `1..=8` buttons (`<= 256` B each, text `<= 4096` B)
+and returns at once. The press comes to `on_event` as `"message-box-answer"`
+with `id` and `answer`, the button counted from 0. It goes only to the mod that
+opened the box and needs no subscription; subscribing to it is an error. Tile
+paths are those of the menu XML, such as `"HUDMainMenu/MyPanel/x"`.

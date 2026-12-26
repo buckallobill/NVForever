@@ -19,10 +19,13 @@ use crate::phase4c_bridge::{self, Phase4cBridgeHost};
 use crate::phase4c_procedural::{self, Phase4cProceduralCommand, Phase4cProceduralHost};
 use crate::phase4c_world::{self, Phase4cWorldCommand, Phase4cWorldHost, Phase4cWorldResult};
 
+use fnv_game::functions::AV_NAMES;
+use fnv_sim::{forms::ItemKind, FormId};
+
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
-    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
+    events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
     physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
@@ -2424,6 +2427,83 @@ fn from_wit_dialogue_stage(stage: dialogue_v04::DialogueStageSpec) -> phase4c_wo
         voice_actor: stage.voice_actor,
         voice_duration_secs: stage.voice_duration_secs,
     }
+}
+
+/// The BMDT biped flag bits in order [documented: xEdit ARMO BMDT; docs/spec-notes/actors.md].
+const BIPED_SLOTS: [forms_v04::BipedSlots; 20] = [
+    forms_v04::BipedSlots::HEAD,
+    forms_v04::BipedSlots::HAIR,
+    forms_v04::BipedSlots::UPPER_BODY,
+    forms_v04::BipedSlots::LEFT_HAND,
+    forms_v04::BipedSlots::RIGHT_HAND,
+    forms_v04::BipedSlots::WEAPON,
+    forms_v04::BipedSlots::PIP_BOY,
+    forms_v04::BipedSlots::BACKPACK,
+    forms_v04::BipedSlots::NECKLACE,
+    forms_v04::BipedSlots::HEADBAND,
+    forms_v04::BipedSlots::HAT,
+    forms_v04::BipedSlots::EYE_GLASSES,
+    forms_v04::BipedSlots::NOSE_RING,
+    forms_v04::BipedSlots::EARRINGS,
+    forms_v04::BipedSlots::MASK,
+    forms_v04::BipedSlots::CHOKER,
+    forms_v04::BipedSlots::MOUTH_OBJECT,
+    forms_v04::BipedSlots::BODY_ADDON1,
+    forms_v04::BipedSlots::BODY_ADDON2,
+    forms_v04::BipedSlots::BODY_ADDON3,
+];
+
+impl forms_v04::Host for Data {
+    async fn apparel(
+        &mut self,
+        f: u32,
+    ) -> wasmtime::Result<Result<forms_v04::ApparelStats, types::Error>> {
+        if let Err(e) = self.v04_api("forms-v04") {
+            return Ok(Err(e));
+        }
+        Ok(self.inspect(move |g| apparel_stats(g, FormId(f))).await)
+    }
+}
+
+/// What [`forms_v04`]'s `apparel` answers: the figures the game itself uses now, so a
+/// value a script or another mod changed this session is the changed one.
+fn apparel_stats(
+    g: &super::Game<'_>,
+    item: FormId,
+) -> Result<forms_v04::ApparelStats, types::Error> {
+    let Some(armor) = g.world.resolve_item(item) else {
+        let known = g.data.sig(item).is_some() || g.world.forms.get(item).is_some();
+        return Err(if known {
+            gameplay::error(ErrorCode::WrongType, "form is not apparel")
+        } else {
+            gameplay::error(ErrorCode::NotFound, "unknown form")
+        });
+    };
+    if armor.kind != ItemKind::Armor {
+        return Err(gameplay::error(ErrorCode::WrongType, "form is not apparel"));
+    }
+    let mask = g.world.effective_slots(item).unwrap_or(0);
+    Ok(forms_v04::ApparelStats {
+        damage_threshold: g.world.effective_armor_dt(item).unwrap_or(0.0),
+        damage_resistance: g.world.effective_armor_dr(item).unwrap_or(0.0),
+        slots: BIPED_SLOTS
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| mask & (1 << bit) != 0)
+            .fold(forms_v04::BipedSlots::empty(), |all, (_, slot)| all | *slot),
+        full_condition: g.world.effective_health(item).unwrap_or(0).max(0) as u32,
+        bonuses: g
+            .apparel_bonuses(item)
+            .into_iter()
+            .map(|b| forms_v04::ApparelBonus {
+                actor_value: AV_NAMES
+                    .get(usize::from(b.code))
+                    .map_or_else(|| b.code.to_string(), |n| (*n).to_owned()),
+                magnitude: b.amount as f32,
+                conditional: b.conditional,
+            })
+            .collect(),
+    })
 }
 
 impl dialogue_v04::Host for Data {

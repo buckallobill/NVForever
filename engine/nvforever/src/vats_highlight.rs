@@ -76,7 +76,7 @@ use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::mesh::Indices;
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::shader::ShaderRef;
 use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use bevy::window::PrimaryWindow;
@@ -120,20 +120,7 @@ const MASK_Z: i32 = nvf_play::tiles::vats_menu::VATS_Z - 1;
 
 const SHADER: &str = "embedded://nvforever/vats_mask.wesl";
 
-/// The numbers of `vats_mask.wesl`.
-#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
-pub struct MaskUniform {
-    /// The fill's colour and how much of it covers the part.
-    pub fill: Vec4,
-    /// The outline's colour.
-    pub line: Vec4,
-    /// A pixel of the mask as a part of it (x, y), the outline's width and the lines'
-    /// period, both in pixels.
-    pub shape: Vec4,
-    /// What is left of the fill on a line's faint half, above what the mask is the
-    /// part's, and how much of the fill and the outline is drawn now (the pulse).
-    pub more: Vec4,
-}
+pub use nvf_shader_types::MaskUniform;
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
 pub struct PartMaskMaterial {
@@ -496,7 +483,7 @@ fn glow(
         // A shape only part of which is the part's (a body under several parts): its
         // share, in white, from the mesh as it is drawn now where the main world still
         // holds it, else from its first one.
-        let base: Mesh = drawn.and_then(|d| meshes.get(&d.0)).filter(|m| m.try_indices().is_ok()).cloned().unwrap_or_else(|| (*shape.cpu).clone());
+        let base: Mesh = drawn.and_then(|d| meshes.get(&d.0)).filter(|m| m.try_indices().is_ok()).cloned().unwrap_or_else(|| shape.mesh().into_owned());
         let all = mesh_indices(&base);
         let vertices = base.count_vertices();
         let (kept, share) = match (&part, skin_weights(&base)) {

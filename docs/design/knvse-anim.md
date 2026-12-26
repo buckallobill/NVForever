@@ -81,11 +81,11 @@ publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequence
   disables"]: enabling a path again puts it on top; a later file of a clip's name wins.
 - **The player** (`nvforever` player_body.rs, `apply_anim_overrides`): each frame the
   game's list for each view (third person: first person off; first person: on) gives each
-  rig a map of file names to replacement paths. `Rig::clip` takes a replacement before
-  the rig's own folder: the one whose path ends as the clip's candidate does
-  (`locomotion\male\mtforward.kf`), else one of that file name not in the other sex's
-  folder [hypothesis: a replacement is named as the clip it replaces, as the mods'
-  folders do]. A change clears the rig's chosen clips. [design] Newly selected replacement
+  rig a map of clip names to the replacement paths that could stand for each. `Rig::clip`
+  takes a replacement before the rig's own folder: one in a folder that ends as the clip's
+  candidate's does (`locomotion\male\`), else one not in the other sex's folder
+  [hypothesis: a replacement is named as the clip it replaces, as the mods' folders do, or
+  as it with more after that; docs/spec-notes/knvse-anim-folders.md §3, #9842]. A change clears the rig's chosen clips. [design] Newly selected replacement
   paths start reading and parsing on the asset read pool. Completed reads are cached for
   the next pick. Each view keeps its last complete map until the replacement reads
   settle, then activates the new map as a unit. The rig reuses parsed clip metadata by
@@ -116,9 +116,9 @@ publication (`Game::set_sequence_info` from `anim_state.rs` and `script_sequence
   rig's main body clip is reported in `AnimState::clip` and its header published via
   `Game::set_sequence_info` for both player and NPCs [design].
 - **Idles and `ForcePlayIdle` / `ForceStopIdle` POV** (`nvforever` idles.rs): kNVSE
-  filename overrides apply to idle clips (`clip_path_for`) while leaving actors without
-  overrides unchanged [hypothesis: idle overrides match the overridden file name as
-  `Rig::clip` does]. `ForcePlayIdle` and `ForceStopIdle` accept optional `playerPOV`
+  overrides apply to idle clips by the file's name (`clip_path_for`) while leaving actors
+  without overrides unchanged [hypothesis: an idle's override stands for it by its name as
+  `Rig::clip`'s do]. `ForcePlayIdle` and `ForceStopIdle` accept optional `playerPOV`
   (`1` third-person, `2` first-person) [documented: GECK wiki ForcePlayIdle, ForceStopIdle];
   first-person arm-only idles without `Camera1st` play on the first-person rig without
   locking camera/movement [design].

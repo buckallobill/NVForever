@@ -1582,7 +1582,7 @@ pub fn motion_prepare(
     let dt = frame.dt;
     let mut displacements: HashMap<(String, u32), MotionResult> = HashMap::new();
     {
-        let phys_cell = std::cell::RefCell::new(&mut *phys);
+        let phys_cell = std::sync::Mutex::new(&mut *phys);
         let queries = crate::codemod_p2b::ScriptTickPhase2bQueries::new(&phys_cell, &[], 0, None);
         let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
         for (mod_id, actors) in claims_by_mod(&claims) {

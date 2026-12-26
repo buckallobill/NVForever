@@ -1380,20 +1380,7 @@ pub fn sky_tile_footprint(tile: UVec2, buf: UVec2, side: u32, depth: UVec2) -> (
     (UVec2::new(px0, py0), UVec2::new(px1, py1))
 }
 
-/// medium_trace.wesl `MediumTrace`: the same fields in the same order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct MediumTraceUniform {
-    /// The camera's rotation times the inverse of its unjittered projection.
-    pub world_from_clip: Mat4,
-    /// xyz: the camera's position, w: the cast ray's spread ([`ray_spread`]).
-    pub origin: Vec4,
-    /// x, y: the buffer's size; z: the frame number modulo 64; w: [`RAY_END`].
-    pub grid: Vec4,
-    /// The default mode's cast pattern: x the phase (the cycle of [`corner`], advanced on each
-    /// whole reconstruction), y the start offsets ([`RayOffsets::code`]), z the tile side (1, 2 or
-    /// 3, [`TILE_SIDE`]); w is the height of the water plane above a mirror eye, zero for the main view.
-    pub tiles: Vec4,
-}
+pub use nvf_shader_types::MediumTraceUniform;
 
 /// The trace's uniform for a view (`world_from_view` its camera's transform, `clip_from_view`
 /// its projection **without** the upscalers' jitter, as `ExtractedView` holds it) and a buffer
@@ -1437,31 +1424,7 @@ pub fn prepared_trace_uniform(world_from_view: Mat4, clip_from_view: Mat4, size:
     uniform
 }
 
-/// medium_resolve.wesl `MediumResolve`: the same fields in the same order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-pub struct MediumResolveUniform {
-    /// As [`MediumTraceUniform::world_from_clip`], this frame.
-    pub world_from_clip: Mat4,
-    /// Last frame's unjittered projection times the inverse of last frame's camera rotation: a
-    /// point relative to last frame's camera into last frame's clip space.
-    pub prev_clip_from_rel: Mat4,
-    /// Last frame's [`MediumTraceUniform::world_from_clip`]: the history's own rays, to carry its
-    /// distance into this frame's camera.
-    pub prev_world_from_clip: Mat4,
-    /// xyz: this frame's camera position minus last frame's; w: 1 while the history holds (no
-    /// cut), else 0.
-    pub delta: Vec4,
-    /// x, y: the buffer's size; z: the phase; w: the fresh share's floor.
-    pub grid: Vec4,
-    /// x: the debug view's code ([`DebugView::code`]); y, z: [`MOTION_FROM`], [`MOTION_FULL`];
-    /// w: the moving share (`NVF_PLAY_DEBUG_MEDIUM_FRESH_MOVING`).
-    pub params: Vec4,
-    /// x: the clamp's code ([`HistoryClamp::code`]); y: the variance clip's k; z: the history filter; w unused.
-    pub clamp_mode: Vec4,
-    /// x: the tile side (1, 2 or 3, as [`MediumTraceUniform::tiles`] z); y: the distance view's
-    /// white (the source's range, [`SourceFrame::distance_scale`]); z, w unused.
-    pub pattern: Vec4,
-}
+pub use nvf_shader_types::MediumResolveUniform;
 
 /// The camera-relative clip transform a reconstruction keeps for the next frame (`world_from_view`
 /// the camera's transform, `clip_from_view` its unjittered projection). Finite, else `None`.

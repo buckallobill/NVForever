@@ -798,6 +798,10 @@ fn coop_runs(coop: Res<Coop>) -> bool {
     coop.runs()
 }
 
+fn add_story_offer(app: &mut App) {
+    app.add_systems(Update, scene::story_offer.after(downed).run_if(coop_runs));
+}
+
 impl Plugin for CoopPlugin {
     fn build(&self, app: &mut App) {
         net_settings::register(app);
@@ -948,6 +952,7 @@ impl Plugin for CoopPlugin {
             // role current, in single player too. `codemod_sync::pump` always: it dispatches
             // the code mods' local events in single player too.
             .add_systems(Update, (progress::progress, story::share_story.run_if(coop_runs), codemod_sync::pump).chain().after(take_events));
+        add_story_offer(app);
         error_dialog::add(app);
     }
 }
@@ -1278,6 +1283,9 @@ impl Coop {
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
                 self.host_lost = true;
                 self.host_restarting = true;
+                // The old run's destination cannot be used in the new world.
+                self.scene.clear_story();
+                self.repl.summon = None;
                 Some(trf("{host} is loading a save: waiting for their game", &[("host", &host)]))
             }
             Event::HostLost => {
@@ -1573,6 +1581,8 @@ impl Coop {
     }
 
     fn stop_joining(&mut self) {
+        self.scene.clear_story();
+        self.repl.summon = None;
         self.joined_code = None;
         self.going_back = None;
         self.carried = None;
@@ -3410,6 +3420,7 @@ fn take_events(
                 }
             }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
+            Event::StoryWait(waiting) => coop.scene.waiting = waiting.map(|w| (w, now)),
             // What the host's actors know of this guest (`sneak`).
             Event::Sneak(v) => coop.sneak.heard = Some((v, now)),
             Event::Clock(c) => {
@@ -3662,7 +3673,7 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false };
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false, lying: false };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
@@ -3924,7 +3935,7 @@ fn stand_ins(
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
         }
-        let (live, hittable) = stand_in_presence(place == here || own_cell.is_some(), p.lost, newest.has(flag::DOWN), newest.loading());
+        let (live, hittable, sneaking) = stand_in_flags(newest, place == here || own_cell.is_some(), p.lost);
         let was = sim.world.is_enabled(r).unwrap_or(true);
         let _ = sim.world.set_enabled(r, live);
         // Enabled again (back in touch, or back in this world): a body of it spawned while it
@@ -3945,7 +3956,7 @@ fn stand_ins(
         }
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
-        x.force_sneak = newest.has(flag::SNEAKING);
+        x.force_sneak = sneaking;
         // What it wears, for its own disguises (`fnv_game::coop_standing`).
         let worn: Vec<FormId> = newest.worn().iter().map(|&w| FormId(w)).collect();
         if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
@@ -3996,6 +4007,22 @@ fn npc_blocks(fighters: &Fighters, r: u32) -> u8 {
 fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (bool, bool) {
     let live = in_world && !lost && !loading;
     (live, live && !down)
+}
+
+/// Derive stance from the same presence decision that enables the stand-in.
+fn stand_in_flags(state: PlayerState, in_world: bool, lost: bool) -> (bool, bool, bool) {
+    let (live, hittable) = stand_in_presence(in_world, lost, state.has(flag::DOWN), state.loading());
+    (live, hittable, live && state.has(flag::SNEAKING))
+}
+
+/// The stance to send for a guest-led companion without a body drawn on the host.
+fn undrawn_companion_sneak_flag(game: Option<&fnv_game::game::Game<'_>>, reference: u32) -> u8 {
+    let actor = FormId(reference);
+    if game.is_some_and(|g| g.coop_led(actor) && g.sneaks(actor)) {
+        npc_flag::SNEAKING
+    } else {
+        0
+    }
 }
 
 /// A host's NPCs as it draws them, for the guests (module notes).
@@ -4229,14 +4256,15 @@ fn share_npcs(
     }
     // Where the host's AI has residents without a visual pose, including in newly
     // loaded cells before their bodies have spawned.
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     {
         let drawn: HashSet<u32> = npcs.iter().map(|n| n.reference).collect();
         let undrawn = simulated.into_iter().filter(|u| !drawn.contains(&u.0));
-        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         for (r, base, space, feet, heading, walking) in undrawn {
             let dead = game.is_some_and(|g| g.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             let mut flags = if walking { npc_flag::MOVING } else { 0 };
+            flags |= undrawn_companion_sneak_flag(game, r);
             flags |= if dead { npc_flag::DEAD } else { 0 };
             flags |= if knocked(r) { npc_flag::KNOCKED } else { 0 };
             flags |= if fighters.weapon(r).is_some() && fighters.pitch(r).is_some() { npc_flag::AIMING } else { 0 };
@@ -4293,16 +4321,17 @@ fn share_npcs(
     if let Some(res) = residents.as_deref() {
         for (&r, _) in coop.sent_npcs.iter().filter(|(r, _)| !sending.contains(r)) {
             let Some((space, feet, heading)) = res.walker_of(r) else { continue };
-            let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(r)));
+            let dead = game.is_some_and(|g| g.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             // Its furniture as its AI has it, as for the undrawn above.
             let furniture = res.furniture_of(r).filter(|_| !dead);
+            let flags = if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 };
             npcs.push(NpcState {
                 reference: r,
                 feet,
                 heading,
                 pitch: 0.0,
-                flags: if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 },
+                flags: flags | undrawn_companion_sneak_flag(game, r),
                 weapon: 0,
                 attacks: coop.npc_attacks.get(&r).map_or(0, |n| n.attacks as u8),
                 blocks: 0,
@@ -4590,7 +4619,8 @@ fn follow_npcs(
     }
     if let Some(sim) = sim.as_deref_mut() {
         let after = settled.map_or(f32::MIN, |since| since + HOST_SETTLE);
-        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, after, now) {
+        let has_walker = |id| residents.as_deref().is_some_and(|res| res.walker_of(id).is_some());
+        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, after, now, has_walker) {
             coop.hidden.remove(&r);
             coop.unheard.remove(&r.0);
         }
@@ -5269,7 +5299,15 @@ fn feet_placed(feet: [f32; 3]) -> bool {
 /// there are forgotten only after [`NPC_FORGET`]). Actors the host's scripts made (`FF`
 /// references) are this game's own numbers here: left alone. One dead in this game but
 /// alive in the host's stands up again (`Game::resurrect`). Returns those it enabled.
-fn place_like_host<'a>(world: &mut fnv_sim::World<'a>, g: &mut fnv_game::Game<'a>, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>, after: f32, now: f32) -> Vec<FormId> {
+fn place_like_host<'a>(
+    world: &mut fnv_sim::World<'a>,
+    g: &mut fnv_game::Game<'a>,
+    npcs: &HashMap<u32, NpcTrack>,
+    host_disabled: &HashSet<u32>,
+    after: f32,
+    now: f32,
+    has_walker: impl Fn(u32) -> bool,
+) -> Vec<FormId> {
     let mut enabled = Vec::new();
     let Some(cell) = world.peek(FormId::PLAYER_REF).and_then(|s| s.cell) else { return enabled };
     let player_space = world.placed.world_of(cell);
@@ -5324,8 +5362,8 @@ fn place_like_host<'a>(world: &mut fnv_sim::World<'a>, g: &mut fnv_game::Game<'a
         // the street and taken in again 120 times a second while the guest stood outside
         // [observed: buckallobill, in game, FNV 1.4.0.525].
         let my_space = player_space.map_or(cell.0, |w| w.0);
-        let target = if s.space == 0 || s.space == my_space {
-            world.placed.exterior_cell_at(cell, s.feet).unwrap_or(cell)
+        let host_cell = if s.space == 0 || s.space == my_space {
+            world.placed.exterior_cell_at(cell, s.feet)
         } else if world.placed.world_grid.contains_key(&FormId(s.space)) {
             if enable {
                 let _ = world.set_enabled(id, true);
@@ -5334,10 +5372,16 @@ fn place_like_host<'a>(world: &mut fnv_sim::World<'a>, g: &mut fnv_game::Game<'a
             }
             continue;
         } else {
-            FormId(s.space)
+            Some(FormId(s.space))
         };
-        // Elsewhere: another interior, or another worldspace, than where it belongs.
-        let elsewhere = st_cell.is_none_or(|c| c != target && ((s.space != 0 && s.space != my_space) || player_space.is_none() || world.placed.world_of(c) != player_space));
+        let target = host_cell.unwrap_or(cell);
+        // [design] Within this worldspace, bring in only actors without a walker and
+        // only at a mapped, loaded destination. A walker's delayed pose can still put
+        // it back outside the loaded cells for several frames after the crossing.
+        let from_afar = |c: FormId| {
+            !g.loaded_cells.contains(&c) && host_cell.is_some_and(|to| g.loaded_cells.contains(&to)) && !has_walker(r)
+        };
+        let elsewhere = st_cell.is_none_or(|c| c != target && ((s.space != 0 && s.space != my_space) || player_space.is_none() || world.placed.world_of(c) != player_space || from_afar(c)));
         if elsewhere {
             let to = target;
             if let Ok(st) = world.get(id) {
@@ -6421,6 +6465,33 @@ mod tests {
     }
 
     #[test]
+    fn story_offer_skips_solo_but_cleans_up_after_a_lobby() {
+        use nvf_play::coop_social::Social;
+        let mut app = App::new();
+        app.insert_resource(Coop::new(String::new())).init_resource::<Time>().init_resource::<Social>();
+        add_story_offer(&mut app);
+        // A pending input makes it observable whether the system ran.
+        app.world_mut().resource_mut::<Social>().story_accepted = true;
+        app.update();
+        assert_eq!(app.world().resource::<Social>().story_accepted, !replication::solo_perf());
+        app.world_mut().resource_mut::<Coop>().session_seen = true;
+        app.world_mut().resource_mut::<Social>().story = Some(String::new());
+        app.update();
+        assert!(app.world().resource::<Social>().story.is_none());
+        assert!(!app.world().resource::<Social>().story_accepted);
+    }
+
+    #[test]
+    fn leaving_drops_a_wait_and_a_summon_before_another_join() {
+        let mut guest = Coop::new(String::new());
+        guest.scene.waiting = Some(((7, vec![1]), 0.0));
+        guest.repl.summon = Some((7, 0, [0.0; 3], 0.0));
+        guest.stop_joining();
+        assert!(guest.scene.waiting.is_none());
+        assert!(guest.repl.summon.is_none());
+    }
+
+    #[test]
     fn solo_plugin_leaves_coop_idle_until_a_lobby_is_requested() {
         let mut app = App::new();
         app.add_plugins(CoopPlugin(Config { host: None, join: None, name: "Solo".into() }));
@@ -6483,7 +6554,10 @@ mod tests {
         let mut g = Coop::new("Guest".into());
         g.peers.entry(0).or_default().name = "Courier".into();
         g.host_place = Some((Place::Exterior(0x3C), 5.0));
+        g.scene.waiting = Some(((7, vec![1]), 0.0));
+        g.repl.summon = Some((7, 0, [0.0; 3], 0.0));
         let told = g.host_event(&Event::HostRestarting).expect("a note");
+        assert!(g.scene.waiting.is_none() && g.repl.summon.is_none());
         assert!(told.contains("Courier") && told.contains("loading a save"), "{told}");
         assert!(g.host_lost && g.host_restarting && !g.ended);
         assert_eq!(g.host_event(&Event::HostLost), None, "said once");
@@ -7937,7 +8011,7 @@ mod tests {
         t.samples.push_back((10.0, net::NpcState { feet: [0.0; 3], ..sample(UNPLACED, 0) }));
         npcs.insert(UNPLACED, t);
         let host_disabled = HashSet::from([GONE]);
-        let enabled = place_like_host(&mut world, &mut g, &npcs, &host_disabled, 5.0, 10.2);
+        let enabled = place_like_host(&mut world, &mut g, &npcs, &host_disabled, 5.0, 10.2, |_| false);
         assert_eq!(enabled, vec![FormId(ALIVE)]);
         assert!(world.is_enabled(FormId(ALIVE)).unwrap() && !g.is_dead(FormId(ALIVE)), "alive and drawn as in the host's world");
         assert!(!world.is_enabled(FormId(KILLED)).unwrap() && g.is_dead(FormId(KILLED)), "dead on the host: left to the deaths");
@@ -7947,12 +8021,98 @@ mod tests {
         assert_eq!(world.peek(FormId(ALIVE)).map(|s| s.pos), Some([10.0, 20.0, 30.0]), "stands up at the host's feet");
     }
 
+    /// A guest places an NPC from an unloaded cell at the position the host sent and
+    /// reports the move once. A walker already following the host needs no such move.
+    #[test]
+    fn an_npc_from_an_unloaded_cell_of_this_worldspace_is_brought_here() {
+        const WORLD: u32 = 0x0010_A000;
+        const HERE: u32 = 0x0010_C000;
+        const NEXT: u32 = 0x0010_C001;
+        const FAR: u32 = 0x0010_C002;
+        const BEYOND: u32 = 0x0010_C003;
+        const MOVED: u32 = 0x0010_4C80;
+        const NEAR: u32 = 0x0010_4C81;
+        const AWAY: u32 = 0x0010_4C82;
+        const UNMAPPED: u32 = 0x0010_4C83;
+        let mut table = fnv_sim::RefTable::default();
+        for (cell, grid) in [(HERE, (0, 0)), (NEXT, (1, 0)), (FAR, (20, 0)), (BEYOND, (30, 0))] {
+            table.cell_world.insert(FormId(cell), FormId(WORLD));
+            table.world_grid.entry(FormId(WORLD)).or_default().insert(grid, FormId(cell));
+        }
+        for (id, cell) in [(FormId::PLAYER_REF.0, HERE), (MOVED, FAR), (NEAR, NEXT), (AWAY, FAR), (UNMAPPED, FAR)] {
+            let mut p = placed(id, false);
+            p.sig = *b"ACHR";
+            p.cell = Some(FormId(cell));
+            table.refs.insert(p.id, p);
+        }
+        let forms = fnv_sim::FormStore::default();
+        let data = test_game_data(&table);
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        let _ = world.get(FormId::PLAYER_REF).unwrap();
+        let mut g = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &table, Default::default()), Default::default());
+        g.loaded_cells.extend([FormId(HERE), FormId(NEXT)]);
+        let mut npcs: HashMap<u32, NpcTrack> = HashMap::new();
+        let sample = |r, x| net::NpcState { reference: r, space: WORLD, ..ede_state([x, 20.0, 30.0], 0) };
+        npcs.entry(MOVED).or_default().heard(10.0, sample(MOVED, 20.5 * 4096.0));
+        for (r, x) in [(MOVED, 100.0), (NEAR, 200.0), (AWAY, 30.5 * 4096.0), (UNMAPPED, 31.5 * 4096.0)] {
+            npcs.entry(r).or_default().heard(10.1, sample(r, x));
+        }
+
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.1, |_| false);
+        assert_eq!(world.peek(FormId(MOVED)).map(|s| (s.cell, s.pos)), Some((Some(FormId(HERE)), [100.0, 20.0, 30.0])), "in the host's place");
+        assert_eq!(world.peek(FormId(NEAR)).unwrap().cell, Some(FormId(NEXT)), "already in a loaded cell");
+        assert_eq!(world.peek(FormId(AWAY)).unwrap().cell, Some(FormId(FAR)), "destination unloaded");
+        assert_eq!(world.peek(FormId(UNMAPPED)).unwrap().cell, Some(FormId(FAR)), "a missing square is not the player's cell");
+        assert_eq!(g.take_teleported().into_iter().collect::<Vec<_>>(), vec![FormId(MOVED)], "that one alone, for the AI to take in");
+
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.11, |_| false);
+        assert!(g.take_teleported().is_empty(), "once");
+
+        // Core::follow writes the delayed pose back before the next frame.
+        let (feet, heading, _) = npcs[&MOVED].pose(10.11 - NPC_DELAY, NPC_JUMP_SPEED).unwrap();
+        let cell = table.exterior_cell_at(FormId(HERE), feet);
+        assert_eq!(cell, Some(FormId(FAR)));
+        in_world(&mut g, &mut world, |g| g.set_actor_place(FormId(MOVED), cell, feet, heading)).unwrap();
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.12, |r| r == MOVED);
+        assert_eq!(world.peek(FormId(MOVED)).unwrap().cell, cell, "leave the walker on its delayed track");
+        assert!(g.take_teleported().is_empty(), "no second teleport while the pose catches up");
+    }
+
     fn test_game_data(table: &fnv_sim::RefTable) -> fnv_game::GameData {
         let empty = crate::outfits::tests::empty_world_data();
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
         let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let functions = fnv_script::FunctionTable::load(&path).unwrap();
         fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, table)
+    }
+
+    #[test]
+    fn a_stand_in_out_of_this_world_does_not_keep_its_old_sneak_stance() {
+        let sneaks = |state, in_world, lost| stand_in_flags(state, in_world, lost).2;
+        let mut state = PlayerState::at(Place::Interior(1), [0.0; 3], 0.0);
+        state.flags = flag::SNEAKING;
+        assert!(sneaks(state, true, false));
+        assert!(!sneaks(state, true, true), "lost");
+        assert!(!sneaks(state, false, false), "somewhere this world has no place for");
+
+        state.more |= net::more_flag::LOADING;
+        assert!(!sneaks(state, true, false), "loading");
+        state.more &= !net::more_flag::LOADING;
+        assert!(sneaks(state, true, false));
+        state.flags = 0;
+        assert!(!sneaks(state, true, false));
+    }
+
+    #[test]
+    fn an_undrawn_guest_companion_keeps_its_sneak_flag() {
+        let mut scripts = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &mut scripts.rt.as_mut().unwrap().game;
+        let companion = FormId(0x100);
+        game.coop_party.claim(companion, 7).unwrap();
+        game.extra.entry(companion).or_default().force_sneak = true;
+        assert_eq!(undrawn_companion_sneak_flag(Some(game), companion.0), npc_flag::SNEAKING);
+        game.extra.entry(companion).or_default().force_sneak = false;
+        assert_eq!(undrawn_companion_sneak_flag(Some(game), companion.0), 0);
     }
 
     /// A creature killed on the host gets its death item in the real simulation world,
@@ -8067,7 +8227,7 @@ mod tests {
         t.samples.push_back((10.0, net::NpcState { reference: ALIVE, feet: [10.0, 20.0, 30.0], heading: 0.0, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 0 }));
         npcs.insert(ALIVE, t);
 
-        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.2);
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.2, |_| false);
         assert!(!g.is_dead(FormId(ALIVE)));
         assert_eq!(world.item_count(FormId(ALIVE), FormId(ITEM)).unwrap(), 1, "revive restocks the real body");
         assert!(g.world.peek(FormId(ALIVE)).is_none(), "stand-in stays untouched");

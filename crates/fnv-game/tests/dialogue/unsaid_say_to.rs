@@ -27,12 +27,13 @@ const N_CYCLE: u16 = 7;
 const N_PARTNER: u16 = 1;
 
 /// ChatterREF with a script of the shape of the Sierra Madre casino's loudspeaker's
-/// (DeadMoney.esm SCPT 0x01013D98): `Begin SayToDone Again` counts and asks for Again once
+/// (DeadMoney.esm SCPT 0x01013D98) [observed: fnvtool script decompile]: `Begin SayToDone Again` counts and asks for Again once
 /// more, with no condition; its one line needs TestGate 1. Again2 and Again3 do the same and
 /// have no line. Beside them a chain A, B, C of topics without a line, each block asking for
 /// the next; Starter, whose block asks for Again; and Cycle, which ChatterREF's block has
 /// TalkerREF ask for and TalkerREF's block ChatterREF (blocks that have another reference
-/// say the topic that ended: FalloutNV.esm SCPT 0x0012424B, 0x0012424C).
+/// say the topic that ended: FalloutNV.esm SCPT 0x0012424B, 0x0012424C [observed: fnvtool
+/// script decompile]).
 fn asker_fixture() -> Fixture {
     let r = |i: u16| var(b'r', i);
     let count = |v: u16| set(var(b's', v), ex(&[var(b's', v), a("1"), a("+")]));

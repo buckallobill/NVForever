@@ -3,6 +3,7 @@ name = "sun-shadows-performance"
 source = "docs/design/frame-rate-audit.md §9, §10 and §11 (nvforever shadow_rate.rs, shadow_anchor.rs, #2062, #2063, #2833): the sun's cascades are snapped to a grid anchored near the camera; on Quality the sun's farther cascades keep their maps on a staggered schedule; the settings page's Sun shadows row goes to Performance and back to Quality while the game runs: three cascades (two until #2843), the sun's farther shadow maps kept on alternate frames (the nearest drawn every frame since #9191), four staggered cascades again (three until #2843), without a rendering error; the cascades' far bounds are logged as each mode lays them out (#2843)"
 areas = ["renderer", "graphics", "settings"]
 paths = [
+  "engine/nvf-shader-types/src/lib.rs",
   "engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/shadow_anchor.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/player_body.rs",
   "engine/nvforever/src/tree.rs", "engine/vendor/bevy_pbr/src/render/light.rs", "engine/vendor/bevy_pbr/src/render/gpu_preprocess.rs",
   "engine/nvf-play/src/settings_layout.rs",

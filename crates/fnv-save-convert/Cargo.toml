@@ -22,3 +22,6 @@ fnv-esm = { path = "../fnv-esm" }
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

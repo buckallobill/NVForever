@@ -77,7 +77,8 @@ pub struct Dismemberment {
     /// part goes decides the kill camera's path, and the seeded rolls shift with the
     /// timing of the hits before).
     forced: Option<f32>,
-    settings: Option<Settings>,
+    /// The settings, and the [`Combat::settings_revision`] they were read at.
+    settings: Option<(u64, Settings)>,
     /// Parts gone so far (for the run report).
     pub severed: u32,
     pub exploded: u32,
@@ -147,7 +148,10 @@ fn roll(c: &Combat, d: &mut Dismemberment, sim: &mut SimState, rt: &mut Runtime,
     if d.checks.is_empty() {
         return;
     }
-    let settings = *d.settings.get_or_insert_with(|| Settings::from_forms(&c.forms));
+    let settings = match d.settings {
+        Some((at, s)) if at == c.settings_revision => s,
+        _ => d.settings.insert((c.settings_revision, Settings::from_forms(&c.forms))).1,
+    };
     for k in std::mem::take(&mut d.checks) {
         let Some(data_id) = parts.data_of(k.target.0) else {
             debug!("dismember: {} has no body parts drawn", k.target);
