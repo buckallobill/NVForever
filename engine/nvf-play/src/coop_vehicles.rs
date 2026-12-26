@@ -812,6 +812,13 @@ pub struct CoopVehicles {
     missing: BTreeSet<u64>,
 }
 
+impl CoopVehicles {
+    /// A held deposit is in neither inventory until the grant settles.
+    pub(crate) fn deposit_pending(&self) -> bool {
+        self.trunks.waiting.values().chain(self.guest.waiting.values()).any(|w| w.put)
+    }
+}
+
 struct HostStore<'a> {
     bridge: &'a Phase2dBridge,
     sim: &'a mut crate::sim::SimState,
@@ -857,7 +864,8 @@ impl TrunkStore for HostStore<'_> {
         if n <= 0 {
             return 0;
         }
-        let Some(fid) = self.trunk(net) else { return 0 };
+        // Only Ack and the return of an unacknowledged take add to this store.
+        let Some(fid) = self.bridge.settlement_trunk(net, self.sim) else { return 0 };
         self.sim.world.add_item(fid, FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
     }
 }
@@ -1673,6 +1681,27 @@ mod tests {
         // A trunk it never opened gives nothing.
         let mut other = Trunks::with(NET + 1, &[(STIMPAK, 4)]);
         assert_eq!(host.take(&mut other, 1, NET + 1, 99, STIMPAK, 1), 0);
+    }
+
+    #[test]
+    fn shared_save_waits_for_a_deposit_even_after_the_view_closes() {
+        let mut store = Trunks::with(NET, &[]);
+        let mut host = CoopVehicles::default();
+        let mut guest = CoopVehicles::default();
+        assert!(host.trunks.open(&mut store, 1, NET));
+        assert!(!host.deposit_pending());
+        let put = guest.guest.put(NET, 7, 1).unwrap();
+        assert!(guest.deposit_pending());
+        let (req, n) = granted(&host_answers(&mut host.trunks, &mut store, 1, put));
+        host.trunks.close(1, NET);
+        let mut pack = Pack::default();
+        assert_eq!(guest.guest.granted(&mut pack, req, n), Some(Msg::Ack { req }));
+        assert!(!guest.deposit_pending());
+        assert!(host.deposit_pending());
+        assert_eq!(store.count(NET, 7), 0);
+        assert_eq!(host.trunks.ack(&mut store, 1, req), Some(NET));
+        assert!(!host.deposit_pending());
+        assert_eq!(store.count(NET, 7), 1);
     }
 
     #[test]

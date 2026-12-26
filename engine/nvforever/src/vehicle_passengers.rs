@@ -2156,6 +2156,12 @@ fn handle_guest_coop_sync(
         };
         if let Some(bridge) = world_p.bridge2d.as_deref() {
             bridge.receive_mount_position(|key| mount_seat_id(key) == vehicle_id, pos);
+            if !vehicles.iter().any(|v| v.vehicle_id == vehicle_id) {
+                if let Some(token) = bridge.hidden_moving_car(|net| crate::vehicle_lights::car_id(net) == vehicle_id) {
+                    bridge.set_remote_vehicle_pose(token, pos, rot, speed_kmh);
+                    bridge.set_remote_velocity(token, velocity);
+                }
+            }
         }
         let t = f64::from(stamp_ms) * 0.001;
         latest = Some(latest.map_or(t, |last| last.max(t)));
