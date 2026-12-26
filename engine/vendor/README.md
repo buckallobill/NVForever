@@ -496,6 +496,14 @@ per-view visibility filter of pending entries were tried with it and dropped: th
 `pipboy-first-open` scenarios passed with a clean first opening without them
 (2026-11-07).
 
+The model prewarm in nvforever uses `nvf_material_mesh_key` in `src/material.rs`,
+the same base key as a visible mesh. The changes marked `NVForever cold skins`
+let both queues read the main specialization cache. In `src/prepass/mod.rs`
+a forward skin waits in the view's pending queue while its colour pipeline
+compiles, so depth alone cannot leave a clear-colour silhouette. Pending
+entities that left the view are discarded before binning. Drop these changes
+when upstream offers preloading and coordinates forward and depth readiness.
+
 Another change (#5340), in `src/material.rs`, marked `NVForever moving transparent sort`:
 `queue_material_meshes` takes the sort centre of every retained transparent and
 transmissive item again each frame from its mesh's current transform

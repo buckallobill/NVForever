@@ -564,6 +564,7 @@ pub struct CodemodAssetCache {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub evictions: u64,
+    pub(crate) prewarm: Option<crate::pipeline_prewarm::model::Requests>,
     access_seq: u64,
     /// How often each mod's entries were thrown out (a hot reload), for reads that were under way at the time.
     reloads: BTreeMap<String, u64>,
@@ -604,6 +605,9 @@ impl CodemodAssetCache {
         self.evict_to_budget(owner_cap - bytes, Some(&key.mod_id));
         self.evict_to_budget(global_cap - bytes, None);
         let mut entry = upload(&key);
+        if let Some(requests) = &mut self.prewarm {
+            requests.add(&entry.roots);
+        }
         self.access_seq = self.access_seq.wrapping_add(1);
         entry.last_used_seq = self.access_seq;
         self.cache_misses = self.cache_misses.wrapping_add(1);

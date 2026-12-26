@@ -11,7 +11,8 @@
 //!
 //! So each part that gets a material, or a look that needs another shader, is drawn unculled for
 //! [`FRAMES`] frames. The compiling itself is done in the background as always; nothing waits for
-//! it. What stands in view as it appears can still show that shape while it compiles.
+//! it. Cache admission can ask even earlier (`pipeline_prewarm/model.rs`). For a skin that
+//! appears in view while colour is still compiling, bevy_pbr also holds its depth prepass.
 
 use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::prelude::*;

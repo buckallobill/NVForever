@@ -1367,6 +1367,38 @@ pub(crate) struct SpecializationWorkItem {
 #[derive(Default, Deref, DerefMut, Resource)]
 pub struct PendingMeshMaterialQueues(pub PendingQueues);
 
+/// NVForever model prewarm: the main-pass key before lightmaps, visibility
+/// ranges and morph history. A loaded skin uses the same key as a visible one.
+#[inline]
+pub fn nvf_material_mesh_key(
+    view_key: MeshPipelineKey,
+    mesh: &RenderMesh,
+    material: &PreparedMaterial,
+    has_previous_skin: bool,
+) -> MeshPipelineKey {
+    let properties = &material.properties;
+    let material_bits: MeshPipelineKey = properties.mesh_pipeline_key_bits.downcast();
+    let mut key = view_key
+        | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits())
+        | material_bits
+        | alpha_mode_pipeline_key(properties.alpha_mode, &Msaa::from_samples(view_key.msaa_samples()));
+
+    // NVForever surface buffer (#6151): only the main opaque pass has these targets.
+    if key.contains(MeshPipelineKey::NVF_SURFACE_BUFFER)
+        && !nvf_drawn_in_main_opaque_pass(nvf_main_pass_phase(
+            properties.alpha_mode,
+            properties.render_phase_type,
+            view_key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE),
+        ))
+    {
+        key.remove(MeshPipelineKey::NVF_SURFACE_BUFFER);
+    }
+    if has_previous_skin && view_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS) {
+        key |= MeshPipelineKey::HAS_PREVIOUS_SKIN;
+    }
+    key
+}
+
 #[derive(SystemParam)]
 pub(crate) struct SpecializeMaterialMeshesSystemParam<'w, 's> {
     render_meshes: Res<'w, RenderAssets<RenderMesh>>,
@@ -1501,28 +1533,12 @@ pub(crate) fn specialize_material_meshes(
                     continue;
                 };
 
-                let mut mesh_pipeline_key_bits: MeshPipelineKey =
-                    material.properties.mesh_pipeline_key_bits.downcast();
-                mesh_pipeline_key_bits.insert(alpha_mode_pipeline_key(
-                    material.properties.alpha_mode,
-                    &Msaa::from_samples(view_key.msaa_samples()),
-                ));
-                let mut mesh_key = *view_key
-                    | MeshPipelineKey::from_bits_retain(mesh.key_bits.bits())
-                    | mesh_pipeline_key_bits;
-
-                // NVForever surface buffer (engine/vendor/README.md, #6151): only what the main
-                // opaque pass draws gets its targets; the queue below puts the same material in
-                // the same phase (`nvf_main_pass_phase`).
-                if mesh_key.contains(MeshPipelineKey::NVF_SURFACE_BUFFER)
-                    && !nvf_drawn_in_main_opaque_pass(nvf_main_pass_phase(
-                        material.properties.alpha_mode,
-                        material.properties.render_phase_type,
-                        view_key.contains(MeshPipelineKey::VIEW_TRANSMISSION_TEXTURE),
-                    ))
-                {
-                    mesh_key.remove(MeshPipelineKey::NVF_SURFACE_BUFFER);
-                }
+                let mut mesh_key = nvf_material_mesh_key(
+                    *view_key,
+                    mesh,
+                    material,
+                    mesh_instance.flags().contains(RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN),
+                );
 
                 if let Some(lightmap) = render_lightmaps.render_lightmaps.get(visible_entity) {
                     mesh_key |= MeshPipelineKey::LIGHTMAPPED;
@@ -1538,19 +1554,12 @@ pub(crate) fn specialize_material_meshes(
                     mesh_key |= MeshPipelineKey::VISIBILITY_RANGE_DITHER;
                 }
 
-                if view_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS) {
-                    if mesh_instance
-                        .flags()
-                        .contains(RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN)
-                    {
-                        mesh_key |= MeshPipelineKey::HAS_PREVIOUS_SKIN;
-                    }
-                    if mesh_instance
+                if view_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS)
+                    && mesh_instance
                         .flags()
                         .contains(RenderMeshInstanceFlags::HAS_PREVIOUS_MORPH)
-                    {
-                        mesh_key |= MeshPipelineKey::HAS_PREVIOUS_MORPH;
-                    }
+                {
+                    mesh_key |= MeshPipelineKey::HAS_PREVIOUS_MORPH;
                 }
 
                 work_items.push(SpecializationWorkItem {
@@ -1658,7 +1667,8 @@ pub fn queue_material_meshes(
         &RenderVisibleEntities,
         Has<ScreenSpaceTransmission>,
     )>,
-    specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
+    // NVForever cold skins: both queue systems only read the finished specializations.
+    specialized_material_pipeline_cache: Res<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
     // NVForever material queue probe: the scratch space shares its parameter with the probe.
     (mut mesh_instances_queued_this_iteration_scratch_space, mut probe): (

@@ -1416,6 +1416,20 @@ pub(crate) fn specialize_prepass_material_meshes(
         .retain(|view, _| all_views.contains(view));
 }
 
+// NVForever cold skins: mirror PipelineCache::process_pipeline. A permanent
+// error must not leave a mesh in the pending queue for the rest of the run.
+fn nvf_colour_pending(state: &CachedPipelineState) -> bool {
+    use bevy_shader::ShaderCacheError;
+    matches!(
+        state,
+        CachedPipelineState::Queued
+            | CachedPipelineState::Creating(_)
+            | CachedPipelineState::Err(
+                ShaderCacheError::ShaderNotLoaded(_) | ShaderCacheError::ShaderImportNotYetAvailable
+            )
+    )
+}
+
 pub fn queue_prepass_material_meshes(
     render_mesh_instances: Res<RenderMeshInstances>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -1428,6 +1442,9 @@ pub fn queue_prepass_material_meshes(
     mut alpha_mask_deferred_render_phases: ResMut<ViewBinnedRenderPhases<AlphaMask3dDeferred>>,
     views: Query<(&ExtractedView, &RenderVisibleEntities)>,
     specialized_material_pipeline_cache: Res<SpecializedPrepassMaterialPipelineCache>,
+    // NVForever cold skins: compare with the colour pass of this same view.
+    main_pipelines: Res<crate::SpecializedMaterialPipelineCache>,
+    pipelines: Res<PipelineCache>,
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
@@ -1491,6 +1508,13 @@ pub fn queue_prepass_material_meshes(
             }
         }
 
+        // NVForever cold skins: iter_to_queue also yields pending entries that
+        // just left this view. Don't put them back in a retained bin after removal.
+        view_pending_prepass_mesh_material_queues.prev_frame.retain(|&(entity, main)| {
+            render_visible_mesh_entities.entity_pair_is_visible(entity, main)
+        });
+        let main = main_pipelines.get(&extracted_view.retained_view_entity);
+
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
             extracted_view.retained_view_entity,
@@ -1537,6 +1561,35 @@ pub fn queue_prepass_material_meshes(
                 OpaqueRendererMethod::Deferred => true,
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
+
+            // NVForever cold skins: a ready depth pass can occlude the scene
+            // while SetItemPipeline still skips colour. Retry only this skin,
+            // leaving both specializations in place. Deferred writes its colour
+            // in the prepass itself. set_mesh_motion_vector_flags marks all skins.
+            if !deferred
+                && mesh_instance.flags().contains(RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN)
+                && let Some(&id) = main.and_then(|cache| cache.get(visible_entity))
+            {
+                let state = pipelines.get_render_pipeline_state(id);
+                if nvf_colour_pending(state) {
+                    static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                        std::env::var_os("NVF_PLAY_TEST_PIPELINE_LOG").is_some()
+                    });
+                    let pair = (*render_entity, *visible_entity);
+                    if *LOG && !view_pending_prepass_mesh_material_queues.prev_frame.contains(&pair) {
+                        tracing::info!(
+                            "skin prepass: holding depth pipeline {} for main pipeline {}",
+                            pipeline_id.id(), id.id()
+                        );
+                    }
+                    view_pending_prepass_mesh_material_queues
+                        .current_frame
+                        .insert(pair);
+                }
+                if !matches!(state, CachedPipelineState::Ok(_)) {
+                    continue;
+                }
+            }
 
             match material.properties.render_phase_type {
                 RenderPhaseType::Opaque => {
@@ -1743,6 +1796,18 @@ mod tests {
     use bevy_app::{App, TaskPoolPlugin, Update};
     use bevy_math::Vec3;
     use bevy_transform::components::Transform;
+
+    #[test]
+    fn cold_skin_retries_only_while_colour_can_still_arrive() {
+        use bevy_shader::ShaderCacheError;
+        assert!(nvf_colour_pending(&CachedPipelineState::Queued));
+        assert!(nvf_colour_pending(&CachedPipelineState::Err(
+            ShaderCacheError::ShaderImportNotYetAvailable,
+        )));
+        assert!(!nvf_colour_pending(&CachedPipelineState::Err(
+            ShaderCacheError::CreateShaderModule("failed".into()),
+        )));
+    }
 
     #[test]
     fn previous_global_transform_skips_without_motion_vectors_and_backfills_on_enable() {

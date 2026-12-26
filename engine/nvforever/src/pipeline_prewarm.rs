@@ -38,6 +38,8 @@ use bevy::prelude::*;
 use nvf_play::loading::Loading;
 use std::collections::HashSet;
 
+pub(crate) mod model;
+
 /// Maximum newly-spawned meshes drawn unculled per frame during Android loading prewarm
 /// (#7981). Each slice is unculled for a single render frame only (no post-upload hold),
 /// keeping main + prepass + shadow draw cost bounded below mobile GPU watchdog limits.
@@ -72,6 +74,7 @@ impl Plugin for PipelinePrewarmPlugin {
             info!("pipeline prewarm: off (NVF_PIPELINE_PREWARM=0)");
             return;
         }
+        model::install(app);
         // Before this frame's culling, so the frame the screen comes down on is culled
         // already (the marks' removal is applied at the sync point Bevy puts before it).
         app.init_resource::<SavedRanges>()
