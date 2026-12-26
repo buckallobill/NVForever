@@ -88,7 +88,7 @@ impl Reading {
             format!("{name} {ms:.3}")
         }).collect();
         let paths = self.paths.saturating_sub(before.paths);
-        let pairs = self.pairs.0.saturating_sub(before.pairs) as f64 * per;
+        let pairs = self.pairs.0.saturating_sub(before.pairs.0) as f64 * per;
         let skipped = self.pairs.1.saturating_sub(before.pairs.1) as f64 * per;
         format!("{} ms/frame (overlapping), {paths} path searches in window, {pairs:.0} trigger pairs/frame, {skipped:.0} box searches skipped/frame", parts.join(", "))
     }
