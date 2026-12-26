@@ -300,8 +300,9 @@ on screen).
   a difference under 48 units kept the old height: a person pushed down a slope got up
   46 units over the ground, one pushed up it 17 to 48 units in the ground, for the whole
   clip [observed: this engine at ddbd3c1662, 2026-12-24]. From 48 units on it lies on another level and takes up its package afresh
-  (#7421). With no ground found it keeps the height it stood at. A co-op guest draws it
-  where the host does.
+  (#7421). With no ground found it keeps the height it stood at. A co-op guest's
+  copy gets up from where it lies there and is at the host's place when the clip ends
+  ([coop-anim-sync](../design/coop-anim-sync.md), "Where it lies").
 
 ## 5. Knockdowns: PushActorAway, explosions and SetUnconscious
 

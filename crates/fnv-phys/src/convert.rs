@@ -43,11 +43,15 @@ pub struct Leaf {
 /// reference rotations are stored as floats; small drift is expected [hypothesis].
 pub const ROTATION_TOLERANCE: f32 = 1e-3;
 
-/// Row-major 3×3 rotation (rotating column vectors) to a unit quaternion.
+/// Row-major 3×3 rotation (rotating column vectors) to a unit quaternion. A value that is
+/// not finite is refused.
 pub fn rotation(r: &[f32; 9]) -> Result<Rotation, ConvertError> {
     // glam matrices are column-major: reading the row-major array as columns transposes it.
     let m = Matrix::from_cols_array(r).transpose();
-    let e = (m * m.transpose() - Matrix::IDENTITY).to_cols_array().iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let e = (m * m.transpose() - Matrix::IDENTITY).to_cols_array().iter().fold(0.0f32, |a, v| {
+        // `max` passes over a NaN, which would then count as no error at all.
+        if v.is_finite() { a.max(v.abs()) } else { f32::INFINITY }
+    });
     if !e.is_finite() || e > ROTATION_TOLERANCE || m.determinant() <= 0.0 {
         return Err(ConvertError::NotRotation(e));
     }
@@ -247,6 +251,20 @@ mod tests {
         assert!(rotation(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0]).is_err());
         assert!(rotation(&[1.0, 0.1, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).is_err());
         assert!(rotation(&rz(2.0)).is_ok());
+    }
+
+    /// One value that is not finite, wherever it stands, or nothing but NaN.
+    #[test]
+    fn rejects_a_rotation_that_is_not_finite() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..9 {
+                let mut r = rz(0.7);
+                r[i] = bad;
+                assert!(rotation(&r).is_err(), "{bad} at {i}");
+                assert!(pose(&Iso { translation: [0.0; 3], rotation: r }, 1.0).is_err(), "{bad} at {i}");
+            }
+            assert!(rotation(&[bad; 9]).is_err(), "all {bad}");
+        }
     }
 
     #[test]
