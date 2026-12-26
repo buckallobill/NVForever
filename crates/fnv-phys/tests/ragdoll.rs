@@ -638,6 +638,20 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+/// A throw told after the fall moves the whole body, not one limb.
+#[test]
+fn a_fallen_ragdoll_is_thrown_whole() {
+    let mut w = ground();
+    let rag = figure();
+    let poses: Vec<Iso> = rag.bodies.iter().map(|b| at([0.0, 0.0, 400.0]).compose(&b.rest())).collect();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    w.step();
+    assert!(!w.launch_ragdoll(0x99, [0.0; 3]));
+    assert!(w.launch_ragdoll(0x10, [-320.0, 0.0, 180.0]));
+    assert!((w.ragdoll_center_speed(0x10).unwrap() - 320.0_f32.hypot(180.0)).abs() < 0.01);
+    assert_eq!(w.cap_ragdoll_speed(0x10, 350.0, 1000.0), rag.bodies.len());
+}
+
 /// A ragdoll's bodies slowed to a speed limit, its spin too; one held at rest is left.
 #[test]
 fn a_ragdolls_speed_is_capped() {
@@ -1876,4 +1890,308 @@ fn a_corpse_on_a_floor_is_freed_of_nothing() {
         }
     }
     assert!(lowest(&w, &rag) > 59.0);
+}
+
+/// Where a person's ragdoll starts for the steering tests: turned by `heading`, leant back
+/// by `tilt` (a quarter turn back lies face up, one forward face down), its pelvis at `to`.
+fn person_at(rag: &Ragdoll, heading: f32, tilt: f32, to: [f32; 3]) -> Vec<Iso> {
+    let mut poses = placed(rag, heading, tilt, [0.0; 3]);
+    let off: [f32; 3] = std::array::from_fn(|i| to[i] - poses[0].translation[i]);
+    poses.iter_mut().for_each(|p| p.translation = std::array::from_fn(|i| p.translation[i] + off[i]));
+    poses
+}
+
+/// The chest of [`person`], by index.
+const CHEST: usize = 1;
+
+/// Steered to stand still at `at`, its pelvis and chest turned as in `like`.
+fn steer_to(at: [f32; 3], like: &[Iso]) -> RagdollSteer {
+    RagdollSteer { at, velocity: [0.0; 3], turn: like[0].rotation, chest: Some((CHEST, like[CHEST].rotation)) }
+}
+
+/// How far up a person's front points, as the game tells which side is up
+/// (`nvforever` `knockouts::face_up`): left arm less right, across pelvis to head.
+fn front_up(n: &[Iso]) -> f32 {
+    let d = |a: usize, b: usize| -> [f32; 3] { std::array::from_fn(|i| n[a].translation[i] - n[b].translation[i]) };
+    let (side, up) = (d(8, 10), d(3, 0));
+    side[0] * up[1] - side[1] * up[0]
+}
+
+fn level_gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn joint_gap(w: &PhysWorld, rag: &Ragdoll) -> f32 {
+    let n: Vec<Option<Iso>> = nodes(w, 0x10).into_iter().map(Some).collect();
+    fnv_phys::ragdoll::widest_joint_gap(rag, 1.0, &[], &n).unwrap().1
+}
+
+const FACE_UP: f32 = std::f32::consts::FRAC_PI_2;
+const FACE_DOWN: f32 = -std::f32::consts::FRAC_PI_2;
+
+/// A steered ragdoll gets to a place 100 units off while it falls, never faster than the cap
+/// and never pushed harder; by itself it falls straight down. With a chest and without.
+#[test]
+fn a_steered_ragdoll_reaches_its_place_within_its_caps() {
+    let rag = person();
+    let params = SteerParams::default();
+    let mass: f32 = rag.bodies.iter().map(|b| b.object.mass).sum();
+    let from = [100.0, 100.0, 120.0];
+    let to = [200.0, 100.0, 0.0];
+    let poses = person_at(&rag, 0.0, FACE_DOWN, from);
+    let run = |steer: Option<RagdollSteer>| {
+        let mut w = ground();
+        w.add_ragdoll(&start(0x10, &rag, &poses));
+        if let Some(s) = steer {
+            assert!(w.steer_ragdoll(0x10, &s, params) && w.ragdoll_steered(0x10));
+        }
+        let speed = |w: &PhysWorld| w.ragdoll_mass_center(0x10).map(|(_, v, _)| [v[0], v[1], 0.0]).unwrap();
+        let (mut fastest, mut hardest, mut before) = (0.0f32, 0.0f32, speed(&w));
+        for i in 0..180 {
+            w.step();
+            let now = speed(&w);
+            fastest = fastest.max(level_gap(now, [0.0; 3]));
+            // In the air nothing else pushes it sideways.
+            if i < 20 {
+                hardest = hardest.max(level_gap(now, before) * 60.0 * mass);
+            }
+            before = now;
+        }
+        (level_gap(nodes(&w, 0x10)[0].translation, to), fastest, hardest)
+    };
+    let (alone, ..) = run(None);
+    assert!(alone > 80.0, "by itself it stays where it falls: {alone} units off");
+    let steer = steer_to(to, &poses);
+    for steer in [steer, RagdollSteer { chest: None, ..steer }] {
+        let (off, fastest, hardest) = run(Some(steer));
+        eprintln!("chest {}: {off:.1} units off, at most {fastest:.0} units/s and {hardest:.0} kg units/s²", steer.chest.is_some());
+        assert!(off < 15.0, "{off} units off");
+        assert!(fastest > 100.0 && fastest <= params.max_speed * 1.05, "{fastest} units/s");
+        assert!(hardest <= params.max_force * 1.05, "{hardest} kg units/s²");
+    }
+}
+
+/// A wall between a steered ragdoll and its place stops it: no body gets to the far side,
+/// and its joints open no farther than those of one thrown at the wall as fast and left to
+/// itself.
+#[test]
+fn a_wall_stops_a_steered_ragdoll() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    // With `thrown` as its speed towards the wall, or steered; its fastest, the farthest its
+    // joints open, and how it lies.
+    let run = |thrown: Option<f32>| {
+        let mut w = ground();
+        // Its near face at x 200: the outstretched arm reaches to about 163.
+        slab(&mut w, 0x500, [205.0, 100.0, 150.0], [5.0, 300.0, 150.0]);
+        w.add_ragdoll(&RagdollStart { velocity: [thrown.unwrap_or(0.0), 0.0, 0.0], ..start(0x10, &rag, &poses) });
+        if thrown.is_none() {
+            assert!(w.steer_ragdoll(0x10, &steer_to([320.0, 100.0, 0.0], &poses), SteerParams::default()));
+        }
+        let (mut fastest, mut widest) = (0.0f32, 0.0f32);
+        for _ in 0..240 {
+            w.step();
+            fastest = fastest.max(w.ragdoll_mass_center(0x10).unwrap().1[0]);
+            widest = widest.max(joint_gap(&w, &rag));
+        }
+        assert!(!w.ragdoll_steered(0x10), "lying at the wall it is steered no more");
+        (fastest, widest, nodes(&w, 0x10))
+    };
+    let (fastest, widest, n) = run(None);
+    let (_, thrown, _) = run(Some(fastest));
+    let far = n.iter().map(|p| p.translation[0]).fold(f32::MIN, f32::max);
+    let found = format!("at most {fastest:.0} units/s, pelvis at x {:.1}, the farthest bone at {far:.1}, joints open by {widest:.2} at most; thrown as fast {thrown:.2}", n[0].translation[0]);
+    eprintln!("{found}");
+    assert!(n[0].translation[0] > 115.0, "it was drawn to the wall: {found}");
+    assert!(far < 200.0, "a bone beyond the wall's face: {found}");
+    assert!(widest <= thrown + 0.25, "steered, its joints open farther: {found}");
+}
+
+/// Falling face down and steered to lie face up (or the other way), a person turns over in
+/// the air and lies on the told side with its head the told way; by itself it lies as it
+/// fell. Its joints hold together no worse than in the fall alone. A skeleton without a
+/// chest is turned by its pelvis.
+#[test]
+fn a_steered_ragdoll_turns_over_as_it_falls() {
+    let rag = person();
+    let from = [100.0, 100.0, 200.0];
+    let mut failed = Vec::new();
+    for k in 0..4 {
+        let heading = 0.4 + 1.5 * k as f32;
+        let (tilt, up) = if k % 2 == 0 { (FACE_DOWN, 1.0) } else { (FACE_UP, -1.0) };
+        let poses = person_at(&rag, heading, tilt, from);
+        // The head stays where it points: turned over about the body's length.
+        let told = person_at(&rag, heading + std::f32::consts::PI, -tilt, from);
+        let run = |chest: Option<bool>| {
+            let mut w = ground();
+            w.add_ragdoll(&start(0x10, &rag, &poses));
+            let steer = steer_to(from, &told);
+            match chest {
+                Some(true) => assert!(w.steer_ragdoll(0x10, &steer, SteerParams::default())),
+                Some(false) => assert!(w.steer_ragdoll(0x10, &RagdollSteer { chest: None, ..steer }, SteerParams::default())),
+                None => {}
+            }
+            let mut widest = 0.0f32;
+            for _ in 0..240 {
+                w.step();
+                widest = widest.max(joint_gap(&w, &rag));
+            }
+            let n = nodes(&w, 0x10);
+            let head = |n: &[Iso]| -> [f32; 2] { std::array::from_fn(|i| n[3].translation[i] - n[0].translation[i]) };
+            let (is, want) = (head(&n), head(&told));
+            let along = (is[0] * want[0] + is[1] * want[1]) / (is[0].hypot(is[1]) * want[0].hypot(want[1])).max(1e-3);
+            (front_up(&n) * up, along, widest)
+        };
+        let (alone, _, alone_gap) = run(None);
+        if alone >= 0.0 {
+            failed.push(format!("fall {k}: by itself it turned over too, which shows nothing"));
+        }
+        for chest in [true, false] {
+            let (side, along, gap) = run(Some(chest));
+            eprintln!("fall {k}, chest {chest}: told side up {}, head {along:.2} along, joints open by {gap:.2} at most ({alone_gap:.2} by itself)", side > 0.0);
+            if side <= 0.0 || along < 0.7 {
+                failed.push(format!("fall {k}, chest {chest}: side {side}, head {along} along the told way"));
+            }
+            if gap > alone_gap + 1.5 {
+                failed.push(format!("fall {k}, chest {chest}: joints open by {gap}, {alone_gap} by itself"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The case steering is for: two games run the same knockdown a little apart. The second
+/// one's ragdoll, steered to where the first one's was at the same moment, told ten times
+/// a second, comes to lie nearer to it and as often on its side as without, and is calm
+/// about as soon as it is by itself.
+#[test]
+fn a_steered_fall_ends_like_the_one_it_follows_and_rests_as_soon() {
+    let rag = person();
+    let mut alone = (0.0f32, 0, Vec::new());
+    let mut steered = (0.0f32, 0, Vec::new());
+    const FALLS: usize = 12;
+    for k in 0..FALLS {
+        let heading = 0.5 * k as f32;
+        let (s, c) = (heading * 1.7).sin_cos();
+        let fall = |w: &mut PhysWorld, off: f32| {
+            let poses = placed(&rag, heading + off, 0.1 + off, [100.0, 100.0, 4.0]);
+            w.add_ragdoll(&RagdollStart { velocity: [200.0 * c - 150.0 * off, 200.0 * s + 150.0 * off, 100.0], ..start(0x10, &rag, &poses) });
+        };
+        // The first game's fall, a place every tenth of a second.
+        let mut host = ground();
+        fall(&mut host, 0.0);
+        let mut told = vec![nodes(&host, 0x10)];
+        for _ in 0..40 {
+            for _ in 0..6 {
+                host.step();
+            }
+            told.push(nodes(&host, 0x10));
+        }
+        let end = told.last().unwrap();
+        for steer in [false, true] {
+            let mut w = ground();
+            fall(&mut w, 0.2);
+            let mut calm = None;
+            let (mut last, mut quiet, mut past) = (nodes(&w, 0x10).into_iter().map(Some).collect::<Vec<_>>(), 0.0, Past::default());
+            for i in 0..480 {
+                if let (true, Some(b)) = (steer, told.get(i / 6 + 1)) {
+                    // Between the two places round this moment.
+                    let (a, u) = (&told[i / 6], (i % 6) as f32 / 6.0);
+                    let (p, q) = (a[0].translation, b[0].translation);
+                    let near = if u < 0.5 { a } else { b };
+                    let to = RagdollSteer { velocity: std::array::from_fn(|i| (q[i] - p[i]) * 10.0), ..steer_to(std::array::from_fn(|i| p[i] + (q[i] - p[i]) * u), near) };
+                    let steering = w.steer_ragdoll(0x10, &to, SteerParams::default());
+                    assert!(steering || i > 6, "not steered from the start");
+                }
+                w.step();
+                if (i + 1) % 15 == 0 {
+                    let now: Vec<Option<Iso>> = nodes(&w, 0x10).into_iter().map(Some).collect();
+                    let reach = w.ragdoll_reach(0x10);
+                    let nowhere = past.going_nowhere(&now, CALM_WINDOW, &reach);
+                    quiet = calm_for(quiet, CALM_WINDOW, all_calm(&net_motion(&last, &now, CALM_WINDOW), &reach), nowhere);
+                    last = now;
+                    if quiet >= CALM_TIME && calm.is_none() {
+                        calm = Some((i + 1) as f32 / 60.0);
+                    }
+                }
+            }
+            assert!(!w.ragdoll_steered(0x10), "fall {k}: still steered after 8 s");
+            let n = nodes(&w, 0x10);
+            let sums = if steer { &mut steered } else { &mut alone };
+            sums.0 += level_gap(n[0].translation, end[0].translation) / FALLS as f32;
+            sums.1 += usize::from((front_up(&n) > 0.0) == (front_up(end) > 0.0));
+            sums.2.push(calm.unwrap_or(f32::INFINITY));
+        }
+    }
+    let middle = |t: &mut Vec<f32>| {
+        t.sort_by(f32::total_cmp);
+        t[t.len() / 2]
+    };
+    let (calm_alone, calm_steered) = (middle(&mut alone.2), middle(&mut steered.2));
+    let found = format!(
+        "by itself {:.1} units off on average, {} of {FALLS} on the same side, calm after {calm_alone} s; steered {:.1} units, {} of {FALLS}, {calm_steered} s; calm {:?} against {:?}",
+        alone.0, alone.1, steered.0, steered.1, alone.2, steered.2
+    );
+    eprintln!("{found}");
+    assert!(steered.0 < 0.6 * alone.0, "{found}");
+    assert!(steered.1 >= alone.1 && steered.1 * 4 >= FALLS * 3, "{found}");
+    assert!(calm_steered <= calm_alone + 0.75, "{found}");
+}
+
+#[test]
+fn letting_go_does_not_resume_steering() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 120.0]);
+    let mut w = ground();
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    let to = steer_to([200.0, 100.0, 0.0], &poses);
+    assert!(w.steer_ragdoll(0x10, &to, SteerParams::default()));
+    w.step();
+    assert!(w.ragdoll_steered(0x10));
+    let grip = nodes(&w, 0x10)[0].translation;
+    assert!(w.grab(GripOn::Ragdoll(0x10), grip, HoldParams::default()).is_some());
+    w.set_grip_target([40.0, 100.0, 80.0]);
+    for _ in 0..(5.0 / w.params.dt).ceil() as usize {
+        w.step();
+    }
+    assert!(w.release_grip(None).is_some());
+    w.step();
+    assert!(!w.ragdoll_steered(0x10));
+}
+
+/// What cannot be steered is refused, and steering that is over stays over until it is
+/// stopped and begun anew.
+#[test]
+fn steering_is_refused_without_a_fall_and_ends_by_itself() {
+    let rag = person();
+    let poses = person_at(&rag, 0.0, FACE_DOWN, [100.0, 100.0, 60.0]);
+    let to = steer_to([110.0, 100.0, 0.0], &poses);
+    let p = SteerParams::default();
+    let mut w = ground();
+    assert!(!w.steer_ragdoll(0x10, &to, p), "no ragdoll");
+    w.add_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { at: [f32::NAN, 0.0, 0.0], ..to }, p));
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { turn: [0.0; 9], ..to }, p));
+    assert!(!w.steer_ragdoll(0x10, &RagdollSteer { chest: Some((CHEST, [f32::NAN; 9])), ..to }, p));
+    assert!(!w.ragdoll_steered(0x10) && !w.stop_steering(0x10));
+    // A chest the skeleton does not have is left out.
+    assert!(w.steer_ragdoll(0x10, &RagdollSteer { chest: Some((99, to.turn)), ..to }, p));
+    for _ in 0..180 {
+        w.step();
+    }
+    assert!(!w.ragdoll_steered(0x10), "it lies");
+    assert!(!w.steer_ragdoll(0x10, &to, p), "over");
+    assert!(!w.stop_steering(0x10));
+    if !w.ragdoll_asleep(0x10) {
+        assert!(w.steer_ragdoll(0x10, &to, p), "begun anew");
+        assert!(w.stop_steering(0x10));
+    }
+    assert!(w.set_ragdoll_at_rest(0x10));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "at rest");
+    let mut w = ground();
+    w.add_object_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "a placed object's");
+    let mut w = ground();
+    w.add_living_ragdoll(&start(0x10, &rag, &poses));
+    assert!(!w.steer_ragdoll(0x10, &to, p), "a living actor's rig");
 }
