@@ -2889,6 +2889,60 @@ mod tests {
     }
 
     #[test]
+    fn a_local_rig_stops_a_vehicle_and_lets_it_leave() {
+        let wall = crate::rig_collision::Primitive {
+            rig: 3,
+            geometry: crate::rig_collision::Geometry::Box([200., 10., 100.]),
+            pos: [0., 300., 50.],
+            rot: [0., 0., 0., 1.],
+            actors: true,
+            world: false,
+            ignore: std::sync::Arc::from([7]),
+        };
+        for rig in [false, true] {
+            let mut w = flat_ground_world();
+            let vid = VEHICLE_PHYS_ID_BASE + 1;
+            w.add_vehicle(
+                vid,
+                VehicleSpawnSpec {
+                    drive_kind: DriveKind::Wheeled,
+                    mass: 900.0,
+                    half_extents: [52.0, 96.0, 28.0],
+                    com_offset: [0.0, 0.0, -8.0],
+                    wheels: buggy_wheels(),
+                    tuning: VehicleTuning::default(),
+                    position: [0.0, 0.0, 60.0],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+            )
+            .expect("spawn buggy");
+            for _ in 0..90 {
+                w.step();
+            }
+            if rig {
+                w.sync_local_rig_colliders([(1, [wall.clone()].as_slice())]);
+            }
+            assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+            for _ in 0..240 {
+                w.step();
+            }
+            let y = w.vehicle_state(vid).expect("state").pos[1];
+            if !rig {
+                assert!(y > 500., "{y}");
+                continue;
+            }
+            // Its front, 96 ahead of the middle, stays at the wall's face at 290.
+            assert!((150.0..215.0).contains(&y), "{y}");
+            assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: -1.0, ..Default::default() }));
+            for _ in 0..180 {
+                w.step();
+            }
+            let back = w.vehicle_state(vid).expect("state").pos[1];
+            assert!(back < y - 50., "{back} {y}");
+        }
+    }
+
+    #[test]
     fn wheeled_buggy_suspension_accelerates_steers_and_brakes_without_nan() {
         let mut w = flat_ground_world();
         let vid = VEHICLE_PHYS_ID_BASE + 1;

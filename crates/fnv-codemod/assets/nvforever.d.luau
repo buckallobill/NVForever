@@ -1506,8 +1506,8 @@ type RigCollisionSpec = {
 declare rig_collision: {
     set_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
-    -- API 0.4, on the host and on a guest: stops only this machine's own player, and nothing
-    -- is sent. Reads only the shapes. Older engines lack it: check type(...) == "function".
+    -- API 0.4, on the host and on a guest: stops only this machine's own player and the vehicles
+    -- it drives, and nothing is sent. Reads only the shapes. Older engines lack it: check type(...) == "function".
     set_local_rig_colliders: (rig: AnimIkOwnedHandle, spec: RigCollisionSpec) -> (boolean?, HostError?),
     clear_local_rig_colliders: (rig: AnimIkOwnedHandle) -> (boolean?, HostError?),
 }

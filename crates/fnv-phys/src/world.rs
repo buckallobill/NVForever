@@ -1955,6 +1955,7 @@ impl PhysWorld {
             self.drive_mod_grabs();
             self.drive_vehicles();
             self.drive_vehicle_joints();
+            self.hold_vehicles_off_local_rigs();
             self.buoy();
         }
         // The poses the coming step starts from, for drawing between steps (`crate::drawn`):

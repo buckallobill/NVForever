@@ -259,6 +259,50 @@ impl PhysWorld {
             .collect();
     }
 
+    /// Vehicles simulated here stop at a local rig as the own player does: what of their speed
+    /// across the ground goes into it is taken away. The rig is not moved.
+    pub(crate) fn hold_vehicles_off_local_rigs(&mut self) {
+        use rapier3d::parry::query::{DefaultQueryDispatcher, QueryDispatcher};
+        if self.local_rigs.is_empty() || self.vehicles.is_empty() {
+            return;
+        }
+        let k = self.k;
+        let skin = crate::CharacterParams::default().skin * k;
+        // Deeper in than this it was never driven into: free to leave.
+        let deep = 30. * k;
+        let dt = self.params.dt.max(1e-4);
+        for vehicle in self.vehicles.values().filter(|v| !v.proxy) {
+            let Some(co) = self.w.colliders.get(vehicle.collider) else { continue };
+            let Some(body) = self.w.bodies.get(vehicle.body).filter(|b| b.is_dynamic()) else { continue };
+            let Some(local) = co.position_wrt_parent() else { continue };
+            let at = *body.position() * *local;
+            let mut v = body.linvel();
+            let reach = v.length() * dt + skin;
+            let mut held = false;
+            for part in self.local_rigs.iter().flat_map(|(_, rig)| rig) {
+                let Ok(Some(t)) =
+                    DefaultQueryDispatcher.contact(&part.pose.inv_mul(&at), part.shape.as_ref(), co.shape(), reach)
+                else {
+                    continue;
+                };
+                let n = part.pose.rotation * t.normal1;
+                let Some(out) = Vector::new(n.x, n.y, 0.).try_normalize() else { continue };
+                // How fast it may still close the gap: the gap in one step, and back out when inside.
+                let allowed = ((t.dist - skin) / dt).max(-(1.0_f32));
+                let toward = -v.dot(out);
+                if t.dist > -deep && toward > allowed {
+                    v += out * (toward - allowed);
+                    held = true;
+                }
+            }
+            if held {
+                if let Some(body) = self.w.bodies.get_mut(vehicle.body) {
+                    body.set_linvel(v, true);
+                }
+            }
+        }
+    }
+
     /// Hold back what of the step across the ground goes into a rig of
     /// [`PhysWorld::sync_local_rig_colliders`]; along it the step goes on. It only ever takes
     /// from the step: a rig moves nobody, bears nobody and keeps nobody inside.
