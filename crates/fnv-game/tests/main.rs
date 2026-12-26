@@ -66,6 +66,7 @@ mod coop_kills;
 mod coop_lent_perks_data;
 mod coop_scripted_death;
 mod coop_perk_triggers;
+mod coop_shared_triggers;
 mod coop_talk_fight;
 mod difficulty;
 mod drivables_status_queries;

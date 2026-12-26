@@ -344,9 +344,13 @@ fn a_trigger_that_is_not_a_perk_trigger_takes_no_other_player_for_the_player() {
     let f = fixture();
     let mut g = game(&f);
     g.coop_actors.insert(FormId(R_GUEST), "B".into());
-    // The plain trigger and the story's are held for the player; a guest's actor is not it.
-    g.ref_event(FormId(R_PLAIN), event::ON_TRIGGER_ENTER, Some(Value::Ref(R_GUEST)), Some(FormId(R_GUEST)));
-    assert!(!g.world.is_enabled(FormId(R_BROUGHT)).unwrap());
+    // The story's trigger is held for the player; a guest's actor is not it, whatever
+    // perks its character has. (The plain one only sets the world up: any player's,
+    // tests/coop_shared_triggers.rs.)
+    g.set_coop_perks(FormId(R_GUEST), &[PERK]);
+    assert!(!g.trigger_admits(FormId(R_STORY), FormId(R_GUEST), false));
+    enters(&mut g, R_STORY, R_GUEST);
+    assert!(!g.events.iter().any(|e| matches!(&e.kind, EventKind::BlockRun { on: Some(r), .. } if *r == FormId(R_STORY))));
 }
 
 fn enters(g: &mut Game, trigger: u32, who: u32) {
@@ -477,10 +481,11 @@ fn unsupported_guest_messages_are_dropped_and_do_not_leak_to_host() {
     assert!(g.take_coop_notices().is_empty());
 }
 
-/// Random encounters preserve their existing behavior: their `ShowMessage` and `PlaySound`
-/// stay on the host and their `player.HasPerk` still reads the host's perks, not a guest's.
+/// A guest who walks into a random encounter's trigger sets it off and gets its message and
+/// sound (#8260). An encounter's GameMode block, which nobody walks into, keeps the host's
+/// screen and perks.
 #[test]
-fn random_encounters_preserve_host_perks_messages_and_sounds() {
+fn a_guest_sets_off_an_encounter_trigger_and_gets_its_message_and_sound() {
     let f = fixture();
     let mut g = game(&f);
     g.coop_actors.insert(FormId(R_GUEST), "B".into());
@@ -490,25 +495,35 @@ fn random_encounters_preserve_host_perks_messages_and_sounds() {
     assert!(g.coop_encounter(FormId(R_ENC_NEAR)));
     assert!(!g.coop_perk_trigger(FormId(R_ENC_NEAR)));
 
-    // Encounter trigger fired with a guest actor: ambush enables, message and sound stay host's.
+    // Its trigger, a guest walking in: the ambush is the world's, the message and the sound
+    // are the guest's alone.
+    assert!(g.trigger_admits(FormId(R_ENC_TRIG), FormId(R_GUEST), false));
     enters(&mut g, R_ENC_TRIG, R_GUEST);
     assert!(g.world.is_enabled(FormId(R_AMBUSH_A)).unwrap());
     assert!(g.world.is_enabled(FormId(R_AMBUSH_B)).unwrap());
-    assert_eq!(g.sound_requests.len(), 1, "encounter sound stays on the host");
-    assert_eq!(messages(&g), 1, "encounter message stays on the host");
-    assert!(g.take_coop_notices().is_empty(), "encounter does not divert to guest notices");
+    assert!(g.sound_requests.is_empty(), "nothing plays on the host's side");
+    assert_eq!(messages(&g), 0, "nothing shows on the host's screen");
+    assert_eq!(
+        g.take_coop_notices(),
+        vec![CoopNotice::Heard { to: FormId(R_GUEST), sound: FormId(SOUND), system: false }, CoopNotice::Shown { to: FormId(R_GUEST), message: FormId(MESSAGE) }]
+    );
     assert_eq!(g.coop_acting, None);
 
     // GameMode encounter nearest the guest (x=410 vs guest x=400, host x=0): distance uses
     // nearest player (enables ambush), but player.HasPerk still reads the host's perks.
     g.ref_event(FormId(R_ENC_NEAR), event::GAME_MODE, None, None);
     assert!(g.world.is_enabled(FormId(R_AMBUSH_C)).unwrap(), "nearest player distance still triggers ambush");
-    assert_eq!(messages(&g), 1, "guest perk does not satisfy encounter player.HasPerk");
+    assert_eq!(messages(&g), 0, "guest perk does not satisfy encounter player.HasPerk");
     assert!(g.take_coop_notices().is_empty());
 
     // Giving the perk to the host satisfies the encounter's player.HasPerk as before.
     g.player.perks.insert(FormId(PERK), 1);
     g.ref_event(FormId(R_ENC_NEAR), event::GAME_MODE, None, None);
-    assert_eq!(messages(&g), 2, "host perk satisfies encounter player.HasPerk");
+    assert_eq!(messages(&g), 1, "host perk satisfies encounter player.HasPerk");
+    assert!(g.take_coop_notices().is_empty());
+
+    // The host's own step into the trigger: its own screen and speakers, as ever.
+    enters(&mut g, R_ENC_TRIG, FormId::PLAYER_REF.0);
+    assert_eq!((messages(&g), g.sound_requests.len()), (2, 1));
     assert!(g.take_coop_notices().is_empty());
 }

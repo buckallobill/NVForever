@@ -482,6 +482,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // No target: back to the record's [observed].
         "setlinkedreference" => {
+            g.trigger_links_changed();
             let Some(r) = subject else { return Some(Ok(zero)) };
             match form(args, 0) {
                 Some(t) => g.jip2.links.insert(r, t),
