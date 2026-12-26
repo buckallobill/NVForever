@@ -2775,6 +2775,10 @@ impl Session {
                 self.host_build = Some(build.clone());
                 return;
             }
+            // A late repeat after we acknowledged part of the stream must not rewind
+            // it to an item the host has discarded (#10015). A fresh handshake clears
+            // the agreement, and a new Rel epoch resets the stream independently.
+            Msg::Welcome { id: given, agreed, .. } if *id == Some(*given) && self.host_agreement.as_ref() == Some(agreed) => return,
             Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
             Msg::Full { .. } | Msg::Kicked { .. } => {}
             Msg::Bye { id: 0 } if *restarting => {}
@@ -2837,9 +2841,6 @@ impl Session {
                     }
                     self.push_event(Event::Welcomed(given));
                 }
-                // A Welcome answers a Hello, and the host starts this guest's stream again
-                // for each one (a known token), or never had it (a host started again): so
-                // does this game.
                 self.hear_anew();
             }
             Msg::Full { .. } => {

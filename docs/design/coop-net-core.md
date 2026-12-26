@@ -61,6 +61,14 @@ before accepting gameplay. A lost Welcome is retried via Hello. A mismatch
 uses kind 41, refusal proof and u32 reason (zero for core, otherwise feature
 ID), without allocating a slot. Full and banned remain separate outcomes.
 
+[design] A second Welcome for the guest's current slot and agreed features can
+arrive after it has acknowledged the first story page (#10015). The guest keeps
+its place in the reliable stream. Starting again at item zero would leave it
+waiting for a page the host has already discarded. Later NPC enables and cell
+changes would then wait forever, even while poses kept arriving. A restart,
+loss, change of host address or Who clears the agreement before the next
+Welcome. A new reliable epoch also starts a fresh stream in its own right.
+
 ## What it does
 
 - A host opens a lobby and up to five guests join it (`net::MAX_GUESTS`).

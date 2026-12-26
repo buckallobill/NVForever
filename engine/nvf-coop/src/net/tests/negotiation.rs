@@ -448,6 +448,61 @@ fn an_incompatible_restarting_host_can_still_explain_the_refusal() {
 }
 
 #[test]
+fn a_late_welcome_after_a_load_does_not_strand_scene_actors() {
+    use crate::repl::{pack_changes, Change, Value};
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    g.set_join_profile("0.9.2", &[]);
+    offer_slot(&mut g, 1, now);
+    finish_profile(&mut g, vec![], now);
+    g.handle(&encode(&Msg::Restarting), addr(1), now);
+    assert_eq!(g.take_events(), [Event::Welcomed(1), Event::HostRestarting]);
+
+    // The other guest gets back first, so this guest changes slots.
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.set_join_profile("0.9.2", &[]);
+    let mut other = guest(&hub, 3);
+    other.tick(now);
+    g.tick(now);
+    host.tick(now);
+    g.tick(now);
+    assert_eq!(g.id(), Some(2));
+    assert!(g.take_events().contains(&Event::HostBack));
+
+    let story = crate::progress::encode_story(&[crate::story::StoryEntry::Dead { base: 7, count: 1 }]);
+    assert!(host.send_reliable(Some(2), story.clone()));
+    host.tick(now);
+    g.tick(now);
+    assert!(g.take_events().contains(&Event::Reliable { id: 0, item: story }));
+    host.tick(now);
+    assert_eq!(host.peers.iter().find(|p| p.id == 2).unwrap().rel.pending(), 0);
+
+    // A second answer to Hello arrives after the host has retired item zero.
+    offer_slot(&mut g, 2, now);
+    let changes = [
+        Change { reference: 9, value: Value::Enabled { enabled: true, deleted: false } },
+        Change { reference: 9, value: Value::Anim { furniture: 0, weapon: 0, hostile: false, space: 8 } },
+    ];
+    let item = pack_changes(&changes, ITEM_MAX).remove(0);
+    assert!(host.send_reliable(Some(2), item.clone()));
+    host.send_actors(2, &[pose(9)]);
+    host.tick(now);
+    g.tick(now);
+    let events = g.take_events();
+    assert!(events.iter().any(|e| matches!(e, Event::Actors { poses, .. } if poses.as_slice() == [pose(9)])));
+    assert!(events.contains(&Event::Reliable { id: 0, item }), "{events:?}");
+    assert!(!events.contains(&Event::RelReset { id: 0 }));
+
+    // A repeated Hello really can start a new stream in the same slot.
+    let epoch = g.host_epoch.unwrap().wrapping_add(1);
+    offer_slot(&mut g, 2, now);
+    let frame = Frame { ack: 0, first: 0, items: vec![vec![7]] };
+    g.handle(&encode(&Msg::Rel { epoch, frame }), addr(1), now);
+    assert_eq!(g.take_events(), [Event::RelReset { id: 0 }, Event::Reliable { id: 0, item: vec![7] }]);
+}
+
+#[test]
 fn a_restart_in_the_same_slot_checks_the_profile_before_reporting_host_back() {
     let hub = Hub::new();
     let mut g = guest(&hub, 2);
