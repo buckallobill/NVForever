@@ -2,7 +2,7 @@
 name = "radio-pipboy"
 source = "CLAUDE.md: after radio changes, the Pip-Boy radio with a script-started broadcast (radio.md §8)"
 areas = ["radio", "audio", "pipboy"]
-paths = ["crates/fnv-world/src/radio.rs", "crates/fnv-game/src/radio.rs", "engine/nvf-play/src/radio.rs", "engine/nvf-play/src/music.rs"]
+paths = ["crates/fnv-world/src/radio.rs", "crates/fnv-game/src/radio.rs", "engine/nvf-play/src/radio.rs", "engine/nvf-play/src/music.rs", "engine/nvf-play/src/coop_audio.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "2:enable:RNVTARef,2:enable:vNCREmergencyRadioTARef,2:start:vNCREmergencyRadio", NVF_PLAY_TEST_RADIO = "4:next,12:next,20:previous,28:tune=vNCREmergencyRadioTA,52:off" }
 args = ["--cell", "Goodsprings", "--play"]
 run_seconds = 60
