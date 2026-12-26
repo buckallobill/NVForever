@@ -4320,8 +4320,8 @@ fn share_npcs(
     let mut bodies = motion.as_deref().map(|m| m.stunned_at.clone()).unwrap_or_default();
     if let Some(p) = phys.as_deref() {
         for n in npcs.iter().filter(|n| n.has(npc_flag::KNOCKED)) {
-            if let Some(b) = p.world.ragdoll_nodes(n.reference).and_then(|b| b.into_iter().flatten().next()) {
-                bodies.insert(n.reference, b.translation);
+            if let Some(at) = p.world.first_ragdoll_node(n.reference) {
+                bodies.insert(n.reference, at);
             }
         }
     }

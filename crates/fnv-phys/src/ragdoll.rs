@@ -1392,6 +1392,15 @@ impl PhysWorld {
         r.bodies.iter().zip(&r.local).map(|(b, local)| of(b, local).unwrap_or(0.0)).collect()
     }
 
+    /// The first built bone, without collecting velocities or the rest of the pose.
+    pub fn first_ragdoll_node(&self, form_id: u32) -> Option<[f32; 3]> {
+        let r = self.ragdolls.get(&form_id)?;
+        r.bodies.iter().zip(&r.local).find_map(|(b, local)| {
+            let body = self.w.bodies.get((*b)?)?;
+            Some(iso_of(body.position(), self.k).compose(&local.inverse()).translation)
+        })
+    }
+
     /// [`PhysWorld::ragdoll_nodes`] as drawn this frame, `alpha` of a step after the last
     /// one: each body's pose blended between before and after the last step
     /// (`crate::drawn`). For drawing only.
@@ -2430,6 +2439,9 @@ mod query_refresh_lifecycle_tests {
             asleep: false,
         });
         assert_eq!(report.bodies, 1);
+        let first = world.ragdoll_nodes(0x14).unwrap().into_iter().flatten().next().unwrap();
+        assert_eq!(world.first_ragdoll_node(0x14), Some(first.translation));
+        assert_eq!(world.first_ragdoll_node(0x15), None);
         let gap_before = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap before");
         assert!((gap_before + 0.1).abs() < 1e-3, "expected -0.1 m overlap, got {gap_before}");
         // Single push-out along forward/up throw direction clears the overlap.
