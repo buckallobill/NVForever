@@ -143,6 +143,8 @@ struct LivePanel {
     spec: UiPanelSpec,
     visible: bool,
     just_opened: bool,
+    /// The controller is in use: the hints name its buttons.
+    pad: bool,
     active_tab: u32,
     widgets: BTreeMap<String, UiWidgetSpec>,
     list_scroll: BTreeMap<String, usize>,
@@ -158,6 +160,7 @@ impl LivePanel {
             spec,
             visible,
             just_opened: visible,
+            pad: false,
             active_tab: 0,
             widgets: BTreeMap::new(),
             list_scroll: BTreeMap::new(),
@@ -1489,7 +1492,7 @@ fn rebuild_carousel_ui(
         ))
         .id();
     commands.spawn((
-        Text::new("Tab back"),
+        Text::new(if panel.pad { "X back" } else { "Tab back" }),
         ui_text_font_bold(font_handle, 30.0),
         TextColor(LAYOUT_ACCENT),
         ChildOf(back_btn),
@@ -1509,7 +1512,7 @@ fn rebuild_carousel_ui(
         ))
         .id();
     commands.spawn((
-        Text::new("Esc quit"),
+        Text::new(if panel.pad { "B quit" } else { "Esc quit" }),
         ui_text_font_bold(font_handle, 30.0),
         TextColor(LAYOUT_ACCENT),
         ChildOf(quit_btn),
@@ -1938,7 +1941,11 @@ fn rebuild_split_work_ui(
                 .id();
             if !ti.label.is_empty() {
                 commands.spawn((
-                    Text::new(ti.label.clone()),
+                    Text::new(match (panel.pad, is_focused) {
+                        (false, _) => ti.label.clone(),
+                        (true, true) => "D-pad L erase, R add, U/D cycle | A apply | Y list".to_owned(),
+                        (true, false) => format!("{}  (Y edit)", ti.label),
+                    }),
                     ui_text_font_bold(font_handle, 13.0),
                     TextColor(LAYOUT_ACCENT),
                     ChildOf(wrap),
@@ -2046,7 +2053,7 @@ fn rebuild_split_work_ui(
         ))
         .id();
     commands.spawn((
-        Text::new("Tab back"),
+        Text::new(if panel.pad { "X back" } else { "Tab back" }),
         ui_text_font_bold(font_handle, 30.0),
         TextColor(LAYOUT_ACCENT),
         ChildOf(back_btn),
@@ -2066,7 +2073,7 @@ fn rebuild_split_work_ui(
         ))
         .id();
     commands.spawn((
-        Text::new("Esc quit"),
+        Text::new(if panel.pad { "B quit" } else { "Esc quit" }),
         ui_text_font_bold(font_handle, 30.0),
         TextColor(LAYOUT_ACCENT),
         ChildOf(quit_btn),
@@ -2589,7 +2596,11 @@ fn rebuild_panel_ui(
                     .id();
                 if !ti.label.is_empty() {
                     commands.spawn((
-                        Text::new(ti.label.clone()),
+                        Text::new(if panel.pad && is_focused && panel.spec.modal {
+                            format!("{} | D-pad L erase, R add, U/D cycle | A submit", ti.label)
+                        } else {
+                            ti.label.clone()
+                        }),
                         ui_text_font(font_handle, 11.5),
                         TextColor(Color::srgba(0.70, 0.76, 0.84, 0.95)),
                         ChildOf(wrap),
@@ -3626,6 +3637,7 @@ fn ui_menus_keyboard_gamepad_system(
     mut key_events: MessageReader<KeyboardInput>,
     gamepads: Query<&Gamepad>,
     photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    bindings: Option<Res<nvf_play::bindings::Bindings>>,
 ) {
     let Some(bridge) = bridge else { return };
     // Photo mode hides the panels and has the keys.
@@ -3638,6 +3650,11 @@ fn ui_menus_keyboard_gamepad_system(
         return;
     };
     if let Some(panel) = state.panels.get_mut(&panel_key) {
+        let pad = bindings.is_some_and(|b| b.device == nvf_play::bindings::InputDevice::Controller);
+        if panel.spec.modal && panel.pad != pad {
+            panel.pad = pad;
+            panel.dirty = true;
+        }
         if panel.just_opened {
             panel.just_opened = false;
             key_events.clear();
@@ -3747,6 +3764,24 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
+    // Split-work normally returns focus to the list each frame [design].
+    if gamepads.iter().any(|g| g.just_pressed(GamepadButton::North))
+        && state.panels.get(&panel_key).is_some_and(|p| {
+            p.spec.modal && PanelLayoutKind::from_spec(&p.spec) == PanelLayoutKind::SplitWork
+                && p.widgets.get("hex_input").is_some_and(|w| matches!(w.kind, UiWidgetKind::TextInput(_)))
+        })
+    {
+        let editing = state.focused.as_ref().is_some_and(|f| {
+            f.owner == panel_key.0 && f.token == panel_key.1 && f.widget_id == "hex_input"
+        });
+        state.focused = (!editing).then(|| FocusTarget {
+            owner: panel_key.0.clone(), token: panel_key.1, widget_id: "hex_input".into(), grid_slot: 0,
+        });
+        state.panels.get_mut(&panel_key).unwrap().dirty = true;
+        key_events.clear();
+        return;
+    }
+
     // Check if focused widget is a visible TextInput for printable character editing.
     let focused_is_text = state.text_input_focused();
 
@@ -3787,6 +3822,35 @@ fn ui_menus_keyboard_gamepad_system(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Edit the last character and reuse the keyboard's event path [design].
+        if (pad_left || pad_right || pad_up || pad_down || pad_south)
+            && focus.owner == panel_key.0 && focus.token == panel_key.1
+        {
+            if let Some(panel) = state.panels.get_mut(&panel_key).filter(|p| p.spec.modal) {
+                if let Some(UiWidgetKind::TextInput(ti)) = panel.widgets.get_mut(&focus.widget_id).map(|w| &mut w.kind) {
+                    let old = ti.text.clone();
+                    if pad_south {
+                        submitted = true;
+                    } else if pad_left {
+                        ti.text.pop();
+                    } else if pad_right || ti.text.is_empty() {
+                        if ti.text.len() < ti.max_len as usize {
+                            ti.text.push('A');
+                        }
+                    } else {
+                        const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .'-#,";
+                        let last = ti.text.pop().unwrap();
+                        let delta = if pad_up { 1 } else { CHARS.len() - 1 };
+                        let i = CHARS.iter().position(|&c| char::from(c) == last);
+                        ti.text.push(char::from(CHARS[i.map_or(0, |n| (n + delta) % CHARS.len())]));
+                    }
+                    if submitted || old != ti.text {
+                        changed_text = Some(ti.text.clone());
+                        panel.dirty = true;
                     }
                 }
             }
@@ -3837,7 +3901,10 @@ fn ui_menus_keyboard_gamepad_system(
         .get(&panel_key)
         .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized());
     if is_specialized_panel {
-        if keys.just_pressed(KeyCode::Tab) {
+        // Only in a menu: beside a panel that stays up in play, X is the game's own button.
+        let pad_back = gamepads.iter().any(|g| g.just_pressed(GamepadButton::West))
+            && state.panels.get(&panel_key).is_some_and(|p| p.spec.modal);
+        if keys.just_pressed(KeyCode::Tab) || pad_back {
             if let Some(panel) = state.panels.get(&panel_key) {
                 push_ui_event(
                     &bridge,
@@ -4552,6 +4619,92 @@ mod tests {
             accent_color: Rgba { r: 0.22, g: 0.85, b: 0.95, a: 1.0 },
             visible: true,
         }
+    }
+
+    fn pad_panel(mut state: CodemodUiMenusState, buttons: &[GamepadButton]) -> Vec<UiMenuEvent> {
+        let bridge = Phase3fBridge::new();
+        let mut app = App::new();
+        for panel in state.panels.values_mut() {
+            panel.spec.modal = true;
+        }
+        app.insert_resource(state)
+            .insert_resource(bridge.clone())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<KeyboardInput>()
+            .add_systems(Update, ui_menus_keyboard_gamepad_system);
+        app.update();
+        for &button in buttons {
+            let mut pad = Gamepad::default();
+            pad.digital_mut().press(button);
+            let id = app.world_mut().spawn(pad).id();
+            app.update();
+            app.world_mut().despawn(id);
+        }
+        bridge.drain_pending_events()
+    }
+
+    #[test]
+    fn a_menu_names_the_buttons_of_the_device_in_use() {
+        use nvf_play::bindings::{Bindings, InputDevice};
+        let mut state = CodemodUiMenusState::default();
+        for (raw, modal) in [(1, true), (2, false)] {
+            state.panels.insert((owner("alpha"), HandleToken::new(raw).unwrap()), LivePanel::new(sample_panel_spec(modal)));
+        }
+        let mut app = App::new();
+        app.insert_resource(state)
+            .insert_resource(Phase3fBridge::new())
+            .insert_resource(Bindings::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_message::<KeyboardInput>()
+            .add_systems(Update, ui_menus_keyboard_gamepad_system);
+        for (device, pad) in [(InputDevice::KeyboardMouse, false), (InputDevice::Controller, true), (InputDevice::KeyboardMouse, false)] {
+            app.world_mut().resource_mut::<Bindings>().device = device;
+            app.update();
+            for p in app.world().resource::<CodemodUiMenusState>().panels.values() {
+                assert_eq!(p.pad, pad && p.spec.modal);
+            }
+        }
+    }
+
+    #[test]
+    fn pad_text_edits_then_submits_and_b_still_cancels() {
+        use GamepadButton::*;
+        let mut state = CodemodUiMenusState::default();
+        state.focus_text_input_for_test();
+        let events = pad_panel(state, &[DPadRight, DPadUp, DPadRight, DPadLeft, South, East]);
+        assert!(events.iter().any(|e| e.kind == UiMenuEventKind::TextChanged && e.text_value == "BA"));
+        assert!(events.iter().any(|e| e.kind == UiMenuEventKind::TextSubmitted && e.text_value == "B"));
+        assert_eq!(events.last().unwrap().kind, UiMenuEventKind::PanelClosed);
+    }
+
+    #[test]
+    fn pad_paint_focus_can_return_to_list_without_submitting() {
+        use GamepadButton::*;
+        let mut state = CodemodUiMenusState::default();
+        state.focus_text_input_for_test();
+        state.focused = None;
+        let panel = state.panels.values_mut().next().unwrap();
+        panel.spec.title = "layout:split_work|Work".into();
+        let mut input = panel.widgets.remove("text").unwrap();
+        input.widget_id = "hex_input".into();
+        panel.widgets.insert(input.widget_id.clone(), input);
+        let events = pad_panel(state, &[North, DPadRight, North, West]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].widget_id, "hex_input");
+        assert_eq!(events[0].kind, UiMenuEventKind::TextChanged);
+        assert_eq!(events[1].widget_id, "nav_back");
+    }
+
+    #[test]
+    fn pad_work_back_is_distinct_from_close() {
+        let mut state = CodemodUiMenusState::default();
+        let mut spec = sample_panel_spec(true);
+        spec.title = "layout:split_work|Work".into();
+        state.panels.insert((owner("alpha"), HandleToken::new(1).unwrap()), LivePanel::new(spec));
+        let events = pad_panel(state, &[GamepadButton::West, GamepadButton::East]);
+        assert_eq!(events[0].widget_id, "nav_back");
+        assert_eq!(events[0].kind, UiMenuEventKind::Clicked);
+        assert_eq!(events[1].kind, UiMenuEventKind::PanelClosed);
     }
 
     #[test]
