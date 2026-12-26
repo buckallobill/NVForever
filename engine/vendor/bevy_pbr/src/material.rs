@@ -1645,6 +1645,23 @@ pub struct MaterialQueueProbe {
     pub queued: HashMap<RetainedViewEntity, MainEntityHashMap<(CachedRenderPipelineId, bool)>>,
 }
 
+/// NVForever first draw. Only with code mods, only until a new model is ready.
+/// Keep specializing these meshes, but leave their draws in the pending queues.
+#[derive(Resource, Default)]
+pub struct HeldModelParts {
+    /// The meshes being prepared in this frame.
+    pub current: MainEntityHashSet,
+    pub(crate) previous: MainEntityHashSet,
+}
+
+impl HeldModelParts {
+    /// Keep last frame's IDs until pending entries have been checked for visibility.
+    pub fn begin_frame(&mut self) {
+        core::mem::swap(&mut self.current, &mut self.previous);
+        self.current.clear();
+    }
+}
+
 /// For each view, iterates over all the meshes visible from that view and adds
 /// them to [`BinnedRenderPhase`]s or [`SortedRenderPhase`]s as appropriate.
 pub fn queue_material_meshes(
@@ -1671,8 +1688,8 @@ pub fn queue_material_meshes(
     specialized_material_pipeline_cache: Res<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
     // NVForever material queue probe: the scratch space shares its parameter with the probe.
-    (mut mesh_instances_queued_this_iteration_scratch_space, mut probe): (
-        Local<MainEntityHashSet>, Option<ResMut<MaterialQueueProbe>>,
+    (mut mesh_instances_queued_this_iteration_scratch_space, mut probe, held): (
+        Local<MainEntityHashSet>, Option<ResMut<MaterialQueueProbe>>, Option<Res<HeldModelParts>>,
     ),
 ) {
     for (view, visible_entities, has_transmission) in &views {
@@ -1747,6 +1764,11 @@ pub fn queue_material_meshes(
                 "View pending mesh material queues should have been created in \
                  `specialize_material_meshes`",
             );
+        if let Some(held) = held.as_ref().filter(|h| !h.previous.is_empty()) {
+            view_pending_mesh_material_queues.prev_frame.retain(|&(entity, main)| {
+                !held.previous.contains(&main) || render_visible_mesh_entities.entity_pair_is_visible(entity, main)
+            });
+        }
 
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(
@@ -1755,6 +1777,10 @@ pub fn queue_material_meshes(
             &view_pending_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
+            if held.as_ref().is_some_and(|h| !h.current.is_empty() && h.current.contains(visible_entity)) {
+                view_pending_mesh_material_queues.current_frame.insert((*render_entity, *visible_entity));
+                continue;
+            }
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
                 .copied()

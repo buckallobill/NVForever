@@ -3618,7 +3618,7 @@ pub fn queue_shadows(
     nvf_parked: Option<Res<NvfParkedShadowViews>>,
     mut nvf_items: Local<Vec<(Entity, MainEntity)>>,
     // NVForever ALCS unready casters: whether pipelines are still being built.
-    nvf_pipeline_cache: Res<PipelineCache>,
+    (nvf_pipeline_cache, held): (Res<PipelineCache>, Option<Res<crate::HeldModelParts>>),
 ) {
     let (mut nvf_resynced, mut nvf_rebinned, mut nvf_stale) = (0u64, 0u64, 0u64);
     // NVForever ALCS unready casters: a pipeline still being built anywhere may be one a
@@ -3663,6 +3663,11 @@ pub fn queue_shadows(
             .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
         {
             shadow_phase.remove(main_entity);
+        }
+        if let Some(held) = held.as_ref().filter(|h| !h.previous.is_empty()) {
+            view_pending_shadow_queues.prev_frame.retain(|&(entity, main)| {
+                !held.previous.contains(&main) || visible_entities.entity_pair_is_visible(entity, main)
+            });
         }
 
         // NVForever kept shadow phases (engine/vendor/README.md): a kept phase whose view is
@@ -3717,6 +3722,12 @@ pub fn queue_shadows(
 
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, main_entity) in nvf_items.iter().map(|(entity, main_entity)| (entity, main_entity)) {
+            if held.as_ref().is_some_and(|h| !h.current.is_empty() && h.current.contains(main_entity)) {
+                view_pending_shadow_queues.current_frame.insert((*render_entity, *main_entity));
+                // (A kept shadow is drawn again once the model is let in.)
+                nvf_unready += 1;
+                continue;
+            }
             let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
                 view_specialized_material_pipeline_cache.get(main_entity)
             else {

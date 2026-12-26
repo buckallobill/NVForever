@@ -70,6 +70,9 @@ const HOLD: f32 = 1.0;
 /// The longest a part keeps what it had while its new look's shader is compiled, in seconds
 /// [design: 0.8 s observed 2026-12-24].
 const COMPILING: f32 = 3.0;
+/// The longest a new rig is kept back until all of it can be drawn, in seconds. It can be walked
+/// into and shot meanwhile, so what is there by then is shown [design].
+const WHOLE: f64 = 3.0;
 /// The longest a change of a look's numbers takes to show, in seconds: a guest hears of one five
 /// times a second.
 const EASE: f32 = 0.2;
@@ -92,9 +95,20 @@ impl Plugin for SurfaceDrawPlugin {
                 .after(nvf_play::PlaySet::Sync),
         );
         app.add_systems(Last, follow_shape);
+        if app.get_sub_app_mut(RenderApp).is_none() {
+            return;
+        }
+        app.init_resource::<FirstDraw>().add_systems(
+            PostUpdate,
+            first_draw.in_set(FirstDrawSet).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+        );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .insert_resource(room)
+            .init_resource::<bevy::pbr::HeldModelParts>()
+            .init_resource::<DrawGroups>()
+            .add_systems(ExtractSchedule, extract_groups)
+            .add_systems(Render, ready_groups.in_set(RenderSystems::Cleanup).run_if(|groups: Res<DrawGroups>| !groups.rigs.is_empty()))
             .add_systems(ExtractSchedule, prefer_looks.after(MaterialExtractionSystems).before(late_sweep_material_instances))
             .add_systems(Render, measure_room.run_if(|room: Res<Room>| room.get() == Room::ASKED).in_set(RenderSystems::PrepareResources));
     }
@@ -1014,6 +1028,153 @@ fn limit_marks(draw: Res<SurfaceDraw>, cameras: Query<(&Camera, &GlobalTransform
     }
 }
 
+// [design] Keep specialization, uploads, simulation and the loading gate independent
+// of presentation. Only new rig roots participate, once per entity generation.
+#[derive(SystemSet, Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct FirstDrawSet;
+
+#[derive(Resource, Default)]
+pub(crate) struct FirstDraw {
+    pending: BTreeMap<Entity, Arrival>,
+    pub(crate) player_hidden: bool,
+}
+
+struct Arrival {
+    since: f64,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+    parts: Vec<Entity>,
+    dressing: bool,
+    seated: bool,
+}
+
+impl Arrival {
+    fn new(now: f64) -> Self {
+        Self { since: now, ready: default(), parts: Vec::new(), dressing: false, seated: false }
+    }
+
+    fn release(&self, now: f64, dressing: bool) -> bool {
+        now - self.since >= WHOLE || (!dressing && self.ready.load(Ordering::Acquire))
+    }
+}
+
+fn first_draw(
+    mut first: ResMut<FirstDraw>,
+    time: Res<Time<Real>>,
+    models: Models,
+    draw: Res<SurfaceDraw>,
+    room: Res<Room>,
+    seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
+) {
+    first.player_hidden = false;
+    if first.pending.is_empty() && models.new.is_empty() {
+        return;
+    }
+    let Some(rigs) = models.rigs.as_deref() else {
+        first.pending.clear();
+        return;
+    };
+    let now = time.elapsed_secs_f64();
+    let mut next = BTreeMap::new();
+    for ((owner, token), rig) in &rigs.rigs {
+        let root = rig.root;
+        let mut arrival = match first.pending.remove(&root) {
+            Some(old) => old,
+            None if models.new.contains(root) => Arrival::new(now),
+            None => continue,
+        };
+        let object = draw.objects.get(token);
+        let dressing = room.get() != Room::TOO_SMALL && object.is_some_and(|o| o.root != Some(root) || o.look_due || o.marks_due);
+        let mut parts = models.parts(root);
+        if let Some(o) = object.filter(|o| o.root == Some(root)) {
+            parts.extend(o.marks.iter().copied());
+            parts.extend(o.waiting.iter().map(|w| w.twin));
+        }
+        // An answer for the old set (or a temporary look) cannot release its replacement.
+        let seated = seats.as_deref().is_some_and(|s| s.player_attached_to_rig(owner, *token));
+        if arrival.dressing != dressing || arrival.seated != seated || parts != arrival.parts {
+            arrival.dressing = dressing;
+            arrival.seated = seated;
+            arrival.ready = default();
+            arrival.parts = parts;
+        }
+        if !arrival.release(now, dressing) {
+            first.player_hidden |= seated;
+            next.insert(root, arrival);
+        }
+    }
+    first.pending = next;
+}
+
+use bevy::render::sync_world::MainEntity;
+
+#[derive(Resource, Default)]
+struct DrawGroups {
+    camera: Option<MainEntity>,
+    rigs: Vec<(Arc<std::sync::atomic::AtomicBool>, Vec<MainEntity>)>,
+}
+
+fn extract_groups(
+    first: Extract<Res<FirstDraw>>,
+    cameras: Extract<Query<Entity, With<nvf_play::PlayerCamera>>>,
+    visible: Extract<Query<&InheritedVisibility>>,
+    body: Extract<Query<Entity, With<crate::player_body::BodyWarmTwin>>>,
+    mut held: ResMut<bevy::pbr::HeldModelParts>,
+    mut groups: ResMut<DrawGroups>,
+) {
+    held.begin_frame();
+    groups.rigs.clear();
+    if first.pending.is_empty() {
+        return;
+    }
+    groups.camera = cameras.single().ok().map(MainEntity::from);
+    for rig in first.pending.values() {
+        let mut parts: Vec<_> = rig.parts.iter().copied()
+            .filter(|&e| visible.get(e).is_ok_and(|v| v.get()))
+            .map(MainEntity::from).collect();
+        held.current.extend(parts.iter().copied());
+        if rig.dressing || parts.is_empty() {
+            continue;
+        }
+        if rig.seated {
+            // They prepare the player's real materials even while its own mask is on.
+            parts.extend(body.iter().map(MainEntity::from));
+        }
+        groups.rigs.push((rig.ready.clone(), parts));
+    }
+}
+
+fn whole(parts: &[MainEntity], ready: impl FnMut(&MainEntity) -> bool) -> bool {
+    !parts.is_empty() && parts.iter().all(ready)
+}
+
+/// Read the actual player's per-part specializations after bind groups have been prepared.
+/// A part without a prepass (e.g. blended) needs only its main pipeline.
+fn ready_groups(
+    groups: Res<DrawGroups>,
+    main: Res<bevy::pbr::SpecializedMaterialPipelineCache>,
+    depth: Res<bevy::pbr::SpecializedPrepassMaterialPipelineCache>,
+    pipelines: Res<bevy::render::render_resource::PipelineCache>,
+    instances: Res<RenderMaterialInstances>,
+    materials: Res<bevy::render::erased_render_asset::ErasedRenderAssets<bevy::pbr::PreparedMaterial>>,
+    allocators: Res<bevy::render::material_bind_groups::MaterialBindGroupAllocators>,
+) {
+    let Some(camera) = groups.camera else { return };
+    let Some((view, colours)) = main.iter().find(|(view, _)| view.main_entity == camera) else { return };
+    let prepass = depth.get(view);
+    for (answer, parts) in &groups.rigs {
+        let ready = whole(parts, |part| {
+            let Some(id) = colours.get(part) else { return false };
+            let Some(instance) = instances.instances.get(part) else { return false };
+            let Some(mat) = materials.get(instance.asset_id) else { return false };
+            pipelines.get_render_pipeline(*id).is_some()
+                && prepass.and_then(|p| p.get(part)).is_none_or(|(_, id, _)| pipelines.get_render_pipeline(*id).is_some())
+                && allocators.get(&instance.asset_id.type_id()).and_then(|a| a.get(mat.binding.group))
+                    .is_some_and(|g| g.bind_group().is_some())
+        });
+        answer.store(ready, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,6 +1184,23 @@ mod tests {
     use nvf_play::space::to_game;
 
     const SCALE: f32 = 70.0;
+
+    #[test]
+    fn a_rig_waits_only_for_its_own_parts_and_never_past_its_deadline() {
+        let mut world = World::new();
+        let a = MainEntity::from(world.spawn_empty().id());
+        let b = MainEntity::from(world.spawn_empty().id());
+        assert!(!whole(&[], |_| true));
+        assert!(!whole(&[a, b], |part| *part == a));
+        assert!(whole(&[a], |part| *part == a));
+        let rig = Arrival::new(10.0);
+        assert!(!rig.release(10.0 + WHOLE - 0.01, false));
+        assert!(rig.release(10.0 + WHOLE, true));
+        rig.ready.store(whole(&[a, b], |_| true), Ordering::Release);
+        assert!(!rig.release(10.1, true));
+        assert!(rig.release(10.1, false));
+        assert!(!Arrival::new(10.1).release(10.2, false));
+    }
 
     fn panel(corners: [[f32; 3]; 3]) -> Mesh {
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())

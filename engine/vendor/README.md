@@ -504,6 +504,11 @@ compiles, so depth alone cannot leave a clear-colour silhouette. Pending
 entities that left the view are discarded before binning. Drop these changes
 when upstream offers preloading and coordinates forward and depth readiness.
 
+[design] The optional `HeldModelParts` set keeps new rig meshes in the pending
+colour, prepass and shadow queues during their first draw. Specialization still
+runs. Each queue discards pending pairs that have left its view. Remove this
+change when the renderer supports deferring a group of draws independently.
+
 Another change (#5340), in `src/material.rs`, marked `NVForever moving transparent sort`:
 `queue_material_meshes` takes the sort centre of every retained transparent and
 transmissive item again each frame from its mesh's current transform

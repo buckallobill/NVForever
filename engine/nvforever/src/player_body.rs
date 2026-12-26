@@ -3002,6 +3002,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(
                 PostUpdate,
                 sync_codemod_body_visibility_mask
+                    .after(crate::surface_draw::FirstDrawSet)
                     .after(sync_dialogue_rig_visibility)
                     .after(sync_hidden_biped_slots)
                     .before(VisibilitySystems::VisibilityPropagate),
@@ -6472,6 +6473,7 @@ fn sync_codemod_body_visibility_mask(
     body: Res<PlayerBody>,
     cam_layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
     control: Option<Res<nvf_play::control::PlayerControl>>,
+    first_draw: Option<Res<crate::surface_draw::FirstDraw>>,
     mut visibility: Query<&mut Visibility>,
     mut backup: Local<CodemodBodyMaskBackup>,
 ) {
@@ -6492,7 +6494,8 @@ fn sync_codemod_body_visibility_mask(
         .and_then(|f| f.shown)
         .map(|s| if s { Visibility::Inherited } else { Visibility::Hidden });
 
-    let hide_third = layer_hides_third(policy, control.and_then(|c| c.ease_body));
+    let hide_third = first_draw.is_some_and(|f| f.player_hidden)
+        || layer_hides_third(policy, control.and_then(|c| c.ease_body));
     let hide_first = matches!(policy, nvf_play::codemod_p2b::BodyVisibility::HideAll);
 
     apply_root_hide_mask(third_target, hide_third, None, &mut backup.third_root, &mut visibility);
@@ -6781,6 +6784,10 @@ fn sync_third_layers(
 /// is drawn again. [design: about a second, longer than a new material takes to be prepared]
 const WARM_TWIN_FRAMES: u32 = 60;
 
+/// A zero-scale stand-in used to prepare the third-person body.
+#[derive(Component)]
+pub(crate) struct BodyWarmTwin;
+
 #[derive(Default)]
 struct WarmTwins {
     /// The third-person rig's shapes that have had a twin.
@@ -6833,7 +6840,8 @@ fn warm_new_body_shapes(
         let Ok((mesh, material, skin)) = shapes.get(shape) else { continue };
         let nothing = Transform::from_scale(Vec3::ZERO);
         let twin = commands
-            .spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing, Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster, crate::fade::drawn(crate::fade::STEPS)))
+            .spawn((BodyWarmTwin, Mesh3d(mesh.0.clone()), MeshMaterial3d(material.0.clone()), nothing,
+                Seen::layer(true), NoFrustumCulling, bevy::light::NotShadowCaster, crate::fade::drawn(crate::fade::STEPS)))
             .id();
         if let Some(skin) = skin {
             // A skinned mesh is drawn where its joints are, whatever its own transform: one

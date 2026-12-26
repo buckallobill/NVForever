@@ -1458,7 +1458,9 @@ pub fn queue_prepass_material_meshes(
     views: Query<(&ExtractedView, &RenderVisibleEntities)>,
     specialized_material_pipeline_cache: Res<SpecializedPrepassMaterialPipelineCache>,
     // NVForever cold skins: compare with the colour pass of this same view.
-    (main_pipelines, hold_depth): (Res<crate::SpecializedMaterialPipelineCache>, Option<Res<HoldColdDepth>>),
+    (main_pipelines, hold_depth, held): (
+        Res<crate::SpecializedMaterialPipelineCache>, Option<Res<HoldColdDepth>>, Option<Res<crate::HeldModelParts>>,
+    ),
     pipelines: Res<PipelineCache>,
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
@@ -1539,6 +1541,10 @@ pub fn queue_prepass_material_meshes(
             &view_pending_prepass_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
+            if held.as_ref().is_some_and(|h| !h.current.is_empty() && h.current.contains(visible_entity)) {
+                view_pending_prepass_mesh_material_queues.current_frame.insert((*render_entity, *visible_entity));
+                continue;
+            }
             let Some(&(_, pipeline_id, draw_function)) =
                 view_specialized_material_pipeline_cache.get(visible_entity)
             else {
