@@ -37,6 +37,11 @@ stream for another three seconds is hidden. The check around the settled host
 continues independently. A quiet area alone gives no evidence of a guest-side
 copy. See [follow_npcs](../../engine/nvforever/src/coop.rs) (#9773).
 
+[design] A guest's stand-in in the host's world still follows the guest's
+own knockdown. The host relays that player's pushes and resting place to
+peers that agreed to them. The NPC throw and lying acts stay separate.
+See [A player's fall](../design/coop-anim-sync.md#a-players-fall).
+
 [documented in `engine/nvforever/src/coop.rs` and `engine/nvforever/src/coop/replication.rs`]
 `NVF_COOP_NPC_TRACE` takes comma-separated hex reference IDs. It also logs the
 host's sent pose and the guest's horizontal drift from its newest host sample,

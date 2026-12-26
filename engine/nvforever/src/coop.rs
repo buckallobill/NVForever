@@ -190,6 +190,8 @@ mod sneak;
 pub(crate) mod leave;
 mod lies;
 mod out_cold;
+mod player_fall;
+pub(crate) use player_fall::OwnFall;
 mod places;
 mod progress;
 mod rejoin;
@@ -919,6 +921,9 @@ impl Plugin for CoopPlugin {
             // shared frame cannot claim an item picked up in single player.
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
+            .add_systems(Update, player_fall::rest_out.after(send).run_if(coop_runs))
+            // The drawn pose has become a ragdoll, before its first physics step.
+            .add_systems(PostUpdate, player_fall::apply.after(crate::ragdoll::start).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
@@ -1255,6 +1260,16 @@ impl Coop {
             fighters.set_puppet(p.reference(id), None);
             p.undraw();
             p.samples.clear();
+            if p.knocked {
+                self.unknock.extend(p.references(id));
+                p.knocked = false;
+            }
+            p.fall = default();
+            p.shared_fall = false;
+            p.rising = None;
+            p.down = false;
+            p.body = None;
+            p.getup_until = 0.0;
             p.played_attack = None;
             p.told = None;
             p.attacked_at = None;
@@ -1593,6 +1608,9 @@ impl Coop {
     fn forget_peers(&mut self) {
         for (id, p) in std::mem::take(&mut self.peers) {
             self.strays.extend(p.references(id));
+            if p.knocked {
+                self.unknock.extend(p.references(id));
+            }
         }
     }
 }
@@ -2163,6 +2181,9 @@ struct Peer {
     down: bool,
     /// Its body is drawn knocked down here (a duel's loser, a push), not dead.
     knocked: bool,
+    fall: player_fall::Fall,
+    /// Keep the alignment through the get-up only for a fall this peer shared.
+    shared_fall: bool,
     /// Until when (seconds of `Time`) a knocked-down body is left to get up (its get-up
     /// clip is not cut short by drawing the player standing).
     getup_until: f32,
@@ -3019,6 +3040,7 @@ fn take_events(
             Event::Lost(id) => {
                 let p = coop.peers.entry(id).or_default();
                 p.lost = true;
+                p.fall = default();
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
                     notes.push(trf("{name} lost connection, waiting for them", &[("name", &p.shown_name(id))]));
@@ -3350,6 +3372,11 @@ fn take_events(
                                 p.limps = Some((on, now));
                             }
                         }
+                        (nvf_coop::acts::Who::Player(id), what @ (nvf_coop::acts::What::PlayerThrow { .. } | nvf_coop::acts::What::PlayerRest { .. })) => {
+                            if let Some(p) = coop.peers.get_mut(&id).filter(|p| !p.lost) {
+                                p.fall.hear(what, now);
+                            }
+                        }
                         // In their place among its poses ([`replication`]).
                         (nvf_coop::acts::Who::Npc(_), _) => npcs_acts.push(*a),
                         (nvf_coop::acts::Who::Player(id), nvf_coop::acts::What::Attack(k)) => {
@@ -3553,7 +3580,7 @@ fn draw(
     mut holds: Query<&mut WeaponHold>,
     dressed: Query<(Option<&PuppetEquipment>, Has<Puppet>)>,
     (mut fighters, mut attacks, main_menu, mut shots, mut fired, combat): (ResMut<Fighters>, MessageWriter<PlayAttack>, Option<Res<nvf_play::main_menu::MainMenu>>, MessageWriter<PuppetShot>, MessageWriter<nvf_play::combat::ShotFired>, Option<Res<nvf_play::combat::Combat>>),
-    (sfx, listener, mut sounds, lying, seats, arm, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<(), Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<SecondListener>>),
+    (sfx, listener, mut sounds, lying, seats, arm, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Query<Option<&crate::knockouts::KnockedOut>, Or<(With<Dying>, With<crate::ragdoll::Corpse>)>>, Query<(Has<crate::furniture::SitOn>, Has<crate::furniture::OnFurniture>, Has<crate::furniture::GetUp>)>, Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<SecondListener>>),
 ) {
     let (Ok(world_root), Some(loc)) = (root.single(), loc) else { return };
     if at_main_menu(main_menu.as_deref()) {
@@ -3629,7 +3656,12 @@ fn draw(
         }
         let reference = p.reference(id);
         let base = PLAYER_BASE;
-        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false, lying: false };
+        // Keep the root of the pose the ragdoll took. As the clip rises, close the
+        // gap from that body's own alignment to the player's moving pose.
+        let ko = p.root.filter(|_| p.shared_fall).and_then(|e| lying.get(e).ok().flatten());
+        let (feet, yaw) = player_fall::rising(feet, yaw, ko.and_then(|k| k.rising(now)));
+        let stays = ko.is_some_and(|k| k.stays_put()) || (p.shared_fall && p.knocked);
+        let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR), jumped: false, at_once: false, lying: stays };
         let sim_world = sim.as_deref().map(|s| &s.world);
         if moving != p.was_moving {
             p.was_moving = moving;
@@ -3644,7 +3676,7 @@ fn draw(
         }
         // Its legs take the speed and way it was seen moving over the last moments
         // ([`Peer::motion`]), not the one frame's drawn step `show_actor` gave them (#5532).
-        if let Some((t, Some(mut lo))) = p.root.filter(|_| visible).and_then(|e| actors.get_mut(e).ok()) {
+        if let Some((t, Some(mut lo))) = p.root.filter(|_| visible && !stays).and_then(|e| actors.get_mut(e).ok()) {
             lo.velocity = motion.map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
         }
         if visible && p.spawned {
@@ -3870,6 +3902,10 @@ fn stand_ins(
                         }
                     }
                     p.undraw();
+                    if p.knocked {
+                        coop.unknock.push(p.reference(id));
+                        p.knocked = false;
+                    }
                     p.actor = Some(r);
                     r
                 }
@@ -5763,6 +5799,13 @@ fn downed(
         }
         return;
     };
+    // A whole lobby can leave at once. Clear its knockouts even after the link closes.
+    for r in coop.unknock.drain(..) {
+        if let Some(e) = rt.game.extra.get_mut(&FormId(r)) {
+            e.unconscious = false;
+            e.knocked_out = None;
+        }
+    }
     if !in_coop || at_main_menu(main_menu.as_deref()) {
         coop.downed_at = None;
         if screen.0.is_some() {
@@ -5830,12 +5873,6 @@ fn downed_body(
     if let Some(n) = coop.reviving.expire(now) {
         say(n);
     }
-    // Players who left while knocked down: the reference is no longer knocked out.
-    for r in std::mem::take(&mut coop.unknock) {
-        let e = g.extra.entry(FormId(r)).or_default();
-        e.unconscious = false;
-        e.knocked_out = None;
-    }
     // The others' puppets: down, they lie down as the dead do; up, they are drawn anew.
     for (&id, p) in coop.peers.iter_mut() {
         let Some(&(_, s)) = p.samples.back() else { continue };
@@ -5850,7 +5887,14 @@ fn downed_body(
         // [observed: buckallobill, in game, FNV 1.4.0.525: the loser's game ragdolled it,
         // the others saw it standing].
         // Not while it is being revived (`revive`): its game keeps saying lying then too.
-        let lying = s.has(flag::LYING) && !down && !p.down && p.rising.is_none();
+        let lying = s.has(flag::LYING) && !down && !p.down && p.rising.is_none() && !s.loading() && s.place == here;
+        let drawn = lying && !p.knocked && p.root.is_some() && p.samples.iter().any(|(_, was)| was.place == here && !was.loading() && !was.has(flag::LYING));
+        p.fall.observe(&s, here, p.lost || p.down || p.rising.is_some(), lying, drawn, now);
+        if lying {
+            p.shared_fall = (p.knocked && p.shared_fall) || p.fall.pending();
+        } else if down || s.loading() || s.place != here || (!p.knocked && now >= p.getup_until) {
+            p.shared_fall = false;
+        }
         if lying != p.knocked {
             p.knocked = lying;
             if !lying {
@@ -5865,7 +5909,9 @@ fn downed_body(
                 info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
             } else {
                 e.unconscious = false;
-                if let Some(k) = e.knocked_out.as_mut().filter(|k| k.lying()) {
+                if down || s.loading() || s.place != here {
+                    e.knocked_out = None;
+                } else if let Some(k) = e.knocked_out.as_mut().filter(|k| k.lying()) {
                     k.rising = Some(at);
                     info!("co-op: {} gets up from being knocked down: its body gets up here too", label(id, &p.name));
                 }
@@ -5987,7 +6033,7 @@ pub(crate) fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
 }
 
 /// Whether `reference` is one of the other players' puppets (never one of the world's).
-fn is_puppet(reference: u32) -> bool {
+pub(crate) fn is_puppet(reference: u32) -> bool {
     reference & 0xFFFF_FF00 == PUPPET_REF
 }
 
@@ -6144,9 +6190,13 @@ mod tests {
         assert_eq!(p.new_actions(5, 4, gun, 1.0), (true, true));
         p.blocked = Some(3);
         p.told = Some((1, Default::default()));
+        p.knocked = true;
+        p.getup_until = 10.0;
 
         coop.restart_peer(1, &mut Fighters::default());
+        assert!(coop.unknock.contains(&(PUPPET_REF + 1)));
         let p = coop.peers.get_mut(&1).unwrap();
+        assert!(!p.knocked && p.getup_until == 0.0);
         assert!(p.purge);
         assert!(p.drawn_at(1.5).is_none());
         assert!(p.attacked_at.is_none() && p.reload_hold.is_none());
@@ -7431,6 +7481,24 @@ mod tests {
         let no_forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
         let data: &'static fnv_game::GameData = Box::leak(Box::new(fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, no_refs)));
         fnv_extender::new_game(data, fnv_sim::World::new(no_forms, no_refs, Default::default()), Default::default())
+    }
+
+    #[test]
+    fn player_shoves_are_taken_once_and_never_as_npc_throws() {
+        let mut g = bare_game();
+        let me = FormId::PLAYER_REF;
+        g.take_throws(true);
+        g.fatigue_changed(me);
+        assert!(!g.knock_out(me, fnv_game::unconscious::Cause::Fatigue, None));
+        assert!(g.knockout(me).is_none() && g.take_shove(me).is_none());
+        let v = [100.0, -200.0, 75.0];
+        assert!(g.knock_down(me, None, v));
+        assert_eq!(g.take_shove(me), Some(v));
+        assert_eq!(g.take_shove(me), None);
+        assert!(g.push_actor_away(None, me, 10.0));
+        assert!(g.take_shove(me).is_some_and(|[x, y, z]| x == 0.0 && y == 0.0 && z > 0.0));
+        assert_eq!(g.take_shove(me), None);
+        assert!(g.take_throws(false).is_empty());
     }
 
     /// The host's ED-E (`NVDLC04EDEREF`, 0x04004D16) as the guest hears it.

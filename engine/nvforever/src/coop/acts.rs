@@ -246,6 +246,7 @@ impl CopyActs {
             What::Moves { .. } | What::Limps { .. } | What::Reacts { .. } | What::Dies { .. } => {}
             What::Thrown { velocity } => self.throw = Some((velocity.map(f32::from), now)),
             What::Lies(lie) => self.lies.told(&lie, a.count, now),
+            What::PlayerThrow { .. } | What::PlayerRest { .. } => {}
         }
     }
 

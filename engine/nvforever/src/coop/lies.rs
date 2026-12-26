@@ -114,7 +114,7 @@ impl Told {
 
 /// How the body of `id` lies here, for the guests. `None` without a ragdoll, or for one that
 /// is no place to tell.
-fn lie_of(phys: &PhysState, id: u32, body: &Corpse, k: &fnv_game::unconscious::KnockOut) -> Option<Lie> {
+pub(super) fn lie_of(phys: &PhysState, id: u32, body: &Corpse, k: &fnv_game::unconscious::KnockOut) -> Option<Lie> {
     let nodes = phys.world.ragdoll_nodes(id)?;
     let lie = Lie {
         pelvis: pose_bone(&bone_of(&nodes, 0)?),
@@ -518,7 +518,7 @@ pub(super) fn lies_in(mut coop: ResMut<Coop>, mut ragdolls: ResMut<Ragdolls>, mu
 
 /// The bodies of a ragdoll moved as one piece so that the first lies at `to`. `None` when one
 /// of them was not built: such a pose is not taken up again.
-fn moved_whole(nodes: &[Option<BodyState>], to: &Iso) -> Option<Vec<Option<Iso>>> {
+pub(super) fn moved_whole(nodes: &[Option<BodyState>], to: &Iso) -> Option<Vec<Option<Iso>>> {
     let by = to.compose(&bone_of(nodes, 0)?.inverse());
     nodes.iter().map(|b| b.as_ref().map(|b| Some(by.compose(&iso_of(b))))).collect()
 }

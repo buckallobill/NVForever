@@ -186,6 +186,35 @@ these go in one.
 - **A peer without the tag** skips it. One without the lane is sent no acts. The falling copy
   gets no steering from this tag. Whole resting poses still travel on the reliable stream.
 
+## A player's fall
+
+[design] Feature 5983 revision 1 is optional on each link. Its kind-32 body holds
+one player act. Tags 7 and 8 on 6398 remain the host's NPCs'. The host checks
+the sender, drops copies and relays to the other subscribers, even when it
+cannot see the player. The usual act rate and packet limits apply.
+The host counts accepted acts per slot and tag on relay, so other guests
+can follow a player whose own game started counting from zero again.
+
+| Tag | After the player and wrapping count |
+|---|---|
+| 9 | Place as in player state, then 0 for a launch or 1 for another push, then three signed 16-bit velocities in whole game units per second |
+| 10 | Place, then the tag 8 body at rest |
+
+[design] The player's game tells each shove it takes once, whatever caused it.
+Skip a zero or non-finite shove. Limit each axis to 4096 units/s and reject
+larger values on receipt. A shove can precede the lying state or the local
+body by up to one second. Launch the whole body from the pose on this screen,
+even if it has just started falling. Push an already fallen body at its pelvis.
+Only the ordinary lying flag starts and ends the fall. Death wins over it.
+With a lost packet or no agreement, the ordinary fall still works.
+
+[design] While lying still, tell the resting pose again for late arrivals.
+Move a copy as one piece only if it lay before it was drawn here or out of
+sight, within 4096 units of its player's feet. A resting pose never launches
+a body. Discard pending work on departure, loading, loss or a change of place.
+Start the get-up over the local body and close the gap to the player's feet
+and heading during the rising part of the clip.
+
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on

@@ -34,6 +34,7 @@ pub(super) const LOCKOUT: u32 = 9277;
 /// The host's out-cold and compass-hidden actors (#9276, [`crate::out_cold`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const OUT_COLD: u32 = 9276;
+pub(super) const PLAYER_THROW: u32 = 5983;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -48,6 +49,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         6009 => Some("Shared Scene Skip"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
+        PLAYER_THROW => Some("Player Knockdowns"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
         7518 => Some("Party Force Greet"),
@@ -223,6 +225,17 @@ mod tests {
     fn every_local_feature_has_a_name() {
         for feature in LOCAL {
             assert!(feature_name(feature.id).is_some_and(|name| !name.trim().is_empty()), "unnamed feature {}", feature.id);
+        }
+    }
+
+    #[test]
+    fn a_different_player_throw_revision_leaves_ordinary_acts_intact() {
+        let current = Offer::default();
+        let mut other = current.clone();
+        other.features.iter_mut().find(|f| f.id == PLAYER_THROW).unwrap().revision += 1;
+        for agreed in [current.select(&other), other.select(&current)] {
+            let agreed = agreed.unwrap();
+            assert!(agreed.has(ACTS) && !agreed.has(PLAYER_THROW));
         }
     }
 
