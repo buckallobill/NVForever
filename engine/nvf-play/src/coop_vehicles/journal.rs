@@ -621,6 +621,11 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
     let mut j = Journal::default();
     let Some(rows) = value.as_array().filter(|rows| rows.len() <= CAP) else { return j };
     for value in rows {
+        // v1 writes an explicit null for a take. Serde also accepts a missing
+        // Option, which would turn a damaged store into a take.
+        if value.pointer("/ask/store").is_none() {
+            continue;
+        }
         let Ok(mut r) = serde_json::from_value::<Row>(value.clone()) else { continue };
         let raw = r.clone();
         r.projected = false;
@@ -655,6 +660,9 @@ fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups
         r.born = r.born.min(now());
         // Counted only now that its numbers are known to be sound.
         let projected = if raw.projected { raw.owed() } else { Vec::new() };
+        if raw.projected && projected.is_empty() {
+            continue;
+        }
         if keep(&mut r, projected) {
             j.rows.insert(r.id, r);
         }
@@ -1387,6 +1395,29 @@ mod tests {
             assert_eq!(inv.take_group(ITEM, worn()), 3);
             assert!(g.rows.is_empty());
         }
+    }
+
+    #[test]
+    fn a_missing_or_null_projected_store_cannot_replay_as_a_take() {
+        let (_, mut g, ready) = offered(true);
+        g.guest(ready, &mut Inventory::new()).unwrap();
+        let share = CoopVehicles { journal: g, ..default() };
+        for missing in [true, false] {
+            let mut body = review_body(Inventory::new());
+            share.save_trunks(&mut body, &BTreeMap::new());
+            let ask = &mut body.shared_trunks_v1.as_mut().unwrap()[0]["ask"];
+            if missing {
+                ask.as_object_mut().unwrap().remove("store");
+            } else {
+                ask["store"] = serde_json::Value::Null;
+            }
+            CoopVehicles::unproject(&mut body, |_| true);
+            assert_eq!(review_pack(&body).count(ITEM), 5);
+            assert!(!body.engine.extra.contains_key(KEY));
+        }
+        let (_, mut take, ready) = offered(false);
+        take.guest(ready, &mut Inventory::new()).unwrap();
+        assert_eq!(reload(&take).rows[&ID].step, Step::Accepted);
     }
 
     #[test]
