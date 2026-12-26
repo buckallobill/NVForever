@@ -2778,8 +2778,13 @@ pub enum RagdollError {
     CannotKnockDown,
 }
 
-/// Safely toggle live actor ragdoll state via `fnv_game::unconscious` with strict guardrails
-/// requiring a loaded player or NPC controller and a living actor.
+// The walking controller is removed while an NPC lies down. Its live ragdoll
+// can establish presence for release, never for a fresh knockdown.
+fn npc_motion_loaded(enabled: bool, walking: bool, falling: bool) -> bool {
+    walking || (!enabled && falling)
+}
+
+/// Toggle a living actor with a loaded controller or release its live fall.
 pub fn set_ragdoll(
     sim: &SimState,
     phys: &PhysState,
@@ -2791,7 +2796,8 @@ pub fn set_ragdoll(
     let loaded = if player {
         phys.player.is_some()
     } else {
-        target_ref.0 != 0 && sim.present(target_ref.0) && phys.npcs.contains_key(&target_ref.0)
+        target_ref.0 != 0 && sim.present(target_ref.0)
+            && npc_motion_loaded(enabled, phys.npcs.contains_key(&target_ref.0), phys.world.has_ragdoll(target_ref.0))
     };
     if !loaded {
         return Err(RagdollError::InvalidOrUnloaded);
@@ -5869,6 +5875,14 @@ mod tests {
         assert!(game.knockout(actor).is_some_and(|k| !k.lying()));
         game.finish_getting_up(actor);
         assert!(game.knockout(actor).is_none());
+    }
+
+    #[test]
+    fn a_live_body_replaces_the_walker_for_release_only() {
+        assert!(npc_motion_loaded(false, false, true));
+        assert!(!npc_motion_loaded(true, false, true));
+        assert!(!npc_motion_loaded(false, false, false));
+        assert!(npc_motion_loaded(true, true, false));
     }
 
     #[test]
