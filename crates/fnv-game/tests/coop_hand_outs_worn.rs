@@ -320,18 +320,25 @@ fn gear_counts(g: &mut Game) -> (i32, i32, i32) {
 #[test]
 fn a_loan_does_not_cancel_an_equal_unclaimed_hand_out() {
     let f = add_on();
-    for load in [false, true] {
+    for (load, spend, own) in [(false, 0, 0), (true, 0, 0), (false, 30, 10), (true, 30, 10), (false, 50, 10), (true, 50, 10)] {
         let mut g = stripped_unsynced(&f);
+        if own > 0 {
+            g.world.add_item(ME, LENT_CELLS, own).unwrap();
+            assert_eq!(g.coop_check_in(STRIP, -1, None), own);
+        }
         lend(&mut g, &f);
         g.player.quest_sync.on = Some(true);
         // This quest's unique items are allowed, but this stage was missed.
         g.player.claims.stages.entry(ADD_ON_QUEST).or_default().push(ClaimedStage { stage: STAGE + 2, line: None });
         let gift = Gift { batch: 2, item: LENT_CELLS, count: 25, quest: Some(ADD_ON_QUEST), stage: Some(STAGE + 1) };
         assert_eq!(take(&mut g, &[gift]), [25]);
+        if spend > 0 {
+            g.world.remove_item(ME, LENT_CELLS, spend).unwrap();
+        }
         let mut g = if load { reloaded(&f, &g) } else { g };
-        assert_eq!(count(&mut g, LENT_CELLS), 50);
-        assert_eq!(g.coop_check_out(STRIP), 1);
-        assert_eq!(saved(&g).sim.refs[&ME].inventory.as_ref().unwrap().count(LENT_CELLS), 0);
+        assert_eq!(count(&mut g, LENT_CELLS), 50 - spend);
+        assert_eq!(g.coop_check_out(STRIP), 1 + own);
+        assert_eq!(saved(&g).sim.refs[&ME].inventory.as_ref().unwrap().count(LENT_CELLS), own);
     }
 }
 
