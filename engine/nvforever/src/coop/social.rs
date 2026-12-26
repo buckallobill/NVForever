@@ -629,6 +629,16 @@ fn takes_action(enabled: bool, game_id: u8) -> bool {
     enabled || !matches!(game_id, game::VEHICLE_SEATS | game::VEHICLES | game::SURFACES)
 }
 
+/// Nothing here throws bodies any more: what waited is dropped. A guest's way out of its seat stays.
+fn discard_disabled_throws(tables: &mut Tables) {
+    tables.replica_shoves.clear();
+    tables.own_throw_told = false;
+    tables.actions_out.retain(|(_, g, blob)| {
+        *g != game::VEHICLE_SEATS || !matches!(nvf_play::coop_vehicle_seats::Msg::decode(blob),
+            Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }))
+    });
+}
+
 /// The actions out and in (module notes), and the session [`Tables`] shows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pump(
@@ -680,19 +690,26 @@ pub(super) fn pump(
         tables.actions_out.clear();
         return;
     }
-    let enabled = bridge.is_some() && nvf_play::codemods::Launch::mods_on(launch.as_deref(), true);
+    let enabled = bridge.is_some() && nvf_play::codemods::Launch::vehicle_mods_on(launch.as_deref(), script.as_deref(), true);
     let takes = |g: u8| takes_action(enabled, g);
     if bridge.is_some() && !enabled {
         // What came or waited while the last mod was still on.
         tables.actions_in.retain(|a| takes(a.2));
         tables.crossings = default();
     }
+    if !enabled && !phys.as_deref().is_some_and(|p| p.world.limp_feel_of_all().is_some()) {
+        discard_disabled_throws(&mut tables);
+    }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
-        // How a body is thrown goes out without mods too ([`on_foot`]).
-        if !takes(g) && !(g == game::VEHICLE_SEATS && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&blob),
-            Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }))) {
+        // How a body is thrown goes out without mods too ([`on_foot`]), and a guest's way out of
+        // its seat after the last one went off.
+        if !takes(g) && !(g == game::VEHICLE_SEATS && match nvf_play::coop_vehicle_seats::Msg::decode(&blob) {
+            Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. }) => true,
+            Some(nvf_play::coop_vehicle_seats::Msg::Leave { .. }) => !host && table == 0,
+            _ => false,
+        }) {
             continue;
         }
         // A guest's sender byte is never read: the host stamps it.
@@ -844,6 +861,13 @@ mod tests {
         assert_eq!(t.replica_shoves[&42], (v, 2.0));
         t.host = true;
         t.actors.insert(2, 70);
+        t.send(0, game::VEHICLE_SEATS, own.clone());
+        t.send(0, game::VEHICLE_SEATS, Seat::Leave { vehicle_id: 7 }.encode());
+        t.own_throw_told = true;
+        discard_disabled_throws(&mut t);
+        assert!(t.replica_shoves.is_empty() && !t.own_throw_told);
+        assert_eq!(t.actions_out, vec![(0, game::VEHICLE_SEATS, Seat::Leave { vehicle_id: 7 }.encode())]);
+        t.actions_out.clear();
         on_foot(&mut t, 2, &own);
         assert_eq!(t.replica_shoves[&70].0, v);
         assert_eq!(t.actions_out.len(), 1);

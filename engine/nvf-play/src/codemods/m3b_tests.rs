@@ -276,6 +276,7 @@ fn a_failed_live_load_is_absent_from_the_mod_list() {
     assert!(world.resource::<Launch>().any_enabled());
     assert!(sync_live_session(world));
     assert!(bridge.local_manifests().is_empty());
+    assert!(!Launch::vehicle_mods_on(world.get_resource::<Launch>(), world.get_resource::<ScriptState>(), true));
 }
 
 #[test]

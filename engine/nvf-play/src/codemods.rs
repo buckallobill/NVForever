@@ -685,6 +685,22 @@ impl Launch {
         launch.map_or(bridges, Self::any_enabled)
     }
 
+    /// [`Self::mods_on`], and in a running game one of them really started: what the host says of
+    /// its vehicles moves this player. Before the game runs the plan counts, as what the host
+    /// says meanwhile is kept for it.
+    pub fn vehicle_mods_on(launch: Option<&Self>, script: Option<&crate::script::ScriptState>, fallback: bool) -> bool {
+        let Some(launch) = launch else { return fallback };
+        if !launch.any_enabled() {
+            return false;
+        }
+        let Some(session) = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.codemods.as_ref()) else {
+            return true;
+        };
+        let Some(host) = &session.host else { return false };
+        let host = host.lock().unwrap_or_else(|e| e.into_inner());
+        launch.plan.order.iter().any(|id| host.gameplay_active(id))
+    }
+
     /// Whether a package that is installed, on or off, could hold a player's pose.
     pub fn may_pose(&self) -> bool {
         self.discovery.packages.values().any(|p| p.manifest.permissions.contains("anim.pose"))

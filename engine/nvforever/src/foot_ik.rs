@@ -374,7 +374,7 @@ pub(crate) fn place(
     // the legs, as an NPC's `Corpse`: feet raised off the ground they lay on stuck up in the air.
     // Without code mods this goes with Experimental ragdolls.
     let falling = knock.as_deref().is_some_and(|k| k.ragdolled())
-        && (bridge.is_some() || phys.as_deref().is_none_or(|p| p.world.careful_falls()));
+        && phys.as_deref().is_none_or(|p| p.world.careful_falls());
     if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || falling {
         if let Some(root) = body.as_deref().and_then(PlayerBody::third_person_root) {
             if let Ok(mut st) = states.get_mut(root) {
@@ -661,8 +661,12 @@ mod tests {
         use nvf_play::codemod_ride::{bike_frame_from_rotation, RidePose};
         let pose = RidePose { rider: [0.0, 0.0, 70.0].into(), bike_frame: bike_frame_from_rotation(Quat::IDENTITY), ..default() };
         let (a, root) = crate::player_body::ride::posed_test_rider(pose);
-        let run = |lying: bool, experimental: bool| {
+        let run = |lying: bool, experimental: bool, bridge: Option<bool>| {
             let mut app = App::new();
+            if let Some(installed) = bridge {
+                app.init_resource::<PhysState>();
+                if installed { app.init_resource::<nvf_play::codemod_p4a::Phase4aBridge>(); }
+            }
             let nodes: Vec<_> = a.locals.iter().map(|&t| app.world_mut().spawn(t).id()).collect();
             let actor = ActorRig {
                 reference: FormId::PLAYER_REF.0,
@@ -694,9 +698,10 @@ mod tests {
             let moved = legs.legs.iter().flatten().chain([&legs.body]).any(|&i| *world.get::<Transform>(nodes[i]).unwrap() != a.locals[i]);
             (moved, world.get::<FootIk>(nodes[0]).unwrap().at_rest())
         };
-        assert_eq!(run(true, false), (false, true));
-        assert_eq!(run(true, true), (false, true));
-        assert!(run(false, false).0, "a standing player's feet are placed");
+        assert_eq!(run(true, false, None), (false, true));
+        assert_eq!(run(true, true, None), (false, true));
+        assert!(run(false, false, None).0, "a standing player's feet are placed");
+        assert_eq!(run(true, false, Some(true)), run(true, false, Some(false)));
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {

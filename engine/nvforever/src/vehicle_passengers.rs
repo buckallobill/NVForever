@@ -910,6 +910,17 @@ impl VehiclePassengersState {
         Some(left.seat.0)
     }
 
+    /// Out of the seat the host gave this guest, and whether there was one. In a session that goes
+    /// on (the last mod went off) the host is told, and an older word of the seat is not taken.
+    fn release_guest_seat(&mut self, tables: Option<&mut Tables>) -> bool {
+        let Some(seat) = self.guest_local_seat.take() else { return false };
+        if let Some(t) = tables.filter(|t| t.on && !t.host && t.me == Some(self.local_peer_id)) {
+            t.send(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id: seat.0 }.encode());
+            self.travelled_out = Some(TravelLeave { seat, retry_in: LEAVE_RETRY });
+        }
+        true
+    }
+
     /// Use one ordinary input slot for a change or a periodic refresh.
     fn weight_message(&mut self, vehicle_id: u32, shift: i8) -> Option<SeatWireMsg> {
         let (last, age) = self.sent_weight;
@@ -1549,7 +1560,7 @@ pub fn drive_passengers(
             }
         }
         bridge.set_coop_guest_mode(is_guest);
-        if !is_guest && state.guest_local_seat.take().is_some() {
+        if !is_guest && state.release_guest_seat(world_p.tables.as_deref_mut()) {
             if let Some(ride) = world_p.ride.as_deref_mut() {
                 ride.set_local_pillion(None, None);
             }
@@ -1712,7 +1723,7 @@ pub(crate) fn deliver_throws(
 fn give_told_throws(told: &mut HashMap<u32, ([f32; 3], f32)>, dt: f32, connected: bool, mut give: impl FnMut(u32, [f32; 3]) -> bool) {
     told.retain(|&actor, (velocity, ttl)| {
         *ttl -= dt;
-        !give(actor, *velocity) && connected && *ttl > 0.0
+        connected && *ttl > 0.0 && !give(actor, *velocity)
     });
 }
 
@@ -3662,6 +3673,11 @@ mod tests {
         told.insert(7, (v, 2.0));
         super::give_told_throws(&mut told, 0.1, false, |_, _| false);
         assert!(told.is_empty());
+        for (connected, ttl) in [(false, 2.0), (true, 0.05)] {
+            told.insert(7, (v, ttl));
+            super::give_told_throws(&mut told, 0.1, connected, |_, _| panic!("stale throw reached a body"));
+            assert!(told.is_empty());
+        }
     }
 
     #[test]
@@ -4237,6 +4253,24 @@ mod tests {
             guest.sent_weight.1 += WEIGHT_REFRESH - WEIGHT_INTERVAL;
             assert_eq!(guest.weight_message(7, shift), Some(expected));
         }
+    }
+
+    #[test]
+    fn turning_off_the_last_mod_leaves_the_hosts_seat() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.guest_local_seat = Some((7, 1));
+        let mut t = Tables::default();
+        (t.on, t.me) = (true, Some(3));
+        guest.set_coop_role::<true>(false, false, 3);
+        assert!(guest.release_guest_seat(Some(&mut t)));
+        assert!(!guest.release_guest_seat(Some(&mut t)));
+        assert_eq!(t.actions_out, vec![(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id: 7 }.encode())]);
+        let mut host = VehiclePassengersState::default();
+        host.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.guest_apply_host_seats(&host.wire_seat_entries());
+        assert!(!guest.has_a_seat(3));
     }
 
     #[test]

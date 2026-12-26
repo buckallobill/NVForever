@@ -2644,7 +2644,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         flags |= flag::LIGHT;
         s.light = doing.flashlight_look.as_deref().copied().unwrap_or_default().wire(nvf_play::interface::pipboy_rgb());
     }
-    let mods_on = nvf_play::codemods::Launch::mods_on(launch.as_deref(), coop.share_poses.is_some());
+    let mods_on = nvf_play::codemods::Launch::vehicle_mods_on(launch.as_deref(), doing.script.as_deref(), coop.share_poses.is_some());
     if mods_on {
         if let Some(vl) = vehicle_lights.as_deref() {
             let entries = vl.wire_entries(coop.is_host());
@@ -5792,11 +5792,11 @@ fn peer_lights<const MODDED: bool>(
     loc: Option<Res<Location>>,
     scene: PeerLightScene,
     vehicles: PeerVehicleSync,
-    launch: Option<Res<nvf_play::codemods::Launch>>,
+    (launch, script): (Option<Res<nvf_play::codemods::Launch>>, Option<Res<nvf_play::script::ScriptState>>),
 ) {
-    // With every mod off the host's seats, lights and paint are nothing to this game, as
-    // after the session: whoever sat in one is let go.
-    let linked = coop.link.is_some() && nvf_play::codemods::Launch::mods_on(launch.as_deref(), true);
+    // A guest without a running mod lets go of any host seat.
+    let linked = MODDED && coop.link.is_some()
+        && nvf_play::codemods::Launch::vehicle_mods_on(launch.as_deref(), script.as_deref(), true);
     let PeerLightScene { mut lights, mut lit, mut puppets } = scene;
     let PeerVehicleSync { lights: mut vehicle_lights, passengers: mut vehicle_passengers, paint: mut vehicle_paint } =
         vehicles;
