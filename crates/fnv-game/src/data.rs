@@ -201,6 +201,40 @@ impl Compiled {
         self.program.blocks.iter().filter(|b| b.event == crate::game::event::GAME_MODE).any(|b| rec(&b.body, &hit))
     }
 
+    /// Whether a GameMode block of the script finishes the reference's use by activating the
+    /// reference itself for the player: a call of `Activate` on no named reference, with
+    /// the player as the activator or none (the reference's own action reference
+    /// [documented: GECK wiki Activate], which outside OnActivate is whoever activated it last
+    /// [hypothesis: `crate::functions::refs::activate`]), and an omitted or literal zero flag
+    /// [documented: GECK wiki Activate]. A talking activator whose OnActivate shows a message
+    /// talks this way once the message is closed [observed: `fnvtool script decompile`,
+    /// OldWorldBlues.esm SCPT 0x0100F075]. No for a script that reads a box's button
+    /// (GetButtonPressed), whose blocks do more than open the talk. Read from the program,
+    /// never from a name (`crate::coop_services`).
+    pub fn game_mode_activates_itself(&self) -> bool {
+        use fnv_script::ir::{Arg, Stmt};
+        use fnv_script::unit::RefSlot;
+        use crate::coop_services::ACTIVATE;
+        let mut calls = std::collections::BTreeMap::new();
+        crate::intro::calls(&self.program, &mut calls);
+        if calls.contains_key(&crate::coop_party_menu::GET_BUTTON_PRESSED) {
+            return false;
+        }
+        let player = fnv_sim::FormId::PLAYER_REF.0;
+        let mut found = false;
+        self.program.walk_event(crate::game::event::GAME_MODE, &mut |st| {
+            if let Stmt::Call { call } = st {
+                let by_player = match call.args.as_slice() {
+                    [] => true,
+                    [Arg::Ref(r)] | [Arg::Ref(r), Arg::Int(0) | Arg::Float(0.0)] => self.unit.slot(*r) == Some(RefSlot::Form(player)),
+                    _ => false,
+                };
+                found |= call.opcode == ACTIVATE && call.on.is_none() && by_player;
+            }
+        });
+        found
+    }
+
     /// Declared type of a local variable.
     pub fn var_type(&self, index: u16) -> Option<&VarType> {
         self.unit.var(index as u32).map(|v| &v.ty)

@@ -1846,15 +1846,7 @@ impl Runtime {
                 done = Some(ByHand::Woken(request));
                 continue;
             }
-            // A script's `Activate Player` on it: the script's scene, not held by the
-            // co-op story gate (`Game::script_talks`).
-            let scripted = g.script_talks.iter().position(|t| *t == actor).map(|k| g.script_talks.remove(k)).is_some();
-            let started = if scripted {
-                g.start_script_dialogue(actor, None).map(|info| (info, None))
-            } else {
-                g.start_dialogue_with_serial(actor, None)
-            };
-            match started {
+            match g.start_activated_dialogue(actor) {
                 Ok((info, serial)) => {
                     // The activation's own effect (the "nothing to say" line) is void.
                     self.skip.insert(i);

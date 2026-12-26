@@ -3069,6 +3069,14 @@ pub struct Game<'a> {
     /// ([`crate::coop::StoryReads`]), so a counter it keeps on another reference advances.
     /// Another script's write leaves the host's value in place. Not saved.
     pub(crate) guest_wrote: BTreeSet<(FormId, FormId, u16)>,
+    /// A co-op guest's: the reference whose OnActivate this game's own player is running by
+    /// hand now, whose script reads the host's value of its own variables
+    /// ([`Game::guest_hand_value`]). Not saved.
+    pub(crate) guest_hand_run: Option<FormId>,
+    /// A co-op guest's: the (reference, variable) pairs a placed reference's script wrote on
+    /// itself here, with what the host's value was then: the guest's own value is read
+    /// while the host's is still that ([`Game::guest_hand_value`]). Not saved.
+    pub(crate) guest_wrote_own: BTreeMap<(FormId, u16), Value>,
     /// On a guest: the host's character name, for "Wait for <host>".
     pub coop_host_name: Option<String>,
     /// On a co-op host: what its scripts gave the player around each completed quest, for
@@ -4863,6 +4871,8 @@ impl<'a> Game<'a> {
             coop_host_objectives: BTreeMap::new(),
             coop_host_story: crate::coop::HostStory::default(),
             guest_wrote: BTreeSet::new(),
+            guest_hand_run: None,
+            guest_wrote_own: BTreeMap::new(),
             coop_host_name: None,
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
             coop_rewards_taken: crate::coop_rewards::TakenRewards::default(),
@@ -9490,7 +9500,7 @@ impl<'a> Game<'a> {
     /// A line `speaker` says to `target` that is only heard and read: its result scripts
     /// have run already (`Game::run_info`), so none runs again. The co-op host says a
     /// guest's companion line this way for the guest to hear (`crate::coop_companions`).
-    pub(crate) fn say_line_heard(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId) {
+    pub(crate) fn say_line_heard(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, through: Option<FormId>) {
         if self.dialogue_view().info(&info).is_none() {
             return;
         }
@@ -9498,7 +9508,7 @@ impl<'a> Game<'a> {
         self.mark_said(speaker, info, false);
         let seconds = self.line_seconds(speaker, info);
         self.emit(EventKind::LineStarted { speaker, target, topic, info, seconds });
-        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to: true, greeting: false, farewell: false, conversation: None, earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: true, remote: false, leads_on: false, through: None });
+        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to: true, greeting: false, farewell: false, conversation: None, earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: true, remote: false, leads_on: false, through });
     }
 
     fn run_speech_result(&mut self, unit: UnitId, speaker: FormId, quest: Option<FormId>, conversation_line: Option<[FormId; 3]>) {
@@ -10470,7 +10480,12 @@ impl<'a> Game<'a> {
                 // The block runs inside the activation [observed: a variable the door's
                 // OnActivate set was read on the next line of the script that called
                 // `Activate player 1`, `L5.quest.ref_activation`].
+                // A co-op guest's own use of it: the script finds its reference as the
+                // host's world has it ([`Game::guest_hand_value`]).
+                let by_guest = self.coop_guest && mode == ActMode::Hand && actor == FormId::PLAYER_REF;
+                let outer = std::mem::replace(&mut self.guest_hand_run, by_guest.then_some(target));
                 let ran = self.ref_event(target, event::ON_ACTIVATE, Some(Value::Ref(actor.0)), Some(actor));
+                self.guest_hand_run = outer;
                 // A control panel's door opens from its GameMode block, which a guest's game
                 // does not run for a world reference (`crate::coop_services`).
                 if mode == ActMode::Hand && actor == FormId::PLAYER_REF {
@@ -13048,7 +13063,10 @@ impl Host for Exec<'_, '_> {
                 Locals::Temp(m) => m.get(&index).copied().unwrap_or_default(),
                 Locals::Shared(slot) => self.game.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(&index)).copied().unwrap_or_default(),
                 Locals::Console => self.game.console_locals.values.get(&index).copied().unwrap_or_default(),
-                Locals::Instance(k) => self.game.var(*k, index),
+                Locals::Instance(k) => match self.game.guest_hand_value(k, index) {
+                    Some(v) => v,
+                    None => self.game.var(*k, index),
+                },
             }),
             (Some(r), VarSlot::Local { index, .. }) => {
                 let (key, script) = self.remote(r)?;
@@ -13067,6 +13085,12 @@ impl Host for Exec<'_, '_> {
                     };
                     if let Some(v) = on.and_then(|on| self.game.host_story(Some(*own))?.vars.get(&(on, index))) {
                         return Ok(*v);
+                    }
+                    // Its own variable, named through its own reference.
+                    if key == *own {
+                        if let Some(v) = self.game.guest_hand_value(own, index) {
+                            return Ok(v);
+                        }
                     }
                 }
                 Ok(self.game.var(key, index))
@@ -13112,6 +13136,7 @@ impl Host for Exec<'_, '_> {
                     let k = *k;
                     let script = self.game.instances.get(&k).and_then(|i| i.script);
                     let compiled = self.unit;
+                    self.game.guest_writes_own(&k, index);
                     self.game.store(k, script, index, value, compiled.shared_key(), short(letter));
                     if self.game.cfg.trace_locals {
                         let value = self.game.var(k, index);
@@ -13123,6 +13148,9 @@ impl Host for Exec<'_, '_> {
             (Some(r), VarSlot::Local { index, letter }) => {
                 let (key, script) = self.remote(r)?;
                 let compiled = self.unit;
+                if matches!(&self.locals, Locals::Instance(own) if *own == key) {
+                    self.game.guest_writes_own(&key, index);
+                }
                 self.game.store(key, Some(script), index, value, compiled.shared_key(), short(letter));
                 // A guest's script's own write to a reference's variable is read back by
                 // that script, not the host's.

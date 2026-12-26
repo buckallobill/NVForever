@@ -222,6 +222,12 @@ class Repository(unittest.TestCase):
     def test_names_and_areas_exist(self):
         self.assertEqual(fallback.problems(self.fb, self.scen), [])
 
+    def test_sink_guest_tests_select_the_sink_walkthrough(self):
+        sink = next(s for s in self.scen if s.name == "mq-old-world-blues-sink")
+        for module in ("coop_guest_host_unlocks", "coop_sink_data"):
+            path = f"crates/fnv-game/tests/{module}.rs"
+            self.assertTrue(fallback.matches(path, sink.paths), path)
+
     def test_every_crate_listed(self):
         crates = {"/".join(f.split("/")[:2]) for f in self.files
                   if f.count("/") == 2 and f.endswith("/Cargo.toml") and not f.startswith(fallback.NOT_SOURCE)}
