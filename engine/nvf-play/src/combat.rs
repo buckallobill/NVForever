@@ -1760,6 +1760,8 @@ fn instant(p: &Projectile) -> bool {
 /// The reach of the view ray that finds the aim point when the projectile has no range
 /// of its own, units [design].
 const AIM_REACH: f32 = 100_000.0;
+/// How far behind the side of a vehicle's shot box somebody may sit in it, game units.
+const CABIN_DEPTH: f32 = 400.0;
 
 /// The player's combat state.
 #[derive(Resource)]
@@ -4376,6 +4378,11 @@ impl PhysView<'_> {
         }));
     }
 
+    /// The same view for the line that finds the body part a blow or a blast lands on.
+    fn for_body_parts(self) -> Self {
+        PhysView { shot_boxes: false, ..self }
+    }
+
     /// The same view for a melee swing's rays: they stop on the transparent layers, which
     /// only projectiles pass (`layers::melee_ignores`; #2340).
     fn for_melee(self) -> Self {
@@ -4392,6 +4399,10 @@ fn excludes_player(ignore: &[ActorId]) -> bool {
 
 impl CombatWorld for PhysView<'_> {
     fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit> {
+        self.projectile_ray(from, to, ignore, ignore.first().copied(), 0.0)
+    }
+
+    fn projectile_ray(&self, from: V3, to: V3, ignore: &[ActorId], shooter: Option<ActorId>, remaining: f32) -> Option<WorldHit> {
         let d = vec::sub(to, from);
         let len = vec::len(d);
         if len < 1e-4 {
@@ -4449,9 +4460,17 @@ impl CombatWorld for PhysView<'_> {
         // Weapon fire is what a mod rig's box is there for.
         let mut queries = physics.queries_for_ray(from, d, len, &f).meeting_rig_boxes();
         if self.shot_boxes {
-            queries = queries.meeting_shot_boxes(ignore.iter().map(|&a| if a == PLAYER { FormId::PLAYER_REF.0 } else { a as u32 }));
+            queries = queries.meeting_shot_boxes(shooter.map(actor_ref));
         }
-        let h = queries.ray(from, d, len, &f)?;
+        let mut h = queries.ray(from, d, len, &f)?;
+        // A step may reach the cabin and end short of who sits there: look on along the way
+        // it flies to tell whether it would strike them. A later hit is left to its own step.
+        let reach = remaining.min(len + CABIN_DEPTH);
+        if self.shot_boxes && reach > len && matches!(h.owner, Owner::Ref { form_id, .. } if physics.occupied_shot_boxes(form_id)) {
+            h = physics.queries_for_ray(from, d, reach, &f).meeting_rig_boxes()
+                .meeting_shot_boxes(shooter.map(actor_ref)).ray(from, d, reach, &f)
+                .filter(|hit| hit.distance <= len)?;
+        }
         let player_hit = can_hit_player && self.player == Some(h.owner.key());
         Some(WorldHit {
             point: h.point,
@@ -8214,7 +8233,7 @@ fn actor_attacks(
         if r.as_ref().is_some_and(|r| r.died || r.corpse) && b.target != FormId::PLAYER_REF {
             let from = vec::sub(b.point, vec::scale(b.dir, BLOW_PROBE));
             let to = vec::add(b.point, vec::scale(b.dir, BLOW_PROBE));
-            let facing = facing_part(&view(&mut phys, script.as_deref(), Some(&sim)), b.target.0 as ActorId, from, to);
+            let facing = facing_part(&view(&mut phys, script.as_deref(), Some(&sim)).for_body_parts(), b.target.0 as ActorId, from, to);
             if let Some(check) = r.as_ref().zip(facing).and_then(|(rr, (part, point))| dismember_check(b.target, Some(part), &w, rr, Some(b.attacker), point, b.dir)) {
                 dm.checks.push(check);
             }
@@ -9212,7 +9231,7 @@ fn fly(
                     Some(w)
                 });
                 let (facing, check) = match w.as_ref() {
-                    Some(_) => blast_gore(&view(&mut phys, script.as_deref(), Some(&sim)), target, b.actor, at, x.radius, w.as_ref(), rr, info.attacker, b.push),
+                    Some(_) => blast_gore(&view(&mut phys, script.as_deref(), Some(&sim)).for_body_parts(), target, b.actor, at, x.radius, w.as_ref(), rr, info.attacker, b.push),
                     None => (None, None),
                 };
                 // A corpse caught by a blast says whether it reached the roll (#2346).
@@ -10795,9 +10814,19 @@ mod tests {
             assert!(view(&mut phys, None, None).for_melee().ray(from, to, &[by]).is_none());
         }
         assert!(view(&mut phys, None, None).cover_ray(from, to).is_none(), "a blast goes by the chassis");
+        assert!(view(&mut phys, None, None).for_body_parts().ray(from, to, &[]).is_none());
         assert!(phys.world.set_vehicle_occupants(car, [FormId::PLAYER_REF.0]));
         assert!(view(&mut phys, None, None).ray(from, to, &[PLAYER]).is_none());
         assert!(view(&mut phys, None, None).ray(from, to, &[0x99]).is_some());
+        let driver = 0x1234;
+        phys.world.set_vehicle_occupants(car, [driver]);
+        phys.world.set_actor_volume(driver, fnv_phys::HitVolume { feet: [0.0; 3], radius: 10.0, height: 120.0, dead: false });
+        let world = view(&mut phys, None, None);
+        let short = [40.0, 0.0, 60.0];
+        assert!(world.projectile_ray(from, short, &[0x99], Some(0x99), 800.0).is_none());
+        assert_eq!(world.projectile_ray(short, to, &[0x99], Some(0x99), 440.0).unwrap().actor, Some(driver as ActorId));
+        let past = [0x99, driver as ActorId];
+        assert_eq!(world.projectile_ray(from, to, &past, Some(0x99), 800.0).unwrap().object, Some(car as u64));
     }
 
     #[test]

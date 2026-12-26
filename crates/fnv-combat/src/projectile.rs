@@ -55,6 +55,11 @@ pub struct WorldHit {
 pub trait CombatWorld {
     /// The first hit on the segment `from` → `to`, ignoring the listed actors.
     fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit>;
+    /// A projectile's segment. Only the shooter owns the fire. Other ignored actors
+    /// have already been hit. It can still fly `remaining` units after `from`.
+    fn projectile_ray(&self, from: V3, to: V3, ignore: &[ActorId], _shooter: Option<ActorId>, _remaining: f32) -> Option<WorldHit> {
+        self.ray(from, to, ignore)
+    }
     /// Actors whose centre lies within `radius` of `point`, with that centre.
     fn actors_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)>;
     /// Ground-reach candidates and their body margins [design, #2535]. The caller
@@ -267,7 +272,8 @@ impl Projectile {
         let mut start = from;
         let mut done = 0.0;
         for _ in 0..8 {
-            let mut h = world.ray(start, to, &ignore)?;
+            let remaining = self.range - self.travelled - done;
+            let mut h = world.projectile_ray(start, to, &ignore, self.shooter, remaining)?;
             h.distance += done;
             if h.small_transparent && self.pass_small_transparent && h.actor.is_none() && h.distance + NUDGE < total {
                 done = h.distance + NUDGE;

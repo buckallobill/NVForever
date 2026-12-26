@@ -852,13 +852,15 @@ impl PhysWorld {
         self.vehicles.values().any(|v| !v.shot_boxes.is_empty())
     }
 
+    /// A short projectile segment ending at this car may need to look ahead for a rider.
+    pub fn occupied_shot_boxes(&self, id: u32) -> bool {
+        self.vehicles.get(&id).is_some_and(|v| !v.shot_boxes.is_empty() && !v.occupants.is_empty())
+    }
+
     /// `found`, or the shot box `ray` (physics units, `reach` game units long) meets before it.
     /// All boxes of a vehicle are passed by the fire of who sits in it, by a ray that starts in
     /// one of them, and by one that would strike somebody sitting there: they shield nobody.
     pub(crate) fn meet_shot_boxes(&self, ray: &Ray, reach: f32, filter: &Filter, shooters: &[u32], found: Option<crate::RayHit>) -> Option<crate::RayHit> {
-        if filter.no_dynamic || filter.exclude_layers.contains(layers::PROPS) {
-            return found;
-        }
         let struck = found.and_then(|h| match h.owner {
             Owner::Actor { form_id, .. } => Some(form_id),
             // The player's own capsule.
@@ -868,7 +870,8 @@ impl PhysWorld {
         });
         let mut best = found;
         for (&id, v) in self.vehicles.iter().filter(|(_, v)| !v.shot_boxes.is_empty()) {
-            if filter.exclude.contains(&Key::Ref(id)) || v.occupants.iter().any(|o| shooters.contains(o) || struck == Some(*o)) {
+            if !self.w.colliders.get(v.collider).is_some_and(|c| filter.accepts(c, &self.w.bodies))
+                || v.occupants.iter().any(|o| shooters.contains(o) || struck == Some(*o)) {
                 continue;
             }
             let Some(pose) = self.w.bodies.get(v.body).map(|b| *b.position()) else { continue };

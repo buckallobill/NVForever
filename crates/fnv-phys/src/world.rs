@@ -2556,7 +2556,7 @@ impl Filter {
         self.no_actors || (self.exclude_layers.contains(crate::layers::BIPED) && self.exclude_layers.contains(crate::layers::DEAD_BIP))
     }
 
-    fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
+    pub(crate) fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
         let Some(owner) = Owner::decode(c.user_data) else { return false };
         if self.no_terrain && matches!(owner, Owner::Terrain { .. }) {
             return false;
