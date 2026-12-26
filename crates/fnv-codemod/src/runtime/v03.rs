@@ -615,6 +615,18 @@ impl coop_net::Host for Data {
         if self.v03_net_stage(false).is_err() {
             return None;
         }
+        // Private read-only 0.4 side table for the Luau host. The leading NUL
+        // cannot pass validate_net_key, so mods cannot store or replicate it.
+        if table_key == "\0peer_character" && self.api >= crate::ApiVersion::V04 {
+            let lobby = self.scope.state().phase3a()?.lobby_status();
+            let peer = entry_key.parse::<u8>().ok()?;
+            if !lobby.connected || !lobby.is_host || peer == 0 {
+                return None;
+            }
+            let host = self.scope.state().phase4b()?;
+            let character = host.player_character(peer)?;
+            return Some(format!("{character:016x}").into_bytes());
+        }
         if phase3a::validate_net_key("table-key", &table_key).is_err()
             || phase3a::validate_net_key("entry-key", &entry_key).is_err()
         {

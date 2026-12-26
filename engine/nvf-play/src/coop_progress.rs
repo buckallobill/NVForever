@@ -154,6 +154,8 @@ pub struct CoopProgress {
     pub wait_told: Option<(FormId, u64)>,
     /// A guest: the syncing screen is up (the world sync sets it); the question waits.
     pub syncing: bool,
+    /// Host only. Guest identities can arrive before the quest question is answered.
+    pub peer_characters: std::collections::BTreeMap<u8, u64>,
     /// The host: each guest's character and choice ([`Shared::JointChoice`]), by id.
     pub joint_peers: std::collections::BTreeMap<u8, (u64, bool)>,
     /// The host: the questlines each guest sits out ([`Shared::JointChoice`]), by id

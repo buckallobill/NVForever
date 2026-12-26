@@ -1603,6 +1603,8 @@ pub struct Session {
     /// A guest's reliable stream with the host, and the host's number for it once heard.
     rel: Reliable,
     host_epoch: Option<u16>,
+    /// A guest announces once per reliable stream, independently of quest sync.
+    character_sent: bool,
     /// Bytes sent to and heard from each address (the perf lines), at most
     /// [`TRAFFIC_ADDRS`] addresses.
     sent: RefCell<HashMap<SocketAddr, u64>>,
@@ -1686,6 +1688,7 @@ impl Session {
             events_dropped: 0,
             rel: Reliable::new(),
             host_epoch: None,
+            character_sent: false,
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
             guard: Guard::default(),
@@ -1875,6 +1878,16 @@ impl Session {
             self.last_look = None;
         }
         self.look = Some(look);
+    }
+
+    fn announce_character(&mut self, character: impl FnOnce() -> u64) {
+        if self.character_sent || self.id().is_none_or(|id| id == 0) || !self.supports_peer(0, features::PEER_CHARACTER) {
+            return;
+        }
+        let mut item = vec![crate::progress::kind::CHARACTER];
+        item.extend_from_slice(&character().to_le_bytes());
+        // A full queue leaves the announcement due next frame.
+        self.character_sent = self.rel.push(item);
     }
 
     /// Queue `item` on the reliable stream: a host's to guest `to` (None: every guest), a
@@ -2713,6 +2726,9 @@ impl Session {
                     let back = std::mem::take(&mut p.lost);
                     self.last_names = None;
                     self.guard.forget(id);
+                    if restarted {
+                        self.guard.release_slot(id);
+                    }
                     // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
                     self.item_use_in.forget(id);
@@ -2839,7 +2855,15 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
+                let character_lane = p.agreed.as_ref().is_some_and(|a| a.has(features::PEER_CHARACTER));
                 for item in p.rel.receive_at(frame, now) {
+                    // The guard records the id. No quest or spawn event reaches the game.
+                    if item.first() == Some(&crate::progress::kind::CHARACTER) {
+                        if character_lane {
+                            let _ = self.guard.admit_item(id, &item, now);
+                        }
+                        continue;
+                    }
                     // Each item passes the host's rules for its kind before the game has it.
                     match self.guard.admit_item(id, &item, now) {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
@@ -2988,6 +3012,7 @@ impl Session {
         // first stream keeps it, `Msg::Rel`).
         if self.host_epoch.take().is_some() {
             self.rel = Reliable::new();
+            self.character_sent = false;
         }
         // A host started again numbers its rounds from 1; its hits from a new random
         // start, so the newest hits heard are kept (a late copy is not taken twice) [design].
@@ -3245,6 +3270,7 @@ impl Session {
                         // (nothing of it went yet).
                         if was.is_some() {
                             self.rel = Reliable::new();
+                            self.character_sent = false;
                             // A host started again counts its NPCs' acts from the start.
                             self.acts_in.forget_npcs(now);
                         }
@@ -3662,6 +3688,11 @@ impl Link {
     /// [design] A guest waits for a place only when the host selected it.
     pub fn guest_place_selected(&self) -> bool {
         self.with(|s| s.host_agreement.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)))
+    }
+
+    /// A guest with a loaded game supplies its character when the agreed stream needs it.
+    pub fn announce_character(&self, character: impl FnOnce() -> u64) {
+        self.with(|s| s.announce_character(character));
     }
 
     /// [`Session::send_reliable`].

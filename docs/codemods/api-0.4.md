@@ -347,6 +347,17 @@ this world, for calls that take a reference (bone positions, ropes, effects).
 `coop_net.friendly_fire()` is whether the host lets players hurt each other
 (true outside co-op). See `examples/codemods/coop-players`.
 
+On the host, `coop_net.peer_character(peer_id)` returns the guest's saved
+character ID as 16 lowercase hex digits, including leading zeros. Keep it as
+a string when saving ownership. A lobby number can be reused. The same
+character can return in another slot, even with quest sync off.
+
+The result is `nil` on guests, for peer 0, for absent or disconnected peers,
+and until the ID arrives. Older guests identify themselves only when they
+answer the quest question. While two connected guests report the same ID,
+both lookups return `nil`. The ID comes from the guest's save and is no
+proof of account identity. This Luau helper requires API 0.4 and `net.sync`.
+
 ## How high the water stands (`water`, `game.read`)
 
 `water.surface-at(point)`, in Luau `spatial.water_height(pos)`, gives the height of the surface of

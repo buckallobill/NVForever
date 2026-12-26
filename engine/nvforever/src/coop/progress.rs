@@ -284,6 +284,14 @@ pub(super) fn progress(
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
     p.present = coop.peers.keys().copied().collect();
     p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).map(|(id, _)| *id).collect();
+    p.peer_characters.clear();
+    if role == Role::Host {
+        for &id in &p.connected {
+            if let Some(character) = coop.progress.checks.character(id) {
+                p.peer_characters.insert(id, character);
+            }
+        }
+    }
     // The host: each player's stand-in actor in this world, which the kill, hit and stage
     // credits are addressed by. Without it every guest credit is dropped (no kill XP for a
     // guest) and no stage offer reaches a guest.
@@ -298,7 +306,7 @@ pub(super) fn progress(
     let g = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
     let Some(g) = g else { return };
     match role {
-        Role::Host if !main_menu.is_some_and(|m| m.open) => {
+        Role::Host if !main_menu.as_deref().is_some_and(|m| m.open) => {
             coop.progress.views.set_quest(quest_view(data.as_deref(), g));
             coop.progress.views.set_level(LevelView { level: g.player_level().clamp(0.0, f64::from(u16::MAX)) as u16, xp: g.player.xp.clamp(0.0, f64::from(u32::MAX)) as u32 });
             super::places::host_places(coop, g, sim.as_deref(), here, time.elapsed_secs());
@@ -309,6 +317,10 @@ pub(super) fn progress(
             }
         }
         Role::Guest => {
+            // No implicit quest answer or spawn request while the player is deciding.
+            if let Some(link) = coop.link.as_ref().filter(|_| !main_menu.as_deref().is_some_and(|m| m.open)) {
+                link.announce_character(|| g.ensure_character_id());
+            }
             // The host's quest messages, once this game's scripts are there to name them.
             if let Some(told) = coop.progress.quest_untold.take() {
                 let new = coop.progress.host_quest.as_ref();

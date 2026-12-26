@@ -155,6 +155,7 @@ struct Phase4bState {
     balance: Option<crate::mod_balance::Run>,
     balance_count: u64,
     players: BTreeMap<u8, u32>,
+    characters: BTreeMap<u8, u64>,
     friendly_fire_off: bool,
     music_stems: BTreeMap<HandleToken, ActiveMusicStems>,
     vats_parts: BTreeMap<HandleToken, ActiveVatsPart>,
@@ -210,9 +211,10 @@ impl Phase4bBridge {
     }
 
     /// Who the other players are in this world, and whether they can hurt each other.
-    pub fn set_players(&self, players: BTreeMap<u8, u32>, friendly_fire_off: bool) {
+    pub fn set_players(&self, players: BTreeMap<u8, u32>, characters: BTreeMap<u8, u64>, friendly_fire_off: bool) {
         let mut s = self.state.lock().unwrap();
         s.players = players;
+        s.characters = characters;
         s.friendly_fire_off = friendly_fire_off;
     }
 
@@ -1386,6 +1388,13 @@ impl Phase4bHost for Phase4bBridge {
         self.state.lock().unwrap().players.get(&peer).copied()
     }
 
+    fn player_character(&self, peer: u8) -> Option<u64> {
+        let s = self.state.lock().unwrap();
+        let &id = s.characters.get(&peer)?;
+        // Two copies of a save cannot unambiguously claim the same property.
+        (peer != 0 && id != 0 && !s.characters.iter().any(|(&other, &c)| other != peer && c == id)).then_some(id)
+    }
+
     fn friendly_fire(&self) -> bool {
         !self.state.lock().unwrap().friendly_fire_off
     }
@@ -1591,10 +1600,18 @@ impl Plugin for CodemodPhase4bPlugin {
     }
 }
 
+fn guest_characters(progress: Option<&crate::coop_progress::CoopProgress>) -> BTreeMap<u8, u64> {
+    progress
+        .filter(|p| p.role == crate::coop_progress::Role::Host)
+        .map(|p| p.peer_characters.clone())
+        .unwrap_or_default()
+}
+
 /// The other players' actors and the host's friendly-fire setting, for `coop-players`.
 fn share_players(
     bridge: Res<Phase4bBridge>,
     tables: Option<Res<crate::coop_tables::Tables>>,
+    progress: Option<Res<crate::coop_progress::CoopProgress>>,
     stats: Option<Res<crate::combat::CombatStats>>,
 ) {
     let mut players = BTreeMap::new();
@@ -1604,7 +1621,7 @@ fn share_players(
         }
         players.extend(t.actors.iter().map(|(&peer, &actor)| (peer, actor)));
     }
-    bridge.set_players(players, stats.is_some_and(|s| s.coop_friendly_fire_off));
+    bridge.set_players(players, guest_characters(progress.as_deref()), stats.is_some_and(|s| s.coop_friendly_fire_off));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1715,6 +1732,39 @@ mod tests {
 
     fn owner(id: &str) -> OwnerScope {
         OwnerScope::new(SessionEpoch(1), id, InstanceGeneration(1), TierKind::Gameplay)
+    }
+
+    #[test]
+    fn only_a_host_sees_current_unambiguous_guest_characters() {
+        use crate::coop_progress::{CoopProgress, Role};
+        let bridge = Phase4bBridge::new();
+        let mut p = CoopProgress { role: Role::Host, ..Default::default() };
+        let publish = |p: &CoopProgress| bridge.set_players(BTreeMap::new(), guest_characters(Some(p)), false);
+        publish(&p);
+        assert_eq!(bridge.player_character(1), None);
+        p.peer_characters.insert(1, 42);
+        publish(&p);
+        assert_eq!(bridge.player_character(0), None);
+        assert_eq!(bridge.player_character(1), Some(42));
+        assert_eq!(bridge.player_character(2), None);
+        p.role = Role::Guest;
+        publish(&p);
+        assert_eq!(bridge.player_character(1), None);
+        p.role = Role::Host;
+        p.peer_characters.clear();
+        publish(&p);
+        assert_eq!(bridge.player_character(1), None);
+        p.peer_characters.extend([(1, 43), (2, 42)]);
+        publish(&p);
+        assert_eq!(bridge.player_character(1), Some(43));
+        assert_eq!(bridge.player_character(2), Some(42));
+        p.peer_characters.insert(3, 42);
+        publish(&p);
+        assert_eq!(bridge.player_character(2), None);
+        assert_eq!(bridge.player_character(3), None);
+        p.peer_characters.remove(&3);
+        publish(&p);
+        assert_eq!(bridge.player_character(2), Some(42));
     }
 
     #[test]

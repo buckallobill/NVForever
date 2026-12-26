@@ -518,6 +518,45 @@ end
 
 
 #[test]
+fn peer_character_is_host_only_and_preserves_all_digits() {
+    struct Characters;
+    impl crate::phase4b::Phase4bHost for Characters {
+        fn execute(&self, _: crate::phase4b::Phase4bCommand) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn player_character(&self, peer: u8) -> Option<u64> {
+            (peer == 1).then_some(0x0123_4567_89ab_cdef)
+        }
+    }
+
+    for backend in [RecordingPhase3aHost::host_connected(), RecordingPhase3aHost::client_connected()] {
+        let dir = tempdir().unwrap();
+        let script = r#"
+function on_init()
+    assert(coop_net.peer_character(0) == nil)
+    assert(coop_net.peer_character(2) == nil)
+    assert(coop_net.peer_character(257) == nil)
+    if coop_net.get_lobby_status().is_host then
+        assert(coop_net.peer_character(1) == "0123456789abcdef")
+    else
+        assert(coop_net.peer_character(1) == nil)
+    end
+end
+"#;
+        let package = write_p3a_package(
+            dir.path(), "peer-character", GuestKind::Luau, "0.4", r#""net.sync""#, Some(script),
+        );
+        let world = WorldFixture::new();
+        let mut game = world.game();
+        let mut host = Host::new(None, 1, Duration::ZERO).unwrap();
+        host.set_phase3a_host(backend).unwrap();
+        host.set_phase4b_host(Arc::new(Characters)).unwrap();
+        host.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+    }
+}
+
+#[test]
 fn phase3a_granted_network_calls_require_a_backend() {
     let dir = tempdir().unwrap();
     let script = r#"

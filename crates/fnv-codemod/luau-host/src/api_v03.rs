@@ -495,6 +495,15 @@ fn register_player_aids(lua: &Lua, coop: &Table, menus: &Table) -> Result<()> {
         Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
         Err(e) => multi_err(lua, e),
     })?)?;
+    coop.set("peer_character", lua.create_function(|lua, peer: f64| {
+        if !(1.0..=255.0).contains(&peer) || peer.fract() != 0.0 {
+            return Ok(Value::Nil);
+        }
+        match coop_net::get_replicated_state("\0peer_character", &peer.to_string()) {
+            Some(bytes) => Ok(Value::String(lua.create_string(&bytes)?)),
+            None => Ok(Value::Nil),
+        }
+    })?)?;
     coop.set("friendly_fire", lua.create_function(|lua, ()| match coop_players::friendly_fire_on() {
         Ok(on) => Ok(MultiValue::from_iter([Value::Boolean(on)])),
         Err(e) => multi_err(lua, e),

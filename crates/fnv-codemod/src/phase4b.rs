@@ -536,6 +536,11 @@ pub trait Phase4bHost: Send + Sync {
         None
     }
 
+    /// The unique connected guest character for this slot, on the host only.
+    fn player_character(&self, _peer: u8) -> Option<u64> {
+        None
+    }
+
     /// Whether players may hurt each other.
     fn friendly_fire(&self) -> bool {
         true

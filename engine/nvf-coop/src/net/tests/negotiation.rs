@@ -175,6 +175,49 @@ fn guest_place_requires_matching_builds() {
 }
 
 #[test]
+fn character_is_optional_and_reannounced_on_a_new_stream() {
+    for (host_has, guest_has) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        if !host_has {
+            host.offer.without(features::PEER_CHARACTER);
+        }
+        if !guest_has {
+            guest.offer.without(features::PEER_CHARACTER);
+        }
+        let mut clock = Instant::now();
+        guest.tick(clock);
+        host.tick(clock);
+        guest.tick(clock);
+        assert_eq!(guest.id(), Some(1));
+        guest.announce_character(|| 42);
+        guest.announce_character(|| panic!("already sent or unavailable"));
+        let selected = host_has && guest_has;
+        assert_eq!(guest.rel.pending(), usize::from(selected));
+        assert!(host.send_reliable(Some(1), vec![1]));
+        if selected {
+            let early = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |_| checks.character(1) == Some(42));
+            assert!(!early[0].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        }
+        let choice = crate::progress::Progress::JointChoice { character: 42, on: false, sat_out: 0 }.encode();
+        assert!(guest.send_reliable(None, choice.clone()));
+        let seen = run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| {
+            seen[0].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item == &choice))
+        });
+        assert_eq!(checks.character(1), Some(42));
+        assert_eq!(seen[0].iter().filter(|e| matches!(e, Event::Reliable { .. })).count(), 1);
+        guest.hear_anew();
+        guest.announce_character(|| 42);
+        assert_eq!(guest.rel.pending(), usize::from(selected));
+    }
+}
+
+#[test]
 fn spawn_only_travels_from_the_host_with_guest_place_selected() {
     use crate::progress::Progress;
     for selected in [true, false] {

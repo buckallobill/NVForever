@@ -1215,6 +1215,8 @@ declare coop_net: {
     get_lobby_status: () -> LobbyStatus,
     -- API 0.4: the actor standing for another player, and the host's friendly-fire setting.
     peer_actor: ((peer_id: number) -> (FormId?, HostError?))?,
+    -- Host only. A unique connected guest's character as 16 lowercase hex digits.
+    peer_character: ((peer_id: number) -> string?)?,
     friendly_fire: (() -> (boolean?, HostError?))?,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),

@@ -17,6 +17,7 @@ const VATS_STYLE_LOCK: u32 = 5257;
 pub(super) const ACTS: u32 = 6398;
 /// The claimed pose block on `Msg::State` (a rider's bones), and the riding bit with it.
 pub(super) const RIDER_POSE: u32 = 8201;
+pub(super) const PEER_CHARACTER: u32 = 10037;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -53,6 +54,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8167 => Some("Party Host Busy"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         RIDER_POSE => Some("Riding Poses"),
+        PEER_CHARACTER => Some("Guest Character"),
         _ => None,
     }
 }

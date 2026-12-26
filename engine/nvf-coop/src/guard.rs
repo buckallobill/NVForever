@@ -326,6 +326,9 @@ pub enum Subject<'a> {
 /// built-in ones, on what they let through.
 pub trait Rule: Send + Sync {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict;
+
+    /// A slot was released or a new game took it, before its first item can arrive.
+    fn guest_left(&self, _id: u8) {}
 }
 
 /// What the guard dropped so far.
@@ -419,9 +422,16 @@ impl Guard {
         self.item_buckets.retain(|(g, _), _| *g != id);
     }
 
+    pub(crate) fn release_slot(&self, id: u8) {
+        for rule in self.rules.values().flatten() {
+            rule.guest_left(id);
+        }
+    }
+
     /// Guest `id` left (or a new guest takes its slot): everything kept of it goes.
     pub fn drop_guest(&mut self, id: u8) {
         self.forget(id);
+        self.release_slot(id);
         self.bad.remove(&id);
     }
 

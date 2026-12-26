@@ -14,6 +14,7 @@
 //! |---|---|
 //! | [`kind::SAVE`] | a known save kind; at most one a minute per guest ([`SAVE_RATE`]). The host's game never makes a manual save of it: at most it brings its own autosave forward, once per [`SAVE_FORWARD_EVERY`] ([`SaveForward`]). |
 //! | [`kind::JOINT_CHOICE`] | a character ID that is not 0, and one character per guest while it is connected; at most one a second ([`JOINT_RATE`]). |
+//! | [`kind::CHARACTER`] | same nonzero character as the join choice, with a separate rate bucket. |
 //! | [`kind::STAGE_RESULT`] | it answers a stage offer the host sent that guest that is still open ([`HostChecks::offered`]); at most ten a second ([`STAGE_RATE`]). |
 //! | [`Progress::Spawn`] | host only (a guest never sends a place: the host saves the place it sees of the guest's own connection, by that connection's character). |
 //! | every other kind of the range | only the host sends it: dropped, counted as a bad message. |
@@ -45,7 +46,9 @@ pub mod kind {
     pub const LEVEL: u8 = 0x35;
     /// Host to guest: a page of the host's story ([`crate::story`]).
     pub const STORY: u8 = 0x36;
-    /// The range this module holds (0x37-0x3F not in use yet).
+    /// Guest to host: just the character (little-endian u64), consumed by HostChecks.
+    pub const CHARACTER: u8 = 0x37;
+    /// The range this module holds (0x38-0x3F not in use yet).
     pub const FIRST: u8 = 0x30;
     pub const LAST: u8 = 0x3F;
 }
@@ -549,7 +552,7 @@ pub fn from_host(id: u8, item: &[u8]) -> Option<Item> {
 
 #[derive(Default)]
 struct Checks {
-    /// Each guest's character, from its first join choice while connected.
+    /// Each guest's character, from its announcement or first join choice.
     characters: HashMap<u8, u64>,
     /// The stage offers each guest has open (quest, stage), oldest first.
     offers: HashMap<u8, VecDeque<(u32, i32)>>,
@@ -622,12 +625,27 @@ impl HostChecks {
         c.buckets.retain(|(g, _), _| *g != id);
     }
 
-    /// Guest `id`'s character, from its join choice.
+    /// Guest `id`'s character, even while its quest choice is pending.
     pub fn character(&self, id: u8) -> Option<u64> {
         self.lock().characters.get(&id).copied()
     }
 
     fn judge(&self, id: u8, k: u8, item: &[u8], now: Instant) -> Verdict {
+        if k == kind::CHARACTER {
+            let Some(bytes) = item.strip_prefix(&[kind::CHARACTER]).and_then(|b| b.try_into().ok()) else {
+                return Verdict::Drop(Reason::Bounds);
+            };
+            let character = u64::from_le_bytes(bytes);
+            let mut c = self.lock();
+            if character == 0 || c.characters.get(&id).is_some_and(|had| *had != character) {
+                return Verdict::Drop(Reason::Rule("invalid guest character"));
+            }
+            if !c.within(id, k, JOINT_RATE, now) {
+                return Verdict::Drop(Reason::Rate);
+            }
+            c.characters.insert(id, character);
+            return Verdict::Accept;
+        }
         let Some(Item::Progress(p)) = decode(item) else {
             // A host's kind, or one not in use, from a guest.
             if matches!(k, kind::SAVE | kind::JOINT_CHOICE | kind::STAGE_RESULT) {
@@ -684,6 +702,13 @@ struct ProgressRule {
 }
 
 impl Rule for ProgressRule {
+    fn guest_left(&self, id: u8) {
+        // The rules share one ledger. Clear it once, in stream order.
+        if self.kind == kind::JOINT_CHOICE {
+            self.checks.left(id);
+        }
+    }
+
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
         let (Some(id), Subject::Item(item)) = (ctx.from_id, subject) else { return Verdict::Drop(Reason::HostOnly) };
         self.checks.judge(id, self.kind, item, ctx.now)
@@ -945,6 +970,32 @@ mod tests {
         assert!(f.take(t));
         assert!(!f.take(t + Duration::from_secs(119)));
         assert!(f.take(t + SAVE_FORWARD_EVERY));
+    }
+
+    #[test]
+    fn character_announcement_leaves_the_choice_and_its_rate_alone() {
+        let checks = HostChecks::default();
+        let mut g = guard(&checks);
+        let now = Instant::now();
+        let announce = |id: u64| {
+            let mut item = vec![kind::CHARACTER];
+            item.extend_from_slice(&id.to_le_bytes());
+            item
+        };
+        assert_eq!(g.admit_item(1, &announce(0), now), Verdict::Drop(Reason::Rule("invalid guest character")));
+        assert_eq!(g.admit_item(1, &announce(42)[..8], now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(g.admit_item(1, &announce(42), now), Verdict::Accept);
+        assert_eq!(decode(&announce(42)), None);
+        assert_eq!(checks.character(1), Some(42));
+        for on in [true, false] {
+            let choice = Progress::JointChoice { character: 42, on, sat_out: 0 }.encode();
+            assert_eq!(g.admit_item(1, &choice, now), Verdict::Accept);
+        }
+        assert!(matches!(g.admit_item(1, &announce(43), now), Verdict::Drop(_)));
+        g.drop_guest(1);
+        assert_eq!(checks.character(1), None);
+        assert_eq!(g.admit_item(1, &announce(43), now), Verdict::Accept);
+        assert_eq!(checks.character(1), Some(43));
     }
 
     #[test]
