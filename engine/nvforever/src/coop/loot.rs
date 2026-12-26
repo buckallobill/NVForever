@@ -32,7 +32,7 @@
 use super::*;
 use fnv_extender::nvse_data::is_clone_alias;
 use nvf_coop::loot::{self as wire, Fix, Holder, Loot, Out};
-use nvf_play::menu::model::Mode;
+use nvf_play::menu::model::{MenuModel, Mode};
 use nvf_play::menu::ActiveMenu;
 use nvf_play::lobby_settings::LobbySettings;
 
@@ -120,6 +120,7 @@ pub(super) fn tick(
     sim: Option<ResMut<nvf_play::sim::SimState>>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     mut active: Option<ResMut<ActiveMenu>>,
+    mut quick: Option<ResMut<nvf_play::quick_loot::QuickLoot>>,
     lobby: Option<Res<LobbySettings>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
     time: Res<Time>,
@@ -143,7 +144,9 @@ pub(super) fn tick(
         let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x) || rt.game.starts_dead(x));
         host_tick(link, &mut coop.repl.loot, &mut coop.checks, &guests, &mut sim, active.as_deref_mut(), &dead, on, inbox, time.elapsed_secs());
     } else {
-        guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
+        let quick = quick.as_deref_mut().and_then(|q| q.shown.as_mut()).map(|s| &mut s.model);
+        let menu = guest_menu(active.as_deref_mut(), quick);
+        guest_tick(link, &mut coop.repl.loot, &mut sim, menu, on, inbox);
         if on {
             ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
         }
@@ -287,8 +290,18 @@ fn note_moves(st: &mut State, sim: &nvf_play::sim::SimState, id: u8, reference: 
     }
 }
 
+/// Quick Loot keeps its own container model. Watch it from the first look, before
+/// the first take. Opening the full menu on the same holder keeps the same watch.
+fn guest_menu<'a>(active: Option<&'a mut ActiveMenu>, quick: Option<&'a mut MenuModel>) -> Option<(u32, &'a mut MenuModel)> {
+    let m = active.and_then(|a| a.0.as_mut()).or(quick)?;
+    match m.mode {
+        Mode::Container(rf) if m.steal.is_none() => Some((rf.0, m)),
+        _ => None,
+    }
+}
+
 /// Apply guest-side container/player fixes to `sim.world` and refresh an open container menu.
-fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, fixes: &[Fix]) {
+fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut MenuModel>, fixes: &[Fix]) {
     if fixes.is_empty() {
         return;
     }
@@ -322,7 +335,7 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
     for reference in touched {
         let local = local_items(&mut sim.world, reference);
         st.guest.wrote(reference, &local);
-        if let Some(m) = active.as_deref_mut().and_then(|a| a.0.as_mut()).filter(|m| m.mode == Mode::Container(FormId(reference))) {
+        if let Some(m) = active.as_deref_mut().filter(|m| m.mode == Mode::Container(FormId(reference))) {
             if let Err(e) = m.refresh(&mut sim.world) {
                 warn!("replication: the open container {reference:#010X} cannot be listed again: {e}");
             }
@@ -331,7 +344,8 @@ fn apply_fixes(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Op
 }
 
 /// A guest: the host's switch and words, what its player did at the containers it has open.
-fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>, on: bool, inbox: Vec<(u8, Loot)>) {
+fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, menu: Option<(u32, &mut MenuModel)>, on: bool, inbox: Vec<(u8, Loot)>) {
+    let (current, mut active) = menu.unzip();
     let words: Vec<Loot> = inbox.into_iter().map(|(_, l)| l).collect();
     if !on {
         st.guest.clear();
@@ -349,11 +363,6 @@ fn guest_tick(link: &Link, st: &mut State, sim: &mut nvf_play::sim::SimState, mu
         let revert = st.guest.revert_refused(reference, &local);
         apply_fixes(st, sim, active.as_deref_mut(), &revert);
     }
-    // Which container's menu is open.
-    let current = active.as_deref().and_then(|a| a.0.as_ref()).and_then(|m| match m.mode {
-        Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
-        _ => None,
-    });
     for l in guest_reads(st, sim, current) {
         send(link, None, &l);
     }
@@ -655,6 +664,37 @@ mod tests {
         // The session ends: the guest's own row again.
         guest.set_host(None);
         assert!(is_on(Some(&guest)));
+    }
+
+    #[test]
+    fn a_quick_loot_take_reaches_the_host_without_opening_the_full_menu() {
+        let (mut host, mut guest) = (host_world(), host_world());
+        let (mut host_st, mut guest_st) = (State::default(), State::default());
+        guest.forms.upsert_runtime_base(base(FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })));
+        let mut stack = base(STIMPAK, b"ALCH", item());
+        stack.name = Some("Sample".into());
+        guest.forms.upsert_runtime_base(stack);
+        let mut quick = MenuModel::open_container(&mut guest.world, FormId(CAN)).unwrap();
+        let mut active = ActiveMenu(None);
+        let (current, _) = guest_menu(Some(&mut active), Some(&mut quick)).unzip();
+        let open = guest_reads(&mut guest_st, &mut guest, current);
+        assert_eq!(open, [Loot::Open { reference: CAN }]);
+        for (_, l) in decide(&mut host_st, &mut host, true, open.into_iter().map(|l| (1, l)).collect()) {
+            assert!(guest_st.guest.hear(&l).is_empty());
+        }
+        let took = quick.apply(&mut guest.world, nvf_play::menu::model::Command::Stack);
+        assert_eq!(took.taken, [(FormId(STIMPAK), 2)]);
+        let requests = guest_reads(&mut guest_st, &mut guest, current);
+        let out = decide(&mut host_st, &mut host, true, requests.into_iter().map(|l| (1, l)).collect());
+        assert_eq!(results_to(&out, 1), [(STIMPAK, -2, -2)]);
+        assert!(!held(&mut host, CAN).contains_key(&STIMPAK));
+        for (_, l) in out {
+            assert!(guest_st.guest.hear(&l).is_empty());
+        }
+        active.0 = Some(quick);
+        let (current, _) = guest_menu(Some(&mut active), None).unzip();
+        assert!(guest_reads(&mut guest_st, &mut guest, current).is_empty());
+        assert_eq!(guest_reads(&mut guest_st, &mut guest, None), [Loot::Close { reference: CAN }]);
     }
 
     /// A guest's Take All closes the menu in the frame it takes the items: the take is read
