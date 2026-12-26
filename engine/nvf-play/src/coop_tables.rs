@@ -113,6 +113,11 @@ pub struct Tables {
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
     pub crossings: crate::coop_vehicles::Crossings,
+    /// A guest: the host runs what a terminal's item does in its world when told of the choice
+    /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
+    pub terminals: bool,
+    pub terminal_peers: Vec<u8>,
+    pub party_resets: std::collections::BTreeSet<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

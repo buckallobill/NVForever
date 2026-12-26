@@ -13,6 +13,7 @@ pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const CHAT: u32 = 8124;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// The claimed pose block on `Msg::State` (a rider's bones), and the riding bit with it.
@@ -58,6 +59,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RIDER_POSE => Some("Riding Poses"),
         PEER_CHARACTER => Some("Guest Character"),
         SHOVE => Some("Ragdoll Shove"),
+        TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         _ => None,
     }
 }
