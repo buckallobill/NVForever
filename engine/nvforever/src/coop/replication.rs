@@ -224,6 +224,23 @@ pub(super) fn gone_health(shadow: &Shadow, present: &HashSet<u32>) -> Vec<(u32, 
         .collect()
 }
 
+/// [design] A digest or sync can erase the shadow just before departure.
+/// The per-guest record survives that erase. Retire both records together.
+fn take_departures(shadow: &Shadow, held: &mut HashSet<u32>, present: &HashSet<u32>) -> Vec<(u32, Value)> {
+    let mut gone = gone_health(shadow, present);
+    for (id, _) in &gone {
+        held.remove(id);
+    }
+    held.retain(|id| {
+        if present.contains(id) {
+            return true;
+        }
+        gone.push((*id, forget_health()));
+        false
+    });
+    gone
+}
+
 /// What the host reads of an actor's Health for the guests: `cur` now, `full` its most,
 /// `dead`, `was_hurt` (it was hurt at the last reading). The Health to send, if any: a hurt
 /// one's own, a dead one's 0 (it was hurt, or its Health is below its full: it was killed,
@@ -1419,7 +1436,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         }
         // A hurt actor the host no longer draws: the guest forgets its Health.
         let drawn: HashSet<u32> = r.host_npcs.iter().map(|n| n.reference).collect();
-        for (reference, v) in gone_health(shadow, &drawn) {
+        for (reference, v) in take_departures(shadow, held, &drawn) {
             if shadow.take(reference, &v) {
                 changes.push(Change { reference, value: v });
             }
@@ -3395,6 +3412,29 @@ mod tests {
         assert!(matches!(gone[0].1, Value::Health { full, .. } if full == 0.0));
         assert!(shadow.take(2, &gone[0].1));
         assert!(gone_health(&shadow, &drawn).is_empty(), "once");
+    }
+
+    #[test]
+    fn a_forced_reference_leaving_before_the_tick_still_loses_health_once() {
+        let mut r = Repl::default();
+        let sent = health_value(Some(&hurt(None)), None, None, false).unwrap();
+        for id in [7, 8, 9] {
+            r.shadows.entry(1).or_default().take(id, &sent);
+            r.health_held.entry(1).or_default().insert(id);
+        }
+        force_ref(&mut r, 1, 7, &[], false, &|_| String::new());
+        let shadow = r.shadows.get_mut(&1).unwrap();
+        shadow.take(7, &Value::Enabled { enabled: false, deleted: false });
+        let held = r.health_held.get_mut(&1).unwrap();
+        let present = HashSet::from([9]);
+        let mut gone = take_departures(shadow, held, &present);
+        gone.sort_by_key(|x| x.0);
+        assert_eq!(gone, [(7, forget_health()), (8, forget_health())]);
+        for (id, value) in gone {
+            assert!(shadow.take(id, &value));
+        }
+        assert_eq!(*held, present);
+        assert!(take_departures(shadow, held, &present).is_empty());
     }
 
     /// After a Sync wipes the shadow, an actor that came back healed is told so: the guest
