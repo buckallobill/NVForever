@@ -5837,6 +5837,11 @@ fn peer_lights<const MODDED: bool>(
         let is_host = coop.is_host();
         let local_id = coop.link.as_ref().and_then(Link::id).unwrap_or(0);
         vp.set_coop_role::<MODDED>(connected, is_host, local_id);
+        if !connected && !is_host && local_id != 0 {
+            if let Some((_, sample)) = coop.peers.get(&0).filter(|p| !p.lost).and_then(|p| p.samples.back()) {
+                vp.decline_disabled_seat(sample.vehicle_seats());
+            }
+        }
         if connected {
             let peer_refs: HashMap<u8, u32> = coop
                 .peers

@@ -561,6 +561,8 @@ pub struct VehiclePassengersState {
     thrown_out: Option<(u32, f32)>,
     /// Guest only: retry leaving this exact seat until the host no longer assigns it.
     travelled_out: Option<TravelLeave>,
+    /// After disabling, even a grant still in flight must wait for a fresh Enter.
+    decline_seats: bool,
     /// Guests hear every crossing. A later car must not replace ours.
     placed: BTreeMap<u32, DoorPlacement>,
     /// Guest only: where the scripts saw the local player's seat this frame, and where it is drawn.
@@ -725,6 +727,12 @@ impl VehiclePassengersState {
         self.coop_connected = connected;
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
+        if is_host || local_peer_id == 0 || changed_peer {
+            self.decline_seats = false;
+            self.travelled_out = None;
+        } else if was_guest && !connected {
+            self.decline_seats = true;
+        }
         if was_guest && (!connected || is_host || changed_peer) {
             self.clear_throws();
             self.sent_weight = (0, WEIGHT_INTERVAL);
@@ -837,6 +845,20 @@ impl VehiclePassengersState {
         out
     }
 
+    /// A grant can arrive after the last mod went off. Remember only the seat to refuse.
+    pub(crate) fn decline_disabled_seat(&mut self, entries: &[VehicleSeatSync]) {
+        if !self.decline_seats {
+            return;
+        }
+        let mine = VehicleOccupant::Player(self.local_peer_id);
+        let seat = entries.iter().find(|e| e.is_valid()
+            && VehicleOccupant::from_wire(e.occupant_kind, e.occupant_id) == Some(mine))
+            .map(|e| (e.vehicle_id, usize::from(e.seat_index)));
+        if self.travelled_out.map(|l| l.seat) != seat {
+            self.travelled_out = seat.map(|seat| TravelLeave { seat, retry_in: 0.0 });
+        }
+    }
+
     /// Replace the guest's mirrored seat table with the host's authoritative `PlayerState` snapshot.
     pub fn guest_apply_host_seats(&mut self, entries: &[VehicleSeatSync]) {
         if !self.coop_connected || self.coop_is_host {
@@ -851,6 +873,7 @@ impl VehiclePassengersState {
                 next.insert((e.vehicle_id, usize::from(e.seat_index)), occ);
             }
         }
+        self.decline_disabled_seat(entries);
         self.discard_reseated_throws(&next);
         self.seats = next;
         if let Some(left) = self.travelled_out {
@@ -878,6 +901,7 @@ impl VehiclePassengersState {
     }
 
     fn enter_requested(&mut self, vehicle_id: u32) {
+        self.decline_seats = false;
         self.travelled_out = self.travelled_out.filter(|left| left.seat.0 != vehicle_id);
         // This boarding started after any placements already heard for the car.
         self.placed.remove(&vehicle_id);
@@ -1572,6 +1596,13 @@ pub fn drive_passengers(
         }
     }
     if !is_guest {
+        if let Some(t) = world_p.tables.as_deref_mut().filter(|t| {
+            state.decline_seats && t.on && !t.host && t.me == Some(state.local_peer_id)
+        }) {
+            if let Some(vehicle_id) = state.travel_leave_due(dt) {
+                t.send(0, game::VEHICLE_SEATS, SeatWireMsg::Leave { vehicle_id }.encode());
+            }
+        }
         // No host turns the bars and wheels any more.
         for (_, parts) in state.parts.drain() {
             parts.put_back(&mut q.transforms);
@@ -4260,6 +4291,27 @@ mod tests {
             guest.sent_weight.1 += WEIGHT_REFRESH - WEIGHT_INTERVAL;
             assert_eq!(guest.weight_message(7, shift), Some(expected));
         }
+    }
+
+    #[test]
+    fn disabling_before_the_grant_refuses_it_until_a_new_enter() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.enter_requested(7);
+        guest.set_coop_role::<true>(false, false, 3);
+        let mut host = VehiclePassengersState::default();
+        host.put_in_seat((7, 1), VehicleOccupant::Player(3));
+        let grant = host.wire_seat_entries();
+        guest.decline_disabled_seat(&grant);
+        assert_eq!(guest.travel_leave_due(0.0), Some(7));
+        guest.decline_disabled_seat(&grant);
+        assert_eq!(guest.travel_leave_due(LEAVE_RETRY), Some(7));
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.guest_apply_host_seats(&grant);
+        assert!(!guest.has_a_seat(3));
+        guest.enter_requested(7);
+        guest.guest_apply_host_seats(&grant);
+        assert!(guest.has_a_seat(3));
     }
 
     #[test]
