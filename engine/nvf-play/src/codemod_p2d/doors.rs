@@ -1496,9 +1496,14 @@ impl Phase2dBridge {
             };
             Some(m)
         } else {
-            st.doors.policies.keys()
-                .filter_map(|&t| st.mount_for(t, PLAYER_REF))
-                .find(matches_arrival)
+            let mut mounts = st.doors.policies.keys()
+                .filter_map(|&t| st.mount_for(t, PLAYER_REF)).peekable();
+            let riding = mounts.peek().is_some();
+            let matched = mounts.find(matches_arrival);
+            if riding && matched.is_none() {
+                return;
+            }
+            matched
         };
         let forward = local.as_ref().map_or_else(
             || Quat::from_array(rot) * Vec3::Y,
@@ -2202,6 +2207,26 @@ pub(crate) mod tests {
         let travel = Travel { world: Some(2), interior: None, feet: [500., 600., 10.], heading_deg: 0., pitch_deg: None };
         assert!(bridge.confirm_door(&mut sim, None, 42, travel, true));
         assert!(bridge.lock().doors.carries_player(&travel), "the trip takes them and the horse");
+    }
+
+    #[test]
+    fn an_old_arrival_cannot_pull_the_rider_off_another_rig() {
+        let bridge = Phase2dBridge::new();
+        bridge.set_coop_guest_mode(true);
+        let token = HandleToken::new(7).unwrap();
+        let owner = super::super::tests::owner("test");
+        let rot = Quat::IDENTITY.to_array();
+        {
+            let mut st = bridge.lock();
+            st.doors.configure(owner.clone(), token, true, 4.);
+            st.doors.rigs.insert(token, ([0.; 3], rot, 1.));
+            st.doors.rider(owner, token, PLAYER_REF, Some([0., 0., 60.]));
+        }
+        let arrival = RiderArrival { door: 42, world: 2, pos: [0.; 3], rot, feet: [0., 0., 60.] };
+        bridge.follow_declared("test", "previous", arrival);
+        assert!(bridge.lock().doors.follow.is_none());
+        bridge.follow_declared("test", "", arrival);
+        assert!(bridge.lock().doors.follow.is_some());
     }
 
     #[test]
