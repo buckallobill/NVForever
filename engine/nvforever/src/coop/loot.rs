@@ -111,6 +111,11 @@ pub(super) fn is_on(lobby: Option<&LobbySettings>) -> bool {
 /// The lobby row (`nvf_play::lobby_settings`).
 pub(super) const KEY: &str = "shared-loot";
 
+/// A living companion uses InvList and InvMoves. Its body can still be looted.
+fn companion_menu(game: &fnv_game::Game<'_>, mode: Mode) -> bool {
+    matches!(mode, Mode::Container(r) if game.coop_view.led.contains_key(&r) && !game.is_dead(r))
+}
+
 /// Every frame, after replication: the host decides what the guests asked, a guest follows
 /// the host and asks for what its player did (module notes). `picked` is what this game's
 /// player picked up this frame ([`nvf_play::RefChanged`]).
@@ -137,6 +142,12 @@ pub(super) fn tick(
         return;
     };
     let Some(mut sim) = sim else { return };
+    if on && !link.is_host() {
+        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        if active.as_deref().and_then(|a| a.0.as_ref()).zip(game).is_some_and(|(m, g)| companion_menu(g, m.mode)) {
+            active = None;
+        }
+    }
     let inbox = std::mem::take(&mut coop.repl.loot_in);
     if link.is_host() {
         let guests: Vec<(u8, Place, [f32; 3])> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet))).collect();
@@ -431,6 +442,18 @@ mod tests {
         assert!(is_on(Some(&l)));
         l.set_host(Some(Vec::new()));
         assert!(!is_on(Some(&l)), "before the host's word: its defaults");
+    }
+
+    #[test]
+    fn a_living_companions_menu_is_left_to_the_companion_exchange() {
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let actor = FormId(NPC_BODY);
+        game.coop_view.led.insert(actor, 0);
+        assert!(companion_menu(game, Mode::Container(actor)));
+        assert!(!companion_menu(game, Mode::Container(FormId(CAN))));
+        game.extra.entry(actor).or_default().dead = true;
+        assert!(!companion_menu(game, Mode::Container(actor)));
     }
 
     use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Container, Item, ItemKind};

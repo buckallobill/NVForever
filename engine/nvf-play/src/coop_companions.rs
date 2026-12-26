@@ -598,9 +598,9 @@ impl Plugin for CoopCompanionsPlugin {
     }
 }
 
-/// What the companion holds in this game's world.
-fn companion_items(game: &fnv_game::game::Game, actor: FormId) -> BTreeMap<FormId, i32> {
-    game.world
+/// Outside with_world the menu's inventories are in the simulation.
+fn companion_items(sim: &SimState, actor: FormId) -> BTreeMap<FormId, i32> {
+    sim.world
         .peek(actor)
         .and_then(|x| x.inventory.as_ref())
         .map(|i| i.iter().collect())
@@ -1111,14 +1111,14 @@ fn guest(
                     // since: they stay on the picture and are sent next.
                     let shown = match st.inv.as_ref() {
                         Some(s) if !open && s.actor == actor => {
-                            let cur = companion_items(&rt.game, actor);
+                            let cur = companion_items(sim, actor);
                             with_unsent(&items, &s.last, &cur)
                         }
                         _ => items,
                     };
                     with_world(rt, sim, |rt| rt.game.coop_inventory_show(actor, &shown, open));
                     if open {
-                        let mine = companion_items(&rt.game, FormId::PLAYER_REF);
+                        let mine = companion_items(sim, FormId::PLAYER_REF);
                         st.inv = Some(InvSession {
                             actor,
                             last,
@@ -1180,8 +1180,8 @@ fn guest(
         let gap = if s.backlog || closed { MOVES_GAP } else { MOVES_EVERY };
         let mut done = false;
         if now - s.sent >= gap {
-            let cur = companion_items(&rt.game, s.actor);
-            let mine_now = companion_items(&rt.game, FormId::PLAYER_REF);
+            let cur = companion_items(sim, s.actor);
+            let mine_now = companion_items(sim, FormId::PLAYER_REF);
             let paired = paired_picture(&s.last, &cur, &s.mine, &mine_now);
             if paired != cur {
                 // A change the player's side does not mirror: back to what the host holds.
@@ -1252,6 +1252,43 @@ mod tests {
 
     fn inv(list: &[(u32, i32)]) -> BTreeMap<FormId, i32> {
         list.iter().map(|&(i, n)| (FormId(i), n)).collect()
+    }
+
+    #[test]
+    fn a_guest_sends_both_sides_of_a_companion_exchange_from_the_played_world() {
+        use crate::sim::test_world::{item_base, placed, sim};
+
+        let actor = FormId(0x901);
+        let (take, give) = (FormId(0x902), FormId(0x903));
+        let mut state = sim(
+            vec![item_base(take.0), item_base(give.0)],
+            vec![placed(actor.0, FormId::PLAYER_BASE.0)],
+        );
+        state.world.add_item(FormId::PLAYER_REF, give, 3).unwrap();
+        let list = Msg::InvList { actor: actor.0, open: true, items: vec![(take.0, 2)] };
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<GuestSide>()
+            .insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(state)
+            .insert_resource(Tables {
+                on: true,
+                me: Some(1),
+                actions_in: vec![(0, 1, game::COMPANION, list.encode())],
+                ..Default::default()
+            })
+            .add_systems(Update, guest);
+        app.update();
+        {
+            let mut state = app.world_mut().resource_mut::<SimState>();
+            assert_eq!(state.world.transfer(actor, FormId::PLAYER_REF, take, 1).unwrap(), 1);
+            assert_eq!(state.world.transfer(FormId::PLAYER_REF, actor, give, 2).unwrap(), 2);
+        }
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        let sent = &app.world().resource::<Tables>().actions_out;
+        let moves = Msg::InvMoves { actor: actor.0, moves: vec![(take.0, 1, true), (give.0, 2, false)] };
+        assert_eq!(sent, &[(0, game::COMPANION, moves.encode())]);
     }
 
     #[test]
