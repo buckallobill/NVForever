@@ -61,7 +61,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   - An orange sweep (VATS mode's look) is the signal to draw. Each game judges its own shot
     against the other's body, and the challenger's game says who landed first.
   - No damage is done: the host drops hits on the opponent while the duel lasts. The loser is
-    knocked down and thrown back in its own game; the others see it lying through its ordinary state, not thrown the same.
+    knocked down and thrown back in its own game; the others see it lying through its ordinary state,
+    its body thrown there with the velocity its game told (`Msg::Thrown`), so it may land a little
+    differently on each screen. The loser's camera follows the body from the winner's side until
+    it is up.
   - A duel ends when either player goes. There is no stake (that is the minigames' piece).
 - **Trade**:
   - Each player browses what the other carries and asks for items, on the barter menu's

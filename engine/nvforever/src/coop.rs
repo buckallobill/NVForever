@@ -2911,6 +2911,14 @@ pub(super) fn note_bad(coop: &mut Coop) {
     }
 }
 
+fn forget_throw(id: u8, host: bool, social: &mut nvf_play::coop_social::Social, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_social::wire::Msg, coop_tables::game};
+    let old = |from, kind, blob: &[u8]| from == id && kind == game::SOCIAL && matches!(Msg::decode(blob), Some(Msg::Thrown { .. }));
+    social.throws.remove(&id);
+    tables.actions_in.retain(|a| !old(a.0, a.2, &a.3));
+    inbox.retain(|(from, item)| !nvf_coop::action::Action::decode(item).is_some_and(|a| old(if host { *from } else { a.from }, a.game, &a.blob)));
+}
+
 /// What the link heard: who joined, left, came back; the others' states and looks; the
 /// host's world for a guest, and a guest's acts in it for the host, checked first.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -2926,6 +2934,7 @@ fn take_events(
     (mut opened, mut locked_out): (MessageReader<LockOpened>, MessageReader<nvf_play::terminal::TerminalLockedOut>),
     (solo, mut knock, creator, player): (Option<Res<nvf_play::save::SoloBase>>, Option<ResMut<crate::player_knockdown::PlayerKnockdown>>, Option<Res<nvf_play::creator::CreatorData>>, Option<Res<Player>>),
     loc: Option<Res<Location>>,
+    (mut social, mut tables): (Option<ResMut<nvf_play::coop_social::Social>>, Option<ResMut<nvf_play::coop_tables::Tables>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -2957,6 +2966,11 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
     for e in link.events() {
+        if let Event::Left(id) | Event::Restarted { id } = &e {
+            if let (Some(s), Some(t)) = (social.as_deref_mut(), tables.as_deref_mut()) {
+                forget_throw(*id, is_host, s, t, &mut coop.actions_in);
+            }
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             coop.repl.forget_checkpoint_guest(id);
@@ -5673,6 +5687,9 @@ fn downed(
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     (target, mut screen, kit, mut downed_players): (Res<nvf_play::activate::Target>, ResMut<nvf_play::coop_downed::DownedScreen>, Option<Res<nvf_play::coop_mates::ReviveKit>>, Option<ResMut<nvf_play::coop_downed::DownedPlayers>>),
     lobby: Option<Res<nvf_play::lobby_settings::LobbySettings>>,
+    mut social: Option<ResMut<nvf_play::coop_social::Social>>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut corpses: Query<&mut crate::ragdoll::Corpse>,
 ) {
     let coop = &mut *coop;
     let in_coop = coop.link.is_some();
@@ -5712,6 +5729,17 @@ fn downed(
     // The host's lobby row counts for every player (a guest reads the host's value).
     let wait = lobby.as_deref().map_or(RESPAWN_AFTER, |l| l.number("respawn-wait") as f32);
     downed_body(coop, &mut rt.game, sim, &player, &loc, &input, (&target, kit.as_deref().unwrap_or(&no_kit)), &mut corner, &mut travel, &mut hits, &mut shown, (now, wait));
+    if let Some(social) = social.as_deref_mut().filter(|s| !s.throws.is_empty()) {
+        throw_peers(&coop.peers, &mut rt.game, &mut social.throws, now, |root, r, v| {
+            let Some(e) = root else { return false };
+            let Ok(mut body) = corpses.get_mut(e) else { return false };
+            if !body.live {
+                body.velocity = v;
+                return true;
+            }
+            phys.as_deref_mut().is_some_and(|p| p.world.launch_ragdoll(r, v))
+        });
+    }
     if screen.0 != shown {
         screen.0 = shown;
     }
@@ -5727,6 +5755,29 @@ fn downed(
             d.alone = alone;
         }
     }
+}
+
+/// Throw the bodies of the players thrown in their own games (a duel's loser,
+/// `coop_social::Social::throws`) with the velocity told, once they lie here. The throw and
+/// the lying state (`flag::LYING`) travel apart and come in either order: a throw waits for
+/// the fall and never causes one, and `fallen` (its root, reference and velocity) throws a
+/// body that fell already; before that the knockdown's shove does, as an NPC's. A throw for
+/// a player down, being revived or getting up is dropped.
+fn throw_peers(peers: &BTreeMap<u8, Peer>, g: &mut fnv_game::Game, throws: &mut BTreeMap<u8, (f32, [f32; 3])>, now: f32, mut fallen: impl FnMut(Option<Entity>, u32, [f32; 3]) -> bool) {
+    throws.retain(|id, (_, v)| {
+        let Some(p) = peers.get(id) else { return false };
+        if p.down || p.rising.is_some() || p.lost || (!p.knocked && now < p.getup_until) {
+            return false;
+        }
+        let r = p.reference(*id);
+        let Some(k) = g.extra.get_mut(&FormId(r)).and_then(|e| e.knocked_out.as_mut()).filter(|k| p.knocked && k.lying()) else { return true };
+        let late = fallen(p.root, r, *v);
+        if !late {
+            k.shove = Some(*v);
+        }
+        info!("co-op: {} is thrown at ({:.0}, {:.0}, {:.0}) units/s here too{}", label(*id, &p.name), v[0], v[1], v[2], if late { ", its body fallen already" } else { "" });
+        false
+    });
 }
 
 /// Whether the Activate press respawns a downed player now: not on the frame they went down
@@ -7471,6 +7522,62 @@ mod tests {
         assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
         // And nothing more happens while the host's stays up.
         assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+    }
+
+    #[test]
+    fn a_new_occupant_does_not_inherit_a_duel_throw() {
+        use nvf_play::{coop_social::wire::Msg, coop_tables::game};
+        let mut social = nvf_play::coop_social::Social::default();
+        let mut tables = nvf_play::coop_tables::Tables::default();
+        let mut inbox = Vec::new();
+        for id in [1, 2] {
+            social.throws.insert(id, (0.0, [10.0; 3]));
+            let blob = Msg::Thrown { nonce: 7, velocity: [10; 3] }.encode();
+            tables.actions_in.push((id, 0, game::SOCIAL, blob.clone()));
+            let a = nvf_coop::action::Action { game: game::SOCIAL, from: id, table: 0, blob };
+            inbox.push((0, a.encode().unwrap()));
+        }
+        forget_throw(1, false, &mut social, &mut tables, &mut inbox);
+        assert_eq!(social.throws.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(tables.actions_in.len(), 1);
+        assert_eq!(tables.actions_in[0].0, 2);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(nvf_coop::action::Action::decode(&inbox[0].1).unwrap().from, 2);
+    }
+
+    /// A duel's loser is thrown in the others' games with the velocity its own told,
+    /// whichever of the throw and the lying state comes first; the throw alone knocks
+    /// nobody down, and one told once it gets up is dropped (#5983).
+    #[test]
+    fn a_players_throw_reaches_its_body_here_once_it_lies() {
+        const V: [f32; 3] = [-226.0, 226.0, 180.0];
+        let told = || BTreeMap::from([(1u8, (0.0, V))]);
+        let mut g = bare_game();
+        let mut peers = BTreeMap::from([(1u8, Peer::default())]);
+        let r = FormId(peers[&1].reference(1));
+        let mut throws = told();
+        throw_peers(&peers, &mut g, &mut throws, 1.0, |_, _, _| panic!("not lying"));
+        assert!(throws.len() == 1 && g.knockout(r).is_none(), "it waits for the fall");
+        let lie = |g: &mut fnv_game::Game| g.extra.entry(r).or_default().knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
+        lie(&mut g);
+        peers.get_mut(&1).unwrap().knocked = true;
+        throw_peers(&peers, &mut g, &mut throws, 1.0, |_, _, _| false);
+        assert!(throws.is_empty());
+        assert_eq!(g.take_shove(r), Some(V), "the fall takes it");
+        // Told after its body fell: that body is thrown, and no second shove waits.
+        let (mut throws, mut seen) = (told(), None);
+        throw_peers(&peers, &mut g, &mut throws, 1.0, |_, id, v| {
+            seen = Some((id, v));
+            true
+        });
+        assert_eq!((seen, g.take_shove(r), throws.len()), (Some((r.0, V)), None, 0));
+        // Getting up already.
+        let p = peers.get_mut(&1).unwrap();
+        p.knocked = false;
+        p.getup_until = 5.0;
+        let mut throws = told();
+        throw_peers(&peers, &mut g, &mut throws, 1.0, |_, _, _| panic!("getting up"));
+        assert!(throws.is_empty());
     }
 
     /// Lying here however it came to (a knock-down this game started itself, with no
