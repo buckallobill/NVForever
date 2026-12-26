@@ -3618,6 +3618,10 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
+fn lingering_flags(dead: bool, knocked: bool, seated: bool) -> u8 {
+    if dead { npc_flag::DEAD } else if knocked { npc_flag::KNOCKED } else if seated { npc_flag::SEATED } else { 0 }
+}
+
 /// How far (level distance, game units) a body held down in a mod's rig, or knocked down,
 /// lies from its character before the guests are told the body's place [design: a fall on
 /// the spot stays as it was].
@@ -3872,13 +3876,14 @@ fn share_npcs(
             let dead = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId(r)));
             let level = actor_world.as_deref().map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(r));
             // Its furniture as its AI has it, as for the undrawn above.
-            let furniture = res.furniture_of(r).filter(|_| !dead);
+            let down = knocked(r);
+            let furniture = res.furniture_of(r).filter(|_| !dead && !down);
             npcs.push(NpcState {
                 reference: r,
                 feet,
                 heading,
                 pitch: 0.0,
-                flags: if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 },
+                flags: lingering_flags(dead, down, furniture.is_some()),
                 weapon: 0,
                 attacks: coop.npc_attacks.get(&r).copied().unwrap_or(0),
                 blocks: 0,
@@ -6842,7 +6847,9 @@ mod tests {
         assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), true)]);
         assert!(lying(&g, EDE) && g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "down and held down here");
         // Still down on the host: no change, and this game's own clock does not get it up.
-        npcs.get_mut(&EDE).unwrap().heard(0.2, ede_state(at, npc_flag::KNOCKED));
+        let flags = lingering_flags(false, true, false);
+        npcs.get_mut(&EDE).unwrap().heard(0.2, ede_state(at, flags));
+        assert_eq!(lingering_flags(true, true, false), npc_flag::DEAD);
         assert!(follow_knockdowns(&mut g, &npcs).is_empty());
         g.time += 60.0;
         let _ = g.tick_knockouts(1.0);
