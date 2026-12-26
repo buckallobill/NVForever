@@ -83,6 +83,8 @@ struct Phase3aInner {
     local_manifests: Vec<LocalModManifest>,
     /// Peer manifests received during handshake, keyed by peer_id.
     peer_manifests: BTreeMap<u32, Vec<ModManifestWire>>,
+    /// How the mods compare, from the two above alone: emptied whenever either changes.
+    mod_sync: std::sync::OnceLock<Vec<ModSyncEntry>>,
     /// Replicated KV tables: `(mod_id, table_key, entry_key) -> value`.
     replicated_state: BTreeMap<(String, String, String), Vec<u8>>,
     /// Replicated entities: `(mod_id, entity_key) -> InterpolatedEntity`.
@@ -450,7 +452,9 @@ impl Phase3aBridge {
     }
 
     pub fn set_local_manifests(&self, manifests: Vec<LocalModManifest>) {
-        self.lock().local_manifests = manifests;
+        let mut inner = self.lock();
+        inner.local_manifests = manifests;
+        inner.mod_sync = Default::default();
     }
 
     pub fn local_manifests(&self) -> Vec<LocalModManifest> {
@@ -536,6 +540,7 @@ impl Phase3aBridge {
                 || !matches!(&packet.wire, CodemodWireMsg::Inventory(_))
         });
         inner.peer_manifests.remove(&peer_id);
+        inner.mod_sync = Default::default();
         inner.peers.retain(|p| p.peer_id != peer_id);
         inner.inbound_limiter.retain(|(p, _), _| *p != peer_id);
         EventV03::PeerLeft { peer_id }
@@ -552,6 +557,7 @@ impl Phase3aBridge {
         inner.local_peer_id = 0;
         inner.peers.clear();
         inner.peer_manifests.clear();
+        inner.mod_sync = Default::default();
         inner.inbound_limiter.clear();
         inner.outbound.clear();
         if was_client {
@@ -725,6 +731,7 @@ impl Phase3aBridge {
             CodemodWireMsg::Inventory(_) | CodemodWireMsg::RidePower(_) => return events,
             CodemodWireMsg::ManifestHandshake { mods } => {
                 inner.peer_manifests.insert(authoritative_sender, mods);
+                inner.mod_sync = Default::default();
             }
             CodemodWireMsg::ChannelMsg {
                 mod_id,
@@ -1318,7 +1325,7 @@ impl Phase3aHost for Phase3aBridge {
             is_host: inner.is_host,
             local_peer_id: inner.local_peer_id,
             peers: inner.peers.clone(),
-            mod_sync: inner.compute_mod_sync(),
+            mod_sync: inner.mod_sync.get_or_init(|| inner.compute_mod_sync()).clone(),
         }
     }
 
@@ -1675,6 +1682,8 @@ mod tests {
         // Verify manifest handshake status on host: Matching, VersionMismatch, Missing!
         let host_status = host_bridge.lobby_status();
         assert!(host_status.connected && host_status.is_host);
+        // The comparison is kept between reads and made again after each change.
+        assert_eq!(host_status.mod_sync, host_bridge.lock().compute_mod_sync());
         let find_sync = |id: &str| {
             host_status
                 .mod_sync
@@ -2192,5 +2201,30 @@ mod tests {
         send(3, beyond, turned);
         assert_eq!(drawn().pos, beyond);
         assert_eq!(drawn().rot, turned);
+    }
+
+    #[test]
+    fn the_kept_mod_comparison_follows_every_change() {
+        let bridge = Phase3aBridge::new();
+        let mine = |version: &str| vec![LocalModManifest { mod_id: "ride".into(), version: version.into(), api: "0.3".into(), sha256: [1; 32] }];
+        let theirs = |version: &str| CodemodWireMsg::ManifestHandshake {
+            mods: vec![ModManifestWire { mod_id: "ride".into(), version: version.into(), api: "0.3".into(), sha256: [1; 32] }],
+        };
+        let status = |peer: u32| bridge.lobby_status().mod_sync.into_iter().find(|m| m.peer_id == peer).map(|m| m.status);
+        bridge.set_local_manifests(mine("1"));
+        bridge.update_lobby_meta(true, true, 0, Vec::new());
+        assert_eq!(status(1), None);
+        bridge.ingest_wire(1, true, theirs("1"));
+        assert_eq!(status(1), Some(ModSyncStatus::Matching), "a peer's list came");
+        bridge.ingest_wire(1, true, theirs("2"));
+        assert_eq!(status(1), Some(ModSyncStatus::VersionMismatch), "another list from it");
+        bridge.set_local_manifests(mine("2"));
+        assert_eq!(status(1), Some(ModSyncStatus::Matching), "the mods here changed");
+        bridge.on_peer_left(1);
+        assert_eq!(status(1), None, "it left");
+        bridge.ingest_wire(2, true, theirs("2"));
+        assert_eq!(status(2), Some(ModSyncStatus::Matching));
+        bridge.on_disconnected();
+        assert_eq!(status(2), None, "the link is gone");
     }
 }
