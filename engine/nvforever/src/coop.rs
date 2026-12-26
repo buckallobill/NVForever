@@ -3015,7 +3015,15 @@ fn take_events(
             Event::JoinRejected(err) => {
                 refusal = Some(err);
             }
-            Event::Restarted { id } => coop.restart_peer(id, &mut fighters),
+            Event::Restarted { id } => {
+                coop.restart_peer(id, &mut fighters);
+                // The same player in its slot, so no "joined": split screen's player 2 after a
+                // pick or a load, a guest whose game started again (#10062).
+                if is_host {
+                    let name = coop.peers.get(&id).map_or_else(|| label(id, ""), |p| label(id, &p.name));
+                    info!("co-op: {name} came back: its game started again, the same player");
+                }
+            }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() {

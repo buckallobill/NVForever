@@ -1785,6 +1785,8 @@ struct Core {
     /// Melee blows' knockbacks pushing actors (`nvf_play::combat::Knockback`), each with
     /// where the actor's feet were when it began ([`Core::knock`]).
     knocks: HashMap<u32, knock_run::KnockRun>,
+    /// The dead a script moved, and where to, for `ragdoll.rs` ([`Residents::take_bodies_moved`]).
+    bodies_moved: Vec<(u32, [f32; 3])>,
     /// Knockbacks whose time was up when a new blow replaced them, with the feet then: told
     /// as finished by the next [`Core::knock`], which has the game state to say so.
     knocks_over: Vec<(knock_run::KnockRun, [f32; 3])>,
@@ -1982,6 +1984,11 @@ pub struct Residents {
 /// Standalone packages own their simulation; in play mode `SimState` owns it
 /// [design: `drive`]. Shared by drawing and prefetch so neither selects a stale world.
 impl Residents {
+    /// The dead a script moved since this was last asked, and where to.
+    pub(crate) fn take_bodies_moved(&mut self) -> Vec<(u32, [f32; 3])> {
+        std::mem::take(&mut self.core.bodies_moved)
+    }
+
     /// Apply pending Code Mods 0.2 Phase 2C `ai-patrols` directives into `fnv_ai::Ai`.
     pub fn apply_codemod_ai(
         &mut self,
@@ -2372,6 +2379,7 @@ impl Residents {
             carry_broken: HashSet::new(),
             carries: [0; 2],
             knocks: HashMap::new(),
+            bodies_moved: Vec::new(),
             knocks_over: Vec::new(),
             knock_trace: std::env::var_os(nvf_play::MeleeKnockbackAid::ENV).is_some(),
             knock_travel: HashMap::new(),
@@ -3086,6 +3094,11 @@ impl Core {
         self.brought.brought_onto_navmesh(game, nav, phys.as_deref_mut());
         let refs = game.world.placed;
         for (id, ours) in self.ai.moved_by_scripts(game) {
+            if id != FormId::PLAYER_REF && game.is_dead(id) {
+                if let Some(at) = game.world.peek(id).map(|s| s.pos) {
+                    self.bodies_moved.push((id.0, at));
+                }
+            }
             // An actor a script made (PlaceAtMe) is in no plugin's table of placed
             // references, yet the AI looks after it (`ours`): it is moved as any other.
             // Left out here, its character stayed where it was made, and the walker, which

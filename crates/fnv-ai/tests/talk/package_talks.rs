@@ -329,6 +329,38 @@ fn a_script_package_that_has_said_its_line_to_an_actor_is_over() {
     }
 }
 
+/// #8343, Orris's shape: a script gives an actor a Dialogue package that greets the player
+/// and whose end script asks for a new choice. It has its next package as soon as the
+/// conversation has closed; with no such call it stays for the hold, as before. The test
+/// plays the end script: EvaluatePackage in the frame the package is done.
+#[test]
+fn a_script_package_that_greeted_the_player_goes_when_its_end_script_asks() {
+    for asks in [true, false] {
+        let f = fixture();
+        let mut s = elder_sim(&f);
+        s.run(1.0);
+        call(&mut s, "AddScriptPackage", ELDER, &[ArgValue::Value(Value::Ref(P_DOCTOR_GREET))]);
+        for _ in 0..200 {
+            if s.game.dialogue_actor() == Some(ELDER) {
+                break;
+            }
+            s.run(0.25);
+        }
+        assert_eq!(s.game.dialogue_actor(), Some(ELDER), "{:?}", s.events());
+        assert_eq!(current(&s, ELDER), Some(P_DOCTOR_GREET));
+        s.game.end_dialogue();
+        for _ in 0..4 {
+            s.game.tick();
+            s.ai.update(&mut s.game, &s.nav, 0.25);
+            if asks && s.game.extra[&ELDER].package_goal_met_at == Some(s.game.time) {
+                call(&mut s, "EvaluatePackage", ELDER, &[]);
+            }
+        }
+        assert_eq!(current(&s, ELDER) != Some(P_DOCTOR_GREET), asks, "{:?}", s.game.extra[&ELDER]);
+        assert_eq!(s.game.extra[&ELDER].script_package.is_none(), asks);
+    }
+}
+
 /// With a schedule duration still running the finished script package stays, as any does.
 #[test]
 fn a_script_talk_package_with_time_left_stays() {

@@ -5345,6 +5345,40 @@ fn a_rooted_actor_in_combat_turns_to_its_target_in_place() {
     assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].activity, Activity::None);
 }
 
+/// #10064: a seated actor a script sets on a target gets up at once and stands there: it
+/// has its target, and sets off after it, only once it is off its seat, however long the
+/// getting-off clip takes (the test plays the engine's seat).
+#[test]
+fn a_seated_actor_given_startcombat_gets_up_before_it_fights() {
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR, R_SB_NOTHING]);
+    let (actor, foe) = (FormId(R_TO_CHAIR), FormId(R_SB_NOTHING));
+    for _ in 0..200 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(0.5);
+    }
+    let chair = s.ai.agents[&actor].using.expect("seated");
+    let seat = |state| Some(fnv_game::game::FurnitureUse { reference: chair, marker_id: 11, state });
+    s.game.set_furniture_use(actor, seat(3));
+    let feet = s.feet(R_TO_CHAIR);
+    let opcode = s.game.data.table.by_name("StartCombat").unwrap();
+    let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode, on: Some(actor), self_ref: Some(actor), action_ref: None, quest: None, inst: None, in_condition: false };
+    s.game.call_function(&ctx, &[ArgValue::Value(Value::Ref(foe.0))]);
+    assert!(s.game.awaits_target(actor));
+    s.run(0.5);
+    assert_eq!(s.ai.agents[&actor].using, None, "it gets up");
+    s.game.set_furniture_use(actor, seat(4));
+    s.run(4.0);
+    assert!(s.game.awareness.state(actor).in_combat() && s.game.combat_target_of(actor).is_none());
+    assert_eq!(s.feet(R_TO_CHAIR), feet, "it stays by its seat");
+    s.game.set_furniture_use(actor, None);
+    s.run(1.0);
+    assert_eq!(s.game.combat_target_of(actor), Some(foe));
+}
+
 /// A rooted actor given a script's UseWeapon (HELIOS One's ARCHIMEDES turret, #2544)
 /// uses it from where it stands: the use is in place at once, and it turns to the use's
 /// target, out of combat too, where it stays. Before, a rooted actor's use never got in

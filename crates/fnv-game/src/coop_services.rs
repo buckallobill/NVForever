@@ -114,6 +114,10 @@ pub struct Services {
     /// sends a trespass alarm: a casino's security once the player is checked (VTopsSecurity
     /// 0x001292AC, SCPT 0x00129292). Starting one moves no story.
     pub watches: BTreeSet<FormId>,
+    /// The variables (quest, index) by which the lines ask whether the player is addicted: the
+    /// stage of one of [`Services::quests`] that removes spells sets them to 0 (`addicted` of
+    /// the quest Generic 0x000038B2, cleared by VDoctors' stage 20 [observed: FalloutNV.esm]).
+    pub addicted: BTreeSet<(FormId, u16)>,
     /// The lines a guest may buy a doctor's service with, or be checked at a casino's door with.
     pub lines: BTreeSet<FormId>,
 }
@@ -128,6 +132,22 @@ fn quests_written(data: &GameData, u: UnitId) -> Vec<FormId> {
                 if data.is_quest(FormId(f)) {
                     out.push(FormId(f));
                 }
+            }
+        }
+    });
+    out
+}
+
+/// The quest variables a unit sets to the number 0.
+fn cleared(data: &GameData, u: UnitId) -> Vec<(FormId, u16)> {
+    let c = data.unit(u);
+    let mut out = Vec::new();
+    c.program.walk(&mut |st| {
+        let Stmt::Set { target: VarRef { on: Some(on), var: VarSlot::Local { index, .. } }, expr } = st else { return };
+        let zero = matches!(expr.0.as_slice(), [Token::Num { value, .. }] if *value == 0.0);
+        if let (true, Some(RefSlot::Form(f))) = (zero, c.unit.slot(*on)) {
+            if data.is_quest(FormId(f)) {
+                out.push((FormId(f), *index));
             }
         }
     });
@@ -347,6 +367,12 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
         })
         .map(|(q, _)| *q)
         .collect();
+    let addicted: BTreeSet<(FormId, u16)> = quests
+        .iter()
+        .flat_map(|q| data.quests[q].stages.values().flatten().filter_map(|e| e.unit))
+        .filter(|&u| calls(data, u).contains_key(&REMOVE_SPELL))
+        .flat_map(|u| cleared(data, u))
+        .collect();
     let scripts: BTreeSet<FormId> = data
         .scripts
         .iter()
@@ -464,7 +490,7 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
         })
         .map(|(i, _)| *i)
         .collect();
-    Services { quests, scripts, doctors, procedures, talk_state, checkpoints, watches, lines }
+    Services { quests, scripts, doctors, procedures, talk_state, checkpoints, watches, addicted, lines }
 }
 
 /// The actor a line belongs to (`crate::coverage::line_actor`): its fixed speaker, else

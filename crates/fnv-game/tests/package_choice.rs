@@ -848,6 +848,42 @@ fn a_finished_script_package_stays_current_for_its_hold() {
     assert!(g.extra[&a].script_package.is_none());
 }
 
+/// #8343, Orris: EvaluatePackage as a script Dialogue package that talked to the player is
+/// done (its end script's) lets it go at once. Not one asked for later, not one that talks
+/// to somebody else by this rule, and not a package of another type.
+#[test]
+fn a_script_talk_with_the_player_goes_when_its_end_asks_for_a_new_choice() {
+    use fnv_game::functions::Ctx;
+    use fnv_game::package::{PackageType, Target, TargetKind};
+    use fnv_script::vm::{ArgValue, Value};
+    let to = |r: FormId| Some(Target { kind: TargetKind::Reference(Some(r)), count_distance: 100 });
+    for (ty, target, later, goes) in [
+        (PackageType::Dialogue, to(FormId::PLAYER_REF), 0.0, true),
+        (PackageType::Dialogue, to(FormId::PLAYER_REF), 2.0, false),
+        (PackageType::Dialogue, to(id(REF_A)), 0.0, false),
+        (PackageType::Travel, to(FormId::PLAYER_REF), 0.0, false),
+    ] {
+        let mut f = fixture();
+        let def = f.data.package_defs.get_mut(&id(P_MORNING)).unwrap();
+        (def.ty, def.target) = (ty, target);
+        let mut g = game(&f, Some(10.0));
+        let a = id(REF_A);
+        let call = |g: &mut Game, op: u16, args: &[ArgValue]| {
+            let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(a), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+            g.call_function(&ctx, args);
+        };
+        let evaluate = g.data.table.by_name("EvaluatePackage").unwrap();
+        call(&mut g, 0x1097, &[ArgValue::Value(Value::Ref(P_MORNING))]);
+        call(&mut g, evaluate, &[]);
+        assert_eq!(g.extra[&a].current_package, Some(id(P_MORNING)), "not done yet");
+        g.package_goal_met(a);
+        g.time += later;
+        call(&mut g, evaluate, &[]);
+        assert_eq!(g.extra[&a].script_package.is_none(), goes, "{ty:?} {target:?} {later}");
+        assert_eq!(g.extra[&a].current_package != Some(id(P_MORNING)), goes);
+    }
+}
+
 /// The same script package added again after its goal was met, before any choice dropped
 /// it, begins afresh: its goal is forgotten and the AI is asked to take it up anew. Added
 /// again while it still runs, nothing changes (issue #2424: the Lucky 38 elevator's

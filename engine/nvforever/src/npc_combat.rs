@@ -2312,6 +2312,12 @@ pub(crate) fn fight(
                 UseHold::Free => {}
             }
             let Some(aw) = g.awareness.get(me).filter(|a| matches!(a.state, State::Combat | State::Lost)) else { continue };
+            // The target a script's StartCombat gave it is still to come (#10064). A coward
+            // is off at once: the Silver Rush customer's fight is over before that.
+            if aw.awaits_target() && !g.always_flees(me) {
+                continue;
+            }
+            let Some(aw) = g.awareness.get(me) else { continue };
             // The target it detects; just after losing sight of it (still in Combat, not
             // yet Lost), the one detected last, so it keeps its distance to close in
             // (`fnv_ai::alert`) instead of standing where it cannot see [design: the
