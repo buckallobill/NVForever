@@ -9,6 +9,11 @@ const KEY: &str = "shared_trunks_v1";
 pub(super) const TAG: u8 = 25;
 type Groups = Vec<(Extra, i32)>;
 
+/// [design] This game's journal is full of transfers that are not in both saves yet.
+const JOURNAL_FULL: &str = "Nothing moved: too much is not saved yet. Both players should save.";
+/// [design] The host's no before an offer. It does not say which of the two it was.
+const HOST_DECLINED: &str = "Nothing moved: out of reach, or both players should save first.";
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
@@ -267,6 +272,8 @@ pub(super) struct Journal {
     rows: BTreeMap<Id, Row>,
     sweep: Option<Instant>,
     cursor: Option<Id>,
+    /// Why the last request came to nothing, for the player to read.
+    pub(super) notice: Option<&'static str>,
 }
 
 impl Journal {
@@ -283,7 +290,11 @@ impl Journal {
 
     pub(super) fn begin(&mut self, guest: &mut GuestTrunks, net: u64, car: &str, base: u32, count: i32, store: Option<Extra>) -> bool {
         let ask = Proposal { car: car.to_owned(), base: FormId(base), count, store };
-        if !ask.valid() || !self.room() {
+        if !ask.valid() {
+            return false;
+        }
+        if !self.room() {
+            self.notice = Some(JOURNAL_FULL);
             return false;
         }
         if self.run == 0 || guest.next_req == u32::MAX {
@@ -373,6 +384,7 @@ impl Journal {
                 let r = self.rows.get_mut(&id).filter(|r| !r.host)?;
                 if r.step == Step::Asking && !r.timed_out(Instant::now()) {
                     if ticket == 0 {
+                        self.notice = Some(HOST_DECLINED);
                         if give(inv, r.ask.base, &r.recovery()) {
                             self.rows.remove(&id);
                         }
@@ -558,7 +570,6 @@ impl Journal {
                 .filter(|r| !r.host && r.ticket == *ticket && r.step == Step::Accepted && r.ask.store.is_some()
                     && r.ask.accepts(g) && total(g) < r.ask.count)
                 .map(|_| (id.net, total(g))),
-            Packet::Ready(id, 0) => self.rows.get(id).filter(|r| !r.host && r.step == Step::Asking && r.ask.store.is_some()).map(|_| (id.net, 0)),
             _ => None,
         };
         if let Ok(inv) = sim.world.inventory_mut(FormId::PLAYER_REF) {
@@ -860,6 +871,25 @@ mod tests {
         share.load_trunks(&body.engine);
         let r = &share.journal.rows[&ID];
         assert!(r.saved && !r.settled(), "the host does not know of this save yet");
+    }
+
+    #[test]
+    fn a_refusal_for_want_of_room_says_what_to_do() {
+        for store in [false, true] {
+            let (_, mut g, _) = offered(store);
+            let mut pack = Inventory::new();
+            assert!(g.guest(Packet::Ready(ID, 0), &mut pack).is_none());
+            assert_eq!(pack.count(ITEM), if store { 5 } else { 0 });
+            assert_eq!(g.notice.take(), Some(HOST_DECLINED));
+            for req in 1..=CAP as u32 {
+                let id = Id { req, ..ID };
+                g.rows.insert(id, Row::new(id, ask(true), None));
+            }
+            let mut out = GuestTrunks::default();
+            assert!(!g.begin(&mut out, ID.net, "cart", ITEM.0, 1, store.then(worn)));
+            assert_eq!(g.notice.take(), Some(JOURNAL_FULL));
+            assert!(out.out.is_empty());
+        }
     }
 
     fn replay(j: &mut Journal, p: Packet) -> Option<Packet> {

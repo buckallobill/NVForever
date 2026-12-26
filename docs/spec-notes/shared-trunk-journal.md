@@ -51,3 +51,7 @@ units depend on it. A guest that never heard such an answer gets a held store ba
 after the week. A row that moved units goes only once both sides have said they saved
 it. That stays true when the link ends. On a new link the guest asks for each decision
 once more, in case the host went back to an older save, and lets go of none for that.
+
+[design] A refused request says so in the trunk's menu, or in the corner once that is
+closed. The host's refusal does not tell a full journal from a trunk out of reach, so
+the line names both.

@@ -1250,10 +1250,11 @@ type SyncWorld<'w> = (
     Option<Res<'w, crate::codemods::Launch>>,
 );
 
-/// The open menu and the container-open message [`sync`] drives for a guest.
+/// The open menu, the container-open message and the corner lines [`sync`] drives for a guest.
 type SyncUi<'w> = (
     Option<ResMut<'w, ActiveMenu>>,
     MessageWriter<'w, crate::OpenContainer>,
+    Option<ResMut<'w, crate::corner_messages::CornerMessages>>,
 );
 
 /// The current and next play state, which [`sync`] reads and may change for a guest.
@@ -1265,7 +1266,7 @@ type SyncPlayState<'w> = (
 /// The shared vehicles and trunks, each frame (module notes).
 pub(crate) fn sync(
     (time, mut share, mut tables, bridge, mut sim, launch): SyncWorld,
-    (mut active_menu, mut open_container): SyncUi,
+    (mut active_menu, mut open_container, corner): SyncUi,
     (state, mut next_state): SyncPlayState,
 ) {
     let share = &mut *share;
@@ -1312,6 +1313,16 @@ pub(crate) fn sync(
         Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
         Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
         Role::Off => {}
+    }
+    if let Some(line) = share.journal.notice.take() {
+        // In the trunk's own menu, or in the corner once that is closed.
+        let view = share.view.as_ref().map(|v| v.container);
+        if let Some(m) = active_menu.as_deref_mut().and_then(|a| a.0.as_mut())
+            .filter(|m| matches!(m.mode, Mode::Container(id) if Some(id) == view)) {
+            m.refusal = Some(line.into());
+        } else if let Some(mut corner) = corner {
+            corner.push(crate::corner_messages::Note { text: line.into(), ..default() });
+        }
     }
 }
 
