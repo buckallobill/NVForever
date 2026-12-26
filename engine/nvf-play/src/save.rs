@@ -958,6 +958,7 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
     }
+    guest_loot::protect_visit(world);
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
     // Test aid: this save reads as one a nightly of this release made (smoke
@@ -984,8 +985,7 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
             taken = undone.items;
             // The markers this game found by walking near them since it was kept (#7744).
             let found_here = world.get_resource::<crate::pipboy::data::DataState>().map(|d| d.found_since_kept().clone()).unwrap_or_default();
-            let mut e = guest_engine(&solo.engine, &engine, &mut now.player, &found_here);
-            guest_loot::protect_visit(&mut e, world, solo);
+            let e = guest_engine(&solo.engine, &engine, &mut now.player, &found_here);
             (solo.game.clone().with_character_of(&now), e)
         }
         None => (game, engine),

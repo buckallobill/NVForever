@@ -257,22 +257,26 @@ impl GuestLoot {
     }
 }
 
-/// A script may mark an item after the pickup reader ran. Apply the
-/// protection to the outgoing visit only, before the live flags disappear.
-pub(super) fn protect_visit(engine: &mut EngineSnapshot, world: &World, solo: &Solo) {
-    let (Some(loot), Some(sim)) = (world.get_resource::<GuestLoot>(), world.get_resource::<SimState>()) else { return };
-    let Some(host) = loot.last_private_host.as_deref() else { return };
-    let Some(visit) = engine.extra.get_mut(KEY).and_then(|v| v.get_mut("visits")).and_then(|v| v.get_mut(host)) else { return };
-    let Ok(mut takes) = serde_json::from_value::<Takes>(visit.clone()) else { return };
-    takes.loose.retain(|&id| !sim.refs.get(id).is_some_and(|p| temporary_quest(sim, solo, p.base)));
-    for entry in takes.containers.values_mut() {
-        for (&item, limit) in &mut entry.least {
-            if temporary_quest(sim, solo, item) {
-                *limit = None;
+/// [design] A late flag protects the source for later saves of this visit
+/// too, just like a flag present when the pickup was first recorded.
+pub(super) fn protect_visit(world: &mut World) {
+    if !world.contains_resource::<GuestLoot>() {
+        return;
+    }
+    world.resource_scope(|world, mut loot: Mut<GuestLoot>| {
+        let Some(solo) = world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) else { return };
+        let Some(sim) = world.get_resource::<SimState>() else { return };
+        let GuestLoot { last_private_host, visits, .. } = &mut *loot;
+        let Some(takes) = last_private_host.as_deref().and_then(|host| visits.get_mut(host)) else { return };
+        takes.loose.retain(|&id| !sim.refs.get(id).is_some_and(|p| temporary_quest(sim, solo, p.base)));
+        for entry in takes.containers.values_mut() {
+            for (&item, limit) in &mut entry.least {
+                if temporary_quest(sim, solo, item) {
+                    *limit = None;
+                }
             }
         }
-    }
-    *visit = serde_json::json!(takes);
+    });
 }
 
 fn placed_item(sim: &SimState, id: FormId) -> bool {

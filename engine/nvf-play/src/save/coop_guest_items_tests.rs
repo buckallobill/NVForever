@@ -145,6 +145,11 @@ fn flags_set_after_pickup_survive_story_undo_as_source_protection() {
         g.world.set_quest_object(ROUNDS, true);
         g.coop_story.record_items(&[], &[(JUNK, Extra::default(), 1), (ROUNDS, Extra::default(), 3)]);
     });
+    let _ = save(&mut world, "flagged");
+    on_game(&mut world, |g| {
+        g.world.set_quest_object(JUNK, false);
+        g.world.set_quest_object(ROUNDS, false);
+    });
     save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
     let u = world.resource_mut::<SaveWrites>().waiting.pop().unwrap();
     fnv_save::write(&u.path, &u.header, &[], &u.body.to_bytes(), true).unwrap();
