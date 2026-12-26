@@ -238,6 +238,8 @@ mod tests {
         assert_eq!(host.guest_count("test", 2, 0x801), Ok(5));
         let request = Exchange { take: vec![(0x801, 3)], give: vec![(0x802, 1)] };
         assert!(guest.guest_exchange("test", 2, request.clone()).is_err());
+        // The mod list told to everybody at the start is not the exchange's.
+        host.drain_outbound();
         let ticket = host.guest_exchange("test", 2, request).unwrap();
         for packet in host.drain_outbound() {
             assert_eq!(packet.to, Some(2));
