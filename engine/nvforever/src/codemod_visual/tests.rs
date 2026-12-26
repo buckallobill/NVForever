@@ -598,6 +598,16 @@ fn codemod_world_queries_use_live_static_physics_and_water() {
     });
 }
 
+#[test]
+fn visual_bones_share_the_bone_overrides_the_ik_plugin_added() {
+    // #8083: a mod with visual.bones stopped the game at start.
+    let mut app = App::new();
+    app.add_plugins(crate::codemod_anim_ik::CodemodAnimIkPlugin);
+    super::add_bone_overrides(&mut app);
+    super::add_bone_overrides(&mut app);
+    assert!(app.is_plugin_added::<BoneOverridePlugin>());
+}
+
 /// #8910: `skeleton-of(PLAYER)` finds the held weapon's nodes (the Animator's extra
 /// nodes, `##Slide`, `##Hammer`) by name after the rig's own bones, reads them through
 /// the holder up to `Weapon` as any bone, and takes a local override that moves the node.

@@ -277,7 +277,8 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
   are written exactly as now, only for stable releases.
 - A nightly release's body is **generated**, never hand-written: the merged pull requests
   since the previous nightly (titles, numbers, links), from `git log --first-parent`
-  between the two commits, and a header: "Experimental build of `main` at b7a7d5c. These
+  between the two commits, each title as GitHub has it (a merge commit's own message can
+  be anything; it is used only when GitHub does not answer), and a header: "Experimental build of `main` at b7a7d5c. These
   are not release notes; the next release's notes will cover these changes." A second
   section lists everything since the last stable tag (`v0.9.2..HEAD`).
 - Nothing the nightly workflow writes goes into the main repository: no commits, no tags,
