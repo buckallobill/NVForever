@@ -654,9 +654,47 @@ enum Sweep {
     Idle,
     Error,
     Clear(f32),
-    Hit(f32, f32, fnv_phys::SweepHit),
+    Hit(f32, f32, WallHit),
     /// Clear of walls, through a loose thing worth feeling: travel, speed it took, its mass.
-    Loose(f32, f32, f32, fnv_phys::SweepHit),
+    Loose(f32, f32, f32, WallHit),
+}
+
+/// What stands in a ride's way.
+#[derive(Clone, Copy, Debug)]
+struct WallHit {
+    /// `None` for a mod's rig that is solid for the world.
+    owner: Option<fnv_phys::Owner>,
+    fraction: f32,
+    point: [f32; 3],
+    normal: [f32; 3],
+}
+
+impl WallHit {
+    /// A placed thing or a mod's rig, no ground and nobody: hitting it can throw a rider whose
+    /// crash limits a mod set.
+    fn throws(&self) -> bool {
+        matches!(self.owner, None | Some(fnv_phys::Owner::Ref { .. }))
+    }
+}
+
+/// The first wall on the way, a mod's rig too unless it ignores one of `riders`.
+fn sweep_ride_walls(
+    queries: &fnv_phys::Queries,
+    shape: &fnv_collide::Shape,
+    at: &fnv_collide::Iso,
+    motion: Vec3,
+    (filter, riders): (&fnv_phys::Filter, &[u32]),
+    walkable: f32,
+) -> Result<Option<WallHit>, fnv_phys::ConvertError> {
+    let motion = motion.to_array();
+    let wall = queries.sweep_walls(shape, at, motion, filter, walkable)?
+        .map(|h| WallHit { owner: Some(h.owner), fraction: h.fraction, point: h.point, normal: h.normal });
+    let rig = queries.sweep_rig_walls(shape, at, motion, riders, walkable)?
+        .map(|h| WallHit { owner: None, fraction: h.fraction, point: h.point, normal: h.normal });
+    Ok(match (wall, rig) {
+        (Some(wall), Some(rig)) => Some(if rig.fraction < wall.fraction { rig } else { wall }),
+        (wall, rig) => wall.or(rig),
+    })
 }
 
 struct Mount {
@@ -674,7 +712,8 @@ struct Mount {
     slide: Slide,
     burnout: Burnout,
     throttle_cut: f32,
-    contact: Option<fnv_phys::Owner>,
+    /// What it last ran into: its owner, none for a mod's rig.
+    contact: Option<Option<fnv_phys::Owner>>,
     sweep: Sweep,
     stop: Stop,
     pose: RidePose,
@@ -3597,10 +3636,10 @@ fn step_parked(
             let went = r.speed;
             let clearance = if flying { LANDING_CLEARANCE } else { STEP_HEIGHT };
             let sweep = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
-                &mut r.speed, ([bike, pillion.get(&root).copied()], clearance, suspension.grade), &mut r.slip);
+                &mut r.speed, ([bike, pillion.get(&root).copied()], r.actor, clearance, suspension.grade), &mut r.slip);
             let struck = match &sweep {
                 Sweep::Hit(_, normal, hit) | Sweep::Loose(_, normal, _, hit)
-                    if limits.is_none() || matches!(hit.owner, fnv_phys::Owner::Ref { .. }) =>
+                    if limits.is_none() || hit.throws() =>
                 {
                     let mass = if let Sweep::Loose(_, _, mass, _) = sweep { Some(mass) } else { None };
                     (*normal, went.abs(), mass)
@@ -5195,19 +5234,20 @@ fn constrain(
     bike: Option<u32>,
     slip: &mut f32,
 ) -> Sweep {
-    constrain_with_pillion(phys, from, pos, yaw, speed, ([bike, None], STEP_HEIGHT, 0.0), slip)
+    constrain_with_pillion(phys, from, pos, yaw, speed, ([bike, None], 0, STEP_HEIGHT, 0.0), slip)
 }
 
 /// Sweep the bike from `from` (the previous tick's `(position, yaw)`) to `pos`/`yaw`.
-/// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep, and the height its
-/// box starts above the wheels, then the grade it is climbing (radians).
+/// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep, then its driver, the
+/// height its box starts above the wheels and the grade it is climbing (radians). A mod's rig that
+/// ignores the driver or the pillion lets the bike through.
 fn constrain_with_pillion(
     phys: &mut PhysState,
     (start, old): (Vec3, f32),
     pos: &mut Vec3,
     yaw: &mut f32,
     speed: &mut f32,
-    ([bike, pillion], clearance, grade): ([Option<u32>; 2], f32, f32),
+    ([bike, pillion], driver, clearance, grade): ([Option<u32>; 2], u32, f32, f32),
     slip: &mut f32,
 ) -> Sweep {
     // Leave the step clearance out of the sweep only. The parked box reaches the floor.
@@ -5246,6 +5286,9 @@ fn constrain_with_pillion(
     } else {
         (bike_ignores(fnv_phys::layers::character_ignores()), false)
     };
+    // The own player has physics ID zero, as in the rigs' ignore lists.
+    let ids = [driver, pillion.unwrap_or(driver)].map(|id| if id == FormId::PLAYER_REF.0 { 0 } else { id });
+    let riders = &ids[..];
     let queries = phys.world.queries_no_hitvol().for_character(ignore, passes);
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
@@ -5256,11 +5299,11 @@ fn constrain_with_pillion(
     let heading = Quat::from_rotation_z(*slip) * (Quat::from_rotation_z(*yaw) * Vec3::X) * speed.signum();
     let mut loose = Vec::new();
     while distance > 0.0 && loose.len() < LOOSE_HITS {
-        let ahead = (heading * (distance + 1.0)).to_array();
-        let Ok(Some(hit)) = queries.sweep_walls(&shape, &pose(start, *yaw), ahead, &filter, walkable) else {
+        let ahead = heading * (distance + 1.0);
+        let Ok(Some(hit)) = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), ahead, (&filter, riders), walkable) else {
             break;
         };
-        let fnv_phys::Owner::Ref { form_id, .. } = hit.owner else {
+        let Some(fnv_phys::Owner::Ref { form_id, .. }) = hit.owner else {
             break;
         };
         let Some(mass) = queries.loose_mass(form_id) else {
@@ -5275,7 +5318,15 @@ fn constrain_with_pillion(
     // Compare actual poses at most a degree apart against the original depth.
     for i in 1..=steps {
         let angle = old + step * i as f32;
-        let deeper = |at| queries.deeper_wall(&shape, &before, &pose(at, angle), &filter, walkable);
+        let deeper = |at| {
+            let after = pose(at, angle);
+            let wall = queries.deeper_wall(&shape, &before, &after, &filter, walkable)?;
+            let rig = queries.deeper_rig_wall(&shape, &before, &after, riders, walkable)?;
+            Ok::<_, fnv_phys::ConvertError>(match (wall, rig) {
+                (Some(wall), Some(rig)) => Some(if rig.1 > wall.1 { rig } else { wall }),
+                (wall, rig) => wall.or(rig),
+            })
+        };
         let check = deeper(center);
         if let Ok(None) = check {
             continue;
@@ -5289,11 +5340,12 @@ fn constrain_with_pillion(
             if outward.dot(forward) < -0.7
                 && shift.length() <= width * step.abs() + 0.1
                 && matches!(
-                    queries.sweep_walls(
+                    sweep_ride_walls(
+                        &queries,
                         &shape,
                         &pose(center, angle - step),
-                        shift.to_array(),
-                        &filter,
+                        shift,
+                        (&filter, riders),
                         walkable
                     ),
                     Ok(None)
@@ -5321,9 +5373,9 @@ fn constrain_with_pillion(
     // box is then in it and backing out counts as driving into it too: backing, let that go.
     if *speed < 0.0 {
         for _ in 0..2 {
-            let held = queries.sweep_walls(&shape, &pose(start, *yaw), motion.to_array(), &filter, walkable);
+            let held = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), motion, (&filter, riders), walkable);
             let Ok(Some(hit)) = held else { break };
-            let fnv_phys::Owner::Ref { form_id, .. } = hit.owner else { break };
+            let Some(fnv_phys::Owner::Ref { form_id, .. }) = hit.owner else { break };
             if distance * hit.fraction > 1.0 || hit.normal[2] > -walkable {
                 break;
             }
@@ -5332,7 +5384,7 @@ fn constrain_with_pillion(
     }
     // Ignore separating contacts on both casts, including when backing out.
     let cast = |at, delta: Vec3| {
-        queries.sweep_walls(&shape, &pose(at, *yaw), delta.to_array(), &filter, walkable)
+        sweep_ride_walls(&queries, &shape, &pose(at, *yaw), delta, (&filter, riders), walkable)
     };
     let closing = speed.abs();
     let swept = match cast(start, motion) {
@@ -5378,7 +5430,7 @@ fn constrain_with_pillion(
             Sweep::Error
         }
     };
-    let (mut lost, mut heaviest) = (0.0, None::<(f32, fnv_phys::SweepHit)>);
+    let (mut lost, mut heaviest) = (0.0, None::<(f32, WallHit)>);
     for (form_id, mass, hit) in loose {
         // No mass, or none that makes sense: light.
         let mass = if mass.is_finite() { mass.max(0.0) } else { 0.0 };
@@ -6737,7 +6789,7 @@ fn drive(
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                ([bike, pillion_occ], clearance, m.suspension.grade),
+                ([bike, pillion_occ], FormId::PLAYER_REF.0, clearance, m.suspension.grade),
                 &mut m.slip,
             );
             // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
@@ -6777,7 +6829,7 @@ fn drive(
             let mut impact_normal_loss = 0.0_f32;
             if let Sweep::Hit(_, normal_lost, hit) | Sweep::Loose(_, normal_lost, _, hit) = &m.sweep {
                 let lost = (incoming - m.speed.abs()).max(0.0);
-                if limits.is_none() || matches!(hit.owner, fnv_phys::Owner::Ref { .. }) {
+                if limits.is_none() || hit.throws() {
                     impact_normal_loss = *normal_lost;
                 }
                 if m.contact.replace(hit.owner) != Some(hit.owner) {
@@ -9914,7 +9966,7 @@ mod tests {
                         &mut pos,
                         &mut yaw,
                         &mut speed,
-                        ([None, None], clearance, climbing * way),
+                        ([None, None], 0, clearance, climbing * way),
                         &mut 0.0,
                     );
                     assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{degrees} {top} {climbing} {way}: {sweep:?}");
@@ -10383,6 +10435,54 @@ mod tests {
         assert!((pos.x - 18.5).abs() < 0.1, "{pos:?}");
         assert!(speed.is_finite() && (speed + 105.0).abs() < 0.1);
         assert!(pos.is_finite() && yaw.is_finite());
+    }
+
+    /// A mod's rig that is solid for the world (a standing horse) is a wall for a bike, driven here or
+    /// for a friend, unless it ignores who is on the bike.
+    #[test]
+    fn a_ride_stops_at_a_solid_rig_and_passes_one_that_ignores_its_riders() {
+        use fnv_phys::rig_collision::{Geometry, Primitive};
+        use std::sync::Arc;
+        let friend = 0xFF00_0801;
+        let ride = |rig: &Primitive, driver: u32, pillion: Option<u32>, from: Vec3, turn: f32, way: f32| {
+            let mut phys = PhysState::default();
+            phys.world.sync_rig_colliders([rig.clone()]);
+            let (mut pos, mut yaw, mut speed) = (from + Vec3::X * way * 35.0, turn, MAX_SPEED * way);
+            let sweep = constrain_with_pillion(&mut phys, (from, 0.0), &mut pos, &mut yaw, &mut speed,
+                ([None, pillion], driver, STEP_HEIGHT, 0.0), &mut 0.0);
+            (sweep, pos.x, yaw)
+        };
+        let player = FormId::PLAYER_REF.0;
+        let horse = Primitive {
+            geometry: Geometry::Capsule(20.0, 24.0),
+            pos: [120.0, 0.0, 76.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            actors: true,
+            world: true,
+            ignore: Arc::from([0u32; 0]),
+        };
+        // Straight at it: a unit short of it, the box being 80.5 long.
+        let (sweep, x, _) = ride(&horse, player, None, Vec3::ZERO, 0.0, 1.0);
+        assert!(matches!(sweep, Sweep::Hit(_, _, hit) if hit.owner.is_none() && hit.throws()), "{sweep:?}");
+        assert!((x - 18.5).abs() < 0.2, "{x}");
+        let (sweep, ..) = ride(&horse, friend, None, Vec3::ZERO, 0.0, 1.0);
+        assert!(matches!(sweep, Sweep::Hit(..)), "{sweep:?}");
+        // In it already, it backs out.
+        let (sweep, ..) = ride(&horse, player, None, Vec3::X * 25.0, 0.0, -1.0);
+        assert!(matches!(sweep, Sweep::Clear(_)), "{sweep:?}");
+        // Beside it, the front does not swing in.
+        let beside = Primitive { pos: [70.0, 50.0, 76.0], ..horse.clone() };
+        assert_eq!(ride(&beside, player, None, Vec3::ZERO, 0.2, 0.0).2, 0.0);
+        // Not for a rig that only people bump into, nor one that ignores the driver or the pillion.
+        let people = Primitive { world: false, ..horse.clone() };
+        let (own, theirs) = (Primitive { ignore: Arc::from([0]), ..horse.clone() }, Primitive { ignore: Arc::from([friend]), ..horse });
+        for (rig, driver, pillion) in [(&people, player, None), (&own, player, None), (&theirs, friend, None),
+            (&theirs, player, Some(friend)), (&own, friend, Some(player))] {
+            let (sweep, ..) = ride(rig, driver, pillion, Vec3::ZERO, 0.0, 1.0);
+            assert!(matches!(sweep, Sweep::Clear(_)), "{driver} {pillion:?}: {sweep:?}");
+        }
+        let (sweep, ..) = ride(&theirs, player, None, Vec3::ZERO, 0.0, 1.0);
+        assert!(matches!(sweep, Sweep::Hit(..)), "{sweep:?}");
     }
 
     #[test]
@@ -13332,7 +13432,7 @@ mod tests {
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                ([None, None], clearance, 0.0),
+                ([None, None], 0, clearance, 0.0),
                 &mut 0.0,
             );
             assert_eq!(matches!(sweep, Sweep::Hit(..)), blocked, "{half_height} {clearance}: {sweep:?}");

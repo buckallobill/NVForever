@@ -1,6 +1,11 @@
 //! Pose-driven primitives. Actor contacts use the controller predicate, while
 //! world contacts use Rapier's solver. No synthetic reference IDs are needed.
-use crate::{convert::vec3, world::PhysWorld};
+use crate::{
+    convert::{vec3, ConvertError},
+    world::{probe, PhysWorld, Queries},
+};
+use fnv_collide::{Iso, Shape as Probe};
+use rapier3d::parry::{query, shape::Shape as Part};
 use rapier3d::{
     math::{Pose, Rotation, Vector},
     prelude::*,
@@ -389,11 +394,117 @@ impl PhysWorld {
     }
 }
 
+/// Where a sweep meets a mod's rig. It has no [`crate::world::Owner`]: a rig is no reference.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigHit {
+    /// Fraction of the motion travelled before contact (0..=1).
+    pub fraction: f32,
+    /// Contact point on the rig, world space.
+    pub point: [f32; 3],
+    /// Contact normal pointing out of the rig.
+    pub normal: [f32; 3],
+}
+
+/// The other queries leave rigs out. These two are for what moves by its own sweeps: they see the
+/// rigs that are solid for the world, but for those that ignore one of `actors`, who are on it.
+impl Queries<'_> {
+    fn world_rigs(&self, actors: &[u32]) -> Vec<(&Pose, &dyn Part)> {
+        let w = &self.world.w;
+        self.world.rig_bodies.iter()
+            .filter(|r| r.sample.world && !actors.iter().any(|a| r.sample.ignore.contains(a)))
+            .filter_map(|r| {
+                let body = w.bodies.get(r.body)?;
+                let part = w.colliders.get(*body.colliders().first()?)?;
+                Some((body.position(), part.shape()))
+            })
+            .collect()
+    }
+
+    /// [`Self::sweep_walls`] against those rigs.
+    pub fn sweep_rig_walls(&self, shape: &Probe, from: &Iso, motion: [f32; 3], actors: &[u32], walkable_z: f32) -> Result<Option<RigHit>, ConvertError> {
+        if !self.world.has_rig_colliders() {
+            return Ok(None);
+        }
+        let k = self.world.k;
+        let (pose, shape) = probe(shape, from, k)?;
+        let vel = vec3(motion) * k;
+        let opts = query::ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, compute_impact_geometry_on_penetration: true, ..Default::default() };
+        let mut first: Option<RigHit> = None;
+        for (at, part) in self.world_rigs(actors) {
+            let Ok(Some(hit)) = query::cast_shapes(at, Vector::ZERO, part, &pose, vel, shape.as_ref(), opts) else {
+                continue;
+            };
+            let hit = hit.transform1_by(at);
+            if hit.normal1.z >= walkable_z || hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
+                continue;
+            }
+            if first.is_none_or(|f| hit.time_of_impact < f.fraction) {
+                first = Some(RigHit {
+                    fraction: hit.time_of_impact,
+                    point: (hit.witness1 / k).to_array(),
+                    normal: hit.normal1.to_array(),
+                });
+            }
+        }
+        Ok(first)
+    }
+
+    /// [`Self::deeper_wall`] against those rigs.
+    pub fn deeper_rig_wall(&self, shape: &Probe, before: &Iso, after: &Iso, actors: &[u32], walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
+        if !self.world.has_rig_colliders() {
+            return Ok(None);
+        }
+        let k = self.world.k;
+        let (old, _) = probe(shape, before, k)?;
+        let (new, shape) = probe(shape, after, k)?;
+        Ok(self.world_rigs(actors).into_iter().filter_map(|(at, part)| {
+            let contact = |pose: &Pose| {
+                query::contact(at, part, pose, shape.as_ref(), 0.0)
+                    .ok().flatten().filter(|c| c.normal1.z < walkable_z)
+            };
+            let hit = contact(&new)?;
+            let extra = (contact(&old).map_or(0.0, |c| c.dist.min(0.0)) - hit.dist) / k;
+            (extra > 0.01).then(|| (hit.normal1.to_array(), extra))
+        }).max_by(|a, b| a.1.total_cmp(&b.1)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{CharacterInput, PhysParams};
     use fnv_collide::{Iso, Shape};
+
+    #[test]
+    fn a_rig_wall_is_solid_for_the_world_and_nobody_it_ignores() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let boxed = Shape::Box { half_extents: [50., 20., 30.] };
+        let at = |x: f32| Iso { translation: [x, 0., 0.], rotation: Iso::IDENTITY.rotation };
+        let hit = |w: &mut PhysWorld, x: f32, motion: f32, actors: &[u32]| {
+            w.queries_no_hitvol().sweep_rig_walls(&boxed, &at(x), [motion, 0., 0.], actors, 0.7).unwrap()
+        };
+        assert_eq!(hit(&mut w, 0., 100., &[0]), None);
+        w.sync_rig_colliders([wall()]);
+        assert_eq!(hit(&mut w, 0., 100., &[0]), None, "for people only");
+        w.sync_rig_colliders([Primitive { world: true, ..wall() }]);
+        let met = hit(&mut w, 0., 100., &[0]).unwrap();
+        assert!((met.fraction - 0.4).abs() < 0.01 && met.normal[0] < -0.99, "{met:?}");
+        assert!((met.point[0] - 90.).abs() < 0.5, "{met:?}");
+        assert_eq!(hit(&mut w, 0., 30., &[0]), None);
+        assert_eq!(hit(&mut w, 0., 100., &[0, 7]), None, "one of its own riders");
+        // Already in it: out again, not deeper.
+        assert_eq!(hit(&mut w, 45., -20., &[0]), None);
+        assert!(hit(&mut w, 45., 20., &[0]).unwrap().fraction < 1e-3);
+
+        let q = w.queries_no_hitvol();
+        let deeper = |from, to, actors: &[u32]| q.deeper_rig_wall(&boxed, &at(from), &at(to), actors, 0.7).unwrap();
+        assert_eq!(deeper(0., 30., &[0]), None);
+        assert!((deeper(30., 45., &[0]).unwrap().1 - 5.).abs() < 0.1);
+        assert_eq!(deeper(45., 43., &[0]), None);
+        assert_eq!(deeper(30., 45., &[7]), None);
+        // The queries for everything else do not see it.
+        assert_eq!(q.sweep_walls(&boxed, &at(0.), [100., 0., 0.], &Default::default(), 0.7).unwrap(), None);
+    }
 
     fn wall() -> Primitive {
         Primitive {

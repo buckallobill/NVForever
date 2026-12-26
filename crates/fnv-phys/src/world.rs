@@ -2604,7 +2604,7 @@ pub struct SweepHit {
 
 /// Read-only scene queries on an up-to-date world (from [`PhysWorld::queries`]).
 pub struct Queries<'a> {
-    world: &'a PhysWorld,
+    pub(crate) world: &'a PhysWorld,
     skip_hit_volumes: bool,
     rig_boxes: bool,
     character: Option<(crate::layers::LayerSet, bool)>,
@@ -2966,7 +2966,7 @@ fn tie_key(colliders: &ColliderSet, id: u32) -> (Option<Owner>, u16) {
 }
 
 /// A single query shape (compounds are not supported as probes), scaled by `k`.
-fn probe(shape: &Shape, at: &Iso, k: f32) -> Result<(Pose, SharedShape), ConvertError> {
+pub(crate) fn probe(shape: &Shape, at: &Iso, k: f32) -> Result<(Pose, SharedShape), ConvertError> {
     let mut leaves = Vec::new();
     let mut errors = Vec::new();
     convert::leaves(shape, at, k, &mut leaves, &mut errors);
