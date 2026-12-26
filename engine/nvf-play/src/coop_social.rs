@@ -625,7 +625,11 @@ fn my_stock(sim: &SimState) -> Vec<Line> {
         .map(|(f, e, n)| (f.0, units_of(sim, f, &e), n))
         .collect::<Vec<_>>();
     let mut out = trade::tradeable(items, fnv_game::caravan::CAPS.0);
-    out.push((fnv_game::caravan::CAPS.0, Units::default(), caps_of(sim).min(u16::MAX as u32) as u16));
+    // The host rejects a whole stock page for one zero count. A missing purse reads as zero.
+    let caps = caps_of(sim).min(u16::MAX as u32) as u16;
+    if caps != 0 {
+        out.push((fnv_game::caravan::CAPS.0, Units::default(), caps));
+    }
     out
 }
 
@@ -1479,12 +1483,27 @@ mod tests {
     #[test]
     fn a_trade_offers_no_entry_that_is_no_item() {
         let mut sim = gun_sim();
-        for id in [GUN, 7, 0xABC] {
+        for id in [GUN, 7, 0xABC, fnv_game::caravan::CAPS.0] {
             sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(id), 1);
         }
         let mut offered: Vec<u32> = my_stock(&sim).iter().map(|l| l.0).collect();
         offered.sort_unstable();
         assert_eq!(offered, [fnv_game::caravan::CAPS.0, 0xABC, GUN]);
+    }
+
+    #[test]
+    fn a_guest_without_caps_can_still_offer_stock() {
+        let mut sim = gun_sim();
+        sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(GUN), 1);
+        let mut seller = Trade::new(0, 1);
+        let mut buyer = Trade::new(1, 1);
+        for msg in seller.stock_msgs(&my_stock(&sim), true) {
+            let Msg::TradeStock { page, pages, items, .. } = Msg::decode(&msg.encode()).unwrap() else { panic!() };
+            assert!(items.iter().all(|line| line.2 > 0));
+            buyer.stock_heard(page, pages, items);
+        }
+        assert_eq!(buyer.in_stock(fnv_game::caravan::CAPS.0, Units::default()), 0);
+        assert_eq!(buyer.in_stock(GUN, Units { at: Some(1.0), mods: 0 }), 1);
     }
 
     /// What the host would drop is not committed by the owner: a sale of units whose owner
