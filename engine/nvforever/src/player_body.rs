@@ -1549,6 +1549,14 @@ fn loop_time(time: f32, start: f32, end: f32) -> f32 {
     start + (time - end).rem_euclid(end - start)
 }
 
+/// [design] Visual overrides are applied after combat. Take only the local pose from
+/// the last completed skeleton and carry it on this frame's root, including its turn.
+fn rider_point(root: Transform, drawn: &GlobalTransform, point: Vec3) -> Option<Vec3> {
+    let local = drawn.affine().inverse().transform_point3(point);
+    let at = root.transform_point(local);
+    (at.is_finite() && at.distance(root.translation) < 300.0).then_some(at)
+}
+
 impl Rig {
     /// The device clip's sampled time after posing the rig [design].
     pub(crate) fn pipboy_clip_time(&self) -> Option<(&str, f32)> {
@@ -5706,6 +5714,15 @@ mod upper_body_tests {
     }
 
     #[test]
+    fn rider_points_follow_a_moving_turning_root() {
+        let old = GlobalTransform::from(Transform::from_xyz(100.0, 0.0, 0.0));
+        let now = Transform::from_xyz(300.0, 20.0, 10.0).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+        let gun = rider_point(now, &old, Vec3::new(110.0, 40.0, 45.0)).unwrap();
+        assert!(gun.distance(Vec3::new(260.0, 30.0, 55.0)) < 0.001);
+        assert!(rider_point(now, &old, Vec3::NAN).is_none());
+    }
+
+    #[test]
     fn a_mods_own_eye_sees_a_gun_as_on_foot() {
         assert!(gun_for_own_eye(true, WeaponPhase::Drawn, "2hr") && gun_for_own_eye(true, WeaponPhase::Drawing, "1hp"));
         assert!(!gun_for_own_eye(false, WeaponPhase::Drawn, "2hr"), "no own eye");
@@ -6932,6 +6949,7 @@ fn drive_body(
     if let Some(t) = true_sights.as_deref_mut() {
         t.0 = false;
     }
+    anim.rider_eye = None;
     anim.drawing = false;
     anim.holstering = false;
     state.head_eye = None;
@@ -8022,7 +8040,16 @@ fn drive_body(
     let mut first_eye = first.map(|(e, _)| e);
     // While mod camera layers rest under the full Pip-Boy, the arms and the view go to the
     // eye those layers gave (a rider's, not a body standing on the saddle).
-    let rest_eye = layers.as_deref().and_then(|l| l.resting_eye()).map(|o| Vec3::from_array(player.feet) + Vec3::from_array(o));
+    // Somebody a mod seats on its rig sees VATS from the head as last posed, and the arms go there.
+    let rider = if seat.attached { global_tfs.get(body.third.root).ok() } else { None };
+    let rider_eye = rider.and_then(|drawn| {
+        let head = global_tfs.get(body.third.animator.nodes[body.third.head?]).ok()?;
+        rider_point(root, drawn, head.affine().transform_point3(body.third.eye_local))
+    });
+    anim.rider_eye = rider_eye.map(|e| e.to_array());
+    let riding_vats = rider_eye.filter(|_| vats.as_deref().is_some_and(|v| v.classic_target().is_some() || v.classic_firing()));
+    let rest_eye = riding_vats.or_else(|| layers.as_deref().and_then(|l| l.resting_eye()).map(|o| Vec3::from_array(player.feet) + Vec3::from_array(o)));
+    let arm_shift = riding_vats.zip(first_eye).map(|(want, eye)| want - eye);
     if let (Some(want), Some(f), Some(e)) = (rest_eye, body.first.as_ref(), first_eye) {
         first_eye = transforms.get_mut(f.root).map_or(first_eye, |mut root| {
             root.translation += want - e;
@@ -8268,6 +8295,17 @@ fn drive_body(
     };
     state.own_eye_arms = first_eye.filter(|_| eye_gun);
     anim.muzzle = if m.hands.in_hand { seen.muzzle_at(root).map(|p| p.to_array()) } else { None };
+    if m.hands.in_hand && riding_vats.is_some() {
+        // The visible arms moved to the rider's eye above. In an outside shot use
+        // the actual posed weapon, including the mod's edits to the gun hand.
+        anim.muzzle = if matches!(seen.view, View::Third) {
+            seen.muzzle_entity.and_then(|e| {
+                rider_point(root, rider?, global_tfs.get(e).ok()?.translation()).map(|p| p.to_array())
+            }).or(anim.muzzle)
+        } else {
+            anim.muzzle.map(|p| (Vec3::from_array(p) + arm_shift.unwrap_or_default()).to_array())
+        };
+    }
     state.weapon_aim = if m.hands.in_hand { seen.weapon_aim_at(root) } else { None };
     state.muzzle_entity = seen.muzzle_entity.filter(|_| m.hands.in_hand);
     state.casing_entity = seen.casing_entity.filter(|_| m.hands.in_hand);

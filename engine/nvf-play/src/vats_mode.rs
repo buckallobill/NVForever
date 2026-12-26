@@ -2130,6 +2130,13 @@ fn update(
     // follows it (§11.8).
     let held = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.in_menu());
     let Some(combat) = combat else { return };
+    // Somebody a mod seats on its rig (a horse) sees from the head as it is posed, not from
+    // where a standing body's eyes would be. The body knows of VATS one frame later than this.
+    let entry_eye = player.body_eye;
+    let entering = *style == VatsStyle::Classic && (v.phase == Phase::Drawing || (v.phase == Phase::Off && keys.toggle));
+    if let Some(eye) = anim.rider_eye.filter(|_| entering || (v.style == VatsStyle::Classic && v.active())) {
+        player.body_eye = Some(eye);
+    }
     // Left without firing, the classic style gives the view back (vats-classic.md §5).
     // It turns back as it turned onto the target, in real time, while the field of view
     // widens again (`crate::dialogue_zoom`), instead of jumping there [design: the fork
@@ -2458,7 +2465,7 @@ fn update(
                                     debug!("vats mode: round {} of mark {} held, the target is dead (tweak)", round + 1, mark + 1);
                                 }
                                 Some(VolleyEvent::Shot { mark, round }) => {
-                                    shoot(v, mark, round, script.as_deref_mut(), &mut sim, &mut phys, &mut player, &control, &mut sounds);
+                                    shoot(v, mark, round, script.as_deref_mut(), &mut sim, &mut phys, &mut player, &control, &anim, &mut sounds);
                                 }
                                 Some(VolleyEvent::Done) => end(v, "all shots fired", &mut sounds),
                                 None => {}
@@ -2478,6 +2485,9 @@ fn update(
     if drinking {
         v.put_away = false;
         v.pov_before = None;
+    }
+    if entering && !v.active() && anim.rider_eye.is_some() {
+        player.body_eye = entry_eye;
     }
     tick_helper(v, time.delta_secs(), script.as_deref_mut(), &mut sim, &mut phys, &mut sounds);
     let exit = v.firing_exit.take();
@@ -4651,7 +4661,7 @@ const MISS_DRAWS: usize = 8;
 /// `crate::combat` fires at it this frame (a throw on its arc); the mark's first round
 /// spends its AP.
 #[allow(clippy::too_many_arguments)]
-fn shoot(v: &mut VatsMode, i: usize, round: u32, mut script: Option<&mut ScriptState>, sim: &mut SimState, phys: &mut PhysState, player: &mut Player, control: &PlayerControl, sounds: &mut Sounds) {
+fn shoot(v: &mut VatsMode, i: usize, round: u32, mut script: Option<&mut ScriptState>, sim: &mut SimState, phys: &mut PhysState, player: &mut Player, control: &PlayerControl, anim: &WeaponAnim, sounds: &mut Sounds) {
     let Some((point, chance)) = v.spots.get(i).map(|s| (s.point, s.chance)) else { return };
     face(player, control, point);
     // Round 0 consumes any Classic VATS pre-rolled hit and crit roll without re-rolling;
@@ -4680,7 +4690,9 @@ fn shoot(v: &mut VatsMode, i: usize, round: u32, mut script: Option<&mut ScriptS
         // meets the marked actor, at most [`MISS_DRAWS`] times. Wide of a dog's torso
         // is still its legs [observed: smoke `vats-mode-miss`, a forced miss on the
         // torso that hit "Right Legs" for 14.9].
-        let (eye, target) = (player.eye(), v.queue.marks().get(i).map(|m| m.target.0));
+        // Probe misses from the same barrel that will launch this round.
+        let muzzle = anim.muzzle.filter(|_| v.classic_firing() && anim.rider_eye.is_some());
+        let (eye, target) = (muzzle.unwrap_or_else(|| player.eye()), v.queue.marks().get(i).map(|m| m.target.0));
         let filter = shot_filter(phys);
         let mut aim = point;
         for _ in 0..MISS_DRAWS {
@@ -7585,6 +7597,29 @@ End)"#,
             step(false);
         }
         assert_eq!(step(false), close.translation);
+    }
+
+    #[test]
+    fn a_riders_targets_are_looked_for_and_aimed_at_from_the_riders_eye() {
+        let torso = || vec![(limb("Torso", "EnduranceCondition", 80), 0.0, 75.0, 110.0, 12.0)];
+        let look = |rider: Option<[f32; 3]>| {
+            let mut app = classic_two_targets(torso());
+            app.world_mut().resource_mut::<WeaponAnim>().rider_eye = rider;
+            app.update();
+            assert_eq!(app.world().resource::<Player>().body_eye, None, "outside VATS nothing changes");
+            app.world_mut().resource_mut::<VatsMode>().keys.toggle = true;
+            for _ in 0..60 {
+                app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(50));
+                app.update();
+            }
+            let point = app.world().resource::<VatsMode>().classic_target_point(app.world().resource::<PhysState>()).unwrap().1;
+            let player = app.world().resource::<Player>();
+            let (_, pitch) = Crosshair::aim_at(None, player.eye(), point);
+            assert!((player.pitch - pitch).abs() < 1e-3);
+            player.body_eye
+        };
+        assert_eq!(look(None), None);
+        assert_eq!(look(Some([4.0, 0.0, 155.0])), Some([4.0, 0.0, 155.0]));
     }
 
     #[test]

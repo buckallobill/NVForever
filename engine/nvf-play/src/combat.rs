@@ -262,6 +262,8 @@ pub struct WeaponAnim {
     /// place at the end of the barrel; docs/spec-notes/animation.md §9.9]. `None`
     /// without a body, a weapon in hand or such a node: shots are drawn from the eye.
     pub muzzle: Option<[f32; 3]>,
+    /// Attached body eye after the mod's pose, carried to this step for Classic VATS.
+    pub rider_eye: Option<V3>,
     /// Set by the body each frame: where the weapon's `ShellCasingNode` is in the rig
     /// in view and the way a casing leaves it (unit), game space.
     pub casing: Option<([f32; 3], [f32; 3])>,
@@ -5010,6 +5012,20 @@ fn ease_back(player: &mut Player, goal: &mut [f32; 2], back: &mut [crate::ease::
     }
 }
 
+/// [design] A rider's gun fires at the rolled point from the posed muzzle. If the
+/// barrel crossed cover, hit that obstruction instead of starting beyond it.
+fn rider_shot(world: &dyn CombatWorld, eye: V3, muzzle: V3, point: V3) -> shot::Leaving {
+    let (origin, aim_point) = match world.ray(eye, muzzle, &[PLAYER]) {
+        Some(_) => (eye, muzzle),
+        None => (muzzle, point),
+    };
+    let to = vec::sub(aim_point, origin);
+    shot::Leaving {
+        origin, aim: vec::normalize(to), aim_point, aim_distance: vec::len(to),
+        seen: Seen::ON_PATH, covered: origin == eye,
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn fire(
     time: Res<Time>,
@@ -5517,6 +5533,13 @@ pub(crate) fn fire(
                     let (speed, g) = projectile.map_or((0.0, 0.0), |p| (p.speed * throw_mult, p.fall() * gravity));
                     let aim = fnv_combat::vats::lob_dir(eye, point, speed, g).unwrap_or_else(|| fnv_combat::vats::lob_far(eye, point));
                     shot::Leaving { origin: eye, aim, aim_point: point, aim_distance: vec::len(vec::sub(point, eye)), seen: Seen::ON_PATH, covered: false }
+                } else if let Some((point, muzzle)) = vats_shot.zip(anim.muzzle).filter(|(p, m)| {
+                    anim.rider_eye.is_some() && vats.as_deref().is_some_and(|v| v.classic_firing())
+                        && vec::len(vec::sub(*p, *m)) > 1e-3 && vec::len(vec::sub(*m, eye)) > 1e-3
+                }) {
+                    let mut world = view(&mut phys, script.as_deref(), Some(&sim));
+                    world.protect(script.as_deref(), FormId::PLAYER_REF);
+                    rider_shot(&world, eye, muzzle, point)
                 } else {
                     let mut world = view(&mut phys, script.as_deref(), Some(&sim));
                     world.protect(script.as_deref(), FormId::PLAYER_REF);
@@ -10827,6 +10850,23 @@ mod tests {
         assert!(h.point[0] > -10.0, "struck at the body, not the character's side: {:?}", h.point);
         // Below the body, through the character's legs: nothing.
         assert!(world.ray([-300.0, 0.0, 10.0], [300.0, 0.0, 10.0], &[PLAYER]).is_none());
+    }
+
+    #[test]
+    fn a_riders_shot_leaves_the_muzzle_but_cannot_start_beyond_cover() {
+        let eye = [-100.0, 0.0, 45.0];
+        let muzzle = [-40.0, 0.0, 45.0];
+        let point = [300.0, 40.0, 25.0];
+        let mut phys = npc_world();
+        let world = view(&mut phys, None, None);
+        let clear = rider_shot(&world, eye, muzzle, point);
+        assert_eq!(clear.origin, muzzle);
+        assert_eq!(clear.seen.at(clear.origin, 0.0), muzzle);
+        assert_eq!(clear.aim, vec::normalize(vec::sub(point, muzzle)));
+        let blocked = rider_shot(&world, eye, [40.0, 0.0, 45.0], point);
+        assert!(blocked.covered);
+        assert_eq!(blocked.origin, eye);
+        assert_eq!(blocked.aim, [1.0, 0.0, 0.0]);
     }
 
     #[test]
