@@ -2549,6 +2549,78 @@ fn a_late_throw_is_the_same_throw() {
     assert!(!w.throw_ragdoll(0x10, [600.0, 0.0, 150.0]), "one at rest stays");
 }
 
+/// A rider thrown at 60 mph (1,877 units a second) hits a wall in their own game that the others' copy of them passes.
+/// Told twenty times a second, a little late, where the body is, the copy ends beside it. By itself it does not.
+#[test]
+fn a_thrown_players_copy_ends_where_their_own_body_lies() {
+    let rag = person();
+    let thrown = |wall: bool| {
+        let mut w = modded_ground();
+        w.set_step(1.0 / 60.0);
+        if wall {
+            assert!(w.add_static_box(0x500, [-900.0, 100.0, 200.0], [20.0, 900.0, 200.0]));
+        }
+        let poses: Vec<Iso> = leaning(&rag, 0, 40.0).iter().map(|n| at([-2100.0, 0.0, 0.0]).compose(n)).collect();
+        w.add_ragdoll(&RagdollStart { velocity: [1877.0, 0.0, 100.0], ..start(0x10, &rag, &poses) });
+        w
+    };
+    let (mut own, mut copy, mut alone) = (thrown(true), thrown(false), thrown(false));
+    let mut told: Vec<[f32; 3]> = vec![];
+    for i in 0..600 {
+        for w in [&mut own, &mut copy, &mut alone] {
+            w.step();
+        }
+        if i % 3 == 0 {
+            told.push(own.limp_center(0x10).unwrap());
+        }
+        // One state is on its way.
+        if let [.., a, _, b, _] = told[..] {
+            let v = std::array::from_fn(|k| (b[k] - a[k]) / 0.1);
+            assert!(copy.follow_ragdoll(0x10, b, v, 1.0 / 60.0).is_some());
+        }
+    }
+    let gap = |w: &PhysWorld| {
+        let (a, b) = (w.limp_center(0x10).unwrap(), own.limp_center(0x10).unwrap());
+        let d: [f32; 3] = std::array::from_fn(|k| a[k] - b[k]);
+        dot3(d, d).sqrt()
+    };
+    assert!(gap(&alone) > 200.0, "the two falls differ: {}", gap(&alone));
+    assert!(gap(&copy) < 16.0, "{}", gap(&copy));
+    assert!(copy.ragdoll_speed(0x10).unwrap().0 < 60.0, "and lies still");
+}
+
+#[test]
+fn a_copy_is_left_alone_near_its_place_and_put_there_from_afar() {
+    let rag = person();
+    let mut w = modded_ground();
+    assert_eq!(w.follow_ragdoll(0x10, [0.0; 3], [0.0; 3], 0.016), None, "no body");
+    assert!(!w.place_ragdoll(0x10, [0.0; 3], [0.0; 3]));
+    w.add_ragdoll(&start(0x10, &rag, &leaning(&rag, 0, 4.0)));
+    for _ in 0..240 {
+        w.step();
+    }
+    assert!(w.set_ragdoll_at_rest(0x10));
+    let lay = w.limp_center(0x10).unwrap();
+    assert!(w.follow_ragdoll(0x10, [lay[0] + 12.0, lay[1], lay[2]], [0.0; 3], 0.016).is_some());
+    assert!(w.ragdoll_asleep(0x10), "a little off, it goes on lying there");
+    assert!(w.follow_ragdoll(0x10, [f32::NAN, 0.0, 0.0], [0.0; 3], 0.016).is_none());
+    assert!(!w.place_ragdoll(0x10, [f32::NAN, 0.0, 0.0], [0.0; 3]));
+    let there = [lay[0] - 1500.0, lay[1] + 300.0, lay[2]];
+    let before = nodes(&w, 0x10);
+    assert!(w.place_ragdoll(0x10, there, [0.0; 3]));
+    let now = w.limp_center(0x10).unwrap();
+    assert!((now[0] - there[0]).hypot(now[1] - there[1]) < 1.0 && now[2] > there[2], "{now:?}");
+    for (a, b) in before.iter().zip(nodes(&w, 0x10)) {
+        assert!((b.translation[0] - a.translation[0] + 1500.0).abs() < 1.0, "the pose goes along");
+        assert!(rot_angle(a, &b) < 0.01);
+    }
+    for _ in 0..120 {
+        w.step();
+    }
+    let now = w.limp_center(0x10).unwrap();
+    assert!((now[0] - there[0]).hypot(now[1] - there[1]) < 60.0 && now[2] > 0.0, "it lies there: {now:?}");
+}
+
 /// A blast scatters a body that lies or stands there, and a cut limb and a corpse put to rest and roused keep the feel.
 #[test]
 fn a_feel_stays_through_cuts_rest_and_a_blast() {

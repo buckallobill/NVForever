@@ -853,6 +853,17 @@ fn flail(i: usize, speed: f32) -> [f32; 3] {
     way.map(|x| x / length * (0.5 * speed).min(FLAIL_MAX))
 }
 
+/// [design] A copy of a body that falls in another game ([`PhysWorld::follow_ragdoll`]) is left to itself this near it,
+/// game units: the two never lie quite alike.
+const FOLLOW_NEAR: f32 = 8.0;
+/// [design] The gap is closed in about this long, seconds, at no more than this speed, game units a second.
+const FOLLOW_SECONDS: f32 = 0.2;
+const FOLLOW_PULL: f32 = 1500.0;
+/// [design] It takes on the speed for that in about this long, seconds.
+const FOLLOW_EASE: f32 = 0.1;
+/// [design] One put at its place comes down on the ground there rather than in it, game units.
+const PLACE_OVER: f32 = 12.0;
+
 impl PhysWorld {
     /// Add (or replace) the ragdoll of actor `s.form_id`: a dynamic body per ragdoll body
     /// at its bone's pose, joined by the ragdoll's constraints. The joints dismemberment
@@ -1605,6 +1616,50 @@ impl PhysWorld {
         true
     }
 
+    /// Keep a limp body with the same body in another game, whose [`PhysWorld::limp_center`] is told to be `place`,
+    /// going at `velocity` (game units, units a second): over `dt` seconds the whole of it takes on that velocity and
+    /// one that closes the gap. Within [`FOLLOW_NEAR`] it is left to itself, one that lies still within twice that.
+    /// Returns how far apart they were, `None` without a limp body.
+    pub fn follow_ragdoll(&mut self, form_id: u32, place: [f32; 3], velocity: [f32; 3], dt: f32) -> Option<f32> {
+        let gap = vec3(place) - vec3(self.limp_center(form_id)?);
+        let (far, velocity) = (gap.length(), vec3(velocity));
+        if !(far.is_finite() && velocity.is_finite() && dt.is_finite()) {
+            return None;
+        }
+        let still = self.ragdoll_settling(form_id) || self.ragdolls.get(&form_id).is_some_and(|r| r.at_rest);
+        if dt <= 0.0 || far <= if still { 2.0 * FOLLOW_NEAR } else { FOLLOW_NEAR } {
+            return Some(far);
+        }
+        self.rouse_ragdoll(form_id);
+        self.unsettle_ragdoll(form_id);
+        let goes = self.w.bodies.get(self.heaviest(form_id)?)?.linvel();
+        let wanted = velocity + (gap / FOLLOW_SECONDS).clamp_length_max(FOLLOW_PULL);
+        let change = (wanted * self.k - goes) * (1.0 - (-dt / FOLLOW_EASE).exp());
+        for &h in self.ragdolls.get(&form_id)?.bodies.iter().flatten() {
+            if let Some(b) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) {
+                b.set_linvel(b.linvel() + change, true);
+            }
+        }
+        Some(far)
+    }
+
+    /// Put a limp body where [`PhysWorld::follow_ragdoll`] cannot bring it: its trunk just over `place`, in the pose
+    /// it has, all of it going at `velocity`. False without one.
+    pub fn place_ragdoll(&mut self, form_id: u32, place: [f32; 3], velocity: [f32; 3]) -> bool {
+        let (place, velocity) = (vec3(place) + Vector::Z * PLACE_OVER, vec3(velocity));
+        let Some(at) = self.limp_center(form_id).filter(|_| place.is_finite() && velocity.is_finite()) else { return false };
+        self.rouse_ragdoll(form_id);
+        self.unsettle_ragdoll(form_id);
+        self.shift_ragdoll(form_id, (place - vec3(at)) * self.k);
+        let Some(r) = self.ragdolls.get(&form_id) else { return false };
+        for &h in r.bodies.iter().flatten() {
+            if let Some(b) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) {
+                b.set_linvel(velocity * self.k, true);
+            }
+        }
+        true
+    }
+
     /// Change the velocity of the ragdoll body nearest to `at` by `dv` (game units per
     /// second), as a hit there does: the body's own velocity changes by `dv` whatever its
     /// mass, and it is turned as a blow at `at` turns it, by at most [`MAX_PUSH_SPIN`] (a
@@ -1819,19 +1874,19 @@ impl PhysWorld {
         if total_shift_m <= 0.0 {
             return None;
         }
-        let rag_bodies: Vec<RigidBodyHandle> = self
-            .ragdolls
-            .get(&ragdoll_id)?
-            .bodies
-            .iter()
-            .flatten()
-            .copied()
-            .collect();
         let shift_m = unit_dir * total_shift_m;
-        for rb in rag_bodies {
+        self.shift_ragdoll(ragdoll_id, shift_m);
+        Some(arr3(shift_m / self.k))
+    }
+
+    /// Put a whole ragdoll `shift` metres from where it is, in the pose it has.
+    fn shift_ragdoll(&mut self, form_id: u32, shift: Vector) {
+        let Some(r) = self.ragdolls.get(&form_id) else { return };
+        let bodies: Vec<RigidBodyHandle> = r.bodies.iter().flatten().copied().collect();
+        for rb in bodies {
             let Some(body) = self.w.bodies.get_mut(rb) else { continue };
             let mut p = *body.position();
-            p.translation += shift_m;
+            p.translation += shift;
             body.set_position(p, true);
             for &c in body.colliders() {
                 if let Some(co) = self.w.colliders.get_mut(c) {
@@ -1842,7 +1897,6 @@ impl PhysWorld {
             }
             self.body_placed(rb);
         }
-        Some(arr3(shift_m / self.k))
     }
 
     /// Sweep a compound of oriented boxes `(world_iso, half_extents)` (game units) along

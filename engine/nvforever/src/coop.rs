@@ -186,6 +186,7 @@ mod arm;
 mod drink;
 pub(crate) mod checks;
 mod codemod_sync;
+mod fallen;
 mod far_combat;
 pub(crate) mod leave;
 mod places;
@@ -900,7 +901,7 @@ impl Plugin for CoopPlugin {
                         games::sync_lobby_settings,
                     )
                         .chain(),
-                    (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
+                    (scene::share_scene, downed, fallen::follow, revive::bodies, replication::hud).chain().run_if(coop_runs),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
@@ -2236,6 +2237,8 @@ struct Peer {
     getup_until: f32,
     /// Getting up from where a throw laid it here ([`revive::Rise`]).
     rise: revive::Rise,
+    /// What its fall told ([`fallen`]), until the next one.
+    fallen: fallen::Fallen,
     redraw: bool,
     /// Since when (seconds of `Time`) its states have been marked as loading, without a
     /// state that is not ([`note_loading`]).
@@ -2638,6 +2641,13 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     flags |= if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId::PLAYER_REF)) { flag::DOWN } else { 0 };
     let lying = doing.knockdown.as_ref().is_some_and(|k| k.lying());
     flags |= if lying { flag::LYING } else { 0 };
+    // The body falls and slides away from the character, which stays where it was until the
+    // get-up: the others' copies follow the body ([`fallen`]).
+    let body = doing.knockdown.as_ref().filter(|k| k.ragdolled() && !k.revive_lying())
+        .and_then(|_| doing.phys.as_ref().filter(|p| p.world.careful_falls())?.world.limp_center(FormId::PLAYER_REF.0));
+    if let Some(at) = body {
+        s.feet = at;
+    }
     if lying != *was_lying {
         *was_lying = lying;
         // The others' copies of this player get up when this ends (`revive::bodies`).
@@ -3756,7 +3766,7 @@ fn draw(
         // to where its own game has it, as a guest's copies of the host's NPCs do.
         let ko = p.root.filter(|_| careful).and_then(|e| lying.get(e).ok().flatten());
         let (feet, yaw) = match ko.and_then(|k| k.rising(now)) {
-            Some(pose) => p.rise.place(pose, feet, yaw),
+            Some(pose) => p.rise.place(pose, feet, yaw, p.fallen.told.is_some()),
             None => {
                 p.rise = default();
                 (feet, yaw)
@@ -6095,6 +6105,7 @@ fn downed_body(
             let at = g.time;
             let e = g.extra.entry(r).or_default();
             if lying {
+                p.fallen = default();
                 e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
                 e.unconscious = true;
                 info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));

@@ -161,10 +161,13 @@ pub(super) struct Rise {
 
 impl Rise {
     /// Where it is drawn, and its heading: from where it lay (`pose`,
-    /// [`crate::knockouts::KnockedOut::rising`]) to its player at `feet`, turned `yaw`.
-    pub(super) fn place(&mut self, pose: ([f32; 3], f32, f32), feet: [f32; 3], yaw: f32) -> ([f32; 3], f32) {
+    /// [`crate::knockouts::KnockedOut::rising`]) to its player at `feet`, turned `yaw`. With
+    /// the body's place `told` all along ([`super::fallen`]) `feet` is where it gets up from
+    /// the start: one too far off does not lie there first.
+    pub(super) fn place(&mut self, pose: ([f32; 3], f32, f32), feet: [f32; 3], yaw: f32, told: bool) -> ([f32; 3], f32) {
         let (laid, heading, left) = pose;
         self.far &= left < 1.0;
+        self.far |= told && crate::residents::rises_at(laid, feet, 0.0).is_none();
         let at = crate::residents::rises_at(laid, feet, left).filter(|_| !self.far);
         self.far |= at.is_none();
         (at.unwrap_or(feet), crate::residents::rise_heading(&mut self.turn, heading, yaw, left))
@@ -455,7 +458,7 @@ mod tests {
         let mut rise = Rise::default();
         let mut prev = Vec3::from_array(laid);
         for i in 0..=120 {
-            let (at, yaw) = rise.place((laid, -3.12, gap_left(i as f32 / 60.0, 2.0)), feet, -3.12);
+            let (at, yaw) = rise.place((laid, -3.12, gap_left(i as f32 / 60.0, 2.0)), feet, -3.12, true);
             let at = Vec3::from_array(at);
             if i <= 48 {
                 assert_eq!(at.to_array(), laid);
@@ -471,7 +474,7 @@ mod tests {
     #[test]
     fn a_rising_puppet_keeps_its_turn() {
         let mut rise = Rise::default();
-        let mut drawn = |yaw: f32, left| rise.place(([0.0; 3], 0.0, left), [0.0; 3], yaw.to_radians()).1;
+        let mut drawn = |yaw: f32, left| rise.place(([0.0; 3], 0.0, left), [0.0; 3], yaw.to_radians(), false).1;
         let (a, b) = (drawn(179.0, 0.5), drawn(-179.0, 0.49));
         assert!((a - b).abs() < 4_f32.to_radians(), "{a} then {b}");
         let end = drawn(-179.0, 0.0);
@@ -484,11 +487,12 @@ mod tests {
     fn a_puppet_too_far_off_stays_with_its_player() {
         for [far, near] in [[[0.0, 0.0, 600.0], [0.0, 0.0, 20.0]], [[300.0, 0.0, 0.0], [200.0, 0.0, 0.0]]] {
             let mut rise = Rise::default();
-            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), far, 0.0).0, [0.0; 3]);
-            assert_eq!(rise.place(([0.0; 3], 0.0, 0.99), far, 0.0).0, far);
-            assert_eq!(rise.place(([0.0; 3], 0.0, 0.98), near, 0.0).0, near);
-            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), near, 0.0).0, [0.0; 3]);
-            assert_ne!(rise.place(([0.0; 3], 0.0, 0.5), near, 0.0).0, near);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), far, 0.0, false).0, [0.0; 3]);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 0.99), far, 0.0, false).0, far);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 0.98), near, 0.0, false).0, near);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), near, 0.0, false).0, [0.0; 3]);
+            assert_ne!(rise.place(([0.0; 3], 0.0, 0.5), near, 0.0, false).0, near);
+            assert_eq!(Rise::default().place(([0.0; 3], 0.0, 1.0), far, 0.0, true).0, far, "where its body got up is known");
         }
     }
 
