@@ -365,7 +365,7 @@ pub fn get_is_reference(_g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Str
 pub fn get_in_cell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = g.party_place_of(ctx.in_condition, ctx.subject()?);
     let want = a.form(0)?;
-    if r == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
+    if r == FormId::PLAYER_REF && ctx.self_ref.is_some_and(|s| g.any_player_is_the_player(s)) {
         return yes(g.any_player(|g, p| in_cell(g, p, want)));
     }
     yes(in_cell(g, r, want))
@@ -430,7 +430,7 @@ pub fn get_distance(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let Some(t) = a.opt_form(0) else { return Ok(Value::ZERO) };
     // A co-op random encounter's `player.GetDistance X` and `GetDistance player`: the
     // nearest player's (`crate::coop`, the encounter notes).
-    if (r == FormId::PLAYER_REF || t == FormId::PLAYER_REF) && ctx.self_ref.is_some_and(|s| g.coop_encounter(s)) {
+    if (r == FormId::PLAYER_REF || t == FormId::PLAYER_REF) && ctx.self_ref.is_some_and(|s| g.any_player_is_the_player(s)) {
         let from = if r == FormId::PLAYER_REF { t } else { r };
         if let Some(d) = g.nearest_player_distance(from) {
             return Ok(Value::Num(d as f64));
@@ -713,8 +713,12 @@ pub fn get_action_ref(_g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Stri
     Ok(ctx.action_ref.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
 }
 
-pub fn is_action_ref(_g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    yes(ctx.action_ref.is_some() && ctx.action_ref == a.opt_form(0))
+pub fn is_action_ref(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // A trigger run on another player's behalf (`Game::coop_acting`): that player is who
+    // the script takes for the player, though the action reference is its own actor.
+    let asked = a.opt_form(0);
+    let for_player = asked == Some(FormId::PLAYER_REF) && g.coop_acting.is_some() && ctx.action_ref == g.coop_acting;
+    yes(for_player || (ctx.action_ref.is_some() && ctx.action_ref == asked))
 }
 
 fn base_sig(g: &Game, r: FormId) -> Option<[u8; 4]> {
