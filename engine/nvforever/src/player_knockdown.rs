@@ -1225,7 +1225,8 @@ pub(crate) fn watch(
                         p.place_player(pelvis, 60.0, 1000.0);
                         player.feet = p.player.as_ref().map_or(pelvis, |c| c.feet);
                         // The body is laid over the clear spot, not back into what it lay in.
-                        if d.modded && let Some(by) = stand_clear(p, &mut player, d.fell_from_ride) {
+                        let shift_by = d.modded.then(|| stand_clear(p, &mut player, d.fell_from_ride)).flatten();
+                        if let Some(by) = shift_by {
                             let shift = |a: [f32; 3]| [a[0] + by.x, a[1] + by.y, a[2]];
                             lay = lay.map(|(a, b)| (shift(a), shift(b)));
                         }
