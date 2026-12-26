@@ -2246,7 +2246,7 @@ mod tests {
         let mut places = RadioPlaces::default();
         for (base, r, name, range, off) in rows {
             sim.world.set_enabled(FormId(r), !off).unwrap();
-            places.station_ref.insert(base, r);
+            places.transmitters.insert(base, vec![r]);
             // In an interior nobody here enters, heard from a point outdoors.
             let broadcast = Broadcast { range, radius: 5000.0, static_percent: 0.0, cell: 0x100, world: None, exterior: Some((world, [0.0; 3])) };
             places.sites.insert(r, Site { base, initially_disabled: off, broadcast: Some(broadcast) });
