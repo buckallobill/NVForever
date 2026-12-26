@@ -122,6 +122,7 @@ pub(super) fn tick(
     mut active: Option<ResMut<ActiveMenu>>,
     lobby: Option<Res<LobbySettings>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
+    history: Option<ResMut<nvf_play::save::GuestLoot>>,
     time: Res<Time>,
 ) {
     let coop = &mut *coop;
@@ -145,7 +146,7 @@ pub(super) fn tick(
     } else {
         guest_tick(link, &mut coop.repl.loot, &mut sim, active.as_deref_mut(), on, inbox);
         if on {
-            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs());
+            ask_for_pickups(link, &mut coop.repl, &mut sim, &picks, time.elapsed_secs(), history);
         }
     }
 }
@@ -179,8 +180,11 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     ask
 }
 
-fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32) {
+fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState, picks: &[u32], now: f32, mut history: Option<ResMut<nvf_play::save::GuestLoot>>) {
     for k in take_world_picks(r, sim, picks, now) {
+        if let Some(loot) = history.as_deref_mut() {
+            loot.submitted_pickup(k);
+        }
         // A full stream refuses it; the stream starts again and resends the whole state.
         let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
     }
