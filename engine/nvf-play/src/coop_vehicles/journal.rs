@@ -1181,6 +1181,47 @@ mod tests {
         }
     }
 
+    /// A guest that took and left before the host heard its Accept: its save says Accepted, the
+    /// host's that nothing was given. The trunk keeps the units whatever comes after.
+    #[test]
+    fn a_take_the_host_closed_when_the_guest_left_never_credits() {
+        let time = Instant::now() + ANSWER_WAIT;
+        for by_save in [false, true] {
+            let (mut h, mut g, ready) = offered(false);
+            let mut pack = Inventory::new();
+            let accept = wire(g.guest(ready, &mut pack).unwrap());
+            if by_save {
+                h.expire(&mut GuestTrunks::default(), &mut Inventory::new(), Instant::now(), now(), true);
+            } else {
+                h.left(1);
+            }
+            assert_eq!(h.rows[&ID].step, Step::Done(Vec::new()));
+            let (mut host, mut guest) = (reload(&h), reload(&g));
+            assert_eq!(guest.rows[&ID].step, Step::Accepted);
+            assert!(guest.rows[&ID].owed().is_empty() && host.rows[&ID].owed().is_empty());
+            // It joins again and asks what came of it: nothing did, however often it is told.
+            let mut out = GuestTrunks::default();
+            guest.poll(&mut out, time);
+            assert_eq!(out.out.pop_front(), Some(Msg::Journal(Packet::Poll(ID))));
+            let answer = wire(replay(&mut host, Packet::Poll(ID)).unwrap());
+            assert!(matches!(&answer, Packet::Decision(_, _, g, _) if g.is_empty()));
+            assert_eq!(replay(&mut host, accept), Some(answer.clone()), "nor does the late Accept take");
+            for _ in 0..2 {
+                let receipt = wire(guest.guest(answer.clone(), &mut pack).unwrap());
+                let confirm = wire(replay(&mut host, receipt).unwrap());
+                assert_eq!(guest.guest(confirm, &mut pack), None);
+            }
+            assert_eq!(pack.count(ITEM), 0);
+            assert!(guest.rows[&ID].settled() && host.rows[&ID].settled(), "both rows may go");
+            // A host without the row says nothing, and after a week the guest gives it up.
+            let mut guest = reload(&g);
+            assert_eq!(replay(&mut Journal::default(), Packet::Poll(ID)), None);
+            guest.expire(&mut out, &mut pack, time, now() + WEEK, false);
+            assert!(guest.rows.is_empty());
+            assert_eq!(pack.count(ITEM), 0);
+        }
+    }
+
     #[test]
     fn reconnect_and_rollback_matrix_for_partial_store_and_take() {
         for put in [false, true] {
