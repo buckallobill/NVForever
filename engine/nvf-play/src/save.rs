@@ -409,11 +409,53 @@ enum UnwrittenBody {
     Bytes(Vec<u8>),
 }
 
+struct WrittenBody {
+    bytes: usize,
+    shot: usize,
+    trunks: WrittenTrunks,
+    // Some only when history was dropped. The count has no pack fallback.
+    unprojected: Option<u64>,
+}
+
 impl UnwrittenBody {
+    fn write_with(self, mut shot: &[u8], mut write: impl FnMut(&[u8], &[u8]) -> Result<(), fnv_save::SaveError>) -> Result<WrittenBody, String> {
+        use fnv_save::SaveError::TooLarge;
+        match self {
+            Self::Pending(mut body) => {
+                let mut bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+                let mut result = write(shot, &bytes);
+                let mut unprojected = None;
+                // Only the whole-file limit, checked before touching the old slot.
+                // Prefer losing the thumbnail to losing any claim.
+                if body.shared_trunks_v1.is_some() && matches!(result, Err(TooLarge(_, "save file", _))) {
+                    if !shot.is_empty() {
+                        shot = &[];
+                        result = write(shot, &bytes);
+                    }
+                    if matches!(result, Err(TooLarge(_, "save file", _))) {
+                        unprojected = CoopVehicles::discard_trunks(&mut body);
+                        bytes.clear();
+                        serde_json::to_writer(&mut bytes, &body).map_err(|e| e.to_string())?;
+                        result = write(shot, &bytes);
+                    }
+                }
+                result.map_err(|e| e.to_string())?;
+                // Proof comes only from the body that actually reached disk.
+                let trunks = CoopVehicles::written_trunks(&body);
+                Ok(WrittenBody { bytes: bytes.len(), shot: shot.len(), trunks, unprojected })
+            }
+            #[cfg(test)]
+            Self::Bytes(bytes) => {
+                write(shot, &bytes).map_err(|e| e.to_string())?;
+                Ok(WrittenBody { bytes: bytes.len(), shot: shot.len(), trunks: Vec::new(), unprojected: None })
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
             Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
-            #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
     }
@@ -442,10 +484,9 @@ struct Unwritten {
 /// A file written on the writer thread: body and thumbnail bytes, or why not.
 struct Written {
     leave: Option<LeaveReply>,
-    trunks: WrittenTrunks,
     path: PathBuf,
     kind: SaveKind,
-    result: Result<(usize, usize), String>,
+    result: Result<WrittenBody, String>,
     refs: usize,
     t0: std::time::Instant,
     snapshot_ms: f64,
@@ -1410,17 +1451,10 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         let _inside = crate::waits::SAVE_FILE.enter();
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
-            let trunks = match &u.body {
-                UnwrittenBody::Pending(body) => CoopVehicles::written_trunks(body),
-                #[cfg(test)]
-                UnwrittenBody::Bytes(_) => Vec::new(),
-            };
-            let result = u.body.into_bytes().and_then(|bytes| {
-                fnv_save::write(&u.path, &u.header, &png, &bytes, u.kind != SaveKind::Manual)
-                    .map(|()| (bytes.len(), png.len()))
-                    .map_err(|e| e.to_string())
+            let result = u.body.write_with(&png, |shot, bytes| {
+                fnv_save::write(&u.path, &u.header, shot, bytes, u.kind != SaveKind::Manual)
             });
-            let _ = tx.send(Written { leave: u.leave, trunks, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
+            let _ = tx.send(Written { leave: u.leave, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
 }
@@ -1469,10 +1503,15 @@ fn report_written(world: &mut World) {
     for d in done {
         world.resource_mut::<SaveWrites>().in_flight -= 1;
         let line = match &d.result {
-            Ok((bytes, shot)) => {
-                if !d.trunks.is_empty() {
+            Ok(WrittenBody { bytes, shot, trunks, unprojected }) => {
+                if let Some(n) = unprojected {
+                    let note = format!("Save size limit reached. Shared trunk history omitted. {n} units have no pack copy.");
+                    warn!("save: {note}");
+                    say_in_the_corner(world, note);
+                }
+                if !trunks.is_empty() {
                     if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {
-                        share.mark_written(&d.trunks);
+                        share.mark_written(trunks);
                     }
                 }
                 let kind = format!("{:?}", d.kind).to_lowercase();
@@ -2177,6 +2216,57 @@ mod tests {
         assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
         // Carried once: not left in the character for the next load to replay too.
         assert!(now.claims.markers.is_empty());
+    }
+
+    #[test]
+    fn only_whole_file_pressure_can_drop_history_and_that_write_proves_nothing() {
+        use fnv_save::SaveError::TooLarge;
+        let st = ScriptState::over_no_plugins();
+        let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot::new());
+        let item = fnv_sim::FormId(42);
+        let extra = fnv_sim::inventory::Extra::default();
+        body.shared_trunks_v1 = Some(serde_json::json!([{
+            "id": {"net": 1, "run": 2, "req": 3},
+            "ask": {"car": "3:mod:1:slot", "base": item, "count": 2, "store": null},
+            "host": true, "ticket": 4, "born": 1, "step": {"Done": [[extra, 2]]},
+            "projected": false, "omitted": false, "peer_saved": false, "confirmed": false
+        }]));
+        assert_eq!(CoopVehicles::written_trunks(&body).len(), 1);
+        let queued = || UnwrittenBody::Pending(Box::new(body.clone()));
+        let mut plain = body.clone();
+        plain.shared_trunks_v1 = None;
+        let plain = serde_json::to_vec(&plain).unwrap();
+        let limit = plain.len() + 1;
+        let saved = queued().write_with(&[], |_, bytes| {
+            if bytes.len() > limit {
+                return Err(TooLarge(PathBuf::new(), "save file", limit as u64));
+            }
+            assert_eq!(bytes, plain.as_slice());
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.bytes, plain.len());
+        assert_eq!(saved.unprojected, Some(2));
+        assert!(saved.trunks.is_empty());
+
+        let saved = queued().write_with(&[1], |shot, _| {
+            if shot.is_empty() { Ok(()) } else { Err(TooLarge(PathBuf::new(), "save file", 1)) }
+        }).unwrap();
+        assert_eq!(saved.shot, 0);
+        assert_eq!(saved.trunks.len(), 1);
+        assert_eq!(saved.unprojected, None);
+        let mut calls = 0;
+        let failed = queued().write_with(&[1], |_, _| {
+            calls += 1;
+            Err(TooLarge(PathBuf::new(), "save header", 1))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 1);
+        let failed = queued().write_with(&[], |_, _| {
+            calls += 1;
+            Err(fnv_save::SaveError::Io(PathBuf::new(), std::io::Error::other("disk full")))
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 2);
     }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).

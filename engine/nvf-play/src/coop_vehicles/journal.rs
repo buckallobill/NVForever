@@ -809,6 +809,19 @@ impl CoopVehicles {
         }
     }
 
+    /// Count fallback units without a pack copy before giving up optional history.
+    pub(crate) fn discard_trunks(body: &mut crate::save::SaveBody) -> Option<u64> {
+        let rows = body.shared_trunks_v1.take()?;
+        let mut unprojected = 0;
+        restore_rows(&rows, |r, copies| {
+            if copies.is_empty() {
+                unprojected += total(&r.owed()) as u64;
+            }
+            false
+        });
+        Some(unprojected)
+    }
+
     pub(crate) fn written_trunks(body: &crate::save::SaveBody) -> WrittenTrunks {
         body.shared_trunks_v1.as_ref().map(|v| restored(v).rows.into_values()
             .filter(|r| r.saved).map(|r| (r.id, r.ticket)).collect()).unwrap_or_default()
