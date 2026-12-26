@@ -134,6 +134,8 @@ pub struct PlayerKnockdown {
     off_wall: Option<OffWall>,
     /// The player is up and the camera is still on its way back to their own view.
     leaving: Option<Leave>,
+    /// The view the player had of the get-up that a second fall ended: that fall goes on from it.
+    fell_from_view: Option<Transform>,
     /// A code mod asked for the view of the knockdown (`SetKnockdownView`).
     lends_view: bool,
 }
@@ -658,6 +660,7 @@ impl PlayerKnockdown {
         self.hold = None;
         self.relaid = false;
         self.leaving = None;
+        self.fell_from_view = None;
     }
 
     /// A new knockdown: a get-up under way ends (whether one did), and the fall starts afresh. One
@@ -667,11 +670,17 @@ impl PlayerKnockdown {
             return false;
         }
         let rising = self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. }));
+        // What was on the screen: by now the third-person camera has its own place again.
+        let view = self.down.as_ref().filter(|_| rising).and_then(|d| match d.chase {
+            Some((_, last)) => last,
+            None => d.rising_view(self.hold.is_some()),
+        });
         if rising {
             self.down = None;
         }
         if self.down.is_none() {
             self.cancel_rise();
+            self.fell_from_view = view;
         }
         rising
     }
@@ -1161,7 +1170,9 @@ pub(crate) fn watch(
         );
         kd.shown += 1;
         // The camera as the player fell (the eye in first person): it stays there.
-        let held = cams.single().ok().copied();
+        // One that ended a get-up goes on from the view of that.
+        let seen = kd.fell_from_view.take();
+        let held = seen.or_else(|| cams.single().ok().copied());
         // A co-op revive: followed from the side the camera already looks from.
         let reviving = std::mem::take(&mut kd.reviving);
         let from_camera = || {
@@ -1171,7 +1182,7 @@ pub(crate) fn watch(
         };
         let follow = follow_body(reviving, experimental, crash.is_some());
         let chase = follow.then(from_camera).flatten().or(follow.then_some(Vec2::NEG_Y))
-            .filter(|_| body.is_some()).map(|back| (back.try_normalize().unwrap_or(Vec2::NEG_Y), None));
+            .filter(|_| body.is_some()).map(|back| (back.try_normalize().unwrap_or(Vec2::NEG_Y), seen));
         if chase.is_some() {
             info!("player knockdown: the camera follows the body");
         }
@@ -2041,6 +2052,29 @@ mod tests {
         let mut lying = down(None, true, Phase::Lying);
         assert!(!lying.fall_again(true));
         assert!(lying.active());
+    }
+
+    /// The camera does not jump at a second fall: it goes on from the view that stayed while the player got up, or that
+    /// followed the body. Once the third-person camera has the view again, it goes on from there.
+    #[test]
+    fn a_second_fall_goes_on_from_the_view_of_the_get_up() {
+        let at = Transform::from_xyz(10.0, 20.0, 30.0);
+        let mut kd = down(None, true, rising());
+        kd.down.as_mut().unwrap().view = Some(at);
+        kd.hold = Some(PoseHold::new(std::iter::empty(), None));
+        assert!(kd.fall_again(true));
+        assert_eq!(kd.fell_from_view, Some(at));
+        kd.cancel_rise();
+        assert_eq!(kd.fell_from_view, None);
+
+        let mut kd = down(None, true, rising());
+        kd.down.as_mut().unwrap().view = Some(at);
+        assert!(kd.fall_again(true));
+        assert_eq!(kd.fell_from_view, None, "the lying pose is gone: the third-person camera had it");
+
+        let mut kd = down(Some((Vec2::NEG_Y, Some(at))), true, rising());
+        assert!(kd.fall_again(true));
+        assert_eq!(kd.fell_from_view, Some(at));
     }
 
     /// A code mod's camera has the view of a fall only when it asked and gives a place; when it lets go, lying, getting
