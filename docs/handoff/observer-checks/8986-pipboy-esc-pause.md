@@ -6,7 +6,7 @@ screenshots.
 Spec: #8986; docs/spec-notes/pipboy.md §6.
 
 What NVForever does now (`engine/nvf-play/src/pipboy.rs` `esc_pauses` and `close_keys`,
-`engine/nvf-play/src/pause.rs` `OverPipBoy`), an owner request [design, #8986]:
+`engine/nvf-play/src/pause.rs` `OverMenu`), an owner request [design, #8986]:
 
 - Esc with the Pip-Boy up opens the pause menu over it; the Pip-Boy stays open under it.
   Continue goes back to the Pip-Boy on the same page, tab and selected row.

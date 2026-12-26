@@ -131,6 +131,19 @@ otherwise it is taken back with the rest of the host's story, so the own save ne
 stage its own story has not reached. XP and caps are not hand-outs: they stay (experience is never
 lost on leaving) [design].
 
+The guest is told (#9521) [design]: when one of its saves leaves such items, notes or cards out, a
+corner message names them and says that the host's story gave them, each item once per visit and
+not at every autosave. The save made on leaving tells it in the run that follows, once the player
+is in a world (`nvf_play::save` `story_back`). Perks and spells taken back are only logged. Of an
+item the guest also has its own of, the units most like the given ones go
+(`Inventory::take_like`), so its own modded or worn copy stays as it is.
+
+**What the own save leaves out stands as it is** (owner decision 2026-12-22, #9563): a reward from a stage the
+character did not claim, such as Boone's beret, is not kept, worn or not; keeping the items that
+are no quest items was the alternative and was not taken. A known effect of the same rule: the
+count given is taken from what is left, so a guest that used up 5 handed stimpaks and then looted
+5 loses those 5 (`Game::coop_story_to_undo`, `CoopStory::undo_on`).
+
 **Early reward timing (#8652)** [design]: the host's `RewardLedger` holds a completion's
 reliable `Progress::Reward` for `AFTER` (60) frames so late-paying quest scripts are included.
 To avoid a 1.2–1.4 s delay on guests, the host also sends the XP and caps already known at

@@ -184,7 +184,13 @@ pub fn drive_vehicles(
                     ..default()
                 });
                 let e = commands
-                    .spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h), tf, Visibility::Visible))
+                    .spawn((
+                        Mesh3d(mesh_h),
+                        MeshMaterial3d(mat_h),
+                        tf,
+                        Visibility::Visible,
+                        crate::place_layers::InCurrentPlace,
+                    ))
                     .id();
                 (e, BTreeMap::new())
             };

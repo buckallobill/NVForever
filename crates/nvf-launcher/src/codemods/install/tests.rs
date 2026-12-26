@@ -786,7 +786,7 @@ fn installing_leaves_the_games_settings_file_alone() {
     let toml = fixture_toml("1.0.0");
     let bytes = fixture_zip(&toml);
     let (release, sums) = fixture_release(&repo, &toml, &bytes);
-    // With no NVForever.ini yet, the game's own first start still makes it.
+    // With no NVForever.ini, none is made by an install (the launcher makes it at its start).
     for initial in [None, Some("[Game]\nFirstStart=1\n")] {
         let home = Home::new();
         if let Some(ini) = initial {

@@ -28,7 +28,7 @@
 //!   Use Pip-Boy setting on, and the NVF Features setting Pip-Boy Glance on. A script's
 //!   Pip-Boy lock, furniture holding the player, a conversation or a loading screen put it
 //!   down at once; the pause menu opened over it (Esc) holds it up, as it was, until Continue
-//!   (`crate::pause::OverPipBoy`, #8986); the No Pip-Boy In Combat tweak bars it as it bars Tab.
+//!   (`crate::pause::OverMenu`, #8986); the No Pip-Boy In Combat tweak bars it as it bars Tab.
 //! - **Input** [design]: the glance is an input mode. While it is up the pointer is free (the
 //!   view does not turn with the mouse; walking and the movement keys go on) and it holds the
 //!   game's other controls except those that leave the game or save
@@ -347,7 +347,7 @@ pub(super) fn setup(app: &mut App) {
 pub(super) struct Gate<'w> {
     state: Res<'w, State<PlayState>>,
     paused: Res<'w, crate::pause::Paused>,
-    over: Option<Res<'w, crate::pause::OverPipBoy>>,
+    over: Option<Res<'w, crate::pause::OverMenu>>,
     use_pipboy: Res<'w, UsePipBoy>,
     locks: Option<Res<'w, ControlLocks>>,
     seat: Option<Res<'w, crate::furniture::PlayerSeat>>,
@@ -409,7 +409,7 @@ pub(super) fn update(
     if pip.live != live.0 {
         pip.live = live.0;
     }
-    // The pause menu opened over the live Pip-Boy (`crate::pause::OverPipBoy`, #8986): it
+    // The pause menu opened over the live Pip-Boy (`crate::pause::OverMenu`, #8986): it
     // waits up, as it was, until Continue goes back to it; its keys are the pause menu's.
     if live.0 && active.0.is_some() && gate.paused.0 && gate.over.as_deref().is_some_and(|o| o.live()) {
         return;

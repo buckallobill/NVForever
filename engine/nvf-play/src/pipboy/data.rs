@@ -1778,7 +1778,7 @@ fn track(st: &mut DataState, game: &Game) {
         let feet = player.feet;
         let world = loc.world;
         // A plugin's value as it is (0 included); the default only when none sets it.
-        let reveal = game.sim.as_ref().and_then(|s| s.forms.setting_f32("iMapMarkerRevealDistance")).unwrap_or(REVEAL_DISTANCE);
+        let reveal = game.sim.as_ref().and_then(|s| s.world.setting_f32("iMapMarkerRevealDistance")).unwrap_or(REVEAL_DISTANCE);
         // A marker not in the world now (Initially Disabled and never enabled, a script's
         // Disable) is not found: Fallout3.esm's 42 switched-off design markers (`DC23b`)
         // never are, a quest's marker is once enabled; a found marker disabled later stays
@@ -2482,7 +2482,7 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 radio.tune_codemod_station(None);
             }
             let Some(places) = game.places.as_ref() else { return };
-            let Some(&station) = places.station_ref.get(base) else { return };
+            let Some(station) = places.first_transmitter(*base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
             if l.playing == Some(*base) {
@@ -3743,7 +3743,7 @@ fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
     let [infamy, fame] = rt.game.shown_reputation().get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
-    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
+    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.world, n));
     Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))
 }
 

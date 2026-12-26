@@ -53,6 +53,11 @@ impl Held {
         self.0.get(&object).map_or(0, BTreeSet::len)
     }
 
+    /// Who holds `object`.
+    pub(crate) fn of(&self, object: FormId) -> impl Iterator<Item = FormId> + '_ {
+        self.0.get(&object).into_iter().flatten().copied()
+    }
+
     /// Whether one more actor may have `object`.
     pub fn open(&self, game: &Game, eligibility: &Eligibility, object: FormId) -> bool {
         self.users(object) < eligibility.users_at_once(game, object)
@@ -95,6 +100,9 @@ pub const REASON_CASUAL_MARKER: &str = "casual-marker-10";
 pub const REASON_NO_CLIPS: &str = "no-clips-for-skeleton";
 pub const REASON_NO_EVIDENCE: &str = "no-evidence";
 pub const REASON_SCRIPT: &str = "script-does-not-activate";
+/// The reference is flagged Ignored By Sandbox (XIBS): a sandbox never sees it (#7351),
+/// so no other rule is asked of it (#8893).
+pub const REASON_IGNORED_BY_SANDBOX: &str = "ignored-by-sandbox";
 
 /// The rule itself: both parts, in the order the log's reason gives them.
 pub fn decide(facts: &dyn FurnitureFacts, kind: ActorKind, skeleton: &str, base: FormId, context: Context) -> Decision {
@@ -141,6 +149,14 @@ impl Eligibility {
         }
     }
 
+    /// Tell, once per actor and piece, that a sandbox left these pieces of furniture out
+    /// for their XIBS flag. Asked with or without the assets' facts.
+    pub(crate) fn note_ignored_by_sandbox(&mut self, actor: FormId, references: impl IntoIterator<Item = FormId>) {
+        for r in references {
+            self.note(actor, r, Decision::Excluded(REASON_IGNORED_BY_SANDBOX));
+        }
+    }
+
     /// Of `references`, the furniture `actor` may not choose for itself. Empty without
     /// facts, and when every piece is allowed.
     pub(crate) fn excluded_casual(&mut self, game: &Game, actor: FormId, references: impl Iterator<Item = FormId>) -> BTreeSet<FormId> {
@@ -174,6 +190,16 @@ impl Eligibility {
         let Some(facts) = self.facts.as_ref() else { return 1 };
         let Some(base) = game.world.placed.get(reference).map(|p| p.base).filter(|b| game.data.furniture.contains_key(b)) else { return 1 };
         facts.users_at_once(base).max(1)
+    }
+
+    /// The entry points of the placed furniture `reference` that nobody has, `others`
+    /// being where the others who use it are ([`FurnitureFacts::free_entries`]): none
+    /// without facts.
+    pub(crate) fn free_entries(&self, game: &Game, reference: FormId, others: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        let (Some(facts), Some(p)) = (self.facts.as_ref(), game.world.placed.get(reference)) else { return Vec::new() };
+        // Where it is now, as the walk to it goes ([`crate::goal::place_of_ref`]).
+        let (pos, rot, scale) = game.world.peek(reference).map_or((p.pos, p.rot, p.scale), |s| (s.pos, s.rot, s.scale));
+        facts.free_entries(p.base, pos, rot[2], scale.unwrap_or(1.0), others)
     }
 
     /// What the actor is and the skeleton it has.

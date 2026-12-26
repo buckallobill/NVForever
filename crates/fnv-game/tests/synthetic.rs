@@ -2679,6 +2679,27 @@ fn saving_functions_ask_the_engine() {
     assert_eq!((g.ui.autosaves, g.ui.system_saves, g.ui.force_saves), (2, 2, 2));
 }
 
+/// #10011: an actor left with a fraction of a point still lives, so the next hit is the
+/// kill and not one on a corpse; the log's health says so.
+#[test]
+fn a_fraction_of_health_left_is_alive_and_the_log_shows_it() {
+    use fnv_game::combat::{health_text, HitInfo};
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), ..HitInfo::default() };
+    let r = g.hit(npc, 54.875, by_player);
+    assert!(!r.died && !g.is_dead(npc) && r.health == 0.125, "{r:?}");
+    assert_eq!(health_text(r.health), "0.12");
+    let r = g.hit(npc, 20.0, by_player);
+    assert!(r.died && !r.corpse && r.dealt == 0.125, "{r:?}");
+    assert_eq!(health_text(r.health), "0");
+    let r = g.hit(npc, 20.0, by_player);
+    assert!(r.corpse && r.dealt == 0.0, "a corpse takes nothing: {r:?}");
+    assert_eq!((health_text(0.001).as_str(), health_text(1.0).as_str(), health_text(24.6).as_str()), ("0.01", "1", "25"));
+}
+
 #[test]
 fn combat_hits_damage_health_kill_and_reward() {
     use fnv_game::combat::HitInfo;
@@ -3327,10 +3348,18 @@ fn a_teammate_brought_along_leaves_the_foes_of_the_other_cell_behind() {
     g.awareness.actors.insert(npc, searching.clone());
     g.leave_foes_behind(npc);
     assert_eq!(g.awareness.state(npc), State::Alert);
-    // Left behind in the other cell: forgotten, and the search is over.
+    // Left behind in the other cell: forgotten, with what was measured of it, and the
+    // search is over (#8204: a reading kept here brought the foe back).
+    assert!(!g.apart(npc, foe));
     put(&mut g, foe, CELL);
+    assert!(g.apart(npc, foe) && g.apart(foe, npc) && !g.apart(npc, near));
+    let seen = fnv_game::detection::Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    for o in [foe, near] {
+        g.detection.record(npc, o, seen, g.time);
+    }
     g.leave_foes_behind(npc);
     assert_eq!(g.awareness.state(npc), State::Normal);
+    assert!(g.detection.get(npc, foe).is_none() && g.detection.get(npc, near).is_some());
     // One left behind, one in the new cell: only the first is forgotten.
     searching.targets.insert(near, target);
     g.awareness.actors.insert(npc, searching);

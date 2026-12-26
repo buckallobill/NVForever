@@ -45,6 +45,7 @@ jobs:
     permissions:
       contents: read
       checks: read
+      pull-requests: read
     outputs:
       publish: ${{ steps.gate.outputs.publish }}
       head: ${{ steps.gate.outputs.head }}
@@ -66,6 +67,8 @@ jobs:
       - name: Notes
         if: steps.gate.outputs.publish == 'true'
         env:
+          # The pull requests' titles are GitHub's, not the merge commits' (#10148).
+          GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.gate.outputs.head }}
           PREVIOUS: ${{ steps.gate.outputs.previous }}
         run: python3 tools/release/nightly.py notes --repo "$GITHUB_REPOSITORY" --head "$HEAD_SHA" --previous "$PREVIOUS" --out notes.md

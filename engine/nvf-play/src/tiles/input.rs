@@ -318,7 +318,10 @@ impl MenuInputs<'_, '_> {
 
     /// The menus drawn from tiles that take input this frame, back to front: the prompt,
     /// then the message box over it.
-    fn taking(&self, menus: super::vanilla::TileMenus, game: &fnv_game::Game<'_>, inventory_tiled: bool) -> Vec<fnv_ui::TileId> {
+    /// `paused`: the pause menu is open, maybe over the container or barter menu (#8995,
+    /// `crate::pause::OverMenu`), which then takes neither the pointer nor its file's keys,
+    /// nor does its "How many?".
+    fn taking(&self, menus: super::vanilla::TileMenus, game: &fnv_game::Game<'_>, inventory_tiled: bool, paused: bool) -> Vec<fnv_ui::TileId> {
         use super::menus::{message_tiled, quantity_tiled, MESSAGE_MENU, QUANTITY_MENU};
         let mut out = Vec::new();
         if super::tutorial_menu::tiled(menus.tutorial, game) {
@@ -329,15 +332,17 @@ impl MenuInputs<'_, '_> {
             }
             return out;
         }
-        out.extend(super::container_menu::takes_input(self.container.menu, self.quantity().is_some()));
-        out.extend(super::container_menu::takes_input(self.barter.as_ref().and_then(|b| b.menu()), self.quantity().is_some()));
+        if !paused {
+            out.extend(super::container_menu::takes_input(self.container.menu, self.quantity().is_some()));
+            out.extend(super::container_menu::takes_input(self.barter.as_ref().and_then(|b| b.menu()), self.quantity().is_some()));
+        }
         out.extend(self.recipe_takes());
         out.extend(self.repair_services.as_ref().and_then(|r| r.menu));
         if self.trait_hand_built.is_empty() {
             out.extend(self.traits.as_ref().and_then(|t| t.takes()));
             out.extend(self.tags.as_ref().and_then(|t| t.takes()));
         }
-        if quantity_tiled(menus.quantity, game, self.quantity().is_some(), self.container.menu.is_some() || self.barter.as_ref().is_some_and(|b| b.menu().is_some()) || inventory_tiled) {
+        if !paused && quantity_tiled(menus.quantity, game, self.quantity().is_some(), self.container.menu.is_some() || self.barter.as_ref().is_some_and(|b| b.menu().is_some()) || inventory_tiled) {
             out.extend(game.ui_tree.menu(QUANTITY_MENU));
         }
         if message_tiled(menus.message, game) {
@@ -1003,7 +1008,7 @@ pub(crate) fn feed(
     // The dialogue menu, under anything over the conversation (it does not take with one up).
     let dialog_menu = inputs.dialog.as_ref().and_then(|d| d.taking(&rt.game, paused_now));
     taking.extend(dialog_menu);
-    taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some())));
+    taking.extend(inputs.taking(*menus, &rt.game, inventory.as_ref().is_some_and(|i| i.ready.is_some()), paused_now));
     taking.extend(start_root);
     // MCM reads a click in two frames running (`fnv_ui::input::Pointer::click_steps`).
     rt.game.ui_pointer.click_steps = if mods_page { 2 } else { 1 };

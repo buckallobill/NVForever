@@ -86,7 +86,7 @@ repeated on the bank field]).
 A live change of the level is a change of the view's key (the far buffer's scale in force is part of
 it, #5078) and of the size the render world wants: the epoch moves on the switch's own frame, which
 hands back rather than show the last buffer while the trace waits for the new size, then a new image
-and a new history, as for a render size change; the old image goes when the material takes the new
+and a new history; the old image goes when the material takes the new
 one. Log: `volumetric clouds: level <name>
 (far buffer scale <s>, probe spacing x<f>)`.
 
@@ -324,7 +324,18 @@ flat layers: <reason>` (the first at once, then at most one batch a second, the 
 count of those not
 shown) and the return `volumetric medium: the volume takes over again (<n> hand-backs so far)`;
 the smoke scenarios forbid a hand-back in a run where nothing changes. A
-loss the main world can see hands back in the same frame. A frame the render world alone
+loss the main world can see hands back in the same frame.
+
+**A new render size alone does not hand back** (#9934) [design]. The Sharp Pip-Boy screen row
+(`pipboy-native-res`) draws the view at the window's size while the Pip-Boy is up, a change the
+render world makes and the main world's key does not show. The buffer is made again at the raise
+and at the lowering, and until 2026-12-25 each change handed back for the frames until the new one
+was written: the weather's flat clouds flashed over the sky. Now the last drawn image stays on
+the sky (it is read by screen position, so its size does not matter) until the new one is written
+whole, for eight frames at most, and the water's reflected clouds do not start again. A changed key,
+a lost trace and a proxy that cannot be drawn still hand back at once.
+
+A frame the render world alone
 cannot draw leaves a buffer that had a whole write as it was (one frame of last frame's
 clouds) and clears one that never had. The flat layers move to a render layer of their own while the volume draws, so
 the water's mirror, the scope's lens and the extra cameras keep the weather's flat clouds. Under water the

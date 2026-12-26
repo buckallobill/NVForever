@@ -147,6 +147,215 @@ pub const STACK_HOP: usize = 128 * 1024;
 /// whatever a host call between two runs takes.
 pub const STACK_SEGMENT: usize = 1024 * 1024;
 
+/// Step budget for UI / menu-mode script runs ([`Game::page_tick`],
+/// [`Game::page_menu_event`], `MenuMode` blocks, and menu open/close handlers)
+/// [design: gives headroom for nested `Label`/`GoTo` UI list sorts — such as sorting
+/// large mod lists in The Mod Configuration Menu 1.5
+/// (<https://www.nexusmods.com/newvegas/mods/42507>; see `docs/spec-notes/mcm.md` for
+/// the documented `MenuMode 1013` / `StartMenu/MCM` contract and form list
+/// `0x00000AE6`) [hypothesis: no committed mod-list capture; reproduced by the
+/// synthetic 80-entry nested `Label`/`GoTo` sort in
+/// `crates/fnv-game/tests/menumode_step_budget.rs`, ~175,000 steps] — while genuine
+/// infinite loops still terminate cleanly at this cap without hanging].
+pub const MENU_MODE_MAX_STEPS: u64 = 500_000;
+
+/// Restores [`Game::page_menu`] and [`Game::menu_budget_depth`] on scope exit or panic unwind.
+struct PageMenuGuard<'a, 'g> {
+    game: &'g mut Game<'a>,
+    prev_page: Option<u16>,
+    prev_depth: u32,
+}
+
+impl<'a, 'g> PageMenuGuard<'a, 'g> {
+    fn enter(game: &'g mut Game<'a>, code: u16) -> Self {
+        let prev_page = game.page_menu.replace(code);
+        let prev_depth = game.menu_budget_depth;
+        game.menu_budget_depth = prev_depth.saturating_add(1);
+        Self { game, prev_page, prev_depth }
+    }
+}
+
+impl<'a> std::ops::Deref for PageMenuGuard<'a, '_> {
+    type Target = Game<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.game
+    }
+}
+
+impl std::ops::DerefMut for PageMenuGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.game
+    }
+}
+
+impl Drop for PageMenuGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.page_menu = self.prev_page;
+        self.game.menu_budget_depth = self.prev_depth;
+    }
+}
+
+/// Raises or suspends [`Game::menu_budget_depth`] with unwind-safe restoration on drop.
+struct MenuBudgetDepthGuard<'a, 'g> {
+    game: &'g mut Game<'a>,
+    prev_depth: u32,
+}
+
+impl<'a, 'g> MenuBudgetDepthGuard<'a, 'g> {
+    fn enter(game: &'g mut Game<'a>, active: bool) -> Self {
+        let prev_depth = game.menu_budget_depth;
+        if active {
+            game.menu_budget_depth = prev_depth.saturating_add(1);
+        }
+        Self { game, prev_depth }
+    }
+
+    fn suspend(game: &'g mut Game<'a>) -> Self {
+        let prev_depth = std::mem::replace(&mut game.menu_budget_depth, 0);
+        Self { game, prev_depth }
+    }
+}
+
+impl<'a> std::ops::Deref for MenuBudgetDepthGuard<'a, '_> {
+    type Target = Game<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.game
+    }
+}
+
+impl std::ops::DerefMut for MenuBudgetDepthGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.game
+    }
+}
+
+impl Drop for MenuBudgetDepthGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.menu_budget_depth = self.prev_depth;
+    }
+}
+
+/// Balances [`Game::depth`], [`Game::open_run`]/[`Game::close_run`], and deferred death
+/// flushing on scope exit or panic unwind.
+struct ExecRunGuard<'a, 'g>(&'g mut Game<'a>);
+
+impl<'a, 'g> ExecRunGuard<'a, 'g> {
+    fn enter(game: &'g mut Game<'a>) -> Self {
+        game.depth += 1;
+        game.open_run();
+        Self(game)
+    }
+}
+
+impl<'a> std::ops::Deref for ExecRunGuard<'a, '_> {
+    type Target = Game<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for ExecRunGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl Drop for ExecRunGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.0.close_run();
+        self.0.depth = self.0.depth.saturating_sub(1);
+        if self.0.depth == 0 && !std::thread::panicking() {
+            self.0.run_deferred_deaths();
+        }
+    }
+}
+
+/// Balances [`Game::udf`] frame push/pop and [`Game::open_run`]/[`Game::close_run`] on
+/// scope exit or panic unwind.
+struct FunctionRunGuard<'a, 'g> {
+    game: &'g mut Game<'a>,
+    done: bool,
+}
+
+impl<'a, 'g> FunctionRunGuard<'a, 'g> {
+    fn enter(game: &'g mut Game<'a>, frame: UdfFrame) -> Self {
+        game.udf.push(frame);
+        game.open_run();
+        Self { game, done: false }
+    }
+
+    fn finish(mut self) -> Option<UdfFrame> {
+        self.done = true;
+        self.game.close_run();
+        self.game.udf.pop()
+    }
+}
+
+impl<'a> std::ops::Deref for FunctionRunGuard<'a, '_> {
+    type Target = Game<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.game
+    }
+}
+
+impl std::ops::DerefMut for FunctionRunGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.game
+    }
+}
+
+impl Drop for FunctionRunGuard<'_, '_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.game.close_run();
+            self.game.udf.pop();
+        }
+    }
+}
+
+/// Restores `jip.wait_depth`, [`Game::quest_self_cast_block`], and
+/// [`Game::menu_budget_depth`] around a script block run on scope exit or panic unwind.
+struct BlockRunGuard<'a, 'g> {
+    game: &'g mut Game<'a>,
+    outer_wait_depth: Option<u32>,
+    outer_cast_block: Option<(u32, u16)>,
+    prev_menu_budget_depth: u32,
+}
+
+impl<'a, 'g> BlockRunGuard<'a, 'g> {
+    fn enter(game: &'g mut Game<'a>, cast_block: Option<(u32, u16)>, menu_mode: bool) -> Self {
+        let next_depth = game.depth + 1;
+        let outer_wait_depth = game.jip.wait_depth.replace(next_depth);
+        let outer_cast_block = std::mem::replace(&mut game.quest_self_cast_block, cast_block);
+        let prev_menu_budget_depth = game.menu_budget_depth;
+        if menu_mode {
+            game.menu_budget_depth = prev_menu_budget_depth.saturating_add(1);
+        }
+        Self { game, outer_wait_depth, outer_cast_block, prev_menu_budget_depth }
+    }
+}
+
+impl<'a> std::ops::Deref for BlockRunGuard<'a, '_> {
+    type Target = Game<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.game
+    }
+}
+
+impl std::ops::DerefMut for BlockRunGuard<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.game
+    }
+}
+
+impl Drop for BlockRunGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.game.menu_budget_depth = self.prev_menu_budget_depth;
+        self.game.quest_self_cast_block = self.outer_cast_block;
+        self.game.jip.wait_depth = self.outer_wait_depth;
+    }
+}
+
 /// Where the calling thread's stack is now (the address of a local; the distance between
 /// two such readings on one thread is the stack used between them).
 #[inline(never)]
@@ -168,6 +377,10 @@ pub struct GameConfig {
     /// frame). Writes to another script's variables and to globals are always traced.
     pub trace_locals: bool,
     pub seed: u64,
+    /// Step budget per script run (`100_000` by default) for ordinary `GameMode`
+    /// frames, queries, and console runs; menu-mode / held-page UI runs apply a floor
+    /// of [`MENU_MODE_MAX_STEPS`] (`500_000`), and Script Runner / `init_run` setup
+    /// applies [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`] (`5_000_000`) [design].
     pub max_steps: u64,
     /// A message box is a menu that holds GameMode until the player closes it
     /// ([`Game::show_box`]) [observed: layer5-captures.md §10.1]. Off: message boxes are
@@ -376,6 +589,17 @@ pub struct RefExtra {
     /// Saves from before the slot held a list (`packages`); its last entry is read.
     #[serde(skip_serializing_if = "Option::is_none", default, alias = "packages", deserialize_with = "one_script_package")]
     pub script_package: Option<FormId>,
+    /// The script package the actor does not take its fight's end from
+    /// ([`Game::passes_over_script_package`], #9952): its conditions failed when it was
+    /// given, or when the fight's StartCombat came. It counts only while it is still
+    /// [`Self::script_package`].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub script_package_passed_over: Option<FormId>,
+    /// The script package the actor already had when a StartCombat found it out of combat:
+    /// it does not end that fight (`Game::runs_out_of_its_fight`, #10064). Cleared when a
+    /// script gives it a package again.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub script_package_before_fight: Option<FormId>,
     /// A seat the actor is sent to, over what its package says: it walks to that
     /// furniture and sits on it until this is cleared, then takes up its package again
     /// (`fnv_ai`). Set for the arm-wrestling opponent (`crate::armwrestle_table`) [design].
@@ -2838,6 +3062,12 @@ pub struct Game<'a> {
     /// host's world (fighting one or ready to attack one), which this game's compass marks
     /// hostile as its own would be; this game runs none of the scripts that turned them.
     pub coop_hostile: BTreeSet<FormId>,
+    /// A co-op guest's: what the host's actors know of this player (who fights it, who
+    /// searches for it, who has it Detected), as the host last said it
+    /// (`crate::coop_sneak`, #8176): this game's actors' AI is off and they detect no
+    /// one, so its sneak word and sneak attacks read this ([`Game::player_sneak_seen`]).
+    /// None: nothing heard lately. Set by the co-op layer; not saved.
+    pub coop_sneak: Option<crate::coop_sneak::SneakSeen>,
     /// A co-op replication guest's: the host's actors whose verdict ([`Game::coop_hostile`]
     /// or not) the host has sent. For these the host's verdict is the guest's view
     /// ([`Game::would_attack_player_in_view`], #8264).
@@ -3057,6 +3287,14 @@ pub struct Game<'a> {
     /// ([`crate::coop::StoryReads`]), so a counter it keeps on another reference advances.
     /// Another script's write leaves the host's value in place. Not saved.
     pub(crate) guest_wrote: BTreeSet<(FormId, FormId, u16)>,
+    /// A co-op guest's: the (quest, variable) pairs its own quest weapon wrote, which are this
+    /// player's own from then on (`crate::coop_quest_tools`). Not saved.
+    pub(crate) guest_tool_wrote: BTreeSet<(FormId, u16)>,
+    /// A co-op guest's: scripts and conditions read the story as the host has it now, whatever
+    /// asks ([`Game::with_host_reads`]). Not saved.
+    pub(crate) reads_host: bool,
+    /// Seconds since a guest last looked at the quests' supplies ([`Game::guest_supplies`]).
+    pub(crate) supply_since: f64,
     /// On a guest: the host's character name, for "Wait for <host>".
     pub coop_host_name: Option<String>,
     /// On a co-op host: what its scripts gave the player around each completed quest, for
@@ -3249,8 +3487,13 @@ pub struct Game<'a> {
     conversation_result_line: Option<[FormId; 3]>,
     /// SayTo calls that found no line the speaker could say, (speaker, topic): their
     /// SayToDone blocks run in the next frame ([`Game::say`]); saved, as a save lands
-    /// between frames (`GameSnapshot::say_to_unsaid`).
+    /// between frames (`GameSnapshot::say_to_unsaid`). One that repeats waits here for its
+    /// turn (`Game::run_unsaid_ends`).
     pub say_to_unsaid: Vec<(FormId, FormId)>,
+    /// The (speaker, topic) pairs whose unsaid end ran in the last [`SAY_TO_REPEAT_SECONDS`]
+    /// or waits to run again, with the seconds left until it may (`Game::run_unsaid_ends`,
+    /// #9352). Not saved: after a load the first end of each runs in the next frame.
+    say_to_paced: BTreeMap<(FormId, FormId), f64>,
     /// Actors a script's StartConversation with allowMovement 1 lets go on moving while
     /// they talk to each other ([`Game::conversation_moves`]); not saved.
     pub moving_talkers: BTreeSet<FormId>,
@@ -3323,6 +3566,9 @@ pub struct Game<'a> {
     /// The trades (ShowBarterMenu) the begin script of the line being said asked for: they
     /// open when the line is over ([`Game::open_held_barter`]). Not saved.
     pub(crate) barter_after_line: Vec<BarterRequest>,
+    /// The companions' inventories (OpenTeammateContainer) that line asked for, the same way
+    /// ([`Game::open_held_container`]). Not saved.
+    pub(crate) container_after_line: Vec<FormId>,
     /// A force greet (`StartConversation player`) asked for by that end script, as
     /// (speaker, topic): it starts after the line's Add Topics
     /// ([`Game::hold_force_greet`]). Both are set and put back by each `end_line`, so
@@ -3497,6 +3743,11 @@ pub struct Game<'a> {
     /// once-per-start setup may loop over every loaded form, so it gets the Script
     /// Runner's budget ([`Game::opts`]); cleared when the next outermost run opens.
     init_run: bool,
+    /// Depth of active menu/page-script scopes (`Game::page_tick`, `Game::page_menu_event`,
+    /// `MenuMode` blocks, menu open/close handlers, and `Game::tick` menu callbacks while
+    /// `Game::time_held` holds); raised only via unwind-safe RAII guards so console
+    /// commands and queries never inherit [`MENU_MODE_MAX_STEPS`] [design].
+    menu_budget_depth: u32,
     /// Where the stack stood when the outermost run (or this thread's part of the nesting)
     /// began ([`Game::nested`]).
     stack_base: usize,
@@ -4270,6 +4521,10 @@ pub struct Session {
     /// Registrar provenance for carried `jip_handlers` / `main_loop` entries plus the prior `JipEvents.seq`.
     jip_registrars: std::collections::HashMap<u64, std::sync::Arc<crate::jip_provenance::Registrar>>,
     jip_seq: u64,
+    /// JIP's temporary (`*`) auxiliary variables, RefMaps and string maps: they last until
+    /// the game is quit [documented: GECK wiki Auxiliary Variables,
+    /// docs/spec-notes/jip-variable-stores.md §1] (#9324).
+    jip_temp: fnv_script::vm::JipStores,
     restarted_seen: BTreeSet<String>,
     drivables_horses: crate::drivables::DrivablesHorses,
     handler_seq: u64,
@@ -4786,6 +5041,7 @@ impl<'a> Game<'a> {
             party: Default::default(),
             coop_standing: Default::default(),
             coop_hostile: BTreeSet::new(),
+            coop_sneak: None,
             coop_verdicts: BTreeSet::new(),
             coop_vitals: BTreeMap::new(),
             coop_deaths_taken_back: BTreeMap::new(),
@@ -4845,6 +5101,9 @@ impl<'a> Game<'a> {
             coop_host_objectives: BTreeMap::new(),
             coop_host_story: crate::coop::HostStory::default(),
             guest_wrote: BTreeSet::new(),
+            guest_tool_wrote: BTreeSet::new(),
+            reads_host: false,
+            supply_since: 0.0,
             coop_host_name: None,
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
             coop_rewards_taken: crate::coop_rewards::TakenRewards::default(),
@@ -4903,6 +5162,7 @@ impl<'a> Game<'a> {
             speech: Vec::new(),
             conversation_result_line: None,
             say_to_unsaid: Vec::new(),
+            say_to_paced: BTreeMap::new(),
             moving_talkers: BTreeSet::new(),
             ai_talkers: BTreeSet::new(),
             package_talks: BTreeMap::new(),
@@ -4923,6 +5183,7 @@ impl<'a> Game<'a> {
             line_after_menu: None,
             line_beginning: false,
             barter_after_line: Vec::new(),
+            container_after_line: Vec::new(),
             farewell_then: None,
             farewell_said: None,
             voice: None,
@@ -4979,6 +5240,7 @@ impl<'a> Game<'a> {
             runs_open: 0,
             run_steps: 0,
             init_run: false,
+            menu_budget_depth: 0,
             stack_base: 0,
             stack_hop: STACK_HOP,
             stop_run: false,
@@ -5561,14 +5823,11 @@ impl<'a> Game<'a> {
         self.script_profile = p;
     }
 
-    /// VM run options: one-shot Script Runner files (`gr_`/`gl_`/`gn_`/`ln_`/`gx_`) get
-    /// [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`] so large finite init loops over
-    /// all loaded forms complete cleanly, as does a plugin script's run once
-    /// GetGameRestarted or GetGameLoaded answered true in it ([`Game::init_run`]: Vanilla
-    /// SWEEP's startup quest walks every NPC, creature and container, ~150k statements on
-    /// a 244-plugin load order, and stopping at 100k left its last handlers unset), while
-    /// regular per-frame scripts, delayed calls, queries, and console runs keep
-    /// [`GameConfig::max_steps`] (`100_000` by default) [design].
+    /// VM run options for ordinary `GameMode` frames, queries, and console runs:
+    /// one-shot Script Runner files (`gr_`/`gl_`/`gn_`/`ln_`/`gx_`) and `init_run`
+    /// setup get [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`], while regular
+    /// scripts, delayed calls, queries, and console runs keep [`GameConfig::max_steps`]
+    /// (`100_000` by default) [design].
     fn opts(&self) -> RunOpts {
         let max_steps = if self.sr.is_running() || self.init_run {
             self.cfg.max_steps.max(crate::script_runner::SCRIPT_RUNNER_MAX_STEPS)
@@ -5576,6 +5835,27 @@ impl<'a> Game<'a> {
             self.cfg.max_steps
         };
         RunOpts { strict: self.cfg.strict, max_steps }
+    }
+
+    /// VM run options for menu-mode / held-page UI scripts (`Game::page_tick`,
+    /// `Game::page_menu_event`, `MenuMode` blocks, and menu open/close handlers):
+    /// applies a floor of [`MENU_MODE_MAX_STEPS`] (`500_000`) so large finite O(N^2)
+    /// UI list sorts complete cleanly while genuine infinite loops still terminate
+    /// safely [design].
+    fn menu_opts(&self) -> RunOpts {
+        let mut opts = self.opts();
+        opts.max_steps = opts.max_steps.max(MENU_MODE_MAX_STEPS);
+        opts
+    }
+
+    /// Active VM run options for block/function execution: [`Game::menu_opts`] while
+    /// inside an explicit menu-script scope (`menu_budget_depth > 0`), else [`Game::opts`].
+    fn script_opts(&self) -> RunOpts {
+        if self.menu_budget_depth > 0 {
+            self.menu_opts()
+        } else {
+            self.opts()
+        }
     }
 
     /// A script run starts: the outermost one (no run open) starts the shared step count
@@ -5634,10 +5914,10 @@ impl<'a> Game<'a> {
             Option<*const (dyn crate::nav_ask::NavAsk + 'static)>,
             Option<*const (dyn crate::phys_ask::PhysAsk + 'static)>,
         );
-        // SAFETY: the pointers are only used on the new thread while this one is blocked
-        // in its `join` (the scope below ends before `with_caster` / `with_nav` on this
-        // thread can return), so their referents are alive and nothing else uses them
-        // meanwhile; the spawn and the join order the two threads' accesses.
+        // SAFETY: `Cast`, `NavAsk`, and `PhysAsk` are all `Sync`, so sending shared
+        // references (`&T` is `Send` when `T: Sync`) to the scoped thread while this thread
+        // blocks in `join` is sound; the scope ends before `with_caster` / `with_nav` /
+        // `with_phys` on this thread can return, so the referents outlive the child thread.
         unsafe impl Send for Lent {}
         impl Lent {
             /// The pointers out (a method on the whole, so the closure below moves the
@@ -5687,12 +5967,11 @@ impl<'a> Game<'a> {
             self.emit(EventKind::ScriptError { unit: unit.key(), error: format!("nesting deeper than {MAX_DEPTH}") });
             return (false, None);
         }
-        self.depth += 1;
-        self.open_run();
-        let opts = self.opts();
-        let data = self.data;
+        let mut guard = ExecRunGuard::enter(self);
+        let opts = guard.script_opts();
+        let data = guard.data;
         let table = &data.table;
-        let mut ex = Exec::new(self, unit, locals, ctx, None).profiled();
+        let mut ex = Exec::new(&mut guard, unit, locals, ctx, None).profiled();
         let mut vm = Vm::new(table, &mut ex, opts);
         let r = match resume {
             Some(at) => vm.resume(stmts, at),
@@ -5701,11 +5980,7 @@ impl<'a> Game<'a> {
         let wait = vm.take_wait();
         drop(vm);
         drop(ex);
-        self.close_run();
-        self.depth -= 1;
-        if self.depth == 0 {
-            self.run_deferred_deaths();
-        }
+        drop(guard);
         match r {
             Ok(exit) => (exit == fnv_script::vm::Exit::Returned, wait),
             Err(e) => {
@@ -5713,6 +5988,12 @@ impl<'a> Game<'a> {
                 (false, None)
             }
         }
+    }
+
+    /// Run `body`, a part of quest script `unit`, as quest instance `key`
+    /// (`crate::coop_quest_tools::Supply`).
+    pub(crate) fn run_supply(&mut self, unit: &'a Compiled, body: &'a [Stmt], key: InstKey, ctx: RunCtx) {
+        self.exec(unit, body, Locals::Instance(key), ctx);
     }
 
     /// Run a result script (quest stage, dialogue, package, terminal): the top-level
@@ -5746,7 +6027,8 @@ impl<'a> Game<'a> {
     /// one per such line, a debugging aid). Returns the compiler's warnings.
     pub fn run_source(&mut self, src: &str, ctx: RunCtx) -> Result<Vec<String>, String> {
         let (unit, warnings) = self.compile_statements(src, "console", "CONS")?;
-        self.run_statements(unit, ctx);
+        let mut guard = MenuBudgetDepthGuard::suspend(self);
+        guard.run_statements(unit, ctx);
         Ok(warnings)
     }
 
@@ -5772,8 +6054,9 @@ impl<'a> Game<'a> {
         };
         let (unit, warnings) = compiled?;
         let from = self.events.len();
-        if !self.run_statements(unit, ctx) {
-            let error = self.events[from..].iter().find_map(|event| match &event.kind {
+        let mut guard = MenuBudgetDepthGuard::suspend(self);
+        if !guard.run_statements(unit, ctx) {
+            let error = guard.events[from..].iter().find_map(|event| match &event.kind {
                 EventKind::ScriptError { error, .. } => Some(error.as_str()),
                 _ => None,
             }).unwrap_or("statement evaluation failed");
@@ -6007,21 +6290,17 @@ impl<'a> Game<'a> {
 
     fn run_console_unit_raw(&mut self, unit: &'a Compiled, ctx: RunCtx) -> Result<Option<fnv_script::vm::XVal>, String> {
         self.note_runtime_unit(unit);
-        let data = self.data;
-        let mut opts = self.opts();
+        let mut budget = MenuBudgetDepthGuard::suspend(self);
+        let data = budget.data;
+        let mut opts = budget.opts();
         opts.strict = true;
-        self.depth += 1;
-        self.open_run();
-        let mut ex = Exec::new(self, unit, Locals::Console, ctx, None).profiled();
-        let result = Vm::new(&data.table, &mut ex, opts).run_capturing_last(&unit.program.top).map_err(|e| e.to_string());
-        drop(ex);
-        self.close_run();
-        self.depth -= 1;
-        if self.depth == 0 {
-            self.run_deferred_deaths();
-        }
+        let result = {
+            let mut run = ExecRunGuard::enter(&mut budget);
+            let mut ex = Exec::new(&mut run, unit, Locals::Console, ctx, None).profiled();
+            Vm::new(&data.table, &mut ex, opts).run_capturing_last(&unit.program.top).map_err(|e| e.to_string())
+        };
         if result.is_err() {
-            self.ext.sweep();
+            budget.ext.sweep();
         }
         let (_, value) = result?;
         Ok(value)
@@ -6306,12 +6585,12 @@ impl<'a> Game<'a> {
     ) -> Result<T, String> {
         use fnv_script::vm::XVal;
         let block = unit.program.blocks.iter().find(|b| b.event == fnv_script::ir::FUNCTION_BLOCK).ok_or("the script has no Function block")?;
-        let data = self.data;
-        let opts = self.opts();
-        self.udf.push(UdfFrame { value: None, caller: None, shared_capture: None });
-        self.open_run();
-        let seconds = Some(self.stateless_udf_seconds());
-        let mut ex = Exec::new(self, unit, Locals::Temp(BTreeMap::new()), ctx, seconds).profiled();
+        let mut budget = MenuBudgetDepthGuard::suspend(self);
+        let data = budget.data;
+        let opts = budget.opts();
+        let mut run = FunctionRunGuard::enter(&mut budget, UdfFrame { value: None, caller: None, shared_capture: None });
+        let seconds = Some(run.stateless_udf_seconds());
+        let mut ex = Exec::new(&mut run, unit, Locals::Temp(BTreeMap::new()), ctx, seconds).profiled();
         let result = {
             let mut vm = Vm::new(&data.table, &mut ex, opts);
             let mut bound = Ok(());
@@ -6333,12 +6612,11 @@ impl<'a> Game<'a> {
             }
         }
         drop(ex);
-        self.close_run();
-        let frame = self.udf.pop();
+        let frame = run.finish();
         let v = frame.and_then(|f| f.value).unwrap_or(XVal::Num(0.0));
-        self.ext.hand_over(&v);
-        let shown = result.map(|_| finish(self, v));
-        self.ext.sweep();
+        budget.ext.hand_over(&v);
+        let shown = result.map(|_| finish(&mut budget, v));
+        budget.ext.sweep();
         shown
     }
 
@@ -6729,7 +7007,7 @@ impl<'a> Game<'a> {
             return Ok(XVal::Num(0.0));
         }
         let data = self.data;
-        let opts = self.opts();
+        let opts = self.script_opts();
         let self_ref = match on {
             Some(value) => Some(FormId(value.as_form().ok_or_else(|| VmError::NoReference("call".into()).to_string())?)),
             None => ctx.self_ref,
@@ -6809,10 +7087,9 @@ impl<'a> Game<'a> {
             }
             _ => (None, None),
         };
-        self.udf.push(UdfFrame { value: None, caller, shared_capture });
-        self.open_run();
+        let mut guard = FunctionRunGuard::enter(self, UdfFrame { value: None, caller, shared_capture });
         let ctx = RunCtx { self_ref, ..ctx };
-        let mut ex = Exec::new(self, unit, locals, ctx, seconds).profiled();
+        let mut ex = Exec::new(&mut guard, unit, locals, ctx, seconds).profiled();
         let mut vm = Vm::new(&data.table, &mut ex, opts);
         let mut result = Ok(());
         let mut lambda_value = None;
@@ -6882,8 +7159,7 @@ impl<'a> Game<'a> {
             }
         }
         drop(ex);
-        self.close_run();
-        let frame = self.udf.pop();
+        let frame = guard.finish();
         // Expression-only lambdas (`({args} => 0)`) explicitly return a value and count
         // as setting the function value for pre-event vetoes [observed: 2026-11-24,
         // Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, GSDocMitchellHouse
@@ -7252,13 +7528,14 @@ impl<'a> Game<'a> {
             .into_iter()
             .filter(|(id, _)| (id.0 >> 24) != 0xFF)
             .collect();
-        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, lev_actors: std::mem::take(&mut self.other.lev_actors), lev_flags: std::mem::take(&mut self.other.lev_flags), ..session }
+        Session { handlers, jip_handlers, main_loop, jip_registrars, jip_seq, jip_temp: std::mem::take(&mut self.ext.jip_temp).for_session(), restarted_seen: std::mem::take(&mut self.restarted_seen), handler_seq: self.handler_seq, pp, itr_kept: std::mem::take(&mut self.other.itr.kept), temp_particles: self.take_temp_particle_requests(), sr_registered, jip_kept: std::mem::take(&mut self.jip.kept), dialogue_edits: self.dialogue_edits.for_session(), save_files: std::mem::take(&mut self.save_files), kept_calls: self.take_kept_calls(), list_edits: std::mem::take(&mut self.list_edits), owner_ranks: std::mem::take(&mut self.other.owner_ranks), destruction: std::mem::take(&mut self.other.jip6.destruction), perk_edits: std::mem::take(&mut self.lu3.perk_edits), ref_radius: std::mem::take(&mut self.other.lutana.ref_radius), radiation: std::mem::take(&mut self.showoff.radiation), terminal_password_notes: std::mem::take(&mut self.terminals.password_notes), package_overrides, zone_changes: std::mem::take(&mut self.other.zone_changes), base_field_overrides, acbs_flags, power_armor, playable_overrides, drivables_encounters: std::mem::take(&mut self.other.drivables.encounters), drivables_references: std::mem::take(&mut self.other.drivables.references), drivables_specs: std::mem::take(&mut self.other.drivables.lifecycle_specs), jippp_nodes, lev_actors: std::mem::take(&mut self.other.lev_actors), lev_flags: std::mem::take(&mut self.other.lev_flags), ..session }
     }
 
     /// Take over what lasts for the session ([`Game::take_session`]).
     pub fn put_session(&mut self, s: Session) {
         self.handlers = s.handlers;
         self.put_jip_session(s.jip_handlers, s.main_loop, s.jip_registrars, s.jip_seq);
+        self.ext.jip_temp = s.jip_temp;
         self.restarted_seen = s.restarted_seen;
         self.handler_seq = s.handler_seq;
         (crate::ext_calls::EXTENDER.pp_put_session)(self, s.pp);
@@ -7526,6 +7803,16 @@ impl<'a> Game<'a> {
             self.coop_replay_hold.remove(&q);
         }
         if opened {
+            // A quest's supply is each player's own to ask for (`crate::coop_quest_tools`).
+            let data = self.data;
+            match key {
+                InstKey::Quest { quest } if self.story_quest(quest) => {
+                    for s in data.quest_tools().supplies.iter().filter(|s| s.quest == quest) {
+                        self.coop_rewards.not_handed_out(&s.items);
+                    }
+                }
+                _ => {}
+            }
             self.coop_rewards.close_script();
         }
         self.other.jip14.item_running = before;
@@ -7594,13 +7881,12 @@ impl<'a> Game<'a> {
                 self.onload_runs += 1;
                 self.onload_of = Some(reference);
             }
-            let outer = self.jip.wait_depth.replace(self.depth + 1);
             let cast_block = defer_self_cast.then_some((self.depth + 1, event));
-            let outer_cast_block = std::mem::replace(&mut self.quest_self_cast_block, cast_block);
-            let (returned, wait) = self.exec_at(unit, &b.body, Locals::Instance(key), ctx, resume.as_deref());
+            let (returned, wait) = {
+                let mut guard = BlockRunGuard::enter(self, cast_block, event == event::MENU_MODE);
+                guard.exec_at(unit, &b.body, Locals::Instance(key), ctx, resume.as_deref())
+            };
             self.onload_of = outer_onload;
-            self.jip.wait_depth = outer;
-            self.quest_self_cast_block = outer_cast_block;
             // One waiting block per script: a new wait ends the old one [documented].
             if let Some((n, at)) = wait {
                 self.jip.waits.insert(key, crate::jip_events::Waiting { script, block: i, left: n.max(1), at });
@@ -7887,7 +8173,7 @@ impl<'a> Game<'a> {
         self.expire_temp_refs();
         self.sync_player_level();
         // JIP's SetGameMainLoopCallback functions due this frame (task J6), then xNVSE's
-        // delayed calls.
+        // delayed calls (ordinary step budget even while time_held() is true).
         self.run_main_loop();
         // JIP's key-down and key-up events of the keys the engine says are held.
         self.jip_keys();
@@ -8007,7 +8293,7 @@ impl<'a> Game<'a> {
                 continue;
             }
             self.pending_onload.retain(|&x| x != r);
-            if (world_logic || r == FormId::PLAYER_REF) && self.present(r) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
+            if (world_logic || r == FormId::PLAYER_REF || self.guest_tool_loads(r)) && self.present(r) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
                 self.ref_event(r, event::ON_LOAD, None, None);
             }
         }
@@ -8045,6 +8331,8 @@ impl<'a> Game<'a> {
         // does not stop the world ([`Game::world_runs_in_menu`]) the menu's own MenuMode pass
         // runs as well, as it does under a menu in a single-player game.
         self.run_frame_blocks(in_menu, dt, world_logic, true);
+        // What the story's quests supply each player with (`crate::coop_quest_tools`).
+        self.guest_supplies(dt);
         if self.world_runs_in_menu && self.in_menu() {
             self.run_frame_blocks(true, dt, world_logic, false);
         }
@@ -8600,15 +8888,14 @@ impl<'a> Game<'a> {
         self.frame += 1;
         self.expire_temp_refs();
         self.page_time += self.cfg.frame_seconds;
-        let before = self.page_menu.replace(code);
-        self.run_main_loop();
+        let mut guard = PageMenuGuard::enter(self, code);
+        guard.run_main_loop();
         // The page holds the world, but its wheel/search handlers still need physical
         // edges, in the same menu context as its script blocks.
-        self.jip_keys();
-        self.run_delayed();
-        self.side_blocks(code);
-        self.run_code_mod_stage(None);
-        self.page_menu = before;
+        guard.jip_keys();
+        guard.run_delayed();
+        guard.side_blocks(code);
+        guard.run_code_mod_stage(None);
     }
 
     /// The page standing in for the original's menu `code` opened or closed (the pause
@@ -8627,10 +8914,9 @@ impl<'a> Game<'a> {
             && self.other.jip9.cursor_warp_requested_generation == self.other.jip9.cursor_warp_generation;
         self.other.jip9.invalidate_cursor_warp();
         if carry_cursor { self.other.jip9.cursor_warp_requested_generation = self.other.jip9.cursor_warp_generation; }
-        let before = self.page_menu.replace(code);
-        let ran = self.jip_event(if open { "menuopen" } else { "menuclose" }, None, vec![fnv_script::vm::XVal::Num(f64::from(code))]);
-        self.queue_code_mod_event(crate::code_mod::Event::Menu { code, open });
-        self.page_menu = before;
+        let mut guard = PageMenuGuard::enter(self, code);
+        let ran = guard.jip_event(if open { "menuopen" } else { "menuclose" }, None, vec![fnv_script::vm::XVal::Num(f64::from(code))]);
+        guard.queue_code_mod_event(crate::code_mod::Event::Menu { code, open });
         ran
     }
 
@@ -8647,6 +8933,7 @@ impl<'a> Game<'a> {
     /// hypothesis: a second menu replaces the first].
     pub fn open_menu(&mut self, code: u16) {
         if self.menu != Some(code) {
+            crate::ui_loading::raise_menu_screen(self, code);
             // ShowBarterMenu can reach this before the engine consumes its request.
             // Prepare at dispatch so both callers see evaluated tiles in their handlers.
             if matches!(code, menus::CONTAINER | menus::BARTER) {
@@ -8659,6 +8946,9 @@ impl<'a> Game<'a> {
                 }
             }
             self.menu = Some(code);
+            // In the stead of one of those menus opened in this same frame, one the engine
+            // draws by hand: the HUD's units again.
+            crate::ui_loading::lower_menu_screen(self);
             self.hud_cursor_menu_opened();
             self.emit(EventKind::MenuOpened { menu: code });
             self.jip_menu_event("menuopen", code);
@@ -8669,15 +8959,24 @@ impl<'a> Game<'a> {
     /// SetOnMenuOpenEventHandler, SetOnMenuCloseEventHandler: the handler gets the menu
     /// ID; without one it runs for any menu].
     pub(crate) fn jip_menu_event(&mut self, event: &str, code: u16) {
-        let prev_closing = if event == "menuclose" {
-            self.closing_menu.replace(code)
-        } else {
-            None
-        };
-        self.jip_event(event, None, vec![fnv_script::vm::XVal::Num(f64::from(code))]);
-        if event == "menuclose" {
-            self.closing_menu = prev_closing;
+        struct ClosingMenuGuard<'a, 'g> {
+            game: &'g mut Game<'a>,
+            restore: Option<Option<u16>>,
         }
+        impl Drop for ClosingMenuGuard<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(prev) = self.restore {
+                    self.game.closing_menu = prev;
+                }
+            }
+        }
+        let restore = (event == "menuclose").then(|| self.closing_menu.replace(code));
+        let guard = ClosingMenuGuard { game: self, restore };
+        {
+            let mut budget = MenuBudgetDepthGuard::enter(guard.game, true);
+            budget.jip_event(event, None, vec![fnv_script::vm::XVal::Num(f64::from(code))]);
+        }
+        drop(guard);
         self.queue_code_mod_event(crate::code_mod::Event::Menu { code, open: event == "menuopen" });
     }
 
@@ -8743,6 +9042,7 @@ impl<'a> Game<'a> {
         }
         if removed_front && self.menu == Some(menus::MESSAGE) {
             self.close_menu_impl(false);
+            crate::ui_loading::lower_menu_screen(self);
         }
     }
 
@@ -8999,6 +9299,7 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::MenuClosed { menu: m });
             }
             self.jip_menu_event("menuclose", m);
+            crate::ui_loading::lower_menu_screen(self);
             true
         } else {
             false
@@ -9057,7 +9358,9 @@ impl<'a> Game<'a> {
     }
 
     pub fn close_menu(&mut self) -> Option<u16> {
-        self.close_menu_impl(true)
+        let closed = self.close_menu_impl(true);
+        crate::ui_loading::lower_menu_screen(self);
+        closed
     }
 
     fn close_menu_impl(&mut self, answer_box: bool) -> Option<u16> {
@@ -9075,6 +9378,7 @@ impl<'a> Game<'a> {
             if self.menu.is_none() && !self.boxes.is_empty() {
                 self.open_menu(menus::MESSAGE);
             }
+            crate::functions::ui::open_next_char_menu(self);
             return Some(m);
         }
         if m == menus::BOOK {
@@ -9085,6 +9389,7 @@ impl<'a> Game<'a> {
             if self.menu.is_none() && !self.boxes.is_empty() {
                 self.open_menu(menus::MESSAGE);
             }
+            crate::functions::ui::open_next_char_menu(self);
             return Some(m);
         }
         if m == menus::MESSAGE && answer_box && !self.boxes.is_empty() {
@@ -9115,6 +9420,8 @@ impl<'a> Game<'a> {
             // A synchronous menu-close handler may already have opened it.
             self.show_tutorial(tutorial);
         }
+        // A request of the character menu that waited for this one (#9265).
+        crate::functions::ui::open_next_char_menu(self);
         Some(m)
     }
 
@@ -9146,6 +9453,7 @@ impl<'a> Game<'a> {
         }
         match code {
             menus::BARTER => drop(&mut self.barter_requests),
+            menus::CONTAINER => drop(&mut self.teammate_containers),
             crate::crafting::RECIPE_MENU => drop(&mut self.recipe_requests),
             crate::repair::REPAIR_SERVICES_MENU => drop(&mut self.repair_requests),
             crate::roulette::MENU_CODE => drop(&mut self.roulette_requests),
@@ -9220,9 +9528,10 @@ impl<'a> Game<'a> {
     /// (the narrator's SayToDone chain, VEnding) call topics that have no line for some
     /// endings, e.g. VEndingBrotherhood for the NCR ending with the Brotherhood never
     /// met, and the chain must go on to VEndingConclusion; observer-checks.md;
-    /// docs/handoff/mq-walkthrough-2026-10-27.md].
+    /// docs/handoff/mq-walkthrough-2026-10-27.md]. Repeats for the same speaker and topic
+    /// are paced (`Game::run_unsaid_ends`).
     pub fn say(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, say_to: bool) -> Option<FormId> {
-        self.say_with(speaker, target, topic, say_to, false)
+        self.say_with(speaker, self.talker(speaker), target, topic, say_to, false)
     }
 
     /// [`Game::say`] for the script functions Say and SayTo: when no line of the topic
@@ -9266,8 +9575,8 @@ impl<'a> Game<'a> {
         // (`Game::record_death`): its Say there of any topic but Death was cut before it
         // was heard (by its death bark or the next frame), and is refused now; of the
         // Death topic it is said as before.
-        let (actor, _) = self.talker(speaker);
-        if !self.may_speak(actor, speaker, topic, self.data.by_edid("Death")) {
+        let talker = self.talker(speaker);
+        if !self.may_speak(talker.0, speaker, topic, self.data.by_edid("Death")) {
             if say_to {
                 self.say_to_unsaid.push((speaker, topic));
             }
@@ -9277,10 +9586,12 @@ impl<'a> Game<'a> {
         if let Some(s) = self.speech.iter().find(|s| s.place() == speaker && s.topic == topic && s.said_by_script()) {
             return Some(s.info);
         }
-        self.say_with(speaker, target, topic, say_to, true)
+        self.say_with(speaker, talker, target, topic, say_to, true)
     }
 
-    /// The line of [`Game::say`] and [`Game::say_by_script`].
+    /// The line of [`Game::say`] and [`Game::say_by_script`]; `talker` is [`Game::talker`]
+    /// of `speaker`, looked up once a call (for a talking activator no script has given an
+    /// actor it looks through all scripts).
     ///
     /// **A talking activator** with a talking actor ([`Game::talker`]: the one
     /// SetTalkingActivatorActor gave it, else the one its scripts name) says that actor's
@@ -9295,9 +9606,9 @@ impl<'a> Game<'a> {
     /// dialogue of a given actor"]. When the actor has no line of the topic the activator's
     /// own lines are tried as before [design, #2768: every line said before is said
     /// still]. Without a talking actor nothing changes.
-    fn say_with(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, say_to: bool, in_stead: bool) -> Option<FormId> {
+    fn say_with(&mut self, speaker: FormId, talker: (FormId, Option<FormId>), target: Option<FormId>, topic: FormId, say_to: bool, in_stead: bool) -> Option<FormId> {
         let listener = target.or(Some(FormId::PLAYER_REF));
-        let through = match self.talker(speaker) {
+        let through = match talker {
             (actor, Some(t)) if actor != speaker => {
                 let outer = self.talking_through.replace((actor, t));
                 let info = self.choose_said_line(actor, listener, topic, in_stead);
@@ -9406,6 +9717,12 @@ impl<'a> Game<'a> {
         // said through it by its talking actor cut each other, whichever starts second
         // [design, #2768: else both would end, each with its SayToDone].
         let place = through.unwrap_or(speaker);
+        // An unsaid end of the topic still waiting there would run in the middle of this
+        // line: the line's own end runs the SayToDone blocks instead [design, #9352].
+        if matches!(kind, LineKind::Say | LineKind::SayTo) {
+            self.say_to_unsaid.retain(|e| *e != (place, topic));
+            self.say_to_paced.remove(&(place, topic));
+        }
         let others: Vec<FormId> = self.speech.iter().filter(|s| s.speaker != speaker && s.place() == place).map(|s| s.speaker).collect();
         for o in others {
             self.cut_line_where(|s| s.speaker == o && s.place() == place);
@@ -9640,11 +9957,66 @@ impl<'a> Game<'a> {
     /// runs on its speaker, then the speaker's SayToDone blocks (after Say too, D1). A speaker
     /// that was disabled, deleted or died stops its line [hypothesis].
     fn update_speech(&mut self, dt: f64) {
-        for (speaker, topic) in std::mem::take(&mut self.say_to_unsaid) {
-            self.ref_event(speaker, event::SAY_TO_DONE, Some(Value::Ref(topic.0)), None);
-        }
+        self.run_unsaid_ends(dt);
         self.update_speech_of(dt, None);
         self.combat_lines_tick();
+    }
+
+    /// The SayToDone blocks of the SayTo calls that said nothing ([`Game::say_to_unsaid`]).
+    /// The first end for a speaker and topic runs in the frame after the call. Asked for
+    /// again within [`SAY_TO_REPEAT_SECONDS`] of its last run, it is a repeat: it waits in
+    /// the list until those seconds are over, and one repeat runs a frame, the one waiting
+    /// longest [design, #9352]. So a loudspeaker whose lines' conditions come true later
+    /// still speaks. What this changes for scripts [design]:
+    /// - Several asks for one pair, in one frame or while it waits, have one end, as several
+    ///   SayTos of a topic being said are one line ([`Game::say_by_script`]): a script that
+    ///   asks every frame would pile them up otherwise.
+    /// - A chain through topics not asked for in the last second goes on frame by frame. One
+    ///   that comes back to a speaker and topic (A, B, A) waits there like any repeat.
+    /// - A line of the pair said by Say or SayTo meanwhile takes its place: the block runs
+    ///   when that line ends ([`Game::say_line_through`]), and not at all if it is cut.
+    ///
+    /// A block may ask for its own topic again: three of the Sierra Madre casino's
+    /// loudspeaker do so without a condition (DeadMoney.esm SCPT 0x01013D98), for topics
+    /// whose lines are all Say Once [observed: `fnvtool script decompile`, `dialogue
+    /// lines`]. Once the last line had been said, the block ran and asked again every
+    /// frame, wherever the player was and from every later save: script time
+    /// went from 0.8 to 34 ms a frame [observed: player report, #9352], most of it in
+    /// looking through all scripts for the activator's talking actor at each call
+    /// ([`Game::scripted_talking_actor`]) [hypothesis, from the code].
+    ///
+    /// The seconds are those the lines count ([`Speech::remaining`]): none pass while a
+    /// menu holds time ([`Game::time_held`]), and the hours of a wait or fast travel are not
+    /// among them.
+    fn run_unsaid_ends(&mut self, dt: f64) {
+        let mut waiting = Vec::new();
+        for end in std::mem::take(&mut self.say_to_unsaid) {
+            if !waiting.contains(&end) {
+                waiting.push(end);
+            }
+        }
+        // A pair that still waits stays known as a repeat when its seconds are over.
+        self.say_to_paced.retain(|end, left| {
+            *left -= dt;
+            *left > 1e-9 || waiting.contains(end)
+        });
+        self.say_to_unsaid = waiting.clone();
+        let mut repeated = false;
+        for end in waiting {
+            let repeat = self.say_to_paced.get(&end).copied();
+            if repeat.is_some_and(|left| repeated || left > 1e-9) {
+                continue;
+            }
+            // A line an earlier block of this frame started took it out.
+            if !self.say_to_unsaid.contains(&end) {
+                continue;
+            }
+            repeated |= repeat.is_some();
+            self.say_to_unsaid.retain(|e| *e != end);
+            self.say_to_paced.insert(end, SAY_TO_REPEAT_SECONDS);
+            let (speaker, topic) = end;
+            self.ref_event(speaker, event::SAY_TO_DONE, Some(Value::Ref(topic.0)), None);
+        }
     }
 
     /// [`Game::update_speech`] for the lines of one speaker only (`Some`), or of all.
@@ -12432,6 +12804,12 @@ pub const REMOTE_SAID_AGAIN: f64 = 0.3;
 pub const REMOTE_OVER: f64 = 0.03;
 pub const LINE_SECONDS_PER_CHAR: f64 = 1.0 / 16.0;
 
+/// Seconds between two SayToDone runs for a speaker and topic whose SayTo keeps finding no
+/// line (`Game::run_unsaid_ends`) [design, #9352: each run on a talking activator still looks
+/// through all scripts, now once a second for a topic and not every frame; short enough
+/// that a line whose conditions come true is still said about when they do].
+pub const SAY_TO_REPEAT_SECONDS: f64 = 1.0;
+
 /// The fitted length of one response of `chars` characters ([`LINE_BASE_SECONDS`],
 /// [`LINE_SECONDS_PER_CHAR`]). The runtime times responses through
 /// [`Game::response_seconds`] only, which falls back to this.
@@ -12947,6 +13325,9 @@ impl Host for Exec<'_, '_> {
                 Locals::Temp(m) => m.get(&index).copied().unwrap_or_default(),
                 Locals::Shared(slot) => self.game.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(&index)).copied().unwrap_or_default(),
                 Locals::Console => self.game.console_locals.values.get(&index).copied().unwrap_or_default(),
+                // A quest's own variable in a supply a guest asks of the host's quest
+                // (`crate::coop_quest_tools`).
+                Locals::Instance(k @ InstKey::Quest { quest }) if self.game.reads_host => self.game.host_quest_var(Some(*k), *quest, index).unwrap_or_else(|| self.game.var(*k, index)),
                 Locals::Instance(k) => self.game.var(*k, index),
             }),
             (Some(r), VarSlot::Local { index, .. }) => {
@@ -12959,7 +13340,12 @@ impl Host for Exec<'_, '_> {
                 // a quest's variable, or another placed reference's.
                 if let Locals::Instance(own) = &self.locals {
                     let on = match (key, own) {
-                        (InstKey::Quest { quest }, _) => Some(quest),
+                        (InstKey::Quest { quest }, _) => {
+                            if let Some(v) = self.game.host_quest_var(Some(*own), quest, index) {
+                                return Ok(v);
+                            }
+                            None
+                        }
                         // Not where this reference's own script wrote the pair.
                         (InstKey::Ref { reference }, InstKey::Ref { reference: me }) if reference != *me && !self.game.guest_wrote.contains(&(*me, reference, index)) => Some(reference),
                         _ => None,
@@ -13027,6 +13413,12 @@ impl Host for Exec<'_, '_> {
                 // that script, not the host's.
                 if let (true, InstKey::Ref { reference }, Locals::Instance(InstKey::Ref { reference: me })) = (self.game.coop_guest, key, &self.locals) {
                     self.game.guest_wrote.insert((*me, reference, index));
+                }
+                // What its quest weapon writes in a quest is this player's own.
+                if let (true, InstKey::Quest { quest }, Locals::Instance(own)) = (self.game.coop_guest, key, &self.locals) {
+                    if self.game.guest_tool(Some(*own)) {
+                        self.game.guest_tool_wrote.insert((quest, index));
+                    }
                 }
                 let value = self.game.var(key, index);
                 let name = self.game.var_name(Some(script), index);
@@ -13772,6 +14164,291 @@ End
                 "other:saves/slot_01.nvfsave".to_string(),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod menu_budget_guard_tests {
+    use super::{menus, Game, GameConfig, MenuBudgetDepthGuard, RunCtx};
+    use crate::common::{le16, record, script, st, sub, tes4, top, unit, z};
+    use crate::ray::with_caster;
+    use crate::trace::EventKind;
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::vm::XVal;
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+
+    const QUEST_PANIC_MENU: u32 = 0x0100_0700;
+    const SCRIPT_PANIC_MENU: u32 = 0x0100_0701;
+    const G_GUARD_UDF_DONE: u32 = 0x0100_0702;
+
+    fn test_data() -> (GameData, FormStore, RefTable) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let table = FunctionTable::load(&path).unwrap();
+        let glob = record(
+            b"GLOB",
+            0,
+            G_GUARD_UDF_DONE & 0xFF_FFFF,
+            &[sub(b"EDID", z("gGuardUdfDone")), sub(b"FNAM", vec![b'l']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())],
+        );
+        let bytes = script(&[(0, None, st(0x7FFF, &le16(0)))]);
+        let mut scpt_subs = vec![sub(b"EDID", z("GuardPanicMenuScript"))];
+        scpt_subs.extend(unit(0, &bytes, &[], &[]));
+        scpt_subs.push(sub(
+            b"SCTX",
+            b"scn GuardPanicMenuScript\nBegin MenuMode 1013\n  float h\n  let h := GetTerrainHeight 0 0\nEnd\n".to_vec(),
+        ));
+        let scpt = record(b"SCPT", 0, SCRIPT_PANIC_MENU & 0xFF_FFFF, &scpt_subs);
+        let qdata = sub(b"DATA", [vec![0u8, 0, 0, 0], 0.01f32.to_le_bytes().to_vec()].concat());
+        let qust = record(
+            b"QUST",
+            0,
+            QUEST_PANIC_MENU & 0xFF_FFFF,
+            &[sub(b"EDID", z("GuardPanicMenuQuest")), sub(b"SCRI", (SCRIPT_PANIC_MENU & 0xFF_FFFF).to_le_bytes().to_vec()), qdata],
+        );
+        let esp = [tes4(), top(b"GLOB", &glob), top(b"SCPT", &scpt), top(b"QUST", &qust)].concat();
+        let plugins = vec![
+            Plugin::parse(&tes4(), "Base.esm".into()).unwrap(),
+            Plugin::parse(&esp, "GuardTests.esp".into()).unwrap(),
+        ];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let catalogue = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, table, &catalogue, &refs);
+        (data, forms, refs)
+    }
+
+    fn assert_clean_exec_state(g: &Game<'_>, context: &str) {
+        assert_eq!(g.runs_open, 0, "{context}: runs_open leaked");
+        assert_eq!(g.depth, 0, "{context}: depth leaked");
+        assert!(g.udf.is_empty(), "{context}: udf stack leaked: len={}", g.udf.len());
+        assert_eq!(g.menu_budget_depth, 0, "{context}: menu_budget_depth leaked");
+        assert_eq!(g.page_menu, None, "{context}: page_menu leaked");
+        assert_eq!(g.jip.wait_depth, None, "{context}: jip.wait_depth leaked");
+        assert_eq!(g.quest_self_cast_block, None, "{context}: quest_self_cast_block leaked");
+        assert_eq!(g.closing_menu, None, "{context}: closing_menu leaked");
+    }
+
+    #[test]
+    fn menu_budget_suspend_isolates_all_console_and_query_entry_points() {
+        let (data, forms, refs) = test_data();
+        let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        game.new_game();
+
+        // Build a >100k-step lambda to verify active menu budget and nested UDF suspension.
+        let heavy_fn = game
+            .run_query(
+                "Begin Function { }\nSetFunctionValue (begin function { }\n  int k\n  while k < 40000\n    let k += 1\n    if k > 0\n      let k += 0\n    endif\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 42\nend)\nEnd\n",
+                RunCtx::default(),
+            )
+            .expect("create heavy lambda");
+
+        let over_100k_stmts = "int k\nlet k := 0\nwhile k < 40000\n  let k += 1\n  if k > 0\n    let k += 0\n  endif\nloop\n";
+        let nested_udf_console = "ref rFn\nlet rFn := (begin function { }\n  int m\n  let m := 0\n  while m < 40000\n    let m += 1\n    if m > 0\n      let m += 0\n    endif\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 1\nend)\neval (Call rFn)\n";
+        let over_100k_query = "Begin Function { }\nint k\nwhile k < 40000\n  let k += 1\n  if k > 0\n    let k += 0\n  endif\nloop\nEnd\n";
+        let nested_udf_query = "Begin Function { }\nref rFn\nint n\nlet rFn := (begin function { }\n  int k\n  while k < 40000\n    let k += 1\n    if k > 0\n      let k += 0\n    endif\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 1\nend)\nlet n := Call rFn\nSetFunctionValue n\nEnd\n";
+
+        {
+            let mut menu = MenuBudgetDepthGuard::enter(&mut game, true);
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // Active menu scope genuinely grants MENU_MODE_MAX_STEPS and sets completion sentinel.
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let ok = menu.run_function(&heavy_fn, None, Vec::new(), None, RunCtx::default()).expect("menu scope allows >100k UDF");
+            assert_eq!(ok, XVal::Num(42.0));
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 1.0);
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // 1. run_source suspends menu_budget_depth -> trips 100k budget.
+            menu.events.clear();
+            menu.run_source(over_100k_stmts, RunCtx::default()).expect("run_source compiles");
+            let errs: Vec<_> = menu.events.iter().filter_map(|e| match &e.kind {
+                EventKind::ScriptError { error, .. } => Some(error.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(errs.len(), 1, "run_source must fail at 100k while menu_budget_depth > 0: {errs:?}");
+            assert!(errs[0].contains("step budget of 100000 statements exceeded"), "{errs:?}");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // 2. run_script_console_source suspends menu_budget_depth -> trips 100k budget.
+            let err = menu.run_script_console_source(over_100k_stmts, RunCtx::default()).expect_err("run_script_console_source must fail at 100k");
+            assert!(err.contains("step budget of 100000 statements exceeded"), "{err}");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // 3. run_console_unit_raw (direct & nested UDF via run_console_line) suspends menu_budget_depth.
+            let err = menu.run_console_line(over_100k_stmts, RunCtx::default()).expect_err("run_console_line direct must fail at 100k");
+            assert!(err.contains("step budget of 100000 statements exceeded"), "{err}");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let err = menu.run_console_line(nested_udf_console, RunCtx::default()).expect_err("run_console_line nested UDF must fail at 100k");
+            assert!(err.contains("step budget of 100000 statements exceeded"), "{err}");
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 0.0, "nested console UDF must abort before setting sentinel");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // 4. run_query_with (direct & nested UDF via run_query) suspends menu_budget_depth.
+            let err = menu.run_query(over_100k_query, RunCtx::default()).expect_err("run_query direct must fail at 100k");
+            assert!(err.contains("step budget of 100000 statements exceeded"), "{err}");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let err = menu.run_query(nested_udf_query, RunCtx::default()).expect_err("run_query nested UDF must fail at 100k");
+            assert!(err.contains("step budget of 100000 statements exceeded"), "{err}");
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 0.0, "nested query UDF must abort before setting sentinel");
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            // Outer menu scope still has MENU_MODE_MAX_STEPS restored after all suspended calls.
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let ok2 = menu.run_function(&heavy_fn, None, Vec::new(), None, RunCtx::default()).expect("menu scope remains active");
+            assert_eq!(ok2, XVal::Num(42.0));
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 1.0);
+        }
+
+        assert_clean_exec_state(&game, "after MenuBudgetDepthGuard drop");
+
+        // Also verify sentinel abort under lowered cfg.max_steps = 500 while menu_budget_depth > 0.
+        let mut low_game = Game::new(
+            &data,
+            World::new(&forms, &refs, SimConfig::default()),
+            GameConfig { max_steps: 500, ..GameConfig::default() },
+        );
+        low_game.new_game();
+        let med_fn = low_game
+            .run_query(
+                "Begin Function { }\nSetFunctionValue (begin function { }\n  int k\n  while k < 300\n    let k += 1\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 7\nend)\nEnd\n",
+                RunCtx::default(),
+            )
+            .expect("create medium lambda");
+        let nested_med_query = "Begin Function { }\nref rFn\nint n\nlet rFn := (begin function { }\n  int k\n  while k < 300\n    let k += 1\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 1\nend)\nlet n := Call rFn\nSetFunctionValue n\nEnd\n";
+        let nested_med_console = "ref rFn\nlet rFn := (begin function { }\n  int m\n  let m := 0\n  while m < 300\n    let m += 1\n  loop\n  set gGuardUdfDone to 1\n  SetFunctionValue 1\nend)\neval (Call rFn)\n";
+        {
+            let mut menu = MenuBudgetDepthGuard::enter(&mut low_game, true);
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let ok = menu.run_function(&med_fn, None, Vec::new(), None, RunCtx::default()).expect("menu scope grants floor over 500");
+            assert_eq!(ok, XVal::Num(7.0));
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 1.0);
+
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let err = menu.run_query(nested_med_query, RunCtx::default()).expect_err("nested query must abort at 500");
+            assert!(err.contains("step budget of 500 statements exceeded"), "{err}");
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 0.0, "nested query UDF must abort before sentinel at 500");
+
+            menu.world.set_global(FormId(G_GUARD_UDF_DONE), 0.0).unwrap();
+            let err = menu.run_console_line(nested_med_console, RunCtx::default()).expect_err("nested console must abort at 500");
+            assert!(err.contains("step budget of 500 statements exceeded"), "{err}");
+            assert_eq!(menu.world.global(FormId(G_GUARD_UDF_DONE)).unwrap(), 0.0, "nested console UDF must abort before sentinel at 500");
+        }
+        assert_clean_exec_state(&low_game, "after lowered MenuBudgetDepthGuard drop");
+    }
+
+    #[test]
+    fn panic_unwind_restores_all_internal_execution_guards() {
+        let (data, forms, refs) = test_data();
+        let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        game.new_game();
+
+        let panicking_caster = |_: [f32; 3], _: [f32; 3], _: crate::ray::CastKind| -> Option<crate::ray::Hit> {
+            panic!("simulated host panic for RAII guard verification");
+        };
+
+        // 1. page_tick (PageMenuGuard + BlockRunGuard + ExecRunGuard).
+        game.start_quest(FormId(QUEST_PANIC_MENU));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_caster(&panicking_caster, || game.page_tick(menus::START));
+        }));
+        assert!(r.is_err());
+        assert_clean_exec_state(&game, "after page_tick panic");
+        game.stop_quest(FormId(QUEST_PANIC_MENU));
+
+        // 2. page_menu_event (PageMenuGuard + FunctionRunGuard).
+        game.run_query(
+            "Begin Function { }\nSetOnMenuOpenEventHandler (begin function {int iCode}\n  float h\n  let h := GetTerrainHeight 0 0\nend) 1 1013\nSetOnMenuCloseEventHandler (begin function {int iCode}\n  float h\n  let h := GetTerrainHeight 0 0\nend) 1 1013\nEnd\n",
+            RunCtx::default(),
+        )
+        .unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_caster(&panicking_caster, || {
+                let _ = game.page_menu_event(menus::START, true);
+            });
+        }));
+        assert!(r.is_err());
+        assert_clean_exec_state(&game, "after page_menu_event panic");
+
+        // 3. jip_menu_event("menuclose", ...) (ClosingMenuGuard + MenuBudgetDepthGuard + FunctionRunGuard).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_caster(&panicking_caster, || game.jip_menu_event("menuclose", menus::START));
+        }));
+        assert!(r.is_err());
+        assert_clean_exec_state(&game, "after jip_menu_event menuclose panic");
+
+        // 4. run_console_unit_raw via run_console_line (MenuBudgetDepthGuard::suspend + ExecRunGuard).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_caster(&panicking_caster, || {
+                let _ = game.run_console_line("eval (GetTerrainHeight 0 0)", RunCtx::default());
+            });
+        }));
+        assert!(r.is_err());
+        assert_clean_exec_state(&game, "after run_console_line panic");
+
+        // 5. run_query_with via run_query (MenuBudgetDepthGuard::suspend + FunctionRunGuard).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_caster(&panicking_caster, || {
+                let _ = game.run_query("Begin Function { }\nSetFunctionValue (GetTerrainHeight 0 0)\nEnd\n", RunCtx::default());
+            });
+        }));
+        assert!(r.is_err());
+        assert_clean_exec_state(&game, "after run_query panic");
+
+        // 6. run_source and run_script_console_source inside active MenuBudgetDepthGuard.
+        {
+            let mut menu = MenuBudgetDepthGuard::enter(&mut game, true);
+            assert_eq!(menu.menu_budget_depth, 1);
+
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_caster(&panicking_caster, || {
+                    let _ = menu.run_source("float h\nlet h := GetTerrainHeight 0 0", RunCtx::default());
+                });
+            }));
+            assert!(r.is_err());
+            assert_eq!(menu.menu_budget_depth, 1, "run_source panic must restore suspended menu_budget_depth");
+            assert_eq!(menu.runs_open, 0);
+            assert_eq!(menu.depth, 0);
+
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_caster(&panicking_caster, || {
+                    let _ = menu.run_script_console_source("float h\nlet h := GetTerrainHeight 0 0", RunCtx::default());
+                });
+            }));
+            assert!(r.is_err());
+            assert_eq!(menu.menu_budget_depth, 1, "run_script_console_source panic must restore suspended menu_budget_depth");
+            assert_eq!(menu.runs_open, 0);
+            assert_eq!(menu.depth, 0);
+
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_caster(&panicking_caster, || {
+                    let _ = menu.run_console_line("eval (GetTerrainHeight 0 0)", RunCtx::default());
+                });
+            }));
+            assert!(r.is_err());
+            assert_eq!(menu.menu_budget_depth, 1, "run_console_line panic must restore suspended menu_budget_depth");
+            assert_eq!(menu.runs_open, 0);
+            assert_eq!(menu.depth, 0);
+
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_caster(&panicking_caster, || {
+                    let _ = menu.run_query("Begin Function { }\nSetFunctionValue (GetTerrainHeight 0 0)\nEnd\n", RunCtx::default());
+                });
+            }));
+            assert!(r.is_err());
+            assert_eq!(menu.menu_budget_depth, 1, "run_query panic must restore suspended menu_budget_depth");
+            assert_eq!(menu.runs_open, 0);
+            assert!(menu.udf.is_empty());
+        }
+        assert_clean_exec_state(&game, "after nested panics under MenuBudgetDepthGuard");
     }
 }
 

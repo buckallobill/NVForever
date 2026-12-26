@@ -50,6 +50,8 @@ The game's folder comes from, in order:
    [Game]
    Path=F:\SteamLibrary\steamapps\common\Fallout New Vegas
    ```
+   An empty `Path=`, as in the INI the launcher makes at its first launch
+   (docs/design/launcher.md), names no folder: NVForever asks, as with no INI.
 3. Otherwise NVForever asks: a welcome box, then the system's folder picker (opened at
    Steam's or GOG's default folder when one exists). The player picks the **game's root
    folder** (the one holding `FalloutNV.exe` and `Data`; picking `Data` itself is accepted

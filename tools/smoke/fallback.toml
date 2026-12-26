@@ -105,6 +105,10 @@ dir = "crates/fnv-codemod"
 baseline = ["codemod-hello"]
 
 [[crate]]
+dir = "crates/fnv-codemod-wit"
+baseline = ["codemod-hello"]
+
+[[crate]]
 dir = "crates/fnv-collide"
 baseline = ["nav-walks", "shoot-bottles"]
 
@@ -159,6 +163,10 @@ baseline = ["nav-walks", "shoot-bottles", "ragdoll-floats"]
 [[crate]]
 dir = "crates/fnv-save"
 baseline = ["save-write", "save-load", "walkthrough-roundtrip"]
+
+[[crate]]
+dir = "crates/fnv-save-convert"
+baseline = ["save-write", "save-load"]
 
 [[crate]]
 dir = "crates/fnv-script"
@@ -259,6 +267,10 @@ baseline = ["rtgi-entry-start", "rtgi-window-goodsprings"]
 [[crate]]
 dir = "engine/nvf-rtgi-live"
 baseline = ["rtgi-entry-start", "rtgi-window-goodsprings"]
+
+[[crate]]
+dir = "engine/nvf-shader-types"
+baseline = ["water-volumetric-cloud-reflection"]
 
 [[crate]]
 dir = "engine/nvf-shader-tests"

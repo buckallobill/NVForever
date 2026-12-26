@@ -217,7 +217,8 @@ in the engine: §7.
 
 1. **Which marker an actor takes** when several are enabled, and whether it must be
    reachable on the navmesh (level-design.md §6 says the approach side needs navmesh).
-   Here: the nearest enabled one [design].
+   Here: the nearest enabled one [design]; for a bed a Sleep package names with radius 0,
+   the one with the shortest way over the navmesh (§7, The way to a bed, #9162) [design].
 2. **Whether the player walks to the marker** or is put there. Here: put there [design].
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
@@ -297,6 +298,23 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   it is off, the components are removed and a traveller's position and heading are
   updated. One user per reference, except where every marker has ID 14 or 15 (one per
   marker) or every marker is a bed's (one per sleeping place, #9016) [design, §5 item 3].
+- **The way to a bed** (`fnv_ai::carry`, `Ai::bedside`; #9162) [design]. A Sleep package
+  whose place is a bed itself with radius 0 (by reference or as the actor's linked
+  reference) walks its actor to the bed's entry marker, over the navmesh and so round the
+  frame, and the last steps above start there. The marker is the enabled, free one with
+  the shortest way to it whose way ends within 64 units of it; one the navmesh gets to
+  (within 32 units) comes before one it only gets near, which may be against a wall. The
+  markers of the sleeping places that others in the bed, or on their way to it, have are
+  passed over (§5 question 3), so two sleepers of a queen bed walk to a side each; when
+  they have them all, the actor stops at a marker and not in the occupied bed. With no
+  marker in reach of the navmesh, or none known, it goes to the bed's origin as before.
+  Before, it always did: the origin is the bed's middle, so it stopped at whichever edge
+  of the bed the navmesh came nearest to the middle, and the last steps took it straight
+  through the frame to the marker [observed: player report R-T4WP6P5F, Andale's
+  JackSmithREF on AndaleJackSmithSleep23x6, which walked to the bed's origin and took its
+  last steps from 139 units off]. How the original goes to a bed: observer check
+  9162-way-to-a-named-bed. Seats, a Sleep package with a radius or "in cell", a Travel
+  package to a bed and a sandbox's own bed are walked to as before.
 - **Leaving the cell and coming back** [design; owner's playtest 2026-10-11]. An actor
   whose visual is taken away while it is on furniture (or walking up to it) gives the
   furniture up at once (log: `is off … unseen (no longer drawn)`), so the furniture is
@@ -745,7 +763,10 @@ stages were not searched.
 **Reporting.** The AI's event `furniture_eligibility` is written once per actor and piece
 when a piece was excluded, and once per actor, with reason `no-evidence`, when an answer was
 Unknown. The game logs `ai furniture eligibility: actor=<ref> furniture=<ref>
-decision=excluded|unknown reason=casual-marker-10|no-clips-for-skeleton|no-evidence`.
+decision=excluded|unknown reason=casual-marker-10|no-clips-for-skeleton|no-evidence`. A
+sandbox leaves out a reference flagged Ignored By Sandbox (XIBS, #7351) before these rules
+are asked, and says so with reason `ignored-by-sandbox`, once per actor and piece of
+furniture within its reach (#8893) [design].
 `fnvtool ai run` gives the same events, and for each actor `furniture`: its `starts` per
 piece and its `excluded_pieces` per reason over the whole run (not capped as `events` is),
 and `unknown`, null when the run has no facts. The facts are read once for a run, the models

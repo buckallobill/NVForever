@@ -1605,6 +1605,58 @@ fn a_hello_needs_the_player_close_and_in_the_open() {
     assert!(matches!(said[..], [AiEvent::Hello { line, away }] if line.0 == I_HI && *away <= HELLO_DISTANCE), "{:?}", s.events());
 }
 
+/// Nobody in a combat state says hello to the player, whoever it fights, nor right after
+/// the fight: its hello is missed until the player has gone away and come back. An actor
+/// at peace says hello in the same place.
+#[test]
+fn an_actor_in_a_fight_says_no_hello() {
+    use fnv_ai::social::{HELLO_DISTANCE, HELLO_REARM};
+    use fnv_game::awareness::{State, Timers};
+    use fnv_game::detection::{Band, Detection};
+    let f = fixture_hello();
+    let near = [CORNER[0] + 150.0, CORNER[1], 0.0];
+    let far = [CORNER[0] + HELLO_DISTANCE * HELLO_REARM + 100.0, CORNER[1], 0.0];
+    let hellos = |s: &Sim| s.events().iter().filter(|e| matches!(e, AiEvent::Hello { line, .. } if line.0 == I_HI)).count();
+    // `Ai::social` alone: a whole update would walk the fighter to its foe, and nobody
+    // says hello on its way.
+    let social = |s: &mut Sim, player: [f32; 3]| {
+        s.player_to(player);
+        for _ in 0..4 {
+            s.ai.social(&mut s.game, &s.nav, 0.25);
+        }
+    };
+    // At peace: the hello, by the same steps as below.
+    let mut s = sim(&f, R_STAND, far);
+    s.run_social(1.0);
+    social(&mut s, near);
+    assert_eq!(hellos(&s), 1, "at peace: {:?}", s.events());
+    let someone_else = FormId(0xF00);
+    for (foe, state, moving) in [(FormId::PLAYER_REF, State::Combat, false), (someone_else, State::Combat, false), (someone_else, State::Combat, true), (FormId::PLAYER_REF, State::Alert, false), (FormId::PLAYER_REF, State::Lost, false)] {
+        let mut s = sim(&f, R_STAND, far);
+        s.run_social(1.0);
+        let (now, t) = (s.game.time, Timers::default());
+        let a = s.game.awareness.actors.entry(FormId(R_STAND)).or_default();
+        a.observe(foe, &Detection { value: 5.0, band: Band::Detected, ..Default::default() }, near, now, &t);
+        a.state = state;
+        let id = FormId(R_STAND);
+        let was = s.ai.agents[&id].activity;
+        if moving {
+            s.ai.agents.get_mut(&id).unwrap().activity = Activity::Travelling;
+        }
+        social(&mut s, near);
+        assert_eq!(hellos(&s), 0, "{state:?} against {foe}: {:?}", s.events());
+        // The fight over, the player still there: no hello either.
+        s.game.awareness.actors.remove(&FormId(R_STAND));
+        s.ai.agents.get_mut(&id).unwrap().activity = was;
+        social(&mut s, near);
+        assert_eq!(hellos(&s), 0, "right after {state:?} against {foe}: {:?}", s.events());
+        // Away and back: greeted as ever.
+        social(&mut s, far);
+        social(&mut s, near);
+        assert_eq!(hellos(&s), 1, "back after {state:?} against {foe}: {:?}", s.events());
+    }
+}
+
 /// Idle lines keep apart (#2156): an actor that said hello says no other idle line for
 /// `IDLE_LINE_AGAIN` seconds, though the player goes away and comes back and the
 /// chatter timer (15 to 60 s) runs out; a hello line said of late is not said again

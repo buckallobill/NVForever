@@ -41,6 +41,8 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+#[cfg(test)]
+mod default_menu;
 mod motion_budget;
 mod shader_budget;
 
@@ -175,7 +177,7 @@ pub fn register(app: &mut App) {
                 key: "weapon-inertia",
                 group: GROUP_PICTURE,
                 label: "Weapon Inertia",
-                note: "On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they stay still.",
+                note: "On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they only bob with your steps.",
                 switches: "--weapon-sway --no-weapon-sway",
                 get: |w| w.resource::<PlayerBody>().weapon_sway,
                 set: |w, on| w.resource_mut::<PlayerBody>().weapon_sway = on,
@@ -324,7 +326,7 @@ fn register_picture_rows(app: &mut App) {
                 key: "sun-shadows",
                 group: GROUP_PICTURE,
                 label: "Sun shadows",
-                note: "The sun's shadows: Off, Performance (cheaper outdoors; moving shadows update at half the frame rate) or Quality. The original casts none from the world.",
+                note: "The sun's shadows: Off, Performance (cheaper outdoors; far moving shadows update less often) or Quality. The original casts none from the world.",
                 // `--shadow-distance` as the note named it ("out to"), not a part of it: kept so a
                 // test run's switches keep the row as before [design].
                 switches: "--shadow-distance, --sun-shadows, --no-sun-shadows",

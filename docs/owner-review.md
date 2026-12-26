@@ -56,6 +56,14 @@ the bullet and note the ruling in the spec it links to.
   knew it to be, and goes on firing at one in its plain view that it does not detect (a
   Stealth Boy, the dark; #9213). What the original does with such a hit is observer check
   9215-fighter-that-turns-its-back ([alert](design/alert.md) §2).
+- **Should a cloaked foe who does not sneak start and hold a fight (#10085)?** Ours: being
+  detected under a cloak starts no fight, and a foe that keeps quiet is lost 10 s after its
+  last shot (#9149, #9881, #9213; from player reports and captures with a Stealth Boy).
+  [observed: #9907, det_11 and det_12] In 48 of 48 later trials (Chameleon 75, set on the
+  player or an NPC by script) a hostile attacked such a target, and the cloak alone ended no
+  fight within 28 s; only with sneaking did it hide them. The two sets of captures
+  contradict each other, and why is not known; both sides are on the issue. Until you rule,
+  nothing changes ([detection](design/detection.md) §9).
 - **Automatic device switching (#2200).** [design, #2200] Switch the saved two-device
   choice on fresh use, default ON with a Controls/INI opt-out; ignore only the switching
   press edge, preserve all releases, and require the old device idle at frame start with
@@ -404,12 +412,17 @@ the bullet and note the ruling in the spec it links to.
     share of the distance, or the old stop at the distance?
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
-- **In the Pip-Boy a controller's B puts it away; only Start pauses over it (#8986).**
-  [design] Esc on the keyboard and Start open the pause menu over the Pip-Boy, as you asked.
-  B presses Esc in every menu, so it would have paused too; it stays the back button that
-  puts the Pip-Boy away. The container and barter menus still close on Esc (#8995 asks
-  whether they should pause too). Rule otherwise and B pauses as Esc does
-  ([pipboy.md §6](spec-notes/pipboy.md)).
+- **In the Pip-Boy, the container and the barter menu a controller's B closes; only Start
+  pauses over them (#8986, #8995).** [design] Esc on the keyboard and Start open the pause
+  menu over them, as you asked. B presses Esc in every menu, so it would have paused too;
+  it stays the back button that closes them. Rule otherwise and B pauses as Esc does
+  ([pipboy.md §6](spec-notes/pipboy.md), [barter-menu.md §5](spec-notes/barter-menu.md)).
+- **Save from the pause menu over a barter saves the world without the trade (#8995).**
+  [design] Items put up are the menu's alone until Accept, so the save has them where they
+  were, as if never put up; after Continue the trade is still put together in the menu.
+  Over a barter in a conversation Save is refused, as in any conversation. "How many?"
+  over the container and barter menus is now cancelled by E (or B), as Esc pauses over it
+  ([barter-menu.md §5, §7](spec-notes/barter-menu.md)).
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
@@ -1146,7 +1159,8 @@ the bullet and note the ruling in the spec it links to.
   the blend on (#9542), and they lose it as well unless they set the key. (3) The key: it is the
   ray-traced rows' `rt-ignore-known-crash`, so on a Radeon 780M it admits both.
   (4) Surface weather (#8632), left out of the shaders under the same rule: its loss was seen on
-  an RX 9070 XT alone, so the rule could name that card only.
+  an RX 9070 XT alone, so the rule could name that card only. (5) Subsurface scattering in a
+  multisampled view (#9948), the same: seen on that card alone.
   [graphics-enhanced](design/graphics-enhanced.md) §3.14 "The known-crash rule".
 
 - **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
@@ -1262,11 +1276,16 @@ by runtime-compiled queries (tools/capture/jip_probes.py), results in the jip-* 
 - **xNVSE choices made while you were away (branch claude/ext-compiler, 2026-10-26).**
   *Check* any you would rather have differently:
   - The base-form setters (SetWeapon…, SetWeight, SetBaseItemValue, SetName …) change
-    what the getters read for the session only. Combat, the menus and saves keep the
-    record's values. Whether the original saves them was not observed.
+    what the getters read for the session only; saves keep the record's values. The weapon
+    stats among them reach combat and the Pip-Boy's weapon card since #2272
+    (docs/spec-notes/weapon-stat-bridge.md). Whether the original saves them was not
+    observed.
   - DisableKey/DisableControl hide a key from the player's controls (the engine's
     ControlInput) and from IsKeyPressed. GetControl of an unbound control gives 255
     (the INI's "none"). Neither is observed.
+  - Armour's DT, DR, full health and slots set by scripts reach combat, the Pip-Boy and the
+    repair menu, for the session only (docs/spec-notes/armor-stat-bridge.md, #2272), unlike
+    what the first entry of this list says of the other setters.
   - The delayed calls count game seconds, which stop while a menu is open, so a
     CallAfterSeconds with runWhen 1 does not count down in a menu. The page says
     the time counts there too.

@@ -9,7 +9,7 @@
 //! skeleton that cannot be found leaves the answer unknown for anyone.
 
 use crate::anims::{actor_folder, file_name, parent, SkeletonIndex};
-use crate::furniture::{entry_points, is_bed, markers, one_per_marker, sleeping_places, Furniture, Marker, UseIdles};
+use crate::furniture::{entry_points, is_bed, markers, nearest_entry, one_per_marker, place_taken, sleeping_places, Furniture, Marker, UseIdles};
 use crate::idle::meshes_path;
 use fnv_nif::file::NifFile;
 use fnv_nif::scene::Decoded;
@@ -27,6 +27,10 @@ struct Base {
     clip_folders: BTreeSet<String>,
     /// How many may use it at once ([`FurnitureFacts::users_at_once`]); 0 is one.
     users_at_once: usize,
+    /// Every marker of its model, and whether its flags enable it
+    /// ([`FurnitureFacts::free_entries`]). Empty: its model was not read.
+    markers: Vec<Marker>,
+    enabled: Vec<bool>,
 }
 
 /// The facts of a run.
@@ -87,6 +91,8 @@ impl AssetFacts {
                     };
                 }
                 base.marker_ids = Some(ids);
+                base.enabled = (0..m.len()).map(|i| b.marker_enabled(i)).collect();
+                base.markers = m.clone();
             }
             known.insert(b.id, base);
         }
@@ -107,6 +113,18 @@ impl FurnitureFacts for AssetFacts {
 
     fn users_at_once(&self, furniture_base: FormId) -> usize {
         self.bases.get(&furniture_base).map_or(1, |b| b.users_at_once.max(1))
+    }
+
+    fn free_entries(&self, furniture_base: FormId, pos: [f32; 3], heading: f32, scale: f32, others: &[[f32; 3]]) -> Vec<[f32; 3]> {
+        let Some(b) = self.bases.get(&furniture_base) else { return Vec::new() };
+        let points = entry_points(&b.markers, pos, heading, scale);
+        let mut taken: Vec<usize> = Vec::new();
+        for other in others {
+            if let Some(p) = nearest_entry(&points, *other, |p| b.enabled[p.index] && !place_taken(&points, &taken, p)) {
+                taken.push(p.index);
+            }
+        }
+        points.iter().filter(|p| b.enabled[p.index] && !place_taken(&points, &taken, p)).map(|p| p.pos).collect()
     }
 
     fn fit(&self, kind: ActorKind, skeleton: &str, furniture_base: FormId) -> Fit {
@@ -248,6 +266,35 @@ mod tests {
         assert_eq!(f.users_at_once(queen), 2);
         // Only one side enabled (as BedQueenRight): one sleeper.
         assert_eq!(f.users_at_once(queen_right), 1);
+    }
+
+    /// The entries of a placed bed: its enabled markers, turned and scaled with it, but
+    /// for those of the sleeping places the others have (#9162, #9016).
+    #[test]
+    fn the_free_entries_of_a_placed_bed_are_its_enabled_markers_nobody_has() {
+        let side = |x: f32, orientation: u16, id: u8| Marker { offset: [x, 0.0, 0.0], orientation, ref_1: id, ref_2: id };
+        let (twin, queen, queen_right) = (FormId(0x18), FormId(0x19), FormId(0x1A));
+        let bases = [base(twin, "meshes\\twin.nif", 0x8000_0003), base(queen, "meshes\\queen.nif", 0x8000_0003), base(queen_right, "meshes\\queen.nif", 0x8000_0002)];
+        let models = HashMap::from([
+            ("meshes\\twin.nif".to_string(), vec![side(-68.6, 1571, 1), side(68.6, 4712, 2)]),
+            ("meshes\\queen.nif".to_string(), vec![side(-95.0, 1571, 1), side(95.0, 4712, 2)]),
+        ]);
+        let f = AssetFacts::assemble([], [], |_, _| Vec::new(), &bases, &models);
+        let (at, left, right) = ([100.0, 0.0, 5.0], [5.0, 0.0, 5.0], [195.0, 0.0, 5.0]);
+        assert_eq!(f.free_entries(queen, at, 0.0, 1.0, &[]), [left, right]);
+        // Someone on the left half, or on the way to it, has the left marker; two fill it.
+        assert_eq!(f.free_entries(queen, at, 0.0, 1.0, &[[60.0, 10.0, 5.0]]), [right]);
+        assert!(f.free_entries(queen, at, 0.0, 1.0, &[left, left]).is_empty());
+        // Either side of a twin bed leads to its one place.
+        assert_eq!(f.free_entries(twin, at, 0.0, 1.0, &[]).len(), 2);
+        assert!(f.free_entries(twin, at, 0.0, 1.0, &[left]).is_empty());
+        // A marker the base does not enable is no entry.
+        assert_eq!(f.free_entries(queen_right, at, 0.0, 1.0, &[]), [right]);
+        // A quarter turn clockwise, twice the size: model +X is world -Y.
+        let turned = f.free_entries(queen_right, at, std::f32::consts::FRAC_PI_2, 2.0, &[])[0];
+        assert!((turned[0] - 100.0).abs() < 0.01 && (turned[1] + 190.0).abs() < 0.01, "{turned:?}");
+        // A base not known has none.
+        assert!(f.free_entries(FormId(0x99), at, 0.0, 1.0, &[]).is_empty());
     }
 
     #[test]

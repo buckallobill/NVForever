@@ -609,6 +609,9 @@ pub struct PartUse {
     pub layers: Vec<Option<Handle<NifMaterial>>>,
     /// Per shape, a replacement mesh (e.g. FaceGen-morphed), or `None` for the prepared one.
     pub meshes: Vec<Option<Handle<Mesh>>>,
+    /// Per shape, the vertex positions of that replacement mesh, for [`LimbShape::shaped`];
+    /// empty or `None`: the prepared ones.
+    pub shaped: Vec<Option<Arc<Vec<[f32; 3]>>>>,
     /// Shape names not to draw (e.g. the hair's `Hat` shape when no headgear is worn).
     pub hidden_shapes: Vec<String>,
     /// Shape indices not to draw (works for both named and unnamed shapes, #3227).
@@ -940,17 +943,7 @@ impl ActorCtx<'_, '_> {
         if let Some(p) = self.cache.parts.get(&key) {
             return p.clone();
         }
-        let named: Vec<(Option<&str>, usize)> = plain.shapes.iter().map(|s| (s.name.as_deref(), s.geometry_index)).collect();
-        let mut set_of: Vec<Option<&[Option<String>; 6]>> = vec![None; plain.shapes.len()];
-        for e in swaps {
-            let to = fnv_world::alt_textures::targets(e, &named);
-            if to.is_empty() {
-                info!("{path}: texture swap: no shape {:?} (index {}) for texture set {:08X}", e.shape, e.index, e.texture_set);
-            }
-            for i in to {
-                set_of[i] = Some(&e.textures);
-            }
-        }
+        let set_of = swap_sets(path, &plain, swaps);
         let mut part = (*plain).clone();
         let mut done = Vec::new();
         for (i, set) in set_of.iter().enumerate() {
@@ -1064,6 +1057,23 @@ impl ActorCtx<'_, '_> {
         let mut sink = self.models.stores();
         prepare_part_into(&mut sink, path, nif, &mut self.cache.failures)
     }
+}
+
+/// The texture set each shape of the part at `path` takes from a record's list
+/// (`fnv_world::alt_textures::list_targets`), entries later in the list winning.
+fn swap_sets<'s>(path: &str, part: &PreparedPart, swaps: &'s [fnv_world::alt_textures::AltTexture]) -> Vec<Option<&'s [Option<String>; 6]>> {
+    use fnv_world::alt_textures::{list_targets, ModelShape};
+    let shapes: Vec<ModelShape> = part.shapes.iter().map(|s| ModelShape::new(s.name.as_deref(), s.geometry_index, s.is_skin(), s.base_texture())).collect();
+    let mut set_of = vec![None; shapes.len()];
+    for (e, to) in swaps.iter().zip(list_targets(swaps, &shapes)) {
+        if to.is_empty() {
+            info!("{path}: texture swap: no shape {:?} (index {}) for texture set {:08X}", e.shape, e.index, e.texture_set);
+        }
+        for i in to {
+            set_of[i] = Some(&e.textures);
+        }
+    }
+    set_of
 }
 
 /// Prepare the part at `path` from its file `nif` into `sink`: the main thread's stores
@@ -1795,17 +1805,33 @@ pub fn sever_mesh(cpu: &Mesh, groups: &[(u8, Vec<u32>)], side: &[u8], fallback: 
 }
 
 /// A drawn actor shape, for dismemberment (docs/spec-notes/dismemberment.md §5): what it
-/// is drawn from and which bones carry it.
+/// is drawn from and which bones carry it, as it was spawned.
 #[derive(Component, Clone)]
 pub struct LimbShape {
     pub cap: bool,
     pub partitions: Arc<Vec<Partition>>,
+    /// The model's own mesh. Not an NPC's face or hair: [`LimbShape::mesh`].
     pub cpu: Arc<Mesh>,
+    /// The vertex positions it is drawn with where they are not `cpu`'s (FaceGen's).
+    pub shaped: Option<Arc<Vec<[f32; 3]>>>,
     /// The bones it is skinned to, or the one it hangs from.
     pub bones: Vec<String>,
     /// Its own inverse bind poses (skinned shapes), one per bone: a cut shape is given
-    /// these and its anchored copies (`sever_mesh`'s `anchors`).
+    /// these and its anchored copies (`sever_mesh`'s `anchors`). `None` for a skinned shape
+    /// whose bones the skeleton lacks, drawn in place ([`skin_in_place`]).
     pub binds: Option<Handle<SkinnedMeshInverseBindposes>>,
+}
+
+impl LimbShape {
+    /// The mesh it is drawn with, whole: `cpu` with the actor's own vertex positions. The
+    /// drawn handle's own data is gone from the main world once it is on the GPU.
+    pub fn mesh(&self) -> std::borrow::Cow<'_, Mesh> {
+        use std::borrow::Cow;
+        match self.shaped.as_ref().filter(|p| p.len() == self.cpu.count_vertices()) {
+            Some(p) => Cow::Owned(self.cpu.as_ref().clone().with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, p.as_ref().clone())),
+            None => Cow::Borrowed(self.cpu.as_ref()),
+        }
+    }
 }
 
 pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[PartUse], out: &mut SpawnedActor) {
@@ -1832,9 +1858,12 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
             let (joints, uses_extra) = binding.map_or((None, false), |(joints, extra)| (Some(joints), extra));
             let bones = match &s.skin {
                 Some((_, names)) => names.clone(),
+                // The bone it hangs from below: a creature's not always the part's `Prn`.
+                None if u.by_ancestor => skel.names[creature_rigid_attach(skel, &u.part, s).0].iter().cloned().collect(),
                 None => vec![u.part.attach_bone().to_string()],
             };
-            let limb = LimbShape { cap: s.cap, partitions: s.partitions.clone(), cpu: s.cpu.clone(), bones, binds: s.skin.as_ref().map(|(b, _)| b.clone()) };
+            let shaped = u.shaped.get(i).cloned().flatten();
+            let limb = LimbShape { cap: s.cap, partitions: s.partitions.clone(), cpu: s.cpu.clone(), shaped, bones, binds: s.skin.as_ref().filter(|_| joints.is_some()).map(|(b, _)| b.clone()) };
             let mesh = u.meshes.get(i).cloned().flatten().unwrap_or_else(|| s.mesh.clone());
             let material = u.materials.get(i).cloned().unwrap_or_else(|| s.material.clone());
             if matches!((&s.skin, &joints), (Some(_), None)) {
@@ -2003,6 +2032,7 @@ mod tests {
         let mut skinned = rigid.clone();
         skinned.skin = Some((Handle::default(), vec![DEFAULT_RIGID_BONE.into()]));
         let part = PartUse {
+            shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![rigid, skinned], ..Default::default() }),
             materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(),
             hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: false,
@@ -2064,6 +2094,7 @@ mod tests {
         let joined = head_shape(cap_vertices.into_iter().chain(badge_vertices).collect());
         for root in [Affine3A::IDENTITY, Affine3A::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.2), Vec3::X * 0.4)] {
             let part_use = |shapes| PartUse {
+                shaped: Vec::new(),
                 part: Arc::new(PreparedPart { shapes, root, ..Default::default() }),
                 materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(),
                 hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow: false,
@@ -2297,6 +2328,34 @@ mod tests {
         // A cap of the skin type does not make the part a skin part.
         assert_eq!(texture_targets(&[(false, false), (true, true)]), [true, false]);
         assert_eq!(texture_targets(&[]), Vec::<bool>::new());
+    }
+
+    /// #9323: a jumpsuit's list over a body replacer's mesh, whose shape at the list's
+    /// `pipboyoff` index is bare skin.
+    #[test]
+    fn a_replaced_outfits_swap_leaves_its_skin_shape_alone() {
+        let shape = |name: &str, at: usize, skin: bool| {
+            let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+            let mut s = PartShape::skinned_cpu(Some(name.into()), Arc::new(mesh), vec![], vec![]);
+            s.geometry_index = at;
+            s.props.skin = skin;
+            s
+        };
+        let entry = |shape: &str, index| fnv_world::alt_textures::AltTexture {
+            shape: shape.into(), index, texture_set: 1, textures: [Some(format!("armor\\made\\{index}.dds")), None, None, None, None, None],
+        };
+        let swaps = [entry("Arms", 0), entry("pipboyoff", 1), entry("pipboyon", 2), entry("UpperBody", 3)];
+        let diffuse = |shapes: Vec<PartShape>| -> Vec<Option<String>> {
+            let part = PreparedPart { shapes, ..default() };
+            swap_sets("made.nif", &part, &swaps).into_iter().map(|s| s.and_then(|s| s[0].clone())).collect()
+        };
+        let file = |i: i32| Some(format!("armor\\made\\{i}.dds"));
+        // Replaced: the suit is first and the list's `UpperBody` index is an undershirt.
+        let got = diffuse(vec![shape("UpperBody", 0, false), shape("Skin", 1, true), shape("PipBoyOn", 2, false), shape("undershirt", 3, false)]);
+        assert_eq!(got, [file(3), None, file(2), None]);
+        // Stock: each entry at its index.
+        let got = diffuse(vec![shape("Arms:0", 0, false), shape("PipBoyOff", 1, false), shape("PipBoyOn", 2, false), shape("UpperBody", 3, false)]);
+        assert_eq!(got, [file(0), file(1), file(2), file(3)]);
     }
 
     #[test]
@@ -2625,6 +2684,7 @@ mod tests {
         arm_unnamed.name = None;
         arm_unnamed.skin = Some((Handle::default(), bones));
         let part = PartUse {
+            shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![hidden_unnamed, arm_unnamed], ..Default::default() }),
             materials: Vec::new(),
             meshes: Vec::new(),
@@ -2646,11 +2706,43 @@ mod tests {
         assert_eq!(skin.joints, vec![spawned.nodes[1], spawned.nodes[2], spawned.nodes[3], spawned.nodes[0]]);
     }
 
+    /// #10048: a drawn shape says what it is drawn with and hangs from, for the dismemberment: a
+    /// creature's rigid shape the node above it in its model, not the part's `Prn`; a face the
+    /// places of its own vertices.
+    #[test]
+    fn a_limb_shape_records_what_was_spawned() {
+        let mut skel = rotated_head();
+        let head = skel.by_name["Bip01 Head"];
+        skel.names.push(Some("Claw".into()));
+        skel.parents.push(Some(0));
+        skel.locals.push(Transform::IDENTITY);
+        skel.bind_world.push(Affine3A::IDENTITY);
+        skel.by_name.insert("Claw".into(), skel.names.len() - 1);
+        let mut claw = head_shape(vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        claw.ancestors = vec![(Some("Claw".into()), Affine3A::IDENTITY)];
+        let own = Arc::new(vec![[5.0; 3]; claw.cpu.count_vertices()]);
+        let part_use = |by_ancestor, shaped| PartUse {
+            shaped,
+            part: Arc::new(PreparedPart { shapes: vec![claw.clone()], ..Default::default() }),
+            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor, no_shadow: false,
+        };
+        let mut app = App::new();
+        let parent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let spawned = spawn_actor(&mut app.world_mut().commands(), parent, Transform::IDENTITY, &skel, &[part_use(true, Vec::new()), part_use(false, vec![Some(own.clone())])]);
+        app.world_mut().flush();
+        let limbs: Vec<&LimbShape> = spawned.drawn.iter().map(|&e| app.world().get::<LimbShape>(e).unwrap()).collect();
+        assert_eq!(limbs[0].bones, ["Claw"], "the node it hangs from");
+        assert_eq!(limbs[1].bones, [skel.names[head].clone().unwrap()], "an NPC's part: its bone");
+        assert!(matches!(limbs[0].mesh(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(limbs[1].mesh().attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap(), own.as_slice());
+    }
+
     #[test]
     fn a_no_shadow_part_spawns_its_shapes_as_no_shadow_casters() {
         let skel = rotated_head();
         let shape = head_shape(vec![[10.0, -2.0, -3.0], [16.0, 2.0, 3.0], [13.0, 0.0, 0.0]]);
         let part_use = |no_shadow| PartUse {
+            shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![shape.clone()], ..Default::default() }),
             materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: false, no_shadow,
         };

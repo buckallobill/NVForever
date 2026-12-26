@@ -41,8 +41,8 @@ Base values for a new character with every attribute at 5, from `fnvtool actor v
 | Hit Points | `fAVDHealthEnduranceOffset` 0, `fAVDHealthEnduranceMult` 20, `fAVDHealthLevelMult` 5 | 200 (100 + END × 20 + (level − 1) × 5 with Base Health 100) | matches (same value at every level) |
 | Melee Damage | `fAVDMeleeDamageStrengthMult` 0.5, `…Offset` 0 | 2.5 | matches |
 | Unarmed Damage | `fAVDUnarmedDamageBase` 0.5, `…Mult` 0.05 | 0.5 + 0.05 × Unarmed | matches |
-| Poison Resistance | none | 20 | [hypothesis]: observer check 9672-poison-and-rad-resistance |
-| Rad Resistance | none | 8 | [hypothesis], as above |
+| Poison Resistance | none | 20 | matches [observed: actor-values.md §4] |
+| Rad Resistance | none | 8 | matches, as above |
 | Skill Rate | `iLevelUp…` present but unused [documented] | GECK wiki form | see section 6 |
 | Perk Rate | `iLevelsPerPerk` absent, default 2 [documented] | 2, 4, 6 … | matches |
 | Implant Limit | — | Dr. Usanagi's dialogue and scripts (data) | not checked: runs through the dialogue conditions; no engine rule |
@@ -85,7 +85,7 @@ Base values for a new character with every attribute at 5, from `fnvtool actor v
 1. **Companion Nerve.** Built 2026-10-24 (combat-rules.md §2 steps 3 and 7). A companion's damage and defence go up by 5 % per point of the
    player's Charisma [hypothesis: observer check 9672-companion-nerve]. Nothing in the masters names it [observed: no GMST]. Not
    built; the teammates' combat would read it.
-2. **Reload Speed from Agility.** Built 2026-10-24 for reloads (combat-rules.md §2, Reload speed; smoke `reload-agility`); draws and holsters since 2026-11-15. 1 at Agility 5 [hypothesis: observer check 9672-agility-weapon-handling-times]. No
+2. **Reload Speed from Agility.** Built 2026-10-24 for reloads (combat-rules.md §2, Reload speed; smoke `reload-agility`); draws and holsters since 2026-11-15. 1 at Agility 5 [observed 2026-12-26: combat-rules.md §2; the original fixes it when the weapon is equipped, and NPCs follow it]. No
    setting in the masters. Reload takes the clip's length (combat-rules.md §2); the perk
    entry points Reload Speed and Equip Speed are waiting on the clips' playback rate
    (perk-entry-points.md). One change would do both.

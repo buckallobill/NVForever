@@ -161,6 +161,7 @@ struct CodemodFlash {
 }
 
 #[derive(Component)]
+#[require(crate::place_layers::InCurrentPlace)]
 pub(crate) struct CodemodPrecipTag {
     offset_bevy: Vec3,
     scale: f32,
@@ -486,6 +487,7 @@ pub fn sync_and_fold(
                                             ..default()
                                         },
                                         Transform::from_translation(bevy_pos),
+                                        crate::place_layers::InCurrentPlace,
                                     ))
                                     .id(),
                             )

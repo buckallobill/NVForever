@@ -64,6 +64,26 @@ pub struct ScriptDrawnRoot(pub u32);
 #[derive(Component, Clone, Copy, Debug)]
 pub struct WantsEmittance(pub u32);
 
+/// A shape drawn here of a placeable water (PWAT): the renderer draws it with the base's
+/// water type (nvforever `water::script_drawn_water`), as render streaming does for one
+/// enabled from the start (#9483: the X-17 station's water, enabled by its script, was its
+/// model's untextured white disc).
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct WantsWater {
+    pub reference: u32,
+    /// The PWAT.
+    pub base: u32,
+    /// The reference's position in game space; `None` in an interior.
+    pub exterior: Option<Vec3>,
+}
+
+/// [`WantsWater`] for a reference drawn in `cell`; `None` for any other base.
+fn wants_water(d: &Dormant, cell: RenderCell) -> Option<WantsWater> {
+    let base = d.placement.base.filter(|_| &d.sig == b"PWAT")?;
+    let exterior = matches!(cell, RenderCell::Exterior { .. }).then(|| Vec3::from_array(d.placement.position));
+    Some(WantsWater { reference: d.placement.form_id, base, exterior })
+}
+
 /// The model a [`ScriptDrawnRoot`] draws (archive path): the engine puts the model's
 /// particle emitters under the root (`nvforever::particles`, particles.md §7.4).
 #[derive(Component, Clone, Debug)]
@@ -311,7 +331,9 @@ pub(crate) fn sync(
                     // A moveable static of loose parts too: its bodies move its nodes once
                     // they fall ([`ScriptDrawnLoose`]).
                     let loose = falls_loose(&d.sig, &model);
-                    let shapes = match model.rig.as_ref().filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty() || loose) {
+                    // Placeable water: its flat shapes, for the renderer to draw as water.
+                    let wants_water = wants_water(d, cell);
+                    let shapes = match model.rig.as_ref().filter(|_| wants_water.is_none()).filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty() || loose) {
                         Some(rig) => {
                             let (r, drawn, nodes) = rig.spawn_nodes(&mut commands, root, Transform::IDENTITY, &d.path, 0.0);
                             commands.entity(r).insert(RefVisual(id));
@@ -345,16 +367,24 @@ pub(crate) fn sync(
                             // Shapes below a billboard node under an entity for it that
                             // turns to the camera, as render streaming draws them (#2549).
                             let mut boards = nvf_assets::model::BakedBillboards::default();
+                            let mut skins_posed = 0;
                             for s in &model.shapes {
-                                let shape = clutter_pose::shape_transform(posed.as_ref(), s);
+                                let (mesh, shape) = clutter_pose::shape_mesh(posed.as_ref(), s, &mut models.meshes);
+                                skins_posed += usize::from(mesh != s.mesh);
                                 let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
-                                let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
+                                let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));
+                                }
+                                if let Some(w) = wants_water {
+                                    commands.entity(e).insert(w);
                                 }
                                 if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
                                     commands.entity(e).insert(l);
                                 }
+                            }
+                            if skins_posed > 0 {
+                                info!("clutter pose: 0x{id:08X} {}: {skins_posed} skinned shape(s) drawn from the posed bones", d.path);
                             }
                             model.shapes.len()
                         }
@@ -567,6 +597,7 @@ pub(crate) mod tests {
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            skin: None,
         };
         let model = PreparedModel {
             nodes: vec![node("Torso", None, Vec3::new(0.0, 0.0, 69.0)), node("Head", Some(0), Vec3::new(45.0, 0.0, 0.0))],
@@ -596,6 +627,33 @@ pub(crate) mod tests {
         // is drawn as the file has it.
         let root = || Some(Arc::new(vec![clutter_pose::BodyNode::Root]));
         assert!(stored_pose(&play, d(POSED), &model, root).is_none());
+    }
+
+    /// #9483: a placeable water a script enables is marked for the renderer to draw as water,
+    /// with its position outdoors (the current it flows by); nothing else is.
+    #[test]
+    fn only_a_placeable_water_asks_to_be_drawn_as_water() {
+        let placement = Placement {
+            form_id: 0x902,
+            sig: *b"REFR",
+            flags: 0,
+            base: Some(0x901),
+            position: [1.0, 2.0, 3.0],
+            rotation: [0.0; 3],
+            scale: 1.0,
+            enable_parent: None,
+            open_by_default: false,
+            teleport: false,
+            emittance: None,
+            imposter: false,
+            primitive: false,
+        };
+        let mut d = Dormant { placement, path: "water.nif".into(), sig: *b"PWAT" };
+        let water = WantsWater { reference: 0x902, base: 0x901, exterior: None };
+        assert_eq!(wants_water(&d, RenderCell::Interior(0x200)), Some(water));
+        assert_eq!(wants_water(&d, RenderCell::Exterior { world: 0x3C, x: 0, y: 0 }), Some(WantsWater { exterior: Some(Vec3::new(1.0, 2.0, 3.0)), ..water }));
+        d.sig = *b"ACTI";
+        assert_eq!(wants_water(&d, RenderCell::Interior(0x200)), None);
     }
 
     /// Issue #7224: a moveable static whose model is loose parts (Calvert Mansion's

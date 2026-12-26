@@ -329,8 +329,9 @@ pub struct TakeBack {
 pub struct Settings {
     pub stealing: f64,
     pub killing_evil: f64,
-    /// fKarmaModKillingVeryEvilActor (2.0 in FalloutNV.esm) [observed: 2026-11-25,
-    /// w6d8p4_31c_karma_gmsts_and_extra_kills & w6d8p5_31d_karma_kill_gmsts_all].
+    /// fKarmaModKillingVeryEvilActor: 2.0 in the running game [observed: 2026-11-25,
+    /// w6d8p4_31c_karma_gmsts_and_extra_kills & w6d8p5_31d_karma_kill_gmsts_all]; no
+    /// master has the record [observed: 2026-12-23, fnvtool esm decode].
     pub killing_very_evil: f64,
     pub guard_warnings: f64,
     pub warning_timer: f64,
@@ -399,7 +400,7 @@ pub const NEUTRAL_MURDER_SHARE: f64 = 0.25;
 
 /// The karma for the player's kill of an actor of `alignment` (the kill's,
 /// [`Game::kill_alignment`]): an Evil NPC gives `fKarmaModKillingEvilActor` (+100), a
-/// Very Evil NPC gives `fKarmaModKillingVeryEvilActor` (+2 in FalloutNV.esm), a Very Good
+/// Very Evil NPC gives `fKarmaModKillingVeryEvilActor` (+2, no master's record), a Very Good
 /// NPC takes `fKarmaModKillingEvilActor` (−100), and a Good NPC takes half of it (−50)
 /// [observed: capture o6_02 2026-10-31 and 2026-11-25 live probes `w6d8p2_31_kill_karma_all_alignments`
 /// (`vg=-100 g=-50 n=0 e=100 ve=2 cr=0 tpl=0`), `w6d8p4_31c_karma_gmsts_and_extra_kills`
@@ -426,6 +427,9 @@ pub fn kill_karma(alignment: Alignment, murder: bool, npc: bool, s: &Settings) -
 pub struct Crimes {
     pub notes: Vec<Note>,
     pub settings: Option<Settings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game setting
+    /// changed since reads them again.
+    pub settings_generation: u64,
     /// Warnings each actor gave the trespassing player, and when it gave the last.
     pub warnings: BTreeMap<FormId, (u32, f64)>,
     /// Actors warning the trespassing player now: they have warned it and saw it at the
@@ -457,6 +461,11 @@ impl Crimes {
 
 impl Game<'_> {
     pub fn crime_settings(&mut self) -> Settings {
+        let generation = self.world.settings_generation();
+        if self.crimes.settings_generation != generation {
+            self.crimes.settings_generation = generation;
+            self.crimes.settings = None;
+        }
         match self.crimes.settings {
             Some(s) => s,
             None => {
@@ -1120,8 +1129,9 @@ impl Game<'_> {
             self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
         // Any kill of a reputation's people while someone other than the victim sees the
-        // player [observed: reputation.md §2, #9873], whoever that is and fighting or not
-        // [hypothesis: observer check 9672-infamy-for-thefts-and-kills].
+        // player [observed: reputation.md §2, #9873], whoever that is [hypothesis: observer
+        // check 9672-infamy-for-thefts-and-kills] and fighting or not [design; the original gave
+        // 2 for a victim that was already fighting, reputation.md §2].
         let seen = self.crime_witnesses().iter().any(|&w| w != victim);
         self.crime_infamy(Kind::Murder, victim, seen);
         if !murder {

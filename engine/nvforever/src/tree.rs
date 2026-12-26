@@ -10,7 +10,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 use nvf_assets::model::ModelCtx;
 use std::collections::HashMap;
@@ -32,23 +32,7 @@ const SHADER: &str = "embedded://nvforever/tree.wesl";
 /// docs/spec-notes/wind.md]. Was 30° [chosen] until then.
 const WIND_DIRECTION_DEG: f32 = 120.0;
 
-/// The `TreeWind` uniform of tree.wesl.
-#[derive(Clone, Copy, Debug, Default, ShaderType, Reflect)]
-pub struct WindParams {
-    /// xyz: wind direction (Bevy world space, horizontal, unit); w: strength 0-1.
-    pub wind: Vec4,
-    /// x: unused (time comes from the view globals); y: rock angular speed; z: rustle
-    /// angular speed (rad/s); w: tree height in the mesh's own units.
-    pub motion: Vec4,
-    /// Wind before the most recent change, used only on that rendered frame.
-    pub previous_wind: Vec4,
-    /// x: rendered frame of the change (FrameCount increments in Last).
-    pub change_frame: UVec4,
-    /// Leaf cards: the crown sphere in the mesh's own units (centre xyz, radius w), where
-    /// the sun's shadow on the cards is taken (tree.wesl `NVF_CROWN_SHADOW`); zero on
-    /// bark and billboards.
-    pub crown: Vec4,
-}
+pub use nvf_shader_types::WindParams;
 
 /// Leaf cards: camera-facing, rocking and rustling (vertex shaders of the main pass and
 /// the prepass, so depth and shadows match).

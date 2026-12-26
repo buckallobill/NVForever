@@ -1,0 +1,29 @@
+[[scenario]]
+name = "seamless-door-debug-lines"
+source = "[design, #9819] engine/nvforever/src/place_layers.rs (docs/design/seamless-doors.md): with the Seamless doors row on, debug lines are drawn in the place the player is in: the collision view (tcg) shows in the interior entered through a seamless door, whose camera looks at a render layer of its own, and outdoors again after walking back out"
+note = "seamless-door-instant's door: E at the Prospector Saloon's outside door 0x0010636F at 0.5 s (the aids' clock stands while a crossing holds black), then a spot in the saloon and a fixed view; tcg on at 6 s and off at 9 s, a picture without the lines before and after it, one with them between; tcg on again at 11.5 s, in front of the inside door 0x0010618E at 12 s, E at 13 s with the view on, a picture outdoors, tcg off at 18 s and one more. The lines brighten the lower part of the picture, whose mean colour is measured (NVF_PLAY_TEST_SHOT_LEVELS); they are 1.5 pixels wide at any size, so the window's size is set. Without the fix the three pictures inside are alike"
+areas = ["activation", "console"]
+paths = ["engine/nvforever/src/place_layers.rs", "engine/nvf-play/src/collision_view.rs", "engine/nvf-play/src/seamless.rs", "engine/nvf-play/src/seamless/**"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_START_SETTINGS = "seamless-doors", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_WAIT_CROSSING = "1", NVF_COLLISION_VIEW = "0", NVF_PLAY_TEST_SHOT_LEVELS = "1", NVF_PLAY_TEST_ACTIVATE = "0.5,13", NVF_PLAY_TEST_GOTO = "3:133:-869:3500", NVF_PLAY_TEST_LOOK = "3.2:0:0", NVF_PLAY_TEST_FACE = "12:0010618E", NVF_PLAY_TEST_CONSOLE = "6:tcg 1500;6.2:close;9:tcg;9.2:close;11.5:tcg 1500;11.7:close;18:tcg;18.2:close", NVF_PLAY_TEST_SHOTS = "5.5:door_lines_in_1.png,8:door_lines_in_on.png,11:door_lines_in_2.png,17:door_lines_out_on.png,20:door_lines_out_2.png" }
+args = ["--play", "--pos=-67766,3498,8500", "--heading", "0", "--pitch", "0", "--hour", "12", "--no-voice", "--no-messages", "--no-npc-packages", "--size", "1280x720"]
+run_seconds = 22
+expect = [
+  { re = 'seamless: crossed 0x0010636F into ', label = "into the saloon through the seamless door (lines)" },
+  { re = 'seamless: crossed 0x0010618E into ', label = "and back out by its inside door (lines)" },
+  { re = 'collision view: (?P<n>\d+) segments within 1500 units', range = [100, 200000], after = 'seamless: crossed 0x0010636F into ', until = 'test aid: door_lines_in_on\.png: levels', label = "the collision view has lines to draw in the saloon" },
+  { re = 'door_lines_in_1\.png: levels .* ground \((?P<n>[\d.]+),', range = [44, 62], label = "the saloon's floor without the lines" },
+  { re = 'door_lines_in_on\.png: levels .* ground \((?P<n>[\d.]+),', range = [68, 160], label = "the lines show in the saloon: its floor's mean red goes from about 54 to 81, and stays at 54 when they are not drawn there" },
+  { re = 'door_lines_in_2\.png: levels .* ground \((?P<n>[\d.]+),', range = [44, 62], label = "and are gone with tcg off" },
+  { re = 'door_lines_out_on\.png: levels .* ground \((?P<n>[\d.]+),', range = [98, 200], label = "the lines show outdoors after walking back out with the view on" },
+  { re = 'door_lines_out_2\.png: levels .* ground \((?P<n>[\d.]+),', range = [65, 92], label = "and none is left there with tcg off" },
+]
+order = [[
+  { re = 'seamless: crossed 0x0010636F into ', label = "in" },
+  { re = 'test aid: door_lines_in_on\.png: levels', label = "the picture with the lines inside" },
+  { re = 'seamless: crossed 0x0010618E into ', label = "then out" },
+  { re = 'test aid: door_lines_out_on\.png: levels', label = "the picture with the lines outdoors" },
+]]
+forbid = [
+  { re = 'loading screen up: .* for interior', label = "a loading screen into the saloon (lines)" },
+  { text = "panicked", label = "a panic over the pictures (lines)" },
+]

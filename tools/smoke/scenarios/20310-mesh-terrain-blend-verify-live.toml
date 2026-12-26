@@ -3,7 +3,7 @@ name = "mesh-terrain-blend-verify-live"
 source = "[design] #2661: the change-driven conversion (graphics-enhanced.md §3.14 \"Per frame\"; engine/nvforever/src/mesh_terrain_blend.rs pass_needed) checked by the verify aid NVF_PLAY_TEST_MESH_BLEND_VERIFY=1 through mesh-terrain-blend-live's switch on and off on the settings page"
 note = "mesh-terrain-blend-live's run with the verify aid: the row starts off, is flipped on at 11 s and off again at 22 s; the stop line is followed by the verify count"
 areas = ["rendering", "terrain", "settings"]
-paths = ["engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_material.*", "engine/nvforever/src/world.rs", "engine/nvforever/src/fade.rs", "engine/nvf-play/src/fade.rs", "engine/nvforever/src/effect_shaders.rs", "engine/nvforever/src/texture_swap.rs", "engine/nvforever/src/nif_mirror.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_material.*", "engine/nvforever/src/world.rs", "engine/nvforever/src/fade.rs", "engine/nvf-play/src/fade.rs", "engine/nvforever/src/effect_shaders.rs", "engine/nvforever/src/texture_swap.rs", "engine/nvforever/src/nif_mirror.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:12,21:23", NVF_PLAY_TEST_SETTINGS = "11:mesh-terrain-blend,22:mesh-terrain-blend", NVF_PLAY_TEST_MESH_BLEND_VERIFY = "1" }
 args = ["--play", "--cell", "Goodsprings", "--hour", "12.5", "--no-voice", "--no-messages"]
 run_seconds = 26

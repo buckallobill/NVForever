@@ -77,7 +77,7 @@ original has no voice chat, and nothing here is read from it.
   channel (12 frames); a frame the game is too slow to take is dropped. [design]
 - **Level meter**: the frame's level (root mean square) on a square-root scale, rising at once and
   falling 4% a frame (about a second to empty). The Input Device row's note shows it. [design]
-- **Codec** (`codec.rs`): Opus through `unsafe-libopus` ([dependencies](dependencies.md)): 48 kHz mono, 20 ms
+- **Codec** (`codec.rs`): Opus through vendored `opus-rs` (`#![forbid(unsafe_code)]`, #9995; [dependencies](dependencies.md)): 48 kHz mono, 20 ms
   (960-sample) frames, voice tuning, 24 kbit/s, variable bit rate, in-band FEC on with 10%
   expected loss, complexity 5. A frame is about 40 to 100 bytes, always under the lane's 512. [design]
 - **Talk modes** (`talk.rs`): **Push to Talk** sends while the control "Voice: Push to Talk" is held;

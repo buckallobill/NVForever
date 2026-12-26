@@ -139,7 +139,7 @@ impl Plugin for RepairPlugin {
         app.init_resource::<RepairServices>()
             .add_message::<RepairServicesInput>()
             .insert_resource(RepairAid(aid))
-            .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw.after(crate::menu::MenuCommands)).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close);
     }
 }
@@ -343,7 +343,7 @@ impl View {
 /// What `open` lists now (with the world in the runtime).
 fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&crate::combat::Combat>, open: &Open) -> View {
     let forms = sim.forms;
-    let mut settings = RepairSettings::from_settings(|n| forms.setting_f32(n));
+    let mut settings = RepairSettings::from_settings(|n| sim.world.setting_f32(n));
     crate::script::with_world(rt, sim, |rt| {
         let skill = fnv_game::functions::actor_value_capped(&mut rt.game, open.vendor, fnv_game::actor_values::REPAIR) as f32;
         // The player's tweak: the player's Barter takes off part of the price [design: docs/design/tweaks.md].

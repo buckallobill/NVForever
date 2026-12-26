@@ -1960,7 +1960,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
                 h.location = l.clone();
             }
         }
-        let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+        let bytes = fnv_game::snapshot_serde::save_body_to_vec(&body).map_err(|e| e.to_string())?;
         out.push(Generated { stem: premade_stem(p.name), header: h, shot: b.shot.clone(), body: bytes });
         made.push(format!("{} (defaults)", p.name));
     }
@@ -1971,7 +1971,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
     let mut h = b.header.clone();
     h.kind = fnv_save::SaveKind::Manual;
     h.plugins = game.plugins.clone();
-    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let bytes = fnv_game::snapshot_serde::save_body_to_vec(&body).map_err(|e| e.to_string())?;
     made.push(format!("{} ({})", continue_stem(), h.player_name));
     out.push(Generated { stem: continue_stem(), header: h, shot: b.shot.clone(), body: bytes });
     write_generated(&saves, &out)?;

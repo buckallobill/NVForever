@@ -1044,6 +1044,9 @@ impl Plugin for GraphicsPlugin {
             .add_systems(Update, (crate::upscaler::follow_request, apply, sun_shadow_key.pipe(sun_shadow_quality).after(crate::sky::update_sky)).chain())
             .add_systems(Update, crate::upscaler::announce_missing_files.after(crate::upscaler::follow_request))
             .add_systems(PostUpdate, log_shadow_map.before(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades));
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.add_systems(bevy::render::ExtractSchedule, extract_shadow_far_fade);
+        }
         if let Some(ft) = self.2.clone().filter(|f| f.every > 0.0) {
             // GPU time per render pass (timestamp queries), logged with the frame time.
             ensure_render_diagnostics(app);
@@ -1249,6 +1252,47 @@ fn apply_shadow_step(commands: &mut Commands, sky: &SkyState, start: (bool, f32,
 /// 2026-11-02 (#1369): by night the light is dimmer and softer and the dark hides the far
 /// shadows; by day's settings they cost about 2.5 ms on the Strip at 22:00, RTX 4070].
 pub const MOON_SHADOW_DISTANCE: f32 = 3_000.0;
+/// On the sun while it casts the moon's shadows (#8996): its one cascade fades to unshadowed
+/// over the outer part of [`MOON_SHADOW_DISTANCE`] ([`far_fade_span`]) instead of ending in
+/// a hard edge across the facades 3,000 units away [engineering choice]. Mirrored onto the
+/// render world as bevy_pbr's `NvfShadowFarFade` ([`extract_shadow_far_fade`]), which
+/// the vendored `shadows.wesl` `fetch_directional_shadow` reads. Not by day: the day's
+/// last cascade hands on to the terrain's shadow-height map past its far bound
+/// (sun_visibility.rs), and the day's look is left as it was.
+#[derive(Component, Clone, Copy, Default, Debug, PartialEq)]
+pub struct ShadowFarFade;
+
+/// Where a far-fading light's last cascade starts to fade and where it is unshadowed, in
+/// game units from the camera, for its cascades `config` (the vendored `shadows.wesl`
+/// `fetch_directional_shadow` computes the same on the GPU): over the same outer share of
+/// the last far bound over which a cascade blends into the next (`overlap_proportion`).
+/// The moon's: 2,400 to 3,000.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn far_fade_span(config: &CascadeShadowConfig) -> Option<(f32, f32)> {
+    let far = *config.bounds.last()?;
+    Some(((1.0 - config.overlap_proportion) * far, far))
+}
+
+/// Mirror [`ShadowFarFade`] onto the render-world entity of each [`Sun`] as bevy_pbr's
+/// `NvfShadowFarFade` (the way ssao_lighting.rs mirrors the primary key light).
+#[allow(clippy::type_complexity)]
+fn extract_shadow_far_fade(
+    mut commands: Commands,
+    suns: bevy::render::Extract<Query<(bevy::render::sync_world::RenderEntity, Has<ShadowFarFade>), With<Sun>>>,
+    marked: Query<Entity, With<bevy::pbr::NvfShadowFarFade>>,
+) {
+    for e in &marked {
+        if !suns.iter().any(|(s, fade)| fade && s == e) {
+            commands.entity(e).try_remove::<bevy::pbr::NvfShadowFarFade>();
+        }
+    }
+    for (e, fade) in &suns {
+        if fade && !marked.contains(e) {
+            commands.entity(e).try_insert(bevy::pbr::NvfShadowFarFade);
+        }
+    }
+}
+
 /// Below this share of its strength (the fade at the horizon) the sun or moon casts no
 /// shadows at all: its maps are not drawn [engineering choice: at a tenth of the light the
 /// shadow is too faint to see go].
@@ -1313,6 +1357,11 @@ impl SunShadowKey {
             SunShadows::Day => Some(crate::sky::shadow_cascades(self.distance, self.reach, self.cascades, self.map)),
         }
     }
+    /// Whether the sun's last cascade fades out under this key ([`ShadowFarFade`]): while
+    /// it casts the moon's shadows.
+    fn far_fade(&self) -> bool {
+        self.phase == SunShadows::Moon && self.wanted().is_some()
+    }
 }
 
 /// The phase for the sun's height now (the day's indoors; none indoors with the No sun
@@ -1348,13 +1397,13 @@ fn sun_shadow_quality(
     In(key): In<SunShadowKey>,
     mut commands: Commands,
     new_suns: Query<(), Added<Sun>>,
-    mut suns: Query<(Entity, &mut DirectionalLight, Option<&mut CascadeShadowConfig>), With<Sun>>,
+    mut suns: Query<(Entity, &mut DirectionalLight, Option<&mut CascadeShadowConfig>, Has<ShadowFarFade>), With<Sun>>,
     mut done: Local<Option<SunShadowKey>>,
 ) {
     if suns.is_empty() {
         return;
     }
-    let replaced = !new_suns.is_empty() || suns.iter_mut().any(|(_, _, c)| c.is_some_and(|c| c.is_changed()));
+    let replaced = !new_suns.is_empty() || suns.iter_mut().any(|(_, _, c, _)| c.is_some_and(|c| c.is_changed()));
     if !replaced && *done == Some(key) {
         return;
     }
@@ -1367,9 +1416,15 @@ fn sun_shadow_quality(
     // on or a shadow distance of 0% (the menu overhaul): [`SunShadowKey::wanted`].
     let want = key.wanted();
     let on = want.is_some();
-    for (e, mut light, cascades) in &mut suns {
+    let fade = key.far_fade();
+    for (e, mut light, cascades, faded) in &mut suns {
         if light.shadow_maps_enabled != on {
             light.shadow_maps_enabled = on;
+        }
+        if fade && !faded {
+            commands.entity(e).insert(ShadowFarFade);
+        } else if !fade && faded {
+            commands.entity(e).remove::<ShadowFarFade>();
         }
         if let Some(want) = want.clone() {
             match cascades {
@@ -2052,6 +2107,33 @@ mod tests {
 
     fn bounds(app: &App, e: Entity) -> Vec<f32> {
         app.world().get::<CascadeShadowConfig>(e).expect("cascades").bounds.clone()
+    }
+
+    /// #8996: by night the moon's one cascade fades out over its outer fifth, 2,400 to 3,000
+    /// units, and only by night: the sun carries the marker under the moon's key, loses it
+    /// by day, with the shadows off and with the light faded at the horizon.
+    #[test]
+    fn the_moons_cascade_fades_out_and_the_days_do_not() {
+        let moon = crate::sky::shadow_cascades(MOON_SHADOW_DISTANCE, 1.0, crate::sky::CascadeLayout::Spaced(1), 2048);
+        assert_eq!(far_fade_span(&moon), Some((2_400.0, 3_000.0)));
+        // A shorter shadow distance shortens the moon's cascade and its fade with it.
+        let short = SunShadowKey { phase: SunShadows::Moon, shadows: true, distance: 1600.0, reach: 1.0, cascades: crate::sky::CascadeLayout::Quality, map: 2048 };
+        assert_eq!(far_fade_span(&short.wanted().unwrap()), Some((1_280.0, 1_600.0)));
+        assert_eq!(far_fade_span(&CascadeShadowConfig { bounds: vec![], overlap_proportion: 0.2, minimum_distance: 5.0 }), None);
+
+        let mut app = shadow_app(SunShadows::Moon);
+        let sun = spawn_day_sun(&mut app);
+        app.update();
+        assert!(app.world().get::<ShadowFarFade>(sun).is_some(), "the moon's cascade fades out");
+        for (phase, shadows) in [(SunShadows::Day, true), (SunShadows::Moon, false), (SunShadows::Faded, true)] {
+            let key = app.world().resource::<TestKey>().0;
+            app.world_mut().resource_mut::<TestKey>().0 = SunShadowKey { phase, shadows, ..key };
+            app.update();
+            assert!(app.world().get::<ShadowFarFade>(sun).is_none(), "{phase:?} with shadows {shadows}: no fade");
+            app.world_mut().resource_mut::<TestKey>().0 = SunShadowKey { phase: SunShadows::Moon, shadows: true, ..key };
+            app.update();
+            assert!(app.world().get::<ShadowFarFade>(sun).is_some(), "back to the moon after {phase:?}");
+        }
     }
 
     #[test]

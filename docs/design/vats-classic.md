@@ -257,7 +257,10 @@ and a burst under way on it is cut short; attacks queued on other targets play o
 none left to play the mode ends 2 real seconds later (`AFTER_KILL`), the cameras going
 on meanwhile [design: the fork owner 2026-11-10, "when the target dies, vats should
 automatically end ... currently the player character keeps shooting the dead body"].
-Dead Eye does the same. Any started attack that kills its target can trigger the kill
+Dead Eye does the same. The drop comes on the first frame after the killing hit, before
+another attack can leave. An actor with a fraction of a health point left is alive and is
+still shot at; the log's hit lines show that fraction ("health 0.10/100") since #10011,
+where a rounded "health 0" made the shot that killed look like one at a corpse. Any started attack that kills its target can trigger the kill
 camera (including an early mark whose remaining queued attacks are dropped), and VATS
 mode stays active until a VATS kill camera finishes before ending immediately.
 

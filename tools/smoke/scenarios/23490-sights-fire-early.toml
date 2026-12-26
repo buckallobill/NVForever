@@ -1,0 +1,15 @@
+[[scenario]]
+name = "sights-fire-early"
+source = "#9839: a burst started right after aiming, with the sights still on their way up, was lined up on the half-raised gun, so the sights stood aside of the eye until the burst ended (engine/nvforever/src/player_body.rs line_up_sights); the hold now follows the aim clips under the shot's until they have crossed over"
+note = "the 9mm Submachine Gun, aimed at 6 s and fired from 6.1 s for 0.9 s, with Weapon Handling on (0.6 s up to the eye). With the hold kept from the first shot the sights turned the arms 1.7 degrees off the held gun's line-up and went 6.5 units aside; following the aim clips, 0.0 and 0.7"
+areas = ["combat", "camera"]
+paths = ["engine/nvforever/src/iron_sights.rs", "engine/nvforever/src/player_body.rs", "engine/nvf-assets/src/anim_blend.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_CONTROL = "3:equip=0008F217,3.5:weapon,6:aim,6.1:fire,7:fire", NVF_PLAY_TEST_SHOTS = "6.8:sights_fire_early.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--movement-inertia", "--weapon-handling", "--animation-smoothing"]
+run_seconds = 9
+expect = [
+  { re = 'combat: kick: shot', label = "the submachine gun fired" },
+  { text = "true iron sights: the sights are on the eye", label = "the sights came up during the burst" },
+  { re = "the sights turned the arms up to (?P<n>[0-9.]+) degrees off the held gun's line-up", range = [0, 0.5], label = "the sights keep to the held gun's line-up" },
+  { re = "the sights went up to (?P<n>[0-9.]+) units aside of the held gun's line", range = [0, 1.5], label = "the burst leaves the sights on the held gun's line" },
+]

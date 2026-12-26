@@ -223,7 +223,8 @@ conditions are run on.
     [hypothesis: how the game chooses among several links is not documented; taking the
     first would never play RNVMusicIntroSpecific]. With none (RNVMusic after three songs,
     a line without links), back to RadioHello [hypothesis].
-  - Half a second of silence between two lines [design].
+  - Half a second of silence between two lines [design]. A station's first line plays from
+    its beginning when the station is first heard; until 2026-12-26 it began a second in.
   - Checked headless (`crates/fnv-game/tests/radio_data.rs`, with game data): Mojave
     Music Radio plays 30 songs with no repeat within three; Radio New Vegas comes round
     news → intro → one to three songs → RadioHello again; Black Mountain Radio
@@ -355,6 +356,25 @@ No texts are printed.
   position reference is received in its own cell only. At Goodsprings Black Mountain
   Radio is out of range, about 70,000 units from its station [observed: positions in
   `fnvtool world radio`, `broadcasts_from`].
+- **A station with several transmitters** (#9937): a station is a base, and more than one
+  placed reference of it can broadcast.
+  - Galaxy News Radio (Fallout3.esm, TTW) has two of base `06022487`: `06022488` with a
+    radius, and `06099360`, range Everywhere, disabled at the start. Putting the relay dish
+    in place runs a script (SCPT `0602446F`) that disables the first and enables the
+    second; it changes no range and no broadcast state. The add-ons' travel scripts and
+    TTW's own travel functions disable or enable both together, so both may be on at once
+    [observed: records and scripts of Fallout3.esm and TaleOfTwoWastelands.esm, #9937].
+  - Ours: the station is received when any enabled transmitter of it is in range, from the
+    one with the least static, so a radius never decides for one that reaches everywhere;
+    of equally clear ones the one tuned to stays, else the lowest FormID [design]. The
+    Pip-Boy tuned to the station follows it from one transmitter to the other in the middle
+    of a line. A script's own tuning names one transmitter and needs that one in range.
+  - The station speaks by its lowest enabled transmitter (the lowest when none is), whose
+    broadcast state counts and which Say Once remembers [design].
+  - Before, only the lowest FormID was looked at: after the swap that one is disabled, so
+    the station left the list and a Pip-Boy tuned to it fell silent.
+  - Log, when scripts switch one: `radio: <station> broadcasts from <reference> (radius N),
+    <reference> (Everywhere) now`, or `from no transmitter`.
 - **Static**: "plays static over this percentage of the radius" [documented]. Over that
   outer band the station falls evenly from full to nothing and the `UIRadioStaticLP`
   loop rises from nothing to full [design; hypothesis for the sound, by its name]. A
@@ -469,3 +489,31 @@ No texts are printed.
   Pip-Boy's order of stations, what it plays out of range and in a static band, and
   whether Black Mountain Radio is received at Goodsprings; what a second
   StartRadioConversation does while a conversation plays.
+
+## 12. Dead Money's collar and its speakers (#8275)
+
+A radio or speaker sets the collar off by its own script, not by the radio's range or its
+sound's reach.
+
+- **The range** belongs to the base: 512 units for the radios (`NVDLC01Radio`, the ham
+  radios), 768 for the speakers (`NVDLC01SpeakerINV`, `NVDLC01SpeakerINVOff`,
+  `NVDLC01SpeakerDest`) [observed: DeadMoney.esm SCPT `01006E8E`]. The player is in range
+  while GetDistance from the reference to them is at most that: a distance in three
+  dimensions between the two references' positions, the same going in and coming out
+  [observed in the original: job `o45o_collar_range_8275`, NVDLC01Suites, 8-unit steps:
+  radio `0100A826` in at 508.0 and 512.0, out at 516 and 520; speaker `0100A844` in at
+  764.9, out at 768.9; at 400 to the side, 300 up or down is in and 400 is out].
+- **The count**: a reference that the player comes in range of adds one to the collar
+  quest's `iNumRadii`, and takes it off when they leave its range. While the count is
+  above 0 a timer runs, 10 s (15 s with Christine), each gap between beeps 0.9 of the one
+  before, and at its end the collar goes off; at 0 the timer starts over. So the beeps get
+  faster with time in range, not with nearness [observed: SCPT `01006E92` and the globals'
+  values, same job].
+- **Ours** gives the same edges on a made-up speaker (`speaker_radius.rs`). The two
+  references of the job are measured in game by the smoke test `dead-money-collar-radius`.
+- **Leaving by a door in range** [open]: the script runs only while its reference's cell is
+  loaded, so in ours a player who goes through a door (or is moved) inside a radius stays
+  counted, and the collar goes on beeping in the next place with no speaker near
+  [observed in ours for a MoveTo: mq-walkthrough-2026-10-27.md §8]. That would sound like
+  a range that is too wide [hypothesis]. What the original does then is not known: observer check
+  8275-collar-count-through-a-door.

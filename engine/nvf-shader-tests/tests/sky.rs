@@ -64,3 +64,25 @@ fn the_sky_shader_compiles_with_the_night_sky_detail() {
         }
     }
 }
+
+/// #2916: seen from under water the sky takes the camera's fog. A view with a fog
+/// (`DISTANCE_FOG`: every world view) reads it (group 0, binding 13) in each alpha mode;
+/// a view without one compiles without it.
+#[test]
+fn the_sky_reads_the_views_fog() {
+    let mut compiler = Compiler::new(&[]);
+    for blend in [&[][..], &["PREMULTIPLY_ALPHA", "BLEND_PREMULTIPLIED_ALPHA"][..]] {
+        for fogged in [true, false] {
+            let mut defs = blend.to_vec();
+            if fogged {
+                defs.push("DISTANCE_FOG");
+            }
+            let compiled = compiler.compile("nvforever/sky.wesl", &defs);
+            let reads = compiled.module.global_variables.iter().any(|(handle, g)| {
+                g.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == 13)
+                    && (0..compiled.module.entry_points.len()).any(|i| !compiled.info.get_entry_point(i)[handle].is_empty())
+            });
+            assert_eq!(reads, fogged, "{defs:?}");
+        }
+    }
+}
