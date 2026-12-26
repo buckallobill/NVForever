@@ -264,6 +264,9 @@ pub struct Character {
     pub params: CharacterParams,
     body: RigidBodyHandle,
     pub(crate) shape: SharedShape,
+    /// The mod rigs it stood deep in and is walking out of: they hold it back again once it
+    /// is clear of all their parts.
+    pub(crate) leaving_local: Vec<u32>,
     /// Feet position (bottom of the capsule).
     pub feet: [f32; 3],
     /// Vertical speed, units/s (positive up).
@@ -700,6 +703,7 @@ impl PhysWorld {
             params,
             body: RigidBodyHandle::invalid(),
             shape,
+            leaving_local: Vec::new(),
             feet,
             vertical_speed: 0.0,
             grounded: false,
@@ -805,6 +809,7 @@ impl PhysWorld {
         Character {
             body: added.body,
             shape: added.shape,
+            leaving_local: Vec::new(),
             feet,
             velocity: [velocity[0], velocity[1]],
             vertical_speed: velocity[2],
@@ -856,6 +861,7 @@ impl PhysWorld {
 
     /// Move a character teleport-style (no sweep), e.g. on a door transition.
     pub fn place_character(&mut self, c: &mut Character, feet: [f32; 3]) {
+        c.leaving_local.clear();
         c.feet = feet;
         c.vertical_speed = 0.0;
         c.grounded = false;
@@ -1605,7 +1611,9 @@ impl PhysWorld {
         // The own player (id zero) and the rigs a mod made solid for it alone. Before the
         // slope below, so a step held back adds no rise.
         if c.id == 0 && c.carrier.is_none() && self.has_local_rig_colliders() {
-            self.limit_local_step(c, Pose::from_translation(c.center(k)), &mut desired);
+            c.leaving_local = self.limit_local_step(c, Pose::from_translation(c.center(k)), &mut desired);
+        } else if !c.leaving_local.is_empty() {
+            c.leaving_local.clear();
         }
 
         // Up a walkable slope the character keeps its speed along the surface: the game

@@ -480,8 +480,8 @@ pub struct RefreshStats {
 pub struct PhysWorld {
     pub params: PhysParams,
     pub(crate) rig_bodies: Vec<crate::rig_collision::Live>,
-    /// The rigs only the own player bumps into, a list of parts each. In no query.
-    pub(crate) local_rigs: Vec<Vec<crate::rig_collision::LocalPart>>,
+    /// The rigs only the own player bumps into, by an id of its own, a list of parts each. In no query.
+    pub(crate) local_rigs: Vec<(u32, Vec<crate::rig_collision::LocalPart>)>,
     /// The boxes round mod rigs by reference id ([`PhysWorld::set_rig_box`]).
     pub(crate) rig_boxes: Vec<(u32, ColliderHandle)>,
     pub(crate) w: PhysicsWorld,

@@ -138,7 +138,7 @@ impl Phase2dBridge {
         let st = self.lock();
         let rigs = st.local_rig_collision.local.values()
             .filter(|e| e.frame.first().is_some_and(|s| !s.ignore.contains(&PLAYER_REF)))
-            .map(|e| e.frame.as_slice());
+            .map(|e| (e.wire, e.frame.as_slice()));
         world.sync_local_rig_colliders(rigs);
     }
 

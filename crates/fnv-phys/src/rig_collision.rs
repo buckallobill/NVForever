@@ -227,12 +227,12 @@ impl PhysWorld {
     }
 
     /// Replace the rigs only the own player bumps into, the parts of each together.
-    pub fn sync_local_rig_colliders<'a>(&mut self, rigs: impl IntoIterator<Item = &'a [Primitive]>) {
+    pub fn sync_local_rig_colliders<'a>(&mut self, rigs: impl IntoIterator<Item = (u32, &'a [Primitive])>) {
         let k = self.k;
         self.local_rigs = rigs
             .into_iter()
-            .map(|rig| {
-                rig.iter()
+            .map(|(id, rig)| {
+                let parts = rig.iter()
                     .map(|part| {
                         let [x, y, z, w] = part.rot;
                         let pose = Pose::from_parts(vec3(part.pos) * k, Rotation::from_xyzw(x, y, z, w));
@@ -243,7 +243,8 @@ impl PhysWorld {
                         };
                         LocalPart { pose, shape }
                     })
-                    .collect()
+                    .collect();
+                (id, parts)
             })
             .collect();
     }
@@ -251,21 +252,25 @@ impl PhysWorld {
     /// Hold back what of the step across the ground goes into a rig of
     /// [`PhysWorld::sync_local_rig_colliders`]; along it the step goes on. It only ever takes
     /// from the step: a rig moves nobody, bears nobody and keeps nobody inside.
-    pub(crate) fn limit_local_step(&self, c: &crate::Character, at: Pose, desired: &mut Vector) {
+    pub(crate) fn limit_local_step(&self, c: &crate::Character, at: Pose, desired: &mut Vector) -> Vec<u32> {
         use rapier3d::parry::query::{DefaultQueryDispatcher, QueryDispatcher, ShapeCastOptions};
         let (actor, k) = (c.shape.as_ref(), self.k);
         let skin = c.params.skin * k;
         let flat = |n: Vector| Vector::new(n.x, n.y, 0.).try_normalize();
         // The parts ahead, and the ways into those the player leans on already.
         let (mut ahead, mut walls) = (Vec::new(), Vec::new());
-        for rig in &self.local_rigs {
+        let mut leaving = Vec::new();
+        for (id, rig) in &self.local_rigs {
             let (parts, leans) = (ahead.len(), walls.len());
             for part in rig {
                 let touch = DefaultQueryDispatcher.contact(&part.pose.inv_mul(&at), part.shape.as_ref(), actor, skin);
                 match touch {
                     Ok(None) => ahead.push(part),
-                    Ok(Some(t)) if t.dist > -LEAN * k => walls.extend(flat(part.pose.rotation * t.normal1)),
+                    Ok(Some(t)) if t.dist > -LEAN * k && (t.dist >= 0. || !c.leaving_local.contains(id)) => {
+                        walls.extend(flat(part.pose.rotation * t.normal1));
+                    }
                     _ => {
+                        leaving.push(*id);
                         ahead.truncate(parts);
                         walls.truncate(leans);
                         break;
@@ -325,6 +330,7 @@ impl PhysWorld {
         }
         desired.x = step.x;
         desired.y = step.y;
+        leaving
     }
 
     /// Reconcile one complete frame. Reuse bodies for motion and ignore edits.
@@ -465,7 +471,7 @@ mod tests {
     fn a_local_rig_stops_the_own_player_and_nothing_else() {
         for id in [0, 9] {
             let mut w = still();
-            w.sync_local_rig_colliders([[wall()].as_slice()]);
+            w.sync_local_rig_colliders([(1, [wall()].as_slice())]);
             w.step();
             assert!(!w.has_rig_colliders());
             assert_eq!(w.npc_obstacles().count(), 0);
@@ -496,16 +502,30 @@ mod tests {
     fn a_swaying_local_rig_neither_moves_the_player_nor_lets_them_in() {
         let mut w = still();
         let mut c = walker(&mut w, 0);
-        w.sync_local_rig_colliders([[wall()].as_slice()]);
+        w.sync_local_rig_colliders([(1, [wall()].as_slice())]);
         walk(&mut w, &mut c, [200., 0.], 60);
         let rest = c.feet;
         for i in 0..240 {
             let sway = 2.5 * (i as f32 * 0.1).sin();
-            w.sync_local_rig_colliders([[Primitive { pos: [100. + sway, 0., 0.], ..wall() }].as_slice()]);
+            w.sync_local_rig_colliders([(1, [Primitive { pos: [100. + sway, 0., 0.], ..wall() }].as_slice())]);
             // Half of the time leaning on it, half of it standing still.
             walk(&mut w, &mut c, [if i < 120 { 200. } else { 0. }, 0.], 1);
             assert!(c.feet[0] >= rest[0] - 0.01 && c.feet[0] < rest[0] + 3., "{i}: {:?}", c.feet);
         }
+    }
+
+    #[test]
+    fn leaving_a_rig_across_two_shallow_contacts() {
+        let mut w = still();
+        let mut c = walker(&mut w, 0);
+        let parts = [0., 86.].map(|x| Primitive {
+            pos: [x, 0., 60.], geometry: Geometry::Sphere(24.), ..wall()
+        });
+        w.sync_local_rig_colliders([(1, parts.as_slice())]);
+        walk(&mut w, &mut c, [60., 0.], 180);
+        assert!(c.feet[0] > 150., "{:?}", c.feet);
+        walk(&mut w, &mut c, [-60., 0.], 180);
+        assert!(c.feet[0] > 130., "{:?}", c.feet);
     }
 
     #[test]
@@ -519,7 +539,7 @@ mod tests {
                     Primitive { pos: [x as f32, 0., 60.], geometry: Geometry::Capsule(24., 18.), ..wall() },
                     Primitive { pos: [x as f32 + 40., 0., 60.], geometry: Geometry::Sphere(24.), ..wall() },
                 ];
-                w.sync_local_rig_colliders([parts.as_slice()]);
+                w.sync_local_rig_colliders([(1, parts.as_slice())]);
                 walk(&mut w, &mut c, [0.; 2], 1);
                 assert!(c.feet[0].abs() + c.feet[1].abs() < 0.01, "pushed to {:?}", c.feet);
             }
