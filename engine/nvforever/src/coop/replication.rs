@@ -173,6 +173,15 @@ impl Repl {
         self.pending_checks.forget(id);
     }
 
+    fn restart_rests(&mut self) {
+        self.poses_in.clear();
+        self.rest_to_lay.clear();
+        // A live one's stored pose still goes when it rises ([`corpses_in`]).
+        self.laid_here.retain(|id| !self.slow.get(id).is_some_and(|s| s.dead));
+        // The same host can reconnect. An unchanged rest must still respect a local carry.
+        self.rest_told.retain(|id, _| self.carried.contains(id));
+    }
+
     /// A guest's digest goes on its next frame (the syncing screen's ask follows it on
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
@@ -1903,8 +1912,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 info!("replication: the host's stream starts again");
                 r.hit_companions_in = None;
                 r.early_acts.clear();
-                r.poses_in.clear();
-                r.rest_to_lay.clear();
+                r.restart_rests();
                 r.item_conflicts.clear();
                 // Before what it says next, in this same inbox.
                 destruction_restarts(r, sim, script.as_deref_mut());
@@ -3591,8 +3599,10 @@ pub(super) fn corpses_in(
             continue;
         }
         r.carried.remove(&id);
-        let unseen = r.rest_to_lay.get(&id).and_then(|w| w.unseen);
-        r.rest_to_lay.insert(id, RestToLay { pose, waits: false, unseen });
+        let pending = r.rest_to_lay.get(&id);
+        let waits = pending.is_some_and(|w| w.waits);
+        let unseen = pending.and_then(|w| w.unseen);
+        r.rest_to_lay.insert(id, RestToLay { pose, waits, unseen });
     }
     let held = phys.as_deref().and_then(|p| p.world.holding()).and_then(|g| match g.on {
         fnv_phys::GripOn::Ragdoll(id) => Some(id),
@@ -6480,6 +6490,22 @@ mod tests {
         assert!(corpses_frame(&mut w, 0.1));
     }
 
+    #[test]
+    fn a_new_stream_discards_both_incoming_and_waiting_rests() {
+        let (mut w, body) = guest_by_a_body(true, 0, -300.0);
+        w.resource_mut::<Coop>().repl.slow.entry(BODY).or_default().dead = true;
+        tell_pose(&mut w, Vec::new());
+        assert!(!corpses_frame(&mut w, 0.1));
+        tell_pose(&mut w, Vec::new());
+        w.resource_mut::<Coop>().repl.restart_rests();
+        w.entity_mut(body).insert(GlobalTransform::from_xyz(0.0, 0.0, 300.0));
+        assert!(!corpses_frame(&mut w, 0.1));
+        assert!(!corpses_frame(&mut w, UNSEEN_FOR + 0.1));
+        tell_pose(&mut w, Vec::new());
+        assert!(!corpses_frame(&mut w, 0.1));
+        assert!(corpses_frame(&mut w, UNSEEN_FOR + 0.1));
+    }
+
     /// The host's pose reaches a body in sight only once the camera has turned from it for a
     /// while; a body drawn dead takes it at once; one revived meanwhile never.
     #[test]
@@ -6507,6 +6533,8 @@ mod tests {
         // It got up here (its body gone, not dead): its pose is not kept for later.
         w.resource_mut::<Coop>().repl.slow.remove(&BODY);
         w.despawn(body);
+        // A forced repeat in transit must not turn that waiting pose into a first sighting.
+        tell_pose(&mut w, Vec::new());
         assert!(!frame(&mut w, 60.0));
         assert!(w.resource::<Coop>().repl.rest_to_lay.is_empty());
     }
@@ -6567,6 +6595,7 @@ mod tests {
         put_down(&mut w);
         assert!(!moved(&mut w), "put down");
         // The same place again (the guest left and came back).
+        w.resource_mut::<Coop>().repl.restart_rests();
         told(&mut w, 400.0);
         assert!(!moved(&mut w), "told again");
         // The host's body was moved since.
