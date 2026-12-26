@@ -2648,9 +2648,7 @@ impl Phase2dHost for Phase2dBridge {
         for v in st.vehicles.values_mut().filter(|v| v.owner.mod_id.as_ref() == mod_id && v.object.is_some()) {
             if v.trunk_initialized && v.trunk_world == Some(world.instance_id()) {
                 if let Some(Ok(inv)) = v.trunk_id.map(|id| world.inspect_inventory(FormId(id))) {
-                    v.restored_trunk_items = inv.iter().filter(|(id, count)| id.0 != 0 && *count > 0)
-                        .take(fnv_save::MAX_CODEMOD_TRUNK_ITEMS)
-                        .map(|(id,count)| SavedVehicleTrunkItem { item: id.0, count: count as u32 }).collect();
+                    v.restored_trunk_items = persistence::saved_stacks(inv);
                 }
             }
         }
@@ -3205,18 +3203,15 @@ pub fn ensure_vehicle_trunk(
     let mut success = true;
     for it in &vehicle.restored_trunk_items {
         let count = i32::try_from(it.count).unwrap_or(i32::MAX);
-        match sim.world.add_item(fid, FormId(it.item), count) {
-            Ok(added) if added == [(FormId(it.item), count)] => {}
-            Ok(_) => {
-                warn!("codemod vehicle trunk restore did not add the saved stack");
-                success = false;
-                break;
-            }
-            Err(error) => {
-                warn!("codemod vehicle trunk restore failed: {error}");
-                success = false;
-                break;
-            }
+        let extra = fnv_sim::inventory::Extra {
+            condition: it.condition.filter(|c| c.is_finite()), owner: it.owner.map(FormId),
+            mods: it.mods, magazine: it.magazine, ..Default::default()
+        };
+        // It answers with how many of the item there are now, every group of it together.
+        if let Err(error) = sim.world.add_item_extra(fid, FormId(it.item), count, extra) {
+            warn!("codemod vehicle trunk restore failed: {error}");
+            success = false;
+            break;
         }
     }
     if !success {
@@ -4287,7 +4282,7 @@ mod tests {
             version: 1, vehicles: vec![SavedCodemodVehicle {
                 object: None,
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(), pos: [0.0; 3],
-                rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }],
+                rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9, ..Default::default() }],
                 owner_kind: None, owner_id: None, power_limit: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
                 paint_material: None, paint_dir: None, dents: Vec::new(),
@@ -4340,7 +4335,7 @@ mod tests {
                 object: None,
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0],
-                trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }],
+                trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7, ..Default::default() }],
                 owner_kind: None, owner_id: None, power_limit: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
                 paint_material: None, paint_dir: None, dents: Vec::new(),
@@ -4538,7 +4533,7 @@ mod tests {
                 vehicle_key: "buggy".into(),
                 pos: [10.0, 20.0, 30.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
-                trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7 }],
+                trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7, ..Default::default() }],
                 owner_kind: None,
                 owner_id: None, power_limit: None,
                 engine_stage: 0,
@@ -4632,7 +4627,7 @@ mod tests {
                 pos: [0.0, 0.0, 0.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: (1..=300u32)
-                    .map(|item| SavedVehicleTrunkItem { item, count: 1 })
+                    .map(|item| SavedVehicleTrunkItem { item, count: 1, ..Default::default() })
                     .collect(),
                 owner_kind: None,
                 owner_id: None, power_limit: None,
@@ -4678,7 +4673,7 @@ mod tests {
             let mut st = bridge.lock();
             let first = st.vehicles.get_mut(&HandleToken::new(1).unwrap()).unwrap();
             first.restored_trunk_items = (1..=300u32)
-                .map(|item| SavedVehicleTrunkItem { item, count: 2 })
+                .map(|item| SavedVehicleTrunkItem { item, count: 2, ..Default::default() })
                 .collect();
         }
 

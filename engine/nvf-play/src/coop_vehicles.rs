@@ -37,7 +37,7 @@
 //!   come back from there.
 //!
 //! Items cross as (item, count): a weapon's condition and mods do not ride a trunk move yet
-//! (the trunk's save keeps none either).
+//! (the trunk's save keeps them).
 
 use bevy::prelude::*;
 use fnv_save::SavedObjectSpace;

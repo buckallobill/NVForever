@@ -961,12 +961,20 @@ fn de_vehicle_rot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f32; 4], D:
     Ok(q)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedVehicleTrunkItem {
     #[serde(deserialize_with = "de_nonzero_u32")]
     pub item: u32,
     #[serde(deserialize_with = "de_trunk_count")]
     pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub mods: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magazine: Option<u32>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -2694,6 +2702,9 @@ mod tests {
         let parsed: CodemodVehiclesSection = serde_json::from_value(ok).expect("valid vehicles section");
         assert_eq!(parsed.vehicles.len(), 1);
         assert_eq!(parsed.vehicles[0].trunk_items[0].count, 42);
+        // A save from before the groups were kept: plain items, written again as they were.
+        assert_eq!(parsed.vehicles[0].trunk_items[0], SavedVehicleTrunkItem { item: 15, count: 42, ..Default::default() });
+        assert_eq!(serde_json::to_string(&parsed.vehicles[0].trunk_items).unwrap(), r#"[{"item":15,"count":42}]"#);
 
         let zero_item = serde_json::json!({
             "version": 1,
@@ -2789,7 +2800,7 @@ mod tests {
                 vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
-                trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3, ..Default::default() }],
                 owner_kind: None,
                 owner_id: None, power_limit: None,
                 engine_stage: 0,

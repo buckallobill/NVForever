@@ -500,7 +500,7 @@ fn guests_objects(mod_id: &str) -> fnv_save::CodemodVehiclesSection {
         vehicle_key: "cart".into(),
         pos: [x, 2.0, 3.0],
         rot: [0.0, 0.0, 0.0, 1.0],
-        trunk_items: vec![fnv_save::SavedVehicleTrunkItem { item: 0x1234, count }],
+        trunk_items: vec![fnv_save::SavedVehicleTrunkItem { item: 0x1234, count, ..Default::default() }],
         ..Default::default()
     };
     fnv_save::CodemodVehiclesSection {

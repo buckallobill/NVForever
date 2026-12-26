@@ -17,6 +17,33 @@ fn persistent(b: &Phase2dBridge, own: &OwnerScope, raw: u64, id: &str) -> Handle
 }
 
 #[test]
+fn trunk_round_trip_keeps_separate_item_groups() {
+    let play = crate::script_draw::tests::play_over(&[]);
+    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    let worn = fnv_sim::inventory::Extra {
+        condition: Some(0.25), owner: Some(FormId(42)), mods: 3, magazine: Some(2),
+        ..Default::default()
+    };
+    sim.world.add_item_extra(id, item, 1, worn).unwrap();
+    sim.world.add_item(id, item, 2).unwrap();
+    let bytes = serde_json::to_vec(&b.build_save_section(&sim).unwrap()).unwrap();
+    b.restore_from_save(Some(serde_json::from_slice(&bytes).unwrap()));
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 2, "cart");
+    let id = ensure_vehicle_trunk(&b, &mut sim, t, None).unwrap();
+    let inv = sim.world.inspect_inventory(id).unwrap();
+    assert_eq!(inv.count(item), 3);
+    assert!(inv.groups().any(|g| g == (item, worn, 1)));
+}
+
+#[test]
 fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching() {
     let play = crate::script_draw::tests::play_over(&[]);
     let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
@@ -35,6 +62,7 @@ fn reverse_claim_preserves_identity_parked_inventory_damage_and_legacy_matching(
         v.restored_trunk_items.push(SavedVehicleTrunkItem {
             item: 123,
             count: 7,
+            ..Default::default()
         });
         v.engine_stage = 1;
         assert!(st.record_impact_dent(
@@ -120,7 +148,7 @@ fn resaving_unclaimed_anonymous_vehicles_preserves_both_trunks() {
     for item in [123, 456] {
         let token = spawn(&bridge, &own, u64::from(item));
         bridge.lock().vehicles.get_mut(&token).unwrap().restored_trunk_items =
-            vec![SavedVehicleTrunkItem { item, count: 1 }];
+            vec![SavedVehicleTrunkItem { item, count: 1, ..Default::default() }];
     }
     bridge.restore_from_save(bridge.build_save_section(&sim));
     // Without a registered definition, retain the legacy tombstone behavior.
@@ -459,7 +487,7 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     host.lock().reconcile_objects(outside, |_| true);
     host.set_vehicle_paint(t, Some(crate::vehicle_custom::VehiclePaintSpec::new([10, 200, 10], 1, None, None)));
     assert!(host.lock().record_impact_dent(t, 900. * 30. / 3.6, [1., 284., 50.], [0., 1., 0.], None));
-    host.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items.push(SavedVehicleTrunkItem { item: item.0, count: 3 });
+    host.lock().vehicles.get_mut(&t).unwrap().restored_trunk_items.push(SavedVehicleTrunkItem { item: item.0, count: 3, ..Default::default() });
 
     let mut world = World::new();
     world.insert_resource(sim);
@@ -680,7 +708,7 @@ fn a_guests_saves_hold_its_own_object_though_its_mod_lets_go_of_it() {
         let (_host, guest, mut sim, mine) = both_have_one();
         let home = guest.build_save_section(&sim).unwrap();
         assert_eq!(home.vehicles.len(), 1);
-        assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: 0x1234, count: 3 }]);
+        assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: 0x1234, count: 3, ..Default::default() }]);
         let copy = persistent(&guest, &own, 3, "both");
         assert_eq!(guest.build_save_section(&sim).unwrap(), home);
         if read_first {
@@ -842,7 +870,7 @@ fn a_guest_saves_its_own_vehicles_and_trunks_whatever_the_host_does_to_them() {
     sim.world.add_item(trunk, item, 3).unwrap();
     let home = guest.build_save_section(&sim).unwrap();
     assert_eq!(home.vehicles.len(), 2);
-    assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: item.0, count: 3 }]);
+    assert_eq!(home.vehicles[0].trunk_items, [SavedVehicleTrunkItem { item: item.0, count: 3, ..Default::default() }]);
 
     guest.set_coop_guest_mode(true);
     for rec in heard_from(&host) {
