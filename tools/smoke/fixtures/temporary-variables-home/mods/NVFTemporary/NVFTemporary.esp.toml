@@ -1,0 +1,28 @@
+# NVFTemporary.esp, a mod that fills JIP's temporary (`*`) variables once, at the main menu,
+# and reads them in the game loaded after it (#9324). Built by tools/smoke/smoke/esp.py
+# [design: our own; nothing of the game or of a mod is copied].
+# The names start `*_`: public, so the console (no plugin) reads what the plugin set.
+
+[[form]]
+type = "SCPT"
+id = 0x810
+edid = "NVFTemporaryScript"
+quest = true
+source = '''
+scn NVFTemporaryScript
+short iDone
+
+Begin MenuMode 1013
+  if GetGameRestarted
+    Player.AuxVarSetFlt "*_nvfTemp" 5
+    Player.RefMapSetFlt "*_nvfMap" 7
+    set iDone to 1
+  endif
+End
+'''
+
+[[form]]
+type = "QUST"
+id = 0x811
+edid = "NVFTemporaryQuest"
+script = 0x810

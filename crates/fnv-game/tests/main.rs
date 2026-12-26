@@ -305,6 +305,7 @@ mod stand_in_on_death;
 mod story_guards;
 mod talked_to_pc_param;
 mod menu_world_runs;
+mod menumode_step_budget;
 mod quest_self_cast_order;
 mod trap_countdown;
 mod scda_fallback_udf;

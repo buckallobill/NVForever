@@ -510,6 +510,27 @@ impl Corpse {
     pub fn body_bones(&self) -> &[usize] {
         &self.bones
     }
+
+    /// Its ragdoll is not built again, and it is shown dead without it: it fell through the
+    /// ground too often, its pose was torn apart, or it could not be built. Not one waiting
+    /// for the ground under it, or set aside while the player is in another place.
+    pub fn given_up(&self) -> bool {
+        !self.live && self.laid_out && self.lifts > MAX_LIFTS
+    }
+
+    /// One whose ragdoll (of no bodies) is in the world.
+    #[cfg(test)]
+    pub(crate) fn in_the_world() -> Corpse {
+        Corpse { live: true, ..Default::default() }
+    }
+
+    /// Drop its ragdoll for good, as a build that fails does.
+    #[cfg(test)]
+    pub(crate) fn give_up(&mut self) {
+        self.live = false;
+        self.laid_out = true;
+        self.lifts = MAX_LIFTS + 1;
+    }
 }
 
 pub struct RagdollPlugin;
@@ -1440,7 +1461,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1523,7 +1544,7 @@ mod tests {
     }
 
     /// A clip of no tracks, one second long.
-    fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
+    pub(crate) fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
         Arc::new(nvf_assets::anim_play::BoundClip {
             clip: Arc::new(nvf_assets::anim_play::Clip {
                 name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
@@ -1605,7 +1626,7 @@ mod tests {
         run_start(&mut world);
         assert!(up(&world, e).z.abs() < 1e-5, "laid on its back: up {:?}", up(&world, e));
         let c = world.get::<Corpse>(e).unwrap();
-        assert!(!c.live && c.laid_out && c.lifts > MAX_LIFTS, "never built again");
+        assert!(c.laid_out && c.given_up(), "never built again");
         assert!(!world.resource::<PhysState>().world.has_ragdoll(KILLED));
         assert_eq!(world.resource::<Ragdolls>().unbuilt, 1);
         // Not turned again, nor counted, on the frames after.
@@ -1726,7 +1747,7 @@ mod tests {
         let d = world.get::<Dying>(e).unwrap();
         assert!(d.clip.is_some() && d.t == 0.0, "its death pose plays from its first frame");
         let c = world.get::<Corpse>(e).unwrap();
-        assert!(!c.live && c.laid_out && c.lifts == 0, "waiting, not given up on");
+        assert!(!c.live && c.laid_out && c.lifts == 0 && !c.given_up(), "waiting, not given up on");
         assert!(!world.resource::<PhysState>().world.has_ragdoll(KILLED));
         assert_eq!((world.resource::<Ragdolls>().waited, world.resource::<Ragdolls>().unbuilt), (1, 0));
         // Not shown again, nor counted, on the frames after.

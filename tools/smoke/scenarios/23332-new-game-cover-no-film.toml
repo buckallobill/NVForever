@@ -1,0 +1,28 @@
+[[scenario]]
+name = "new-game-cover-no-film"
+source = "#8457: with no intro film (sIntroMovie empty) New Game keeps the same guarantee: black from the frame the menu comes down, through the opening's wait for the room's pipelines, until the opening's own white over black hides the world (engine/nvf-play/src/intro.rs)"
+note = "the test aid gives an empty sIntroMovie in place of the INI's (a fixture home's NVForever.ini would be rewritten by every run). A cold driver cache each run (NVF_PLAY_TEST_SPIRV_SALT=run), so the room's pipelines compile after New Game with nothing but the black over them."
+areas = ["main-menu", "renderer"]
+paths = ["engine/nvf-play/src/intro.rs", "engine/nvf-play/src/game_start.rs", "engine/nvforever/src/cover_audit.rs", "engine/nvforever/src/menu_view.rs", "engine/nvforever/src/imagespace.rs"]
+env = { NVFOREVER_HOME = "new-game-cover-no-film-home", NVF_PLAY_TEST_GAME_START = "SIntroMovie=", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_MAIN_MENU = "6:new", NVF_PIPELINE_CACHE = "0", NVF_PLAY_TEST_SPIRV_SALT = "run" }
+args = ["--play", "--menu", "--no-voice"]
+run_seconds = 40
+expect = [
+  { text = "cover audit: 3 interface pipelines queued for compiling at start-up", count = 1, label = "the interface pipelines of every view format are asked for at start-up" },
+  { re = 'cover audit: the interface pipelines are ready \(\d+\.\d\d s after they were asked for\)', count = 1, label = "and compiled" },
+  "main menu: New Game",
+  { re = 'intro: none \(.* is empty\)', count = 1, label = "no film" },
+  { re = 'intro: (pipeline gate passed|\d+ pipelines not ready after)', count = 1, label = "the opening waits for the world's pipelines behind the black" },
+  { text = "intro: the opening begins", count = 1, label = "then it begins, under the black" },
+  { text = "image space modifiers on the screen: WhiteISFX, MQ08AllBlackedOutISFX", label = "the opening's own white over black" },
+  { re = 'intro: black cover down \d+\.\d\d s after the opening began: the world is hidden by a fade over the whole picture \(WhiteISFX, MQ08AllBlackedOutISFX\); world view drawn in [1-9]\d* frame\(s\) since New Game, uncovered in 0', count = 1, label = "the black comes down only on the evidence that the opening's own white-over-black hides the world, with no frame of the world drawn uncovered since New Game (#8457)" },
+  { re = 'intro: cover audit: world view drawn in [1-9]\d* frame\(s\) under the cover, uncovered in 0', count = 1, label = "the render world's last count: the world's view was drawn under the cover, never without it (#8457)" },
+]
+order = [["main menu: New Game", "intro: none", "intro: the opening begins", "image space modifiers on the screen: WhiteISFX, MQ08AllBlackedOutISFX", "intro: black cover down", "intro: cover audit:"]]
+forbid = [
+  { re = 'uncovered in [1-9]', label = "a frame of the world drawn with the cover not drawable over it (#8457)" },
+  { text = "cover audit: the world's view was drawn without its cover", label = "the render world saw the world's view without its cover (#8457)" },
+  { text = "intro: nothing hid the world", label = "the black came down by its fallback: the base game's opening hides the world itself (#8457)" },
+  { re = 'main menu: interface pipelines not ready after', label = "the 3D view came on without its interface pipelines (#8457)" },
+  { re = 'ERROR .*(InvalidViewQuery|panic)', label = "no render error" },
+]

@@ -5,6 +5,7 @@ use super::Reader;
 pub(super) const JOIN_DIAG: u32 = 8016;
 pub(super) const VOICE: u32 = 32;
 pub(super) const RADIO_SYNC: u32 = 5462;
+pub(super) const STORY_WAIT: u32 = 6240;
 pub(super) const GUEST_PLACE: u32 = 5942;
 /// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
 /// A guest without it is never told, and finds the host lost as before.
@@ -31,6 +32,10 @@ pub(super) const LOCKOUT: u32 = 9277;
 /// The host's out-cold and compass-hidden actors (#9276, [`crate::out_cold`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const OUT_COLD: u32 = 9276;
+/// The angles of an explosion a script placed at a turned reference (#10059), after the rest
+/// of the reliable [`crate::repl::Blast`]. A peer without it gets the blast without them and
+/// draws it upright, as before.
+pub(super) const BLAST_TURN: u32 = 10059;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -43,6 +48,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
         6009 => Some("Shared Scene Skip"),
+        STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
@@ -73,6 +79,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
         OUT_COLD => Some("Out-Cold Actors"),
+        BLAST_TURN => Some("Placed Explosion Turn"),
         _ => None,
     }
 }

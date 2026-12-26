@@ -6017,6 +6017,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvf-shader-types"
+version = "0.10.1"
+dependencies = [
+ "bevy",
+]
+
+[[package]]
 name = "nvf-signal"
 version = "0.10.1"
 dependencies = [
@@ -6100,6 +6107,7 @@ dependencies = [
  "nvf-play",
  "nvf-rtgi",
  "nvf-rtgi-live",
+ "nvf-shader-types",
  "nvf-signal",
  "nvf-signal-server",
  "objc2 0.6.5",

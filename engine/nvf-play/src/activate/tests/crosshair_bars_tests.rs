@@ -145,3 +145,37 @@ fn through_the_bars_e_only_talks_even_to_a_teammate() {
     assert_eq!(wheel(&app), None, "through the bars the wheel does not open");
     assert!(app.world().resource::<HudMessage>().text().ends_with("has nothing to say"), "{}", app.world().resource::<HudMessage>().text());
 }
+
+/// #8964: Harold's Heart inside its roots (`Haroldroots`, one collision body on layer 3
+/// Transparent): an activator behind see-through collision, by its own collider within
+/// reach, is the target, and E activates it (not a talk); behind solid collision or out
+/// of reach it is not.
+#[test]
+fn an_activator_behind_transparent_collision_is_activated() {
+    for layer in [layers::TRANSPARENT, layers::TRANSPARENT_SMALL, layers::TRANSPARENT_SMALL_ANIM] {
+        let mut app = scene(&[(LEVER_REF, 60.0)]);
+        bars(&mut app, layer);
+        app.update();
+        assert_eq!(targeted(&app), Some((LEVER_REF, Source::Collision, Action::Activate)), "layer {layer}");
+        let t = app.world().resource::<Target>().0.clone().unwrap();
+        assert_eq!(t.through, Some(BARS));
+        assert!((t.distance - 50.0).abs() < 1.0, "the lever's own collider, not the bars: {}", t.distance);
+    }
+    // Behind solid collision: hidden.
+    let mut app = scene(&[(LEVER_REF, 60.0)]);
+    bars(&mut app, layers::STATIC);
+    app.update();
+    assert_eq!(targeted(&app), None);
+    // Out of reach behind the bars: nothing.
+    let mut app = scene(&[(LEVER_REF, 170.0)]);
+    bars(&mut app, layers::TRANSPARENT);
+    app.update();
+    assert_eq!(targeted(&app), None);
+    // E activates it as usual: the talk-through path is for actors only.
+    let mut app = scene(&[(LEVER_REF, 60.0)]);
+    bars(&mut app, layers::TRANSPARENT);
+    app.update();
+    press_e(&mut app);
+    let hud = app.world().resource::<HudMessage>().text().to_string();
+    assert!(!hud.contains("nothing to say"), "{hud}");
+}

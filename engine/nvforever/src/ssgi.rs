@@ -36,7 +36,7 @@ use bevy::render::render_resource::{
     DepthStencilState, Extent3d, FilterMode, FragmentState, PipelineCache,
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
     RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
-    ShaderType, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
     TextureUsages, TextureView, TextureViewDescriptor, TextureViewId, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
@@ -187,13 +187,7 @@ fn follow_ssgi(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
-struct SsgiUniform {
-    params: Vec4,
-    proj: Vec4,
-    render_scale: Vec4,
-    flags: Vec4,
-}
+use nvf_shader_types::SsgiUniform;
 
 #[derive(Resource, Default)]
 struct SsgiUniformBuffers(HashMap<Entity, (UniformBuffer<SsgiUniform>, SsgiUniform)>);
@@ -1518,7 +1512,7 @@ mod tests {
         let fields = ["params: vec4<f32>,", "proj: vec4<f32>,", "render_scale: vec4<f32>,", "flags: vec4<f32>,"];
         let at: Vec<usize> = fields.iter().map(|f| source.find(f).unwrap_or_else(|| panic!("{f}"))).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "uniform fields in Rust order");
-        assert_eq!(<SsgiUniform as ShaderType>::min_size().get(), 4 * 16);
+        assert_eq!(<SsgiUniform as bevy::render::render_resource::ShaderType>::min_size().get(), 4 * 16);
     }
 
     #[test]

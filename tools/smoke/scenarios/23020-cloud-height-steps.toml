@@ -2,7 +2,7 @@
 name = "cloud-height-steps"
 source = "[design, #4727 part B] docs/design/graphics-enhanced.md §3.23, \"Cloud height\" (engine/nvforever/src/cloud_height.rs `follow_cloud_height`): started with --graphics-only physical-pbr,volumetric-clouds-high at Goodsprings at noon in a home of its own, the Cloud height row starts at Default (the archetype clouds' base 20,000 units over the ground reference, as before the row); from the pause menu's settings (NVF_PLAY_TEST_SETTINGS) it is set to High, Higher, Highest and back to Default, and each change logs the base's new height once (1.5, 2.5 and 4 times 20,000), in that order, without a rendering or shader error"
 areas = ["renderer", "graphics", "weather", "settings"]
-paths = ["engine/nvforever/src/cloud_height.rs", "engine/nvforever/src/cloud_archetypes.rs", "engine/nvforever/src/cloud_archetype_march.wesl", "engine/nvforever/src/cloud_shadows.rs", "crates/nvf-settings-layout/src/lib.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/cloud_height.rs", "engine/nvforever/src/cloud_archetypes.rs", "engine/nvforever/src/cloud_archetype_march.wesl", "engine/nvforever/src/cloud_shadows.rs", "crates/nvf-settings-layout/src/lib.rs"]
 env = { NVFOREVER_HOME = "cloud-height-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:cloud-height=High,12.5:cloud-height=Higher,14:cloud-height=Highest,15.5:cloud-height=Default" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "physical-pbr,volumetric-clouds-high"]
 run_seconds = 22

@@ -40,6 +40,9 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   feature its own bounded codec and guard. Check agreement on send, relay
   and receive. Unknown or unselected lanes have no effect. Voice revision 1
   carries the existing voice body and defaults to silence.
+  Story wait (6240, revision 1) carries the host's NPC (u32) and one guest ID
+  byte per far player, at most five. An empty body clears the offer. Without
+  agreement the scene is unchanged and no teleport is offered.
 * **Required.** Use for any change that must agree across the lobby, including
   authoritative item transfers or incompatible reliable records. Both builds
   must declare the same required ID and revision. This permits independent PRs
@@ -212,3 +215,13 @@ the host's detection (docs/design/detection.md §12).
 - Known limit, from before this lane: an actor out cold in the guest's own save but awake in
   the host's world stays out cold on the guest. The guest takes off only flags it put on; a
   snapshot cannot tell an awake actor from one out of the area or past the nearest 64.
+
+## Optional angles of a placed blast (`#10059` optional feature `10059`) [design]
+
+- `engine/nvf-coop/features/blast-turn.wire` (`10059 1 optional`): the reliable blast item
+  (`nvf_coop::repl::Blast`) may end in three more `f32`, the angles of the turned reference
+  a script placed the explosion at (docs/spec-notes/explosion-effects.md §10). A blast
+  without angles is byte for byte the item of older builds, and both parse.
+- The angles go only to guests that agreed to the feature; the others get the same blast
+  without them (`Session::send_reliable`), as with the award number of feature 8652. A guest
+  sends none: only its own player's blasts leave its game, and no script placed those.

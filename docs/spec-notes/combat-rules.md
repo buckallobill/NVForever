@@ -1044,7 +1044,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   back (#1070, `nvf_play::combat::Knockback`):
   - **Force to motion** [design; the original's not measured, observer-checks.md #61]:
     the force is the speed it is pushed at, units per second, falling evenly to rest over
-    fKnockbackTime (1 s in FalloutNV.esm [documented: GMST]), so it travels force × time
+    fKnockbackTime (1 s [documented: GECK wiki Melee Knockback Formula]; not a record of
+    the masters [observed: fnvtool esm inventory]), so it travels force × time
     / 2: a Sledgehammer blow of 14 damage on Agility 5 (force 114) 57 units, a punch of 3
     (force 48) 24, the cap (512) 256. A power attack deals more damage and so pushes
     further; nothing else multiplies it.

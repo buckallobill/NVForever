@@ -25,6 +25,7 @@ path = "src/bin/nvforever.rs"
 bevy.workspace = true
 bevy_egui.workspace = true
 nvf-assets.workspace = true
+nvf-shader-types.workspace = true
 fnv-nif.workspace = true
 fnv-esm.workspace = true
 fnv-world.workspace = true

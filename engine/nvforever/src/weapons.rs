@@ -201,11 +201,12 @@ impl Stance {
     /// Which of `files` (an actor's kNVSE replacements, `anim_paths::ActorAnimFiles`) take
     /// this shared stance's clips: the draw cycle's by file name (`anim_paths::replaced`),
     /// only where the stance has the clip [design], and the armed walks', runs' and turns'.
-    pub fn replacements(&self, files: &[String]) -> StanceFiles {
+    /// `exists`: whether the game has a file at a path.
+    pub fn replacements(&self, files: &[String], exists: impl Fn(&str) -> bool) -> StanceFiles {
         let mut out = StanceFiles::default();
         for (crouched, clips) in [(false, &self.clips), (true, &self.sneak)] {
             for c in clips.keys() {
-                if let Some(f) = crate::anim_paths::replaced(files, &self.path_for(*c, crouched)) {
+                if let Some(f) = crate::anim_paths::replaced(files, &self.path_for(*c, crouched), &exists) {
                     out.clips.insert((*c, crouched), f);
                 }
             }
@@ -946,10 +947,10 @@ pub(crate) mod tests {
         ]
         .map(String::from)
         .to_vec();
-        let want = shared.replacements(&files);
+        let want = shared.replacements(&files, |_| false);
         assert_eq!(want.clips.keys().copied().collect::<Vec<_>>(), [(EquipClip::Equip, false), (EquipClip::Aim, false), (EquipClip::Unequip, false)]);
         assert_eq!((want.stand.len(), want.sneak.len()), (1, 1));
-        assert!(shared.replacements(&files[3..5]).is_empty(), "nothing of this stance");
+        assert!(shared.replacements(&files[3..5], |_| false).is_empty(), "nothing of this stance");
 
         let at = |f: &str| fnv_vfs::normalize(&format!(r"meshes\AnimGroupOverride\Mod\_male\{f}"));
         let (aim, equip) = (kf("mod aim", 3.0, &[]), kf("mod equip", 0.8, &[(0.0, "prn: Bip01 R Hand"), (0.2, "Attach")]));
@@ -973,6 +974,27 @@ pub(crate) mod tests {
         assert_eq!(own.path_for(EquipClip::Aim, false), at("1hpaim.kf"));
         assert_eq!(own.path_for(EquipClip::Holster, false), r"meshes\characters\_male\1hpholster.kf");
         assert!(shared.replaced.is_empty() && shared.moves.is_empty());
+    }
+
+    /// #9842: files with more in their name than the stance's clips (`1hpAim v1.9.kf`).
+    #[test]
+    fn a_stance_takes_replacements_with_more_in_their_names() {
+        let skel = skeleton();
+        let mut shared = Arc::try_unwrap(stance()).ok().expect("one owner");
+        for c in EquipClip::ALL {
+            shared.clips.insert(c, Arc::new(bind_clip(&skel, kf(c.stem(), 1.0, &[]))));
+        }
+        shared.sneak.insert(EquipClip::Aim, Arc::new(bind_clip(&skel, kf("sneakaim", 1.0, &[]))));
+        let files: Vec<String> = ["M\\_male\\1hpAim v1.9.kf", "M\\_male\\sneak1hpAim v1.9.kf", "M\\_male\\1hpAimUp v1.9.kf", "M\\_male\\1hpEquip_a.kf", "M\\_male\\1hpUnequip_partial.kf", "M\\_male\\1hpForward v1.9.kf"]
+            .map(String::from)
+            .to_vec();
+        let want = shared.replacements(&files, |p| p.eq_ignore_ascii_case(r"meshes\characters\_male\1hpequip_a.kf"));
+        assert_eq!(
+            want.clips.iter().map(|(k, f)| (*k, f.to_ascii_lowercase())).collect::<Vec<_>>(),
+            [((EquipClip::Aim, false), "meshes\\m\\_male\\1hpaim v1.9.kf".to_string()), ((EquipClip::Aim, true), "meshes\\m\\_male\\sneak1hpaim v1.9.kf".to_string())],
+            "1hpequip_a is a clip of the game's own there"
+        );
+        assert_eq!((want.stand.len(), want.sneak.len()), (1, 0));
     }
 
     #[test]

@@ -628,6 +628,42 @@ struct PhysMover<'a> {
     /// (`fnv_ai::sandbox::Sandbox::walks_to_wander`): not taken where the body they are
     /// drawn with has no room (#9290).
     wandering: &'a HashSet<u32>,
+    /// Where each of those last ended its walk, held up on the way ([`wander_ends`]).
+    wander_ends: &'a mut HashMap<u32, [f32; 3]>,
+}
+
+/// A wandering creature held up within this of where its last walk ended that way is moved
+/// on as any other actor, game units [design, #9931]: it is boxed in there.
+const WANDER_END_APART: f32 = 64.0;
+
+/// Whether creature `id`, stuck at `feet` on its way to a spot it only wanders to
+/// (`wandering`), ends its walk there: any other spot would do as well, and being moved on
+/// along its path or left to the navmesh walker, which knows no collision, takes it into or
+/// through the furniture or wall that holds it [design, #9931]. Not twice running at one
+/// place (`ends`: where each last did).
+fn wander_ends(wandering: &HashSet<u32>, ends: &mut HashMap<u32, [f32; 3]>, id: u32, feet: [f32; 3]) -> bool {
+    if !wandering.contains(&id) {
+        return false;
+    }
+    let near = |p: [f32; 3]| (p[0] - feet[0]).hypot(p[1] - feet[1]) < WANDER_END_APART;
+    if ends.remove(&id).is_some_and(near) {
+        return false;
+    }
+    ends.insert(id, feet);
+    true
+}
+
+/// Actor `id`'s walk ends where its body stands, short of the place it was for: a package or
+/// a sandbox sees an arrival and chooses again.
+fn end_walk(phys: &mut PhysState, unstuck: &mut HashMap<u32, Unstuck>, id: u32, walker: &mut Walker, feet: [f32; 3]) -> Option<WalkEvent> {
+    unstuck.remove(&id);
+    phys.remove_npc(id);
+    walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
+    walker.feet = feet;
+    walker.tri = fnv_nav::graph::NONE;
+    walker.turning = false;
+    walker.moving = false;
+    Some(WalkEvent::Arrived)
 }
 
 /// An actor walking on with its AI off (SetActorsAI 0): where it was when the AI went
@@ -886,14 +922,7 @@ impl Mover for PhysMover<'_> {
                             "actor {id:08X} wanders to a place with no room for its body as drawn, {remaining:.0} units on: its walk ends at ({:.0}, {:.0}, {:.0})",
                             feet[0], feet[1], feet[2]
                         );
-                        self.unstuck.remove(&id);
-                        phys.remove_npc(id);
-                        walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
-                        walker.feet = feet;
-                        walker.tri = fnv_nav::graph::NONE;
-                        walker.turning = false;
-                        walker.moving = false;
-                        return Some(WalkEvent::Arrived);
+                        return end_walk(phys, self.unstuck, id, walker, feet);
                     }
                     None => {
                         self.skip_until.insert(id, Skip { until: self.now + 4.0, last_stretch: true });
@@ -971,6 +1000,13 @@ impl Mover for PhysMover<'_> {
                     }
                     (WalkEvent::Moved, [0.0, 0.0])
                 }
+                // Stuck on its way to a spot it only wanders to: it goes no further.
+                _ if wander_ends(self.wandering, self.wander_ends, id, feet) => {
+                    info!("actor {id:08X} stuck at ({:.0}, {:.0}, {:.0}) as it wanders, {remaining:.0} units to go: its walk ends there", feet[0], feet[1], feet[2]);
+                    self.refusals.forget(id);
+                    self.stats[1] += 1;
+                    return end_walk(phys, self.unstuck, id, walker, feet);
+                }
                 Advice::Skip if f.skip_candidate(feet, SKIP_AHEAD).is_some() => match skip_spot(phys, nav, &f, id, walker.space, feet) {
                     Ok((c, to)) => {
                         info!(
@@ -1026,15 +1062,8 @@ impl Mover for PhysMover<'_> {
                                     "actor {id:08X} has no room for its body on the way ahead after {rounds} tries and no way around: its walk ends at ({:.0}, {:.0}, {:.0}), not carried through",
                                     feet[0], feet[1], feet[2]
                                 );
-                                self.unstuck.remove(&id);
                                 self.stats[1] += 1;
-                                phys.remove_npc(id);
-                                walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
-                                walker.feet = feet;
-                                walker.tri = fnv_nav::graph::NONE;
-                                walker.turning = false;
-                                walker.moving = false;
-                                return Some(WalkEvent::Arrived);
+                                return end_walk(phys, self.unstuck, id, walker, feet);
                             }
                         } else if rounds >= SKIP_REFUSED_ROUNDS {
                             info!("actor {id:08X} still has nowhere to be moved on to after {rounds} tries: on the navmesh surface for a while");
@@ -1506,7 +1535,7 @@ const FIRST_STEPS_SECONDS: f32 = 1.0;
 /// The walk and run frames of an actor in its first [`FIRST_STEPS_SECONDS`] drawn after
 /// a script created it (PlaceAtMe), enabled it or put it somewhere (MoveTo,
 /// MoveToMarkerWithFade): it fades in meanwhile, and its package's gait holds from its
-/// first frame (#1473). Logged at the end when it moved: `ai [hh:mm] <label>: first
+/// first frame (#1473). Also after it came through a load door by itself (#9312). Logged at the end when it moved: `ai [hh:mm] <label>: first
 /// second drawn after <why>: <n> walk frames, <n> run frames (walker at <s> units/s, drawn
 /// up to <s>)`.
 struct FirstSteps {
@@ -1644,6 +1673,7 @@ struct Core {
     skip_until: HashMap<u32, Skip>,
     hopped: HashMap<u32, (usize, usize)>,
     leaps: HashMap<u32, Leap>,
+    wander_ends: HashMap<u32, [f32; 3]>,
     barred: HashMap<u32, u32>,
     coasting: HashMap<u32, Coasting>,
     skip_refusals: SkipRefusals,
@@ -2300,6 +2330,7 @@ impl Residents {
             skip_until: HashMap::new(),
             hopped: HashMap::new(),
             leaps: HashMap::new(),
+            wander_ends: HashMap::new(),
             barred: HashMap::new(),
             coasting: HashMap::new(),
             skip_refusals: SkipRefusals::default(),
@@ -4228,7 +4259,7 @@ impl Core {
         let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
         let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
         let wandering: HashSet<u32> = self.list.iter().filter(|r| r.creature && self.ai.agents.get(&r.actor).and_then(|a| a.sandbox.as_ref()).is_some_and(|s| s.walks_to_wander())).map(|r| r.actor.0).collect();
-        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, leaps: &mut self.leaps, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting, wandering: &wandering };
+        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, leaps: &mut self.leaps, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting, wandering: &wandering, wander_ends: &mut self.wander_ends };
         {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).
@@ -4598,6 +4629,11 @@ impl Core {
             // Told before `note`, which takes a wait that ended unannounced for a passage.
             if matches!(e.event, AiEvent::DoorWaitCancelled { .. }) {
                 r.waiting = None;
+            }
+            // How it walks as it comes out, for a follower catching up most of all (#9312).
+            if matches!(e.event, AiEvent::Door { .. }) && !quiet {
+                let child = game.actor_race(e.actor).is_some_and(|race| game.data.child_races.contains(&race));
+                r.first_steps = Some(FirstSteps::new(if child { "its way through a load door (a child)" } else { "its way through a load door" }));
             }
             // Named residents in full; the crowd of `all` only when it sets off or fails.
             let is_info = r.named
@@ -4970,7 +5006,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
         AiEvent::Furniture { furniture: Some(f) } => format!("is to use furniture {f}"),
         AiEvent::Furniture { furniture: None } => "leaves its furniture".into(),
         AiEvent::FurnitureEligibility { furniture, decision, reason } => format!("furniture {furniture}: {decision} ({reason})"),
-        AiEvent::Sandbox { doing, walk } => {
+        AiEvent::Sandbox { doing, walk, room } => {
             let what = match doing {
                 Doing::Standing => "stands".to_string(),
                 Doing::Wandering => "wanders".to_string(),
@@ -4980,7 +5016,8 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
                 Doing::Eating(Some(f)) => format!("has a meal on {f}"),
                 Doing::Eating(None) => "has a meal standing".to_string(),
             };
-            if *walk > 0.0 { format!("sandbox: {what}, {walk:.0} units away") } else { format!("sandbox: {what}") }
+            let room = room.map(|(room, body)| format!(", {room:.0} of the {body:.0} units of room its body wants there")).unwrap_or_default();
+            if *walk > 0.0 { format!("sandbox: {what}, {walk:.0} units away{room}") } else { format!("sandbox: {what}") }
         }
         AiEvent::PatrolWait { patrol_point, seconds } => format!("waits {seconds:.0}s at patrol point {}", n(patrol_point)),
         AiEvent::Approach { package, target, away, length, doors, running } => format!(
@@ -5002,8 +5039,8 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             if *reached { "has walked up to" } else { "gets no nearer to" },
             line.map_or(" (nothing to say)".to_string(), |l| format!(", line {l}"))
         ),
-        AiEvent::Follow { package, target, away, length, doors, running } => format!(
-            "{} after {} ({}): {}{length:.0} units to go, {} doors",
+        AiEvent::Follow { package, target, away, length, doors, running, speed } => format!(
+            "{} after {} ({}): {}{length:.0} units to go, {} doors, at {speed:.0} units/s",
             if *running { "runs" } else { "walks" },
             n(target),
             n(package),
@@ -5309,6 +5346,7 @@ type Held<'w, 's> = (
     Option<ResMut<'w, crate::idles::IdleHolds>>,
     Query<'w, 's, &'static mut SitRefused>,
     Query<'w, 's, (&'static RefVisual, &'static crate::creature_stance::CreatureStance), Without<crate::locomotion::Dying>>,
+    Query<'w, 's, (&'static RefVisual, &'static crate::knockouts::KnockedOut)>,
 );
 
 fn update_held_dialogue(
@@ -5365,7 +5403,7 @@ pub fn drive(
     mut actors: Query<(&mut Transform, Option<&mut Locomotion>), Without<OnFurniture>>,
     mut doors: ResMut<nvf_play::doors::Doors>,
     (script, mut sim, mut phys, mut blocks): PlayState,
-    (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
+    (seated, hours, flinches, fighters, idle_holds, mut refusals, stances, knocked_out): Held,
     (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked): Moves,
 ) {
     let _timed = nvf_play::waits::ACTORS.enter();
@@ -5596,6 +5634,10 @@ pub fn drive(
     // Reuse `core.on_furniture` already populated from `seated` above instead of allocating a duplicate HashSet [design].
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let mut budget = pace.count(SPAWNS_PER_FRAME);
+    let lying: HashSet<u32> = knocked_out.iter().filter(|(_, k)| k.stays_put()).map(|(v, _)| v.0).collect();
+    // Getting up where the ground under the body is not as high as where it will stand:
+    // drawn this far over its feet's ground, less and less ([`KnockedOut::lift`]).
+    let lifts: HashMap<u32, f32> = knocked_out.iter().map(|(v, k)| (v.0, k.lift(now))).filter(|(_, lift)| *lift != 0.0).collect();
     let _span = info_span!("ai::draw_and_place").entered();
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
@@ -5701,7 +5743,8 @@ pub fn drive(
         } else {
             phys.as_deref_mut().map_or(w.feet, |p| {
                 p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
-                    let f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    let mut f = p.standing_drawn_feet(r.actor.0, w.feet, on_landscape);
+                    f[2] += lifts.get(&r.actor.0).copied().unwrap_or(0.0);
                     if matches!(drawn_at, Some(Root::Current)) {
                         p.mark_standing_drawn(r.actor.0);
                     }
@@ -5785,7 +5828,7 @@ pub fn drive(
             }
         }
         let stage = (&mut r.spawned, &mut r.root);
-        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some() || remote.and_then(|m| m.get(&r.actor.0)).is_some_and(|p| p.in_air), jumped: moved, at_once: r.at_once }, stage, (feet, heading), moving, dt) {
+        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some() || remote.and_then(|m| m.get(&r.actor.0)).is_some_and(|p| p.in_air), jumped: moved, at_once: r.at_once, lying: lying.contains(&r.actor.0) }, stage, (feet, heading), moving, dt) {
             if r.named {
                 warn!("ai: {} could not be drawn ({e})", r.label);
             }
@@ -5837,7 +5880,7 @@ pub fn drive(
                 want.push(b);
             } else if !visible && r.spawned {
                 // Out of view since (a travel under the start's screen): its body goes.
-                let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once };
+                let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once, lying: false };
                 let _ = nav::show_actor(&mut commands, root, false, Some(aw), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (b.feet, b.heading), false, 0.0);
             }
         }
@@ -5857,7 +5900,7 @@ pub fn drive(
                     f
                 })
             });
-            let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once };
+            let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once, lying: false };
             match nav::show_actor(&mut commands, root, true, Some(aw), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (feet, b.heading), false, 0.0) {
                 Err(e) => {
                     if r.named {
@@ -6907,7 +6950,6 @@ pub(crate) mod tests {
     /// door loop). Its parts are read at once (`at_once`), so a body hand-over spawns the
     /// new body in the same frame.
     mod bodies {
-        use bevy::ecs::system::RunSystemOnce;
         use bevy::prelude::*;
         use nvf_play::RefVisual;
 
@@ -6917,27 +6959,49 @@ pub(crate) mod tests {
             frame_at(app, world_root, state, door, BOYD, (feet, 0.0), 1.0 / 60.0)
         }
 
+        /// An actor of the fixture, standing.
+        pub(super) fn who(reference: u32) -> crate::nav::Who {
+            crate::nav::Who { reference, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: false, at_once: true, lying: false }
+        }
+
         pub(super) fn frame_at(app: &mut App, world_root: Entity, state: (bool, Option<Entity>), door: bool, reference: u32, pose: ([f32; 3], f32), dt: f32) -> (bool, Option<Entity>) {
-            app.world_mut()
-                .run_system_once(
-                    move |mut commands: Commands,
-                          aw: Res<crate::actors::ActorWorld>,
-                          mut ahead: ResMut<crate::readahead::ReadAhead>,
-                          mut parts: ResMut<nvf_assets::actor::ActorParts>,
-                          mut models: nvf_assets::model::ModelCtx,
-                          roots: Query<(Entity, &RefVisual, &ChildOf)>,
-                          mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>| {
-                        let (mut spawned, mut root) = state;
-                        if door {
-                            super::super::hand_off_body(&mut commands, (&mut spawned, &mut root), 1.0);
-                        }
-                        let mut stats = crate::actors::ActorStats::default();
-                        let who = crate::nav::Who { reference, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: false, at_once: true };
-                        crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), pose, false, dt).unwrap();
-                        (spawned, root)
-                    },
-                )
-                .unwrap()
+            frame_of(app, world_root, state, door, who(reference), pose, dt)
+        }
+
+        /// One frame's call of [`drive_frame`].
+        struct Frame {
+            world_root: Entity,
+            state: (bool, Option<Entity>),
+            door: bool,
+            who: crate::nav::Who,
+            pose: ([f32; 3], f32),
+            dt: f32,
+        }
+
+        /// The drawing of one actor for one frame, as `residents::drive` does it.
+        fn drive_frame(
+            In(frame): In<Frame>,
+            mut commands: Commands,
+            aw: Res<crate::actors::ActorWorld>,
+            (mut ahead, mut parts): (ResMut<crate::readahead::ReadAhead>, ResMut<nvf_assets::actor::ActorParts>),
+            mut models: nvf_assets::model::ModelCtx,
+            roots: Query<(Entity, &RefVisual, &ChildOf)>,
+            mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>,
+        ) -> (bool, Option<Entity>) {
+            let Frame { world_root, state: (mut spawned, mut root), door, who, pose, dt } = frame;
+            if door {
+                super::super::hand_off_body(&mut commands, (&mut spawned, &mut root), 1.0);
+            }
+            let mut stats = crate::actors::ActorStats::default();
+            crate::nav::show_actor(&mut commands, world_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), pose, false, dt).unwrap();
+            (spawned, root)
+        }
+
+        /// One lasting system over all of an app's frames, as in the game: to a system
+        /// made anew each frame (`run_system_once`) every body is one just spawned
+        /// (`is_added`), which is placed even while it lies.
+        pub(super) fn frame_of(app: &mut App, world_root: Entity, state: (bool, Option<Entity>), door: bool, who: crate::nav::Who, pose: ([f32; 3], f32), dt: f32) -> (bool, Option<Entity>) {
+            app.world_mut().run_system_cached_with(drive_frame, Frame { world_root, state, door, who, pose, dt }).unwrap()
         }
 
         /// The app with the actor fixture (`outfits::tests::asset_fixture`) and a world root.
@@ -6987,6 +7051,35 @@ pub(crate) mod tests {
         assert_eq!(state, (true, Some(second)));
         assert_eq!(app.world().get::<Transform>(second).unwrap().translation, Vec3::new(466.0, 1370.0, 18672.0), "placed at the walker's feet");
         assert_eq!(bodies(&mut app, world_root), (vec![second], vec![second]));
+    }
+
+    /// A body lying knocked out keeps its place and heading while its walker turns to its
+    /// enemy, as its ragdoll at rest hangs on it; a script's move takes it along, and up
+    /// again it follows its walker.
+    #[test]
+    fn a_body_lying_knocked_out_does_not_turn_with_its_walker() {
+        use bevy::prelude::Transform;
+        use bodies::{app, frame_of, who, BOYD};
+        let (mut app, world_root, _files) = app();
+        let dt = 1.0 / 60.0;
+        let up = who(BOYD);
+        let down = crate::nav::Who { lying: true, ..up };
+        let (stood, turned) = (([470.0, 1499.0, 18672.0], 0.4), ([474.0, 1499.0, 18672.0], 1.5));
+        let mut state = (false, None);
+        for _ in 0..2 {
+            state = frame_of(&mut app, world_root, state, false, up, stood, dt);
+        }
+        let body = state.1.expect("drawn");
+        let at = |app: &bevy::prelude::App| *app.world().get::<Transform>(body).unwrap();
+        let lay = at(&app);
+        assert!((crate::nav::tr_heading(&lay) - 0.4).abs() < 1e-5);
+        state = frame_of(&mut app, world_root, state, false, down, turned, dt);
+        assert_eq!(at(&app), lay, "it lies where it fell");
+        state = frame_of(&mut app, world_root, state, false, crate::nav::Who { jumped: true, ..down }, ([900.0, 1499.0, 18672.0], 1.5), dt);
+        assert_eq!(at(&app).translation.x, 900.0, "a script moved it");
+        frame_of(&mut app, world_root, state, false, up, turned, dt);
+        assert_eq!(at(&app).translation.x, 474.0);
+        assert!((crate::nav::tr_heading(&at(&app)) - 1.5).abs() < 1e-5);
     }
 
     /// #2461: a root whose body is gone is let go: another body of the reference under the
@@ -7060,7 +7153,7 @@ pub(crate) mod tests {
                         let (mut spawned, mut root) = state;
                         super::clear_other_place_body(&mut commands, other_root, &roots, (&mut spawned, &mut root));
                         let mut stats = crate::actors::ActorStats::default();
-                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true };
+                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true, lying: false };
                         crate::nav::show_actor(&mut commands, place_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), (feet, 0.0), false, 1.0 / 60.0).unwrap();
                         (spawned, root)
                     },
@@ -7150,7 +7243,7 @@ pub(crate) mod tests {
                         let mut next_fastest = init_fastest.clone();
                         super::record_turn_rate(&mut next_fastest, &mut next_snaps, "Ganger", &mut next_last, spawned, (shared_xy, heading, dt));
                         let mut stats = crate::actors::ActorStats::default();
-                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true };
+                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true, lying: false };
                         crate::nav::show_actor(&mut commands, place_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), (shared_xy, heading), false, dt).unwrap();
                         (spawned, root, next_last, next_fastest, next_snaps)
                     },

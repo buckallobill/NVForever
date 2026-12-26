@@ -593,7 +593,22 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
 - **Step budget**: each statement and call counts; a run stops after
   `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
   only a runaway chain through the host (a stage result setting stages) can reach it; the
-  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  extender's `while` and `foreach` can. Menu-mode / held-page UI runs (`Game::page_tick`,
+  `Game::page_menu_event`, `MenuMode` blocks, and menu open/close handlers) get a floor
+  of `MENU_MODE_MAX_STEPS` (500,000) so nested `Label`/`GoTo` UI list sorts (such as
+  sorting large mod lists in The Mod Configuration Menu 1.5
+  [<https://www.nexusmods.com/newvegas/mods/42507>]; see `docs/spec-notes/mcm.md` for
+  the documented `MenuMode 1013` / `StartMenu/MCM` contract and form list `0x00000AE6`;
+  no committed mod-list capture [hypothesis]; demonstrated reproducibly by the synthetic
+  80-entry nested `Label`/`GoTo` sort in
+  `crates/fnv-game/tests/menumode_step_budget.rs`, taking ~175,000 steps) complete
+  without tripping the per-frame guard while infinite loops still terminate safely
+  (~37-55 ms per runaway `Label 0; GoTo 0` frame in `--release` on a laptop i7-8750H,
+  vs ~8-12 ms at 100,000 and ~154-163 ms at 2,000,000); ordinary `GameMode` frames,
+  `Game::tick` main-loop/key/delayed callbacks (even while `time_held()` is true),
+  queries, and console runs keep `GameConfig::max_steps` (`100_000` by default)
+  [design].
+  Once-per-start setup gets the Script Runner's
   budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
   GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
   run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's

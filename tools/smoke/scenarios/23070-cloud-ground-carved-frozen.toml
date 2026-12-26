@@ -3,7 +3,7 @@ name = "cloud-ground-carved-frozen"
 source = "[design, round 2 of the carved ground map, 2026-12-15] docs/design/cloud-ground-carve.md: as cloud-ground-carved, with the clouds' scroll clock frozen (NVF_PLAY_DEBUG_CLOUD_PHASE=1000, as every still script runs): the atmosphere snaps on every frame then, which dropped each carved composition before it landed (carved 0 composed); the carved map is composed and published under the frozen clock too, so before/after stills at one phase show it"
 note = "Written 2026-12-15 (round 2)."
 areas = ["renderer", "graphics", "weather"]
-paths = ["engine/nvforever/src/cloud_ground_carve.rs", "engine/nvforever/src/cloud_shadows.rs", "engine/nvforever/src/cloud_archetypes.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/cloud_ground_carve.rs", "engine/nvforever/src/cloud_shadows.rs", "engine/nvforever/src/cloud_archetypes.rs"]
 env = { NVF_PLAY_DEBUG_CLOUD_PHASE = "1000" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVWastelandClear", "--graphics-only", "physical-pbr,volumetric-clouds,cloud-shadows"]
 run_seconds = 30

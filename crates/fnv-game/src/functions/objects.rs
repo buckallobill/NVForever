@@ -113,6 +113,10 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // MineFragExplosion PlaceAtMe'd at the player hit the player; hypothesis: that it is
     // nobody's blast]. Its reference is the blast's own and goes with it (#9550).
     let explodes = g.data.sig(base) == Some(*b"EXPL");
+    // Its model takes the caller's angles, as any other object placed here does (#10059)
+    // [hypothesis: explosion-effects.md §10]. A caller that is not turned gives none: the
+    // blast then follows the ground as one of a hit does [design].
+    let turn = Some(rot).filter(|r| r.iter().any(|a| *a != 0.0));
     // A co-op guest's quest weapon: its blast hits the host's world's actors, so it goes off
     // there (`crate::coop_quest_tools`); the host's shared blasts show it here.
     if explodes && g.guest_tool(ctx.inst) && g.data.quest_tools().blasts.contains(&base) {
@@ -126,7 +130,7 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         note_created(g, r);
         g.guest_tool_made(ctx.inst, r);
         if explodes {
-            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r });
+            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r, turn });
         }
         last = Some(r);
     }
@@ -138,7 +142,7 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub(crate) fn place_blast(g: &mut Game, base: FormId, cell: Option<FormId>, at: [f32; 3], source: Option<FormId>) -> Result<FormId, String> {
     let r = g.place_scene_base(base, cell, at, [0.0; 3], 1)?;
     note_created(g, r);
-    g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at, source: source.or(Some(r)), placed: r });
+    g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at, source: source.or(Some(r)), placed: r, turn: None });
     Ok(r)
 }
 

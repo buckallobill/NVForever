@@ -27,6 +27,8 @@ expect = [
   "intro: screenshot intro.png",
   { re = 'intro: skipped at 8\.\d s', label = "skipped (test aid) after 8 s" },
   "intro: the opening begins",
+  { re = 'intro: black cover down \d+\.\d\d s after the opening began: the world is hidden by a fade over the whole picture \(WhiteISFX, MQ08AllBlackedOutISFX\); world view drawn in [1-9]\d* frame\(s\) since New Game, uncovered in 0', count = 1, label = "the film's black stays over the running opening until the opening's own white over black hides the world, no frame of the world uncovered since New Game (#8457)" },
+  { re = 'intro: cover audit: world view drawn in [1-9]\d* frame\(s\) under the cover, uncovered in 0', count = 1, label = "the render world's last count of the cover (#8457)" },
   "new game: VCG00 started at stage 0",
   { text = 'film: video\fnvintro.bik: the intro film, shown before the opening already; not played again', label = "the opening's PlayBink of the intro film is not played twice" },
   "main menu: theme faded out",

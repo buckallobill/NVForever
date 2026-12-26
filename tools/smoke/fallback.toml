@@ -269,6 +269,10 @@ dir = "engine/nvf-rtgi-live"
 baseline = ["rtgi-entry-start", "rtgi-window-goodsprings"]
 
 [[crate]]
+dir = "engine/nvf-shader-types"
+baseline = ["water-volumetric-cloud-reflection"]
+
+[[crate]]
 dir = "engine/nvf-shader-tests"
 none = "Shader unit tests only (its tests/ folder); cargo test runs them."
 

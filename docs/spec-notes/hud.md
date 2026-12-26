@@ -1747,8 +1747,9 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   moved outside the virtual viewport (`tile_hide`), and the hand-built
   crosshair is suppressed whenever `hud_reticle_hide` sees `ReticleCenter` hidden or
   offscreen, or the crosshair's picture in it, `ReticleCenter/reticle_center` (#9910): JAM's
-  crosshair hides that copy and not the rect, and stood beside NVForever's own [documented: issue
-  #9910, the reporter's reading of the mod's script and of their screen; not run by us]. The
+  crosshair hides that copy and not the rect [observed: JAM - Just Assorted Mods 4.6, Nexus Mods
+  `#66666`, `JustAssortedMods.esp` SCPT xx001802, `fnvtool script decompile`], and stood beside
+  NVForever's own (seen in NVForever with the mod, before #9910's fix). The
   picture's place counts from `ReticleCenter`'s, so a small negative `x` or `y` is still on the
   screen. The rect's `visible` 0 counts only while the HUD's root shows and not while aiming:
   the engine writes it itself then (§14.1, #7741). The picture's `visible` the engine never

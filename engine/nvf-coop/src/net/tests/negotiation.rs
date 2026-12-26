@@ -113,6 +113,91 @@ fn mixed_builds_share_state_and_only_send_negotiated_voice() {
 }
 
 #[test]
+fn story_waits_need_both_peers_but_the_scene_does_not() {
+    for (host_wait, guest_wait, mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_wait {
+            host.offer.without_feature(features::STORY_WAIT);
+        }
+        if !guest_wait {
+            guest.offer.without_feature(features::STORY_WAIT);
+        }
+        if mismatch {
+            guest.offer.bump_revision(features::STORY_WAIT);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+        guest.take_events();
+        let both = host_wait && guest_wait && !mismatch;
+        assert_eq!(guest.supports_peer(0, features::STORY_WAIT), both);
+        assert_eq!(host.supports_peer(1, features::STORY_WAIT), both);
+        let waiting = Some((7, vec![1]));
+        host.set_scene(SceneView { waiting: waiting.clone(), ..scene() });
+        host.send_world(now);
+        guest.tick(now);
+        let events = guest.take_events();
+        assert!(events.contains(&Event::Scene(scene())));
+        assert_eq!(events.contains(&Event::StoryWait(waiting.clone())), both);
+        if !both {
+            let before = host.sent.borrow().clone();
+            let msg = Msg::StoryWait(waiting);
+            host.to_all(&msg);
+            assert_eq!(*host.sent.borrow(), before);
+            guest.handle(&encode(&msg), addr(1), now);
+            assert!(guest.take_events().is_empty());
+        }
+        host.set_scene(scene());
+        host.send_world(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events().contains(&Event::StoryWait(None)), both);
+    }
+}
+
+/// A host with no story wait sends none with its scene; a wait goes with every scene
+/// while it lasts, and its end once (review on #6240: an idle `StoryWait(None)` went to
+/// every guest with each scene).
+#[test]
+fn a_story_wait_is_sent_while_it_lasts_and_its_end_once() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut guest = guest(&hub, 2);
+    let mut now = Instant::now();
+    guest.tick(now);
+    host.tick(now);
+    guest.tick(now);
+    assert_eq!(guest.id(), Some(1));
+    guest.take_events();
+    let waits = |host: &mut Session, guest: &mut Session, now: Instant| {
+        host.send_world(now);
+        guest.tick(now);
+        guest.take_events().into_iter().filter(|e| matches!(e, Event::StoryWait(_))).collect::<Vec<_>>()
+    };
+    host.set_scene(scene());
+    for _ in 0..3 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), Vec::new(), "no wait, none sent");
+    }
+    let waiting = Some((7, vec![1]));
+    host.set_scene(SceneView { waiting: waiting.clone(), ..scene() });
+    for _ in 0..2 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), vec![Event::StoryWait(waiting.clone())], "while it lasts");
+    }
+    host.set_scene(scene());
+    now += SCENE_EVERY;
+    assert_eq!(waits(&mut host, &mut guest, now), vec![Event::StoryWait(None)], "its end");
+    for _ in 0..3 {
+        now += SCENE_EVERY;
+        assert_eq!(waits(&mut host, &mut guest, now), Vec::new(), "then none");
+    }
+}
+
+#[test]
 fn mixed_builds_share_state_and_negotiate_optional_chat() {
     for (host_chat, guest_chat, rev_mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
         let hub = Hub::new();
@@ -278,6 +363,27 @@ fn spawn_only_travels_from_the_host_with_guest_place_selected() {
         });
         assert_eq!(seen[1].contains(&Event::Reliable { id: 0, item }), selected);
     }
+}
+
+/// #10059: a placed blast's angles go to the guest that agreed to them; the other one gets
+/// the same blast as an older build wrote it.
+#[test]
+fn a_placed_blasts_angles_go_only_to_the_guests_that_agreed_to_them() {
+    use crate::repl::{pack_blast, Blast};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::BLAST_TURN);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let turned = Blast { explosion: 0x1234, pos: [1.0, 2.0, 3.0], look: Blast::OWN, turn: Some([0.0, 0.0, 0.5]) };
+    let plain = pack_blast(&Blast { turn: None, ..turned });
+    assert!(host.send_reliable(None, pack_blast(&turned)));
+    let got = |events: &[Event]| events.iter().find_map(|e| if let Event::Reliable { item, .. } = e { Some(item.clone()) } else { None });
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| got(s).is_some()));
+    assert_eq!(got(&seen[1]), Some(pack_blast(&turned)));
+    assert_eq!(got(&seen[2]), Some(plain));
 }
 
 #[test]

@@ -616,9 +616,9 @@ impl Plugin for CoopChatPlugin {
     }
 }
 
-/// Whether the co-op interaction wheel or its question has the keys (Y answers it).
+/// The wheel, an invitation or a story teleport has the keys (Y also opens chat).
 fn social_busy(social: Option<&crate::coop_social::Social>) -> bool {
-    social.is_some_and(|s| s.holds_input() || s.invites.shown().is_some())
+    social.is_some_and(|s| s.holds_input() || s.invites.shown().is_some() || s.story.is_some())
 }
 
 /// What can keep the chat line shut: an open menu, a social question on screen, another text box.
@@ -1352,6 +1352,24 @@ mod tests {
             .insert_resource(Tables { on, me: Some(1), chat, ..Default::default() })
             .add_systems(Update, type_line);
         app
+    }
+
+    #[test]
+    fn y_stays_with_the_story_offer_until_it_clears() {
+        use crate::coop_social::Social;
+        let mut app = line_app(true, true);
+        app.init_resource::<Social>();
+        app.world_mut().resource_mut::<Social>().story = Some(String::new());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyY);
+        app.update();
+        assert!(!app.world().resource::<ChatLine>().open);
+        assert!(app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::KeyY));
+        app.world_mut().resource_mut::<Social>().story = None;
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset(KeyCode::KeyY);
+        keys.press(KeyCode::KeyY);
+        app.update();
+        assert!(app.world().resource::<ChatLine>().open);
     }
 
     #[test]
