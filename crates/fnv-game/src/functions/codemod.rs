@@ -335,7 +335,9 @@ impl Game<'_> {
     /// down and gets up, for as long as one of them gives a place; 0 ends that.
     /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
-    /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
+    /// of the damping off after a hard landing. `SetRideWobble from full` sets the first and
+    /// full-strength impact speeds for all ridden bikes (0 < from < full <= 10000).
+    /// `SetRideWobble 0` cancels it. `SetRideRider roll [hips level]` sets the bike rider's
     /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
     /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
     /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn lean kick]` changes how ridden bikes handle,
@@ -435,6 +437,27 @@ impl Game<'_> {
                     }
                 }
                 self.gaps.ride_rider_request = Some(style);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridewobble" => {
+                let usage = "SetRideWobble takes 0 or 0 < from < full <= 10000";
+                let limits = match args {
+                    [XVal::Num(from)] if *from == 0.0 => [0.0; 2],
+                    [XVal::Num(from), XVal::Num(full)]
+                        if (0.0..=10000.0).contains(from) && (0.0..=10000.0).contains(full) =>
+                    {
+                        let pair = [*from as f32, *full as f32];
+                        if *from == 0.0 {
+                            [0.0; 2]
+                        } else if pair[0] > 0.0 && pair[0] < pair[1] {
+                            pair
+                        } else {
+                            return Some(Err(usage.to_string()));
+                        }
+                    }
+                    _ => return Some(Err(usage.to_string())),
+                };
+                self.gaps.ride_wobble_request = Some(limits);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setriderebound" => {

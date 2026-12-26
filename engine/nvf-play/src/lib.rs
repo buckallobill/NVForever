@@ -62,6 +62,7 @@ pub mod codemod_p2d;
 mod vehicle_prompt;
 pub use vehicle_prompt::USE_RANGE as VEHICLE_USE_RANGE;
 pub mod codemod_ride;
+mod ride_wobble;
 pub mod vehicle_hits;
 pub mod vehicle_custom;
 pub mod vehicle_damage;

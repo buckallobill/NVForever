@@ -1,0 +1,11 @@
+[[scenario]]
+name = "codemod-ride-wobble"
+source = "[design] SetRideWobble from the Luau host (docs/codemods/api-0.4.md)."
+note = "Exercise the mod call at startup. The ride tests cover the resulting motion and falls."
+areas = ["codemod"]
+paths = ["engine/nvf-play/src/ride_wobble.rs", "engine/nvf-play/src/codemod_ride.rs", "engine/nvf-play/src/control.rs", "crates/fnv-game/src/functions/codemod.rs", "tools/smoke/fixtures/ride-wobble/**"]
+env = { NVFOREVER_HOME = "codemod-wobble-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--play", "--cell", "Goodsprings", "--codemod", "{repo}/tools/smoke/fixtures/ride-wobble"]
+run_seconds = 30
+expect = ["codemod[wobble-probe]: wobble limits accepted and cleared"]
+forbid = ["codemod[wobble-probe]: gameplay stopped", "codemod[wobble-probe]: init failed"]

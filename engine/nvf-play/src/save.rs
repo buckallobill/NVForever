@@ -271,6 +271,7 @@ pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::Play
     reset::<crate::player::NoClip>(world);
     reset::<crate::activate::Target>(world);
     reset::<crate::furniture::PlayerSeat>(world);
+    reset_ride_wobble(world);
     reset::<crate::pause::Paused>(world);
     reset::<crate::pause::PlayClock>(world);
     reset::<crate::menu::ActiveMenu>(world);
@@ -294,6 +295,12 @@ pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::Play
     world.resource_mut::<Messages<crate::loading::TravelRequest>>().clear();
     world.resource_mut::<Messages<SaveRequest>>().clear();
     Ok(())
+}
+
+pub(crate) fn reset_ride_wobble(world: &mut World) {
+    if let Some(mut ride) = world.get_resource_mut::<crate::codemod_ride::RideToggle>() {
+        ride.set_wobble([0.0; 2]);
+    }
 }
 
 fn reset<T: Resource<Mutability = bevy::ecs::component::Mutable> + Default>(world: &mut World) {
