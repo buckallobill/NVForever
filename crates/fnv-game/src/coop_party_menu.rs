@@ -121,6 +121,29 @@ fn reads_mechanism(body: &[Stmt], writes: &BTreeSet<u16>) -> bool {
     })
 }
 
+// No character is seated for a later block. Permit the mechanism's
+// bookkeeping and a linked counter, but no deferred commands on a player.
+fn world_block(unit: &Compiled, body: &[Stmt]) -> bool {
+    let counter = |v: &VarRef| matches!(v.var, VarSlot::Local { .. }) && v.on.is_none_or(|r| match unit.unit.slot(r) {
+        Some(RefSlot::Form(id)) => id != FormId::PLAYER_REF.0,
+        Some(RefSlot::Local(_)) => true,
+        _ => false,
+    });
+    let expr = |e: &Expr| e.0.iter().all(|t| match t {
+        Token::Num { .. } | Token::Op { .. } => true,
+        Token::Var { var } => counter(var),
+        Token::Call { call } => own_playback(call) || (call.on.is_none() && call.opcode == 0x116B && call.args.is_empty()),
+        _ => false,
+    });
+    body.iter().all(|s| match s {
+        Stmt::If { arms, otherwise } => arms.iter().all(|a| expr(&a.cond) && world_block(unit, &a.body))
+            && otherwise.as_deref().is_none_or(|b| world_block(unit, b)),
+        Stmt::Set { target, expr: value } => counter(target) && expr(value),
+        Stmt::Return => true,
+        _ => false,
+    })
+}
+
 fn mechanism_script(unit: &Compiled) -> bool {
     *unit.mechanism.get_or_init(|| {
         let mut plays = false;
@@ -149,7 +172,8 @@ fn mechanism_script(unit: &Compiled) -> bool {
             Stmt::Call { call } if call.on.is_none() && call.opcode == PLAY_GROUP && (1..=2).contains(&call.args.len()) && call.args.iter().all(number) => plays = true,
             _ => safe = false,
         });
-        if !safe || !plays || !unit.program.blocks.iter().any(|b| b.event != event::ON_ACTIVATE && reads_mechanism(&b.body, &writes)) {
+        let other = || unit.program.blocks.iter().filter(|b| b.event != event::ON_ACTIVATE);
+        if !safe || !plays || !other().all(|b| world_block(unit, &b.body)) || !other().any(|b| reads_mechanism(&b.body, &writes)) {
             return false;
         }
         // The first press precedes the guest's grant of local ticks for a travel panel or menu.
@@ -620,6 +644,16 @@ mod mechanisms {
 
     fn playback(on: Option<RefIndex>) -> Stmt {
         branch(Token::Call { call: call(IS_ANIM_PLAYING, on, vec![]) }, vec![Stmt::Return])
+    }
+
+    #[test]
+    fn playback_must_not_trigger_a_deferred_player_charge() {
+        for opcode in [0x1002, 0x1052] {
+            let charge = Stmt::Call { call: call(opcode, Some(RefIndex(2)), vec![Arg::Ref(RefIndex(1)), Arg::Int(1)]) };
+            let delayed = branch(Token::Call { call: call(IS_ANIM_PLAYING, None, vec![]) }, vec![charge]);
+            // Even a separate, otherwise safe reader cannot admit this program.
+            assert!(!mechanism_script(&valve(vec![play()], vec![playback(None), delayed])));
+        }
     }
 
     #[test]

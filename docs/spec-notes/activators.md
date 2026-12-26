@@ -431,6 +431,14 @@ Not checked: flag 2, a loop asked for again while it plays, and actors (§7). On
   0.47 s), flag 1" [observed in NVForever, 2026-10-11: 50 asked (Backward 22, Forward 11,
   Left 17), 0 without a sequence of that name].
 
+**In co-op (#9023) [design].** An object whose use block plays its own group, and whose other
+blocks read that playback or a local the press wrote, is a shared mechanism: a guest's hand
+press runs on the host, with feature 9023 agreed, and the guest shows the host's playback.
+An object the host does not draw has no playback and answers `IsAnimPlaying` with 0, also for
+its idle loop, so the host refuses the press until it draws it [observed in this engine:
+`object_anims::drive`, `is_anim_playing`]. The rules are in
+[coop-quest-sync.md](../design/coop-quest-sync.md), section 8.
+
 ### 5.4 Not built, and questions for captures
 
 - Not built: `LoopGroup` (no opcode); particle, refraction and morph controllers in the
