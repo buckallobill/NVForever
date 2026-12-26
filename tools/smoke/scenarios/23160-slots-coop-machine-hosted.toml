@@ -1,0 +1,23 @@
+[[scenario]]
+name = "slots-coop-machine-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 10: in a co-op session the slot machine menu sits at a machine the host's game keeps and the host rolls the spin; with no guest the host is the only player: sit down, a spin asked, the host's stops played here with the bet taken, then leave"
+areas = ["coop", "slots", "menus"]
+paths = ["engine/nvf-play/src/slots.rs", "engine/nvf-play/src/slots/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/slots.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the machine; a second player needs two games. The line is the host's test aid (reels:7-1-2)."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28012", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SLOTS = "12:chips:200,14:open,17:help,18:bet:5,19:reels:7-1-2,19.5:spin,30:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 40
+order = [[
+  "co-op: hosting on UDP port 28012",
+  "slots: at the shared machine 00144C3F: the host rolls the spins",
+  "slots: spin asked of the host (bet 5)",
+  "slots: the host rolled: bet 5",
+  "slots: closed (the player left",
+]]
+expect = [
+  { re = 'slots summary: 1 asked, 1 opened \(0 refused\); 1 spins', label = "the summary: one spin at the shared machine" },
+]
+forbid = [
+  { text = "turned away from the shared machine", label = "the machine did not turn this player away" },
+  { text = "panicked", label = "no panic" },
+]

@@ -583,6 +583,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     );
     // The shared blackjack table's asks (`super::tables`).
     super::tables::register(&mut a);
+    // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
+    super::casino_tables::register(&mut a);
     // [design: a request is a few messages (its character, its items, then the ask), a guest
     // asks at most one each `fnv_game::coop_party::MIN_GAP` (0.35 s), and a big inventory is
     // up to eight items messages: burst 40 / 24 per sec leaves room for normal inventories

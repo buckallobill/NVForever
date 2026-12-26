@@ -1,0 +1,24 @@
+[[scenario]]
+name = "roulette-coop-wheel-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 9: in a co-op session the roulette menu is at a wheel the host's game keeps; with no guest the host is the only player, so the whole path runs in one game: walk up, a bet placed and told, the spin asked of the host, the host's ball played here, the bet paid, then the player leaves"
+areas = ["coop", "roulette", "menus"]
+paths = ["engine/nvf-play/src/roulette.rs", "engine/nvf-play/src/roulette/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/roulette.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the wheel; a guest at the wheel needs two games and is not covered here. The pocket is the host's test aid (pocket:17)."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28011", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_ROULETTE = "12:chips:500,14:open,17:help,18:bet:25,18.2:at:D12,18.4:place,19:pocket:17,19.2:spin,36:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 44
+order = [[
+  "co-op: hosting on UDP port 28011",
+  "roulette: at the shared wheel 00144C3F",
+  "roulette: spin asked of the host (1 bets down)",
+  "roulette: the host throws the ball (0 other players in): it will stop in 17",
+  "roulette: the ball stops in 17",
+  "roulette: closed (the player left",
+]]
+expect = [
+  { re = 'roulette summary: 1 asked, 1 opened \(0 refused\); 1 bets placed, 0 refused; 1 spins', label = "the summary: one spin at the shared wheel" },
+]
+forbid = [
+  { text = "turned away from the shared wheel", label = "the wheel did not turn this player away" },
+  { text = "panicked", label = "no panic" },
+]
