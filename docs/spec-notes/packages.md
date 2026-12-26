@@ -309,8 +309,22 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   - with the player 1,500 units off as the menu closed he took the same package as soon, and
     stood still for the 15 s sampled; with the player left where they were he ran on and
     waited about 650 units from them, as an Escort does.
-  Ours still holds him 14.4 s and more (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`). Whether a
-  package whose end script does not ask for a new choice goes as soon is not known.
+  Ours lets such a package go at once (`Game::no_hold_for_asked_choice`): EvaluatePackage
+  called as it is done, as its end script does, takes the next one with no hold; the end
+  script runs as the talk ends in ours, not as the menu opens. Only packages of this kind were
+  measured, so every other finished script package keeps the 14.4 s
+  (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`): one of another type, one that talks to the player
+  without asking for a new choice, one asked for it later. Whether the original holds those is
+  not known.
+- A Dialogue package whose talk was had stays done when its actor is moved while it is still
+  current: taken through a door, put somewhere by a script (MoveTo), or loaded from a save.
+  It is not talked again; a script package goes when its hold is over (`fnv_ai`,
+  `talk_was_had`) [hypothesis, #10009: ED-E's EDEDialoguePackage02 0x0015882D, a script
+  package at the player with the condition GetTalkedToPC is 0, began again at each door the
+  player took within the hold, and his log played again [observed: a player's log];
+  observer check 10009-talked-package-after-a-door]. What asks for the talk again still
+  has it: ResetAI, the package chosen anew, or added again (next). A talk going on as its
+  actor is moved goes on, or is over if the move ended it [design].
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
   takes it up anew, as after ResetAI, and as a newly given package its schedule duration

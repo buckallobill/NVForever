@@ -1,0 +1,18 @@
+[[scenario]]
+name = "traps-bear-item"
+source = "#10030, #10031: a loose item dropped on a bear trap snaps it shut (docs/spec-notes/traps.md §1.1)"
+note = "The place and the disabled gecko hunters and geckos of traps-bear. Three bottles (0x0010A1F6) made at the player, one after the other, are each moved over a trap and fall on it from 15, 40 and 100 units. The player never comes near"
+areas = ["traps", "scripts", "physics"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "crates/fnv-phys/src/trap_zones.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "1:call:0x00165185:Disable,1:call:0x00165186:Disable,1:call:0x00165187:Disable,1:call:0x00157B3D:Disable,1:call:0x00157B3E:Disable", NVF_PLAY_TEST_CONSOLE = "8:player.placeatme 0010A1F6 1;8.2:player.placeatme 0010A1F6 1;8.4:player.placeatme 0010A1F6 1;9:ff000000.moveto 0015834D 0 0 15;9.2:ff000001.moveto 00165495 0 0 40;9.4:ff000002.moveto 0015834C 0 0 100;9.6:close" }
+args = ["--play", "--pos=-68124,-17000,9100", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 18
+expect = [
+  { re = 'script: .*FF000000\S* entered trigger .*0015834D', label = "15 units: the bottle enters the trap" },
+  { text = "playgroup: 0x0015834D plays Forward", label = "and it snaps shut" },
+  { re = 'script: .*FF000001\S* entered trigger .*00165495', label = "40 units: the same" },
+  { text = "playgroup: 0x00165495 plays Forward", label = "and it snaps shut" },
+  { re = 'script: .*FF000002\S* entered trigger .*0015834C', label = "100 units: the same" },
+  { text = "playgroup: 0x0015834C plays Forward", label = "and it snaps shut" },
+]
+forbid = [{ re = 'script: player entered trigger 0x00(15834[CD]|165495)', label = "the player stays clear" }]

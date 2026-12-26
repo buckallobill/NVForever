@@ -8,13 +8,14 @@ use crate::common;
 use common::{group, record, sub, tes4, top, z};
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
+use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
 use fnv_game::data::{info_flag, topic_type};
 use fnv_game::functions::console::call_words;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
 use fnv_script::compile::{compile, Env, FormInfo};
 use fnv_script::unit::{RefSlot, VarType};
-use fnv_script::vm::Value;
+use fnv_script::vm::{ArgValue, Value};
 use fnv_script::{FunctionTable, VarDecl};
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
@@ -76,6 +77,8 @@ const TIMER_SCRIPT: u32 = 0x924;
 /// The talk quest's script: variables only.
 const TALK_SCRIPT: u32 = 0x925;
 const IMPLANT_PERK: u32 = 0x940;
+/// An addiction (a spell of that type), which the doctors' quest's stage 80 cures.
+const CRAVING: u32 = 0x941;
 /// The clinic's topic that asks which implant: a line with no script whose choice is the implant (a
 /// clinic doctor's implant menu, #9275).
 const T_BUY_IMPLANT: u32 = 0x93F;
@@ -124,7 +127,11 @@ const HEAL_STAGE_SRC: &str = "player.ResetHealth
 ";
 const RADS_STAGE_SRC: &str = "player.RestoreAV RadiationRads 500
 ";
-const TALK_SRC: &str = "scn TClinicTalkScript\nshort implants\n";
+const TALK_SRC: &str = "scn TClinicTalkScript\nshort implants\nshort sick\n";
+/// The cure: it removes the addiction and clears the variable the lines ask.
+const CURE_STAGE_SRC: &str = "player.RemoveSpell TCraving
+set TClinicTalk.sick to 0
+";
 const TIMER_SRC: &str = "scn TTimerScript
 short started
 float left
@@ -183,6 +190,7 @@ impl Env for Names {
             "player" => Some(FormInfo { form: 0x14, sig: *b"REFR" }),
             "tclinictalk" => Some(FormInfo { form: TALK_QUEST, sig: *b"QUST" }),
             "ttimerq" => Some(FormInfo { form: TIMER_QUEST, sig: *b"QUST" }),
+            "tcraving" => Some(FormInfo { form: CRAVING, sig: *b"SPEL" }),
             "timplant" => Some(FormInfo { form: IMPLANT_PERK, sig: *b"PERK" }),
             "tfriskref" => Some(FormInfo { form: FRISK_REF, sig: *b"REFR" }),
             "tlockerref" => Some(FormInfo { form: LOCKER_REF, sig: *b"REFR" }),
@@ -192,6 +200,7 @@ impl Env for Names {
     fn info(&self, form: u32) -> Option<FormInfo> {
         match form {
             DOC_QUEST | STORY_QUEST | TALK_QUEST | TIMER_QUEST => Some(FormInfo { form, sig: *b"QUST" }),
+            CRAVING => Some(FormInfo { form, sig: *b"SPEL" }),
             IMPLANT_PERK => Some(FormInfo { form, sig: *b"PERK" }),
             CASH => Some(FormInfo { form, sig: *b"MISC" }),
             0x14 | FRISK_REF | LOCKER_REF => Some(FormInfo { form, sig: *b"REFR" }),
@@ -204,6 +213,7 @@ impl Env for Names {
             STORY_QUEST => Some("TStoryQ".to_string()),
             TALK_QUEST => Some("TClinicTalk".to_string()),
             TIMER_QUEST => Some("TTimerQ".to_string()),
+            CRAVING => Some("TCraving".to_string()),
             IMPLANT_PERK => Some("TImplant".to_string()),
             CASH => Some("TCash".to_string()),
             FRISK_REF => Some("TFriskREF".to_string()),
@@ -217,7 +227,7 @@ impl Env for Names {
     fn script_vars(&self, form: u32) -> Option<Vec<VarDecl>> {
         match form {
             STORY_QUEST => Some(vec![VarDecl { index: 1, name: "seen".to_string(), ty: VarType::Int }]),
-            TALK_QUEST => Some(vec![VarDecl { index: 1, name: "implants".to_string(), ty: VarType::Int }]),
+            TALK_QUEST => Some(vec![VarDecl { index: 1, name: "implants".to_string(), ty: VarType::Int }, VarDecl { index: 2, name: "sick".to_string(), ty: VarType::Int }]),
             _ => None,
         }
     }
@@ -314,12 +324,13 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
         // The talking quest of the lines, a doctors' quest and a story quest.
         scripted_quest(TALK_QUEST, "TClinicTalk", TALK_SCRIPT, true),
         scripted_quest(TIMER_QUEST, "TTimerQ", TIMER_SCRIPT, false),
-        quest(table, DOC_QUEST, "TDocQ", &[(40, HEAL_STAGE_SRC), (70, RADS_STAGE_SRC)]),
+        quest(table, DOC_QUEST, "TDocQ", &[(40, HEAL_STAGE_SRC), (70, RADS_STAGE_SRC), (80, CURE_STAGE_SRC)]),
         quest(table, STORY_QUEST, "TStoryQ", &[(10, "")]),
     ]
     .concat();
     // The player's base form, whose reference carries the player's inventory, and the doctor.
     let perk = record(b"PERK", 0, IMPLANT_PERK, &[sub(b"EDID", z("TImplant"))]);
+    let spell = record(b"SPEL", 0, CRAVING, &[sub(b"EDID", z("TCraving")), sub(b"SPIT", [u32b(10), vec![0; 12]].concat())]);
     let npc = [
         record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]),
         record(b"NPC_", 0, DOCTOR, &[sub(b"EDID", z("TDoctor")), sub(b"SCRI", u32b(DOCTOR_SCRIPT))]),
@@ -366,6 +377,7 @@ fn plugin(table: &FunctionTable) -> Vec<u8> {
         top(b"MISC", &misc),
         top(b"SCPT", &scpt),
         top(b"PERK", &perk),
+        top(b"SPEL", &spell),
         top(b"ACTI", &acti),
         top(b"CONT", &cont),
         top(b"NPC_", &npc),
@@ -897,6 +909,109 @@ fn a_party_guest_is_healed_by_a_clinic_doctor() {
     assert_eq!(console(&mut g, "GetAV", &["Health"]), full, "the guest is healed");
     until_controls_back(&mut g);
     assert_eq!(console(&mut g, "GetPlayerControlsDisabled", &[]), 0.0);
+}
+
+/// A condition asked of the player of the talk (the line's target).
+fn of_player(function: u16, params: Vec<ArgValue>, cmp: Cmp, value: f64) -> Condition {
+    Condition { cmp, or: false, run_on: RunOn::Target, function, params, rhs: Operand::Value(value) }
+}
+
+/// The clinic with lines that ask about the player's body, as a doctor's do, the numbers made up:
+/// two prices of the heal by the share of health left, limbs, radiation and addiction.
+fn asking_fixture() -> Fixture {
+    const HEALTH_PERCENTAGE: u16 = 0x1AF;
+    const ACTOR_VALUE: u16 = 0x0E;
+    const QUEST_VARIABLE: u16 = 0x4F;
+    let mut f = fixture();
+    let mut ask = |info: u32, conds: Vec<Condition>| f.data.infos.get_mut(&FormId(info)).unwrap().conditions.extend(conds);
+    ask(I_WOUNDED, vec![of_player(HEALTH_PERCENTAGE, vec![], Cmp::Lt, 1.0), of_player(HEALTH_PERCENTAGE, vec![], Cmp::Gt, 0.4)]);
+    ask(I_HEAL, vec![of_player(HEALTH_PERCENTAGE, vec![], Cmp::Le, 0.4)]);
+    ask(I_BUY_IMPLANT, vec![of_player(ACTOR_VALUE, vec![ArgValue::Enum(27)], Cmp::Lt, 100.0)]);
+    ask(I_RADS, vec![of_player(ACTOR_VALUE, vec![ArgValue::Enum(54)], Cmp::Gt, 0.0)]);
+    ask(I_IMPLANT, vec![of_player(QUEST_VARIABLE, vec![ArgValue::Value(Value::Ref(TALK_QUEST)), ArgValue::Value(Value::Num(2.0))], Cmp::Eq, 1.0)]);
+    f
+}
+
+/// What the doctor's lines ask the body for, in the order of [`services_for`]'s answer.
+const BODY_LINES: [u32; 5] = [I_WOUNDED, I_HEAL, I_BUY_IMPLANT, I_RADS, I_IMPLANT];
+
+/// Which of [`BODY_LINES`] the host offers guest 1.
+fn services_for(host: &mut Game, stand_in: FormId) -> Vec<u32> {
+    let carried = [(FormId(CASH), 500)].into_iter().collect();
+    let offered = infos(&host.party_open(1, Some(stand_in), &carried, doctor()));
+    host.party_leave(1);
+    BODY_LINES.into_iter().filter(|i| offered.contains(i)).collect()
+}
+
+/// A body with `hurt` of 100 health gone, a hurt limb, rads and an addiction.
+fn ail(g: &mut Game, hurt: &str) {
+    console(g, "DamageAV", &["Health", hurt]);
+    console(g, "DamageAV", &["LeftAttackCondition", "30"]);
+    console(g, "ModAV", &["RadiationRads", "120"]);
+    g.extra.entry(FormId::PLAYER_REF).or_default().spells.push(FormId(CRAVING));
+}
+
+/// #10055: a doctor's lines ask the guest's body in Party mode, not the host's: a hurt guest is
+/// offered the services of an unhurt host's doctor, at the price of its own wounds; an unhurt
+/// guest is offered none however the host is; and the host's own talk still asks the host's body.
+#[test]
+fn a_doctor_asks_the_party_guests_body_and_not_the_hosts() {
+    let f = asking_fixture();
+    assert!(f.data.quests.contains_key(&FormId(DOC_QUEST)));
+    let well = |guest: bool| {
+        let mut g = game(&f, guest);
+        console(&mut g, "SetAV", &["Health", "100"]);
+        g
+    };
+    let (mut host, stand_in) = party_host(&f);
+    console(&mut host, "SetAV", &["Health", "100"]);
+    assert_eq!(host.coop_services().addicted.iter().copied().collect::<Vec<_>>(), [(FormId(TALK_QUEST), 2)], "the cure's stage says which variable is the addiction");
+
+    let mut guest = well(true);
+    host.party_set_traits(1, &guest.party_my_traits());
+    assert_eq!(services_for(&mut host, stand_in), [0u32; 0], "both are well");
+
+    ail(&mut guest, "35");
+    host.party_set_traits(1, &guest.party_my_traits());
+    assert_eq!(services_for(&mut host, stand_in), [I_WOUNDED, I_BUY_IMPLANT, I_RADS, I_IMPLANT], "a hurt guest, a well host");
+    console(&mut guest, "DamageAV", &["Health", "40"]);
+    host.party_set_traits(1, &guest.party_my_traits());
+    assert_eq!(services_for(&mut host, stand_in), [I_HEAL, I_BUY_IMPLANT, I_RADS, I_IMPLANT], "badly hurt: the other price");
+
+    // The host hurt and the guest well.
+    ail(&mut host, "35");
+    host.instances.entry(fnv_game::game::InstKey::Quest { quest: FormId(TALK_QUEST) }).or_default().vars.insert(2, Value::Num(1.0));
+    host.party_set_traits(1, &well(true).party_my_traits());
+    assert_eq!(services_for(&mut host, stand_in), [0u32; 0], "a well guest, a hurt host");
+
+    // A guest of an older game says nothing of its body: the host's, as before.
+    let mut told = well(true).party_my_traits();
+    told.stats.retain(|(c, _)| !fnv_game::coop_party::body_codes().contains(c));
+    host.party_set_traits(1, &told);
+    assert_eq!(services_for(&mut host, stand_in), [I_WOUNDED, I_BUY_IMPLANT, I_RADS, I_IMPLANT]);
+
+    // The host's own talk asks the host's body.
+    host.party_set_traits(1, &well(true).party_my_traits());
+    host.start_dialogue(doctor(), None).unwrap();
+    listen(&mut host);
+    let own: Vec<u32> = host.dialogue_choices().iter().map(|c| c.info.0).collect();
+    for i in [I_WOUNDED, I_BUY_IMPLANT, I_RADS, I_IMPLANT] {
+        assert!(own.contains(&i), "0x{i:X} in {own:X?}");
+    }
+    assert!(!own.contains(&I_HEAL), "{own:X?}");
+}
+
+/// The host takes what a guest says of its body within bounds: no number, no value; none below 0.
+#[test]
+fn a_guests_body_is_taken_within_bounds() {
+    use fnv_game::coop_party::{Told, HEALTH_SHARE};
+    let f = fixture();
+    let (mut host, _) = party_host(&f);
+    let stats = vec![(16, f32::NAN), (54, -40.0), (HEALTH_SHARE, f32::INFINITY), (27, 12.5), (0x1FFF, 3.0)];
+    host.party_set_traits(1, &Told { stats, ..Told::default() });
+    let t = &host.party.traits[&1];
+    assert_eq!(t.body.iter().map(|(c, v)| (*c, *v)).collect::<Vec<_>>(), [(27, 12.5), (54, 0.0)]);
+    assert!(t.stats.is_empty());
 }
 
 /// The service lines hold a casino's weapon check too (`Services::lines`, the Tops greeter's),

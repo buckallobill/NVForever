@@ -49,6 +49,23 @@ pub struct Clip {
     /// Tracks on a light of the model: its colour and dimmer (`NiLightColorController`,
     /// `NiLightDimmerController`; docs/spec-notes/model-lights.md).
     pub lights: Vec<LightTrack>,
+    /// The `HeadTrack` float on the head bone and its track's priority: whether head
+    /// tracking may turn the head while the clip plays ([`BlendPlayer::head_track`]).
+    pub head_track: Option<(Arc<ValueTrack>, i32)>,
+}
+
+/// The bone whose `NiFloatExtraDataController` track is a clip's `HeadTrack` float
+/// [observed: docs/spec-notes/actors.md §7.6].
+const HEAD_TRACK_BONE: &str = "Bip01 Head";
+
+/// The `HeadTrack` float of a sequence's track, if it is that one.
+fn head_track_of(t: &fnv_nif::anim::Track) -> Option<(Arc<ValueTrack>, i32)> {
+    let on_head = t.node_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(HEAD_TRACK_BONE));
+    if !on_head || t.controller_type.as_deref() != Some("NiFloatExtraDataController") {
+        return None;
+    }
+    let values = t.values.clone().filter(|v| matches!(v, ValueTrack::Float(_)))?;
+    Some((Arc::new(values), t.priority.unwrap_or(0) as i32))
 }
 
 /// A clip's tracks on one particle system's emitter controller (`NiPSysEmitterCtlr`),
@@ -330,6 +347,7 @@ impl Clip {
             free: Vec::new(),
             free_visibility: Vec::new(),
             lights,
+            head_track: seq.tracks.iter().find_map(head_track_of),
         }
     }
 
@@ -381,6 +399,7 @@ impl Clip {
             materials: tracks,
             free,
             free_visibility: shows,
+            head_track: None,
             lights: Vec::new(),
         }
     }
@@ -1150,6 +1169,30 @@ impl BlendPlayer {
         self.rest.iter().find(|(n, _)| *n == i).map_or_else(|| self.bind.get(i).copied().unwrap_or_default(), |(_, p)| *p)
     }
 
+    /// The `HeadTrack` float of the clips as they are layered now (docs/spec-notes/actors.md
+    /// §12.2): blended by priority and weight as the head bone's own tracks are
+    /// [hypothesis: the original blends it so], the weight no clip fills counting 0.
+    /// `None` when no playing clip has the float. The extender's script layers
+    /// ([`Self::script_layers`]) are not asked [design].
+    pub fn head_track(&self) -> Option<f32> {
+        let mut c = [CONTRIB_NONE; MAX_LAYERS];
+        let mut n = 0;
+        for (k, l) in self.layers.iter().enumerate() {
+            let Some(l) = l.as_ref().filter(|l| l.weight > 0.0 && l.weight.is_finite()) else { continue };
+            let Some((track, p)) = &l.clip.clip.head_track else { continue };
+            let clip = &l.clip.clip;
+            let at = if l.phase.is_finite() { l.phase } else { 0.0 };
+            let Some([v, ..]) = track.at(cycle_time(l.clip.time_at(at), clip.start, clip.stop, clip.cycle_type)).filter(|v| v[0].is_finite()) else { continue };
+            c[n] = Contrib { t: Vec3::X * v, w: l.weight, p: *p, k: k as u8, ..CONTRIB_NONE };
+            n += 1;
+        }
+        if n == 0 {
+            return None;
+        }
+        lift_over_movement(&mut c[..n], self.over_movement);
+        Some(blend_by_priority(&mut c[..n], Transform::IDENTITY).translation.x)
+    }
+
     fn add(&mut self, i: usize, c: Contrib) {
         let Some((slots, n)) = self.contribs.get_mut(i) else { return };
         if *n == 0 {
@@ -1584,6 +1627,74 @@ mod tests {
     use fnv_nif::anim::{Channel, Key, KeyKind, Keys, Track};
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
+    /// A clip with the `HeadTrack` float at these linear keys, bound to a one-bone skeleton.
+    fn head_track_clip(p: i32, keys: &[(f32, f32)]) -> Arc<BoundClip> {
+        let keys = keys.iter().map(|&(time, v)| Key { time, value: [v], forward: [0.0], backward: [0.0], tbc: [0.0; 3] }).collect();
+        let track = |node: &str, controller: &str, values| Track {
+            node_name: Some(node.into()),
+            controller_type: Some(controller.into()),
+            priority: Some(p.into()),
+            data: fnv_nif::anim::TrackData::Other("NiFloatInterpolator".into()),
+            bools: None,
+            controller_id: None,
+            values: Some(values),
+            interpolator_id: None,
+        };
+        let other = ValueTrack::Float(Channel::Static(Some([7.0])));
+        let seq = Sequence {
+            block: 0,
+            name: None,
+            start_time: 0.0,
+            stop_time: 2.0,
+            frequency: 1.0,
+            cycle_type: 0,
+            accum_root_name: None,
+            text_keys: Vec::new(),
+            tracks: vec![
+                // Neither another controller on the head nor the float on another node.
+                track("Bip01 Head", "NiAlphaController", other.clone()),
+                track("Bip01 Spine", "NiFloatExtraDataController", other),
+                track("bip01 head", "NiFloatExtraDataController", ValueTrack::Float(Channel::Keys(Keys { kind: KeyKind::Linear, keys }))),
+            ],
+        };
+        Arc::new(BoundClip::bind(Arc::new(Clip::from_sequence(&seq)), |_| Some(0)))
+    }
+
+    #[test]
+    fn the_head_track_float_follows_the_clip_and_blends_as_the_head_does() {
+        let mut p = BlendPlayer::new(vec![Entity::PLACEHOLDER], Arc::new(vec![Transform::IDENTITY]));
+        let layer = |clip: &Arc<BoundClip>, phase, weight| Some(Layer { clip: clip.clone(), phase, weight });
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-3);
+        assert_eq!(p.head_track(), None);
+        let without = Arc::new(BoundClip::bind(Arc::new(Clip::from_controllers(Vec::new(), Vec::new(), Vec::new())), |_| None));
+        p.layers[2] = layer(&without, 0.5, 1.0);
+        assert_eq!(p.head_track(), None, "a clip without the float says nothing");
+        // Read at the clip's own time.
+        let ramp = head_track_clip(30, &[(0.0, 0.0), (2.0, 80.0)]);
+        p.layers[0] = layer(&ramp, 0.25, 1.0);
+        assert!(near(p.head_track(), 20.0), "{:?}", p.head_track());
+        // Two clips of one priority cross-fade by weight.
+        let high = head_track_clip(30, &[(0.0, 96.0)]);
+        (p.layers[0], p.layers[1]) = (layer(&high, 0.0, 0.75), layer(&ramp, 0.0, 0.25));
+        assert!(near(p.head_track(), 72.0), "{:?}", p.head_track());
+        // A higher priority wins; a lower one shows under what it leaves.
+        let over = head_track_clip(40, &[(0.0, 10.0)]);
+        (p.layers[0], p.layers[1], p.layers[4]) = (layer(&high, 0.0, 1.0), None, layer(&over, 0.0, 1.0));
+        assert!(near(p.head_track(), 10.0), "{:?}", p.head_track());
+        p.layers[4] = layer(&over, 0.0, 0.5);
+        assert!(near(p.head_track(), 53.0), "{:?}", p.head_track());
+        // A standing actor's idle shows over its base idle whatever the priorities.
+        let under = head_track_clip(20, &[(0.0, 10.0)]);
+        p.layers[4] = layer(&under, 0.0, 1.0);
+        assert!(near(p.head_track(), 96.0));
+        p.over_movement = 1 << 4;
+        assert!(near(p.head_track(), 10.0));
+        // Broken numbers are no layer.
+        p.layers = Default::default();
+        p.layers[0] = layer(&high, 0.0, f32::NAN);
+        assert_eq!(p.head_track(), None);
+    }
+
     #[test]
     fn a_clip_with_a_nan_key_is_refused() {
         let track = |x: f32| TransformTrack {
@@ -1797,6 +1908,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         })
     }

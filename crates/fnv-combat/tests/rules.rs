@@ -899,6 +899,23 @@ fn a_swap_between_shots_reloads_when_the_wait_ends() {
     assert!(run(&mut c, &t, 10, dt, |_| false, 5).is_empty());
 }
 
+/// Ammo chosen in the Pip-Boy with the weapon put away (#10053): the magazine is empty and
+/// nothing reloads by itself once it is out; the next pull or the reload key does it.
+#[test]
+fn a_magazine_emptied_put_away_reloads_on_a_pull_or_the_reload_key() {
+    let t = CombatTuning::default();
+    let w = WeaponStats { clip_size: 12, ..gun(20) };
+    let timing = Timing { interval: 0.5, fire_delay: 0.0, reload: 1.0, spin_up: 0.0, rounds: None, attach: None };
+    let dt = 0.05;
+    for (trigger, reload) in [(true, false), (false, true)] {
+        let mut c = Cycle::new(&w, timing, false, 7);
+        c.empty_put_away();
+        assert_eq!(c.magazine, 0);
+        assert!(run(&mut c, &t, 200, dt, |_| false, 20).is_empty(), "nothing by itself");
+        assert_eq!(c.step(&t, Input { trigger, reload, dt, carried: 20 }), vec![Event::ReloadStarted]);
+    }
+}
+
 /// Ammo Swap during a reload: it goes on, into the new ammo, on its own clock; while the
 /// weapon closes or is jammed the magazine stays empty until the next pull.
 #[test]

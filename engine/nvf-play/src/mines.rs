@@ -694,7 +694,7 @@ pub(crate) fn tick(
                         // else whoever set it off [design: docs/design/tweaks.md].
                         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.mine_blasts_heard) {
                             if let Some(by) = owner.or(by) {
-                                rt.game.queue_detection_event(fnv_game::awareness::DetectionEvent { owner: by, at: pos, level: MINE_BLAST_LEVEL, kind: fnv_game::awareness::EventType::Explosion });
+                                rt.game.queue_detection_event(fnv_game::awareness::DetectionEvent { owner: by, at: pos, level: MINE_BLAST_LEVEL, kind: fnv_game::awareness::EventType::Explosion, scripted: false });
                             }
                         }
                     }

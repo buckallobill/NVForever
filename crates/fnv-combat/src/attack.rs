@@ -368,6 +368,15 @@ impl Cycle {
         self.swap_reload = matches!(self.phase, Phase::Ready | Phase::Cooldown { .. });
     }
 
+    /// The magazine is emptied into the reserve with the weapon put away (ammo chosen in the
+    /// Pip-Boy): as [`Cycle::swap_ammo`], but no reload follows by itself, not on drawing
+    /// the weapon either [observed: capture p58f_ammo_tab_10053, 2026-12-26; that the next
+    /// pull or the reload key starts it is design].
+    pub fn empty_put_away(&mut self) {
+        self.swap_ammo();
+        self.swap_reload = false;
+    }
+
     /// A reload is under way (whole, or any part of a round-by-round one).
     pub fn reloading(&self) -> bool {
         matches!(self.phase, Phase::Reloading { .. } | Phase::ReloadOpen { .. } | Phase::ReloadRound { .. } | Phase::ReloadClose { .. })

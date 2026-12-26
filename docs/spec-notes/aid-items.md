@@ -81,7 +81,7 @@ record in any master (§5.1).
   120 s, or 240 s with a HasPerk condition, and Sneak +100 [observed]) change their actor
   value as a Value Modifier does: with Recover, a modifier while the effect lasts
   [hypothesis: the archetype names the actor value Chameleon]. Detection reads it: a
-  target whose Invisibility or Chameleon is 1 or more is seen × fSneakStealthboyMult
+  target whose Invisibility or Chameleon is 1 or more has no visual term
   (docs/design/detection.md). The player's body is drawn refracting meanwhile, a bent,
   shimmering outline of what lies behind it [hypothesis, `stealth_field.rs`,
   refraction.md §5].

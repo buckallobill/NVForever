@@ -382,6 +382,11 @@ pub struct RefExtra {
     /// [`Self::script_package`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub script_package_passed_over: Option<FormId>,
+    /// The script package the actor already had when a StartCombat found it out of combat:
+    /// it does not end that fight (`Game::runs_out_of_its_fight`, #10064). Cleared when a
+    /// script gives it a package again.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub script_package_before_fight: Option<FormId>,
     /// A seat the actor is sent to, over what its package says: it walks to that
     /// furniture and sits on it until this is cleared, then takes up its package again
     /// (`fnv_ai`). Set for the arm-wrestling opponent (`crate::armwrestle_table`) [design].
@@ -3368,6 +3373,9 @@ pub struct Game<'a> {
     /// The trades (ShowBarterMenu) the begin script of the line being said asked for: they
     /// open when the line is over ([`Game::open_held_barter`]). Not saved.
     pub(crate) barter_after_line: Vec<BarterRequest>,
+    /// The companions' inventories (OpenTeammateContainer) that line asked for, the same way
+    /// ([`Game::open_held_container`]). Not saved.
+    pub(crate) container_after_line: Vec<FormId>,
     /// A force greet (`StartConversation player`) asked for by that end script, as
     /// (speaker, topic): it starts after the line's Add Topics
     /// ([`Game::hold_force_greet`]). Both are set and put back by each `end_line`, so
@@ -4986,6 +4994,7 @@ impl<'a> Game<'a> {
             line_after_menu: None,
             line_beginning: false,
             barter_after_line: Vec::new(),
+            container_after_line: Vec::new(),
             farewell_then: None,
             farewell_said: None,
             voice: None,
@@ -9228,6 +9237,7 @@ impl<'a> Game<'a> {
         }
         match code {
             menus::BARTER => drop(&mut self.barter_requests),
+            menus::CONTAINER => drop(&mut self.teammate_containers),
             crate::crafting::RECIPE_MENU => drop(&mut self.recipe_requests),
             crate::repair::REPAIR_SERVICES_MENU => drop(&mut self.repair_requests),
             crate::roulette::MENU_CODE => drop(&mut self.roulette_requests),

@@ -700,7 +700,8 @@ impl Game<'_> {
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
         for (victim, mut foes) in fights {
-            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe));
+            // Nor before it has the target a script's StartCombat gave it (#10064).
+            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe) && !self.awaits_target(victim));
             if foes.is_empty() {
                 continue;
             }

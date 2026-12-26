@@ -3009,7 +3009,7 @@ mod tests {
             name: "Wheelout".into(), start: 0.0, stop: 20.0, frequency: 1.0, cycle_type: 0,
             tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         });
         pi.first.start(1, IdleSource::PackageBegin, Some(p), clip, play(20.0, 0.0, None));
         pi.first.cur.as_mut().unwrap().holds = true;
@@ -3123,7 +3123,7 @@ mod tests {
         let clip = |at: [f32; 3]| Clip {
             name: String::new(), start: 0.0, stop: 9.97, frequency: 1.0, cycle_type: 0,
             tracks: vec![("Bip01 NonAccum".into(), Arc::new(TransformTrack { translation: Channel::Static(Some(at)), rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None }))],
-            priorities: vec![13], skipped: 0, accum_root: Some("Bip01".into()), text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            priorities: vec![13], skipped: 0, accum_root: Some("Bip01".into()), text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         };
         // Dad in the birth scene, against a body standing over its reference.
         assert!(carries_body(&clip([96.0, 110.6, 66.3])));
@@ -3152,7 +3152,7 @@ mod tests {
                 rotation: Channel::Static(None), euler: None, scale: Channel::Static(None), per_cycle: None,
             }))], priorities: vec![50], skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         });
         let mut p = PlayerIdles::default();
         p.first.start(1, IdleSource::Script, None, clip.clone(), play(0.7, 0.0, None));
@@ -3236,7 +3236,7 @@ mod tests {
             name: "OwnedInspect".into(), start: 0.0, stop: 2.0, frequency: 1.0, cycle_type: 0,
             tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         })
     }
 
@@ -3382,7 +3382,7 @@ mod tests {
             name: "Drink".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
             tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         });
         let mut p = PlayerIdles::default();
         p.third.start(1, IdleSource::Activate, None, clip.clone(), play(1.0, 0.0, None));
@@ -3542,7 +3542,7 @@ mod tests {
             name: "Drink".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
             tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         });
         let door_frame = fnv_world::doorway::DoorFrame { origin: [0.0; 3], n: [0.0, 1.0], half_width: 45.0, height: 140.0 };
         let link = DoorLink {
@@ -3651,7 +3651,7 @@ mod tests {
             name: "OwnedThirdPerson".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
             tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
             text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
-            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+            free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
         });
         p.third.start(1, IdleSource::Script, None, clip, play(1.0, 0.0, None));
         p.third.cur.as_mut().unwrap().holds = true;

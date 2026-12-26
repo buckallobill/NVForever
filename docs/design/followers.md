@@ -139,7 +139,15 @@ ignores a hit by the player: it ignores friendly hits`.
 
 - **OpenTeammateContainer** (26 calls, companions' "let's trade equipment" lines): the
   container menu on the companion's inventory, for teammates, or anyone with the flag 1
-  [documented: GECK wiki]. The menu waits for the conversation to end [design]. Taking from
+  [documented: GECK wiki]. Asked for by a line of the player's conversation (the 19
+  FollowersTrade lines that call it do so as they begin, none with the Goodbye flag
+  [observed: FalloutNV.esm and the add-ons, 2026-12-25]), it opens when the line is over,
+  over the conversation, and closing it brings the companion's topics back
+  (`Game::open_held_container`) [design]. The original opens it at once with the choice,
+  over the line and the conversation [observed: capture `p58k_companion_trade_10060`,
+  2026-12-26, Boone, one run]; whether the line is heard meanwhile and whether the topics
+  come back is open (observer check 10060-companion-trade-from-a-talk). Until #10060 it waited for the conversation to end, so
+  a player who stayed in it never got it. Taking from
   an actor's inventory is not theft (crime-karma.md). What the player gives a teammate
   stops at its Carry Weight, with its name and the load order's `sTeammateOverencumbered`
   (#7067): One is refused whole, the whole stack and Store All give what fits, a

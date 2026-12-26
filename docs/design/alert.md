@@ -73,8 +73,8 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   original: observer check 9215-fighter-that-turns-its-back.
   **In its plain view** (a clear line, within its field of view) it knows where that foe is
   now, follows it there and fires at it (`Awareness::perceives`, `Game::fighter_sees`)
-  [design, #9213]. A cloak takes the whole visual term away (fSneakStealthboyMult 0,
-  detection.md §2), so a standing cloaked gunman is above 0 only in the round its shot is
+  [design, #9213]. A cloak takes the whole visual term away
+  (detection.md §2), so a standing cloaked gunman is above 0 only in the round its shot is
   heard: by the formula's defaults a fighter of Perception 5 has it at about -10 at 400
   units outdoors and -21 at 1,636. Its opponents lost it every quarter of a second, their
   reaction time began again, and they never fired back. Of two such foes a fighter keeps

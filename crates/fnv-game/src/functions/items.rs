@@ -84,7 +84,8 @@ fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 
 /// Request a one-shot menu refresh when `AddItem` or `AddItemHealthPercent` runs while
 /// an inventory, container, or barter menu is open, keeping `MenuModel` aligned with
-/// `World` [design; Stewie's Tweaks 9.70 public changelog].
+/// `World` [design; Stewie's Tweaks 9.70 public changelog]; `RemoveItem` and `RemoveMe` too,
+/// for a bought item whose OnAdd takes it away again (#10010) [design].
 fn mark_item_menu_refresh(g: &mut Game) {
     if g.menu_open(menus::INVENTORY) || g.menu_open(menus::CONTAINER) || g.menu_open(menus::BARTER) {
         g.gaps.jip3.refresh_items_list = true;
@@ -150,6 +151,7 @@ fn remove_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
             g.emit(EventKind::ItemRemoved { from, item, count: n, silent });
         }
     }
+    mark_item_menu_refresh(g);
     none()
 }
 
@@ -473,6 +475,7 @@ pub fn remove_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
         g.instances.remove(&key);
     }
+    mark_item_menu_refresh(g);
     g.request_return();
     none()
 }

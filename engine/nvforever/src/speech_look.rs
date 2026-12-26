@@ -73,6 +73,13 @@ pub struct SpeechLooks {
     warned: bool,
 }
 
+impl SpeechLooks {
+    /// Whether a line being spoken has this actor's head on `at` (its [`LookOverride`]).
+    pub(crate) fn turns_head(&self, reference: u32, at: LookAt) -> bool {
+        self.heads.get(&reference).is_some_and(|h| h.1 == at)
+    }
+}
+
 pub struct SpeechLookPlugin;
 
 impl Plugin for SpeechLookPlugin {

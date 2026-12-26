@@ -549,6 +549,13 @@ screenshots kept privately]:
   held bodies are built anew, and a shove sets velocities with a bounded spin
   (`MAX_PUSH_SPIN`).
 
+**A body a script moves** (MoveTo, SetPos on a dead actor, #6119) goes to the place given
+in the pose it lies in, its first body over the point and its lowest 20 units above it, and
+falls to rest there [design; observer check 6119-moveto-on-a-corpse]. Until 2026-12-25 only
+the reference moved: the ragdoll went on lying where the actor had died, and
+`player.GetLineOfSight` looked for the body there [observed: smoke `getlos-dead-body`, runs
+in which the gecko beside it killed the roach before the move].
+
 Ragdoll Templates of worn armour are laid over the skeleton's data when the ragdoll is
 built (§6). Not built: joint motors and `strength`, weapons dropping from dead
 hands, knockdown of living actors (`PushActorAway`, explosions' Knock Down flags),
@@ -658,7 +665,9 @@ Observational (not a lab scenario), like `collide survey`.
 5. Templates (§6): how the original pairs a template's constraints with the skeleton's,
    and what their entities point at. A mod's `.rdt` made in NifSkope, opened next to the
    skeleton, would show it.
-6. Bodies in water (§8): how high the original's items ride (their reference origin
+6. What MoveTo and SetPos do with a corpse whose ragdoll has started: observer check
+   6119-moveto-on-a-corpse.
+7. Bodies in water (§8): how high the original's items ride (their reference origin
    read 0-2 units under the surface; their tops were not read), the materials not yet
    captured (organic, grass, heavy wood, barrel, rubber ball and the others), why the hot
    plate sank much slower than the toaster, and whether the original's corpse lies on
