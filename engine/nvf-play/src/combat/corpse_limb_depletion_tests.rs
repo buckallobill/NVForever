@@ -181,6 +181,25 @@ fn player_corpse_arm_depletion_skips_flinch_feedback() {
 }
 
 #[test]
+fn nothing_hurts_the_player_behind_a_loads_picture() {
+    let mut a = app();
+    a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+        let mut sim = world.resource_mut::<SimState>();
+        let rt = script.rt.as_mut().unwrap();
+        let mut stats = CombatStats::default();
+        let mut feedback = HitFeedback::default();
+        rt.behind_picture = true;
+        let r = hit_player(rt, &mut sim, 5.0, HitInfo::default(), &mut stats, None, &[], &mut feedback, &[]).unwrap();
+        assert!(r.immune && !r.died && r.health > 0.0);
+        assert_eq!((stats.player_hits, stats.player_damage), (0, 0.0));
+        assert!(feedback.player_hits.is_empty() && feedback.player_hurt.is_empty());
+        rt.behind_picture = false;
+        let r = hit_player(rt, &mut sim, 5.0, HitInfo::default(), &mut stats, None, &[], &mut feedback, &[]).unwrap();
+        assert!(!r.immune && stats.player_hits == 1);
+    });
+}
+
+#[test]
 fn god_mode_player_corpse_skips_wear_and_flinch() {
     // God mode is process-wide. Isolate the switch from other player tests.
     const CHILD: &str = "NVF_TEST_CORPSE_GOD_CHILD";

@@ -3731,7 +3731,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // ends.
             // The start's loading screen does not count: the run's seconds are counted
             // from when it comes down (nvf_play::loading::StartCover).
-            if !clocks.3.as_deref().is_some_and(|l| l.starting()) {
+            if !clocks.3.as_deref().is_some_and(|l| l.starting() || l.holds_world()) {
                 // (A clock running at no speed, the classic VATS style's full stop, counts
                 // real time as well.)
                 let still = clocks.0.is_paused() || nvf_play::pause::stands_still(false, clocks.0.relative_speed());

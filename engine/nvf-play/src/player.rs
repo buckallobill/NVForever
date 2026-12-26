@@ -1230,6 +1230,7 @@ type LookHolds<'w> = (
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
     Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+    Option<Res<'w, crate::loading::Loading>>,
 );
 /// The seat, landings, code-mod movement hooks and code-mod root motion (Code Mods 0.4).
 type StepHooks<'w> = (
@@ -1462,7 +1463,7 @@ pub(crate) fn mouse_look(
     mut player: ResMut<Player>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     driven: Option<Res<ViewDriven>>,
-    (free_cam, photo, live_tool, phase3f, phase3g): LookHolds<'_>,
+    (free_cam, photo, live_tool, phase3f, phase3g, screen): LookHolds<'_>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
@@ -1506,11 +1507,12 @@ pub(crate) fn mouse_look(
     // mouse too (ToggleHUDCursor, `crate::script_switches`), a live tool its panel
     // (`crate::live_tool`; the right stick does not turn the view either), an open
     // modal `ui-menus` panel (`crate::codemod_p3f`), and the Code Mod DevTools
-    // panel (`crate::codemod_p3g`).
+    // panel (`crate::codemod_p3g`). Nobody looks round behind a load's picture.
     if driven.is_some_and(|d| d.0)
         || free_cam.is_some_and(|f| f.on)
         || photo.is_some_and(|p| p.on)
         || live_tool.is_some_and(|t| t.holds())
+        || screen.is_some_and(|l| l.mods_picture())
         || control.wheel
         || kill_cam.is_some_and(|k| k.active())
         || switches.as_deref().is_some_and(|s| s.hud_cursor)

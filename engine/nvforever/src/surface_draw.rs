@@ -23,6 +23,7 @@ use bevy::pbr::{late_sweep_material_instances, MaterialExtractionSystems, MeshPi
 use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::render::renderer::RenderDevice;
+use bevy::render::view::{ExtractedView, RenderVisibleEntities};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use nvf_assets::data::GameData;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
@@ -100,7 +101,7 @@ impl Plugin for SurfaceDrawPlugin {
         }
         app.init_resource::<FirstDraw>().add_systems(
             PostUpdate,
-            first_draw.in_set(FirstDrawSet).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            (first_draw, tell_loading).chain().before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
         );
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -1030,13 +1031,9 @@ fn limit_marks(draw: Res<SurfaceDraw>, cameras: Query<(&Camera, &GlobalTransform
 
 // [design] Keep specialization, uploads, simulation and the loading gate independent
 // of presentation. Only new rig roots participate, once per entity generation.
-#[derive(SystemSet, Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub(crate) struct FirstDrawSet;
-
 #[derive(Resource, Default)]
-pub(crate) struct FirstDraw {
+struct FirstDraw {
     pending: BTreeMap<Entity, Arrival>,
-    pub(crate) player_hidden: bool,
 }
 
 struct Arrival {
@@ -1044,12 +1041,11 @@ struct Arrival {
     ready: Arc<std::sync::atomic::AtomicBool>,
     parts: Vec<Entity>,
     dressing: bool,
-    seated: bool,
 }
 
 impl Arrival {
     fn new(now: f64) -> Self {
-        Self { since: now, ready: default(), parts: Vec::new(), dressing: false, seated: false }
+        Self { since: now, ready: default(), parts: Vec::new(), dressing: false }
     }
 
     fn release(&self, now: f64, dressing: bool) -> bool {
@@ -1063,9 +1059,7 @@ fn first_draw(
     models: Models,
     draw: Res<SurfaceDraw>,
     room: Res<Room>,
-    seats: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>,
 ) {
-    first.player_hidden = false;
     if first.pending.is_empty() && models.new.is_empty() {
         return;
     }
@@ -1075,7 +1069,7 @@ fn first_draw(
     };
     let now = time.elapsed_secs_f64();
     let mut next = BTreeMap::new();
-    for ((owner, token), rig) in &rigs.rigs {
+    for ((_, token), rig) in &rigs.rigs {
         let root = rig.root;
         let mut arrival = match first.pending.remove(&root) {
             Some(old) => old,
@@ -1090,19 +1084,31 @@ fn first_draw(
             parts.extend(o.waiting.iter().map(|w| w.twin));
         }
         // An answer for the old set (or a temporary look) cannot release its replacement.
-        let seated = seats.as_deref().is_some_and(|s| s.player_attached_to_rig(owner, *token));
-        if arrival.dressing != dressing || arrival.seated != seated || parts != arrival.parts {
+        if arrival.dressing != dressing || parts != arrival.parts {
             arrival.dressing = dressing;
-            arrival.seated = seated;
             arrival.ready = default();
             arrival.parts = parts;
         }
         if !arrival.release(now, dressing) {
-            first.player_hidden |= seated;
             next.insert(root, arrival);
         }
     }
     first.pending = next;
+}
+
+/// Tell the picture kept over a load's first frames what the code mods put in the world and
+/// what it still needs ([`nvf_play::loading::ModModels`]): every pipeline asked for by then,
+/// a rig's looks still being read too.
+fn tell_loading(loading: Option<ResMut<nvf_play::loading::Loading>>, new: Query<(), Added<ModelRoot>>, first: Res<FirstDraw>, gate: Option<Res<PipelineGate>>) {
+    let Some(mut loading) = loading else { return };
+    let now = nvf_play::loading::ModModels {
+        placed: !new.is_empty(),
+        pipelines: gate.map_or(0, |g| g.busy_for_travel()),
+        dressing: first.pending.values().any(|a| a.dressing),
+    };
+    if loading.mod_models != now {
+        loading.mod_models = now;
+    }
 }
 
 use bevy::render::sync_world::MainEntity;
@@ -1117,7 +1123,6 @@ fn extract_groups(
     first: Extract<Res<FirstDraw>>,
     cameras: Extract<Query<Entity, With<nvf_play::PlayerCamera>>>,
     visible: Extract<Query<&InheritedVisibility>>,
-    body: Extract<Query<Entity, With<crate::player_body::BodyWarmTwin>>>,
     mut held: ResMut<bevy::pbr::HeldModelParts>,
     mut groups: ResMut<DrawGroups>,
 ) {
@@ -1128,16 +1133,12 @@ fn extract_groups(
     }
     groups.camera = cameras.single().ok().map(MainEntity::from);
     for rig in first.pending.values() {
-        let mut parts: Vec<_> = rig.parts.iter().copied()
+        let parts: Vec<_> = rig.parts.iter().copied()
             .filter(|&e| visible.get(e).is_ok_and(|v| v.get()))
             .map(MainEntity::from).collect();
         held.current.extend(parts.iter().copied());
         if rig.dressing || parts.is_empty() {
             continue;
-        }
-        if rig.seated {
-            // They prepare the player's real materials even while its own mask is on.
-            parts.extend(body.iter().map(MainEntity::from));
         }
         groups.rigs.push((rig.ready.clone(), parts));
     }
@@ -1147,10 +1148,18 @@ fn whole(parts: &[MainEntity], ready: impl FnMut(&MainEntity) -> bool) -> bool {
     !parts.is_empty() && parts.iter().all(ready)
 }
 
+/// The parts of a rig the player's view has.
+fn in_view(parts: &[MainEntity], seen: &BTreeSet<MainEntity>) -> Vec<MainEntity> {
+    parts.iter().copied().filter(|part| seen.contains(part)).collect()
+}
+
 /// Read the actual player's per-part specializations after bind groups have been prepared.
-/// A part without a prepass (e.g. blended) needs only its main pipeline.
+/// A part without a prepass (e.g. blended) needs only its main pipeline. A part out of the
+/// view is given none, so it is not waited for: a rig half in the view would wait for ever.
+#[allow(clippy::too_many_arguments)]
 fn ready_groups(
     groups: Res<DrawGroups>,
+    views: Query<(&ExtractedView, &RenderVisibleEntities)>,
     main: Res<bevy::pbr::SpecializedMaterialPipelineCache>,
     depth: Res<bevy::pbr::SpecializedPrepassMaterialPipelineCache>,
     pipelines: Res<bevy::render::render_resource::PipelineCache>,
@@ -1160,9 +1169,11 @@ fn ready_groups(
 ) {
     let Some(camera) = groups.camera else { return };
     let Some((view, colours)) = main.iter().find(|(view, _)| view.main_entity == camera) else { return };
+    let Some(visible) = views.iter().find(|(v, _)| v.retained_view_entity == *view).and_then(|(_, seen)| seen.get::<Mesh3d>()) else { return };
+    let seen: BTreeSet<MainEntity> = visible.iter_visible().map(|(_, part)| *part).collect();
     let prepass = depth.get(view);
     for (answer, parts) in &groups.rigs {
-        let ready = whole(parts, |part| {
+        let ready = whole(&in_view(parts, &seen), |part| {
             let Some(id) = colours.get(part) else { return false };
             let Some(instance) = instances.instances.get(part) else { return false };
             let Some(mat) = materials.get(instance.asset_id) else { return false };
@@ -1193,6 +1204,10 @@ mod tests {
         assert!(!whole(&[], |_| true));
         assert!(!whole(&[a, b], |part| *part == a));
         assert!(whole(&[a], |part| *part == a));
+        // Half in the view: only what is there counts, and nothing there is not whole.
+        let seen = BTreeSet::from([a]);
+        assert!(whole(&in_view(&[a, b], &seen), |part| *part == a));
+        assert!(!whole(&in_view(&[b], &seen), |_| true));
         let rig = Arrival::new(10.0);
         assert!(!rig.release(10.0 + WHOLE - 0.01, false));
         assert!(rig.release(10.0 + WHOLE, true));
@@ -1200,6 +1215,24 @@ mod tests {
         assert!(!rig.release(10.1, true));
         assert!(rig.release(10.1, false));
         assert!(!Arrival::new(10.1).release(10.2, false));
+    }
+
+    #[test]
+    fn the_loading_picture_is_told_of_a_new_model_and_what_it_still_needs() {
+        let mut app = App::new();
+        let gate = PipelineGate::default();
+        gate.set_busy_for_test(2);
+        app.init_resource::<nvf_play::loading::Loading>().init_resource::<FirstDraw>().insert_resource(gate.clone()).add_systems(Update, tell_loading);
+        let told = |app: &mut App| {
+            app.update();
+            app.world().resource::<nvf_play::loading::Loading>().mod_models
+        };
+        let root = app.world_mut().spawn(ModelRoot).id();
+        app.world_mut().resource_mut::<FirstDraw>().pending.insert(root, Arrival { dressing: true, ..Arrival::new(0.0) });
+        assert_eq!(told(&mut app), nvf_play::loading::ModModels { placed: true, pipelines: 2, dressing: true });
+        app.world_mut().resource_mut::<FirstDraw>().pending.clear();
+        gate.set_busy_for_test(0);
+        assert_eq!(told(&mut app), nvf_play::loading::ModModels::default());
     }
 
     fn panel(corners: [[f32; 3]; 3]) -> Mesh {
