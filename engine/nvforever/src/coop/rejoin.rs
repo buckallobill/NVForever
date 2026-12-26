@@ -49,6 +49,17 @@ fn ready(guest: bool, kept: bool, host_lost: bool, loading: bool, host_here_sinc
     guest && kept && !host_lost && !loading && host_here_since.is_some_and(|t| now - t >= HOST_SETTLED)
 }
 
+/// A joining guest counts as in its place at the latest this long (seconds) after its trip
+/// was asked for, whatever came of the travel [engineering choice: never stuck joining].
+const PLACED_BY: f32 = 60.0;
+
+/// Whether the joining trip is over (pure): its loading screen has been up and is down, or
+/// this game is in the host's place with no screen up (`there`: a trip within one place may
+/// show none); at the latest [`PLACED_BY`] after it was asked for (`waited`).
+fn placed(loading: bool, seen_loading: bool, there: bool, waited: f32) -> bool {
+    (!loading && (seen_loading || there)) || waited >= PLACED_BY
+}
+
 /// Whether the trip beside the host goes again: the host's new run welcomed this guest back
 /// after a load (taken, so once).
 fn again_after_load(flag: &mut bool) -> bool {
@@ -66,6 +77,9 @@ fn already_near(mine: Option<(Place, [f32; 3])>, host: Place, host_feet: [f32; 3
 pub(super) struct Trip {
     rejoin: Option<bool>,
     done: bool,
+    /// The trip under way: the host's place it goes to, when it was asked for, and whether
+    /// its loading screen has been seen.
+    going: Option<(Place, f32, bool)>,
     /// When the guest began waiting for the host's answer about its saved place.
     waiting_since: Option<f32>,
 }
@@ -97,8 +111,12 @@ pub(super) fn rejoin_host(
     let welcomed = coop.is_guest() && coop.link.as_ref().and_then(|l| l.id()).is_some();
     if !welcomed {
         trip.done = false;
+        trip.going = None;
         trip.waiting_since = None;
         coop.join_trip = false;
+        if coop.placed {
+            coop.placed = false;
+        }
         coop.progress.places.reset_guest();
         return;
     }
@@ -107,8 +125,23 @@ pub(super) fn rejoin_host(
     if again_after_load(&mut coop.trip_again) {
         info!("co-op: the host loaded a save: going beside the host again once it has settled");
         trip.done = false;
+        trip.going = None;
+        coop.placed = false;
     }
     if trip.done && !coop.progress.places.first_trip() {
+        // The trip under way: in its place once its loading screen is down (its states say
+        // it is joining until then, `super::send`).
+        if let Some((to, since, seen)) = trip.going {
+            let loads = loading.as_deref().is_some_and(|l| l.active());
+            let seen = seen || loads;
+            if placed(loads, seen, loc.as_deref().map(place_of) == Some(to), time.elapsed_secs() - since) {
+                trip.going = None;
+                coop.placed = true;
+                info!("co-op: joined: this player stands in its place beside the host");
+            } else {
+                trip.going = Some((to, since, seen));
+            }
+        }
         return;
     }
     coop.join_trip = true;
@@ -148,6 +181,7 @@ pub(super) fn rejoin_host(
         } else {
             info!("co-op: joined: already beside the host at {:?}: not moved", host.place);
         }
+        coop.placed = true;
         return;
     }
     let beside = (!saved).then(|| coop.beside_host(host.place, host.feet, host.yaw));
@@ -170,11 +204,27 @@ pub(super) fn rejoin_host(
     }
     travel.write(TravelRequest(to));
     coop.last_leash = Some(now);
+    trip.going = Some((place, now, false));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joining_guest_is_in_its_place_once_its_trip_is_over() {
+        // The trip asked for, its loading screen not up yet, this game still in its own save's place.
+        assert!(!placed(false, false, false, 0.1));
+        // Behind the screen.
+        assert!(!placed(true, true, false, 3.0));
+        assert!(!placed(true, true, true, 3.0), "in the host's place, the screen still up");
+        // The screen down.
+        assert!(placed(false, true, true, 8.0));
+        // A trip within the host's place that shows no screen.
+        assert!(placed(false, false, true, 0.1));
+        // Never stuck joining.
+        assert!(placed(true, false, false, PLACED_BY));
+    }
 
     #[test]
     fn goes_once_the_host_has_settled() {

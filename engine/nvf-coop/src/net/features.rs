@@ -18,6 +18,7 @@ pub(super) const CHAT: u32 = 8124;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const WEAPON_CHECK: u32 = 5189;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
@@ -66,6 +67,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         8167 => Some("Party Host Busy"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        WEAPON_CHECK => Some("Casino Weapon Check"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
@@ -213,6 +215,18 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strip_requires_the_same_return_rules_on_both_ends() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(WEAPON_CHECK));
+        for revision in 1..2 {
+            let mut older = current.clone();
+            older.features.iter_mut().find(|f| f.id == WEAPON_CHECK).unwrap().revision = revision;
+            assert!(!current.select(&older).unwrap().has(WEAPON_CHECK));
+            assert!(!older.select(&current).unwrap().has(WEAPON_CHECK));
+        }
+    }
 
     #[test]
     fn every_local_feature_has_a_name() {
