@@ -339,6 +339,8 @@ pub struct SaveBody<G> {
     pub codemod_vehicles_v1: Option<CodemodVehiclesSection>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "surfaces::deserialize")]
     pub surfaces_v1: Option<SurfacesSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_shared_trunks")]
+    pub shared_trunks_v1: Option<serde_json::Value>,
 }
 
 impl<G> SaveBody<G> {
@@ -352,6 +354,7 @@ impl<G> SaveBody<G> {
             codemod_world_v1: None,
             codemod_vehicles_v1: None,
             surfaces_v1: None,
+            shared_trunks_v1: None,
         }
     }
 }
@@ -375,6 +378,26 @@ pub struct RemappableSaveBody<G = serde_json::Value> {
     codemod_vehicles_v1: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     surfaces_v1: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default, deserialize_with = "deserialize_shared_trunks")]
+    pub shared_trunks_v1: Option<serde_json::Value>,
+}
+
+// Keep optional numbers and nesting out of the mandatory engine Value.
+// A row carries at most seven groups and a bounded vehicle identity.
+fn deserialize_shared_trunks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(d)?;
+    let Some(raw) = raw else { return Ok(None) };
+    if raw.get().len() > 2 * 1024 * 1024 {
+        warn_dropped_optional_section("shared_trunks_v1", "section too large");
+        return Ok(None);
+    }
+    Ok(decode_optional_raw(Some(raw), "shared_trunks_v1", |v: &serde_json::Value| {
+        if v.as_array().is_some_and(|rows| rows.len() <= 1024) {
+            Ok(())
+        } else {
+            Err("invalid trunk journal".into())
+        }
+    }))
 }
 
 impl<G> RemappableSaveBody<G> {

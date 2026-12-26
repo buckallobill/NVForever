@@ -245,7 +245,8 @@ struct PilotReload;
 /// to the save's place; the normal script and engine load stages apply the snapshots.
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
     let mut load = load;
-    CoopVehicles::unproject(&mut load.body, world.get_resource::<crate::codemods::Launch>().is_some_and(crate::codemods::Launch::has_vehicle_provider));
+    let launch = world.get_resource::<crate::codemods::Launch>();
+    CoopVehicles::unproject(&mut load.body, |id| launch.is_some_and(|l| l.provides_vehicles(id)));
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
     // What the console still held for the game being left is dropped before the new one
@@ -558,7 +559,8 @@ impl Plugin for SavePlugin {
         }
         if let Some(load) = app.world_mut().remove_resource::<PendingLoad>() {
             let mut load = load;
-            CoopVehicles::unproject(&mut load.body, app.world().get_resource::<crate::codemods::Launch>().is_some_and(crate::codemods::Launch::has_vehicle_provider));
+            let launch = app.world().get_resource::<crate::codemods::Launch>();
+            CoopVehicles::unproject(&mut load.body, |id| launch.is_some_and(|l| l.provides_vehicles(id)));
             let (engine, scripts) = load.into_parts();
             app.insert_resource(engine);
             app.insert_resource(scripts);
@@ -1366,7 +1368,7 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
             let trunks = match &u.body {
-                UnwrittenBody::Pending(body) => CoopVehicles::written_trunks(&body.engine),
+                UnwrittenBody::Pending(body) => CoopVehicles::written_trunks(body),
                 #[cfg(test)]
                 UnwrittenBody::Bytes(_) => Vec::new(),
             };
@@ -1903,6 +1905,10 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     body.codemod_world_v1 = codemod_world_v1;
     body.codemod_vehicles_v1 = codemod_vehicles_v1;
     body.surfaces_v1 = surfaces_v1;
+    body.shared_trunks_v1 = split.shared_trunks_v1;
+    if let Some(rows) = &mut body.shared_trunks_v1 {
+        fnv_save::remap_json(rows, &remap);
+    }
     // These stacks live outside the ordinary inventory walker.
     if let Some(section) = &mut body.codemod_vehicles_v1 {
         for v in &mut section.vehicles {
