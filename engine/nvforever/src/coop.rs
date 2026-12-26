@@ -4653,6 +4653,21 @@ fn follow_npcs(
             coop.hidden.remove(&r);
             coop.unheard.remove(&r.0);
         }
+        // Undo only our own speculative hide when the host has this actor again.
+        // A returning pose need not carry another Enabled change.
+        coop.hidden.retain(|&id| {
+            let Some(&(at, state)) = coop.npcs.get(&id.0).and_then(|track| track.samples.back()) else { return true };
+            if at < after || now - at > 1.0 || coop.host_disabled.contains(&id.0)
+                || sim.world.peek(id).is_none_or(|s| s.deleted() || s.base.0 != state.base)
+            {
+                return true;
+            }
+            if sim.world.set_enabled(id, true).is_err() {
+                return true;
+            }
+            changed.write(nvf_play::RefChanged::new(id.0));
+            false
+        });
     }
     // What the host's scripts enabled or disabled, all over its world (module notes); the
     // NPCs the host draws and the actors hidden here are left to the rest.
@@ -4700,15 +4715,25 @@ fn follow_npcs(
         Some(sim) if centres.iter().any(Option::is_some) && !coop.npcs.is_empty() => {
             let drawn: Vec<(u32, [f32; 3])> = actors.iter().map(|(_, v, _, _, _, _, t)| (v.0, t.translation.to_array())).collect();
             let heard: HashSet<u32> = coop.npcs.keys().copied().collect();
-            let missing = not_in_hosts_world(&drawn, &heard, centres, HIDE_REACH);
+            let mut missing = not_in_hosts_world(&drawn, &heard, centres, HIDE_REACH);
+            missing.retain(|&r| {
+                let id = FormId(r);
+                // A local clone cannot have a matching pose. Silence also cannot
+                // cancel a guest's running procedure or its host-confirmed leader role.
+                !g.guest_own_refs.contains_key(&id) && !g.coop_view.led.contains_key(&id)
+                    && !sim.world.peek(id).is_some_and(|s| fnv_extender::nvse_data::is_clone_alias(s.base))
+                    && sim.world.present(id)
+                    && (sim.world.enable_parent(id).is_none() || sim.world.keeps_own_enable(id))
+            });
             coop.unheard.retain(|r, _| missing.contains(r));
             for r in missing {
                 let since = *coop.unheard.entry(r).or_insert(now);
-                if now - since < HIDE_AFTER || !coop.hidden.insert(FormId(r)) {
+                if now - since < HIDE_AFTER || coop.hidden.contains(&FormId(r)) || sim.world.set_enabled(FormId(r), false).is_err() {
                     continue;
                 }
+                coop.hidden.insert(FormId(r));
+                changed.write(nvf_play::RefChanged::new(r));
                 info!("co-op: {} is not in the host's world here: hidden{}", g.data.name(FormId(r)), if host.is_none() { " (away from the host)" } else { "" });
-                let _ = sim.world.set_enabled(FormId(r), false);
             }
         }
         _ => coop.unheard.clear(),

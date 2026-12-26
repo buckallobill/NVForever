@@ -13,7 +13,8 @@
 //!   host's actors there where the host's AI has them (`Residents::simulated_undrawn`,
 //!   sent on the actor stream as the drawn ones are, `share_npcs`).
 //!
-//! A guest in the host's drawn cells adds nothing. Doors and fast travel move only the
+//! A guest near the edge of the host's drawn cells can see into undrawn cells.
+//! Doors and fast travel move only the
 //! one who uses them; a script moving the host's player takes everyone (`leash`).
 
 use super::*;
@@ -161,15 +162,18 @@ pub(super) fn coop_areas(
             }
             Place::Exterior(w) => {
                 let same_world = here == s.place && w == world.world && streamer.interior.is_none();
-                // In the host's drawn cells: simulated there already.
-                if same_world && streamer.loaded.contains_key(&centre) {
-                    continue;
-                }
-                let around = guest_cells(s.feet, same_world, |c| streamer.loaded.contains_key(c));
+                // Even a guest standing in a drawn cell can see across its edge.
+                let drawn = same_world && streamer.loaded.contains_key(&centre);
+                let reach = if drawn { super::HIDE_REACH } else { super::replication::REACH };
+                let around = guest_cells(s.feet, reach, same_world, |c| streamer.loaded.contains_key(c));
                 if around.is_empty() {
                     continue;
                 }
                 areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
+                if drawn {
+                    // Still in the host's area: nothing new for its scripts or the log.
+                    continue;
+                }
                 if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
@@ -246,8 +250,8 @@ pub(super) fn coop_areas(
 }
 
 /// [design] Filter the reach set in place. The host's grid matters only in its own world.
-fn guest_cells(feet: [f32; 3], same_world: bool, drawn: impl Fn(&(i32, i32)) -> bool) -> BTreeSet<(i32, i32)> {
-    let mut around = exterior_cells_within_reach(feet, super::replication::REACH);
+fn guest_cells(feet: [f32; 3], reach: f32, same_world: bool, drawn: impl Fn(&(i32, i32)) -> bool) -> BTreeSet<(i32, i32)> {
+    let mut around = exterior_cells_within_reach(feet, reach);
     if same_world {
         around.retain(|c| !drawn(c));
     }
@@ -323,7 +327,7 @@ mod tests {
         for feet in [[0.0; 3], [-1.0, 2048.0, 0.0], [-4097.0, -4097.0, 0.0]] {
             for same in [true, false] {
                 let old: BTreeSet<_> = exterior_cells_within_reach(feet, replication::REACH).into_iter().filter(|c| !same || !drawn(c)).collect();
-                assert_eq!(guest_cells(feet, same, drawn), old);
+                assert_eq!(guest_cells(feet, replication::REACH, same, drawn), old);
             }
         }
     }
