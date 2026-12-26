@@ -605,8 +605,25 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     let reopened = send(&mut world, &[Msg::Open { net }]);
     assert!(reopened.contains(&(1, Msg::Trunk { net, items: vec![(item.0, 3)] })));
     assert_eq!(host.test_trunk_id(t), Some(trunk));
+    // A journal offer made while the trunk exists is still reversible.
+    // Despawn after the menu closes but before the acceptance arrives.
+    use crate::coop_vehicles::TrunkPacket;
+    world.resource_mut::<Tables>().trunk_peers.push(1);
+    let extra = fnv_sim::inventory::Extra { mods: 3, condition: Some(0.4), magazine: Some(5), ..default() };
+    let ask = CoopVehicles::test_store(net, host.trunk_identity(net).unwrap(), item, extra);
+    let offer = send(&mut world, &[ask, Msg::Close { net }]);
+    let accept = offer.into_iter().find_map(|(to, m)| match m {
+        Msg::Journal(TrunkPacket::Ready(id, ticket)) if to == 1 && ticket != 0 =>
+            Some(Msg::Journal(TrunkPacket::Accept(id, ticket))),
+        _ => None,
+    }).unwrap();
     host.lock().retire_vehicle(t);
-    assert!(send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
+    let retired = send(&mut world, std::slice::from_ref(&accept));
+    assert!(retired.contains(&(game::EVERYONE, Msg::Gone { net })));
+    for replies in [retired, send(&mut world, &[accept])] {
+        assert!(replies.iter().any(|(to, m)| *to == 1
+            && matches!(m, Msg::Journal(TrunkPacket::Decision(_, _, groups, _)) if groups.is_empty())));
+    }
     assert!(!send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
 }
 

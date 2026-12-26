@@ -185,6 +185,7 @@ pub fn add_save_hook(app: &mut App, h: SaveHook) {
     app.world_mut().resource_mut::<SaveHooks>().0.push(h);
 }
 
+use crate::coop_vehicles::{CoopVehicles, WrittenTrunks};
 pub use fnv_save::{CoopEngine, EngineSnapshot};
 
 /// Players 2–4's engine part: kept from the save loaded and written into the next one
@@ -243,6 +244,8 @@ struct PilotReload;
 /// Begin an independent Pilot run in the same app. The caller starts a covered travel
 /// to the save's place; the normal script and engine load stages apply the snapshots.
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
+    let mut load = load;
+    CoopVehicles::unproject(&mut load.body, world.get_resource::<crate::codemods::Launch>().is_some_and(crate::codemods::Launch::has_vehicle_provider));
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
     // What the console still held for the game being left is dropped before the new one
@@ -432,6 +435,7 @@ struct Unwritten {
 
 /// A file written on the writer thread: body and thumbnail bytes, or why not.
 struct Written {
+    trunks: WrittenTrunks,
     path: PathBuf,
     kind: SaveKind,
     result: Result<(usize, usize), String>,
@@ -553,6 +557,8 @@ impl Plugin for SavePlugin {
                 .add_systems(RenderGraph, finish_save_shot.in_set(RenderGraphSystems::Finish));
         }
         if let Some(load) = app.world_mut().remove_resource::<PendingLoad>() {
+            let mut load = load;
+            CoopVehicles::unproject(&mut load.body, app.world().get_resource::<crate::codemods::Launch>().is_some_and(crate::codemods::Launch::has_vehicle_provider));
             let (engine, scripts) = load.into_parts();
             app.insert_resource(engine);
             app.insert_resource(scripts);
@@ -1004,6 +1010,10 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         None => OwnedObjects::take(world),
     };
     (body.codemod_vehicles_v1, body.surfaces_v1) = (objects.vehicles, objects.surfaces);
+    // Even a visiting player's journal belongs to the live character.
+    if let Some(share) = world.get_resource::<CoopVehicles>() {
+        share.save_trunks(&mut body);
+    }
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -1355,12 +1365,17 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         let _inside = crate::waits::SAVE_FILE.enter();
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
+            let trunks = match &u.body {
+                UnwrittenBody::Pending(body) => CoopVehicles::written_trunks(&body.engine),
+                #[cfg(test)]
+                UnwrittenBody::Bytes(_) => Vec::new(),
+            };
             let result = u.body.into_bytes().and_then(|bytes| {
                 fnv_save::write(&u.path, &u.header, &png, &bytes, u.kind != SaveKind::Manual)
                     .map(|()| (bytes.len(), png.len()))
                     .map_err(|e| e.to_string())
             });
-            let _ = tx.send(Written { path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
+            let _ = tx.send(Written { trunks, path: u.path, kind: u.kind, result, refs: u.refs, t0: u.t0, snapshot_ms: u.snapshot_ms });
         }
     }));
 }
@@ -1410,6 +1425,11 @@ fn report_written(world: &mut World) {
         world.resource_mut::<SaveWrites>().in_flight -= 1;
         let line = match &d.result {
             Ok((bytes, shot)) => {
+                if !d.trunks.is_empty() {
+                    if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {
+                        share.mark_written(&d.trunks);
+                    }
+                }
                 let kind = format!("{:?}", d.kind).to_lowercase();
                 let thumb = if *shot > 0 { format!("thumbnail {THUMB_W}x{THUMB_H} ({shot} bytes PNG)") } else { "no thumbnail".into() };
                 info!("save: wrote {} ({kind}, {bytes} bytes, {} changed references), {thumb} in {:.0} ms (snapshot {:.0} ms)", d.path.display(), d.refs, d.t0.elapsed().as_secs_f64() * 1e3, d.snapshot_ms);
@@ -1695,6 +1715,9 @@ fn apply_engine(world: &mut World) {
     if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
         rt.game.set_load_order_changed(order.is_some());
         rt.game.senses.first_person = !e.third_person;
+    }
+    if let Some(mut share) = world.get_resource_mut::<CoopVehicles>() {
+        share.load_trunks(&e);
     }
     world.insert_resource(CoopEngineState(e.coop.clone()));
     // An act under way does not go on in the loaded game, and the save's view stands (#9523).

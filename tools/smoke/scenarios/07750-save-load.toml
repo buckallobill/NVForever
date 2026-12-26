@@ -2,7 +2,7 @@
 name = "save-load"
 source = "owner 2026-10-15: save and load (docs/design/save-load.md): the second half of the round trip: --load the save save-write made and find its changes"
 areas = ["save"]
-paths = ["engine/nvf-play/src/save.rs", "crates/fnv-save/", "crates/fnv-game/src/game.rs", "crates/fnv-sim/src/world.rs"]
+paths = ["engine/nvf-play/src/coop_vehicles/journal.rs", "engine/nvf-play/src/coop_vehicles.rs", "engine/nvf-play/src/save.rs", "crates/fnv-save/", "crates/fnv-game/src/game.rs", "crates/fnv-sim/src/world.rs"]
 env = { NVFOREVER_HOME = "save-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "12:player.getitemcount Stimpak;12.5:0010A202.getdisabled;13:player.getav luck;13.5:player.getpos x;14:close" }
 args = ["--play", "--load", "smoke-roundtrip"]
 run_seconds = 18

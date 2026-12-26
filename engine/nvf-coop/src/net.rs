@@ -128,6 +128,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Optional, per link. Only offered with a vehicle provider.
+pub const TRUNK_FEATURE: u32 = features::TRUNK_JOURNAL;
 /// Negotiated optional push that threw a player down (`engine/nvf-coop/features/shove.wire`).
 pub const SHOVE_FEATURE: u32 = features::SHOVE;
 /// Negotiated optional word of which character and which run a guest is
@@ -1653,6 +1655,11 @@ impl Session {
     /// game without any, else whether a mod gives riders poses.
     pub fn with_game_mods(mut self, poses: Option<bool>) -> Self {
         self.offer.game_mods(poses);
+        self
+    }
+
+    pub fn with_trunks(mut self, enabled: bool) -> Self {
+        self.offer.trunks(enabled);
         self
     }
 

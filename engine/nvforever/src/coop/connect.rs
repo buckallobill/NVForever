@@ -226,7 +226,7 @@ fn host_info(name: &str, o: &HostOptions, place: &str, friendly_fire: bool) -> H
 /// A host's link on `port`, every network, and its control, with the host's choices.
 /// `again`: the online code and secret of the lobby a load restarted (the port may still be
 /// the old run's for a moment: tried for a few seconds).
-pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, friendly_fire: bool, again: Option<&(String, String)>, share_poses: Option<bool>) -> Result<(Link, Control), String> {
+pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, friendly_fire: bool, again: Option<&(String, String)>, mods: (Option<bool>, bool)) -> Result<(Link, Control), String> {
     let tries = if again.is_some() || std::env::var_os(HOST_ENV).is_some() { 40 } else { 1 };
     let mut socks = Sockets::host(port, Scope::All);
     for _ in 1..tries {
@@ -252,7 +252,7 @@ pub(super) fn host_link(port: u16, name: &str, o: &HostOptions, place: &str, fri
     }
     info!("co-op: hosting on UDP port {port} (encrypted; this game's key {})", stack.identity().fingerprint());
     let admission = stack.admission();
-    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission)).with_game_mods(share_poses)).map_err(|e| e.to_string())?;
+    let link = Link::new(Session::host_on(Box::new(stack), Box::new(admission)).with_game_mods(mods.0).with_trunks(mods.1)).map_err(|e| e.to_string())?;
     link.set_join_profile(nvf_build::describe(), &plugins());
     link.set_name(name);
     Ok((link, control))
@@ -275,7 +275,7 @@ pub(super) fn network_side(service: &str, port: u16, name: &str, o: &HostOptions
 
 /// A guest's link to the host `at` names (an online code, an address code, or an address),
 /// with the lobby's password (empty: none; the service checks it for an online code).
-pub(super) fn guest_link(at: &str, name: &str, password: &str, share_poses: Option<bool>) -> Result<(Link, Control, Option<u16>), Box<nvf_coop::join_error::JoinError>> {
+pub(super) fn guest_link(at: &str, name: &str, password: &str, mods: (Option<bool>, bool)) -> Result<(Link, Control, Option<u16>), Box<nvf_coop::join_error::JoinError>> {
     use nvf_coop::join_error::{AuthOrCodeKind, JoinError};
 
     let my_plugins = plugins();
@@ -294,7 +294,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str, share_poses: Opti
         info!("co-op: joining online code {at} through {service} as {name} (encrypted; this game's key {fp})");
         let admission = stack.admission();
         let s = Session::join_on(Box::new(stack), Box::new(admission), &[stack::ONLINE_HOST], 0, name, token);
-        let link = Link::new(s.with_game_mods(share_poses)).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
+        let link = Link::new(s.with_game_mods(mods.0).with_trunks(mods.1)).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
         link.set_join_profile(nvf_build::describe(), &my_plugins);
         return Ok((link, control, None));
     }
@@ -318,7 +318,7 @@ pub(super) fn guest_link(at: &str, name: &str, password: &str, share_poses: Opti
     let (stack, control) = Stack::guest(socks, me, key);
     let admission = stack.admission();
     let s = Session::join_on(Box::new(stack), Box::new(admission), &candidates, key, name, token);
-    let link = Link::new(s.with_game_mods(share_poses)).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
+    let link = Link::new(s.with_game_mods(mods.0).with_trunks(mods.1)).map_err(|e| Box::new(JoinError::other(e.to_string())))?;
     link.set_join_profile(nvf_build::describe(), &my_plugins);
     Ok((link, control, lan_port))
 }
@@ -333,7 +333,7 @@ const OLD_PORT_TRIES: u32 = 12;
 /// way still know the path, and to no host but the one that proves the same key. Without
 /// that port (still held, or taken) it asks from another: enough on a network that lets the
 /// host's answers in from any of this PC's ports.
-pub(super) fn guest_link_again(r: &stack::Resume, name: &str, share_poses: Option<bool>) -> Result<(Link, Control), String> {
+pub(super) fn guest_link_again(r: &stack::Resume, name: &str, mods: (Option<bool>, bool)) -> Result<(Link, Control), String> {
     let to = [r.host];
     let mut socks = Sockets::guest_on(&to, r.v4.unwrap_or(0), r.v6.unwrap_or(0));
     for _ in 1..OLD_PORT_TRIES {
@@ -358,7 +358,7 @@ pub(super) fn guest_link_again(r: &stack::Resume, name: &str, share_poses: Optio
     let mut s = Session::join_on(Box::new(stack), Box::new(admission), &to, 0, name, token);
     // The network thread can receive a welcome as soon as it starts.
     s.set_join_profile(nvf_build::describe(), &plugins());
-    let link = Link::new(s.with_game_mods(share_poses)).map_err(|e| e.to_string())?;
+    let link = Link::new(s.with_game_mods(mods.0).with_trunks(mods.1)).map_err(|e| e.to_string())?;
     Ok((link, control))
 }
 

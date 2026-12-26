@@ -1595,6 +1595,12 @@ impl Phase2dBridge {
         }
     }
 
+    pub(crate) fn trunk_identity(&self, net: u64) -> Option<String> {
+        let st = self.lock();
+        let v = st.vehicles.get(&HandleToken::new(net)?)?;
+        Some(crate::coop_vehicles::trunk_key(&v.owner.mod_id, v.object.as_ref().map(|o| o.persist_id.as_str()), &v.vehicle_key))
+    }
+
     /// Settle an accepted transfer even if the mod has since withdrawn the car.
     /// Never open a view or allocate a new container for a withdrawn vehicle.
     pub(crate) fn settlement_trunk(&self, net: u64, sim: &crate::sim::SimState) -> Option<FormId> {

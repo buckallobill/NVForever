@@ -676,6 +676,19 @@ pub(super) fn pump(
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names || tables.chat != chat || tables.chat_peers != chat_peers {
         (tables.on, tables.me, tables.host, tables.names, tables.chat, tables.chat_peers) = (on, me, host, names, chat, chat_peers);
     }
+    if on && coop.share_trunks && link.supports_peer(0, nvf_coop::net::TRUNK_FEATURE) {
+        let peers = if host {
+            (1..=nvf_coop::net::MAX_GUESTS as u8)
+                .filter(|&id| link.supports_peer(id, nvf_coop::net::TRUNK_FEATURE)).collect()
+        } else {
+            vec![0]
+        };
+        if tables.trunk_peers != peers {
+            tables.trunk_peers = peers;
+        }
+    } else if !tables.trunk_peers.is_empty() {
+        tables.trunk_peers.clear();
+    }
     // The guests' actors in this world, for the host's party-mode reach checks.
     let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
     if tables.actors != actors {
@@ -740,6 +753,10 @@ pub(super) fn pump(
         // its table [`game::EVERYONE`] goes to all.
         let to = (observer || host && matches!(g, game::PARTY | game::CHAT | game::VEHICLES | game::SURFACES))
             .then(|| u8::try_from(table).ok()).flatten();
+        if g == game::VEHICLES && nvf_play::coop_vehicles::is_journal(&action.blob)
+            && !tables.trunk_peers.contains(&to.unwrap_or(0)) {
+            continue;
+        }
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -779,6 +796,10 @@ pub(super) fn pump(
             {
                 on_foot(&mut tables, if host { id } else { 0 }, &a.blob);
             }
+            continue;
+        }
+        if a.game == game::VEHICLES && nvf_play::coop_vehicles::is_journal(&a.blob)
+            && !tables.trunk_peers.contains(&if host { id } else { 0 }) {
             continue;
         }
         if a.game == game::VEHICLE_SEATS && !link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
