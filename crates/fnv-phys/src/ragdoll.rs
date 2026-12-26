@@ -1569,6 +1569,33 @@ impl PhysWorld {
         body.colliders().iter().filter_map(|&h| self.w.colliders.get(h)).map(|co| co.compute_aabb()).map(|a| (a.mins, a.maxs)).reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
     }
 
+    /// Pull a limp body along: the momentum [`PhysWorld::push_ragdoll`] gives its body nearest to `point` for `dv`
+    /// (game units per second), shared by all of them. One velocity for the whole turns nothing, however often it is
+    /// repeated. Returns false without a ragdoll.
+    pub fn tow_ragdoll(&mut self, id: u32, point: [f32; 3], dv: [f32; 3]) -> bool {
+        let (at, delta) = (vec3(point) * self.k, vec3(dv) * self.k);
+        if !at.is_finite() || !delta.is_finite() {
+            return false;
+        }
+        self.rouse_ragdoll(id);
+        self.unsettle_ragdoll(id);
+        let Some(r) = self.ragdolls.get(&id) else { return false };
+        let parts = r.bodies.iter().flatten().filter_map(|&h| self.w.bodies.get(h)).filter(|b| b.is_dynamic());
+        let total: f32 = parts.clone().map(|b| b.mass()).sum();
+        let distance = |b: &RigidBody| (b.center_of_mass() - at).length_squared();
+        let Some(nearest) = parts.min_by(|a, b| distance(a).total_cmp(&distance(b))) else { return false };
+        if total <= 0.0 {
+            return false;
+        }
+        let change = delta * (nearest.mass() / total);
+        for &h in r.bodies.iter().flatten() {
+            if let Some(b) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) {
+                b.set_linvel(b.linvel() + change, true);
+            }
+        }
+        true
+    }
+
     /// Change the velocity of the ragdoll body nearest to `at` by `dv` (game units per
     /// second), as a hit there does: the body's own velocity changes by `dv` whatever its
     /// mass, and it is turned as a blow at `at` turns it, by at most [`MAX_PUSH_SPIN`] (a
@@ -2389,6 +2416,14 @@ mod query_refresh_lifecycle_tests {
         let head = Iso { translation: [0.0, 0.0, 85.0], rotation: Iso::IDENTITY.rotation };
         let report = world.add_ragdoll(&RagdollStart { form_id: 0x14, ragdoll: &rag, scale: 1.0, nodes: &[pelvis, head], velocity: [0.0; 3], parts: &[], asleep: false });
         assert_eq!(report.bodies, 2);
+        for _ in 0..12 {
+            assert!(world.tow_ragdoll(0x14, [6.0, 0.0, 50.0], [0.0, 60.0, 0.0]));
+        }
+        for b in world.ragdolls[&0x14].bodies.iter().flatten() {
+            let body = &world.w.bodies[*b];
+            assert_eq!(body.angvel(), Vector::ZERO);
+            assert!((body.linvel().y / world.k - 360.0).abs() < 0.01);
+        }
         // High speed (2000 u/s) + forward pitch-over spin (6 rad/s about +Y): no clamp under 3000 u/s.
         assert!(world.set_ragdoll_rigid_velocity(0x14, [0.0, 0.0, 50.0], [2000.0, 0.0, 200.0], [0.0, 6.0, 0.0]));
         let nodes = world.ragdoll_nodes(0x14).unwrap();

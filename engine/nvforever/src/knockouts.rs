@@ -283,7 +283,16 @@ fn show_knockouts(
                         // Its ragdoll starts yet: with this throw.
                         c.velocity = std::array::from_fn(|i| c.velocity[i] + dv[i]);
                     } else if let Some((pelvis, _)) = pelvis_head(rig, &globals) {
-                        pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point: nvf_play::space::to_game(pelvis), dv });
+                        let point = nvf_play::space::to_game(pelvis);
+                        // A body a mod pulls along, a push at a time: a blow at the pelvis each time wound it up.
+                        let held = rt.game.extra.get(&id).is_some_and(|e| e.unconscious)
+                            && rt.game.knockout(id).is_some_and(|k| k.pushed);
+                        let towed = held && phys.as_deref_mut().is_some_and(|p| {
+                            p.world.mod_physics && p.world.tow_ragdoll(r.0, point, dv)
+                        });
+                        if !towed {
+                            pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point, dv });
+                        }
                     }
                 }
                 // A script moved it: it gets up there.
