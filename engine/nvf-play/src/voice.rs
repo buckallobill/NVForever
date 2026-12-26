@@ -1056,7 +1056,7 @@ impl Plugin for VoicePlugin {
             .init_resource::<VoiceState>()
             .add_audio_source::<Panned<AudioSource>>()
             .add_audio_source::<Panned<PcmSound>>()
-            .add_systems(Update, (load, hook, place_limp, play).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (load, hook, place_limp.run_if(crate::codemods::host_active), play).chain().in_set(PlaySet::Ui))
             .add_systems(Last, report);
         crate::settings::add_setting(
             app,

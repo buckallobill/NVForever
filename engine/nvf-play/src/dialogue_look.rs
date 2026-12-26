@@ -369,11 +369,11 @@ fn face_speaker(
     let active = if let Some((g, conv)) = game.and_then(|g| g.dialogue.as_ref().map(|c| (g, c))) {
         let actor = conv.through.unwrap_or(conv.actor);
         let choosing = conv.line.is_none() && !conv.choices.is_empty() && !crate::dialogue::held(g);
-        Some((actor, g.data.name(actor), conv.through.is_some(), choosing))
+        Some((actor, None, conv.through.is_some(), choosing))
     } else if let Some((world_npc, speaker_name, speaking)) =
         p2c.as_deref().and_then(|b| b.active_dialogue_world_npc())
     {
-        Some((FormId(world_npc), speaker_name, false, !speaking))
+        Some((FormId(world_npc), Some(speaker_name), false, !speaking))
     } else {
         None
     };
@@ -399,6 +399,7 @@ fn face_speaker(
         return;
     }
     if view.talk.as_ref().is_none_or(|t| t.actor != actor) {
+        let actor_name = actor_name.unwrap_or_else(|| game.expect("stock conversation").data.name(actor));
         view.talk = Some(Talk { actor, name: actor_name, opened: false, choosing: false, ease: None, elapsed: 0.0, framing: None });
     }
     let talk = view.talk.as_mut().expect("set above");

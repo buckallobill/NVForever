@@ -136,6 +136,9 @@ fn labelled(own: &str, label: &str) -> (String, String) {
 /// key` with the last three once for each line: each line's key, named for the device in
 /// use, and word. `None` for an ordinary word. The verb may be empty: the lines alone.
 pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, String)>)> {
+    if !action.contains(crate::hud_widget::MARK) {
+        return None;
+    }
     let parts: Vec<&str> = action.split(crate::hud_widget::MARK).collect();
     let (verb, rest) = parts.split_first()?;
     if rest.is_empty() || !rest.len().is_multiple_of(3) {
@@ -218,7 +221,7 @@ impl Plugin for VehiclePromptPlugin {
                 .in_set(crate::PlaySet::Activation)
                 .after(crate::activate::find_target)
                 .before(crate::quick_loot::follow)
-                .run_if(in_state(crate::PlayState::Playing)),
+                .run_if(crate::codemods::host_active_or_standalone).run_if(in_state(crate::PlayState::Playing)),
         );
     }
 }

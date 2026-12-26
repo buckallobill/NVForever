@@ -767,10 +767,14 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
             .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
             .add_plugins(vehicle_prompt::VehiclePromptPlugin)
-            .add_plugins(codemod_ride::CodemodRidePlugin)
-            .add_plugins(vehicle_custom::VehicleCustomPlugin)
+            .init_resource::<codemod_ride::RideToggle>()
+            .init_resource::<vehicle_custom::VehicleCustomState>()
             .add_plugins(codemod_p4b::CodemodPhase4bPlugin)
             .add_plugins(codemod_p4c_bridge::CodemodPhase4cBridgePlugin);
+        // Nothing to ride or tune without code mods.
+        if app.world().contains_resource::<codemod_p2d::Phase2dBridge>() {
+            app.add_plugins((codemod_ride::CodemodRidePlugin, vehicle_custom::VehicleCustomPlugin));
+        }
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

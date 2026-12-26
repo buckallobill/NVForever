@@ -68,7 +68,7 @@ fn line_of(rule: &BlendRule, info: &wgpu::AdapterInfo) -> Option<String> {
 }
 
 /// Ask the rule once the renderer is there; run until [`BlendRule`] is.
-pub(crate) fn hear(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>) {
+pub(crate) fn hear(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>, mods: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>) {
     let Some(info) = info else { return };
     let windows = cfg!(windows);
     let rule = rule_of(&info, windows, windows && crate::wine::version().is_some(), known_crash_key());
@@ -78,7 +78,9 @@ pub(crate) fn hear(mut commands: Commands, info: Option<Res<RenderAdapterInfo>>)
     if rule.refuses() {
         // Heard in the run's first Update, before the renderer specializes its first pipeline.
         nvf_assets::nif_material::refuse_surface_weather();
-        info!("surface weather: left out of the shaders on this graphics driver for a known crash; a mod's wet ground, snow and dust are not drawn");
+        if mods.is_some() {
+            info!("surface weather: left out of the shaders on this graphics driver for a known crash; a mod's wet ground, snow and dust are not drawn");
+        }
     }
     commands.insert_resource(rule);
 }

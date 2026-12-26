@@ -1836,19 +1836,21 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         restart_required: false,
     };
     app.init_resource::<DustQuality>();
-    add_choice_list(
-        app,
-        Setting {
-            key: "volumetric-dust", group: dust.category, label: dust.label,
-            note: if dust.restart_required {
-                "Restart to apply the new dust quality."
-            } else {
-                "High lights drifting dust and softens contact with the ground. Off and Low use simple puffs."
+    if app.world().contains_resource::<nvf_play::codemod_p2d::Phase2dBridge>() {
+        add_choice_list(
+            app,
+            Setting {
+                key: "volumetric-dust", group: dust.category, label: dust.label,
+                note: if dust.restart_required {
+                    "Restart to apply the new dust quality."
+                } else {
+                    "High lights drifting dust and softens contact with the ground. Off and Low use simple puffs."
+                },
+                switches: "", get: |_| false, set: |_, _| {}, slider: None,
             },
-            switches: "", get: |_| false, set: |_, _| {}, slider: None,
-        },
-        dust.widget,
-    );
+            dust.widget,
+        );
+    }
     // Volumetric clouds: a list of Off and its levels [design, 2026-11-23: 7
     // or fewer values]; the INI's older on/off still loads, on as Normal.
     add_choice_list(
@@ -4344,7 +4346,10 @@ dlss-model=Preset K
     #[test]
     fn volumetric_dust_is_live_and_round_trips_all_choices() {
         let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
-        let mut app = rows_app();
+        assert!(rows_app().world().resource::<Settings>().index("volumetric-dust").is_none(), "only code mods raise dust");
+        let mut app = App::new();
+        app.insert_resource(Graphics::preset(graphics::Preset::Vanilla)).init_resource::<nvf_play::codemod_p2d::Phase2dBridge>();
+        register_graphics(&mut app);
         let i = row(&app, "volumetric-dust");
         let list = app.world().resource::<Settings>().choices(i).unwrap();
         assert_eq!((list.names)(app.world()), ["Off", "Low", "High"]);

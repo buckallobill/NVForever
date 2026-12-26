@@ -3012,6 +3012,7 @@ impl Plugin for CombatPlugin {
                 Update,
                 crate::vehicle_hits::apply_vehicle_hits
                     .in_set(CombatSteps)
+                    .run_if(crate::codemods::host_active_or_standalone)
                     .after(fly_remote)
                     .after(remote_hits)
                     .after(apply_codemod_projectile_impacts)
@@ -8190,7 +8191,7 @@ fn actor_attacks(
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
         // A strong blow, a power attack or a large creature's throws the player off the
         // bike (`crate::codemod_ride`); one the guard stopped does not.
-        if b.target == FormId::PLAYER_REF && (!blocked || guard_broken) && r.as_ref().is_some_and(|r| !r.died && !r.knocked_out) {
+        if b.target == FormId::PLAYER_REF && (!blocked || guard_broken) && r.as_ref().is_some_and(|r| !r.died && !r.knocked_out) && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
             // A power attack, as the guard reads it (`ActorStrike::anim`).
             let power_attack = b.anim.is_some();
             let large = b.creature_damage.is_some_and(|d| d >= crate::codemod_ride::KNOCK_LARGE_CREATURE_DAMAGE);
@@ -9233,7 +9234,7 @@ fn fly(
                 // A blast that would lay the player down throws them off the bike, and a
                 // tuned ride judges any that could (`crate::codemod_ride`; the rules refuse
                 // the knockdown while seated).
-                if target == FormId::PLAYER_REF && chance > 0.0 && !r.died {
+                if target == FormId::PLAYER_REF && chance > 0.0 && !r.died && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.codemods.is_some()) {
                     queue_ride_knock(
                         &mut feedback,
                         crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: rolled, power_attack: false, blast: Some((b.damage, b.distance)) },

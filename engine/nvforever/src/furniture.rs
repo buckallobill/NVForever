@@ -975,7 +975,7 @@ pub fn drive_actors(
             }
             f.release(on.plan.furniture, on.who.reference);
             if down {
-                info!("furniture: {:08X} is off {:08X} at once (dead, knocked out or down in a mod's rig)", on.who.reference, on.plan.furniture);
+                info!("furniture: {:08X} is off {:08X} at once (dead or knocked out)", on.who.reference, on.plan.furniture);
             } else {
                 f.stats.stood += 1;
                 info!("furniture: {:08X} is off {:08X} at once (moved by a script, or hours passed)", on.who.reference, on.plan.furniture);

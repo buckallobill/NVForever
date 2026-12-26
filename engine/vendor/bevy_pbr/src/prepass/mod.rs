@@ -1441,6 +1441,10 @@ fn nvf_forward_colour(
     main?.get(entity).copied()
 }
 
+/// Hold forward depth while a modded model's colour pipeline is pending.
+#[derive(Resource)]
+pub struct HoldColdDepth;
+
 pub fn queue_prepass_material_meshes(
     render_mesh_instances: Res<RenderMeshInstances>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -1454,7 +1458,7 @@ pub fn queue_prepass_material_meshes(
     views: Query<(&ExtractedView, &RenderVisibleEntities)>,
     specialized_material_pipeline_cache: Res<SpecializedPrepassMaterialPipelineCache>,
     // NVForever cold skins: compare with the colour pass of this same view.
-    main_pipelines: Res<crate::SpecializedMaterialPipelineCache>,
+    (main_pipelines, hold_depth): (Res<crate::SpecializedMaterialPipelineCache>, Option<Res<HoldColdDepth>>),
     pipelines: Res<PipelineCache>,
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
@@ -1521,10 +1525,12 @@ pub fn queue_prepass_material_meshes(
 
         // NVForever cold skins: iter_to_queue also yields pending entries that
         // just left this view. Don't put them back in a retained bin after removal.
-        view_pending_prepass_mesh_material_queues.prev_frame.retain(|&(entity, main)| {
-            render_visible_mesh_entities.entity_pair_is_visible(entity, main)
+        let main = hold_depth.as_ref().and_then(|_| {
+            view_pending_prepass_mesh_material_queues.prev_frame.retain(|&(entity, main)| {
+                render_visible_mesh_entities.entity_pair_is_visible(entity, main)
+            });
+            main_pipelines.get(&extracted_view.retained_view_entity)
         });
-        let main = main_pipelines.get(&extracted_view.retained_view_entity);
 
         // Now iterate through all newly-visible entities and those needing respecialization.
         for (render_entity, visible_entity) in dirty_specializations.iter_to_queue(

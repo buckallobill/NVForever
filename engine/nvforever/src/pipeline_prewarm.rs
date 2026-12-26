@@ -74,7 +74,9 @@ impl Plugin for PipelinePrewarmPlugin {
             info!("pipeline prewarm: off (NVF_PIPELINE_PREWARM=0)");
             return;
         }
-        model::install(app);
+        if app.world().contains_resource::<nvf_play::codemod_p2d::Phase2dBridge>() {
+            model::install(app);
+        }
         // Before this frame's culling, so the frame the screen comes down on is culled
         // already (the marks' removal is applied at the sync point Bevy puts before it).
         app.init_resource::<SavedRanges>()

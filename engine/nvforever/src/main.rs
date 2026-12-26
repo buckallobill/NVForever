@@ -1764,12 +1764,12 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .run_if(resource_exists::<GameData>),
     )
     .init_resource::<vehicle_passengers::grips::Hands>()
-    .add_systems(First, vehicle_passengers::grips::restore)
+    .add_systems(First, vehicle_passengers::grips::restore.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>))
     .init_resource::<vehicle_passengers::motion::History>()
-    .add_systems(PreUpdate, vehicle_passengers::motion::restore)
+    .add_systems(PreUpdate, vehicle_passengers::motion::restore.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>))
     .add_systems(
         PostUpdate,
-        vehicle_passengers::lock_seated_rigs
+        vehicle_passengers::lock_seated_rigs.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>)
             .after(nif_mirror::MirrorSystems)
             .before(bevy::transform::TransformSystems::Propagate),
     );
@@ -1811,7 +1811,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
             vehicle_passengers::follow_guest_seat
                 .after(vehicle_passengers::drive_passengers)
                 .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>),
-        ),
+        ).run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>),
     );
 }
 
@@ -3139,7 +3139,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
     .init_resource::<vehicle_lights::VehicleLightsState>()
     .init_resource::<vehicle_paint::VehiclePaintState>()
-    .add_systems(PostUpdate, vehicle_paint::hold_unpainted.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
+    .add_systems(PostUpdate, vehicle_paint::hold_unpainted.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate))
     .init_resource::<vehicle_dents::VehicleDentsState>()
     .init_resource::<vehicle_passengers::VehiclePassengersState>()
     .init_resource::<codemod_hud::CodemodHudState>()
@@ -3156,8 +3156,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     )
     .add_plugins(register_codemod_asset_consumers)
     .add_plugins(nvf_play::camera_attach::CameraAttachPlugin)
-    .add_systems(PostUpdate, codemod_vehicles::view_move_cars.before(nvf_play::view_ease::ViewEaseSet))
-    .add_systems(Update, codemod_vehicles::ragdoll_over_cars)
+    .add_systems(PostUpdate, codemod_vehicles::view_move_cars.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>).before(nvf_play::view_ease::ViewEaseSet))
+    .add_systems(Update, codemod_vehicles::ragdoll_over_cars.run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>))
     .add_systems(PostUpdate, camera_anchor::resolve
                 .after(nvf_play::camera_attach::CameraWantSet)
                 .after(crate::nif_mirror::MirrorSystems)
@@ -3368,7 +3368,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
         app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
-        app.add_plugins(surface_draw::SurfaceDrawPlugin);
+        if app.world().contains_resource::<nvf_play::codemod_p2d::Phase2dBridge>() {
+            app.add_plugins(surface_draw::SurfaceDrawPlugin);
+            if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render.insert_resource(bevy::pbr::HoldColdDepth);
+            }
+        }
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
