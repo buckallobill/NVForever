@@ -10251,10 +10251,8 @@ impl<'a> Game<'a> {
         crate::armwrestle_table::ensure(self);
         // The references of a reset cell run their OnReset blocks, before OnLoad
         // (`crate::respawn`).
-        if !self.world_logic_off {
-            for c in reset {
-                self.cell_reset_blocks(c);
-            }
+        for c in reset {
+            self.cell_reset_blocks(c);
         }
         // Actors of the new cells choose their package at the next tick, and dress now.
         self.package_scan_due = 0.0;
