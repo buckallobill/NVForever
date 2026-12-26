@@ -1347,7 +1347,7 @@ pub(crate) fn watch(
                             let moved = Vec2::new(feet[0] - player.feet[0], feet[1] - player.feet[1]).length();
                             let (low, lay_low) = (got.0[2] - player.feet[2], want.0[2] - player.feet[2]);
                             player.heading = heading;
-                            kd.relaid = true;
+                            kd.relaid = d.modded;
                             if let Some(p) = phys.as_deref_mut() {
                                 if d.modded {
                                     move_on_support(p, &mut player, feet);

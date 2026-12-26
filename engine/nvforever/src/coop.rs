@@ -4400,6 +4400,8 @@ fn share_npcs(
     // it where it was last seen (Benny went through the Tops' elevator door on
     // the host and stood at the elevator on the guest for good).
     let now_secs = time.elapsed_secs();
+    // Bodies thrown or dragged far go with code mods and Experimental ragdolls; without either it is as before.
+    let careful = phys.as_deref().is_some_and(|p| p.world.careful_falls());
     let sending: HashSet<u32> = npcs.iter().map(|n| n.reference).collect();
     coop.sent_npcs.retain(|r, since| {
         if sending.contains(r) {
@@ -4411,7 +4413,8 @@ fn share_npcs(
         if since.is_none() {
             info!("co-op: {r:08X} not drawn here: sent from where its AI has it for {NPC_LINGER} s");
         }
-        let held = knocked(*r)
+        let held = careful
+            && knocked(*r)
             && ragdolls.as_deref().is_some_and(|saved| saved.rest.contains_key(r))
             && sim.as_deref().is_some_and(|s| s.present(*r));
         keep_lingering(since, now_secs, held)
@@ -4458,14 +4461,16 @@ fn share_npcs(
     }
     // Let go, the body is the engine's until it gets up, and still lies where it was dragged.
     let mut bodies = motion.as_deref().map(|m| m.stunned_at.clone()).unwrap_or_default();
-    if let Some(p) = phys.as_deref() {
+    if let Some(p) = phys.as_deref().filter(|_| careful) {
         for n in npcs.iter().filter(|n| n.has(npc_flag::KNOCKED | npc_flag::DEAD)) {
             if let Some(at) = p.world.first_ragdoll_node(n.reference) {
                 bodies.insert(n.reference, at);
             }
         }
     }
-    at_their_bodies(&mut npcs, &bodies, ragdolls.as_deref());
+    if careful {
+        at_their_bodies(&mut npcs, &bodies, ragdolls.as_deref());
+    }
     // The replication build sends them on its compact stream (`replication`).
     // One not drawn here any more is not known to swim or fly; its leg stays as it was.
     let mut states = Vec::new();

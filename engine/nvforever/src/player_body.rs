@@ -7048,6 +7048,8 @@ fn drive_body(
         state.weapon_aim = None;
         return;
     };
+    // What follows a fall with code mods or Experimental ragdolls; without either it is as before.
+    let careful = phys.world.careful_falls();
     if death.down() || knock.ragdolled() {
         // Dead or knocked down: the clips stop and the ragdoll has the body
         // (`death_cam.rs`, `player_knockdown.rs`). The whole body is drawn, but for its
@@ -7068,8 +7070,10 @@ fn drive_body(
         // The third-person body motion starts again from rest when the body is the player's.
         state.motion.third.reset();
         show_rigs(body, &mut commands, &mut visibility, Seen { body: true, head: death.third_person() || knock.ragdolled() && !(headless && knock.lends_view()), arms: true, weapon: true, mirrored: false }, false, hidden);
-        forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
-        state.motion.settle = SETTLE;
+        if careful {
+            forget_drawn_weapon(&mut state.motion.hands, control.weapon_out);
+            state.motion.settle = SETTLE;
+        }
         return;
     }
     let (time, real) = time;
@@ -7173,7 +7177,7 @@ fn drive_body(
         }
         m.fall_speed = 0.0;
     }
-    if knock.active() || knock.planting() {
+    if careful && (knock.active() || knock.planting()) {
         m.settle = SETTLE;
     } else {
         m.settle = (m.settle - dt).max(0.0);
