@@ -104,3 +104,69 @@ fn the_view_cone_and_the_detected_threshold_follow_their_settings() {
     let bare = Settings::default();
     assert_eq!((bare.view_cone_half, bare.seen_min), (HALF_FIELD_OF_VIEW as f64, 0.0));
 }
+
+#[test]
+fn crime_and_pickpocket_settings_read_a_change_on_their_next_read() {
+    let (data, forms, refs) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+    // Read once: kept. No master sets either; both are seeded (#9723).
+    assert_eq!(g.crime_settings().warning_timer, 5.0);
+    assert_eq!(g.pickpocket_rules().min_chance, 5.0);
+    set(&mut g, "fAITrespassWarningTimer", 9.0);
+    set(&mut g, "fPickPocketMinChance", 25.0);
+    assert_eq!(g.crime_settings().warning_timer, 9.0);
+    assert_eq!(g.pickpocket_rules().min_chance, 25.0);
+}
+
+/// `World::setting_value` and `World::setting_f32` have a script's change; the form store's
+/// own settings are the load order's and do not (#9723). Game code that reads a value from
+/// the form store ignores mods, so it fails here.
+#[test]
+fn no_game_code_reads_a_setting_past_the_run_time_changes() {
+    /// Uses that are right: the names alone, and the menu labels set before any game.
+    const FINE: [&str; 2] = ["forms.settings.keys()", "labels::set(&forms.settings)"];
+    fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                visit(&p, files);
+            } else if p.ends_with("combat/live_settings.rs") {
+                // Combat's own copy, which that file keeps up with the scripts (#9717).
+            } else if p.extension().is_some_and(|x| x == "rs") && !p.file_stem().unwrap().to_string_lossy().ends_with("tests") {
+                files.push(p);
+            }
+        }
+    }
+    /// The code without its test modules, its comments and its spaces, on one line.
+    fn code_of(text: &str) -> String {
+        let (mut code, mut lines) = (String::new(), text.lines().peekable());
+        while let Some(l) = lines.next() {
+            let inline_mod = |n: &&str| n.contains("mod ") && n.ends_with('{');
+            if l == "#[cfg(test)]" && lines.peek().is_some_and(inline_mod) {
+                lines.find(|l| *l == "}");
+            } else if !l.trim().starts_with("//") {
+                code.push_str(&l.replace(' ', ""));
+            }
+        }
+        code
+    }
+    let sample = "a\n#[cfg(test)]\nmod t {\n    x\n}\n// c\nforms\n    .settings\n    .get";
+    assert_eq!(code_of(sample), "aforms.settings.get", "code after a test module is read too");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates/fnv-ai/src", "crates/fnv-extender/src", "crates/fnv-game/src", "engine/nvf-play/src", "engine/nvforever/src"] {
+        visit(&root.join(dir), &mut files);
+    }
+    assert!(files.len() > 300, "the sources are read: {} files", files.len());
+    let mut bad = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let code = FINE.iter().fold(code_of(&text), |c, fine| c.replace(fine, ""));
+        for read in ["forms.setting_f32(", "forms.settings.", "&forms.settings"] {
+            if code.contains(read) {
+                bad.push(format!("{}: {read}", f.display()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "read these through World::setting_value or World::setting_f32: {bad:#?}");
+}

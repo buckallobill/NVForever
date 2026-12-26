@@ -6,6 +6,12 @@ Barter skill known (70 for the report's case; a second skill well below helps); 
 at the keyboard; screenshots of the barter menu
 Spec: #7355, [barter-menu.md](../../spec-notes/barter-menu.md) §4 "Discount"
 
+**Answered** [observed: capture job `p53f_discount_prices_7355`, 2026-12-24]: the discount
+comes first, then the limits; the prices are in barter-menu.md §4. Asked through Chet's
+menu, opened by script at Barter 27, 57, 87 and 117 (screenshots at 27 and 87); Julie
+Farkas's own menu was not opened. NVForever does the same since #9878; what follows is the
+question as it stood before.
+
 `ShowBarterMenu <discount>` lowers what the merchant sells at and raises what it buys at
 by that percentage [documented: GECK wiki ShowBarterMenu]. The barter formula holds a
 bought item at or above its value and a sold one at or below it [documented: GECK wiki

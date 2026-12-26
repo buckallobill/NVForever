@@ -284,7 +284,7 @@ fn queue_enable(commands: &mut Commands, id: String, approved: Option<String>) {
     });
 }
 
-fn queue_config(commands: &mut Commands, id: String, key: String, value: String) {
+pub(super) fn queue_config(commands: &mut Commands, id: String, key: String, value: String) {
     commands.queue(move |world: &mut World| {
         let result = codemods::change_config(world, &id, &key, &value);
         report(world, result, "Code mod setting saved.");

@@ -831,6 +831,13 @@ impl ControlSettings {
             shoulder: [ok(x).unwrap_or(DEFAULT_SHOULDER[0]), ok(z).unwrap_or(DEFAULT_SHOULDER[1])],
         }
     }
+
+    /// How much faster or slower than measured the player sneaks: 1 at the masters' value.
+    /// The measured share ([`crate::player::SNEAK_SPEED_FRACTION`], 0.575) is kept there
+    /// [design: that the speed follows the setting in proportion is hypothesis].
+    pub fn sneak_share(&self) -> f32 {
+        self.sneak_mult / DEFAULT_SNEAK_MULT
+    }
 }
 
 /// The body that shows the player, written by the body each frame (nvforever), read by
@@ -956,7 +963,7 @@ pub fn ease_spot(now: [f32; 3], want: [f32; 3], dt: f32) -> [f32; 3] {
 }
 
 pub fn init_settings(mut commands: Commands, sim: Res<SimState>) {
-    let f = |n: &str| sim.forms.setting_f32(n);
+    let f = |n: &str| sim.world.setting_f32(n);
     let s = ControlSettings::from_settings(f("fMoveSneakMult"), f("fOverShoulderPosX"), f("fOverShoulderPosZ"));
     info!("player controls: the game's bindings; sneak speed × {:.2}, third-person shoulder offset {:?}", s.sneak_mult, s.shoulder);
     commands.insert_resource(s);
@@ -2279,6 +2286,7 @@ mod tests {
         assert!(!c.weapon_out && !c.aiming && !c.aim_latched, "{c:?}");
     }
     include!("control/toggle_pov_tests.rs");
+    include!("control/steep_hill_tests.rs");
     use std::f32::consts::FRAC_PI_2;
 
     #[test]
@@ -2732,6 +2740,14 @@ mod tests {
         assert!(stick_picks_zoom(Vec2::new(0.1, 1.0)) && stick_picks_zoom(Vec2::new(0.0, -0.3)));
         assert!(!stick_picks_zoom(Vec2::new(1.0, 0.9)) && !stick_picks_zoom(Vec2::new(-0.5, 0.0)));
         assert!(!stick_picks_zoom(Vec2::new(0.0, 0.2)), "a small drift decides nothing");
+    }
+
+    #[test]
+    fn a_changed_sneak_setting_scales_the_measured_sneaking_speed() {
+        let of = |v| ControlSettings::from_settings(Some(v), None, None).sneak_share();
+        assert_eq!(of(DEFAULT_SNEAK_MULT), 1.0, "the masters' value keeps the measured speed");
+        assert!((of(DEFAULT_SNEAK_MULT / 2.0) - 0.5).abs() < 1e-6);
+        assert!((of(DEFAULT_SNEAK_MULT * 2.0) - 2.0).abs() < 1e-6);
     }
 
     #[test]

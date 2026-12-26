@@ -87,14 +87,35 @@ pub enum What {
     /// A reload; `round`: one more round of a weapon loaded round by round (the reload clip
     /// again, after the opening clip or the round before).
     Reload { round: bool },
+    /// How it moves from now on, until told otherwise: swimming, in the air, or neither
+    /// (never both).
+    Moves { swimming: bool, in_air: bool },
+    /// A hit reaction, for where it was hit (`GetHitLocation`'s numbering, up to
+    /// [`LOCATION_LAST`]; the torso's when its guard was broken).
+    Reacts { location: u8 },
+    /// Whether it limps on a crippled leg from now on, until told otherwise.
+    Limps { on: bool },
+    /// A blow killed it: where it struck (`None`: no place), and the shove its body took, at
+    /// `point` (game space) by `dv` (game units a second; zero: none).
+    Dies { location: Option<u8>, point: [i32; 3], dv: [i16; 3] },
 }
+
+/// The last hit location, the weapon's (`BodyPart::location` in `fnv-combat`) [documented:
+/// xEdit wbBodyLocationEnum; GECK wiki GetHitLocation].
+pub const LOCATION_LAST: u8 = 14;
+/// [`What::Dies`] of a blow that struck no place.
+const NO_LOCATION: u8 = u8::MAX;
 
 impl What {
     /// Its tag on the wire.
-    fn tag(&self) -> u8 {
+    pub fn tag(&self) -> u8 {
         match self {
             What::Attack(_) => 1,
             What::Reload { .. } => 2,
+            What::Moves { .. } => 3,
+            What::Reacts { .. } => 4,
+            What::Limps { .. } => 5,
+            What::Dies { .. } => 6,
         }
     }
 }
@@ -109,6 +130,10 @@ pub struct Act {
 
 /// Acts in one packet at most [design: 1 + 64 * 12 bytes, within the 1024 of a lane's body].
 pub const PER_PACKET: usize = 64;
+
+/// Acts the host puts in one packet [design: 1 + 32 * 28 bytes were they all the longest,
+/// within the 1024].
+pub const SENT: usize = 32;
 
 /// The guard's rate for a guest's packets, in copies [design: a packet a swing; an unarmed
 /// flurry is a few a second].
@@ -139,6 +164,17 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Attack(k) if k.valid() => b.extend_from_slice(&[k.kind, k.swing.byte(), k.turn]),
             What::Attack(_) => return None,
             What::Reload { round } => b.push(u8::from(round)),
+            What::Moves { swimming: true, in_air: true } => return None,
+            What::Moves { swimming, in_air } => b.push(u8::from(swimming) | u8::from(in_air) << 1),
+            What::Reacts { location } if location > LOCATION_LAST => return None,
+            What::Reacts { location } => b.push(location),
+            What::Limps { on } => b.push(u8::from(on)),
+            What::Dies { location: Some(l), .. } if l > LOCATION_LAST => return None,
+            What::Dies { location, point, dv } => {
+                b.push(location.unwrap_or(NO_LOCATION));
+                b.extend(point.iter().flat_map(|v| v.to_le_bytes()));
+                b.extend(dv.iter().flat_map(|v| v.to_le_bytes()));
+            }
         }
         b[at + 1] = (b.len() - at - 2) as u8;
     }
@@ -158,7 +194,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        if !matches!(tag, 1 | 2) {
+        if !matches!(tag, 1..=6) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -171,6 +207,18 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let what = match (tag, what) {
             (1, &[kind, swing, turn]) => What::Attack(Some(Attack { kind, swing: Swing::of(swing), turn }).filter(Attack::valid)?),
             (2, &[round @ (0 | 1)]) => What::Reload { round: round == 1 },
+            (3, &[m @ 0..=2]) => What::Moves { swimming: m == 1, in_air: m == 2 },
+            (4, &[location @ 0..=LOCATION_LAST]) => What::Reacts { location },
+            (5, &[on @ (0 | 1)]) => What::Limps { on: on == 1 },
+            (6, &[location @ (0..=LOCATION_LAST | NO_LOCATION), ref shove @ ..]) => {
+                let (point, dv) = shove.split_first_chunk::<12>()?;
+                let dv: &[u8; 6] = dv.try_into().ok()?;
+                What::Dies {
+                    location: (location != NO_LOCATION).then_some(location),
+                    point: std::array::from_fn(|i| i32::from_le_bytes([point[4 * i], point[4 * i + 1], point[4 * i + 2], point[4 * i + 3]])),
+                    dv: std::array::from_fn(|i| i16::from_le_bytes([dv[2 * i], dv[2 * i + 1]])),
+                }
+            }
             _ => return None,
         };
         acts.push(Act { who, count: u16::from_le_bytes([c0, c1]), what });
@@ -178,11 +226,16 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
     b.is_empty().then_some(acts)
 }
 
-/// The host's check on a guest's packet: its own player's attacks and nothing else (its
-/// reloads are counted in its state).
+/// The host's check on a guest's packet: its own player's attacks and whether it limps, and
+/// nothing else (its reloads are counted in its state, which says too whether it swims or is
+/// in the air; how a hit staggers it is the host's to say).
 pub fn check(sender: u8, acts: &[Act]) -> bool {
-    acts.iter().all(|a| a.who == Who::Player(sender) && matches!(a.what, What::Attack(_)))
+    acts.iter().all(|a| a.who == Who::Player(sender) && matches!(a.what, What::Attack(_) | What::Limps { .. }))
 }
+
+/// A state heard again this long after is no copy of the packet before [design: half the
+/// second it is told again in].
+const TOLD_AGAIN: Duration = Duration::from_millis(500);
 
 /// How long after an act a new stream cannot be a new game's [design: a game takes longer to
 /// load].
@@ -196,7 +249,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// The acts not heard before: newer than the newest heard of that actor and tag, or the
-    /// first in [`RESYNC`] (an actor's counts start again with its game).
+    /// first in [`RESYNC`] (an actor's counts start again with its game). A state told again
+    /// ([`What::Moves`], [`What::Limps`]) is taken too, that it still lasts being news, but not its copies.
     pub fn take(&mut self, mut acts: Vec<Act>, now: Instant) -> Vec<Act> {
         let quiet = |at: Instant| now.saturating_duration_since(at) >= RESYNC;
         if self.last.len() > KEPT {
@@ -204,7 +258,7 @@ impl Receiver {
         }
         acts.retain(|a| {
             let key = (a.who, a.what.tag());
-            let new = self.last.get(&key).is_none_or(|&(last, at)| quiet(at) || newer(a.count, last));
+            let new = self.last.get(&key).is_none_or(|&(last, at)| quiet(at) || newer(a.count, last) || (a.count == last && matches!(a.what, What::Moves { .. } | What::Limps { .. }) && now.saturating_duration_since(at) >= TOLD_AGAIN));
             if new {
                 self.last.insert(key, (a.count, now));
             }
@@ -239,6 +293,10 @@ mod tests {
         Act { who, count, what: What::Attack(Attack { kind: attack::SWING, swing: Swing { group: 7, form_b: true }, turn: 4 }) }
     }
 
+    fn moves(npc: u32, count: u16, swimming: bool, in_air: bool) -> Act {
+        Act { who: Who::Npc(npc), count, what: What::Moves { swimming, in_air } }
+    }
+
     fn all() -> Vec<Act> {
         vec![
             swing(Who::Npc(0x0010_A2B3), 65535),
@@ -247,6 +305,15 @@ mod tests {
             Act { who: Who::Npc(7), count: 2, what: What::Attack(Attack::default()) },
             Act { who: Who::Npc(7), count: 3, what: What::Reload { round: true } },
             Act { who: Who::Npc(7), count: 4, what: What::Reload { round: false } },
+            moves(7, 1, true, false),
+            moves(7, 2, false, true),
+            moves(7, 3, false, false),
+            Act { who: Who::Npc(7), count: 1, what: What::Reacts { location: LOCATION_LAST } },
+            Act { who: Who::Player(2), count: 1, what: What::Reacts { location: 0 } },
+            Act { who: Who::Npc(7), count: 1, what: What::Limps { on: true } },
+            Act { who: Who::Player(3), count: 2, what: What::Limps { on: false } },
+            Act { who: Who::Npc(7), count: 1, what: What::Dies { location: Some(1), point: [26574, -33489, 7043], dv: [120, -30, i16::MIN] } },
+            Act { who: Who::Npc(8), count: 1, what: What::Dies { location: None, point: [0; 3], dv: [0; 3] } },
         ]
     }
 
@@ -292,6 +359,22 @@ mod tests {
             (b[at], b[at + 1]) = (k.kind, k.swing.byte());
             assert!(decode(&b).is_none(), "{k:?}");
         }
+        // Swimming and in the air at once.
+        assert!(encode(&[moves(5, 1, true, true)]).is_none());
+        let mut b = encode(&[moves(5, 1, true, false)]).unwrap();
+        *b.last_mut().unwrap() = 3;
+        assert!(decode(&b).is_none());
+        // A hit location no body has, and a limp that is neither.
+        assert!(encode(&[Act { who: Who::Npc(5), count: 1, what: What::Reacts { location: LOCATION_LAST + 1 } }]).is_none());
+        for (what, bad) in [(What::Reacts { location: 3 }, LOCATION_LAST + 1), (What::Limps { on: true }, 2)] {
+            let mut b = encode(&[Act { who: Who::Npc(5), count: 1, what }]).unwrap();
+            *b.last_mut().unwrap() = bad;
+            assert!(decode(&b).is_none(), "{what:?}");
+        }
+        // The longest acts, as many as are sent at once, fit the lane.
+        let dies = |location| Act { who: Who::Npc(5), count: 1, what: What::Dies { location, point: [1; 3], dv: [1; 3] } };
+        assert!(encode(&vec![dies(Some(0)); SENT]).unwrap().len() <= 1024);
+        assert!(encode(&[dies(Some(LOCATION_LAST + 1))]).is_none());
         // A class no actor has, and a player id over a byte.
         for (at, v) in [(3, 2), (5, 1)] {
             let mut b = encode(&[swing(Who::Player(1), 1)]).unwrap();
@@ -311,6 +394,11 @@ mod tests {
         assert!(take(&mut r, npc, 0, t), "the count wraps");
         assert!(!take(&mut r, npc, 65535, t), "late");
         assert!(take(&mut r, player, 0, t), "a player's own run, whatever number an NPC has");
+        // A state told again is taken, its copies and an older one are not.
+        let moves = |count| Act { who: npc, count, what: What::Moves { swimming: true, in_air: false } };
+        for (count, after, taken) in [(2, Duration::ZERO, 1), (2, Duration::ZERO, 0), (2, TOLD_AGAIN, 1), (1, TOLD_AGAIN, 0)] {
+            assert_eq!(r.take(vec![moves(count)], t + after).len(), taken, "{count} {after:?}");
+        }
         // Its reloads are a run of their own.
         assert_eq!(r.take(vec![Act { who: npc, count: 0, what: What::Reload { round: false } }], t).len(), 1);
         // Its game started again: a lower count, after a quiet spell or once forgotten.
@@ -343,6 +431,8 @@ mod tests {
     #[test]
     fn a_guest_tells_only_its_own_players_attacks() {
         assert!(check(2, &[swing(Who::Player(2), 1)]));
+        let own = |what| check(2, &[Act { who: Who::Player(2), count: 1, what }]);
+        assert!(own(What::Limps { on: true }) && !own(What::Reacts { location: 0 }) && !own(What::Moves { swimming: true, in_air: false }));
         assert!(!check(2, &[swing(Who::Player(1), 1)]));
         assert!(!check(2, &[swing(Who::Npc(2), 1)]));
         assert!(!check(2, &[swing(Who::Player(2), 1), Act { who: Who::Player(2), count: 1, what: What::Reload { round: false } }]));

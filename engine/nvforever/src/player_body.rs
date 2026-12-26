@@ -95,6 +95,7 @@ use bevy::light::CascadeShadowConfigBuilder;
 use bevy::math::Affine3A;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use fnv_actor::clip_names;
 use fnv_actor::first_person::{self, is_first_person_shape, shape_shows, ArmsSource, Show};
 use fnv_actor::player_clips::{
     aim_clips, aim_variant, aim_weights, attack_clips, attack_stem, block_clips, blocks, direction_weights, equip_clips, holster_clips, idle_clips, jump_clips,
@@ -217,6 +218,17 @@ fn glance_turn(face: nvf_play::pipboy::glance::GlanceFace, scale: f32, shift: Ve
 /// under the full Pip-Boy, but under the live one, which keeps it ([`GLANCE_SWAY`]).
 pub fn sway_runs(switch: bool, third_view: bool, idle_holds: bool, pipboy_up: bool, live: bool) -> bool {
     switch && !third_view && !idle_holds && (!pipboy_up || live)
+}
+
+/// Whether the movement clips the arms rig plays (as posed last frame) bob the arms by
+/// themselves (`1hp`, `1hm`), or leave them still (`mt`: two-handed weapons and fists)
+/// [observed: animation.md §9.5]. `None` with no movement clip playing.
+fn clips_bob_arms(a: &Animator) -> Option<bool> {
+    a.layers
+        .iter()
+        .filter(|l| (TAG_MOVE..TAG_MOVE + 4).contains(&l.tag) && !l.is_leaving())
+        .map(|l| l.clip.moves(crate::view_sway::ARMS_NODE))
+        .reduce(|a, b| a || b)
 }
 
 /// The clock the arms' sway and the first-person head bob step on: the game's `dt`, but
@@ -1052,22 +1064,6 @@ fn weapon_rest(in_hand: bool, drawn: Option<Transform>, holstered: Option<Transf
     if in_hand { drawn } else { holstered }
 }
 
-/// The weapon holder's transform under the `Weapon` node: in third person the weapon
-/// model's root keeps its own transform, so a shape hangs at bone ∘ `Weapon` ∘ root ∘
-/// shape, where NPCs hang the same `MODL` file (`weapons::spawn_model`: `part.root ∘
-/// shape` under `Weapon`) and where a creature's rigid part hangs from its bone
-/// [observed for creature parts: docs/spec-notes/actors.md, "bone ∘ root ∘ shape";
-/// hypothesis for held weapons: a held model is attached the same way, #4721]. Before,
-/// the player's third-person holder sat at the identity and dropped it. In first person
-/// (the `WNAM` files, whose aim and sight lines were matched with the holder at the
-/// identity) it stays the identity [design: not checked against the original].
-fn held_model_root(view: View, root: Affine3A) -> Transform {
-    match view {
-        View::Third => Transform::from_matrix(Mat4::from(root)),
-        View::First => Transform::IDENTITY,
-    }
-}
-
 /// Which view a rig is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -1091,8 +1087,34 @@ struct WeaponPart {
     shown: Option<bool>,
 }
 
-/// kNVSE replacement files by a clip file's name, in lower case (`Rig::overrides`).
+/// kNVSE replacement files by a clip file's name, in lower case (`Rig::overrides`): each
+/// file under every name it could stand for ([`by_clip_name`]).
 type Overrides = Arc<HashMap<String, Vec<String>>>;
+
+/// `paths` (replacement files under meshes, in stack order) by the names of the clips each
+/// could stand for (`2hlaim.kf` for `2hlAim v1.9.kf`, #9842: `fnv_actor::clip_names`), in
+/// stack order under each. [`pick_replacement`] tells which of a name's files is its own.
+fn by_clip_name(paths: &[String]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for p in paths {
+        for name in clip_names::names(p) {
+            map.entry(format!("{name}.kf")).or_default().push(p.clone());
+        }
+    }
+    map
+}
+
+/// The file among `found` (a clip name's in [`by_clip_name`]) that plays for `clip`, a
+/// candidate's path under the rig's folder in lower case. One whose folder ends as the
+/// candidate's does (`locomotion\female\mtforward.kf`) beats one that only shares the name,
+/// so a folder with `male` and `female` files gives each body its own; among equals the later
+/// file (the stack's top) wins, one of exactly the clip's name first within a folder
+/// (`clip_names::replacement`; `is_stock`: whether the game has a clip of that name there).
+fn pick_replacement<'a>(found: &'a [String], clip: &str, is_stock: impl Fn(&str) -> bool) -> Option<&'a String> {
+    let tail = format!("\\{}", &clip[..clip.rfind('\\').map_or(0, |i| i + 1)]);
+    let other_sex = if clip.contains("female\\") { "\\male\\" } else { "\\female\\" };
+    clip_names::replacement_by(found, clip, is_stock, |folder| if folder.ends_with(&tail) { Some(0) } else { (!folder.contains(other_sex)).then_some(1) })
+}
 
 #[cfg(test)]
 mod override_prefetch_tests;
@@ -1132,8 +1154,8 @@ struct Rig {
     clip_info_by_path: HashMap<String, Option<Arc<ClipInfo>>>,
     /// The up and down forms of clips, by path (failures too).
     variants: HashMap<String, Option<Arc<ClipInfo>>>,
-    /// kNVSE's replacement files for this view ([`apply_anim_overrides`]): a clip's file
-    /// name, in lower case, to the replacement's path under meshes.
+    /// kNVSE's replacement files for this view ([`apply_anim_overrides`]): a clip's name, in
+    /// lower case, to the paths under meshes of the files that could stand for it.
     overrides: Overrides,
     /// The rig's current main body clip path (under meshes) and clip metadata, updated
     /// each frame in [`pose_rig`] for `anim_state.rs` (`GetPlayingAnimSequencePaths`,
@@ -1178,9 +1200,6 @@ struct Rig {
     idle_weapon_logged: Option<u32>,
     attached: Option<usize>,
     weapon_model: Option<Entity>,
-    /// The weapon holder's transform under the `Weapon` node ([`held_model_root`]): the
-    /// model root's own transform in third person, the identity in first person.
-    weapon_root: Transform,
     /// The weapon model's particle systems, when it has any: the holder carrying their
     /// clip-driven emitter ([`crate::particles::ModelEmitter::held`]) and the systems'
     /// names (the dynamite's fuse sparks, [`drive_weapon_emitters`]).
@@ -1271,7 +1290,8 @@ struct Rig {
 /// is one of kNVSE's replacement files in `overrides` (their paths under meshes).
 fn is_replacement(overrides: &HashMap<String, Vec<String>>, path: &str) -> bool {
     let Some(rest) = path.get(7..).filter(|_| path.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("meshes\\"))) else { return false };
-    overrides.values().flatten().any(|p| p.eq_ignore_ascii_case(rest))
+    // Every file is under its own name too (`by_clip_name`).
+    overrides.get(&format!("{}.kf", clip_names::stem(path))).is_some_and(|f| f.iter().any(|p| p.eq_ignore_ascii_case(rest)))
 }
 
 /// Whether a rig in `view` plays the down-the-sights clips (`…aimis…`, `…attack…is`)
@@ -1311,6 +1331,10 @@ struct SightsLine {
     /// `Bip01 Translate`'s parent: lined up in place of the gun while such a clip moves it
     /// (`iron_sights::to_line_up`). Gone when the sights come down.
     held: Option<crate::iron_sights::Aim>,
+    /// `held` was taken with the aim clips crossed over (`aim_layers_settled`). Until then a
+    /// clip that comes in does not stop it: it is the gun as the aim clips alone hold it,
+    /// followed until they have (`line_up_sights`, #9839).
+    held_settled: bool,
     /// The turn the sights gave the arms then.
     held_turn: Quat,
     /// How far they turned the arms (`Bip01 Translate`) this frame.
@@ -1444,7 +1468,8 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
     if now.abs_diff_eq(used, 1e-4) {
         return;
     }
-    let moved = Vec3::from((root_m * now * plain).translation - (root_m * used * plain).translation);
+    // The difference taken in the rig, near the eye: taken between two world places it carried their rounding (#8388).
+    let moved = root_m.transform_vector3(Vec3::from((now * plain).translation - (used * plain).translation));
     let root = root_m.to_scale_rotation_translation().1;
     let turn = |o: Affine3A| root * o.to_scale_rotation_translation().1 * root.inverse();
     let turned = turn(now) * turn(used).inverse();
@@ -1453,14 +1478,12 @@ fn follow_script_nodes(state: Res<PlayerBody>, parents: Query<&ChildOf>, mut tra
         t.rotation = nvf_play::space::view_rotation(turned) * t.rotation;
     }
     // The lens stands at the eye ([`place_lens`]); the rig's root under it keeps its pose.
-    let (Some([outer, _]), Some(posed)) = (f.lens, f.posed_root) else { return };
-    let Ok(at) = transforms.get(outer).copied() else { return };
-    let at = Transform { translation: at.translation + moved, ..at };
-    if let Ok(mut t) = transforms.get_mut(outer) {
-        *t = at;
-    }
+    let Some([outer, _]) = f.lens else { return };
+    let Ok(mut at) = transforms.get_mut(outer) else { return };
+    at.translation += moved;
+    let back = at.rotation.inverse() * moved;
     if let Ok(mut t) = transforms.get_mut(f.root) {
-        *t = Transform::from_matrix(at.to_matrix().inverse() * posed.to_matrix());
+        t.translation -= back;
     }
 }
 
@@ -1523,11 +1546,21 @@ impl Rig {
         (dir.length_squared() > 0.5).then_some((muzzle.to_array(), dir.to_array()))
     }
 
+    /// First person: the eye in the last pose, in the rig's model space: the camera node, with the nodes a script
+    /// put above it. The world place [`pose_rig`] returns is this one rounded to the world's f32 steps.
+    fn eye_in_rig(&self) -> Option<Vec3> {
+        let eye = match self.script_used {
+            Some((offset, _, camera)) => offset * camera,
+            None => self.animator.model_space(self.camera?),
+        };
+        Some(eye.translation.into())
+    }
+
     /// Where a node of the weapon model is in the last pose with the rig at `root`
     /// (game space), given the way down to it from the `Weapon` node.
     fn weapon_node_at(&self, root: Transform, path: &[(Option<usize>, Transform)]) -> Option<Affine3A> {
         let a = &self.animator;
-        let mut m = affine(root) * a.model_space(self.weapon_parent?) * affine(a.locals[self.weapon_node?]) * affine(self.weapon_root);
+        let mut m = affine(root) * a.model_space(self.weapon_parent?) * affine(a.locals[self.weapon_node?]);
         for (extra, bind) in path {
             m *= affine(extra.and_then(|k| a.extra_local(k)).unwrap_or(*bind));
         }
@@ -1650,7 +1683,7 @@ impl Rig {
 
     /// Whether an attack's, a reload's or a jam's clip is in.
     fn clip_moves_gun(&self) -> bool {
-        self.animator.layers.iter().any(|l| ((TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD) && l.ease > 0.0)
+        self.animator.layers.iter().any(|l| moves_gun(l) && l.ease > 0.0)
     }
 
     /// Down the true iron sights, while a clip moves the gun (`clip_moves_gun`): after the
@@ -1692,7 +1725,28 @@ impl Rig {
     /// they are drawn, so the sights meet the eye the view is drawn from [hypothesis:
     /// B42 True Leaning and ISControl move them while aiming; observed: their
     /// `ln_B42Leaning.txt`, `ln_ISControl.txt`].
-    fn line_up_sights(&mut self, t: usize, share: f32, view: Vec3, (parents, transforms, script_edited): (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
+    ///
+    /// A shot fired while the sights come up (#9839): the gun kept from before its clip is
+    /// one part of the way from the hip's hold to the sights', and lined up on it the sights
+    /// stood aside of the eye for as long as the shots went on. The aim clips go on crossing
+    /// over under the shot's, so the gun they hold, without the shot's clip, is kept instead,
+    /// each frame until they have.
+    fn line_up_sights(&mut self, t: usize, share: f32, view: Vec3, live: (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
+        if self.sights_line.held.is_some() && !self.sights_line.held_settled && self.clip_moves_gun() {
+            let mut under = self.animator.locals_without(moves_gun);
+            // The view's pitch, set on the pose after the clips.
+            if let Some(l) = self.looking {
+                under[l] = self.animator.locals[l];
+            }
+            let shown = std::mem::replace(&mut self.animator.locals, under);
+            self.line_up_gun(t, share, view, false, live);
+            self.animator.locals = shown;
+        }
+        self.line_up_gun(t, share, view, self.clip_moves_gun(), live);
+    }
+
+    /// [`Self::line_up_sights`] for the pose as it is; `busy`: a clip moves the gun in it.
+    fn line_up_gun(&mut self, t: usize, share: f32, view: Vec3, busy: bool, (parents, transforms, script_edited): (&Query<&ChildOf>, &Query<&mut Transform>, &ScriptEditedQuery)) {
         let (Some(camera), Some(hand)) = (self.camera, self.weapon_parent) else { return };
         let a = &self.animator;
         let mut up = Some(hand);
@@ -1711,7 +1765,6 @@ impl Rig {
         // not at the eye (`iron_sights::eye_relief`), and never pulled nearer the eye than
         // a clip whose own pose is already down the sights holds it (a kNVSE pack's,
         // `iron_sights::kept_relief`, #6373); a 3D scope keeps its own eye point.
-        let busy = self.clip_moves_gun();
         if iron && (!busy || self.sight_relief.is_none()) {
             let grip = a.skel.by_name.get("Bip01 R Hand").map(|&h| Vec3::from(a.model_space(h).translation));
             let replaced = self.sights_line.replaced_aim;
@@ -1753,6 +1806,7 @@ impl Rig {
         line.turn = turn.angle_between(Quat::IDENTITY).to_degrees();
         if !busy {
             line.held_turn = turn;
+            line.held_settled = aim_layers_settled(&self.animator);
         } else if let Some(h) = held {
             line.sight_off_line = (now.sight - h.sight).reject_from(h.barrel.normalize_or_zero()).length();
             line.gun_off_hold = h.barrel.angle_between(now.barrel).to_degrees();
@@ -1813,26 +1867,24 @@ impl Rig {
         // A kNVSE replacement of a candidate's file comes first [documented:
         // SetActorAnimationPath, "the anim group that is overridden is specified in the
         // KF file"; hypothesis: a replacement file is named as the clip it replaces, as
-        // in the mods' folders (`mtfastforward.kf`)].
-        // A replacement whose path ends as the candidate does (`locomotion\female\
-        // mtforward.kf`) beats one that only shares the file's name, so a folder with
-        // `male` and `female` files gives each body its own; among equals the later file
-        // (the stack's top) wins.
-        let replaced = key.candidates().into_iter().find_map(|c| {
+        // in the mods' folders (`mtfastforward.kf`), or with more after that name
+        // (`2hlAim v1.9.kf`, #9842)]. Which of several: `pick_replacement`.
+        let replacement = |c: &str| {
             let c = c.to_ascii_lowercase();
             let name = c.rsplit('\\').next().unwrap_or(&c);
             let found = self.overrides.get(name)?;
-            let tail = format!("\\{c}");
-            let other_sex = if c.contains("female\\") { "\\male\\" } else { "\\female\\" };
-            let pick = found.iter().rev().find(|p| p.to_ascii_lowercase().ends_with(&tail)).or_else(|| found.iter().rev().find(|p| !p.to_ascii_lowercase().contains(other_sex)));
-            pick.map(|p| format!("meshes\\{p}"))
-        });
+            let folder = format!("{}{}", self.folder, &c[..c.len() - name.len()]);
+            pick_replacement(found, &c, |n| ctx.models.data.vfs.exists(&format!("{folder}{n}.kf"))).map(|p| format!("meshes\\{p}"))
+        };
+        let replaced = key.candidates().into_iter().find_map(|c| replacement(&c));
         let mut path = replaced.filter(|p| ctx.models.data.vfs.exists(p)).or_else(|| key.candidates().into_iter().map(|c| format!("{}{c}", self.folder)).find(|p| ctx.models.data.vfs.exists(p)));
         // A grip clip may carry the weapon's name after its number
-        // (`2hrhandgrip3_combatshotgun.kf`): the folder's one for that prefix and number.
+        // (`2hrhandgrip3_combatshotgun.kf`): the folder's one for that prefix and number, or
+        // its replacement.
         if let (None, ClipKey::Grip(p, n)) = (&path, key) {
             let stem = format!("{}{p}handgrip{n}_", self.folder);
             path = ctx.models.data.vfs.paths(|x| x.starts_with(&stem) && x.ends_with(".kf") && !x[self.folder.len()..].contains('\\')).into_iter().min();
+            path = path.map(|p| replacement(&p[self.folder.len()..]).filter(|r| ctx.models.data.vfs.exists(r)).unwrap_or(p));
         }
         let found = path.and_then(|path| {
             // The check keeps to the upper body: the legs walk on. Cache that
@@ -1913,15 +1965,24 @@ impl Rig {
     }
 
     /// The up or down form of clip `c` (`2hrattackleftup.kf` beside `2hrattackleft.kf`),
-    /// if its folder has one (cached, failures too).
+    /// if its folder has one (cached, failures too); for a kNVSE replacement a file there that
+    /// stands for that form by its name (`anim_paths::form_beside`, #9842).
     fn variant(&mut self, ctx: &mut ActorCtx, c: &ClipInfo, aim: Aim) -> Option<Arc<ClipInfo>> {
-        let path = aim_variant(&c.path, aim);
-        if let Some(v) = self.variants.get(&path) {
+        let key = aim_variant(&c.path, aim);
+        if let Some(v) = self.variants.get(&key) {
             return v.clone();
         }
-        let found = if ctx.models.data.vfs.exists(&path) { ctx.clip(&path) } else { None }.map(|clip| Arc::new(ClipInfo::new(path.clone(), clip, None)));
-        debug!("player {:?} rig: {aim:?} form of {}: {}", self.view, c.path, if found.is_some() { &path } else { "none" });
-        self.variants.insert(path, found.clone());
+        let exists = |p: &str| ctx.models.data.vfs.exists(p);
+        let beside = if is_replacement(&self.overrides, &c.path) {
+            let files = |form: &str| self.overrides.get(&format!("{form}.kf")).map(Vec::as_slice).unwrap_or_default();
+            crate::anim_paths::form_beside(files, &c.path, aim, |n| exists(&format!("{}{n}.kf", self.folder)), exists)
+        } else {
+            None
+        };
+        let path = beside.or_else(|| exists(&key).then(|| key.clone()));
+        let found = path.and_then(|path| ctx.clip(&path).map(|clip| Arc::new(ClipInfo::new(path, clip, None))));
+        debug!("player {:?} rig: {aim:?} form of {}: {}", self.view, c.path, found.as_ref().map_or("none", |v| v.path.as_str()));
+        self.variants.insert(key, found.clone());
         found
     }
 
@@ -2062,6 +2123,8 @@ struct Motion {
     /// The stride's phase the walking bob and the head bob follow: the arms rig's, else the
     /// ground covered (`view_sway::StridePhase`, #7866).
     stride: crate::view_sway::StridePhase,
+    /// The arms' bob with Weapon Inertia off (`view_sway::PlainBob`, #9603).
+    plain_bob: crate::view_sway::PlainBob,
     /// Under the full Pip-Boy: seconds of its clock since it came up, and whether the
     /// sway and bob were out (logged once, #6141). `None` with no full Pip-Boy.
     pipboy_rig: Option<(f32, bool)>,
@@ -2180,6 +2243,7 @@ impl Default for Motion {
             velocity: Vec2::ZERO,
             sway: ViewSway::default(),
             stride: crate::view_sway::StridePhase::default(),
+            plain_bob: crate::view_sway::PlainBob::default(),
             pipboy_rig: None,
             head: crate::head_bob::HeadBob::default(),
             moved_at: [None; 2],
@@ -2434,7 +2498,7 @@ impl PlayerBody {
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
@@ -2482,6 +2546,17 @@ impl PlayerBody {
     pub fn posed_root(&self, first_person: bool) -> Option<Transform> {
         let body = self.body.as_ref()?;
         if first_person { body.first.as_ref()?.posed_root } else { body.third.posed_root }
+    }
+
+    /// The node at the eye that the first-person arms hang from ([`place_lens`]): their own frame, x right, y
+    /// ahead and z up in the view, without the world's coordinates.
+    pub(crate) fn arms_lens(&self) -> Option<Entity> {
+        self.body.as_ref()?.first.as_ref()?.lens.map(|[outer, _]| outer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_arms_lens_for_test(&mut self, lens: [Entity; 2]) {
+        self.body.as_mut().unwrap().first.as_mut().unwrap().lens = Some(lens);
     }
 
     /// Each built player rig separately, including a hidden rig, for script model
@@ -2546,7 +2621,7 @@ impl PlayerBody {
                 clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
                 eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, script_used: None, translate: None,
                 weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-                weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(),
+                weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(),
                 idle_logged: false, crouch_kept: false, sights_turned: None, muzzle: None, muzzle_entity: None,
                 casing: None, casing_entity: None, sighting: None, sighting_entity: None, scope_eye: None, sight_relief: None, sights_line: SightsLine::default(),
                 use_lens: false, no_first_person_is: false, drawn: Vec::new(), spawned_forms: Vec::new(), shown: Some(false), seen: None,
@@ -2683,7 +2758,8 @@ fn equip_curve_inv(y: f32) -> f32 {
 /// turn (yaw, pitch, roll), the true iron sights' share, aiming, falling, sneaking, the
 /// ground speed and a weapon out; at the end the true iron sights' turn of the arms and,
 /// while a clip moves the gun, how far off the held gun's they are ([`SightsLine`]), and
-/// the right elbow from the camera node.
+/// the right elbow from the camera node, then the mouse counts the frame's look had (right and
+/// down positive), to set the heading and pitch against (#8269).
 #[derive(Default)]
 struct MotionTrace {
     file: Option<std::io::BufWriter<std::fs::File>>,
@@ -2703,7 +2779,7 @@ impl MotionTrace {
                 match std::fs::File::create(&path) {
                     Ok(f) => {
                         let mut w = std::io::BufWriter::new(f);
-                        let _ = std::io::Write::write_all(&mut w, b"t,dt,heading,pitch,eye_x,eye_y,eye_z,hand_x,hand_y,hand_z,hand_rx,hand_ry,hand_rz,sway_x,sway_y,sway_z,sway_yaw,sway_pitch,sway_roll,sights,aiming,falling,sneaking,speed,drawn,feet_z,airborne,lhand_x,lhand_y,lhand_z,lens,rgrip_x,rgrip_y,rgrip_z,rgrip_turn,lgrip_x,lgrip_y,lgrip_z,sights_turn,gun_off_hold,arms_off_hold,relbow_x,relbow_y,relbow_z\n");
+                        let _ = std::io::Write::write_all(&mut w, b"t,dt,heading,pitch,eye_x,eye_y,eye_z,hand_x,hand_y,hand_z,hand_rx,hand_ry,hand_rz,sway_x,sway_y,sway_z,sway_yaw,sway_pitch,sway_roll,sights,aiming,falling,sneaking,speed,drawn,feet_z,airborne,lhand_x,lhand_y,lhand_z,lens,rgrip_x,rgrip_y,rgrip_z,rgrip_turn,lgrip_x,lgrip_y,lgrip_z,sights_turn,gun_off_hold,arms_off_hold,relbow_x,relbow_y,relbow_z,mouse_x,mouse_y\n");
                         info!("motion trace: writing {path}");
                         self.file = Some(w);
                         self.layers = std::fs::File::create(format!("{path}.layers")).ok().map(std::io::BufWriter::new);
@@ -2716,7 +2792,7 @@ impl MotionTrace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write(&mut self, t: f64, dt: f32, player: &Player, eye: Option<Vec3>, hand: Option<(Vec3, Vec3)>, sway: SwayPose, flags: (f32, bool, bool, bool, f32, bool), airborne: f32, left: Option<Vec3>, lens: f32, grips: Option<(Vec3, f32, Vec3)>, line: SightsLine, elbow: Option<Vec3>) {
+    fn write(&mut self, t: f64, dt: f32, player: &Player, eye: Option<Vec3>, hand: Option<(Vec3, Vec3)>, sway: SwayPose, flags: (f32, bool, bool, bool, f32, bool), airborne: f32, left: Option<Vec3>, lens: f32, grips: Option<(Vec3, f32, Vec3)>, line: SightsLine, elbow: Option<Vec3>, mouse: Vec2) {
         let Some(w) = self.file.as_mut() else { return };
         let e = eye.unwrap_or(Vec3::NAN);
         let (h, r) = hand.unwrap_or((Vec3::NAN, Vec3::NAN));
@@ -2727,8 +2803,8 @@ impl MotionTrace {
         let (sights, aiming, falling, sneaking, speed, drawn) = flags;
         let b = |v: bool| u8::from(v);
         let line = format!(
-            "{t:.5},{dt:.5},{:.5},{:.5},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{yaw:.5},{pitch:.5},{roll:.5},{sights:.4},{},{},{},{speed:.1},{},{:.3},{airborne:.3},{:.4},{:.4},{:.4},{lens:.5},{:.3},{:.3},{:.3},{rt:.2},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3}\n",
-            player.heading, player.pitch, e.x, e.y, e.z, h.x, h.y, h.z, r.x, r.y, r.z, sway.offset.x, sway.offset.y, sway.offset.z, b(aiming), b(falling), b(sneaking), b(drawn), player.feet[2], l.x, l.y, l.z, rg.x, rg.y, rg.z, lg.x, lg.y, lg.z, line.turn, line.gun_off_hold, line.arms_off_hold, el.x, el.y, el.z
+            "{t:.5},{dt:.5},{:.5},{:.5},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{yaw:.5},{pitch:.5},{roll:.5},{sights:.4},{},{},{},{speed:.1},{},{:.3},{airborne:.3},{:.4},{:.4},{:.4},{lens:.5},{:.3},{:.3},{:.3},{rt:.2},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
+            player.heading, player.pitch, e.x, e.y, e.z, h.x, h.y, h.z, r.x, r.y, r.z, sway.offset.x, sway.offset.y, sway.offset.z, b(aiming), b(falling), b(sneaking), b(drawn), player.feet[2], l.x, l.y, l.z, rg.x, rg.y, rg.z, lg.x, lg.y, lg.z, line.turn, line.gun_off_hold, line.arms_off_hold, el.x, el.y, el.z, mouse.x, mouse.y
         );
         let _ = std::io::Write::write_all(w, line.as_bytes());
     }
@@ -3004,6 +3080,7 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
             m.sway.peak_lift_dip.max(0.0) + 0.0,
             if body.weapon_sway { "on" } else { "off" }
         );
+        info!("player body summary: plain bob (Weapon Inertia off), deepest {:.2} units, widest {:.2} units", m.plain_bob.peak.y.max(0.0) + 0.0, m.plain_bob.peak.x.max(0.0) + 0.0);
         let (head, pivot) = m.head.pivot_rms();
         info!("player body summary: head bob {}, deepest first-person dip {:.2} units; third-person pivot over {} frames moved {pivot:.3} units a frame (rms) against the head's {head:.3}, pivot/head {:.2}", if body.head_bob { "on" } else { "off" }, m.head.peak_dip, m.head.frames, pivot / head.max(1e-3));
         info!("player body summary: head inertia, deepest take-off or landing dip {:.2} units; breathing camera {}, highest rise {:.2} units", m.head.peak_land.max(0.0) + 0.0, if body.head_bob { "on" } else { "off" }, m.head.peak_breath.max(0.0) + 0.0);
@@ -3268,7 +3345,6 @@ fn ensure_body(
         if let Some(e) = rig.weapon_model.take() {
             commands.entity(e).despawn();
         }
-        rig.weapon_root = Transform::IDENTITY;
         rig.animator.set_extra(Vec::new());
         rig.weapon_emitter = None;
         rig.weapon_materials = None;
@@ -3304,15 +3380,13 @@ fn ensure_body(
         let pm = models.model_swapped(&path, rig.view == View::First, swaps);
         match pm {
             Some(pm) => {
-                rig.weapon_root = held_model_root(rig.view, pm.root);
-                let holder = commands.spawn((Name::new(format!("Player weapon {path}")), rig.weapon_root, Visibility::Inherited)).id();
+                // The holder stands for the model's root, whose own transform is left out
+                // in both views, as on NPCs (`weapons::spawn_model`, #9461).
+                let holder = commands.spawn((Name::new(format!("Player weapon {path}")), Transform::IDENTITY, Visibility::Inherited)).id();
                 commands.entity(rig.animator.nodes[node]).add_child(holder);
-                if rig.weapon_root != Transform::IDENTITY {
-                    let t = rig.weapon_root;
-                    info!(
-                        "player weapon model ({:?} person): {path}: its root's own transform kept under the Weapon node: ({:.2}, {:.2}, {:.2}), {:.1} degrees, scale {:.3}",
-                        rig.view, t.translation.x, t.translation.y, t.translation.z, t.rotation.angle_between(Quat::IDENTITY).to_degrees(), t.scale.x
-                    );
+                let (_, turn, _) = pm.root.to_scale_rotation_translation();
+                if pm.root != Affine3A::IDENTITY {
+                    info!("player weapon model ({:?} person): {path}: its root's own transform ({:.1} degrees) left out under the Weapon node", rig.view, turn.angle_between(Quat::IDENTITY).to_degrees());
                 }
                 // The model's own particle systems emit from the holder as the rig's clips
                 // switch them on: the dynamite's fuse sparks while the throw lights it
@@ -3343,7 +3417,7 @@ fn ensure_body(
                 let local = |a: &Affine3A| Transform::from_matrix(Mat4::from(*a));
                 let part_nodes = spawn_weapon_nodes(&mut commands, holder, &pm.nodes);
                 // The same nodes on the rig's skeleton, for code mods' `visual-bones` (#8910).
-                let mut held = held_weapon_bones(rig.animator.nodes[node], holder, rig.weapon_root, &pm.nodes, &part_nodes);
+                let mut held = held_weapon_bones(rig.animator.nodes[node], holder, Transform::IDENTITY, &pm.nodes, &part_nodes);
                 let mut extra: Vec<ExtraNode> = Vec::new();
                 // Each node's place among the extra nodes, if it has a name.
                 let extra_of: Vec<Option<usize>> = pm
@@ -3461,8 +3535,8 @@ fn ensure_body(
 }
 
 /// The held weapon's nodes as bones of the rig's skeleton (#8910): the holder, unnamed,
-/// under the `Weapon` bone (so a node's world place takes in the model root's own
-/// transform, #4721), then the model's nodes, parents first, named or not (an unnamed
+/// under the `Weapon` bone (it stands for the model's root, whose own transform is left
+/// out, #9461), then the model's nodes, parents first, named or not (an unnamed
 /// node keeps the chain whole but is not listed by name). Their entities and places are
 /// [`spawn_weapon_nodes`]'s; the named shapes the clips may move follow later.
 pub(crate) fn held_weapon_bones(weapon: Entity, holder: Entity, holder_place: Transform, nodes: &[nvf_assets::model::ModelNode], entities: &[Entity]) -> Vec<(Entity, LiveBone)> {
@@ -4296,7 +4370,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         holstered_weapon: None,
         furniture_logged: None, idle_weapon_logged: None,
         attached: weapon_parent,
-        weapon_model: None, weapon_root: Transform::IDENTITY,
+        weapon_model: None,
         weapon_emitter: None,
         weapon_materials: None,
         weapon_parts: Vec::new(),
@@ -5257,7 +5331,14 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             (l.weight, l.ease) = (1.0, w);
         }
     }
+    // First person, one aim clip crossing over to another (the hold to the sights and back): the left hand is kept
+    // on the gun on its way (`gun_hold`, #8389).
+    let gun = rig.weapon_parent.zip(rig.weapon_node).filter(|_| rig.view == View::First && f.hands.in_hand);
+    let hold = gun.and_then(|g| Some((crate::gun_hold::crossing(a, g, |l| is_aim(l.tag))?, g)));
     a.pose();
+    if let Some((h, g)) = hold {
+        h.apply(a, g);
+    }
     // [design: owner playtest 12-15] Close only the left digits with the unarmed hold
     // [observed: Fallout - Meshes.bsa, meshes\characters\_1stperson\h2haim.kf].
     // Leave the wrist and screen on pipboy.kf / pipboyfemale.kf.
@@ -5316,7 +5397,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     }
     // This frame's measures start at nothing; the hold lasts while the sights are up.
     let replaced_aim = sights.is_some() && rig.replaced_aim_in(ctx, f);
-    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
+    rig.sights_line = SightsLine { held: rig.sights_line.held, held_settled: rig.sights_line.held_settled, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
     match (sights.filter(|(s, _)| *s > 0.0), rig.translate) {
         (Some((share, view)), Some(t)) => rig.line_up_sights(t, share, view, (parents, &*transforms, script_edited)),
         _ => rig.sights_line.held = None,
@@ -5614,7 +5695,8 @@ mod script_moves_body_tests {
 fn place_lens(rig: &Rig, eye: Vec3, forward: Vec3, scale: Vec3, shift: Vec2, ahead: f32, turn: Quat, transforms: &mut Query<&mut Transform>) {
     let Some([outer, inner]) = rig.lens else { return };
     let Ok(root) = transforms.get(rig.root).copied() else { return };
-    let [at, lens, local] = lens_nodes(eye, forward, root, scale, shift, ahead, turn);
+    let from_eye = rig.eye_in_rig().map_or(root.translation - eye, |e| -(root.rotation * (root.scale * e)));
+    let [at, lens, local] = lens_nodes(eye, forward, Transform { translation: from_eye, ..root }, scale, shift, ahead, turn);
     for (e, t) in [(outer, at), (inner, lens), (rig.root, local)] {
         if let Ok(mut m) = transforms.get_mut(e) {
             *m = t;
@@ -5625,9 +5707,16 @@ fn place_lens(rig: &Rig, eye: Vec3, forward: Vec3, scale: Vec3, shift: Vec2, ahe
 /// The lens nodes' transforms ([`place_lens`]): the outer node at the eye in the camera's own frame
 /// ([`look_frame`]), the inner one's scale, shift and turn made in that frame, and the rig's root under them
 /// keeping its world place.
+///
+/// `root` is the rig's root with its place measured from the eye, along the world's axes. Its local transform is
+/// made from that and the rotations alone, so the world's coordinates never enter it. Made by inverting the lens
+/// node's world matrix, it carried their f32 rounding: a step of f32 is 0.004 units at Primm (-58000, -38000), and
+/// the arms, some 15 units from the eye, jumped by up to 0.02 units with each frame's rounding as the player
+/// moved (#8388).
 fn lens_nodes(eye: Vec3, forward: Vec3, root: Transform, scale: Vec3, shift: Vec2, ahead: f32, turn: Quat) -> [Transform; 3] {
     let at = Transform { translation: eye, rotation: look_frame(forward), scale: Vec3::ONE };
-    let local = Transform::from_matrix(at.to_matrix().inverse() * root.to_matrix());
+    let back = at.rotation.inverse();
+    let local = Transform { translation: back * root.translation, rotation: (back * root.rotation).normalize(), scale: root.scale };
     [at, Transform { translation: Vec3::new(shift.x, ahead, shift.y), rotation: turn, scale }, local]
 }
 
@@ -6215,10 +6304,10 @@ fn apply_anim_overrides(
     for (i, paths) in now.into_iter().enumerate() {
         let current = &mut current[i];
         if forced || current.paths != paths {
-            // By file name, in stack order (a later file wins, `Rig::clip`).
-            let mut map: HashMap<String, Vec<String>> = HashMap::new();
+            // By clip name, in stack order (a later file wins, `Rig::clip`).
+            let map = by_clip_name(&paths);
+            crate::anim_paths::note_own_rules(&paths);
             for p in &paths {
-                map.entry(p.rsplit('\\').next().unwrap_or(p).to_ascii_lowercase()).or_default().push(p.clone());
                 // [design] Start reading replacement KF clips ahead of the next clip pick.
                 if let (Some(parts), Some(data)) = (parts.as_deref_mut(), data.as_deref()) {
                     parts.prefetch_clip(data, &format!("meshes\\{p}"));
@@ -6367,6 +6456,11 @@ fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate:
     }
 }
 
+/// An attack's, a reload's or a jam's clip, which moves the gun off its hold.
+fn moves_gun(l: &nvf_assets::anim_blend::Layer) -> bool {
+    (TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD
+}
+
 /// The aim and block clips are all in and none is leaving (the arms' aim has crossed over).
 fn aim_layers_settled(a: &Animator) -> bool {
     let aim = |tag: u32| (TAG_AIM..TAG_AIM + 3).contains(&tag);
@@ -6379,7 +6473,7 @@ type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_body(
     mut commands: Commands,
-    (time, play_clock, paused, turbo, sim, mut told_scale, sequences, mut trace, stance_motion): (TimeAndReal, Option<Res<nvf_play::pause::PlayClock>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::script::PlayerTimeScale>>, Option<Res<nvf_play::sim::SimState>>, Local<Option<f32>>, Res<crate::script_sequences::PlayerSequences>, Local<MotionTrace>, Option<Res<nvf_play::stance::StanceMotion>>),
+    (time, play_clock, paused, turbo, sim, mut told_scale, sequences, mut trace, stance_motion, mouse): (TimeAndReal, Option<Res<nvf_play::pause::PlayClock>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::script::PlayerTimeScale>>, Option<Res<nvf_play::sim::SimState>>, Local<Option<f32>>, Res<crate::script_sequences::PlayerSequences>, Local<MotionTrace>, Option<Res<nvf_play::stance::StanceMotion>>, Option<Res<bevy::input::mouse::AccumulatedMouseMotion>>),
     d: Res<PlayWorld>,
     intent: Res<MoveIntent>,
     control: Res<PlayerControl>,
@@ -7103,8 +7197,22 @@ fn drive_body(
             steady: if live { 1.0 } else { nvf_play::tweaks::sights_steady() },
         })
     });
-    let sway = crate::view_sway::rescale(sway, sway_share * if live { GLANCE_SWAY } else { 1.0 });
     let mut moved = [sway != SwayPose::NONE, false];
+    // Weapon Inertia off: a bob with the footsteps where the clips leave the arms still
+    // (#9603), under the same conditions as the sway.
+    let bob = body.first.as_ref().map_or(SwayPose::NONE, |f| {
+        m.plain_bob.update(crate::view_sway::PlainInput {
+            dt: rig_dt,
+            speed: m.speed,
+            phase: stride_phase.unwrap_or(f.animator.phase),
+            sights: control.aiming && !live,
+            sneaking: stance == Stance::Sneak,
+            off_feet: m.falling || stance == Stance::Swim,
+            clips_bob: clips_bob_arms(&f.animator),
+            on: sway_runs(!state.weapon_sway, third_view, idles.held.is_some() || idles.first.covers(), pipboy.is_some(), live),
+        })
+    });
+    let sway = crate::view_sway::rescale(crate::weapon_lower::then(sway, bob), sway_share * if live { GLANCE_SWAY } else { 1.0 });
     // The head bob in first person moves the whole arms rig, camera node, arms and
     // weapon together (`head_bob.rs`).
     if let Some(f) = body.first.as_ref() {
@@ -7149,7 +7257,7 @@ fn drive_body(
     m.pipboy_rig = if pipboy.is_some() && !live {
         let (secs, told) = m.pipboy_rig.unwrap_or((0.0, false));
         let secs = secs + rig_dt;
-        let out = !moved[0] && !moved[1];
+        let out = !moved[0] && !moved[1] && bob == SwayPose::NONE;
         if out && !told {
             info!("pipboy: the arms' sway and bob are out {secs:.2} s after it came up");
         }
@@ -7452,7 +7560,7 @@ fn drive_body(
             Some(Vec3::from(f.animator.model_space(bone("Bip01 R Forearm")?).translation) - Vec3::from(f.animator.model_space(bone("Camera1st")?).translation))
         });
         let sights_line = body.first.as_ref().map(|f| f.sights_line).unwrap_or_default();
-        trace.write(time.elapsed_secs_f64(), dt, &player, eye, hand, sway, (m.sights_share, control.aiming, m.falling, stance == Stance::Sneak, m.speed, m.hands.phase == WeaponPhase::Drawn), m.airborne, left, lens_k, grips, sights_line, elbow);
+        trace.write(time.elapsed_secs_f64(), dt, &player, eye, hand, sway, (m.sights_share, control.aiming, m.falling, stance == Stance::Sneak, m.speed, m.hands.phase == WeaponPhase::Drawn), m.airborne, left, lens_k, grips, sights_line, elbow, mouse.map_or(Vec2::ZERO, |m| m.delta));
         trace.write_layers(time.elapsed_secs_f64(), &m.hands, body.first.as_ref().map(|f| &f.animator));
     }
     state.head_eye = third_eye.filter(|_| third_view).map(|e| e.to_array());
@@ -7665,7 +7773,7 @@ mod tests {
         };
         let clip = |name: &str, stop: f32, cycle_type: i64, tracks: Vec<(String, Arc<TransformTrack>)>, priorities: Vec<i32>| Clip {
             name: name.into(), start: 0.0, stop, frequency: 1.0, cycle_type, tracks, priorities, skipped: 0, accum_root: None,
-            text_keys: vec![], visibility: vec![], emitters: vec![], materials: vec![], free: vec![], free_visibility: vec![], lights: vec![],
+            text_keys: vec![], visibility: vec![], emitters: vec![], materials: vec![], free: vec![], head_track: None, free_visibility: vec![], lights: vec![],
         };
         // `sneakmtidle.kf`: the node 40 units down, at 28, with the camera node.
         let sneak_idle = Arc::new(clip("sneakmtidle", 2.0, 0, vec![(CROUCH_NODE.into(), at(-40.0)), (crate::idles::CAMERA_NODE.into(), at(118.0))], vec![28, 20]));
@@ -7788,12 +7896,49 @@ mod tests {
         assert!(!is_replacement(&HashMap::new(), "meshes\\animgroupoverride\\rock_singleshotgun\\_1stperson\\2hraimis.kf"));
     }
 
+    /// #9842: a replacement with more in its name than the clip's plays for that clip.
+    #[test]
+    fn a_replacement_with_more_in_its_name_plays_for_its_clip() {
+        let own = |f: &str| format!("AnimGroupOverride\\Rock\\_1stPerson\\{f}");
+        let paths: Vec<String> = ["2hlAim v1.9.kf", "2hlAimIS v1.9.kf", "2hrAttack3_a.kf", "1hmAttackRight_a.kf", "2haAim.kf", "2haAim v2.kf", "2haEquip_partial.kf"].map(own).to_vec();
+        let map = by_clip_name(&paths);
+        let stock = |n: &str| ["2hlaim", "2hlaimis", "2hrattack3", "1hmattackright_a", "2haaim", "2haequip"].contains(&n);
+        let pick = |clip: &str| map.get(clip).and_then(|f| pick_replacement(f, clip, stock)).cloned();
+        assert_eq!(pick("2hlaim.kf"), Some(own("2hlAim v1.9.kf")));
+        assert_eq!(pick("2hlaimis.kf"), Some(own("2hlAimIS v1.9.kf")));
+        assert_eq!(pick("2hrattack3.kf"), Some(own("2hrAttack3_a.kf")));
+        assert_eq!(pick("1hmattackright.kf"), None, "1hmattackright_a is a clip of its own");
+        assert_eq!(pick("1hmattackright_a.kf"), Some(own("1hmAttackRight_a.kf")));
+        assert_eq!(pick("2haaim.kf"), Some(own("2haAim.kf")), "the clip's own name first in a folder");
+        assert_eq!(pick("2haequip.kf"), None);
+        assert!(is_replacement(&map, "meshes\\animgroupoverride\\rock\\_1stperson\\2hlaim v1.9.kf"));
+        // A weapon's set over a general one, and a Mod1 folder over the plain files.
+        for over in ["AnimGroupOverride\\Launcher\\_1stPerson\\2hlAim v1.9.KF", "AnimGroupOverride\\Rock\\_1stPerson\\Mod1\\2hlAim_a.kf"] {
+            let map = by_clip_name(&[own("2hlAim.kf"), over.to_string()]);
+            assert_eq!(pick_replacement(&map["2hlaim.kf"], "2hlaim.kf", stock).map(String::as_str), Some(over));
+        }
+    }
+
+    /// The folder a file lies in still tells the sexes apart, whatever follows its name.
+    #[test]
+    fn a_replacement_keeps_to_its_sexs_folder() {
+        let paths: Vec<String> = ["X\\_male\\Locomotion\\Male\\mtForward v2.kf", "X\\_male\\Locomotion\\Female\\mtForward v2.kf"].map(String::from).to_vec();
+        let map = by_clip_name(&paths);
+        let pick = |clip: &str| pick_replacement(&map["mtforward.kf"], clip, |_| false);
+        assert_eq!(pick("locomotion\\female\\mtforward.kf"), Some(&paths[1]));
+        assert_eq!(pick("locomotion\\male\\mtforward.kf"), Some(&paths[0]));
+        assert_eq!(pick("locomotion\\mtforward.kf"), Some(&paths[0]));
+        let map = by_clip_name(&paths[1..]);
+        assert_eq!(pick_replacement(&map["mtforward.kf"], "locomotion\\male\\mtforward.kf", |_| false), None);
+    }
+
     /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
     /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
     /// other hidden shape (the other sleeve, the hair's hat shape) hidden.
     #[test]
     fn the_third_person_rig_keeps_the_pipboy_light_glow() {
         let use_of = |hidden: &[&str]| PartUse {
+            shaped: Vec::new(),
             part: Arc::new(nvf_assets::actor::PreparedPart::default()),
             materials: vec![],
             layers: vec![],
@@ -7810,21 +7955,10 @@ mod tests {
         assert_eq!(uses[1].1.hidden_shapes, ["Hat"]);
     }
 
-    /// #4721: in third person the weapon holder carries the model root's own transform,
-    /// as NPCs' weapons do; in first person it stays at the identity.
-    #[test]
-    fn the_third_person_weapon_holder_keeps_the_model_root() {
-        let root = Affine3A::from_scale_rotation_translation(Vec3::splat(1.0), Quat::from_rotation_x(0.5), Vec3::new(0.5, -1.0, 2.0));
-        let third = held_model_root(View::Third, root);
-        assert!(Affine3A::from_scale_rotation_translation(third.scale, third.rotation, third.translation).abs_diff_eq(root, 1e-5));
-        assert_eq!(held_model_root(View::First, root), Transform::IDENTITY);
-        assert_eq!(held_model_root(View::Third, Affine3A::IDENTITY), Transform::IDENTITY, "an identity root (the 9mm pistol's) changes nothing");
-    }
-
     /// A rig of four nodes for the holster tests: the root, `Bip01 Pelvis` (raised and
     /// turned as a biped's pelvis is, its x up the spine), `Bip01 R Hand` and `Weapon`
     /// (made-up places).
-    fn holster_rig(weapon_parent: usize, weapon_local: Transform, weapon_root: Transform) -> Rig {
+    fn holster_rig(weapon_parent: usize, weapon_local: Transform) -> Rig {
         let skel = Arc::new(PreparedSkeleton { parents: vec![None, Some(0), Some(0), Some(2)], ..Default::default() });
         let actor = crate::limbs::ActorRig {
             reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
@@ -7840,33 +7974,26 @@ mod tests {
         ];
         rig.weapon_node = Some(3);
         rig.weapon_parent = Some(weapon_parent);
-        rig.weapon_root = weapon_root;
         rig
     }
 
-    /// #4721: holstered, the weapon model hangs at holster bone ∘ the holster clip's
-    /// `Weapon` place ∘ the model's root ∘ the node's place in the model, the placement
-    /// NPCs' weapons get (`weapons::spawn_model`: `part.root ∘ shape` under `Weapon`).
-    /// Made-up places, a holster place out to the side of the pelvis as the pistols'.
+    /// #4721, #9461: holstered, the weapon model hangs at holster bone ∘ the holster clip's
+    /// `Weapon` place ∘ the node's place below the model's root, the placement NPCs'
+    /// weapons get (`weapons::spawn_model`). Made-up places, a holster place out to the
+    /// side of the pelvis as the pistols'.
     #[test]
-    fn a_holstered_weapon_hangs_from_the_holster_bone_at_the_clip_place_and_model_root() {
+    fn a_holstered_weapon_hangs_from_the_holster_bone_at_the_clip_place() {
         let holster = Transform::from_xyz(2.0, -3.0, -14.0).with_rotation(Quat::from_rotation_z(0.3));
-        let root = Transform::from_xyz(0.0, 1.0, -0.5).with_rotation(Quat::from_rotation_x(0.2));
-        let rig = holster_rig(1, holster, root);
-        // A node of the model one level down (a muzzle or sighting node), and a shape below it.
+        let rig = holster_rig(1, holster);
+        // A node of the model one level down (a muzzle or sighting node).
         let node = Transform::from_xyz(12.0, 0.0, 3.0);
-        let shape_own = Affine3A::from_translation(Vec3::new(1.0, 1.0, 0.0));
         let pelvis = rig.animator.model_space(1);
-        let want = pelvis * affine(holster) * affine(root) * affine(node);
+        let want = pelvis * affine(holster) * affine(node);
         let got = rig.weapon_node_at(Transform::IDENTITY, &[(None, node)]).unwrap();
         assert!(got.abs_diff_eq(want, 1e-4), "{got:?} != {want:?}");
-        // The NPC form of the same shape (`part.root * s.transform` under `Weapon`).
-        let npc = pelvis * affine(holster) * (affine(root) * (affine(node) * shape_own));
-        assert!((got * shape_own).abs_diff_eq(npc, 1e-4));
-        // With an identity root the model's origin is the holster place itself, its
-        // distance from the pelvis, nowhere near the hand.
-        let plain = holster_rig(1, holster, Transform::IDENTITY);
-        let origin = Vec3::from(plain.weapon_node_at(Transform::IDENTITY, &[]).unwrap().translation);
+        // The model's origin is the holster place itself, its distance from the pelvis,
+        // nowhere near the hand.
+        let origin = Vec3::from(rig.weapon_node_at(Transform::IDENTITY, &[]).unwrap().translation);
         let pelvis_at = Vec3::from(pelvis.translation);
         assert!((origin.distance(pelvis_at) - holster.translation.length()).abs() < 1e-3);
         assert!(origin.distance(Vec3::new(-30.0, 2.0, 40.0)) > 30.0, "not at the hand");
@@ -7874,12 +8001,11 @@ mod tests {
 
     /// In the hand the same composition holds with the hand as the bone.
     #[test]
-    fn a_drawn_weapon_hangs_from_the_hand_with_the_model_root() {
+    fn a_drawn_weapon_hangs_from_the_hand() {
         let place = Transform::from_xyz(6.0, 2.0, 1.0);
-        let root = Transform::from_xyz(0.0, 0.0, 2.0);
-        let rig = holster_rig(2, place, root);
+        let rig = holster_rig(2, place);
         let got = rig.weapon_node_at(Transform::IDENTITY, &[]).unwrap();
-        let want = rig.animator.model_space(2) * affine(place) * affine(root);
+        let want = rig.animator.model_space(2) * affine(place);
         assert!(got.abs_diff_eq(want, 1e-4));
     }
 
@@ -8183,6 +8309,7 @@ mod tests {
         let mut shape = nvf_assets::actor::PartShape::skinned_cpu(Some("Arms06".into()), Arc::new(mesh), Vec::new(), Vec::new());
         shape.partitions = Arc::new(partitions.to_vec());
         let mut uses = PartUse {
+            shaped: Vec::new(),
             materials: vec![shape.material.clone()],
             part: Arc::new(PreparedPart { shapes: vec![shape], ..default() }),
             layers: Vec::new(),
@@ -8246,6 +8373,7 @@ mod tests {
             Some("Armor:0".into()), mesh, Vec::new(), partitions.to_vec(),
         );
         let mut body = PartUse {
+            shaped: Vec::new(),
             materials: vec![cuff.material.clone(), armour.material.clone()],
             part: Arc::new(PreparedPart { shapes: vec![cuff, armour], ..default() }),
             layers: Vec::new(),
@@ -8293,6 +8421,7 @@ mod tests {
             .collect::<Vec<_>>();
         let n = shapes.len();
         PartUse {
+            shaped: Vec::new(),
             part: Arc::new(nvf_assets::actor::PreparedPart { shapes, ..Default::default() }),
             materials: vec![Handle::default(); n],
             layers: vec![],
@@ -8430,7 +8559,7 @@ mod tests {
             // The camera's rotation (`nvf_play::space::look_rotation`'s, in game space).
             let camera = Quat::from_rotation_z(-h) * Quat::from_rotation_x(p);
             let root = Transform { translation: eye + camera * Vec3::new(-6.0, 25.0, -12.0), rotation: camera, scale: Vec3::ONE };
-            let [at, lens, local] = lens_nodes(eye, forward, root, Vec3::new(0.8, 1.0, 0.8), shift, ahead, turn);
+            let [at, lens, local] = lens_nodes(eye, forward, Transform { translation: root.translation - eye, ..root }, Vec3::new(0.8, 1.0, 0.8), shift, ahead, turn);
             let world = at.to_matrix() * lens.to_matrix() * local.to_matrix() * Vec4::new(0.0, 0.0, 0.0, 1.0);
             (at.rotation, camera, camera.inverse() * (world.truncate() - eye), forward)
         };
@@ -8449,6 +8578,41 @@ mod tests {
         }
     }
 
+    /// Far from the world's origin the arms keep their place in the view while the eye drifts (#8388): f32 steps by
+    /// 0.004 units at Primm, and a rig placed through its world matrix jumped by several of them each frame. Posed as
+    /// the game does it: the rig's root and the eye both rounded to the world's f32 steps, the arms propagated down
+    /// the lens nodes and read against the camera at the eye.
+    #[test]
+    fn the_arms_hold_still_in_the_view_far_from_the_worlds_origin() {
+        // The eye and a point of the gun in the rig, and the rig's frame against the view's.
+        let (eye_in_rig, point) = (Vec3::new(1.3, 2.7, 118.4), Vec3::new(4.0, 18.0, 113.0));
+        let (shift, ahead, turn) = (Vec2::new(-9.0, -7.0), 3.0, Quat::from_rotation_z(0.6) * Quat::from_rotation_x(0.2));
+        for (scale, shift, ahead, turn) in [(Vec3::new(1.25, 1.0, 1.25), Vec2::ZERO, 0.0, Quat::IDENTITY), (Vec3::splat(0.6), shift, ahead, turn)] {
+            for heading in (0..=360).step_by(5) {
+                for pitch in [-40.0f32, 0.0, 25.0] {
+                    let (h, p) = ((heading as f32).to_radians(), pitch.to_radians());
+                    let forward = Vec3::from_array(nvf_play::space::look_dir(h, p));
+                    let held = Quat::from_rotation_z(-h);
+                    let mut first: Option<Vec3> = None;
+                    for frame in 0..60 {
+                        let feet = Vec3::new(-58000.0, -38000.0, 5900.0 - eye_in_rig.z) + Vec3::new(0.007, 0.007, 0.001) * frame as f32;
+                        let root = Transform { translation: feet, rotation: held, scale: Vec3::ONE };
+                        let eye = affine(root).transform_point3(eye_in_rig);
+                        let near = Transform { translation: -(held * eye_in_rig), ..root };
+                        let [at, lens, local] = lens_nodes(eye, forward, near, scale, shift, ahead, turn);
+                        let drawn = GlobalTransform::from(at).mul_transform(lens).mul_transform(local).transform_point(point);
+                        let seen = look_frame(forward).inverse() * (drawn - eye);
+                        let off = seen.distance(*first.get_or_insert(seen));
+                        assert!(off < 0.001, "heading {heading}, pitch {pitch}, frame {frame}: the point moved {off} units in the view");
+                        // The place itself is the lens's: scaled, turned and shifted about the eye.
+                        let want = turn * (scale * (look_frame(forward).inverse() * (held * (point - eye_in_rig)))) + Vec3::new(shift.x, ahead, shift.y);
+                        assert!(seen.distance(want) < 0.01, "heading {heading}, pitch {pitch}: {seen}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn viewmodel_offset_is_camera_local_and_does_not_move_the_eye() {
         let eye = Vec3::new(125.0, 17.0, 42.0);
@@ -8456,7 +8620,7 @@ mod tests {
         let root = Transform::from_translation(eye + camera * Vec3::Y * 16.0);
         let offset = Vec3::new(-1.0, 2.0, 3.0);
         let turn = Quat::from_rotation_y(0.45);
-        let [at, lens, local] = lens_nodes(eye, camera * Vec3::Y, root, Vec3::new(1.25, 1.0, 1.25), Vec2::new(offset.x, offset.z), offset.y, turn);
+        let [at, lens, local] = lens_nodes(eye, camera * Vec3::Y, Transform { translation: root.translation - eye, ..root }, Vec3::new(1.25, 1.0, 1.25), Vec2::new(offset.x, offset.z), offset.y, turn);
         let placed = at.to_matrix() * lens.to_matrix() * local.to_matrix();
         assert_eq!(at.translation, eye);
         let anchor = camera.inverse() * (placed.transform_point3(Vec3::ZERO) - eye);
@@ -8725,6 +8889,7 @@ mod tests {
             lights: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
         };
         assert_eq!(pipboy_clip_timing(&vanilla), PipBoyTiming::default());
 
@@ -8828,6 +8993,7 @@ mod tests {
                 materials: vec![],
                 free: vec![],
                 free_visibility: vec![],
+                head_track: None,
                 lights: vec![],
             })
         };
@@ -8849,7 +9015,7 @@ mod tests {
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown: Some(false), seen: None, furniture: None, furniture_over: None,
@@ -8864,7 +9030,7 @@ mod tests {
             variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown: Some(false), seen: None, furniture: None, furniture_over: None,
@@ -8962,7 +9128,7 @@ mod tests {
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
@@ -9792,6 +9958,7 @@ mod tests {
         // First-person rig: extracts arm triangles by weights.
         let mut meshes = Assets::<Mesh>::default();
         let mut fp_use = PartUse {
+            shaped: Vec::new(),
             part: part.clone(),
             materials: Vec::new(),
             layers: Vec::new(),
@@ -9812,6 +9979,7 @@ mod tests {
 
         // Third-person rig with `--first-person-body` OFF: no mesh split and no extra draws.
         let mut tp_default_uses = vec![PartUse {
+            shaped: Vec::new(),
             part: part.clone(),
             materials: Vec::new(),
             layers: Vec::new(),
@@ -9833,6 +10001,7 @@ mod tests {
 
         // Third-person rig with `--first-person-body` ON: splits torso (`arm: false`) from arms (`arm: true`).
         let mut tp_uses = vec![PartUse {
+            shaped: Vec::new(),
             part,
             materials: Vec::new(),
             layers: Vec::new(),
@@ -9884,6 +10053,7 @@ mod tests {
             Partition { body_part: 0, cap: false, indices: vec![3, 4, 5] },
         ]);
         let part = PartUse {
+            shaped: Vec::new(),
             part: Arc::new(PreparedPart { shapes: vec![shape], ..Default::default() }),
             materials: Vec::new(),
             layers: Vec::new(),
@@ -9924,6 +10094,7 @@ mod tests {
         let skel = PreparedSkeleton::default();
         let mut meshes = Assets::<Mesh>::default();
         let mut fp_use = PartUse {
+            shaped: Vec::new(),
             part,
             materials: Vec::new(),
             layers: Vec::new(),
@@ -10403,7 +10574,7 @@ mod tests {
             clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
             script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
-            weapon_model: None, weapon_root: Transform::IDENTITY, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false, crouch_kept: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, no_first_person_is: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
             spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,

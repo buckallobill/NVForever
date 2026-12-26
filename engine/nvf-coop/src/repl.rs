@@ -621,6 +621,11 @@ pub struct Blast {
     pub pos: [f32; 3],
     /// How it is drawn: [`Blast::OWN`], [`Blast::HIDDEN`] or [`Blast::SURFACE`].
     pub look: u8,
+    /// The angles (x, y, z in radians) its model takes from the turned reference a script
+    /// placed it at (#10059). After the rest, and only when there are any: an item without
+    /// them is the one of older builds. Only peers that agreed to feature 10059 are sent
+    /// them ([`blast_without_turn`]).
+    pub turn: Option<[f32; 3]>,
 }
 
 impl Blast {
@@ -640,7 +645,16 @@ pub fn pack_blast(b: &Blast) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.push(b.look);
+    for v in b.turn.into_iter().flatten() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out
+}
+
+/// `item` as a peer without feature 10059 reads it, when it is a blast with angles.
+pub(crate) fn blast_without_turn(item: &[u8]) -> Option<Vec<u8>> {
+    let b = unpack_blast(item)?;
+    b.turn.is_some().then(|| pack_blast(&Blast { turn: None, ..b }))
 }
 
 /// A [`kind::BLAST`] item (None: it does not parse, or a float is not finite).
@@ -650,7 +664,7 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
         return None;
     }
     let mut r = Reader(rest);
-    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)? };
+    let b = Blast { explosion: r.u32()?, pos: r.finite3()?, look: r.u8().filter(|l| *l <= Blast::SURFACE)?, turn: if r.0.is_empty() { None } else { Some(r.finite3()?) } };
     r.0.is_empty().then_some(b)
 }
 
@@ -1315,6 +1329,27 @@ pub fn pose_hz(distance: f32, in_view: bool) -> f32 {
     }
 }
 
+/// The top rate (Hz) an actor's pose goes at ([`pose_hz`]'s nearest, in-view tier), and
+/// what an actor in a fight or close to the guest gets at any angle (#6393).
+pub const FIGHT_HZ: f32 = 20.0;
+/// How far out a fighting actor (aiming, or just attacked) is sent at [`FIGHT_HZ`]: 60 m
+/// at 70 units a metre [design].
+pub const FIGHT_REACH: f32 = 60.0 * 70.0;
+/// How close an actor is sent at [`FIGHT_HZ`] whatever it does or the way the guest
+/// looks: 10 m [design].
+pub const CLOSE_REACH: f32 = 10.0 * 70.0;
+
+/// [`pose_hz`] for an actor that may be in a fight (`fighting`: it aims or has just
+/// attacked). Its attacks land on a guest at once, so it is drawn about as far behind as
+/// they are, which needs its newest poses: [`FIGHT_HZ`] out to [`FIGHT_REACH`], and for
+/// any actor within [`CLOSE_REACH`] [design].
+pub fn pose_hz_for(distance: f32, in_view: bool, fighting: bool) -> f32 {
+    if distance <= CLOSE_REACH || (fighting && distance <= FIGHT_REACH) {
+        return FIGHT_HZ;
+    }
+    pose_hz(distance, in_view)
+}
+
 /// Whether `at` is in front of a player at `eye` looking along `yaw` (compass radians),
 /// within a generous 120 degree cone [design].
 pub fn in_view(eye: [f32; 3], yaw: f32, at: [f32; 3]) -> bool {
@@ -1494,7 +1529,7 @@ mod tests {
 
     #[test]
     fn a_blast_round_trips_and_refuses_what_is_not_one() {
-        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE };
+        let b = Blast { explosion: 0x0001_540D, pos: [-12000.5, 300.0, 64.25], look: Blast::SURFACE, turn: None };
         assert_eq!(unpack_blast(&pack_blast(&b)), Some(b));
         let mut bad = pack_blast(&b);
         bad.push(0);
@@ -1503,6 +1538,17 @@ mod tests {
         assert_eq!(unpack_blast(&pack_blast(&Blast { pos: [f32::NAN, 0.0, 0.0], ..b })), None, "not finite");
         assert_eq!(unpack_blast(&[kind::LOOSE, 0, 0, 0, 0]), None, "another kind");
         assert_eq!(unpack_blast(&pack_blast(&Blast { look: 3, ..b })), None, "a look there is not");
+        assert_eq!(blast_without_turn(&pack_blast(&b)), None, "nothing to leave out");
+        // A placed one's angles (#10059) come after what an older build wrote.
+        let turned = Blast { look: Blast::OWN, turn: Some([0.0, -0.25, 1.5]), ..b };
+        let item = pack_blast(&turned);
+        assert_eq!(unpack_blast(&item), Some(turned));
+        let old = pack_blast(&Blast { turn: None, ..turned });
+        assert_eq!(item[..old.len()], old[..]);
+        assert_eq!(blast_without_turn(&item), Some(old));
+        assert_eq!(unpack_blast(&item[..item.len() - 4]), None, "two angles of three");
+        assert_eq!(unpack_blast(&[&item[..], &[0]].concat()), None, "trailing bytes");
+        assert_eq!(unpack_blast(&pack_blast(&Blast { turn: Some([0.0, f32::NAN, 0.0]), ..b })), None, "not finite");
     }
 
     #[test]
@@ -1516,7 +1562,7 @@ mod tests {
         assert_eq!(unpack_impact(&pack_impact(&Impact { pos: [f32::NAN, 0.0, 0.0], ..i })), None, "not finite");
         assert_eq!(unpack_impact(&pack_impact(&Impact { normal: [0.0, 0.0, 3.0], ..i })), None, "a normal that is not a unit one");
         assert_eq!(unpack_impact(&pack_impact(&Impact { flags: 0x80, ..i })), None, "a flag there is not");
-        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0 })), None, "another kind");
+        assert_eq!(unpack_impact(&pack_blast(&Blast { explosion: 1, pos: [0.0; 3], look: 0, turn: None })), None, "another kind");
     }
 
     fn every_kind() -> Vec<Change> {
@@ -1845,6 +1891,24 @@ mod tests {
         assert!(nan.feet.iter().chain([&nan.heading, &nan.pitch]).all(|v| v.is_finite()));
         // The packet budget holds.
         const _: () = assert!(ACTORS_PER_PACKET * ACTOR_BYTES + 16 <= 1200);
+    }
+
+    /// A fighting actor is sent at the top rate out to 60 m, any actor within 10 m too,
+    /// behind the guest as well; the rest keep their rates (#6393).
+    #[test]
+    fn fighting_and_close_actors_go_at_the_top_rate() {
+        let m = 70.0;
+        // 30 m, behind the guest: 10 Hz, but 20 Hz once it fights.
+        assert_eq!(pose_hz_for(30.0 * m, false, false), 3.0);
+        assert_eq!(pose_hz_for(30.0 * m, false, true), FIGHT_HZ);
+        assert_eq!(pose_hz_for(50.0 * m, true, true), FIGHT_HZ);
+        // Past 60 m a fight changes nothing.
+        assert_eq!(pose_hz_for(61.0 * m, true, true), pose_hz(61.0 * m, true));
+        // Within 10 m, behind the guest and not fighting: still the top rate.
+        assert_eq!(pose_hz_for(9.0 * m, false, false), FIGHT_HZ);
+        assert_eq!(pose_hz_for(15.0 * m, false, false), 10.0);
+        // As before for a quiet actor in view.
+        assert_eq!(pose_hz_for(500.0, true, false), pose_hz(500.0, true));
     }
 
     #[test]

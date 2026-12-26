@@ -463,7 +463,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "dismemberlimb" => {
             let (Some(r), Some(part)) = (subject, num(args, 0)) else { return Some(Ok(zero)) };
             if (0.0..14.0).contains(&part) {
-                g.combat_requests.push(fnv_game::combat::CombatRequest::Dismember { actor: r, location: part as i32, by: None, explode: Some(num(args, 1).unwrap_or(0.0) != 0.0) });
+                g.combat_requests.push(fnv_game::combat::CombatRequest::Dismember { actor: r, location: part as i32, by: None, explode: Some(num(args, 1).unwrap_or(0.0) != 0.0), dressing: g.dressing_place() });
             }
             zero
         }

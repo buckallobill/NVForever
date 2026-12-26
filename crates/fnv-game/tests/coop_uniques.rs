@@ -591,6 +591,49 @@ fn a_hand_out_stays_in_the_own_save_only_for_the_stage_the_guest_claimed() {
     assert!(done.coop_story.is_empty());
 }
 
+/// #9521: the host's story gives a guest an item it carries one of its own of, modded and
+/// worn. Its own save loses the given one and keeps its own, still on; only an item locked
+/// on (a script's doing) comes off.
+#[test]
+fn a_given_item_taken_back_leaves_the_guests_own_copy_worn() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_guest = true;
+    let me = FormId::PLAYER_REF;
+    let own = Extra { condition: Some(0.6), mods: 5, ..Extra::default() };
+    g.world.add_item_extra(me, FormId(SHARED), 1, own).unwrap();
+    assert!(g.world.inventory_mut(me).unwrap().set_equipped(FormId(SHARED)));
+    let units = |s: &fnv_game::game::GameSnapshot| s.sim.refs[&me].inventory.as_ref().unwrap().groups().filter(|(i, _, _)| *i == FormId(SHARED)).map(|(_, e, n)| (e, n)).collect::<Vec<_>>();
+    // Given at a condition of its own, after the guest's: neither is the plain group.
+    g.world.add_item_extra(me, FormId(SHARED), 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
+    g.coop_story.record_items(&[], &[(FormId(SHARED), Extra { condition: Some(0.9), ..Extra::default() }, 1)]);
+    let mut s = g.snapshot();
+    let undone = g.coop_story_to_undo().undo_on(&mut s);
+    assert_eq!(units(&s), vec![(Extra { equipped: true, ..own }, 1)], "its own, still worn");
+    assert_eq!(undone.items, vec![(FormId(SHARED), 1)]);
+    // Told once, however many saves leave it out.
+    assert_eq!(g.coop_story.untold(&undone.items), vec![(FormId(SHARED), 1)]);
+    let again = g.coop_story_to_undo().undo_on(&mut g.snapshot());
+    assert_eq!(again.items, undone.items);
+    assert!(g.coop_story.untold(&again.items).is_empty());
+    // The same through a script's AddItem on the guest.
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.world.add_item_extra(me, FormId(SHARED), 1, own).unwrap();
+    g.world.inventory_mut(me).unwrap().set_equipped(FormId(SHARED));
+    g.set_stage(FormId(QA), 20);
+    assert_eq!(carried(&g, SHARED), 2, "the story gave one");
+    let mut s = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut s);
+    assert_eq!(units(&s), vec![(Extra { equipped: true, ..own }, 1)]);
+    // Locked on by the story: off, and unlocked.
+    g.world.lock_equip(me, FormId(SHARED), Some(fnv_sim::world::EquipLock::NoUnequip)).unwrap();
+    let mut s = g.snapshot();
+    g.coop_story_to_undo().undo_on(&mut s);
+    assert_eq!(units(&s), vec![(own, 1)]);
+    assert!(s.sim.refs[&me].equip_locks.is_empty());
+}
+
 // NEWAPI-BEGIN
 /// A note a hand-out filed and a Caravan card it joined are the story's too: taken back
 /// from the own save unless the stage was claimed.

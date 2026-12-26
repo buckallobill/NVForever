@@ -5,8 +5,9 @@
 //!
 //! A camera of its own renders into a texture [design: as `crate::reflection`], active
 //! only in the frames the window asks for a render: orthographic, straight down over the
-//! player, north up, `_FrustumSize` game units each way, the world layer only (not the
-//! player's body or arms, not the water's own layer), no fog, black where nothing is. The
+//! player, north up, `_FrustumSize` game units each way, the world layer (not the
+//! player's body or arms, not the water's own layer) and the layer an interior's rooms out
+//! of the player's view are moved to ([`layers`]), no fog, black where nothing is. The
 //! file's classic tint (`systemcolor`, `brightness`) is applied by the tiles themselves.
 //! The picture defaults to 1024 texels square [documented: Modern Minimap - ESPless
 //! v4.2.1 (by Stentorious & xConfused, `https://www.nexusmods.com/newvegas/mods/90574`),
@@ -47,6 +48,14 @@ const DEPTH: f32 = 20000.0;
 
 #[derive(Component)]
 struct MinimapCamera;
+
+/// What the minimap's camera draws: the world, and what the rooms, portals and occlusion
+/// planes hide from the player's eye (`crate::rooms::CULL_LAYER`). Those are worked out from
+/// where the player looks, and this camera looks down from above: without them the picture
+/// lost the walls and floors of every room not in the player's view (#8923) [design].
+fn layers() -> RenderLayers {
+    RenderLayers::from_layers(&[0, crate::rooms::CULL_LAYER])
+}
 
 #[derive(Resource)]
 struct MinimapImage {
@@ -207,7 +216,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, data: Option
         RenderTarget::Image(handle.clone().into()),
         Msaa::Off,
         Projection::Orthographic(OrthographicProjection::default_3d()),
-        RenderLayers::layer(0),
+        layers(),
         // The current seamless doors place's world layer (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
@@ -331,6 +340,27 @@ mod tests {
         }
     }
 
+    /// #8923: a mesh the rooms hide from the player's eye is in the minimap's picture, in
+    /// every seamless doors slot, and still in no other camera's.
+    #[test]
+    fn the_minimap_sees_what_the_rooms_hide_from_the_players_eye() {
+        use crate::place_layers::{follow, PlaceSlots, Slot, SlotAware};
+        let (mut app, _, [main, ..], [minimap, ..]) = shadow_scene();
+        app.world_mut().entity_mut(main).insert(SlotAware);
+        app.add_systems(Update, follow);
+        let hidden = RenderLayers::layer(crate::rooms::CULL_LAYER);
+        for slot in Slot::ALL {
+            app.insert_resource(PlaceSlots { current: slot, staged: None });
+            app.update();
+            let seen = |camera: Entity, layers: &RenderLayers| app.world().get::<RenderLayers>(camera).cloned().unwrap_or_default().intersects(layers);
+            let shown = RenderLayers::layer(slot.place());
+            assert!(seen(minimap, &shown) && seen(minimap, &hidden), "{slot:?}");
+            assert!(seen(main, &shown) && !seen(main, &hidden), "{slot:?}");
+            for other in Slot::ALL.into_iter().filter(|o| *o != slot) {
+                assert!(!seen(minimap, &RenderLayers::layer(other.place())), "{slot:?}: not the place in {other:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_camera_looks_down_with_north_up_over_the_whole_frustum() {

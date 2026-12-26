@@ -706,10 +706,19 @@ pub(crate) mod tests {
         out
     }
 
+    /// Where [`weapon_nif_with_muzzle`]'s muzzle is.
+    const MUZZLE_PLACE: [f32; 3] = [12.0, 2.0, 1.0];
+
     pub(crate) fn av_object(name: u32) -> Vec<u8> {
+        av_object_at(name, [0.0; 3], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    }
+
+    fn av_object_at(name: u32, translation: [f32; 3], rotation: [f32; 9]) -> Vec<u8> {
         let mut out = vec![];
         words(&mut out, &[name, 0, u32::MAX, 14]); // name, extras, controller, flags
-        floats(&mut out, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+        floats(&mut out, &translation);
+        floats(&mut out, &rotation);
+        floats(&mut out, &[1.0]); // scale
         words(&mut out, &[0, u32::MAX]); // properties, collision
         out
     }
@@ -1149,6 +1158,40 @@ pub(crate) mod tests {
         assert_face_moves(&app, actor);
     }
 
+    /// The actor drawn anew elsewhere, as a trip does with the followers it brings along: its
+    /// old body goes with its cell, a new one is spawned from what it wears now.
+    fn drawn_again(app: &mut App, actor: Entity) -> Entity {
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        app.world_mut().despawn(actor);
+        let parent = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands, world: Res<ActorWorld>, sim: Res<SimState>, mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+                let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+                crate::actors::spawn_body(&mut commands, parent, bevy::math::Affine3A::IDENTITY, Vec3::ZERO, reference, OTHER.0, &world, Some(&sim.world), &mut ctx, &mut ActorStats::default(), false)
+            })
+            .unwrap()
+            .expect("drawn at the arrival")
+    }
+
+    /// #9800: after a fast travel a follower's face stood still. Its new body has a face of
+    /// its own, also when it arrives in a closed helmet and takes it off there.
+    #[test]
+    fn a_follower_drawn_again_after_a_trip_has_a_face_that_moves() {
+        let (mut app, home, _files) = faced_fixture(None);
+        assert_face_moves(&app, home);
+        let there = drawn_again(&mut app, home);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, there);
+        // The next trip with a helmet on: no face until it comes off.
+        wear(&mut app, there, Some(HELMET));
+        let next = drawn_again(&mut app, there);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_no_face(&app, next);
+        wear(&mut app, next, None);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, next);
+    }
+
     #[test]
     fn a_corpses_parts_keep_the_hit_volume_mark_as_it_is_looted() {
         let (mut app, actor, _files) = spawn_fixture(true);
@@ -1522,13 +1565,15 @@ pub(crate) mod tests {
         assert_eq!(app.world().resource::<OutfitStats>().replacements, N, "no extra reloads on frame 3");
     }
 
+    /// A weapon model whose root is turned a quarter about Y, as Elijah's Tesla cannon's
+    /// is, and moved (made up), with its muzzle at [`MUZZLE_PLACE`] below the root.
     fn weapon_nif_with_muzzle(shape: &str) -> Vec<u8> {
-        let mut node = av_object(0);
+        let mut node = av_object_at(0, [3.0, 4.0, 5.0], [0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
         words(&mut node, &[2, 1, 2, 0]); // two children (shape + ProjectileNode), 0 effects
         let mut mesh = av_object(1);
         words(&mut mesh, &[3, u32::MAX, 0, u32::MAX]); // data, skin, materials, active
         mesh.push(0); // material needs update
-        let mut muzzle = av_object(2);
+        let mut muzzle = av_object_at(2, MUZZLE_PLACE, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
         words(&mut muzzle, &[0, 0]); // children, effects
         let mut data = vec![];
         words(&mut data, &[0]); // group id
@@ -1593,6 +1638,19 @@ pub(crate) mod tests {
         app.init_resource::<PendingCreatureReloads>();
         app.add_systems(Update, (follow_inventory, arm_creatures.after(follow_inventory)));
         (app, creature, id, dir)
+    }
+
+    /// #9461: the held model's shapes and muzzle sit under the `Weapon` node at their
+    /// place below the model's root; the root's own turn and place are left out.
+    #[test]
+    fn a_held_weapon_leaves_out_its_models_root_transform() {
+        let (mut app, _, _, _files) = creature_arm_fixture();
+        app.update();
+        let w = app.world_mut();
+        let shape = *w.query_filtered::<&Transform, With<HeldWeapon>>().single(w).unwrap();
+        assert_eq!(shape, Transform::IDENTITY);
+        let muzzle = *w.query_filtered::<&Transform, With<Muzzle>>().single(w).unwrap();
+        assert_eq!(muzzle, Transform::from_translation(Vec3::from(MUZZLE_PLACE)));
     }
 
     #[test]

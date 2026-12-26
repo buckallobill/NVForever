@@ -216,6 +216,9 @@ pub struct ScreenModifiers {
     /// What held the screen black when it was logged last ([`black_text`]); `None` while
     /// the picture is not black.
     black_shown: Option<String>,
+    /// What hides the world on the screen this frame ([`hidden_text`]), for the black the
+    /// intro leaves up until the opening hides the world itself ([`publish_hidden`]).
+    hidden: Option<String>,
     /// The HDR values on the screen now: the image space's (with the weather's adapters)
     /// and the same with the modifiers on it ([`ScreenModifiers::hdr_ratio`]).
     hdr: Option<(Hdr, Hdr)>,
@@ -347,6 +350,8 @@ impl Plugin for ImageSpacePlugin {
             .add_plugins(FullscreenMaterialPlugin::<ImageSpaceGrade>::default())
             // A modifier's sounds: before sfx plays them.
             .add_systems(Update, update_grade.after(crate::sky::update_sky).before(nvf_play::sfx::SfxSet))
+            .init_resource::<nvf_play::intro::WorldHidden>()
+            .add_systems(Update, publish_hidden.after(update_grade))
             .add_systems(PostUpdate, update_motion.after(bevy::transform::TransformSystems::Propagate).after(bevy::camera::CameraUpdateSystems))
             .add_systems(PostUpdate, tile_menu_blur)
             .add_systems(PostUpdate, readable_scene_depth);
@@ -487,7 +492,7 @@ struct DofSettings {
 
 impl DofSettings {
     fn read(sim: Option<&nvf_play::sim::SimState>) -> DofSettings {
-        let get = |name: &str, or: f32| sim.and_then(|s| s.forms.setting_f32(name)).unwrap_or(or);
+        let get = |name: &str, or: f32| sim.and_then(|s| s.world.setting_f32(name)).unwrap_or(or);
         DofSettings {
             vats_range: get("fVATSDOFRange", 500.0),
             vats_strength: get("fVATSDOFStrengthCap", 0.6),
@@ -509,9 +514,8 @@ fn engine_dof(s: &DofSettings, vats_grade: f32, vats_focus: Option<f32>, aim_ble
     let vats = vats_focus
         .filter(|_| vats_grade > 0.0 && s.vats_strength > 0.0)
         .map(|f| (Dof { strength: s.vats_strength * vats_grade, distance: 0.0, range: s.vats_range, use_target: true, flags: DOF_BACK }, f.max(0.0), "VATS"));
-    let sights = (aim_blend > 0.0 && s.sights_strength > 0.0).then(|| {
-        (Dof { strength: s.sights_strength * aim_blend, distance: s.sights_distance, range: s.sights_range, use_target: false, flags: 0 }, -1.0, "iron sights")
-    });
+    let sights = (aim_blend > 0.0 && s.sights_strength > 0.0)
+        .then_some((Dof { strength: s.sights_strength * aim_blend, distance: s.sights_distance, range: s.sights_range, use_target: false, flags: 0 }, -1.0, "iron sights"));
     let talk = talk.filter(|(blend, _)| *blend > 0.0).map(|(blend, f)| {
         (Dof { strength: TALK_DOF_STRENGTH * blend, distance: TALK_DOF_DISTANCE, range: TALK_DOF_RANGE, use_target: true, flags: DOF_BACK }, f.max(0.0), "dialogue")
     });
@@ -648,6 +652,30 @@ pub(crate) fn black_over(fade: [f32; 4], f: f32) -> [f32; 4] {
     let covered = a + (1.0 - a) * f;
     let keep = if covered > 0.0 { a * (1.0 - f) / covered } else { 0.0 };
     [fade[0] * keep, fade[1] * keep, fade[2] * keep, covered]
+}
+
+/// What hides the world on the screen, in words (`nvf_play::intro::WorldHidden`): a black
+/// screen (`black`, [`black_text`]'s answer), or a fade of any colour that covers the whole
+/// picture (the opening's WhiteISFX over MQ08AllBlackedOutISFX is white); `None` while
+/// anything of the world shows through. `modifiers` names the modifiers on the screen,
+/// asked only for a fade.
+fn hidden_text(fade: [f32; 4], black: Option<&str>, modifiers: impl FnOnce() -> Vec<String>) -> Option<String> {
+    if let Some(held) = black {
+        return Some(format!("a black screen ({held})"));
+    }
+    if fade[3] < 1.0 - BLACK_WITHIN {
+        return None;
+    }
+    let names = modifiers();
+    Some(if names.is_empty() { "a fade over the whole picture".to_string() } else { format!("a fade over the whole picture ({})", names.join(", ")) })
+}
+
+/// The grade's answer to the intro's black ([`ScreenModifiers::hidden`]).
+fn publish_hidden(mods: Res<ScreenModifiers>, hidden: Option<ResMut<nvf_play::intro::WorldHidden>>) {
+    let Some(mut hidden) = hidden else { return };
+    if hidden.0 != mods.hidden {
+        hidden.0.clone_from(&mods.hidden);
+    }
 }
 
 /// How near the grade must come to black to count as a black screen in [`black_text`].
@@ -793,7 +821,8 @@ pub(crate) fn update_grade(
     // A new game shows nothing of the world before its opening runs: until the scripts
     // have started the screen is white, as the opening's first modifier then holds it
     // [engineering choice: the script data loads while the room is already drawn].
-    if new_game.is_some() && script.as_deref().is_some_and(|s| s.rt.is_none() && s.off.is_none()) {
+    let own_white = new_game.is_some() && script.as_deref().is_some_and(|s| s.rt.is_none() && s.off.is_none());
+    if own_white {
         effect.fade = [1.0; 4];
     }
     // Sleeping fades the world to black under the menu (`nvf_play::wait`), and the dead
@@ -956,8 +985,20 @@ pub(crate) fn update_grade(
             Some(t) => info!("screen black: {t}"),
             None => info!("screen black: no longer"),
         }
-        mods.black_shown = held;
+        mods.black_shown = held.clone();
     }
+    // What hides the world, for the intro's black (`nvf_play::intro`, #8457): not the
+    // engine's own white above, which is gone the moment the scripts start, before the
+    // opening has put anything on the screen.
+    let hidden = if own_white {
+        None
+    } else {
+        hidden_text(g.fade.to_array(), held.as_deref(), || match &world {
+            Some(w) => forms.iter().map(|&f| mods.record(w, f).map_or_else(|| format!("{f:#010x}"), |m| m.edid.clone())).collect(),
+            None => Vec::new(),
+        })
+    };
+    mods.hidden = hidden;
     // A 3D scope's lens: a neutral grade with only the lens's modifiers on it.
     let lens = match &world {
         Some(w) if !mods.lens_held.is_empty() => {
@@ -1276,7 +1317,7 @@ pub(crate) fn blur_pass(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_preset_tint, black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
+        apply_preset_tint, black_over, black_text, bokeh_text, hidden_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
         tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
         TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
     };
@@ -1724,6 +1765,18 @@ mod tests {
         // Half black over a half white fade: three quarters covered, a third of it white.
         let [r, _, _, a] = black_over([1.0, 1.0, 1.0, 0.5], 0.5);
         assert!((a - 0.75).abs() < 1e-6 && (r - 1.0 / 3.0).abs() < 1e-6, "{r} {a}");
+    }
+
+    #[test]
+    fn the_world_is_hidden_by_a_black_screen_or_a_fade_over_the_whole_picture() {
+        let opening = || vec!["WhiteISFX".to_string(), "MQ08AllBlackedOutISFX".to_string()];
+        assert_eq!(hidden_text([0.0; 4], None, Vec::new), None, "nothing on the screen: the world shows");
+        assert_eq!(hidden_text([1.0, 1.0, 1.0, 0.9], None, opening), None, "a fade the world shows through");
+        // The opening: white over a picture at no brightness, which is not a black screen.
+        assert_eq!(black_text([1.0, 1.0, 1.0, 1.0], 0.0, opening, 0.0, 0.0), None);
+        assert_eq!(hidden_text([1.0, 1.0, 1.0, 1.0], None, opening).as_deref(), Some("a fade over the whole picture (WhiteISFX, MQ08AllBlackedOutISFX)"));
+        assert_eq!(hidden_text([0.2, 0.3, 0.4, 1.0], None, Vec::new).as_deref(), Some("a fade over the whole picture"));
+        assert_eq!(hidden_text([0.0; 4], Some("held by the sleep fade (1.00)"), Vec::new).as_deref(), Some("a black screen (held by the sleep fade (1.00))"));
     }
 
     #[test]

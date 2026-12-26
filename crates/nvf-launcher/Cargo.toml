@@ -15,7 +15,7 @@ default = ["desktop"]
 desktop = [
     "dep:nvf-dlss-files", "dep:uuid", "dep:eframe", "dep:egui_extras", "dep:image",
     "dep:egui_commonmark", "dep:ureq", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2",
-    "dep:rfd", "dep:windows-sys", "dep:winresource", "dep:trash", "dep:bytemuck",
+    "dep:rfd", "dep:windows-sys", "dep:winit", "dep:winresource", "dep:trash", "dep:bytemuck",
 ]
 mobile = ["dep:zip", "dep:tar", "dep:flate2"]
 # Developer testing of the Code Mods page only: NVF_LAUNCHER_CODEMODS_DIR reads sources from a
@@ -82,6 +82,9 @@ trash = { version = "5.4", default-features = false, features = ["freedesktop", 
 # is typed there, as the game's own setup asks for it on Linux (`--data` or `[Game] Path`).
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"], optional = true }
+# The window's two icons (src/app/parts.rs `set_window_icon`, #7134): egui's own command sets only
+# the title bar's, not the taskbar's. The version eframe already brings. Apache-2.0.
+winit = { version = "0.30", default-features = false, optional = true }
 # The displays and their modes for the Resolution and Monitor lists (src/display.rs):
 # EnumDisplayDevicesW / EnumDisplaySettingsW; OpenProcess for the leftover temporary folders
 # (src/fomod.rs `process_alive`, #5395). The version winit already brings. MIT/Apache-2.0.

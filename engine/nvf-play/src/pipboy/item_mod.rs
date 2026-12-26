@@ -46,6 +46,7 @@ use bevy::prelude::*;
 use fnv_combat::data::{mod_flag, WeaponStats};
 use fnv_sim::inventory::Extra;
 use fnv_sim::{FormId, World};
+use fnv_util::words::{tr, trf};
 
 /// The list and its rows [documented: `IMM_ItemModList`, the template].
 const LIST: Rect = Rect { min: Vec2::new(-15.0, 75.0), max: Vec2::new(415.0, 543.0) };
@@ -277,18 +278,18 @@ pub fn effect_text(effect: Option<&str>, a: f32) -> Option<String> {
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     };
     Some(match effect? {
-        "Increase Weapon Damage" => format!("Damage + {}", n(a)),
-        "Increase Clip Capacity" => format!("Ammunition capacity + {}", n(a)),
-        "Decrease Spread" => format!("Spread - {}", n(a)),
-        "Decrease Weight" => format!("Weight - {}", n(a)),
-        "Increase Max. Condition" => format!("Maximum condition + {}", n(a)),
-        "Increase Rate of Fire" => format!("Rate of fire + {}%", n(a * 100.0)),
-        "Increase Zoom" => "Zoom increased".to_string(),
-        "Split Beam" => format!("Beams + {}", n(a)),
-        "Silence" | "Suppressor" => "Silenced".to_string(),
-        "Increase Projectile Speed" => format!("Projectile speed x {}", n(a)),
-        "Regenerate Ammo (shots)" => "Every fourth shot is free".to_string(),
-        "Regenerate Ammo (seconds)" => format!("Recharge time + {} s", n(a)),
+        "Increase Weapon Damage" => trf("Damage + {n}", &[("n", &n(a))]),
+        "Increase Clip Capacity" => trf("Ammunition capacity + {n}", &[("n", &n(a))]),
+        "Decrease Spread" => trf("Spread - {n}", &[("n", &n(a))]),
+        "Decrease Weight" => trf("Weight - {n}", &[("n", &n(a))]),
+        "Increase Max. Condition" => trf("Maximum condition + {n}", &[("n", &n(a))]),
+        "Increase Rate of Fire" => trf("Rate of fire + {n}%", &[("n", &n(a * 100.0))]),
+        "Increase Zoom" => tr("Zoom increased").to_string(),
+        "Split Beam" => trf("Beams + {n}", &[("n", &n(a))]),
+        "Silence" | "Suppressor" => tr("Silenced").to_string(),
+        "Increase Projectile Speed" => trf("Projectile speed x {n}", &[("n", &n(a))]),
+        "Regenerate Ammo (shots)" => tr("Every fourth shot is free").to_string(),
+        "Regenerate Ammo (seconds)" => trf("Recharge time + {n} s", &[("n", &n(a))]),
         _ => return None,
     })
 }
@@ -480,14 +481,14 @@ pub fn figure(effect: Option<&str>, w: &WeaponStats, condition: f32) -> Option<(
     let n = |title, v: f32, decimals: bool| Some((title, if decimals { format!("{v:.2}") } else { format!("{v:.0}") }, Some(v)));
     match effect? {
         "Increase Weapon Damage" => n(super::labels::built_in_label("sInventoryDamage"), w.base_damage as f32, false),
-        "Increase Clip Capacity" => n("Clip", w.clip_size as f32, false),
-        "Decrease Spread" => n("Spread", w.min_spread, true),
+        "Increase Clip Capacity" => n(tr("Clip"), w.clip_size as f32, false),
+        "Decrease Spread" => n(tr("Spread"), w.min_spread, true),
         "Decrease Weight" => n(super::labels::built_in_label("sInventoryWeightUpper"), w.weight, true),
-        "Increase Max. Condition" => n("Max CND", w.health as f32, false),
-        "Increase Rate of Fire" => n("DPS", super::items::weapon_dps(w, condition), false),
-        "Increase Zoom" => n("Zoom", w.sight_fov, false),
-        "Split Beam" => n("Beams", w.projectile_count.max(1) as f32, false),
-        "Silence" | "Suppressor" => Some(("Noise", w.sound_level.clone().unwrap_or_default(), None)),
+        "Increase Max. Condition" => n(tr("Max CND"), w.health as f32, false),
+        "Increase Rate of Fire" => n(super::labels::built_in_label("sInventoryDamagePerSecond"), super::items::weapon_dps(w, condition), false),
+        "Increase Zoom" => n(tr("Zoom"), w.sight_fov, false),
+        "Split Beam" => n(tr("Beams"), w.projectile_count.max(1) as f32, false),
+        "Silence" | "Suppressor" => Some((tr("Noise"), w.sound_level.clone().unwrap_or_default(), None)),
         _ => None,
     }
 }

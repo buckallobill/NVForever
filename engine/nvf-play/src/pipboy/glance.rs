@@ -28,7 +28,7 @@
 //!   Use Pip-Boy setting on, and the NVF Features setting Pip-Boy Glance on. A script's
 //!   Pip-Boy lock, furniture holding the player, a conversation or a loading screen put it
 //!   down at once; the pause menu opened over it (Esc) holds it up, as it was, until Continue
-//!   (`crate::pause::OverPipBoy`, #8986); the No Pip-Boy In Combat tweak bars it as it bars Tab.
+//!   (`crate::pause::OverMenu`, #8986); the No Pip-Boy In Combat tweak bars it as it bars Tab.
 //! - **Input** [design]: the glance is an input mode. While it is up the pointer is free (the
 //!   view does not turn with the mouse; walking and the movement keys go on) and it holds the
 //!   game's other controls except those that leave the game or save
@@ -347,7 +347,7 @@ pub(super) fn setup(app: &mut App) {
 pub(super) struct Gate<'w> {
     state: Res<'w, State<PlayState>>,
     paused: Res<'w, crate::pause::Paused>,
-    over: Option<Res<'w, crate::pause::OverPipBoy>>,
+    over: Option<Res<'w, crate::pause::OverMenu>>,
     use_pipboy: Res<'w, UsePipBoy>,
     locks: Option<Res<'w, ControlLocks>>,
     seat: Option<Res<'w, crate::furniture::PlayerSeat>>,
@@ -409,7 +409,7 @@ pub(super) fn update(
     if pip.live != live.0 {
         pip.live = live.0;
     }
-    // The pause menu opened over the live Pip-Boy (`crate::pause::OverPipBoy`, #8986): it
+    // The pause menu opened over the live Pip-Boy (`crate::pause::OverMenu`, #8986): it
     // waits up, as it was, until Continue goes back to it; its keys are the pause menu's.
     if live.0 && active.0.is_some() && gate.paused.0 && gate.over.as_deref().is_some_and(|o| o.live()) {
         return;
@@ -457,7 +457,7 @@ pub(super) fn update(
                 fresh.0 = true;
                 live.0 = true;
                 pip.live = true;
-                info!("pipboy glance: up, {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+                info!("pipboy glance: up, {}", pip.page.log_name(pip.tab()));
             }
             Err(e) => warn!("pipboy glance: the inventory cannot be read: {e}"),
         }
@@ -614,10 +614,10 @@ pub(super) fn spawn_page_buttons(s: &mut ChildSpawnerCommands, screen_h: f32) {
             BackgroundColor(Color::BLACK.with_alpha(0.6)),
             BorderColor::all(button_look(false, false).0),
             Pickable::IGNORE,
-            Name::new(format!("Pip-Boy glance page button {}", p.title())),
+            Name::new(format!("Pip-Boy glance page button {}", p.log_title())),
         ))
         .with_children(|b| {
-            b.spawn((Text::new(p.title()), TextFont { font_size: bevy::text::FontSize::Vh(screen_h * BUTTON_TEXT), ..default() }, TextColor(button_look(false, false).2), Pickable::IGNORE));
+            b.spawn((Text::new(p.title_latin()), TextFont { font_size: bevy::text::FontSize::Vh(screen_h * BUTTON_TEXT), ..default() }, TextColor(button_look(false, false).2), Pickable::IGNORE));
         });
     }
 }
@@ -680,7 +680,7 @@ pub(super) fn page_buttons(
         return;
     }
     if let Some(p) = under.filter(|_| mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Left))) {
-        info!("pipboy glance: page button {}", p.title());
+        info!("pipboy glance: page button {}", p.log_title());
         out.write(PipBoyInput::Page(p));
     }
 }

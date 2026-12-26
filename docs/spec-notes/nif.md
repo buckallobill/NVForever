@@ -318,7 +318,9 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   weapons); 63 of them have no sequence. The world renderer plays a placed object's
   `Idle` sequence in a loop from load [hypothesis: consistent with waving flags and
   circling vultures in game] and draws skinned shapes without a sequence in their bind
-  pose. Morph controllers are not evaluated yet.
+  pose, except on a reference posed from its `XRGD` (dead-on-spawn.md §5), whose skinned
+  shapes are skinned once from the posed bone nodes by the skin rule above (gory corpse
+  parts, teddy bears, mops; issue #8961) [design]. Morph controllers are not evaluated yet.
 
   Windmills name their only sequence `SpecialIdle` [observed]:
   `clutter\farm\windmill*.nif` (looping 17.3 s or 20 s: the blades rock by up to
@@ -453,8 +455,15 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   from three other sides the hatch shows where it should; two lanterns of the Gomorrah (`spherelight.nif`, `moroccanlanternorange.nif`) hide
   their own far side and the antique Mr Handy's saw blades do not cover their hubs [observed, captured 2026-11-25, the pictures private].
   That the original writes depth there is a [hypothesis]. The game's renderer draws a placed shape of that kind (blended, lit, ZBuffer_Write,
-  nine tenths of its texture's texels solid, no environment map) a second time as its solid core, which
+  three quarters or more of its texture's texels solid, no environment map) a second time as its solid core, which
   holds the depth [engineering choice; docs/design/volumetric-medium.md, "Solid cores of blended shapes"].
+  The line was nine tenths until #8960: the Marigold Station mutagen tank (Fallout3.esm, TTW; REFR 0002E2B9,
+  `clutter\questitems\ms04mutagentank01.nif`, one shape `Mutagen01:0` holding box, frame, inner panels and glass tubes:
+  flags 4333, threshold 0, shader_flags_2 1, material alpha 1, no environment map) has an atlas with a glass pane,
+  `MS04Mutagen01.dds`, 87.9 % of its texels at 250 or above; it had its core only under the light in the air, so
+  indoors its far faces and inner panels painted over its near face from one side [observed: player report on 0.10.0,
+  `fnvtool nif decode` and the texture's counts as the issue gives them]. Whether the original shows it solid from
+  every side: observer check 8960-mutagen-tank-from-every-side.
   The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
   while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
   (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
@@ -867,6 +876,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   display-value sum ("Additive blend"): the card adds display 0.34 at the bowl on a wall
   darker than the original's (owner's choice), so the wash is strong near the bowl. An
   observer frame of the corridor would settle its strength (observer-checks.md 201).
+  - **The step at the outline** (#9699) was not the data's. In the Vikki and Vance casino
+    `NeoclassicalSconceFreelyplaced:9`, built the same way, added 8.6 grey levels 2 pixels
+    inside its outline, 18 at 8 and 100 at 140, where its colours fall evenly to black
+    [observed: NVForever frames with and without the lamp, 2026-12-24]. The vertex colours
+    were made linear by the sRGB transfer, which is a straight line near black, and
+    `add_display` took them back by the power 1/2.2: a stored 1.1 levels came back as 6.6,
+    4.2 as 12.3 and 74 as 75, which times about 1.4 (the picture's own grade) are the levels
+    measured. An additive shape's vertex colours are now made linear by the power 2.2, so
+    the sum adds what is stored [engineering choice: one curve there and back]. Textures are
+    still decoded by the sRGB transfer (the graphics card's), so a dark texel of an additive
+    shape still adds a little more than it stores; particles' colours too.
 - **Alpha blend of unlit shapes** (SRC_ALPHA / INV_SRC_ALPHA on a
   BSShaderNoLightingProperty shape: smoke and mist sheets, dust, and every particle
   system, which `nvf_assets::particles` draws with the same material). The blend is
@@ -1754,8 +1774,11 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     sense if it shows; an observer frame of the window from both sides would settle it:
     observer-checks.md 249].
     The reflection does not depend on the lights, so the pane shows from its dark side
-    too. Since #6255 this holds for blended window shapes only; an opaque one is scaled
-    by the scene light ("Environment maps on other shapes", Light).
+    too. Since #6255 this held for blended window shapes only (an opaque one is scaled by
+    the scene light), and since #8583 a blended one is scaled by the scene light too
+    ("Environment maps on other shapes", Light). The scene light is the cell's, not the
+    side's, so the pane still shows from its dark side, as bright as the room's light
+    allows.
   - Cube axes (window shapes; the others since #4392: next entry): the game is Z-up; a cube map's faces are laid out for a Y-up lookup (+Y
     the third face). The lookup direction is the game-space reflection (x, y, z) taken as
     (x, z, y) [hypothesis: unverified against the original; on a blurry 32-texel cube it
@@ -1781,7 +1804,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     [observed: player report R-VTCKUKA4 (AMD, RADV on Linux), and the same picture on an
     NVIDIA card in NVForever's frame at the reporter's spot, smoke `glass-vault22-oxygen`].
     With the reflection off (`NVF_PLAY_DEBUG_ENV_STRENGTH=0`) the pane was clean. Scaled
-    by the scene light (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene`) the blotches only dimmed.
+    by the scene light (then a trial setting, the default since #8997) the blotches only dimmed.
     Read at the interpolated normal (`NVF_PLAY_DEBUG_ENV_NORMAL_WINDOW=vertex`), the pane
     showed a smooth sheen over its grime [observed: the same frames]. So window shapes now
     read the cube at the interpolated normal by default, as the other shapes have since
@@ -1979,8 +2002,21 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     and directional colours × the directional fade. Point lights are not in L (no evidence
     either way). L follows the sun light's fade near the horizon, so for a few degrees of
     sun height around sunrise and sunset the reflection dips towards the ambient part
-    alone, as the lit surfaces do. Blended window shapes (glass) keep #2462's unscaled
-    term by default (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene` scales them too). A shape
+    alone, as the lit surfaces do. Blended window shapes (glass, the beer bottle) take L
+    too since #8583 (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW` decides them; `off` is #2462's
+    unscaled term) [hypothesis, #8583: unscaled, the blended `clutter\food\beerbottle01.nif`
+    (one shape, shader flags 0x82200181 with bits 7 and 21, NiAlphaProperty 4333 (blend),
+    slot 4 `textures\effects\Bronze_e.dds`, `environment_map_scale` 0.8, black emissive
+    colour; the most used model with the window flag, 314 references) drew a flat bright
+    bronze in a dim interior (cell 0x00106185, reference 0x00108746, report R-MSLDNBHZ),
+    and the Camp McCarran escalator glass (`nv_mccarran_terminalint02_esc1.nif`, `esc2.nif`,
+    shape `Escelator0x:12`, flags 0x82200089, NiAlphaProperty 4333, `ShinyBright_e.dds` at
+    1.0, in `CampMCTermInt02`) a bright flat sheet over the whole panel [observed: player
+    reports and `fnvtool nif decode`, issue #8583]. L is the cell's light whichever side a
+    pane is seen from, so #2462's pane still shows from its dark side. The received-light
+    and Fresnel weight of the shapes without the flag (`nif_material.wesl`, [design]) stay
+    off for window shapes. The original indoors is not captured: observer check
+    `docs/handoff/observer-checks/8583-blended-window-envmap-light.md`]. A shape
     with the window flag that is drawn opaque or alpha-tested takes L like the shapes
     without the flag (`EnvAids::light_for`; `NVF_PLAY_DEBUG_ENV_LIGHT` decides it)
     [hypothesis, #6255: #2462's reason for the unscaled term, a bright reflection on a

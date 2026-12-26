@@ -9,7 +9,9 @@
 //!   C:\fnv-private\Creature Markers, a red tick over a gecko, an amber one over an NCR
 //!   trooper; the pictures are the HUD file's `compass_npc_icon`, `glow_hud_tick_mark.dds`].
 //!   An actor that sneaks (as IsSneaking reads it) gets none (`fnv_game::Game::compass_shows`)
-//!   [observed: the owner, 2026-10-23].
+//!   [observed: the owner, 2026-10-23]. On a co-op guest, neither does one of the host's
+//!   actors that the host's compass gives none ([`CoopOffCompass`], #9276): the host runs
+//!   the scripts and packages that decide it [design].
 //! - **Map markers**: every map marker of the worldspace within the game setting
 //!   `iMapMarkerVisibleDistance` ([`marker_range`]; 10000 without it, the executable's
 //!   default [documented: GECK wiki "Complete List of GameSettings"]), found or not and
@@ -231,6 +233,12 @@ pub struct CompassRise(pub Vec<i8>);
 #[derive(Resource, Default, Debug, Clone)]
 pub struct CompassNear(pub Vec<Near>);
 
+/// A co-op guest's: the host's actors that the host's compass gives no mark (set unconscious
+/// by a script, sneaking under a package the guest does not run), from the host's newest
+/// snapshot (`coop::out_cold`, #9276). Empty everywhere else: the game's own rule alone.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct CoopOffCompass(pub std::collections::HashSet<u32>);
+
 /// The marks of `near` on the compass for a player at `here` facing `heading`
 /// (degrees), each actor at its body's feet in `bodies` when it has one, sorted by kind
 /// then place [design]. A quest target outside the visible band stays on the compass,
@@ -319,6 +327,7 @@ impl Plugin for CompassPlugin {
         // The marks are placed after the player and the camera move and before the tile
         // HUD's writes (`crate::tiles`), so both drawings put them with this frame's strip.
         app.init_resource::<CompassView>()
+            .init_resource::<CoopOffCompass>()
             .init_resource::<CompassAlpha>()
             .init_resource::<CompassRise>()
             .init_resource::<CompassNear>()
@@ -384,7 +393,7 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
         rt.game.player.claims.markers.extend(found.iter().map(|(f, _)| FormId(*f)));
     }
     let mut messages = messages;
-    let xp = sim.forms.setting_f32("iXPRewardDiscoverMapMarker").map_or(DISCOVER_XP, |v| v as f64);
+    let xp = sim.world.setting_f32("iXPRewardDiscoverMapMarker").map_or(DISCOVER_XP, |v| v as f64);
     for (form, name) in found {
         let gained = fnv_game::experience::award(&mut rt.game, fnv_game::experience::Source::Discovery, xp);
         // Discovery challenges and Locations Discovered ones (`fnv_game::challenges`), and
@@ -444,11 +453,11 @@ pub(crate) fn actor_range(g: &mut fnv_game::Game) -> f32 {
 /// The most a SPECIAL reaches [documented: GECK wiki Actor Value Indices, 1 to 10].
 const MAX_PERCEPTION: f32 = 10.0;
 
-/// How far the compass shows map markers: the load order's `iMapMarkerVisibleDistance`,
+/// How far the compass shows map markers: `iMapMarkerVisibleDistance` (`setting` reads one),
 /// else [`MARKER_RANGE`]; the player's Perception plays no part (see the module notes;
 /// [hypothesis: that this setting is the cut-off], #2348).
-pub(crate) fn marker_range(forms: &fnv_sim::FormStore) -> f32 {
-    forms.setting_f32("iMapMarkerVisibleDistance").unwrap_or(MARKER_RANGE)
+pub(crate) fn marker_range(setting: impl Fn(&str) -> Option<f32>) -> f32 {
+    setting("iMapMarkerVisibleDistance").unwrap_or(MARKER_RANGE)
 }
 
 /// The map markers of `markers` (form, place, found) within `range` of a player at
@@ -480,7 +489,7 @@ fn gather(
     mut graph: Local<Option<DoorGraph>>,
     mut logged_quest: Local<Option<(usize, usize)>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
-    (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache, p2c1, p2c): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>, Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>),
+    (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache, p2c1, p2c, coop_off): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>, Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<CoopOffCompass>>),
 ) {
     // The player's tweak leaves hostile actors off the compass [design: docs/design/tweaks.md].
     let hide_foes = tweaks.as_ref().is_some_and(|t| t.hide_enemy_markers);
@@ -542,7 +551,7 @@ fn gather(
                     continue;
                 }
                 let shown = on_compass(offset(heading, here, [at[0], at[1]]));
-                if !g.compass_shows(r) {
+                if !g.compass_shows(r) || coop_off.as_ref().is_some_and(|o| o.0.contains(&r.0)) {
                     sneakers += usize::from(shown);
                     continue;
                 }
@@ -587,7 +596,7 @@ fn gather(
     }
     if let (Some(loc), Some(st)) = (location.as_deref(), markers.as_deref()) {
         if loc.interior.is_none() {
-            let range = marker_range(sim.forms);
+            let range = marker_range(|n| sim.world.setting_f32(n));
             PLACE_RANGE.store(range.to_bits(), std::sync::atomic::Ordering::Relaxed);
             // The player's tweak: a place not found yet shows only when the map shows it
             // [design: docs/design/tweaks.md].
@@ -785,7 +794,7 @@ pub(crate) fn place(
     let fade = tweaks.as_ref().is_some_and(|t| t.compass_pips_fade);
     let range = if fade {
         let d = fnv_game::detection::Settings::default();
-        let setting = |name: &str, or: f64| sim.as_deref().and_then(|s| s.forms.setting_f32(name)).unwrap_or(or as f32);
+        let setting = |name: &str, or: f64| sim.as_deref().and_then(|s| s.world.setting_f32(name)).unwrap_or(or as f32);
         let outdoors = phys.as_deref().is_some_and(|p| p.space == crate::phys::cells::Space::Exterior);
         setting("fSneakMaxDistance", d.max_distance) * if outdoors { setting("fSneakExteriorDistanceMult", d.exterior_distance_mult) } else { 1.0 }
     } else {
@@ -1215,7 +1224,7 @@ pub(crate) mod tests {
         assert!(marks(&behind, 0.0, [0.0, 0.0], &none).is_empty());
         assert_eq!(c[1].1, a[1].1);
         // The quest target behind the player is held at the band's left end (T12e).
-        assert!(c.iter().any(|m| *m == (Mark::Quest, -COMPASS_VISIBLE)));
+        assert!(c.contains(&(Mark::Quest, -COMPASS_VISIBLE)));
         // A mark's node keeps the fraction.
         assert_eq!(mark_left(Mark::Place, 0.25, false, false), COMPASS_HEADING + 0.25 - 2.0);
     }
@@ -1242,23 +1251,23 @@ pub(crate) mod tests {
     fn map_markers_show_within_the_game_setting_whatever_the_perception() {
         use fnv_sim::settings::Setting;
         let mut forms = fnv_sim::FormStore::default();
-        assert_eq!(marker_range(&forms), MARKER_RANGE);
+        assert_eq!(marker_range(|n| forms.setting_f32(n)), MARKER_RANGE);
         assert_eq!(MARKER_RANGE, 10000.0);
         // Unfound 9,000 units north of the player, found 11,000 south, and a disabled one
         // 500 east: only the first is in range.
         let markers = [(1, [0.0, 9000.0, 50.0], false), (2, [0.0, -11000.0, 0.0], true), (3, [500.0, 0.0, 0.0], true)];
         let present = |f: u32| f != 3;
-        let near = markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present);
+        let near = markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present);
         assert_eq!(near, [Near { mark: Mark::Place, at: [0.0, 9000.0], body: None, rise: 0 }]);
         // A found marker in range is filled.
         let found = [(4, [6000.0, 7900.0, 0.0], true)];
         assert_eq!(markers_near(&found, [0.0, 0.0], MARKER_RANGE, &|_| true), [Near { mark: Mark::Found, at: [6000.0, 7900.0], body: None, rise: 0 }]);
         // A plugin's setting wins over the default, farther or nearer.
         forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(12000));
-        assert_eq!(marker_range(&forms), 12000.0);
-        assert_eq!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).len(), 2);
+        assert_eq!(marker_range(|n| forms.setting_f32(n)), 12000.0);
+        assert_eq!(markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present).len(), 2);
         forms.settings.insert("imapmarkervisibledistance".into(), Setting::Int(3000));
-        assert!(markers_near(&markers, [0.0, 0.0], marker_range(&forms), &present).is_empty());
+        assert!(markers_near(&markers, [0.0, 0.0], marker_range(|n| forms.setting_f32(n)), &present).is_empty());
     }
 
     #[test]

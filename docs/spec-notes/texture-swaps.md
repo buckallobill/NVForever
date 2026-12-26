@@ -4,7 +4,7 @@ A record can draw a shared mesh with other textures on some of its shapes: a bil
 model per casino, a rusted terminal, a dirty outfit, a beard in an old man's grey. The
 textures come from a Texture Set (TXST) the record names per shape. ESM gap audit row 18
 (`docs/handoff/esm-gap-audit-2026-10-21.md`). Code: `crates/fnv-world/src/alt_textures.rs`
-(reading and the shape rule), `fnv_nif::scene::geometry_order`,
+(reading and the shape rules, `targets` and `list_targets`), `fnv_nif::scene::geometry_order`,
 `engine/nvf-assets/src/model.rs` (`ModelCtx::model_swapped`), `actor.rs`
 (`ActorCtx::part_swapped`), `nif_spawn.rs` (`Props::use_texture_set`); survey
 `fnvtool world alt-textures`.
@@ -48,11 +48,11 @@ textures come from a Texture Set (TXST) the record names per shape. ESM gap audi
   89 name a shape the model does not have (`MS18RangerBattlearmor` `Arms1`) [observed;
   hypothesis: records made against an older mesh].
 - The index decides, not the name [observed 2026-10-26, the owner: the blue dress
-  NVForever drew on Jeannie May Crawford is wrong. Her `OutfitPrewarCasualwear2Dirty`
-  (female model `1950stylecasual01\f\outfit.nif`) lists `arms` 2, `pipboyoff` 7,
-  `pipboyon` 8 and `pipboyoff` 9; the model's shape 9 is `UpperBody`, the dress, so only
-  the index puts the list's brown `outfit02fold.dds` on it as on her arms. The name-first
-  rule built before left the dress its own blue `outfit01f.dds`]. The same stale names
+  NVForever drew on Jeannie May Crawford is wrong. In the list of her
+  `OutfitPrewarCasualwear2Dirty` (female model `1950stylecasual01\f\outfit.nif`) the
+  entry for the dress carries the name of another shape, and only its index points at the
+  dress, so only the index puts the brown texture on it as on her arms. The name-first
+  rule built before left the dress its own blue one; `fnvtool world alt-textures`]. The same stale names
   sit on the dress or body of every `OutfitPrewarCasualwear2*`, the female Vault
   87/92/106/112 suits (`PipboyOn` at 6, their `UpperBody`), the RobCo jumpsuits and the
   1950s suits (`Arms` against `Arms:0`) [observed, `fnvtool world alt-textures`].
@@ -65,6 +65,30 @@ textures come from a Texture Set (TXST) the record names per shape. ESM gap audi
   entries: 2,301 name the shape at their index, 229 go to it by index alone (81 of them
   only a `:0` suffix apart), 14 by name and 45 to nothing [observed, `fnvtool world
   alt-textures`; before, 89 went by name and 199 to nothing].
+- A list made for another mesh (#9323, `list_targets`). A body replacer's outfit takes the
+  original's path with its shapes in another order; then the index points anywhere. The
+  list of a player's Red Racer jumpsuit was written for the original's mesh; its numbers
+  land on other shapes of the replaced one, one of them bare skin, and
+  the wearer's forearms were yellow [observed: NVForever's log and screenshot, report
+  R-RMU4MHBS; not the original].
+  - A stale name alone does not tell such a mesh: the masters' own have them (above), and
+    the dress's `pipboyoff` 9 has a shape of its name at 7. The sign used is an entry whose
+    index puts clothes on a skin shape of another name [hypothesis].
+  - Skin shape: shader type 14, or a body, hand or head texture under `characters`
+    (actors.md §3.1) [observed there]. Clothes: a texture set whose diffuse is not in a
+    `characters` folder [design].
+  - Then, for the whole list [hypothesis]: an entry whose name and index agree takes that
+    shape; another takes the shapes of its name (`Arms` and `Arms:0` are one name) that no
+    agreeing entry took; one with neither takes the shape at its index if no name took it.
+    Clothes never go on skin, nor when an index past the last shape leaves only the name.
+  - Meant for skin, and kept: an entry that names the skin shape at its own index, or by
+    index -1, and any texture set from a `characters` folder. Lost: an entry with other
+    textures and a wrong name for a skin shape; it cannot be told from the report's.
+  - Not caught: a reordered mesh where no entry lands on skin (the index still decides),
+    and a replacer whose bare skin has the name and index the list gives its cloth.
+  - `fnvtool world alt-textures` marks these lists (`made_for_another_mesh`, and
+    `lists_for_another_mesh` in the summary). The masters on their own meshes should have
+    none [hypothesis: not run, no game data where this was written].
 
 ## 3. What the swap does
 
@@ -104,5 +128,7 @@ textures come from a Texture Set (TXST) the record names per shape. ESM gap audi
 - Whether the game falls back to the name when the index finds no shape, and what a TXST
   slot without a file does (§2, §3): a capture of `VaultSuit108` (index past its shapes) and a door with
   `NullTextureSet` (`REPCONNMidToBasementDoor`) would show it.
+- What the original draws with a list over a replaced mesh (§2): observer check
+  9323-texture-swap-on-a-replaced-mesh.
 - Scripts' SwapTexture (`engine/nvforever/src/texture_swap.rs`) is separate and works on
   drawn materials; it is unchanged.

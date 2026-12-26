@@ -1058,6 +1058,45 @@ interface dialogue-v04 {
     close-dialogue-scene: func(scene: u64) -> result<bool, error>;
 }
 
+// Reads of base forms that the 0.1 `forms` interface has no call for. game.read;
+// also callable from a hook.
+interface forms-v04 {
+    use nvforever:api/types@0.1.0.{form-id, error};
+
+    // The body slots a piece of apparel takes.
+    flags biped-slots {
+        head, hair, upper-body, left-hand, right-hand, weapon, pip-boy, backpack,
+        necklace, headband, hat, eye-glasses, nose-ring, earrings, mask, choker,
+        mouth-object, body-addon1, body-addon2, body-addon3,
+    }
+
+    // One actor value that a worn enchantment holds changed while the item is worn.
+    record apparel-bonus {
+        // As actors.get-av takes it, such as "Damage Resistance".
+        actor-value: string,
+        // Signed: negative when the effect is detrimental.
+        magnitude: f32,
+        // The effect has conditions, so it holds only while they pass for the wearer.
+        conditional: bool,
+    }
+
+    record apparel-stats {
+        // At full condition, before anything the wearer adds.
+        damage-threshold: f32,
+        // In percent.
+        damage-resistance: f32,
+        slots: biped-slots,
+        // Item health when the piece is in full repair.
+        full-condition: u32,
+        // In the enchantment's own order; an actor value can come more than once.
+        // An effect that does anything else (a script, health a second) is left out.
+        bonuses: list<apparel-bonus>,
+    }
+
+    // not-found for an unknown form, wrong-type for one that is no armour (ARMO).
+    apparel: func(f: form-id) -> result<apparel-stats, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1079,6 +1118,7 @@ world code-mod-host-v04 {
     import vfx-render-v04;
     import anim-ik-v04;
     import dialogue-v04;
+    import forms-v04;
     import events-v04;
 }
 
@@ -1102,6 +1142,7 @@ world code-mod-v04 {
     import vfx-render-v04;
     import anim-ik-v04;
     import dialogue-v04;
+    import forms-v04;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};

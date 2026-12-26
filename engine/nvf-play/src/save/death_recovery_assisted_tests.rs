@@ -86,7 +86,7 @@ fn assisted_policy_child() {
     // Real format/plugin/body admission, not a fake JSON or a filename sentinel.
     let plugins = crate::save::plugin_list(&app.world().resource::<PlayWorld>().0);
     let (_, checked, _) = crate::save::read_for_load(&selected, &plugins).unwrap();
-    assert_eq!(serde_json::to_value(checked).unwrap(), serde_json::to_value(&original).unwrap());
+    assert_eq!(fnv_game::snapshot_serde::save_body_to_value(&checked).unwrap(), fnv_game::snapshot_serde::save_body_to_value(&original).unwrap());
     kill(&mut app);
     tick(&mut app, 6.0);
     if should_recover {

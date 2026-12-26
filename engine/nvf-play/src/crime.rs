@@ -15,7 +15,8 @@
 //!   (`sKarmaMinorGained` … and their `…Image` settings) and plays `UIKarmaUp` or
 //!   `UIKarmaDown` [observed: the settings and sounds in FalloutNV.esm; hypothesis: which
 //!   is used when, a change of `fKarmaModKillingEvilActor` or more being "major"].
-//! - **Reputation**: a seen theft or kill adds infamy with the victim's reputations
+//! - **Reputation**: a seen theft or kill adds infamy with the victim's reputations, a
+//!   kill's once for each of the victim's factions that names one
 //!   (`fnv_game::functions::crime_infamy`, noted as `Note::Infamy`).
 //! - **Log**: `crime:` lines for each crime, warning and karma change, and a
 //!   `crime summary` at exit.
@@ -227,7 +228,7 @@ fn show_notes(
                     (false, true) => ("sKarmaMajorLost", "sKarmaMajorLostImage", "UIKarmaDown"),
                     (false, false) => ("sKarmaMinorLost", "sKarmaMinorLostImage", "UIKarmaDown"),
                 };
-                let setting = |n: &str| match sim.forms.settings.get(&n.to_ascii_lowercase()) {
+                let setting = |n: &str| match sim.world.setting_value(n) {
                     Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
                     _ => None,
                 };

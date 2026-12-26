@@ -241,7 +241,7 @@ mod tests {
         let mut header = SaveHeader::new(kind);
         header.saved_unix = time;
         header.plugins = crate::save::plugin_list(&app.world().resource::<PlayWorld>().0);
-        fnv_save::write(&path, &header, &[], &serde_json::to_vec(body).unwrap(), false).unwrap();
+        fnv_save::write(&path, &header, &[], &fnv_game::snapshot_serde::save_body_to_vec(body).unwrap(), false).unwrap();
         path
     }
 

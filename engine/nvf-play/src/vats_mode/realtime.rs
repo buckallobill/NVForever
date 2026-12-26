@@ -285,6 +285,8 @@ pub(super) struct FrameState<'w> {
     state: Res<'w, State<PlayState>>,
     locks: Res<'w, ControlLocks>,
     idle_hold: Option<Res<'w, crate::control::IdleHold>>,
+    style: Res<'w, VatsStyle>,
+    lobby: Option<Res<'w, crate::lobby_settings::LobbySettings>>,
 }
 
 type RuntimeIn<'w> = (ResMut<'w, SimState>, Option<ResMut<'w, ScriptState>>, ResMut<'w, PhysState>);
@@ -298,7 +300,7 @@ pub(super) fn frame(
     input: ControlInput,
     (mut hud, mut sounds): (ResMut<HudMessage>, Sounds),
 ) {
-    let FrameState { time, state, locks, idle_hold } = state;
+    let FrameState { time, state, locks, idle_hold, style, lobby } = state;
     let v = &mut *vats;
     v.rt_aim = None;
     let ask = std::mem::take(&mut v.rt_ask);
@@ -315,8 +317,9 @@ pub(super) fn frame(
     let dead = game.is_some_and(|g| g.is_dead(FormId::PLAYER_REF));
     let held = game.is_some_and(|g| g.in_menu());
     let drinking = crate::control::drink_frozen(idle_hold.as_deref());
+    let waiting_for_host = lobby.as_ref().is_some_and(|l| l.waiting_for_vats_style_lock());
     if v.rt.is_none() {
-        if !ask || v.phase != Phase::Off {
+        if !ask || v.phase != Phase::Off || waiting_for_host {
             return;
         }
         // On: a gun or a melee weapon in hand [design: the fork owner 2026-12-11,
@@ -398,6 +401,9 @@ pub(super) fn frame(
         Some(crate::control::idle_hold_why(idle_hold.as_deref()))
     } else if !same_weapon_out {
         Some("the weapon left the hand")
+    } else if waiting_for_host || classic::in_use(*style, lobby.as_deref()) != VatsStyle::RealTime {
+        // The host's lock changed to another style, or the player's own did, while it ran.
+        Some("the V.A.T.S. style changed")
     } else {
         None
     };
@@ -424,7 +430,11 @@ pub(super) fn frame(
     let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
     let points: Vec<[f32; 3]> = v.preview.parts.iter().map(|p| p.spot.point).collect();
     let under = v.preview.parts.iter().position(|p| p.under);
-    let lit = v.preview.target.and_then(ClassicTarget::actor).and_then(|actor| lit_part(under, from, dir, &points).map(|i| (actor, i)));
+    // The part is looked for only with an actor targeted.
+    let lit = match v.preview.target.and_then(ClassicTarget::actor) {
+        Some(actor) => lit_part(under, from, dir, &points).map(|i| (actor, i)),
+        None => None,
+    };
     for (i, p) in v.preview.parts.iter_mut().enumerate() {
         let on = lit.is_some_and(|(_, l)| l == i);
         (p.under, p.shown) = (on, on);
@@ -539,6 +549,20 @@ mod tests {
         assert_eq!(rt.gun_cycle(None, true, false, false, 0), None);
         assert_eq!(rt.gun_cycle(None, true, false, false, 1), None);
         assert!(rt.out.is_empty());
+    }
+
+    #[test]
+    fn a_live_lock_change_ends_real_time() {
+        use crate::lobby_settings::LobbySettings;
+        let in_use = |l: &LobbySettings| crate::vats_classic::in_use(VatsStyle::Classic, Some(l));
+        let mut l = LobbySettings::default();
+        l.set_session(true);
+        assert!(l.set_own("vats-style-lock", "Real Time"));
+        assert_eq!(in_use(&l), VatsStyle::RealTime, "locked on: it stays");
+        assert!(l.set_own("vats-style-lock", "Off"));
+        assert_ne!(in_use(&l), VatsStyle::RealTime, "the lock let go: the frame's exit check sees another style");
+        assert!(l.set_own("vats-style-lock", "Mark and Fire"));
+        assert_ne!(in_use(&l), VatsStyle::RealTime);
     }
 
     #[test]
@@ -677,11 +701,16 @@ mod tests {
     fn exit_frames_stop_drain_and_loading_discards_the_old_session() {
         use crate::{bindings::InputDevice, pad::device::tests::playing_app, sim::test_world};
 
-        for (state, ask, ap, expected) in [
-            (PlayState::Playing, true, 10.0, 7.0),
-            (PlayState::Playing, false, 5.0, 2.0),
-            (PlayState::Loading, false, 10.0, 10.0),
+        for (state, ask, lock, ap, expected) in [
+            (PlayState::Playing, true, "Off", 10.0, 7.0),
+            (PlayState::Playing, false, "Off", 5.0, 2.0),
+            // The host's lock went to another style while it ran.
+            (PlayState::Playing, false, "Classic", 10.0, 7.0),
+            (PlayState::Loading, false, "Off", 10.0, 10.0),
         ] {
+            let mut lobby = crate::lobby_settings::LobbySettings::default();
+            lobby.set_session(true);
+            lobby.set_host(Some(vec![("vats-style-lock".into(), lock.into())]));
             let (mut app, _) = playing_app(InputDevice::KeyboardMouse);
             let mut sim = test_world::sim(Vec::new(), Vec::new());
             let mut script = ScriptState::over_no_plugins();
@@ -701,6 +730,8 @@ mod tests {
                     rt_ask: ask,
                     ..Default::default()
                 })
+                .insert_resource(VatsStyle::RealTime)
+                .insert_resource(lobby)
                 .insert_resource(Combat::from_forms(Default::default()))
                 .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
                 .insert_resource(sim)
@@ -724,7 +755,7 @@ mod tests {
             let after = app.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
                 player_ap(Some(&mut script), &mut world.resource_mut::<SimState>()).unwrap().0
             });
-            assert!((after - expected).abs() < 1e-3, "{state:?} {ask}: AP {after}, expected {expected}");
+            assert!((after - expected).abs() < 1e-3, "{state:?} {ask} {lock}: AP {after}, expected {expected}");
         }
     }
 

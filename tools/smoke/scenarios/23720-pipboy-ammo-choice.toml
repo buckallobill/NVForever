@@ -1,0 +1,22 @@
+[[scenario]]
+name = "pipboy-ammo-choice"
+source = "#10053: choosing a row of the Pip-Boy's Ammo tab that the weapon in hand fires loads it, the loaded row too: the magazine is emptied and one reload follows with the weapon out; put away, none follows, not on drawing it either [observed: capture p58f_ammo_tab_10053, 2026-12-26]; then a pull starts it [design]"
+note = "10mm Pistol (0000434F) with 10mm (00004241) and 10mm JHP (0013E43B), as ammo-type-save-write. Drawn at 14 s: Enter on the loaded plain round, then on JHP twice, closed at 24 s: one reload. Put away at 32 s: plain chosen, drawn at 40 s; the camera press at 48 s marks that nothing reloaded by then; a pull at 49 s"
+areas = ["pipboy", "menus", "combat"]
+paths = ["engine/nvf-play/src/combat.rs", "engine/nvf-play/src/menu.rs", "engine/nvf-play/src/menu/model.rs", "crates/fnv-combat/src/attack.rs"]
+env = { NVFOREVER_HOME = "", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:40,0013E43B:40", NVF_PLAY_TEST_CONTROL = "14:weapon,32:weapon,40:weapon,48:camera,49:fire,49.3:fire", NVF_PLAY_TEST_PIPBOY = "17:open,18:page=items,19:tab=4,20:key=use,21:key=down,22:key=use,23:key=use,24:close,34:open,35:page=items,36:tab=4,36.5:key=up,37:key=use,38:close", NVF_PLAY_TEST_SHOTS = "23.6:ammo_choice_after.png,47:ammo_choice_drawn_empty.png" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 55
+expect = [
+  { re = 'combat: ammo \S+ chosen in the Pip-Boy$', count = 3, label = "weapon out: the loaded row, the other kind, and that again" },
+  { re = 'combat: ammo Ammo10mm chosen in the Pip-Boy, the weapon put away$', count = 1, label = "weapon put away: the plain round" },
+  { re = 'combat: reloaded \d+, magazine 12$', count = 2, label = "one reload after the first closing, one after the pull" },
+  { re = 'combat: 0 shots', label = "the pull reloads and fires nothing" },
+]
+order = [[
+  { re = 'combat: ammo \S+ chosen in the Pip-Boy$' },
+  { re = 'combat: reloaded \d+, magazine 12$' },
+  { re = 'chosen in the Pip-Boy, the weapon put away$' },
+  { re = 'test aid: camera ' },
+  { re = 'combat: reloaded \d+, magazine 12$' },
+]]

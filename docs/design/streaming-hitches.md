@@ -343,6 +343,10 @@ uGridsToLoad=5).
   row and none was still waiting at the end [observed, 2026-10-31; not measured before
   the change].
 
+Where a player's long frame went is in the `hitch` event of their report (#3043,
+[player-reports.md](player-reports.md) §4.4: the threads' stages, streaming, path searches,
+cells and pipelines of that frame).
+
 ## 3.1 Slower at night, and the longer the session (2026-10-28, 7c96203d)
 
 The owner's report: heavy stutter about 22 minutes into a session, gone after a restart,

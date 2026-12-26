@@ -64,8 +64,23 @@ Depends on `fnv-esm` and `fnv-world` only.
    doors plus a door cost (256 units). This is the "can it get there?" answer
    (`door_route`, `can_reach`): from Doc Mitchell's house to the Strip it finds
    house → Mojave → two sewer interiors → Mojave → Freeside North → Freeside → Strip in
-   11 ms. Then A* per leg; a leg that cannot be walked takes its door out of the route and
-   the route is planned again (up to 16 times). Plain A* over every space at once flooded
+   11 ms. Then A* per leg; a leg that cannot be walked takes a door out of the route and
+   the route is planned again (up to 16 times): the areas join the two sides of a door
+   that opens in place, so a route can come in on the wrong side of a locked one. For the
+   leg to the goal it is the door the route came in by, with every other door into that
+   area from which the goal cannot be walked to (a backwards search from the goal over up
+   to 16,384 triangles; larger ground: at most four such routes). For a leg to a door it
+   is that door, and with no route left the doors those legs came in by. Before, a goal's
+   leg not found ended the search [design, #9338: Mister Crowley
+   of Tale of Two Wastelands never went for Fort Constantine, whose nearer door leads to
+   the wrong side of a door he has no key for, observed 2026-12-24 with `fnvtool nav
+   path`]. This is not the original's behaviour: there he sets off from the museum and
+   travels cell by cell, but from outside the fort he uses no door and stops, and put on
+   the wrong side of that door he stands there and does not go round, for the
+   minutes watched [observed: captures p54A to p54F, 2026-12-24, MS14 at
+   stage 0, and at 100 for the runs outside and inside the fort]. That
+   he gets there with his keys is the owner's choice (2026-12-24). A leg searched is kept
+   for the routes planned after it. Plain A* over every space at once flooded
    the whole Mojave (575k triangles) before giving up, because no distance estimate
    exists between spaces; the door route avoids that.
 4. **Locked doors** are closed unless the actor holds the key (`keys`) or may open locks
@@ -149,14 +164,23 @@ The navigation default remains opt-in; unrestricted ledges and
 climbs are routed as described under #9493 below. [hypothesis, #2532] Per-link height is a provisional
 safety estimate, not a measurement of the original (observer check 214).
 
-[design, #5547: `NavGraph::drop_links`, `route_between_with`] The retry above no
+[design, #5547: `reach::Drops`, `route_between_with`] The retry above no
 longer runs one A* over every space (heuristic 0 outside the goal's, so an unreachable
 goal walked the start's worldspace and every interior its load doors lead to, up to
 400,000 triangles). It plans the door route again, with the drops the actor may take
 as one-way links between walkable areas of a space; each leg's A* stays in one space.
 A goal no chain of doors and drops reaches is unreachable with nothing searched.
 
-[design, #9493: `drop_links`, `search_leg`] **Doors first for every actor, and a leg that
+[design, #8592: `reach::Drops`] **Only the ledges of the areas a search meets.** Each such
+search first asked of every ledge in the load order whether the actor may take it, about
+19 ms however short the way; ghouls alarmed in one frame each paid it (163 ms for eight)
+[observed 2026-12-17, #8592]. The ledges are now indexed by the area they leave and the
+one they land in, built when the areas are labelled, and a search asks only about those it
+comes to. The door search with drops also leaves out the doors that lead away from the
+goal once it has checked 1,024, as the one without drops did (#5400). The ways found are
+the same (`tests/drops.rs`).
+
+[design, #9493: `reach::Drops`, `search_leg`] **Doors first for every actor, and a leg that
 runs out of budget.** An actor allowed over ledges (Allow Falls) was still planned with
 one A* over every space; it goes by the door route now too, the ledges it may use (drops,
 and climbs within its reach) joining areas as the safe drops do. A leg that runs into

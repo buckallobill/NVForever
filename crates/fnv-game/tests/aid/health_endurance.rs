@@ -2,6 +2,8 @@
 //! Health and damage separately; do not infer death or callback order from either.
 use super::*;
 
+#[path = "checkpoint.rs"]
+mod checkpoint;
 #[path = "joint_named.rs"]
 mod joint_named;
 #[path = "natural_expiry.rs"]

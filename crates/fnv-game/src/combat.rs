@@ -72,15 +72,19 @@ pub enum CombatRequest {
     Fire { from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]> },
     /// Dismember the part at `location` (GetHitLocation's numbering) of a dead actor:
     /// KillActor's limb argument. The engine knows the actor's body parts
-    /// (docs/spec-notes/dismemberment.md §5).
-    Dismember { actor: FormId, location: i32, by: Option<FormId>, explode: Option<bool> },
+    /// (docs/spec-notes/dismemberment.md §5). `dressing`: asked by a reference's own OnLoad
+    /// block as its place loads (`Game::dressing_place`), to dress it: the part goes with no blast and nothing
+    /// thrown (§5, "Dressing a room", #9164).
+    Dismember { actor: FormId, location: i32, by: Option<FormId>, explode: Option<bool>, dressing: bool },
     /// Set off an explosion placed by a script (PlaceAtMe of an EXPL) where it was placed,
     /// carrying the script caller as `source` for explosion-ref queries and
     /// `ShowOff:OnExplosionHit` without fabricating a weapon `Cause`. `placed` is the
     /// reference PlaceAtMe returned: the engine makes it the blast's own
     /// ([`Game::placed_explosion_goes_off`]), or removes it when the blast is dropped
     /// ([`Game::remove_placed_explosion`]).
-    Explode { explosion: FormId, at: [f32; 3], source: Option<FormId>, placed: FormId },
+    /// `turn`: the angles of the reference it was placed at, which its model takes; `None`
+    /// where there are none to take (no such reference, or one that is not turned).
+    Explode { explosion: FormId, at: [f32; 3], source: Option<FormId>, placed: FormId, turn: Option<[f32; 3]> },
     /// A creature with a destruction stage (a turret) was killed by a hit (`by` its
     /// killer): its stage goes off (docs/spec-notes/turret-death.md, `crate::turret_death`).
     /// The engine calls [`Game::blow_up`], sets off the explosions and throws the debris.
@@ -182,6 +186,17 @@ pub struct HitResult {
     pub overkill: f64,
     /// The target was dead before the hit.
     pub corpse: bool,
+}
+
+/// Health left as the log shows it: whole points, but two decimals for what is above 0
+/// and under 1. Rounded, an actor with 0.1 left read "health 0" while it still lived, and
+/// the hit that then killed it looked like one on its corpse (#10011).
+pub fn health_text(health: f64) -> String {
+    if health > 0.0 && health < 1.0 {
+        format!("{:.2}", health.max(0.01))
+    } else {
+        format!("{health:.0}")
+    }
 }
 
 /// A hit on a body part (step C8).

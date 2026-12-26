@@ -257,7 +257,7 @@ fn set_damage_untold(g: &mut Game, actor: FormId, code: u16, d: f64) {
 /// Strength or Carry Weight changes, and every frame for the player (its Get Max Carry
 /// Weight perks: Hoarder + 25 [documented: GECK wiki Entry Point, "run when the actor's max
 /// carry weight is calculated"], `Game::sync_perk_weights`).
-pub(crate) fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
+pub fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     use crate::actor_values::{CARRY_WEIGHT, STRENGTH};
     if code != STRENGTH && code != CARRY_WEIGHT {
         return;
@@ -515,6 +515,10 @@ pub fn set_current(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(),
 
 pub fn get_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    let code = a.code(0)?;
+    if let Some(v) = g.party_guest_body(ctx, r, code) {
+        return Ok(Value::Num(v));
+    }
     // Authored abilities and worn enchantments are in the modifiers (`crate::abilities`).
     g.sync_actor_effects(r);
     Ok(Value::Num(actor_value(g, r, a.code(0)?)?))
@@ -787,7 +791,7 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if let Some(location) = limb.filter(|_| g.is_dead(r)) {
-        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None });
+        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None, dressing: g.dressing_place() });
     }
     none()
 }
@@ -1815,6 +1819,9 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
         e.package_invalidated = false;
     }
     e.script_package = Some(p);
+    e.script_package_before_fight = None;
+    // Judged before its begin script runs.
+    g.weigh_script_package(r);
     if g.hold_for_talk(r, Some(p)) {
         // The speaker of a co-op conversation takes it up once the conversation closes,
         // begun afresh then (#7046).
@@ -1881,6 +1888,7 @@ pub fn evaluate_package(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     if g.walk_up_greets.remove(&r).is_some() {
         tracing::info!("dialogue: {r} EvaluatePackage drops its pending StartConversation walk-up (#4919)");
     }
+    g.no_hold_for_asked_choice(r);
     g.evaluate_package(r);
     none()
 }
@@ -1898,12 +1906,20 @@ pub fn get_is_current_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
 /// 0 [hypothesis: KillActor leaves its health as it was here].
 pub fn get_health_percentage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    if let Some(v) = g.party_guest_body(ctx, r, crate::coop_party::HEALTH_SHARE) {
+        return Ok(Value::Num(v));
+    }
+    health_share(g, r).map(Value::Num)
+}
+
+/// The number of [`get_health_percentage`].
+pub(crate) fn health_share(g: &mut Game, r: FormId) -> Result<f64, String> {
     if g.extra.get(&r).is_some_and(|e| e.dead) {
-        return Ok(Value::Num(0.0));
+        return Ok(0.0);
     }
     let base = base(g, r, crate::combat::HEALTH)?;
     let now = actor_value(g, r, crate::combat::HEALTH)?;
-    Ok(Value::Num(if base != 0.0 { (now / base).max(0.0) } else { 1.0 }))
+    Ok(if base != 0.0 { (now / base).max(0.0) } else { 1.0 })
 }
 
 /// `actor.GetFatiguePercentage`: the actor's current Fatigue divided by its base

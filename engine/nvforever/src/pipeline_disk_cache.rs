@@ -732,6 +732,7 @@ fn save_when_quiet(mut exit: MessageReader<AppExit>, gate: Option<Res<PipelineGa
             let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _inside = nvf_play::waits::PIPELINE_CACHE_DATA.enter();
             cache.get_data().map(|d| (d, file))
         });
         if let Some((data, file)) = data {
@@ -871,6 +872,7 @@ fn save_list(
 /// never write the same temporary file.
 fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
+    let _inside = nvf_play::waits::PIPELINE_CACHE_FILE.enter();
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }

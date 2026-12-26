@@ -1778,7 +1778,7 @@ fn track(st: &mut DataState, game: &Game) {
         let feet = player.feet;
         let world = loc.world;
         // A plugin's value as it is (0 included); the default only when none sets it.
-        let reveal = game.sim.as_ref().and_then(|s| s.forms.setting_f32("iMapMarkerRevealDistance")).unwrap_or(REVEAL_DISTANCE);
+        let reveal = game.sim.as_ref().and_then(|s| s.world.setting_f32("iMapMarkerRevealDistance")).unwrap_or(REVEAL_DISTANCE);
         // A marker not in the world now (Initially Disabled and never enabled, a script's
         // Disable) is not found: Fallout3.esm's 42 switched-off design markers (`DC23b`)
         // never are, a quest's marker is once enabled; a found marker disabled later stays
@@ -2482,7 +2482,7 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 radio.tune_codemod_station(None);
             }
             let Some(places) = game.places.as_ref() else { return };
-            let Some(&station) = places.station_ref.get(base) else { return };
+            let Some(station) = places.first_transmitter(*base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
             if l.playing == Some(*base) {
@@ -2677,7 +2677,7 @@ fn place_marker(st: &mut DataState, tab: usize, game: &mut Game, shift: bool) {
         return;
     }
     let ask = marker::ask(st.custom, at);
-    let (text, buttons) = marker::Words::of(ask, |(name, ours)| super::labels::label(name, ours).to_string());
+    let (text, buttons) = marker::Words::of(ask, |w| marker::Words::shown(w).to_string());
     info!("pipboy map: Place Marker asks {text:?} ({} answers) for ({:.0}, {:.0}) in {}", buttons.len(), at.pos[0], at.pos[1], FormId(at.space));
     st.popup = Some(Popup::marker(ask, text, buttons));
 }
@@ -2883,9 +2883,9 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
             let list = l.challenges.as_deref().unwrap_or_default();
             let rows = list.iter().map(|c| Row { text: c.name.clone(), mark: Mark::None, done: c.completed }).collect();
             let right = list.get(st.sel[NOTES]).map_or(Right::None, |c| {
-                let state = if c.completed { "Completed".to_string() } else { format!("{}/{}", c.progress, c.threshold) };
+                let state = if c.completed { fnv_util::words::tr("Completed").to_string() } else { format!("{}/{}", c.progress, c.threshold) };
                 // The player's tweak says a challenge repeats [design: docs/design/tweaks.md].
-                let state = if c.recurring { format!("{state} (repeats)") } else { state };
+                let state = if c.recurring { fnv_util::words::trf("{state} (repeats)", &[("state", &state)]) } else { state };
                 Right::Text { text: format!("{}\n\n{state}", c.description), first: st.text_first }
             });
             Body::List { rows, first: st.first[NOTES], boxed: st.boxed.then_some(st.sel[NOTES]), right }
@@ -3009,7 +3009,7 @@ fn x_key() -> String {
 /// built), the make-active hint on a quest done or with none selected. Place Marker is
 /// bright: it asks about the custom marker (#1954).
 fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
-    use super::labels::{built_in_label, label};
+    use super::labels::{built_in_label, word};
     let b = |word, key, dim, kind| Button { hint: Hint::new(word, key, dim), kind };
     let a = match tab {
         WORLD => Some(b(built_in_label("sTravel"), a_key(), !f.marker, ButtonKind::Travel)),
@@ -3031,7 +3031,7 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
         }
         _ => None,
     };
-    let y = (tab == NOTES).then(|| b(label("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges));
+    let y = (tab == NOTES).then(|| b(word("sChallengeToggle", CHALLENGES), challenges_hint(), false, ButtonKind::Challenges));
     a.filter(|_| f.pad).into_iter().chain(x).chain(y).collect()
 }
 
@@ -3058,7 +3058,7 @@ fn objectives(game: &Game, q: u32) -> Vec<Row> {
                     | fnv_codemod::phase2c1::ObjectiveState::Failed
             );
             let text = if matches!(o.state, fnv_codemod::phase2c1::ObjectiveState::Failed) {
-                format!("{} (Failed)", o.text)
+                format!("{} ({})", o.text, fnv_util::words::tr("Failed"))
             } else {
                 o.text.clone()
             };
@@ -3743,7 +3743,7 @@ fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
     let [infamy, fame] = rt.game.shown_reputation().get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
-    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
+    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.world, n));
     Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))
 }
 
@@ -4764,7 +4764,7 @@ fn heading(p: &mut ChildSpawnerCommands, c: &mut Ctx, place: &str, when: &str) {
     c.line(p, x0, y0, LEAD_LINE, THICK, line);
     // The title, or in the screen menu nothing (the header stands there) and the line
     // runs on from the lead line (`frame::heading_title`).
-    let after = super::frame::heading_title(p, c, Page::Data.title()) - x0;
+    let after = super::frame::heading_title(p, c, Page::Data.title(), MAIN.width()) - x0;
     let from = if c.kit.screen { LEAD_LINE } else { LINE2.0.max(after) };
     c.line(p, x0 + from, y0, LINE2.0 + LINE2.1 - from, THICK, line);
     c.text(p, 2, place, x0 + PLACE_X, y0 + HEAD_TEXT_Y, Align::Right, bright);
@@ -5026,7 +5026,7 @@ fn audio_meter(p: &mut ChildSpawnerCommands, c: &mut Ctx, o: Vec2, left: u32, pl
 /// The time remaining as the original writes it: minutes, seconds and tenths
 /// [observed: "00:30:9 remaining" at the start of a 30.9 s note].
 pub(crate) fn remaining(tenths: u32) -> String {
-    format!("{:02}:{:02}:{} remaining", tenths / 600, tenths / 10 % 60, tenths % 10)
+    fnv_util::words::trf("{time} remaining", &[("time", &format!("{:02}:{:02}:{}", tenths / 600, tenths / 10 % 60, tenths % 10))])
 }
 
 /// The radio's waveform panel; the trace's pieces are placed by [`wave_moves`].
@@ -5473,7 +5473,7 @@ mod tests {
             let mut actual_misses = Vec::new();
             let ground = |misses: &mut Vec<_>, x: f32, y: f32| {
                 misses.push([x.to_bits(), y.to_bits()]);
-                (interior.is_none() && y >= 0.0).then(|| -(misses.len() as f32))
+                (interior.is_none() && y >= 0.0).then_some(-(misses.len() as f32))
             };
             let bits = |o: &Outline| o.heights.iter().map(|height| height.map(f32::to_bits)).collect::<Vec<_>>();
             for count in [0, 31, 129, usize::MAX, 7] {

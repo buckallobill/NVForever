@@ -374,5 +374,5 @@ The bundled Luau script host (`crates/fnv-codemod/assets/luau_host.wasm`)
 implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motion
 `0.4` modules (`radio_audio`, `combat_vats`, `camera_cinematic`,
 `world_destruct`, `procedural_gfx`, `external_bridge`, `world_builder_v04`,
-`vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`, `events_v04`). Motion-tier
+`vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`, `forms_v04`, `events_v04`). Motion-tier
 interfaces remain Wasm-only.

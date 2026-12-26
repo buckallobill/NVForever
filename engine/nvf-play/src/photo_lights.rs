@@ -16,6 +16,7 @@
 //! and nothing of them is saved.
 
 use bevy::prelude::*;
+use fnv_util::words::{tr, tr_str, trf};
 
 /// At most this many lights [design: the plan's "about 4"; each may cast shadows].
 pub const MAX_LIGHTS: usize = 4;
@@ -332,6 +333,15 @@ impl Row {
     }
 }
 
+/// A row's name as the panel shows it, in the language chosen for NVForever's own words
+/// (#6511). "Type" stays English: that word's line in the language files is to type a text.
+pub fn shown_label(row: Row) -> &'static str {
+    match row {
+        Row::Kind => row.label(),
+        _ => tr(row.label()),
+    }
+}
+
 /// Every photo light and which one the rows set.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PhotoLights {
@@ -394,7 +404,7 @@ impl PhotoLights {
         *self = PhotoLights::default();
     }
 
-    /// A row's value as the panel writes it.
+    /// A row's value in English (the log, the test aids); [`PhotoLights::shown`] is the panel's.
     pub fn text(&self, row: Row) -> String {
         let n = self.lights.len();
         if row == Row::Add {
@@ -424,6 +434,19 @@ impl PhotoLights {
             Row::Shadows => off_on(l.shadows),
             Row::Pin => off_on(l.pinned),
             Row::Add | Row::Light => unreachable!(),
+        }
+    }
+
+    /// A row's value as the panel shows it, in the language chosen for NVForever's own words
+    /// (#6511). A point light's "Point" stays English: that word's line in the language files
+    /// is the pointing gesture's.
+    pub fn shown(&self, row: Row) -> String {
+        let n = self.lights.len();
+        match row {
+            Row::Add if n >= MAX_LIGHTS => trf("Max {n}", &[("n", &MAX_LIGHTS)]),
+            Row::Light if n > 0 => trf("{i} of {n}", &[("i", &(self.current + 1)), ("n", &n)]),
+            Row::Kind if self.current().is_some_and(|l| l.kind == Kind::Point) => self.text(row),
+            _ => tr_str(&self.text(row)).to_string(),
         }
     }
 

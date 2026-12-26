@@ -68,6 +68,8 @@ The [Surface Weather Field Trip](../../examples/codemods/surface-weather-demo/) 
 
 ## Resolution and limits
 
+[design] On Windows with an RX 7000 or RX 9000 series card and AMD's driver 26.10.44 to 26.12.1, the ground and clothing are drawn without surface weather, for a known crash. Layers and samples work as usual. `rt-ignore-known-crash=1` in `NVForever.ini` allows the drawing, at the player's own risk.
+
 [design] The 16 by 16 field uses 96 game units per cell and updates at approximately 10 Hz. It tracks one ground height per column. Thin awnings, bridges and overlapping floors can therefore disagree with the visible geometry. Static collision determines shelter. A limited history holds up to 256 displaced cells in addition to the active cells. It freezes while out of view and can be evicted. The engine save hook stores that history for the current exterior worldspace and garment moisture. Scripts must recreate their own active layers after loading. Changing exterior worldspace discards the previous grid.
 
 [design] Foot contacts use wet or snowy step families where available. Tracks represent disturbed cells, without individual tread geometry. Clothing uses a shared moisture value with local sampling where the field is available. Up to four distant fronts, eight concurrent impulse rings, eight sprays and sixteen drips can be visible. Impulse radii clamp to 1–512 game units for rendering. Impacts must be near a wet ground sample. Rain curtains are cosmetic and do not change volumetric cloud formation.

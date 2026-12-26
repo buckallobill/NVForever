@@ -57,7 +57,8 @@ fn sample(
         for &entity in dressed.parts.iter().flat_map(|(_, entities)| entities) {
             let Ok((name, limb, parent, mesh)) = shapes.get(entity) else { continue };
             if name.0 != probe.shape { continue; }
-            let Some(VertexAttributeValues::Float32x3(vertices)) = limb.cpu.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
+            let drawn = limb.mesh();
+            let Some(VertexAttributeValues::Float32x3(vertices)) = drawn.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
             if vertices.is_empty() { continue; }
             let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
             for v in vertices {

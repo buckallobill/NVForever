@@ -2091,6 +2091,7 @@ mod tests {
                         dir: [1.0, 0.0, 0.0],
                         scripted: Some(Fate::Sever),
                         roll: None,
+                        dressing: false,
                     });
                 })
                 .in_set(crate::PlaySet::Activation)

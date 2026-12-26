@@ -472,10 +472,30 @@ and whether each was severed or exploded (`RefExtra::limbs_gone`).
 - **IsLimbGone** `a [b]`: 1 when location `a` (or any of `a..=b`) is gone [documented: GECK
   wiki IsLimbGone].
 - **KillActor** `killer limb cause`: a limb given and ≥ 0 is dismembered on the kill (and on an
-  already dead actor). It explodes if the part is Explodable, else it is severed [hypothesis: the
-  wiki's "their head is destroyed" for limb 1, and "If a body part is not checked as
-  Explodable, neither it nor any body parts that share its ActorValue will explode when
-  dismembered"]. Severable or Explodable parts only.
+  already dead actor). It explodes if the part is Explodable [observed: the save after
+  `KillActor Player 1` records the head exploded, save-files.md; seen for the head only.
+  GetLimbGoneType reads 2 after a KillActor with limb and cause 1, ext-itr.md; that 2 means
+  exploded is a hypothesis], else it is severed [hypothesis: the
+  wiki's "If a body part is not checked as Explodable, neither it nor any body parts that
+  share its ActorValue will explode when dismembered"]. Severable or Explodable parts only.
+- **Dressing a room** (#9164). A set-dressing script calls KillActor with a limb on the
+  bodies linked to it from its own OnLoad block (`GenericBipedRandomMultiDismembermentSCRIPT`,
+  SCPT 0x000C0B09) [observed: FalloutNV.esm, the script decompiled, #9164; `fnvtool script
+  decompile` prints it]. OnLoad blocks run in the game's first frame in the place, one frame after
+  the loading screen, so the player saw whole bodies blow apart. A limb asked for by a
+  reference's OnLoad block as its cell loads (KillActor, DismemberLimb;
+  `Game::dressing_place`) keeps its fate as above, so IsLimbGone
+  and the save read the same, but is shown as gone before anyone looked: no explosion and no
+  sound, the blood only as stains under it, and the gore laid down without a throw
+  [design]. The loading screen's picture stays over the first 2 frames of the game in the
+  place, and while such gore still drops, 1 s at most (`nvf_play::loading` `ArrivalPicture`;
+  a door taken under the black fade has no picture to keep) [design]. The OnLoad block of a
+  reference that a script enables or places during play runs in front of the player, and its
+  limbs go with their blast as any other's; so do those of one that another's OnLoad block
+  enables while the place loads, whose own runs a frame later [design]. In co-op the guest
+  is not told that a limb dressed the place and still sees the blast. Whether the original
+  shows the bodies in pieces from the first frame is not known (observer check
+  9164-bodies-dismembered-as-a-room-loads).
 - **GetKillingBlowLimb**: the location of the hit that killed the actor, −1 if no hit did
   [documented: GECK wiki]. The record is `RefExtra::killing_hit`, written only by a death
   through `Game::hit` (also when an OnHit script or the hit's Script effect took the last of
@@ -564,6 +584,27 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   with the pieces`.
 - **Severing.** The ragdoll joints between the part's bones and the rest are cut. The limb
   falls away with its own skin. The cut survives the ragdoll's rest and rouse rebuilds.
+- **Severed with no ragdoll (#10048).** A corpse whose ragdoll was given up (it fell through
+  the ground too often, its pose was torn, it could not be built), or that has none, is shown
+  dead without it, in its death pose for the most part, and nothing carries a severed part
+  away: cut and drawn, the head stood on the neck with the cut showing [observed: NVForever,
+  Chet with `NVF_PLAY_TEST_RAGDOLL_FAIL`, 2026-12-25; the same in the player report of #9270].
+  Its severed parts and their section caps are not drawn on it, nor what hangs on their bones
+  alone (hair, eyes, a hat); the stump and its torso cap stay. The part falls as a body of its
+  own (§6) [design: what the original does with such a corpse is not known]. One first met gone
+  (a loaded game, a cell come back) is only left out. A corpse whose ragdoll only waits for the
+  ground under it keeps the part until it starts and the part falls away. Parts that come back
+  (a reset actor), or get a ragdoll after all, are drawn as before. Log: `dismember: <ref> has
+  no ragdoll for its severed parts to fall away with: not drawn on the body: <location> (<n>
+  triangles), …`, the triangles of the shapes cut apart; then the part's own lines, `… falls as
+  a body of its own from …` and `… came to rest at …`.
+- **What a part is cut from.** The shape as the actor wears it: an NPC's head and hair have the
+  vertex places FaceGen gave them (actors.md), not the model's. Cut from the model, Chet's jaw
+  and chin changed as his head came off [observed: NVForever, 2026-12-25]. A shape hung whole
+  from a bone goes with the part that bone is on: a creature's with the node it hangs from,
+  which is not always its model's `Prn` [observed: `fnvtool nif decode` of the 368 creature
+  models of the game's and the add-ons' archives, 2026-12-25: 78 of 314 such shapes hang from a
+  node below the bone `Prn` names, or below `Bip01 Head` with no `Prn`, none from another limb].
 - **Exploding.** The part's skin goes. `fExplodeLimbRemovalDelay` (0.03 s) is not applied: the
   skin goes in the frame the explosion appears. At the gore bone (`NAM4` + the gore offset)
   appear:
@@ -589,6 +630,30 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   placed the model in the bone's axes plus the blood offset, and its leg bits started under
   the floor.
 - **Severed blood**: a spurt of the severable impact data set at the cut.
+- **The blood follows the stump (#9455).** In the original's data the offset is the
+  "translation of the blood spurt relative to the Target Bone" [documented: GECK wiki Body
+  Part], and the limb blood spray's emitter is not over in an instant: it gives birth to
+  150 to 210 particles a second until 3 s [observed: `bloodspraylimb01.nif`,
+  particles.md §6.6]. Here the emitters stood still where the part had been, so a super
+  mutant's neck wound spurted in the air while his body fell away [observed: the owner,
+  2026-12-21, NVForever]. Now:
+  - the particle systems and add-on nodes of the explosion's model and of the blood
+    impacts' models emit from the stump's bone, from the spot and at the angle they started
+    at relative to it, for as long as they did before (the explosion's clip, the impact's
+    effect duration) [hypothesis: that the original attaches them, and that the spray turns
+    with the bone: observer check 9455-blood-follows-the-stump];
+  - the particles given off stay in the world, a trail behind a falling wound
+    [hypothesis: as every moving emitter's, particles.md §2; the same check];
+  - the bone is the gore bone of an exploded part (its bodies stay jointed to the
+    body, §6), and for a severed part the body's first bone above the cut, since the
+    part's own bones leave with it [design];
+  - the models themselves (the burst), the sounds, the decals and the thrown pieces are
+    one-off and stay where they went off [design];
+  - a part an OnLoad block takes as its place loads ("Dressing a room", #9164) has no
+    stump to bleed from: that body has lain there, and only its stains show [design].
+
+  Code: `dismember.rs` `stump_node`, `ExplosionFx::stump` / `ImpactFx::stump`, `shot_fx.rs`
+  `bleed_from`.
 
 ## 6. Gore pieces [design]
 
@@ -605,6 +670,13 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
 - The pieces of a replacement model are the nodes right below its root, each with the shapes
   under it. Each box is the bounds of its shapes. Debris models are picked in proportion to
   their percentages [hypothesis].
+- A severed part with no ragdoll to fall away with (§5, #10048) is one piece too: its shapes on
+  copies of its bones as they stand when it falls, one box around their posed vertices, the mass
+  of its bodies in the ragdoll data, else 5 kg. It waits for the ground under it to be loaded. One
+  that falls within 30 frames of a blow gets 60 units/s along it and 30 up; any other, as one cut
+  while its place loads, starts still. It does not bend. A part within another (a forearm of an arm)
+  falls by itself if it went before or with that, else with it. It is searched and goes with its
+  actor like the rest, and is the last to go past the 64.
 - Exploding the **torso** draws none of the body. The invisible ragdoll stays, so the corpse is
   still searched where it lies. The head and limbs are gone with it (§4.2 step 6, #7231),
   and only the torso's gore is thrown.

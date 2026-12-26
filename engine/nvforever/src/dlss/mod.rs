@@ -263,7 +263,8 @@ fn frame_generation_reason(windows: bool, availability: u8, phase: Option<&downl
 
 /// Whether the start's Frame generation choice is DLSS (`main`, from the command line and the
 /// INI as the row's own rule reads them): DLSS-G stays loaded from the start; otherwise it is
-/// unloaded before the window's swapchain is made and loaded when chosen (`frame_gen.rs`).
+/// unloaded before the window's swapchain is made, and DLSS chosen later waits for the next
+/// start (#9543, `crate::frame_gen::dlssg_wanted`).
 static FG_AT_START: AtomicBool = AtomicBool::new(false);
 
 /// `main` tells the loader the start's choice ([`FG_AT_START`]).
@@ -336,6 +337,19 @@ pub(crate) fn reflex_running() -> bool {
     #[cfg(windows)]
     {
         frame_token::active()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// DLSS Frame Generation will read the UI drawn alone this frame (`crate::fg_ui_layer`); asked
+/// in the camera's render schedule, between the tags and the UI buffer. Always false off Windows.
+pub(crate) fn frame_generation_wants_ui() -> bool {
+    #[cfg(windows)]
+    {
+        frame_gen::wants_ui()
     }
     #[cfg(not(windows))]
     {
@@ -510,6 +524,11 @@ static DROPPED: Mutex<usize> = Mutex::new(0);
 /// once, and counted at the shutdown (`report_sl`).
 #[cfg_attr(not(windows), allow(dead_code))] // read and written by `note_sl`/`report_sl` only
 static SL_SAID: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+/// The most distinct Streamline log lines folded at once (#8610 follow-up). Past this, lines
+/// are pushed unfolded as before, so a line carrying a pointer or handle (`0x7ff6…`, whose hex
+/// letters `sl_key` keeps) cannot keep adding keys and slow every callback over a long session.
+#[cfg(windows)]
+const SL_SAID_CAP: usize = 256;
 
 fn push(level: Level, text: String) {
     let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -540,6 +559,11 @@ fn note_sl(level: Level, text: &str) {
     let mut said = SL_SAID.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(entry) = said.iter_mut().find(|(k, _)| *k == key) {
         entry.1 += 1;
+        return;
+    }
+    if said.len() >= SL_SAID_CAP {
+        drop(said);
+        push(level, format!("DLSS: sl: {text}"));
         return;
     }
     said.push((key, 1));

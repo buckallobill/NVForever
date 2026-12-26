@@ -1312,6 +1312,26 @@ fn a_body_drawn_larger_than_its_character_needs_room_of_its_own() {
     assert!(p.drawn_body_fits(8, at), "no character: not told");
 }
 
+/// The ground a body gets up on is the terrain it lies on, not a character that stands
+/// there (its own, left where it fell, among them); its feet stand the contact shell above.
+#[test]
+fn the_ground_to_get_up_on_leaves_characters_out() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(fake_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let start = centre(0, 0);
+    p.stream(&ctx, start, CELLS_PER_FRAME);
+    let at = [start[0] + 200.0, start[1] + 200.0];
+    let ground = p.terrain_z(at[0], at[1]).expect("terrain");
+    let lying = [at[0], at[1], ground + 17.0];
+    let bare = p.standing_ground(lying, 100.0).expect("the terrain");
+    assert!((bare.bare - ground).abs() < 0.5 && (bare.drawn - bare.bare).abs() < 0.01, "{bare:?} on {ground}");
+    assert!((bare.feet - bare.bare - fnv_phys::TERRAIN_SHELL).abs() < 0.01, "{bare:?}");
+    assert!(p.add_npc(7, [at[0], at[1], ground + 1.0]));
+    let with_character = p.standing_ground(lying, 100.0).expect("the terrain under the character");
+    assert!((with_character.bare - bare.bare).abs() < 0.01, "{with_character:?} against {bare:?}");
+}
+
 /// #5397: adding an actor read the drawn ground under it with a ray after the character had
 /// joined the world, and that ray rebuilt the whole broad and narrow phase for a ground it
 /// leaves characters out of. The ray now comes first, and the body sits where it did.
@@ -2108,4 +2128,24 @@ fn phys_state_apply_script_velocity_overlay_and_reset() {
     p.apply_script_velocity(FormId::PLAYER_REF.0, [Some(180.0), None, None]);
     p.reset(Space::Exterior);
     assert!(p.player_script_vel.is_empty());
+}
+
+/// #9267 (additional finding 1): a script's move of the player is not a landing on another
+/// actor: `arrive_player`'s ray leaves other actors' capsules and hit volumes out, so a
+/// `SetPos` into a creature's body leaves the player at the asked place instead of on top
+/// of it (and a ghosted or `tcl` actor never holds the player up).
+#[test]
+fn arrive_player_ignores_other_actors() {
+    let mut p = PhysState::default();
+    let npc = 0x7701;
+    let ch = p.world.add_character(npc, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+    let top = ch.feet[2] + ch.params.height;
+    let asked = [100.0, 0.0, top - 20.0];
+    // The bare arrival rule over the same world does find the capsule: the fixture holds
+    // what the player's arrival leaves out.
+    let plain = p.world.arrival(asked, &fnv_phys::CharacterParams::default(), &fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() });
+    assert!(plain.support.is_some_and(|h| matches!(h.owner, fnv_phys::Owner::Character { id } if id == npc)), "the fixture: the ray finds the NPC's capsule: {plain:?}");
+    let a = p.arrive_player(asked);
+    assert!(a.support.is_none(), "actors are no floor for a script's move: {a:?}");
+    assert_eq!(a.feet, asked, "the player stays where the script put them");
 }

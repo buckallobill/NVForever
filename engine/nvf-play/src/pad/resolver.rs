@@ -219,6 +219,11 @@ impl PadResolver {
 
     /// One frame: the bindings in use, each button's state, the seconds since the last frame.
     pub fn step(&mut self, binds: &[(Control, PadBinding)], timing: Timing, button: impl Fn(GamepadButton) -> ButtonNow, dt: f32) {
+        self.step_dyn(binds, timing, &button, dt);
+    }
+
+    #[inline(never)]
+    fn step_dyn(&mut self, binds: &[(Control, PadBinding)], timing: Timing, button: &dyn Fn(GamepadButton) -> ButtonNow, dt: f32) {
         let roles = roles(binds);
         let mut down: Vec<Control> = Vec::new();
         // Combos fired this frame used their modifiers: noted after the loop.

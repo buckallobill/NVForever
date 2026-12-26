@@ -2,7 +2,7 @@
 name = "mesh-terrain-blend-options"
 source = "[design] #2661: the aid's extended value: band, view, contact shape, 2048-texel cells and albedo-only shading (engine/nvforever/src/mesh_terrain_blend.rs::parse, terrain_surface.rs::check_resolution)"
 areas = ["rendering", "terrain"]
-paths = ["engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain_capture.wesl", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_material.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain_capture.wesl", "engine/nvf-assets/src/nif_surface_bindings.wesl", "engine/nvf-assets/src/nif_surface_blend.rs", "engine/nvf-assets/src/nif_material.wesl"]
 env = { NVF_PLAY_TEST_MESH_BLEND = "8:status:penetration:2048:albedo", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--play", "--cell", "Goodsprings", "--hour", "12.5", "--no-voice", "--no-messages"]
 run_seconds = 20

@@ -359,7 +359,7 @@ impl GameData {
         .and_then(|walk| walk.last_static)
     }
 
-    /// The creature whose own Is Ghost and Invulnerable flags `reference` (placed with
+    /// The creature whose own Is Ghost, Invulnerable and Immobile flags `reference` (placed with
     /// `base`) has: an actor template's Base Data does not supply them, but a leveled
     /// list's pick stands for the actor, so `TPLT` is followed only while it names a
     /// list and the Base Data flag is set (a spawn base whose list picked the

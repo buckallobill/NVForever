@@ -8,7 +8,7 @@ use crate::LoadOrderArgs;
 use anyhow::Context;
 use clap::Subcommand;
 use fnv_esm::{LoadOrder, Schema};
-use fnv_game::fos_convert::{
+use fnv_save_convert::fos_convert::{
     convert_fos_with_cosave, inspect_fos_with_cosave, ConvertOptions,
 };
 use fnv_save::nvse::NvseCosave;

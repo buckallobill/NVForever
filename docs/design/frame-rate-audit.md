@@ -350,6 +350,8 @@ logged every 5 s: in the sewers 16.67 ms both ways (the run held at 60 Hz, so no
 measurable), in an earlier unlocked run 5.0 against 5.0 ms; at Primm (outdoors switch)
 5.9–6.4 ms on against 5.8–6.6 ms off. No measurable gain at these counts: as with rooms,
 hiding a third to a half of the meshes is not what these frames are bound by.
+Since #9496 no plane hides a mesh of a room the camera stands in, so these counts are a
+little lower in the cells with rooms (Vault 21, RocketLabMid).
 
 ## 4. Left to do
 
@@ -1114,7 +1116,8 @@ only with the last view.
    maps are drawn every other frame and kept in between, with the cascades of the frame
    that drew them (a patched bevy_pbr, engine/vendor/README.md "held shadow maps"); 2
    cascades instead of 3; trees cast within 3,000 units of the camera only; no shade light
-   for the arms.
+   for the arms. (Since #9191 the nearest cascade is drawn every frame on Performance too:
+   §12.)
    Goodsprings with SMAA: held maps alone 6.40 → 6.03 ms (two pairs); the whole mode
    6.41 → 5.67 ms (two pairs). What it costs in the picture: shadows a little coarser at
    mid distance, the shadow of a moving thing at half the frame rate, no tree shadows
@@ -1373,8 +1376,18 @@ reach (longer shadows); the moon's single cascade unchanged.
 
 - **Performance**, 3 cascades (2 before): far bounds 0.1875 and 0.5625 of the distance
   (1,500 and 4,500 of 8,000), whatever the maps' size, overlap 0.2. The schedule
-  (shadow_rate.rs `PERFORMANCE_SCHEDULE`) draws the first two every other frame,
-  together, and the third every fourth frame on a frame the first two are not drawn.
+  (shadow_rate.rs `PERFORMANCE_SCHEDULE`) drew the first two every other frame,
+  together, and the third every fourth frame on a frame the first two are not drawn
+  (1.25 of 3 a frame). Since #9191 it draws the nearest every frame, the second every
+  other frame and the third every fourth frame on a frame the second is not drawn (1.75 of
+  3 a frame, never more than two) [design]: the nearest cascade holds the characters near
+  the camera, the player's own body in third person among them, which shade themselves
+  from it, and a held map kept a moving body where it was the frame before, so its own
+  shadow fell a step behind it on every second frame and its clothes flickered (#9191, a
+  player's report on Performance only). What the extra half draw of the nearest cascade a
+  frame costs was not measured (no game data where it was changed); the nearest cascade is
+  the smallest (to 1,500 units) and, with trees casting only within 3,000 units on
+  Performance, holds the fewest casters.
 - **Quality**, 4 cascades (sky.rs `CascadeLayout::Quality`, the default; 3 before), laid out by the maps'
   side (the Shadow resolution row, `shadow-resolution`): with 2048² maps 0.0875, 0.25
   and 0.625 of the distance (700, 2,000, 5,000), overlap 0.2; with 4096² maps 0.1875,

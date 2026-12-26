@@ -205,7 +205,7 @@ pub struct NavGraph {
     /// routing instead of one search over every space [design, #5547].
     pub(crate) ledge_down_edges: Vec<(u32, u8)>,
     /// Every ledge-up edge (triangle, edge): the climbs that join walkable areas for an
-    /// actor allowed over ledges ([`crate::path`], `drop_links`, #9493).
+    /// actor allowed over ledges ([`crate::reach::Drops`], #9493).
     pub(crate) ledge_up_edges: Vec<(u32, u8)>,
     /// Lock data of door references (authored XLOC; the game updates it as doors are
     /// unlocked, [`NavGraph::set_door_lock`]).

@@ -141,6 +141,25 @@ note covers the whole census, fire refraction and actors.
   buttons' glows with them, so the lit button keeps its glow (#7151; smoke
   `stealth-boy-pipboy-glow`). Whether the original keeps the glow under a Stealth Boy
   is not checked [hypothesis].
+- [design, #9147; `engine/nvforever/src/coop/stealth.rs`, `nvf_coop::stealth`] Co-op:
+  a guest's game runs neither the host's actors' scripts nor the spells they add, so it
+  drew the cloaked Chupacabra nightkin by Novac plain while the host saw it cloaked
+  [observed: player report R-FQHZSPD5, issue #9147]. [documented: FalloutNV.esm, fnvtool
+  decode, as quoted in #9147] Its script `VNovacChupacabraNightkinSCRIPT` (0x000B9A39)
+  adds `StealthBoyInvisibilitySpell` on load and out of combat, and in combat turns the
+  spell and `NightkinCloakFXShader` on and off. The host now sends each guest, on an
+  optional kind-32 lane (feature 9147 rev 1, `engine/nvf-coop/features/stealth-fields.wire`),
+  a snapshot of the living actors of its world in that guest's area with Chameleon >= 1
+  or a script-played effect shader: reference, Chameleon (whole points, at most 255) and
+  up to 4 shaders, at most 32 actors (the nearest), every 0.25 s when it changed (sent
+  `COPIES` times) and once a second unchanged. The guest draws every actor but the
+  players' with the host's Chameleon (`stealth_field::HostFields`; 0 when not listed)
+  and plays the listed shaders as script plays with no end, stopping the ones the host
+  drops (its own scripts' plays are left alone). With no snapshot for 3.5 s (an older
+  host without the lane, the host lost) the guest's own values are drawn again. Not
+  covered: shaders of the host actors' active magic effects (MGEF effect shader), which
+  the guest's game does not hold either, and the players' own fields (a player's Stealth
+  Boy as the other players see it).
 - [hypothesis] The existing strength/period above provisionally apply to other actors
   too. Visual parity and the cave Nightkin/nightstalker question from #2557 remain
   observer check 170 (`docs/handoff/observer-checks.md`). [design, #2557] Smoke:
@@ -165,6 +184,24 @@ As in explosion-effects.md §7: after the opaque pass from Bevy's copy of it (th
 transmission texture), no depth written, nothing in the shadow maps; particles and other
 blended shapes are drawn later and are not bent; a refracting shape behind another
 refracting shape is not seen through it (Bevy's single transmission step).
+
+**After the water** [engineering choice, #8959]: the water is drawn from the same copy
+(nvforever `water.rs`), and the copy was taken once, before any of them drew. A refracting
+shape that sorted after a water surface (back to front, by the meshes' centres) repainted
+the pixels in front of it with the frame *without* the water, and as the camera moved the
+order of the tiles and the shapes changed, so the water vanished tile by tile [observed in
+the code; the report: Vault 92's reactor room, TTW, `trapgasfire01.nif`'s four 245-unit gas
+blobs 97 units over the flooded corridor, "as you move forward, it loads in, but the
+previous section disappears"; gone once the traps blew up and were disabled]. Now the
+refracting shapes are drawn last, from a second copy taken after the water and the other
+readers (vendored bevy_pbr "transmission after readers", engine/vendor/README.md;
+`nif_material::refracts_after_water`), so they bend the water with the rest. The second
+copy (or MSAA resolve) is made only while a refracting shape and water (or another reader
+that draws) are in view together: the always-visible transmission anchor draws nothing and
+is marked so (`transmission_reader_draws_nothing`), so heat haze or an explosion without
+water keeps the one copy [engineering choice; its frame time not measured]. A refracting shape behind a water surface is still hidden by it (the water writes
+depth). What the original draws there is not checked: observer check
+8959-gas-trap-over-water.
 
 Log lines (`nvforever/src/refraction.rs`): `refraction: drawn: <n> refracting meshes in
 view (<m> with a moving bend)` when refracting meshes come into view after none were

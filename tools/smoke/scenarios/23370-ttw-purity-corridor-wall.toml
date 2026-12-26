@@ -1,0 +1,17 @@
+[[scenario]]
+name = "ttw-purity-corridor-wall"
+source = "issue #9496 (player report R-A9XCS8GR, Tale of Two Wastelands): in Project Purity's corridor by the rotunda doors a piece of the inner wall was not drawn at headings 0 and 315, hidden by occlusion plane 0x0A07E6B4, which reaches past the wall into the corridor; a plane hides no mesh of the room the camera stands in (docs/spec-notes/level-design.md section 3.2)"
+note = "NVF_TTW_DATA: a Data folder holding Tale of Two Wastelands' masters beside the New Vegas ones (the owner's merged folder). Unseen; two frames in target/smoke, heading 315 and 0. Before the fix 355 of 1,319 meshes were hidden by planes from here"
+areas = ["renderer", "mods"]
+paths = ["engine/nvforever/src/rooms.rs", "engine/nvforever/src/occlusion.rs"]
+requires = ["NVF_TTW_DATA"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_LOOK = "7:315:0,10:0:0", NVF_PLAY_TEST_SHOTS = "9:purity_corridor_315.png,12:purity_corridor_000.png" }
+args = ["--play", "--data", "{env:NVF_TTW_DATA}", "--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "PPurity02", "--pos=3028,-2502,7937", "--no-voice", "--no-messages"]
+run_seconds = 14
+manual = "purity_corridor_315.png and purity_corridor_000.png: past the corner the corridor's inner wall and its moulding are drawn whole, with no flat pale or grey blocks in their place"
+expect = [
+  { re = 'rooms: 0A018521: camera in room 0A07E6BD', label = "the camera stands in the corridor's room" },
+  { re = 'occlusion: 10 planes in front', label = "with the planes on" },
+  { re = 'test aid: screenshot .*purity_corridor_315\.png', label = "the frame at heading 315 is saved" },
+  { re = 'test aid: screenshot .*purity_corridor_000\.png', label = "the frame at heading 0 is saved" },
+]

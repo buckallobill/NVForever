@@ -40,12 +40,16 @@
 //! - **No room**: with the camera in no room (outside the boxes, in a cell without rooms,
 //!   or with no player camera), everything is drawn: never the void.
 //! - **Occlusion planes** (§3.2, `occlusion.rs`), in interiors (outdoors only with
-//!   `--occlusion-planes-outdoors`, see `occlusion.rs`): a mesh
-//!   wholly in the volume a plane hides from the eye is hidden too, and a portal wholly
-//!   in it is not followed. Multibounds are not used: each mesh is tested by its own
-//!   bounds (which references are multibounds in New Vegas is open, §13).
+//!   `--occlusion-planes-outdoors`, see `occlusion.rs`): a mesh wholly in the volume a
+//!   plane hides from the eye is hidden too, by its own bounds, and a portal wholly in it
+//!   is not followed. A mesh that belongs to a room the camera stands in is never hidden by
+//!   a plane [engineering choice, #9496]: a plane may reach past its own wall into that
+//!   room, and then hid single wall pieces of it (Project Purity, 0x0A07E6B4). The original
+//!   tests multibounds, not single objects [documented: level-design.md §3.2]; which
+//!   references are multibounds in New Vegas is open (§13).
 //!
-//! A culled mesh is moved to render layer [`CULL_LAYER`], which no camera or light sees;
+//! A culled mesh is moved to render layer [`CULL_LAYER`], which no light and no camera but
+//! the Modern Minimap's (`minimap_render.rs`, from above, not from the eye) sees;
 //! the meshes this module hides are marked [`RoomHidden`] with the layers they had and get
 //! them back when their room is in view again: none for a placed object's mesh (it has no
 //! layers of its own), its place's twin layers in a seamless doors place of slot B or C
@@ -81,7 +85,8 @@ use fnv_world::transform::ref_rotation;
 use nvf_play::RefVisual;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// The render layer culled meshes are moved to: seen by no camera or light.
+/// The render layer culled meshes are moved to: seen by no light and no camera but the
+/// Modern Minimap's (`minimap_render.rs`).
 pub const CULL_LAYER: usize = 29;
 /// Room boxes are grown by this much for membership, game units [engineering choice: a
 /// wall's thickness, so the walls and floors on a room's edge count on both sides].
@@ -229,6 +234,12 @@ impl InRooms {
     pub fn seen_in(&self, visible: &HashSet<Option<usize>>) -> bool {
         (self.1 && visible.contains(&None)) || self.0.iter().any(|i| visible.contains(&Some(*i)))
     }
+}
+
+/// Whether the planes' volumes `shadows` hide a mesh of these spaces and bounds, with the
+/// camera in the rooms `starts` (module notes, "Occlusion planes").
+fn behind_plane(shadows: &[Shadow], starts: &[usize], spaces: &InRooms, bounds: &GameBounds) -> bool {
+    !shadows.is_empty() && !spaces.0.iter().any(|i| starts.contains(i)) && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1))
 }
 
 /// A mesh's bounds in game space (axis-aligned), kept up as it moves.
@@ -642,7 +653,7 @@ fn cull(
             }
         }
         let in_view = visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
-        let behind_plane = in_view && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1));
+        let behind_plane = in_view && behind_plane(&shadows, &starts, &in_rooms, &bounds);
         let show = in_view && !behind_plane;
         if !show {
             hidden += 1;
@@ -821,6 +832,28 @@ mod tests {
         let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &shadows, &mut blocked);
         assert!(v.contains(&Some(1)) && !v.contains(&Some(3)));
         assert_eq!(blocked, 1);
+    }
+
+    /// Project Purity's corridor (#9496): a plane that reaches past its own wall into the
+    /// camera's room hides no piece of that room; everything else goes by its own bounds.
+    #[test]
+    fn a_plane_hides_no_piece_of_the_room_the_camera_is_in() {
+        let wall = Plane::new(1, Vec3::new(100.0, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 80.0, 80.0));
+        let shadows = wall.shadow_from(Vec3::ZERO).into_iter().collect::<Vec<Shadow>>();
+        let behind = GameBounds(Vec3::new(200.0, -10.0, -10.0), Vec3::new(220.0, 10.0, 10.0));
+        let straddling = GameBounds(Vec3::new(90.0, -10.0, -10.0), Vec3::new(220.0, 10.0, 10.0));
+        let hides = |starts: &[usize], rooms: &[usize], unbounded: bool, b: &GameBounds| behind_plane(&shadows, starts, &InRooms(rooms.to_vec(), unbounded), b);
+        assert!(!hides(&[0], &[0], false, &behind), "a piece of the camera's room is drawn");
+        assert!(!hides(&[0], &[0, 1], false, &behind), "a wall it shares with another room");
+        assert!(!hides(&[0], &[0], true, &behind), "one that reaches into the unbounded space");
+        assert!(!hides(&[0, 2], &[2], false, &behind), "of the second room, where two overlap");
+        assert!(hides(&[0], &[1], false, &behind), "a piece of another room");
+        assert!(hides(&[0], &[], true, &behind), "one in no room");
+        assert!(!hides(&[0], &[1], false, &straddling), "a wall that sticks out in front of the plane is drawn");
+        // The camera in no room, or a cell without rooms.
+        assert!(hides(&[], &[1], false, &behind));
+        assert!(hides(&[], &[], true, &behind));
+        assert!(!behind_plane(&[], &[], &InRooms(Vec::new(), true), &behind), "no plane in front");
     }
 
     #[test]

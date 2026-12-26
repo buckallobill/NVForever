@@ -11,3 +11,7 @@ In the original:
 1. Give an NPC by `AddScriptPackage` a package with an end idle that has leg tracks, one that may run in combat (its flags let the actor keep it), and `StartCombat` on an actor it can see but not reach. Let the package end. Sample `IsInCombat`, `IsIdlePlaying` and `GetCurrentAIPackage` every game loop: does the idle start, and for how long does it play?
 2. The same with the fight begun half a second after the idle started.
 3. At the last gate of the march, record Liberty Prime as his package 0x0A078828 ends: does `LPpylonShake` (0x0008F7BD) play to its end, and is he in combat when it starts?
+
+Step 3 was not run on 2026-12-24 (#9874): the gate is outdoors, and in the profile with Tale of
+Two Wastelands, whose saves are the owner's, a move between indoors and outdoors could write the
+autosave. It needs a save of our own made with Tale of Two Wastelands, outdoors, on the march.

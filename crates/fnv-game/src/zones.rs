@@ -96,8 +96,8 @@ impl<'a> Game<'a> {
         self.data.template_source_id_at_with_pinned(base, seed, at, from_template, &|id| self.actor_list_override(id), self.pinned_actor_picks.get(&seed))
     }
 
-    /// The creature whose own Is Ghost and Invulnerable flags `r` (placed with `base`)
-    /// has, its leveled lists read at its level with its pick seed
+    /// The creature whose own Is Ghost, Invulnerable and Immobile flags `r` (placed with
+    /// `base`) has, its leveled lists read at its level with its pick seed
     /// ([`crate::data::GameData::own_flags_source_at_with`]).
     pub fn own_flags_source(&self, base: FormId, r: FormId) -> Option<(FormId, &'a ActorDef)> {
         let data: &'a crate::data::GameData = self.data;

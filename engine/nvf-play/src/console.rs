@@ -1762,7 +1762,7 @@ fn set_console_open(c: &mut Console, open: bool, held: bool, script: Option<&mut
         }
         c.batches = 0;
     } else if !c.held.is_empty() {
-        c.runs.extend(c.held.drain(..));
+        c.runs.append(&mut c.held);
     }
     let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
     if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {

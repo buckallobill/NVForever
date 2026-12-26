@@ -1791,6 +1791,17 @@ fn runtime_keeps_whole_numbers_floats_and_variables() {
 }
 
 #[test]
+fn runtime_takes_a_fraction_anywhere_in_the_additive_weight_command() {
+    // #9504: a mod's init function was dropped whole for one 0.1 here. Which parameters are
+    // whole numbers is not known (docs/spec-notes/ext-unlisted-rest.md §7), so none refuses.
+    for args in ["0.1 0 0 1", "0 0.1 0 1", "0 0 0.1 1", "0 0 0 0.1", "0 0 0 1 0.1"] {
+        for body in [format!("rP.SetAnimAdditiveInterpsWeightMult {args}"), format!("SetFunctionValue (rP.SetAnimAdditiveInterpsWeightMult {args})")] {
+            assert_eq!(runtime_errors(&body), Vec::<&str>::new(), "{body}");
+        }
+    }
+}
+
+#[test]
 fn runtime_refuses_an_untyped_result_for_a_form_parameter() {
     // [observed: nvse.misc pkg.nth0.location, nvse-seventh pkg.removeat0, ext-jg6.md's
     // GetCurrentFurnitureRef] refused under GetFormIDString in the original.
@@ -3202,4 +3213,10 @@ fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
         assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
         assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
     }
+}
+
+#[test]
+fn adjacent_block_callbacks() {
+    let (_, p) = mod_ok("begin GameMode\nCallWhile (begin function {}\nSetFunctionValue 2\nend) (begin function {}\nSetFunctionValue 1\nend)\nend");
+    assert_eq!(call_args(&p, "CallWhile"), Some(2));
 }

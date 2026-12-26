@@ -356,6 +356,7 @@ fn shoot(
     if shot.is_none() && frame.0.saturating_sub(asked) <= SHOT_WAIT_FRAMES {
         return;
     }
+    let _inside = nvf_play::waits::REPORT_FORM.enter();
     let mut parts = Gathered::default();
     if let Some(img) = shot {
         match picture(&img) {

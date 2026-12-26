@@ -1,0 +1,173 @@
+//! An actor nobody has seen yet is at its first package's place, not on its way there
+//! (#10008; docs/spec-notes/packages.md §8.1). Synthetic data: a house (A), a street (B)
+//! and a station (C) behind a door of the street. The actor's first package takes it home
+//! to the street, but only from within 5,000 units; the second takes it to the station.
+
+use super::*;
+use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+use fnv_game::package::Location;
+use fnv_script::vm::{ArgValue, Value};
+
+const HOMECOMING: FormId = FormId(0xA20);
+const TO_STATION: FormId = FormId(0xA21);
+const DOOR_OUT: u32 = 0xF71;
+const DOOR_IN: u32 = 0xF72;
+const ACTOR: FormId = FormId(R_TRAVEL);
+
+fn two_packages() -> Fixture {
+    let mut f = fixture();
+    let near = |r| Some(Location { kind: LocationKind::NearReference(Some(FormId(r))), radius: 0 });
+    let mut home = f.data.package_defs[&FormId(P_TRAVEL_B)].clone();
+    // Neither holds its actor: it may choose again on the way.
+    home.flags = 0;
+    let mut station = home.clone();
+    home.location = near(MARK_B);
+    // GetDistance (schemas/script/functions.json, condition 1).
+    home.conditions = vec![Condition { function: 1, params: vec![ArgValue::Value(Value::Ref(MARK_B))], cmp: Cmp::Lt, rhs: Operand::Value(5000.0), or: false, run_on: RunOn::Subject }];
+    station.location = near(MARK_C);
+    f.data.package_defs.insert(HOMECOMING, home);
+    f.data.package_defs.insert(TO_STATION, station);
+    f.data.actors.get_mut(&FormId(N_TRAVEL)).unwrap().packages = vec![HOMECOMING, TO_STATION];
+    f
+}
+
+/// [`nav`]'s house and street, with a door in the street's far corner to the station.
+fn streets() -> NavGraph {
+    let mut a = grid(1, [0.0, 0.0], 4, 0.0);
+    let mut b = grid(2, [5000.0, 5000.0], 3, 50.0);
+    let mut c = grid_of(3, [10000.0, 10000.0], 10, 100.0, 0.0);
+    let (a_out, b_out) = (a.triangles.len() - 2, b.triangles.len() - 2);
+    let link = |mesh: &mut NavMeshRecord, door, triangle: usize| {
+        mesh.door_links.push(DoorLink { door, triangle: triangle as u16 });
+        mesh.triangles[triangle].flags |= tri_flags::DOOR;
+    };
+    link(&mut a, DOOR_A, a_out);
+    link(&mut b, DOOR_B, 0);
+    link(&mut b, DOOR_OUT, b_out);
+    link(&mut c, DOOR_IN, 0);
+    let input = [(&a, Some(CELL_A), Some(A)), (&b, Some(CELL_B), Some(B)), (&c, Some(CELL_C), Some(C))];
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| match door {
+        DOOR_A => Some((DOOR_B, [5050.0, 5030.0, 50.0], 0.5, B)),
+        DOOR_B => Some((DOOR_A, [340.0, 340.0, 0.0], 3.0, A)),
+        DOOR_OUT => Some((DOOR_IN, [10050.0, 10030.0, 0.0], 0.0, C)),
+        DOOR_IN => Some((DOOR_OUT, [5250.0, 5230.0, 50.0], 0.0, B)),
+        _ => None,
+    });
+    g
+}
+
+/// The actor in its house, `loaded` around the player, not updated yet.
+fn handed_over<'a>(f: &'a Fixture, loaded: Space) -> Sim<'a> {
+    let mut s = sim(f, &[R_TRAVEL]);
+    s.nav = streets();
+    s.ai.set_loaded(Some(fnv_ai::LoadedArea { space: loaded, cells: Default::default() }));
+    s
+}
+
+/// As the engine does it (`residents.rs`): the frame that hands the actor over tells the
+/// loaded area and updates it, still in the high process; the next frame sorts it into its
+/// level (the game run of #10008 found the rule never applied when the level came first).
+fn unseen<'a>(f: &'a Fixture, loaded: Space) -> Sim<'a> {
+    let mut s = handed_over(f, loaded);
+    s.run(0.5);
+    if loaded != A {
+        assert!(s.ai.set_level(&s.game, ACTOR, fnv_ai::ProcessLevel::Low));
+    }
+    s
+}
+
+fn chose_homecoming(s: &Sim) -> bool {
+    s.events(R_TRAVEL).iter().any(|e| matches!(e, AiEvent::Package { package: Some(p) } if *p == HOMECOMING))
+}
+
+/// The street is loaded, as when the player walks into the town: the actor is in the
+/// station without having come through the street, and stays there.
+#[test]
+fn an_actor_never_seen_is_at_its_first_packages_place_and_not_on_the_way() {
+    let f = two_packages();
+    let mut s = unseen(&f, B);
+    s.run(fnv_ai::FAR_PROCESS_SECONDS as f64 * 5.0);
+    let ev = s.events(R_TRAVEL);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::StartedThere { package, from, to } if *package == TO_STATION && from.space == A && to.space == C)), "{ev:?}");
+    assert!(!chose_homecoming(&s), "{ev:?}");
+    let a = &s.ai.agents[&ACTOR];
+    assert_eq!((a.walker.space, a.walker.travelled), (C, 0.0), "{ev:?}");
+    assert_eq!(s.game.world.peek(ACTOR).unwrap().cell, Some(FormId(CELL_C)));
+    assert_eq!(s.ai.process_stats.started_there, 1);
+}
+
+/// An hour waited before its first low-process update puts it there too.
+#[test]
+fn a_wait_before_its_first_update_puts_it_there_too() {
+    let f = two_packages();
+    let mut s = handed_over(&f, B);
+    assert!(s.ai.set_level(&s.game, ACTOR, fnv_ai::ProcessLevel::Low));
+    s.ai.pass_time(&mut s.game, &s.nav, 120.0, 0.5);
+    let w = &s.ai.agents[&ACTOR].walker;
+    assert_eq!((w.space, w.travelled), (C, 0.0), "{:?}", s.events(R_TRAVEL));
+    assert!(!chose_homecoming(&s), "{:?}", s.events(R_TRAVEL));
+}
+
+/// A walk that would end in sight, or start there, is walked.
+#[test]
+fn nobody_appears_or_vanishes_in_the_loaded_area() {
+    let f = two_packages();
+    for loaded in [A, C] {
+        let mut s = unseen(&f, loaded);
+        s.run(fnv_ai::FAR_PROCESS_SECONDS as f64 + 1.0);
+        let ev = s.events(R_TRAVEL);
+        assert!(!ev.iter().any(|e| matches!(e, AiEvent::StartedThere { .. })), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "it sets off: {ev:?}");
+    }
+}
+
+/// One that is not where it was placed (on its way when a save was made, or moved) goes on
+/// from where it is.
+#[test]
+fn one_away_from_where_it_was_placed_walks_on() {
+    let f = two_packages();
+    let mut s = sim(&f, &[]);
+    s.nav = streets();
+    s.game.set_actor_place(ACTOR, Some(FormId(CELL_A)), [250.0, 250.0, 0.0], 0.0).unwrap();
+    s.ai.add(&s.game, ACTOR).unwrap();
+    s.ai.set_loaded(Some(fnv_ai::LoadedArea { space: B, cells: Default::default() }));
+    assert!(s.ai.set_level(&s.game, ACTOR, fnv_ai::ProcessLevel::Low));
+    s.run(fnv_ai::FAR_PROCESS_SECONDS as f64 + 1.0);
+    let ev = s.events(R_TRAVEL);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::StartedThere { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "{ev:?}");
+}
+
+/// A locked door on the way (Red, a captive behind one): it is there all the same. It is as
+/// closed as ever to a walk, one that is walked because it ends in sight.
+#[test]
+fn a_locked_door_does_not_keep_it_from_its_first_place() {
+    let f = two_packages();
+    let locked = |s: &mut Sim| s.nav.set_door_lock(DOOR_OUT, Some(DoorLock { level: 255, key: None }));
+    let mut s = handed_over(&f, B);
+    locked(&mut s);
+    s.run(0.5);
+    let ev = s.events(R_TRAVEL);
+    assert_eq!(s.ai.agents[&ACTOR].walker.space, C, "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+
+    let mut s = handed_over(&f, C);
+    locked(&mut s);
+    s.run(5.0);
+    let ev = s.events(R_TRAVEL);
+    assert_eq!(s.ai.agents[&ACTOR].walker.space, A, "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package, .. } if *package == TO_STATION)), "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "the way through the lock is not told: {ev:?}");
+}
+
+/// The walk of one whose way ends in sight is told once.
+#[test]
+fn a_walk_into_sight_is_told_once() {
+    let f = two_packages();
+    let mut s = handed_over(&f, C);
+    s.run(1.0);
+    let ev = s.events(R_TRAVEL);
+    assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::Trip { .. })).count(), 1, "{ev:?}");
+    assert_eq!(ev.iter().filter(|e| matches!(e, AiEvent::Package { .. })).count(), 1, "{ev:?}");
+}

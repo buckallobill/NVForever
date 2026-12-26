@@ -12,6 +12,7 @@ const W: Space = Space::World(0x3C);
 mod budget;
 mod detour;
 mod dear;
+mod drops;
 mod reach;
 
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
@@ -561,6 +562,73 @@ fn joined_by_doors_counts_locked_and_disabled_doors_and_not_islands() {
     // The fourth navmesh has no door: joined to nothing; far off every navmesh: not known.
     assert_eq!(g.joined_by_doors(from, Place { space: island, pos: [30_350.0, 350.0, 0.0] }), Some(false));
     assert_eq!(g.joined_by_doors(from, Place { space: island, pos: [90_000.0, 350.0, 0.0] }), None);
+}
+
+/// #9338 (Mister Crowley on his way into Fort Constantine): the nearer load door leads into
+/// the goal's cell on the wrong side of a locked door that opens in place, the farther one
+/// to the goal's side. The areas know no such door, so the route took the nearer one and
+/// the search gave up; now the other is tried. With no other the goal stays out of reach,
+/// at the same cost.
+#[test]
+fn another_load_door_is_tried_when_the_goal_is_behind_a_locked_door() {
+    let out = Space::Interior(0xA);
+    let build = |arrivals: &[f32]| {
+        // The goal's cell: a corridor of 1,000 units with the locked door at x = 500. The
+        // start's: 2,000 units, its load doors 600 units apart from x = 50 on.
+        let inner = grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat);
+        let mut outer = grid(2, [10_000.0, 0.0], 20, 1, 100.0, &[], flat);
+        for i in 0..arrivals.len() {
+            let x = 10_000.0 + 600.0 * i as f32;
+            let t = (0..outer.triangles.len()).find(|&t| outer.triangles[t].v.iter().all(|&v| (x..=x + 100.0).contains(&outer.vertices[v as usize][0]))).unwrap();
+            outer.door_links.push(DoorLink { door: 0xE0 + i as u32, triangle: t as u16 });
+        }
+        let input = [(&inner, Some(0), Some(W)), (&outer, Some(0), Some(out))];
+        let mut g = NavGraph::assemble(&input);
+        g.join_doors(&input, |door| Some((0xF0 + door, [arrivals[(door - 0xE0) as usize], 50.0, 0.0], 0.0, W)));
+        g.set_in_place_doors(vec![hinged(0xD00, 500.0, 0.0)], |_| Some(crate::graph::DoorLock { level: 255, key: Some(0x4B) }));
+        g
+    };
+    let (from, to) = (Place { space: out, pos: [10_050.0, 50.0, 0.0] }, Place { space: W, pos: [750.0, 50.0, 0.0] });
+    let doors = |p: &crate::Path| p.legs.iter().filter_map(|l| l.door.map(|d| d.door)).collect::<Vec<_>>();
+    let p = PathParams::default();
+    // Three doors on the wrong side before the right one: all told apart at once.
+    let g = build(&[50.0, 150.0, 250.0, 950.0]);
+    assert_eq!(doors(&g.find_path(from, to, &p).unwrap()), [0xE3]);
+    let key = PathParams { keys: vec![0x4B], ..p.clone() };
+    assert_eq!(doors(&g.find_path(from, to, &key).unwrap()), [0xE0], "with the key the short way");
+    // Only wrong doors: out of reach, the cell not searched again from each of them.
+    let spent = |g: &NavGraph| match g.find_path(from, to, &p) {
+        Err(PathError::Unreachable { expanded }) => expanded,
+        found => panic!("{found:?}"),
+    };
+    let (one, many) = (spent(&build(&[50.0])), spent(&build(&[50.0, 150.0, 250.0])));
+    assert_eq!(one, many);
+}
+
+/// The same a cell earlier: the door the route goes on by stands behind the locked door in
+/// the cell between, and another door into that cell leads to its side.
+#[test]
+fn another_way_into_the_cell_between_is_tried_when_its_door_out_is_behind_a_locked_door() {
+    let (out, last) = (Space::Interior(0xA), Space::Interior(0xB));
+    let mut between = grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat);
+    let mut outer = grid(2, [10_000.0, 0.0], 20, 1, 100.0, &[], flat);
+    let end = grid(3, [20_000.0, 0.0], 2, 1, 100.0, &[], flat);
+    let at = |m: &NavMeshRecord, x: f32| (0..m.triangles.len()).find(|&t| m.triangles[t].v.iter().all(|&v| (x..=x + 100.0).contains(&m.vertices[v as usize][0]))).unwrap() as u16;
+    let (near, far, on) = (at(&outer, 10_000.0), at(&outer, 11_200.0), at(&between, 800.0));
+    outer.door_links.extend([DoorLink { door: 0xE0, triangle: near }, DoorLink { door: 0xE1, triangle: far }]);
+    between.door_links.push(DoorLink { door: 0xE2, triangle: on });
+    let input = [(&between, Some(0), Some(W)), (&outer, Some(0), Some(out)), (&end, Some(0), Some(last))];
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| match door {
+        0xE0 => Some((0xF0, [50.0, 50.0, 0.0], 0.0, W)),
+        0xE1 => Some((0xF1, [950.0, 50.0, 0.0], 0.0, W)),
+        _ => Some((0xF2, [20_050.0, 50.0, 0.0], 0.0, last)),
+    });
+    g.set_in_place_doors(vec![hinged(0xD00, 500.0, 0.0)], |_| Some(crate::graph::DoorLock { level: 255, key: Some(0x4B) }));
+    let (from, to) = (Place { space: out, pos: [10_050.0, 50.0, 0.0] }, Place { space: last, pos: [20_150.0, 50.0, 0.0] });
+    let walked = |p: &PathParams| g.find_path(from, to, p).unwrap().legs.iter().filter_map(|l| l.door.map(|d| d.door)).collect::<Vec<_>>();
+    assert_eq!(walked(&PathParams::default()), [0xE1, 0xE2]);
+    assert_eq!(walked(&PathParams { keys: vec![0x4B], ..Default::default() }), [0xE0, 0xE2]);
 }
 
 /// A load door not in the world (disabled by a script or by its enable parent) is no way
@@ -2339,4 +2407,20 @@ fn a_goal_inside_a_locked_doors_swing_is_held_by_the_door() {
     let [near, far] = turned.outside([0.0, 97.0, 0.0], 30.0);
     assert!(near[0].abs() < 1e-3 && (near[1] - 152.0).abs() < 1e-3, "{near:?}");
     assert!(far[0].abs() < 1e-3 && (far[1] + 38.0).abs() < 1e-3, "{far:?}");
+}
+
+/// #9931: the room round a spot is how far it is from the nearest edge no path crosses, up
+/// to what is asked for; edges between open triangles do not count.
+#[test]
+fn room_at_a_spot_reaches_to_the_nearest_closed_edge() {
+    let g = graph(&[(grid(1, [0.0, 0.0], 5, 5, 100.0, &[(2, 2)], flat), W)]);
+    let room = |x: f32, y: f32, p: &PathParams| {
+        let at = [x, y, 0.0];
+        g.room_at(g.locate(W, at, 10.0).unwrap(), at, 40.0, p)
+    };
+    let p = PathParams::default();
+    assert!((room(10.0, 150.0, &p) - 10.0).abs() < 1e-3, "by the outline");
+    assert!((room(175.0, 250.0, &p) - 25.0).abs() < 1e-3, "by the hole");
+    assert!((room(190.0, 190.0, &p) - 200f32.sqrt()).abs() < 1e-3, "by its corner");
+    assert_eq!(room(100.0, 100.0, &p), 40.0, "in the open, on the edges of open triangles");
 }
