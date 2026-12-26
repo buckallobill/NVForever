@@ -637,7 +637,7 @@ impl Plugin for PlayerPlugin {
             switch(
                 "advanced-movement",
                 "Global Toggle",
-                "On: the movement switches below act. Off: they don't, as in the original, and each keeps its own choice. Weapon Inertia and Advanced Recoil go by their own switches alone.",
+                "On: the movement switches below act. Off: they don't, as in the original, but keep their choices. Weapon Inertia and Advanced Recoil are separate.",
                 "--no-advanced-movement",
                 |w| w.resource::<Inertia>().advanced,
                 |w, on| w.resource_mut::<Inertia>().advanced = on,
