@@ -147,6 +147,7 @@ pub(super) fn coop_areas(
     let timed = AREAS.enter();
     let here = place_of(&loc);
     let mut areas = Vec::new();
+    let mut edges = Vec::new();
     let mut now_list = Vec::new();
     let mut cells = BTreeSet::new();
     for (&id, p) in coop.peers.iter().filter(|(_, p)| !p.lost) {
@@ -169,11 +170,12 @@ pub(super) fn coop_areas(
                 if around.is_empty() {
                     continue;
                 }
-                areas.push(fnv_ai::LoadedArea { space: Space::World(w), cells: around });
+                let area = fnv_ai::LoadedArea { space: Space::World(w), cells: around };
                 if drawn {
-                    // Still in the host's area: nothing new for its scripts or the log.
+                    edges.push(area);
                     continue;
                 }
+                areas.push(area);
                 if let Some(c) = game.world.placed.world_grid.get(&FormId(w)).and_then(|g| g.get(&centre)) {
                     cells.insert(*c);
                 }
@@ -192,6 +194,7 @@ pub(super) fn coop_areas(
         }
         coop.areas.last = now_list;
     }
+    append_edges(&mut areas, edges);
     if streamer.coop_areas != areas {
         streamer.coop_areas = areas;
     }
@@ -256,6 +259,11 @@ fn guest_cells(feet: [f32; 3], reach: f32, same_world: bool, drawn: impl Fn(&(i3
         around.retain(|c| !drawn(c));
     }
     around
+}
+
+// The log zips the away guests with the prefix of this list.
+fn append_edges(areas: &mut Vec<fnv_ai::LoadedArea>, edges: Vec<fnv_ai::LoadedArea>) {
+    areas.extend(edges);
 }
 
 /// Exterior grid cells around `feet` whose nearest horizontal point lies within `reach`
@@ -330,6 +338,15 @@ mod tests {
                 assert_eq!(guest_cells(feet, replication::REACH, same, drawn), old);
             }
         }
+    }
+
+    #[test]
+    fn an_edge_area_does_not_take_an_away_guests_count() {
+        let edge = fnv_ai::LoadedArea { space: Space::World(8), cells: [(2, 3)].into() };
+        let mut areas = vec![fnv_ai::LoadedArea { space: Space::Interior(9), cells: Default::default() }];
+        append_edges(&mut areas, vec![edge]);
+        assert_eq!(areas[0].space, Space::Interior(9));
+        assert_eq!(areas[1].space, Space::World(8));
     }
 
     #[test]

@@ -4685,25 +4685,13 @@ fn follow_npcs(
     if let Some(sim) = sim.as_deref_mut() {
         let after = settled.map_or(f32::MIN, |since| since + HOST_SETTLE);
         let has_walker = |id| residents.as_deref().is_some_and(|res| res.walker_of(id).is_some());
-        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, after, now, has_walker) {
-            coop.hidden.remove(&r);
-            coop.unheard.remove(&r.0);
+        let shown = place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, after, now, has_walker);
+        let restored = restore_hidden(coop, &mut sim.world, shown, after, now);
+        if !restored.is_empty() {
+            for id in with_enable_children(sim.refs, restored) {
+                changed.write(nvf_play::RefChanged::new(id.0));
+            }
         }
-        // Undo only our own speculative hide when the host has this actor again.
-        // A returning pose need not carry another Enabled change.
-        coop.hidden.retain(|&id| {
-            let Some(&(at, state)) = coop.npcs.get(&id.0).and_then(|track| track.samples.back()) else { return true };
-            if at < after || now - at > 1.0 || coop.host_disabled.contains(&id.0)
-                || sim.world.peek(id).is_none_or(|s| s.deleted() || s.base.0 != state.base)
-            {
-                return true;
-            }
-            if sim.world.set_enabled(id, true).is_err() {
-                return true;
-            }
-            changed.write(nvf_play::RefChanged::new(id.0));
-            false
-        });
     }
     // What the host's scripts enabled or disabled, all over its world (module notes); the
     // NPCs the host draws and the actors hidden here are left to the rest.
@@ -4768,7 +4756,9 @@ fn follow_npcs(
                     continue;
                 }
                 coop.hidden.insert(FormId(r));
-                changed.write(nvf_play::RefChanged::new(r));
+                for id in with_enable_children(sim.refs, vec![FormId(r)]) {
+                    changed.write(nvf_play::RefChanged::new(id.0));
+                }
                 info!("co-op: {} is not in the host's world here: hidden{}", g.data.name(FormId(r)), if host.is_none() { " (away from the host)" } else { "" });
             }
         }
@@ -5590,6 +5580,39 @@ fn one_body_each(mut commands: Commands, coop: Res<Coop>, main_menu: Option<Res<
         warn!("co-op: a second body of {reference:08X} taken away the frame it was seen (not its puppet)");
         commands.entity(e).try_despawn();
     }
+}
+
+fn release_hide(hidden: &mut HashSet<FormId>, unheard: &mut HashMap<u32, f32>, id: FormId) -> bool {
+    if !hidden.remove(&id) {
+        return false;
+    }
+    unheard.remove(&id.0);
+    true
+}
+
+/// A placed actor may already have been enabled by placement. Its visual
+/// still needs the inverse of the hide notification. Visit current tracks
+/// rather than every actor ever hidden in a distant cell.
+fn restore_hidden(coop: &mut Coop, world: &mut fnv_sim::World, mut shown: Vec<FormId>, after: f32, now: f32) -> Vec<FormId> {
+    if !coop.hidden.is_empty() {
+        for (&r, track) in &coop.npcs {
+            let id = FormId(r);
+            if !coop.hidden.contains(&id) || coop.host_disabled.contains(&r) {
+                continue;
+            }
+            let Some(&(at, state)) = track.samples.back() else { continue };
+            if at < after || now - at > 1.0 || world.peek(id).is_none_or(|s| s.deleted() || s.enabled() || s.base.0 != state.base) {
+                continue;
+            }
+            if world.set_enabled(id, true).is_ok() {
+                shown.push(id);
+            }
+        }
+    }
+    for id in &shown {
+        release_hide(&mut coop.hidden, &mut coop.unheard, *id);
+    }
+    shown
 }
 
 /// The host streams around the guest even when both are far apart in one worldspace.
@@ -8366,6 +8389,20 @@ mod tests {
         let host_disabled = HashSet::from([GONE]);
         let enabled = place_like_host(&mut world, &mut g, &npcs, &host_disabled, 5.0, 10.2, |_| false);
         assert_eq!(enabled, vec![FormId(ALIVE)]);
+        let mut coop = Coop::new(String::new());
+        coop.hidden.extend([FormId(ALIVE), FormId(GONE)]);
+        coop.unheard.insert(ALIVE, 1.0);
+        coop.npcs = npcs;
+        coop.host_disabled = host_disabled;
+        let redraw = restore_hidden(&mut coop, &mut world, enabled, 5.0, 10.2);
+        assert_eq!(redraw, [FormId(ALIVE)]);
+        assert_eq!(coop.hidden, HashSet::from([FormId(GONE)]));
+        assert!(!coop.unheard.contains_key(&ALIVE));
+        // A reliable enable can precede the returning pose, or be all we get.
+        coop.unheard.insert(GONE, 2.0);
+        assert!(release_hide(&mut coop.hidden, &mut coop.unheard, FormId(GONE)));
+        assert!(!release_hide(&mut coop.hidden, &mut coop.unheard, FormId(GONE)));
+        assert!(coop.hidden.is_empty() && coop.unheard.is_empty());
         assert!(world.is_enabled(FormId(ALIVE)).unwrap() && !g.is_dead(FormId(ALIVE)), "alive and drawn as in the host's world");
         assert!(!world.is_enabled(FormId(KILLED)).unwrap() && g.is_dead(FormId(KILLED)), "dead on the host: left to the deaths");
         assert!(!world.is_enabled(FormId(GONE)).unwrap(), "the host disabled it");

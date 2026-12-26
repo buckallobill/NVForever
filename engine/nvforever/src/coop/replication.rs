@@ -1694,6 +1694,11 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             let by_parent = !enabled && !sim.world.keeps_own_enable(id)
                                 && sim.world.enable_parent(id).is_some_and(|p| sim.world.is_enabled(p.reference).is_ok());
                             if !deleted && (enabled || by_parent) {
+                                // A forced enable can arrive without a pose. Release
+                                // our hide so another silence can be timed afresh.
+                                if super::release_hide(&mut coop.hidden, &mut coop.unheard, FormId(c.reference)) {
+                                    r.refreshed.push(c.reference);
+                                }
                                 coop.host_disabled.remove(&c.reference);
                             } else if coop.host_disabled.insert(c.reference) && coop.npcs.remove(&c.reference).is_some() {
                                 info!("replication: the host disabled {:#010X}: not followed here any more", c.reference);
