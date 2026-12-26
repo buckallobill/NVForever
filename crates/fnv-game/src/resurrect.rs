@@ -521,7 +521,11 @@ impl Game<'_> {
     pub(crate) fn scripted_quest_reset(&mut self, q: FormId) {
         let key = InstKey::Quest { quest: q };
         self.scripted_holds.remove(&key);
-        if self.scripted_death.as_ref().is_some_and(|d| d.after.is_some() && d.owns(key)) {
+        if let Some(d) = self.scripted_death.as_ref().filter(|d| d.after.is_some() && d.owns(key)) {
+            // A replacement wait belongs to another run. Only retire ours.
+            if d.waits {
+                self.jip.waits.remove(&key);
+            }
             self.scripted_death = None;
         }
     }

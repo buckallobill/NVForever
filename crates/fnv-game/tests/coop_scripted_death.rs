@@ -799,6 +799,23 @@ fn a_revive_during_the_scripts_wait_undoes_its_work_and_drops_the_rest() {
 }
 
 #[test]
+fn resetting_a_waiting_killer_drops_its_continuation() {
+    let f = fixture_of(WAITING);
+    let mut g = game(&f, true);
+    play_until_dead(&mut g);
+    let key = InstKey::Quest { quest: QUEST };
+    assert!(g.jip.waits.contains_key(&key));
+    g.run_source("ResetQuest SynthFuseQuest", Default::default()).unwrap();
+    g.store_raw(key, Some(SCRIPT), 1, Value::Num(9.0));
+    g.world.set_global(NEAR, 0.0).unwrap();
+    g.resurrect_coop_player();
+    assert!(!g.jip.waits.contains_key(&key));
+    play(&mut g, 5.0);
+    assert!(!g.quest_state(QUEST).stages_done.contains(&30));
+    assert_eq!(left(&g), 9.0);
+}
+
+#[test]
 fn what_the_script_does_after_its_wait_is_undone_to_what_others_left() {
     let f = fixture_of(WAITING);
     let mut g = game(&f, true);
