@@ -234,7 +234,7 @@ pub(super) fn guest_leaves(
     if !*asked {
         *asked = true;
         // The save is not held up by a menu, a conversation or a script (module notes).
-        commands.insert_resource(nvf_play::save::LeaveSave::default());
+        commands.insert_resource(nvf_play::save::LeaveSave::now());
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });
         return;
     }
