@@ -1326,6 +1326,13 @@ end
 }
 
 #[test]
+fn bundled_host_imports_the_local_collider_interface() {
+    let component = super::script_host::bundled();
+    let name = b"local-rig-colliders@0.4.0";
+    assert!(component.windows(name.len()).any(|w| w == name), "rebuild the bundled Luau host");
+}
+
+#[test]
 fn a_local_solid_rig_is_for_host_and_guest_and_has_its_own_budget() {
     for guest in [false, true] {
         let dir = tempfile::tempdir().unwrap();

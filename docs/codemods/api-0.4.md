@@ -583,12 +583,14 @@ itself (an animal, a cart), a guest would walk through it. With `world.collide`,
 and on a guest alike (`local-rig-colliders@0.4.0`):
 
 ```lua
-if type(rig_collision.set_local_rig_colliders) == "function" then
+if type(rig_collision.set_local_rig_colliders) == "function"
+    and type(rig_collision.clear_local_rig_colliders) == "function" then
     local ok, err = rig_collision.set_local_rig_colliders(rig, {
         shapes = {{kind="capsule", radius=24, half_height=20, local_offset={x=0,y=0,z=50}}},
     })
+    -- When finished with this rig
+    rig_collision.clear_local_rig_colliders(rig)
 end
-rig_collision.clear_local_rig_colliders(rig)
 ```
 
 - Only this machine's own player is stopped, as they walk. Other people, vehicles, shots,
