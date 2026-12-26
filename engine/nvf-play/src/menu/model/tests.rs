@@ -2014,12 +2014,13 @@ fn a_full_trunk_refuses_one_more_stack() {
 fn a_trunk_never_saturates_the_temporary_take() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(FormId(BOX_REF), FormId(AID), 1).unwrap();
     let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
     m.trunk_limit = Some(300.0);
     let item = FormId(AID);
     let pack = w.inventory_mut(PLAYER).unwrap();
     pack.add(item, i32::MAX - pack.count(item));
-    for command in [Command::OneSingle, Command::TakeAll] {
+    for command in [Command::OneSingle, Command::Stack, Command::TakeAll] {
         select(&mut m, Side::Container, "Aid");
         m.apply(&mut w, command);
         assert_eq!(count(&mut w, 0x14, AID), i32::MAX);
