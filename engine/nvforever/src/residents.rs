@@ -500,7 +500,7 @@ fn rise_pose((laid, heading, left): ([f32; 3], f32, f32), host: [f32; 3]) -> ([f
 }
 
 /// Keep the same turn across the point opposite the laid heading.
-fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
+pub(crate) fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
     if left >= 1.0 {
         *turn = None;
         return laid;

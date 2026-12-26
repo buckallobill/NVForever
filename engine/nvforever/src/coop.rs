@@ -2233,6 +2233,8 @@ struct Peer {
     /// Until when (seconds of `Time`) a knocked-down body is left to get up (its get-up
     /// clip is not cut short by drawing the player standing).
     getup_until: f32,
+    /// Getting up from where a throw laid it here ([`revive::Rise`]).
+    rise: revive::Rise,
     redraw: bool,
     /// Since when (seconds of `Time`) its states have been marked as loading, without a
     /// state that is not ([`note_loading`]).
@@ -2312,6 +2314,7 @@ impl Peer {
     /// first ([`Peer::purge`]).
     fn undraw(&mut self) {
         self.reset_reload();
+        self.rise = default();
         self.root = None;
         self.spawned = false;
         self.drawn_in = None;
@@ -3746,12 +3749,11 @@ fn draw(
         // to where its own game has it, as a guest's copies of the host's NPCs do.
         let ko = p.root.filter(|_| careful).and_then(|e| lying.get(e).ok().flatten());
         let (feet, yaw) = match ko.and_then(|k| k.rising(now)) {
-            Some((at, heading, left)) => {
-                let laid = Transform::from_translation(Vec3::from_array(at)).with_rotation(Quat::from_rotation_z(-heading));
-                let t = revive::from_lay(laid, feet, yaw, left);
-                (crate::residents::rises_at(at, feet, left).unwrap_or(feet), crate::nav::tr_heading(&t))
+            Some(pose) => p.rise.place(pose, feet, yaw),
+            None => {
+                p.rise = default();
+                (feet, yaw)
             }
-            None => (feet, yaw),
         };
         let who = Who { reference, base, creature: false, scale: 1.0, strafe: true, air: newest.has(flag::AIR) && !riding, jumped: false, at_once: false, lying: ko.is_some_and(|k| k.stays_put()) };
         let sim_world = sim.as_deref().map(|s| &s.world);

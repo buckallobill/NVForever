@@ -150,11 +150,32 @@ fn revive_pose(laid: Transform, relative: Option<(Quat, Vec3)>, feet: [f32; 3], 
     }
 }
 
+/// A puppet that a throw laid down getting up, on its way to where its own game has it.
+#[derive(Default)]
+pub(super) struct Rise {
+    /// Its turn so far, always the same way round.
+    turn: Option<f32>,
+    /// It was too far off once: it stays at its player's place until it is up.
+    far: bool,
+}
+
+impl Rise {
+    /// Where it is drawn, and its heading: from where it lay (`pose`,
+    /// [`crate::knockouts::KnockedOut::rising`]) to its player at `feet`, turned `yaw`.
+    pub(super) fn place(&mut self, pose: ([f32; 3], f32, f32), feet: [f32; 3], yaw: f32) -> ([f32; 3], f32) {
+        let (laid, heading, left) = pose;
+        self.far &= left < 1.0;
+        let at = crate::residents::rises_at(laid, feet, left).filter(|_| !self.far);
+        self.far |= at.is_none();
+        (at.unwrap_or(feet), crate::residents::rise_heading(&mut self.turn, heading, yaw, left))
+    }
+}
+
 /// Where the puppet is drawn with `k` of the lay-over left ([`gap_left`]): at `laid`, or on the
 /// way from there to its player, who stands at `feet` turned `yaw`. The place itself is kept,
 /// not its way from the player's: that one's told place can change as they get up (they fell
 /// elsewhere than their body came to lie), and the body went along with it.
-pub(super) fn from_lay(laid: Transform, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
+fn from_lay(laid: Transform, feet: [f32; 3], yaw: f32, k: f32) -> Transform {
     Transform {
         translation: Vec3::from_array(feet).lerp(laid.translation, k),
         rotation: Quat::from_rotation_z(-yaw).slerp(laid.rotation, k).normalize(),
@@ -430,17 +451,45 @@ mod tests {
 
     #[test]
     fn a_thrown_puppet_closes_a_body_length_during_the_rise() {
-        let laid = Transform::from_xyz(0.0, 0.0, 5.0).with_rotation(Quat::from_rotation_z(3.12));
-        let mut prev = laid;
+        let (laid, feet) = ([0.0, 0.0, 5.0], [119.0, 0.0, 9.0]);
+        let mut rise = Rise::default();
+        let mut prev = Vec3::from_array(laid);
         for i in 0..=120 {
-            let t = from_lay(laid, [119.0, 0.0, 9.0], 3.12, gap_left(i as f32 / 60.0, 2.0));
-            if i <= 48 { assert_eq!(t.translation, laid.translation); }
-            assert!(t.translation.x >= prev.translation.x);
-            assert!(t.translation.distance(prev.translation) < 2.6);
-            assert!(t.rotation.angle_between(prev.rotation) < 0.01);
-            prev = t;
+            let (at, yaw) = rise.place((laid, -3.12, gap_left(i as f32 / 60.0, 2.0)), feet, -3.12);
+            let at = Vec3::from_array(at);
+            if i <= 48 {
+                assert_eq!(at.to_array(), laid);
+            }
+            assert!(at.x >= prev.x && at.distance(prev) < 2.6);
+            assert!((yaw + 3.12).abs() < 0.01);
+            prev = at;
         }
-        assert_eq!(prev.translation, Vec3::new(119.0, 0.0, 9.0));
+        assert_eq!(prev.to_array(), feet);
+    }
+
+    /// Its player turning past the opposite of how it lay does not swing it round the other way.
+    #[test]
+    fn a_rising_puppet_keeps_its_turn() {
+        let mut rise = Rise::default();
+        let mut drawn = |yaw: f32, left| rise.place(([0.0; 3], 0.0, left), [0.0; 3], yaw.to_radians()).1;
+        let (a, b) = (drawn(179.0, 0.5), drawn(-179.0, 0.49));
+        assert!((a - b).abs() < 4_f32.to_radians(), "{a} then {b}");
+        let end = drawn(-179.0, 0.0);
+        assert!((end.sin() - (-179_f32).to_radians().sin()).abs() < 1e-4 && end.cos() < -0.999, "{end}");
+    }
+
+    /// One put at its player's place for being too far off does not go back when its player comes
+    /// nearer; the next time it gets up it starts from where it lies again.
+    #[test]
+    fn a_puppet_too_far_off_stays_with_its_player() {
+        for [far, near] in [[[0.0, 0.0, 600.0], [0.0, 0.0, 20.0]], [[300.0, 0.0, 0.0], [200.0, 0.0, 0.0]]] {
+            let mut rise = Rise::default();
+            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), far, 0.0).0, [0.0; 3]);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 0.99), far, 0.0).0, far);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 0.98), near, 0.0).0, near);
+            assert_eq!(rise.place(([0.0; 3], 0.0, 1.0), near, 0.0).0, [0.0; 3]);
+            assert_ne!(rise.place(([0.0; 3], 0.0, 0.5), near, 0.0).0, near);
+        }
     }
 
     /// A player's told place changes as they get up: the puppet stays where it was laid,
