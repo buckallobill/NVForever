@@ -25,6 +25,39 @@ const RIDER_WEIGHT: u8 = 13;
 const THROW: u8 = 14;
 // Host-only adjunct to ATTACHMENT. Older peers still get the complete world pose.
 const RIG_SEAT: u8 = 15;
+const WALKER: u8 = 16;
+
+/// Host lease only. Pose samples travel with the mod's craft snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkerGrant {
+    pub space: u32,
+    pub peer: u8,
+    pub ticket: u32,
+    pub owner: String,
+    pub active: bool,
+}
+
+impl WalkerGrant {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        if (1..=255).contains(&self.owner.len()) {
+            w.u8(WALKER).u32(self.space).u8(self.peer).u32(self.ticket)
+                .str(&self.owner).u8(u8::from(self.active));
+        }
+        w.0
+    }
+
+    pub fn decode(from: u8, here: u32, blob: &[u8]) -> Option<Self> {
+        let mut r = R(blob);
+        if from != 0 || r.u8()? != WALKER || r.u32()? != here { return None; }
+        let peer = r.u8()?;
+        let ticket = r.u32()?;
+        let owner = std::str::from_utf8(r.bytes()?).ok()?;
+        let active = match r.u8()? { 0 => false, 1 => true, _ => return None };
+        if !r.done() || owner.is_empty() || peer == NO_PEER || ticket == 0 { return None; }
+        Some(Self { space: here, peer, ticket, owner: owner.into(), active })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RigSeat {
@@ -52,8 +85,11 @@ impl SeatBinding {
             if !s.owner.is_empty() && s.owner.len() <= 255 && s.bone.as_ref().is_none_or(|b| (1..=128).contains(&b.len())) {
                 w.str(&s.owner).str(s.bone.as_deref().unwrap_or_default());
                 for x in s.offset.into_iter().chain(s.turn) { w.f32(x); }
+                return w.0;
             }
         }
+        // A release has an explicit empty owner. A truncated header is invalid.
+        w.str("");
         w.0
     }
 
@@ -64,15 +100,16 @@ impl SeatBinding {
         let actor = r.u32()?;
         let peer = r.u8()?;
         if actor == 0 { return None; }
-        let socket = if r.done() {
+        let owner = std::str::from_utf8(r.bytes()?).ok()?;
+        let socket = if owner.is_empty() && r.done() {
             None
         } else {
-            let owner = std::str::from_utf8(r.bytes()?).ok()?;
             let bone = std::str::from_utf8(r.bytes()?).ok()?;
             let offset = [r.f32()?, r.f32()?, r.f32()?];
             let turn = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
             if !r.done() || owner.is_empty() || bone.len() > 128
-                || offset.iter().any(|x| x.abs() > 100_000.) || !valid_quat(turn) {
+                || offset.iter().any(|x| x.abs() > 100_000.)
+                || (turn.iter().map(|x| x * x).sum::<f32>() - 1.).abs() > 0.02 {
                 return None;
             }
             Some(RigSeat {
@@ -577,7 +614,11 @@ mod tests {
         let bytes = binding.encode();
         assert_eq!(SeatBinding::decode(&bytes), Some(binding.clone()));
         assert_eq!(Msg::decode(&bytes), None);
-        assert!(SeatBinding::decode(&bytes[..bytes.len() - 1]).is_none());
+        for n in 0..bytes.len() {
+            assert!(SeatBinding::decode(&bytes[..n]).is_none());
+        }
+        binding.socket.as_mut().unwrap().turn = [0., 0., 0., 1.1];
+        assert!(SeatBinding::decode(&binding.encode()).is_none());
         let mut bad = bytes;
         bad.push(0);
         assert!(SeatBinding::decode(&bad).is_none());
@@ -587,6 +628,22 @@ mod tests {
         assert!(SeatBinding::decode(&binding.encode()).unwrap().socket.is_none());
         binding.socket = None;
         assert_eq!(SeatBinding::decode(&binding.encode()), Some(binding));
+    }
+
+    #[test]
+    fn walker_requires_host_space_and_whole_unambiguous_packet() {
+        let grant = WalkerGrant { space: 9, peer: 0, ticket: 42, owner: "deck".into(), active: true };
+        let mut bytes = grant.encode();
+        assert_eq!(WalkerGrant::decode(0, 9, &bytes), Some(grant));
+        assert!(Msg::decode(&bytes).is_none() && SeatBinding::decode(&bytes).is_none());
+        assert!(WalkerGrant::decode(1, 9, &bytes).is_none());
+        assert!(WalkerGrant::decode(0, 8, &bytes).is_none());
+        for n in 0..bytes.len() { assert!(WalkerGrant::decode(0, 9, &bytes[..n]).is_none()); }
+        bytes.push(0);
+        assert!(WalkerGrant::decode(0, 9, &bytes).is_none());
+        bytes.pop();
+        *bytes.last_mut().unwrap() = 2;
+        assert!(WalkerGrant::decode(0, 9, &bytes).is_none());
     }
 
     fn car_parts() -> PartsWire {

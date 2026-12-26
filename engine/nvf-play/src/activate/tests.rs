@@ -383,6 +383,21 @@ fn the_key_plays_the_unlock_sound() {
 }
 
 #[test]
+fn moving_room_blocks_world_use_and_does_not_replay_it_on_exit() {
+    let mut app = scene(&[(CHEST_REF, 100.)]);
+    visual(&mut app, STIM_REF, [60., 0., 100.]);
+    app.insert_resource(crate::codemod_p2d::Phase2dBridge::pending_walk_for_test());
+    app.update();
+    press_e(&mut app);
+    assert!(drain::<RefChanged>(&mut app).is_empty());
+    app.world_mut().remove_resource::<crate::codemod_p2d::Phase2dBridge>();
+    app.update();
+    assert!(app.world().resource::<SimState>().present(STIM_REF));
+    press_e(&mut app);
+    assert!(!app.world().resource::<SimState>().present(STIM_REF));
+}
+
+#[test]
 fn take_an_item_by_its_bounds_then_open_the_chest_behind_it() {
     let mut app = scene(&[(CHEST_REF, 100.0)]);
     let stim = visual(&mut app, STIM_REF, [60.0, 0.0, 100.0]);

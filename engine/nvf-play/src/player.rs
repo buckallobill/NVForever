@@ -2135,12 +2135,24 @@ fn step(
             for i in 0..n {
                 let began = meter.now();
                 p.prev_feet = c.feet;
-                if let Some((feet, grounded, low)) = b.walk_step(&input, *speeds, step_dt, i == 0) {
-                    p.world.place_character(c, feet);
-                    c.grounded = grounded;
-                    c.ground_gap = grounded.then_some(0.);
+                if let Some((step, low, velocity)) = b.walk_step(&input, *speeds, step_dt, i == 0) {
+                    p.world.place_character(c, step.feet);
+                    c.grounded = step.grounded;
+                    c.ground_gap = step.grounded.then_some(0.);
                     c.swimming = false;
-                    if low { intent.sneak = true; }
+                    // Report world motion without queuing a velocity override for
+                    // the first free step after a conflicting hold or a death.
+                    use fnv_phys::movement_mod::{clamp_vec3_length, MAX_CHAR_SPEED};
+                    let [vx, vy, vz] = clamp_vec3_length(velocity, MAX_CHAR_SPEED).unwrap_or_default();
+                    c.velocity = [vx, vy];
+                    c.vertical_speed = vz;
+                    if low {
+                        intent.sneak = true;
+                        if let Some(ctrl) = control.as_deref_mut() { ctrl.sneak = true; }
+                    }
+                    jump_events.record(FormId::PLAYER_REF, &step);
+                    record_p2b_step(p2b_hooks.as_deref_mut(), FormId::PLAYER_REF, step_dt, c, &step);
+                    status.record(&step, p.prev_feet, c.velocity, step_dt);
                 }
                 let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None,
                     blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);

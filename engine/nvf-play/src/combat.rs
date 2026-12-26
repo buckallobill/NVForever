@@ -5043,8 +5043,14 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, consumed): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::codemod_p2b::ControlConsumeState>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, consumed, spaces): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::codemod_p2b::ControlConsumeState>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
 ) {
+    let inside = spaces.is_some_and(|b| b.walking_active());
+    if inside {
+        control.trigger = false;
+        c.vats_throw = None;
+        if let Some(cycle) = c.cycle.as_mut() { cycle.hold_back(); }
+    }
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
     let c = &mut *c;
@@ -5070,6 +5076,7 @@ pub(crate) fn fire(
         Some(v) => (v.take_shot(), v.take_shot_crit_roll(), v.take_dismember_roll()),
         None => (None, None, None),
     };
+    if inside { vats_shot = None; }
     // The projectiles VATS mode's marked shots landed on end now (the player's tweak).
     for (id, weapon) in vats.as_deref_mut().map(|v| v.take_shot_down()).unwrap_or_default() {
         match c.shoot_down(id, (FormId::PLAYER_REF, weapon)) {
@@ -7240,7 +7247,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    (tweaks, mut p2b_hooks): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
+    (tweaks, mut p2b_hooks, spaces): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -7252,7 +7259,7 @@ fn melee(
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
     };
-    if !anim.ready {
+    if !anim.ready || spaces.is_some_and(|b| b.walking_active()) {
         c.swings.reset();
         anim.swing = None;
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
@@ -11949,6 +11956,34 @@ mod tests {
         }
 
         #[test]
+        fn moving_space_cancels_a_winding_shot_before_it_spends_ammo() {
+            let (mut sim, mut combat) = make_sim_and_combat();
+            let mut anim = WeaponAnim::default();
+            sim.world.equip(FormId::PLAYER_REF, PISTOL).unwrap();
+            equip_sync_step(&mut combat, &mut sim, &mut anim, false);
+            let cycle = combat.cycle.as_mut().unwrap();
+            let rounds = cycle.magazine;
+            cycle.phase = Phase::WindUp { left: 0. };
+            let mut app = App::new();
+            app.insert_resource(crate::codemod_p2d::Phase2dBridge::pending_walk_for_test())
+                .insert_resource(Time::<()>::default())
+                .insert_resource(combat).insert_resource(sim).insert_resource(anim)
+                .insert_resource(PhysState::default())
+                .insert_resource(Player { heading: 0., pitch: 0., eye_height: 0., feet: [0.; 3], body_eye: None, body_view: None, placed: None })
+                .insert_resource(PlayerControl::default())
+                .init_resource::<CombatStats>().init_resource::<PlayerLimbs>()
+                .add_message::<ShotFired>().add_message::<PlaySound>().add_message::<CasingFx>()
+                .add_message::<LoopSound>().add_message::<ScaledSound>()
+                .add_systems(Update, fire);
+            app.world_mut().resource_mut::<PlayerControl>().trigger = true;
+            app.update();
+            let cycle = app.world().resource::<Combat>().cycle.as_ref().unwrap();
+            assert_eq!(cycle.magazine, rounds);
+            assert!(!app.world().resource::<PlayerControl>().trigger);
+            assert!(app.world().resource::<Messages<ShotFired>>().is_empty());
+        }
+
+        #[test]
         fn allow_attack_clears_player_cooldown_and_flinch_without_affecting_vanilla() {
             let (mut sim, mut combat) = make_sim_and_combat();
             let mut anim = WeaponAnim::default();
@@ -12660,6 +12695,18 @@ mod tests {
             let stats = app.world().resource::<CombatStats>();
             assert_eq!(stats.swings, 1);
             assert_eq!(stats.melee_hits, 0);
+        }
+
+        #[test]
+        fn moving_space_refuses_melee_even_with_use_held() {
+            let mut app = make_app(false, false);
+            app.insert_resource(crate::codemod_p2d::Phase2dBridge::pending_walk_for_test());
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            for _ in 0..15 {
+                let (hits, _, impacts) = step(&mut app, 0.05);
+                assert!(hits.is_empty() && impacts.is_empty());
+            }
+            assert_eq!(attack_lines(&app), 0);
         }
 
         #[test]

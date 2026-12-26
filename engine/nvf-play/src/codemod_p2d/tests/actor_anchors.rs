@@ -368,6 +368,21 @@ fn moving_reference_detaches_on_deletion() {
 }
 
 #[test]
+fn a_dead_rider_is_released_without_a_dismount_teleport() {
+    use crate::script::ScriptState;
+    let (mut world, b, own) = setup();
+    world.insert_resource(ScriptState::over_no_plugins());
+    sample(&mut world, &b, &own, [50., 0., 0.], Quat::IDENTITY);
+    let at = world.resource::<Player>().feet;
+    assert!(world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.kill(FormId::PLAYER_REF, None));
+    sample(&mut world, &b, &own, [90., 0., 0.], Quat::IDENTITY);
+    assert_eq!(world.resource::<Player>().feet, at);
+    assert!(!world.resource::<PlayerSeat>().attached);
+    assert!(b.rig_seat(PLAYER_REF).is_none());
+    assert_eq!(b.take_attachment_events(&own).last().unwrap().reason, "dead");
+}
+
+#[test]
 fn ragdoll_exit_inherits_motion_once() {
     use crate::script::ScriptState;
     let (mut world, b, own) = setup();

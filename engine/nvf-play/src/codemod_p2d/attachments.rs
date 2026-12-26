@@ -690,6 +690,10 @@ pub(super) fn follow(
         if !first && a.actor != PLAYER_REF && sim.as_deref().is_none_or(|s| !s.present(a.actor)) {
             a.stop("actor-gone");
         }
+        let dead = crate::combat::is_dead(script.as_deref(), a.actor);
+        if dead {
+            a.stop("dead");
+        }
         if st.coop_guest_mode {
             a.stop("guest");
         }
@@ -771,7 +775,7 @@ pub(super) fn follow(
                         seat.look = [0.; 2];
                     }
                 }
-                if wait.is_none() && !matches!(reason, "travel" | "load" | "actor-gone") {
+                if !dead && wait.is_none() && !matches!(reason, "travel" | "load" | "actor-gone") {
                     let verified = landing(&mut phys, a, frame, exit);
                     spot = verified.unwrap_or_else(|| frame.apply(a.spec.options).pos);
                     let p = &mut *phys;

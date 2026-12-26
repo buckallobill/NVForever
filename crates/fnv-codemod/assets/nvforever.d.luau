@@ -1499,7 +1499,10 @@ type RigCollisionSpec = {
 }
 type SpaceBox = {center: Vec3, half: Vec3, gate: number?}
 type SpaceWalker = {x: number, y: number, z: number, yaw: number, grounded: boolean, crouched: boolean, closed: number}
+type WalkerPose = {x: number, y: number, z: number, yaw: number, crouched: boolean, grounded: boolean}
 declare rig_collision: {
+    -- 0.4 world.walk + anim.rig + net.sync. One host ticket per boarding. nil releases.
+    draw_walker: (rig: AnimIkOwnedHandle, peer: number, ticket: number, pose: WalkerPose?) -> (boolean?, HostError?),
     -- 0.4 world.walk. Writes are staged. Poll for confirmed membership.
     enter_space: (rig: AnimIkOwnedHandle, boxes: {SpaceBox}, feet: Vec3, yaw: number) -> (boolean?, HostError?),
     drive_space: (rig: AnimIkOwnedHandle, velocity: Vec3, omega: Vec3, closed: number) -> (boolean?, HostError?),

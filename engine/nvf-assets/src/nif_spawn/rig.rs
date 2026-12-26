@@ -80,6 +80,35 @@ fn check_texture(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+// Validate untrusted rotations before converting them to a unit quaternion.
+fn rigid_transform(t: &NifTransform) -> Result<Transform, String> {
+    let m = Mat3::from_cols_array(&t.rotation).transpose();
+    if !m.is_finite() || !(0.98..=1.02).contains(&m.determinant())
+        || [m.x_axis, m.y_axis, m.z_axis].iter().any(|a| !(0.98..=1.02).contains(&a.length_squared()))
+    {
+        return Err("invalid NIF rotation".into());
+    }
+    let x = m.x_axis.normalize();
+    let z = x.cross(m.y_axis).normalize();
+    let basis = Mat3::from_cols(x, z.cross(x), z);
+    Ok(Transform {
+        translation: Vec3::from_array(t.translation),
+        rotation: Quat::from_mat3(&basis).normalize(),
+        scale: Vec3::splat(t.scale),
+    })
+}
+
+fn check_material(p: &Props) -> Result<(), String> {
+    let values = [p.material_alpha, p.glossiness, p.emissive_mult, p.refraction,
+        Some(p.fire_period), p.env.as_ref().map(|e| e.scale)];
+    if values.into_iter().flatten().chain(p.emissive.into_iter().flatten()).any(|v| !v.is_finite())
+        || p.falloff.as_ref().is_some_and(|f| !f.params.is_finite())
+    {
+        return Err("non-finite NIF material".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn decode(
     bytes: &[u8], root: Option<&str>, joints: Option<&[String]>,
     schema: &fnv_nif::Schema, source: &mut impl TextureSource,
@@ -150,7 +179,7 @@ pub(crate) fn decode(
             return Err("NIF exceeds 512 objects or depth 64".into());
         }
         let record = dec.get(block as i32).ok_or_else(|| format!("bad NIF block {block}"))?;
-        let local = if Some(block) == selected { Transform::IDENTITY } else { to_bevy(&o.transform) };
+        let local = if Some(block) == selected { Transform::IDENTITY } else { rigid_transform(&o.transform)? };
         let world = above * local;
         if !world.rotation.is_finite() || !world.translation.is_finite()
             || world.translation.abs().max_element() > 100_000.
@@ -188,6 +217,7 @@ pub(crate) fn decode(
         if props.is_helper(shaded) {
             continue;
         }
+        check_material(&props)?;
         if record.block_ref("skin_instance").is_some_and(|r| r >= 0) {
             return Err(format!("skinned NIF shape {block} requires a skeleton"));
         }
@@ -355,6 +385,22 @@ impl<F: FnMut(&str, usize) -> Result<Option<Vec<u8>>, String>> TextureSource for
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_degenerate_rotations_and_nonfinite_shader_inputs() {
+        assert!(rigid_transform(&NifTransform::IDENTITY).is_ok());
+        for rotation in [[0.; 9], [f32::NAN; 9], [f32::MAX; 9]] {
+            assert!(rigid_transform(&NifTransform { rotation, ..NifTransform::IDENTITY }).is_err());
+        }
+        assert!(check_material(&Props::default()).is_ok());
+        for bad in [
+            Props { emissive: Some([0., f32::NAN, 0.]), ..Default::default() },
+            Props { glossiness: Some(f32::INFINITY), ..Default::default() },
+            Props { refraction: Some(f32::NEG_INFINITY), ..Default::default() },
+        ] {
+            assert!(check_material(&bad).is_err());
+        }
+    }
 
     #[test]
     fn package_samplers_never_get_a_traversal_or_absolute_path() {

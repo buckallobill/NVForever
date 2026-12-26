@@ -905,6 +905,7 @@ fn press(activate: bool, ready_item: bool, rest: bool, kind: Kind, empty: bool) 
 /// and before `crate::activate::activate` reads Activate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn follow(
+    spaces: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     input: crate::bindings::ControlInput,
     scroll: Res<AccumulatedMouseScroll>,
     time: Res<Time>,
@@ -925,7 +926,8 @@ pub(crate) fn follow(
         .as_deref()
         .and_then(|s| s.rt.as_ref())
         .is_some_and(|rt| mod_quick_loot_active(&rt.game.ui_tree, rest_blocked));
-    let busy = wheel.is_some_and(|w| w.holds_input())
+    let busy = spaces.is_some_and(|b| b.walking_active())
+        || wheel.is_some_and(|w| w.holds_input())
         || vats.is_some_and(|v| v.holds_input() || v.selected().is_some() || v.playing_back())
         || creator.is_some_and(|c| c.is_open())
         || driven.is_some_and(|d| d.0)

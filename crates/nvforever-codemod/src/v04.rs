@@ -108,7 +108,7 @@ pub use bindings::nvforever::api0_4_0::{
     item_looks, limp_bodies, local_rig_colliders, moving_spaces, surface, water, container_rules,
 };
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};
-pub use moving_spaces::{Solid as SpaceBox, Walker as SpaceWalker};
+pub use moving_spaces::{Solid as SpaceBox, Walker as SpaceWalker, WalkerPose};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
 pub use dialogue_v04::{

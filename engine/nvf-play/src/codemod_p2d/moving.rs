@@ -65,6 +65,8 @@ impl Room {
             }
         };
         world.place_character(&mut actor, spot);
+        actor.grounded = true;
+        actor.ground_gap = Some(0.);
         Some(Self { world, actor, prev: Vec3::from_array(spot), standing: params.height, closed: 255 })
     }
 
@@ -91,15 +93,16 @@ impl Room {
 
     fn low(&self) -> bool { self.actor.params.height < self.standing - 0.1 }
 
-    fn step(&mut self, mut input: CharacterInput, sneak: bool, dt: f32, shove: Vec3) {
+    fn step(&mut self, mut input: CharacterInput, sneak: bool, dt: f32, shove: Vec3) -> fnv_phys::CharacterStep {
         self.world.set_step(dt);
         let height = if sneak { self.standing * fnv_phys::character::CROUCH_HEIGHT_SCALE } else { self.standing };
         self.world.set_character_height(&mut self.actor, height);
         self.prev = Vec3::from_array(self.actor.feet);
         input.velocity[0] += shove.x;
         input.velocity[1] += shove.y;
-        self.world.move_character(&mut self.actor, input);
+        let step = self.world.move_character(&mut self.actor, input);
         self.world.step();
+        step
     }
 }
 
@@ -121,6 +124,7 @@ pub(super) struct Space {
     last_drive: f32,
     last_root: f32,
     pending: f32,
+    ticket: Option<u32>,
     exit: Option<(Option<[f32; 3]>, bool)>,
 }
 
@@ -130,7 +134,7 @@ pub(super) fn edit(slot: &mut Option<Box<Space>>, owner: OwnerScope, token: Hand
             *slot = Some(Box::new(Space {
                 owner, token, boxes, spawn, yaw, shown: None, root: None, room: None, location: None, ground: None,
                 v: Vec3::ZERO, omega: Vec3::ZERO, shove: Vec3::ZERO, closed: 255,
-                last_drive: 0., last_root: 0., pending: 0., exit: None,
+                last_drive: 0., last_root: 0., pending: 0., ticket: None, exit: None,
             }));
         }
         return;
@@ -152,7 +156,7 @@ pub(super) fn edit(slot: &mut Option<Box<Space>>, owner: OwnerScope, token: Hand
             w.closed = closed;
         }
         SpaceEdit::Leave(at, air) => w.exit = Some((at, air)),
-        SpaceEdit::Enter(..) => unreachable!(),
+        SpaceEdit::Draw { .. } | SpaceEdit::Enter(..) => {}
     }
 }
 
@@ -161,6 +165,7 @@ impl Space {
 
     pub(super) fn snapshot(&self) -> Option<Walker> {
         let r = self.room.as_ref()?;
+        if matches!(self.exit, Some((None, _))) { return None; }
         Some(Walker { feet: r.actor.feet, yaw: self.yaw, grounded: r.actor.grounded, crouched: r.low(), closed: r.closed })
     }
 
@@ -230,6 +235,7 @@ impl Space {
                 // Never substitute local feet for world feet, even on owner loss.
                 let feet = c.feet;
                 p.world.place_character(c, feet);
+                c.grounded = false;
                 c.ground_gap = None;
                 c.swimming = false;
                 c.set_velocity(root.release(local, Vec3::from_array(r.actor.get_velocity()), self.v, self.omega).to_array());
@@ -243,18 +249,34 @@ impl Space {
 }
 
 impl Phase2dBridge {
+    #[cfg(test)]
+    pub(crate) fn pending_walk_for_test() -> Self {
+        let bridge = Self::new();
+        let mut st = bridge.lock();
+        edit(&mut st.walking, super::tests::owner("deck"), HandleToken::new(1).unwrap(),
+            SpaceEdit::Enter(Vec::new(), [0.; 3], 0.));
+        bridge.publish_activity(&st);
+        drop(st);
+        bridge
+    }
+
     pub fn walking_active(&self) -> bool {
         self.inner.active.load(std::sync::atomic::Ordering::Acquire) & 32 != 0
     }
 
     pub(crate) fn begin_walk(&self, p: &mut PhysState, player: &mut Player, dt: f32, conflict: bool, attached: bool) -> bool {
         let mut st = self.lock();
+        let Some(current) = st.walking.as_ref() else { return false };
+        let guest = st.coop_guest_mode;
+        let grant = st.walkers.local_ticket(&current.owner, current.token);
         let Some(w) = st.walking.as_mut() else { return false };
+        if guest && w.room.is_some() && (grant.is_none() || w.ticket != grant) { w.abort(); }
+        let waiting = guest && grant.is_none() && w.room.is_none();
         // A crew grant can arrive before the old attachment's release. Keep
         // the seat in charge while pending, with a deadline independent of drive.
         let here = (p.travel_serial, p.worldspace, p.space);
         let moved = *w.location.get_or_insert(here) != here;
-        if !conflict && !moved && w.room.is_none() && w.exit.is_none() && (attached || w.root.is_none()) {
+        if !conflict && !moved && w.room.is_none() && w.exit.is_none() && (waiting || attached || w.root.is_none()) {
             w.pending += dt;
             if w.pending <= 0.5 {
                 w.last_root += dt;
@@ -262,19 +284,22 @@ impl Phase2dBridge {
                 return false;
             }
         }
-        if w.prepare(p, player, dt, conflict || attached || moved) { return true; }
+        if w.prepare(p, player, dt, conflict || attached || moved || waiting) {
+            w.ticket = grant;
+            return true;
+        }
         st.walking = None;
         self.publish_activity(&st);
         false
     }
 
-    pub(crate) fn walk_step(&self, intent: &MoveIntent, speeds: MoveSpeeds, dt: f32, first: bool) -> Option<([f32; 3], bool, bool)> {
+    pub(crate) fn walk_step(&self, intent: &MoveIntent, speeds: MoveSpeeds, dt: f32, first: bool) -> Option<(fnv_phys::CharacterStep, bool, [f32; 3])> {
         let mut st = self.lock();
         let w = st.walking.as_mut()?;
         if w.exit.is_some() { return None; }
         let root = w.root?;
         let r = w.room.as_mut()?;
-        r.step(CharacterInput {
+        let mut step = r.step(CharacterInput {
             velocity: velocity(intent, w.yaw, speeds), jump: first && intent.jump,
             view: Some([w.yaw.sin(), w.yaw.cos()]), ..Default::default()
         }, intent.sneak, dt, w.shove);
@@ -284,7 +309,11 @@ impl Phase2dBridge {
             w.abort();
             return None;
         }
-        Some((feet.to_array(), r.actor.grounded, r.low()))
+        // Local box numbers are not world references. Never publish them as contacts.
+        step.touched.clear();
+        step.feet = feet.to_array();
+        let v = root.release(local, Vec3::from_array(r.actor.get_velocity()), w.v, w.omega);
+        Some((step, r.low(), v.to_array()))
     }
 
     /// Record simulation root separately. Only the exact drawn root places the body.
@@ -384,13 +413,34 @@ mod tests {
             assert!(!bridge.draw_walk(&owner, token, latest, latest, 0., &mut player));
             assert!(!bridge.begin_walk(&mut phys, &mut player, 0.016, false, true));
             assert!(bridge.walking_active() && bridge.space_state(&owner, token).is_none());
+            if guest {
+                use crate::coop_vehicle_seats::WalkerGrant;
+                let pose = fnv_codemod::phase2d::WalkerPose { feet: [0., 50., 0.], yaw: 0., grounded: true, crouched: false };
+                bridge.apply_actions(&[Phase2dAction::Command { owner: owner.clone(), command:
+                    Phase2dCommand::Space { token, edit: SpaceEdit::Draw { peer: 2, ticket: 9, pose: Some(pose) } }
+                }]);
+                bridge.sync_walkers(Some((2, 5, 0)), 0.01, |_| true);
+                assert!(!bridge.begin_walk(&mut phys, &mut player, 0.016, false, false));
+                bridge.grant_walker(WalkerGrant { space: 5, peer: 2, ticket: 9, owner: "walking".into(), active: true });
+            }
             assert!(bridge.begin_walk(&mut phys, &mut player, 0.016, false, false));
-            assert!(bridge.space_state(&owner, token).is_some());
+            assert!(bridge.space_state(&owner, token).unwrap().grounded);
             let drawn = ([870., 800., 700.], Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2).to_array(), 1.);
             assert!(bridge.draw_walk(&owner, token, latest, drawn, 0.25, &mut player));
             assert!((player.feet[0] - 920.).abs() < 0.001);
             assert!((player.feet[1] - 800.).abs() < 0.001);
-            assert!(!bridge.begin_walk(&mut phys, &mut player, 1., false, false));
+            let intent = MoveIntent { sneak: true, ..Default::default() };
+            let speeds = MoveSpeeds { walk: 100., run: 200. };
+            let (step, low, _) = bridge.walk_step(&intent, speeds, 1. / 60., true).unwrap();
+            assert!(low && bridge.space_state(&owner, token).unwrap().crouched);
+            assert!(step.touched.is_empty());
+            assert!((step.feet[1] - 850.).abs() < 0.01);
+            if guest {
+                bridge.grant_walker(crate::coop_vehicle_seats::WalkerGrant {
+                    space: 5, peer: 2, ticket: 9, owner: "walking".into(), active: false,
+                });
+            }
+            assert!(!bridge.begin_walk(&mut phys, &mut player, if guest { 0.01 } else { 1. }, false, false));
             assert!(!bridge.walking_active());
             assert_eq!(player.feet, at, "no loaded cell, preserve actual world proxy");
         }

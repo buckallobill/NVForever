@@ -42,7 +42,7 @@ checks.
 | `world.build` *(0.3+)* | `world-builder-v04` | Streaming worldspaces/cells, static chunks, heightfields, lighting volumes, save-only `PlaceKey` |
 | `vfx.draw` / `render.material` / `assets.preload` *(0.2+/0.3+/0.3.1+)* | `vfx-render-v04` | Static prop batches, local reflection probes, GPU texture capability queries |
 | `anim.rig` / `combat.vats` *(0.3+/0.4)* | `anim-ik-v04` | `NavGraph` rig locomotion and joint-bound physics/VATS hit proxies |
-| `world.walk` | `moving-spaces` | Walk inside an owned rig on this machine (experimental) |
+| `world.walk` | `moving-spaces` | Walk inside an owned rig and, with `net.sync`, draw its walkers (experimental) |
 | `dialogue.scene` | `dialogue-v04` | Authored modal dialogue scenes (list/wheel choices, optional voice lip-sync) |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
@@ -580,7 +580,7 @@ Any other gives `nil` and an error that lists them. `nil` takes the material awa
 ## Walking on an owned rig (experimental)
 
 `moving-spaces@0.4.0` requires `world.walk` and `anim.rig` on the gameplay instance. Each peer
-controls only its own player. One active room. No network authority is granted.
+controls its own player in one active room. The host approves guest membership.
 Use an owned, unit-scale glTF or rigid NIF rig, game-space Z up and local +Y forward.
 Check each function on `rig_collision` for availability. These writes return
 `true` when staged, or `nil, error`. Read back after commit and a physics frame.
@@ -607,9 +607,50 @@ emergency release. Travel and load discard the room. A manual save of this
 position is refused while inside or attached to an airborne ride. Autosaves
 wait. A guest saving a preserved solo world can still save it.
 
-Proof scope only. Use on loaded ground. No carrier hull on the proxy, seat
-hold, save restoration, combat filtering, remote rendering or NPC movement is
-provided by these functions. Do not enable on public sessions yet.
+### Co-op walkers
+
+[documented: `moving-spaces@0.4.0`, `engine/nvf-play/src/codemod_p2d/walkers.rs`]
+Add `net.sync` to both permission lists for `rig_collision.draw_walker`.
+
+```lua
+local ok, err = rig_collision.draw_walker(rig, peer, ticket, {
+    x = x, y = y, z = z, yaw = yaw, crouched = crouched, grounded = grounded
+})
+-- On departure or before transferring to another rig
+local cleared, why = rig_collision.draw_walker(rig, peer, ticket, nil)
+```
+
+The host mod decides who may board. Assign a fresh nonzero u32 ticket for
+each boarding across all of the mod's rigs, including transfers and re-entry.
+Send the peer ID (0 for host, up to 254), ticket, rig identity and validated
+local pose alongside the rig snapshot. Never send a machine's handle. Use
+finite local feet within ±8192 per axis, clockwise yaw within ±100 radians,
+and two booleans. A `space_state` result also fits. Validate pose changes on
+the host. This function checks bounds and membership, not paths through walls.
+
+Call on **every machine**, including the host, the walker and observers, for
+each admitted peer with each rig pose write. Use that machine's owned rig and
+the same snapshot time for both writes. Seed the boarding pose before waiting
+for `space_state`. Blend only samples with the same ticket. Only the walker
+calls `enter_space` and `drive_space`. Solo play needs no ticket.
+
+The host renews membership independently of pose data. A guest waits up to
+0.5 seconds for a matching grant and the old seat to release. Retry entry if
+membership is still pending after a packet gap. A missing local write for
+0.75 seconds or missing host refresh for 1 second drops the binding. A nil
+pose clears only the matching rig, peer and ticket. At most 16 peers can be
+tracked per machine. An accepted write means staged, not admitted.
+
+[documented: `engine/nvforever/src/vehicle_passengers.rs`] The observer
+samples local feet and yaw on the rig's drawing clock and applies the drawn
+root, including bank. Local motion drives the legs, with crouch where the
+skeleton has sneaking clips. A live seat takes precedence. Drawing a walker
+does not create a seat, grant control or move the physics proxy.
+
+Experimental. Use on loaded ground. Firing, melee, VATS, activation, grabbing
+and quick loot are blocked while walking. No interior shooting or use queries,
+carrier hull, save restoration or NPC walking. Keep public sessions disabled
+until tested.
 
 ## A rig only the own player bumps into
 

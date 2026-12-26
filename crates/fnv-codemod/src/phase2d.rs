@@ -594,9 +594,18 @@ pub struct SpaceBox {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpaceEdit {
+    Draw { peer: u8, ticket: u32, pose: Option<WalkerPose> },
     Enter(Vec<SpaceBox>, [f32; 3], f32),
     Drive([f32; 3], [f32; 3], u8),
     Leave(Option<[f32; 3]>, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WalkerPose {
+    pub feet: [f32; 3],
+    pub yaw: f32,
+    pub crouched: bool,
+    pub grounded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

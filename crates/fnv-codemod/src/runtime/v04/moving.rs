@@ -25,6 +25,23 @@ impl Data {
 }
 
 impl api::Host for Data {
+    fn draw_walker(&mut self, rig: u64, peer: u8, ticket: u32, pose: Option<api::WalkerPose>) -> Result<(), types::Error> {
+        let token = self.walk_rig(rig)?;
+        self.check_permission("net.sync")?;
+        if peer == u8::MAX || ticket == 0 {
+            return Err(invalid_arg("expected peer 0..254 and nonzero boarding ticket"));
+        }
+        let pose = match pose {
+            Some(p) if p.yaw.abs() <= 100. => Some(crate::phase2d::WalkerPose {
+                feet: bounded(p.feet, 8192.)?, yaw: p.yaw, grounded: p.grounded, crouched: p.crouched,
+            }),
+            Some(_) => return Err(invalid_arg("invalid walker heading")),
+            None => None,
+        };
+        self.walk_edit(token, SpaceEdit::Draw { peer, ticket, pose });
+        Ok(())
+    }
+
     fn enter_space(&mut self, rig: u64, boxes: Vec<api::Solid>, feet: types::Vec3, yaw: f32) -> Result<(), types::Error> {
         let token = self.walk_rig(rig)?;
         if !(1..=48).contains(&boxes.len()) || !yaw.is_finite() || yaw.abs() > 100.0 {

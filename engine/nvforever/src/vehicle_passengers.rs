@@ -39,7 +39,7 @@ use nvf_play::codemod_p2b::CameraLayerState;
 use nvf_play::control::{LayerPlacement, PlayerControl};
 use nvf_play::PlayerCamera;
 use nvf_play::coop_tables::{game, Tables};
-use nvf_play::coop_vehicle_seats::{RigSeat, SeatBinding};
+use nvf_play::coop_vehicle_seats::{RigSeat, SeatBinding, WalkerGrant};
 use nvf_play::codemod_p2a::fnv_codemod::modifiers::OwnerScope;
 use nvf_play::coop_vehicle_seats::{Msg as SeatWireMsg, PartsWire, VehicleParts, BARS_MOST, MAX_WHEELS};
 use nvf_play::codemod_p2d::vehicle_contact_aid as contact_aid;
@@ -535,6 +535,7 @@ struct DrawRider {
     rig: (OwnerScope, HandleToken),
     socket: RigSeat,
     posed: bool,
+    walker: Option<Entity>,
 }
 
 /// Central resource tracking companion seating/following and co-op vehicle seat sync.
@@ -598,6 +599,8 @@ pub struct VehiclePassengersState {
     replicas: HashMap<u32, crate::vehicle_replica::VehicleReplica>,
     rig_sync: rig_collision::SyncState,
     sent_attachments: BTreeMap<u32, SeatBinding>,
+    sent_walkers: BTreeMap<u8, WalkerGrant>,
+    attachment_trip: Option<u64>,
     attachment_space: u32,
     remote_attachments: BTreeMap<u32, RemoteAttachment>,
     draw_riders: Vec<DrawRider>,
@@ -738,6 +741,8 @@ impl VehiclePassengersState {
         if self.coop_connected && (!connected || self.coop_is_host != is_host) {
             self.remote_attachments.clear();
             self.sent_attachments.clear();
+            self.sent_walkers.clear();
+            self.draw_riders.clear();
             self.rig_sync.reset();
         }
         let changed_peer = self.local_peer_id != local_peer_id;
@@ -745,6 +750,7 @@ impl VehiclePassengersState {
         self.coop_is_host = is_host;
         self.local_peer_id = local_peer_id;
         if was_guest && (!connected || is_host || changed_peer) {
+            self.attachment_trip = None;
             self.remote_attachments.clear();
             self.draw_riders.clear();
             self.clear_throws();
@@ -775,6 +781,17 @@ impl VehiclePassengersState {
                     self.guest_local_seat = None;
                 }
             }
+        }
+    }
+
+    // A load, death or disconnect has its own placement. Forget only our hold.
+    fn discard_held_attachment(&mut self, seat: Option<&mut PlayerSeat>) {
+        let Some((pos, _)) = self.held_attachment.take() else { return };
+        if let Some(ps) = seat.filter(|s| s.on.is_none() && s.hold == Some(pos)) {
+            ps.attached = false;
+            ps.hold = None;
+            ps.seated = false;
+            ps.leave = false;
         }
     }
 
@@ -1596,6 +1613,9 @@ pub fn drive_passengers(
     let is_guest = state.coop_connected && !state.coop_is_host;
     let is_host = state.coop_connected && state.coop_is_host;
 
+    if state.attachment_trip.is_none() && state.held_attachment.is_some() {
+        state.discard_held_attachment(world_p.player_seat.as_deref_mut());
+    }
     if let Some(bridge) = world_p.bridge2d.as_deref() {
         if is_guest && bridge.colliders_active() {
             if let Some(phys) = world_p.phys.as_deref_mut() {
@@ -1640,6 +1660,19 @@ pub fn drive_passengers(
     let mut vehicles = collect_live_vehicles(&world_p, &q.transforms, &q.parents);
     let boarded = state.guest_local_seat;
     let seen = seat_point(boarded, &vehicles);
+
+    if let Some(b) = world_p.bridge2d.as_deref().filter(|b| b.walkers_active()) {
+        let here = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
+        let trip = world_p.phys.as_deref().map_or(0, |p| p.travel_serial);
+        let me = state.local_peer_id;
+        b.sync_walkers(state.coop_connected.then_some((me, here, trip)), time.delta_secs(), |peer| {
+            if peer == me {
+                !nvf_play::combat::is_dead(actor_p.script.as_deref(), PLAYER_REF)
+            } else {
+                state.peers_here.contains(&peer)
+            }
+        });
+    }
 
     // 1. Handle co-op network messages (`game::VEHICLE_SEATS`).
     if is_host {
@@ -2132,6 +2165,21 @@ fn handle_host_coop_messages(
                 state.rig_sync.set_space(world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world)));
                 state.rig_sync.send(bridge, tables, &state.peer_refs);
             }
+            if !state.sent_walkers.is_empty() || bridge.is_some_and(Phase2dBridge::walkers_active) {
+                let next = bridge.map(Phase2dBridge::walker_grants).unwrap_or_default();
+                for (&peer, grant) in &state.sent_walkers {
+                    if next.get(&peer) != Some(grant) {
+                        let release = WalkerGrant { active: false, ..grant.clone() };
+                        tables.send(game::EVERYONE, game::VEHICLE_SEATS, release.encode());
+                    }
+                }
+                for (&peer, grant) in &next {
+                    if heartbeat || state.sent_walkers.get(&peer) != Some(grant) {
+                        tables.send(game::EVERYONE, game::VEHICLE_SEATS, grant.encode());
+                    }
+                }
+                state.sent_walkers = next;
+            }
             let active = bridge.filter(|b| b.attachments_active());
             if active.is_some() || !state.sent_attachments.is_empty() {
                 let space = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
@@ -2281,20 +2329,14 @@ fn handle_guest_coop_sync(
     state.attachment_clock += f64::from(dt);
     let now = state.attachment_clock;
     let here = world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world));
-    if state.attachment_space != here {
+    let trip = world_p.phys.as_deref().map_or(0, |p| p.travel_serial);
+    let travelled = state.attachment_trip.replace(trip).is_some_and(|old| old != trip);
+    if travelled || state.attachment_space != here {
         state.attachment_space = here;
         state.clear_throws();
         state.remote_attachments.clear();
         // Travel already placed the player. Never search for a landing in the old space.
-        if let Some((pos, _)) = state.held_attachment.take() {
-            if let Some(ps) = world_p.player_seat.as_deref_mut() {
-                ps.attached = false;
-                if ps.on.is_none() && ps.hold == Some(pos) {
-                    ps.hold = None;
-                    ps.seated = false;
-                }
-            }
-        }
+        state.discard_held_attachment(world_p.player_seat.as_deref_mut());
     }
     // The bridge still contains the pose rendered this frame. Sample it before advancing.
     let drawn_at = state.replica_clock - crate::vehicle_replica::RENDER_DELAY;
@@ -2308,6 +2350,12 @@ fn handle_guest_coop_sync(
             state.rig_sync.set_space(world_p.rig_location.as_deref().map_or(0, |l| l.interior.unwrap_or(l.world)));
             state.rig_sync.receive(&blob, now, state.local_peer_id, &state.peer_refs);
             continue;
+        }
+        if let Some(b) = world_p.bridge2d.as_deref().filter(|b| b.walkers_active()) {
+            if let Some(grant) = WalkerGrant::decode(from, here, &blob) {
+                b.grant_walker(grant);
+                continue;
+            }
         }
         if let Some(binding) = SeatBinding::decode(&blob) {
             state.bind_replica(binding);
@@ -3527,6 +3575,10 @@ fn apply_seated_actor_poses(
     let local = world_p.bridge2d.as_deref().filter(|b| b.attachments_active());
     if local.is_some() || !state.remote_attachments.is_empty() || state.held_attachment.is_some() {
         let guest = state.coop_connected && !state.coop_is_host;
+        if guest && nvf_play::combat::is_dead(actor_p.script.as_deref(), PLAYER_REF) {
+            state.remote_attachments.remove(&PLAYER_REF);
+            state.discard_held_attachment(world_p.player_seat.as_deref_mut());
+        }
         let poses = if guest {
             state.remote_attachments.iter().filter_map(|(&actor, seat)| {
                 let sample = seat.history.sample(state.attachment_clock)?;
@@ -3555,7 +3607,7 @@ fn apply_seated_actor_poses(
             });
             if let Some((rig, socket, gunner)) = draw {
                 let posed = actor == PLAYER_REF && (gunner || world_p.vats.as_deref().is_some_and(|v| v.holds_view()));
-                state.draw_riders.push(DrawRider { actor, rig, socket, posed });
+                state.draw_riders.push(DrawRider { actor, rig, socket, posed, walker: None });
             }
             let rot = Quat::from_array(pose.rot);
             let forward = rot * Vec3::Y;
@@ -3692,6 +3744,54 @@ fn apply_seated_actor_poses(
     state.seated_entities = active_now;
 }
 
+pub(crate) fn has_draw_riders(state: Option<Res<VehiclePassengersState>>) -> bool {
+    state.is_some_and(|s| !s.draw_riders.is_empty())
+}
+
+type WalkingPuppets<'w, 's> = Query<'w, 's,
+    (Entity, &'static ActorRig, &'static mut crate::locomotion::Locomotion, &'static Transform),
+    (With<crate::coop::Puppet>, Without<VehicleSeatedPose>, Without<crate::ragdoll::Corpse>,
+        Without<crate::locomotion::Dying>, Without<crate::furniture::OnFurniture>)>;
+
+/// Replace world velocity before clip selection. A stationary passenger has
+/// idle legs however fast the carrier travels. PostUpdate composes the root.
+pub(crate) fn prepare_walkers(
+    bridge: Res<Phase2dBridge>,
+    mut state: ResMut<VehiclePassengersState>,
+    runtime: Res<crate::codemod_anim_ik::AnimIkRuntime>,
+    phys: Option<Res<PhysState>>,
+    hooks: Option<Res<nvf_play::codemod_p2b::Phase2bEventQueue>>,
+    mut puppets: WalkingPuppets,
+) {
+    let Some(phys) = phys.filter(|_| state.coop_connected) else { return };
+    let clock = phys.draw_clock();
+    let stamp = hooks.as_deref().map_or(clock.tick, |q| q.write_tick(clock.tick));
+    bridge.visit_walkers(stamp, |peer, owner, token, samples| {
+        let Some(&actor) = state.peer_refs.get(&peer) else { return };
+        if actor == PLAYER_REF || !state.peers_here.contains(&peer) || state.has_a_seat(peer)
+            || state.remote_attachments.contains_key(&actor) || state.draw_riders.iter().any(|r| r.actor == actor)
+        { return; }
+        let key = (owner.clone(), token);
+        let Some(rig) = runtime.rigs.get(&key) else { return };
+        if (rig.root_transform.scale - Vec3::ONE).abs().max_element() > 1e-4 { return; }
+        let Some(pose) = rig.tracks.walker(samples, clock) else { return };
+        let Some((entity, _, mut legs, tf)) = puppets.iter_mut().find(|(_, a, ..)| a.reference == actor) else { return };
+        let step = phys.world.params.dt.max(0.001);
+        let velocity = samples.sample(stamp as f64 - 1., 0.).zip(samples.newest())
+            .map_or(Vec3::ZERO, |(prev, now)| (Vec3::from_array(now.0.feet) - Vec3::from_array(prev.0.feet)) / step);
+        legs.velocity = crate::nav::body_velocity(velocity.truncate().clamp_length_max(1000.), pose.yaw, tf.scale.x.max(1e-3));
+        legs.turn = 0.;
+        legs.in_air = !pose.grounded;
+        legs.set_sneaking(pose.crouched);
+        legs.walker_stance = true;
+        state.draw_riders.push(DrawRider {
+            actor, rig: key, posed: false, walker: Some(entity),
+            socket: RigSeat { owner: String::new(), bone: None, offset: pose.feet,
+                turn: Quat::from_rotation_z(-pose.yaw).to_array() },
+        });
+    });
+}
+
 /// Joint offsets are game units, even when the model itself is scaled. Read the
 /// current hierarchy before propagation. GlobalTransform is still one frame old.
 fn drawn_socket(
@@ -3717,9 +3817,14 @@ fn drawn_socket(
     }
     if current != rig.root { return None; }
     let root = transforms.get(rig.root).ok()?;
-    let frame = chassis_frame(root.rotation * turn, Quat::IDENTITY);
+    let joint = root.rotation * turn;
+    let offset_turn = Quat::from_array(socket.turn);
+    if !joint.is_normalized() || !(0.98..=1.02).contains(&offset_turn.length_squared()) {
+        return None;
+    }
+    let frame = chassis_frame(joint, Quat::IDENTITY);
     let pos = Vec3::from_array(space::to_game(root.transform_point(origin))) + frame * Vec3::from_array(socket.offset);
-    let rot = (frame * Quat::from_array(socket.turn)).normalize();
+    let rot = (frame * offset_turn).normalize();
     (pos.is_finite() && rot.is_normalized()).then_some((pos, rot))
 }
 
@@ -3738,10 +3843,21 @@ pub(crate) fn lock_rig_riders(
 ) {
     if state.draw_riders.is_empty() { return; }
     let guest = state.coop_connected && !state.coop_is_host;
-    let claims = claims.as_deref().map(|b| b.pose_claims()).unwrap_or_default();
+    let claims = claims.as_deref().filter(|_| state.draw_riders.iter().any(|r| r.walker.is_none()))
+        .map(|b| b.pose_claims()).unwrap_or_default();
     for rider in state.draw_riders.drain(..) {
         let Some(rig) = runtime.rigs.get(&rider.rig) else { continue };
         let Some((pos, rot)) = drawn_socket(rig, &rider.socket, &transforms, &parents) else { continue };
+        if let Some(entity) = rider.walker {
+            // An actor can be replaced, die or take a seat before PostUpdate.
+            let Ok((_, actor, None)) = actors.get_mut(entity) else { continue };
+            if actor.reference == rider.actor {
+                if let Ok(mut root) = transforms.get_mut(entity) {
+                    lock_attached_root(&mut root, pos.to_array(), rot, false);
+                }
+            }
+            continue;
+        }
         let claimed = claims.iter().any(|c| c.actor == rider.actor);
         let entity = if rider.actor == PLAYER_REF {
             // Keep the existing SeatTrack for a locally authored saddle pose. Its
@@ -3869,6 +3985,27 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_guest_hold_never_repositions_or_cancels_its_replacement() {
+        let mut state = VehiclePassengersState::default();
+        state.set_coop_role::<true>(true, false, 2);
+        let at = [1., 2., 3.];
+        let held = Some((at, Quat::IDENTITY.to_array()));
+        state.held_attachment = held;
+        state.attachment_trip = Some(7);
+        let mut seat = PlayerSeat { hold: Some(at), attached: true, seated: true, ..default() };
+        state.set_coop_role::<true>(false, false, 0);
+        assert!(state.attachment_trip.is_none());
+        state.discard_held_attachment(Some(&mut seat));
+        assert!(!seat.seated && !seat.attached && seat.hold.is_none());
+        state.held_attachment = held;
+        seat.hold = Some([4.; 3]);
+        seat.seated = true;
+        state.discard_held_attachment(Some(&mut seat));
+        assert!(state.held_attachment.is_none() && seat.seated);
+        assert_eq!(seat.hold, Some([4.; 3]));
+    }
+
+    #[test]
     fn a_binding_needs_a_live_host_seat_in_this_space_for_this_actor() {
         let mut state = VehiclePassengersState::default();
         state.set_coop_role::<true>(true, false, 2);
@@ -3949,7 +4086,7 @@ mod tests {
                     state.coop_is_host = i % 2 == 0;
                     for (id, bone) in [(7, Some("Seat".into())), (PLAYER_REF, None)] {
                         state.draw_riders.push(DrawRider {
-                            actor: id, rig: key.clone(), posed: false,
+                            actor: id, rig: key.clone(), posed: false, walker: None,
                             socket: RigSeat { owner: "ride".into(), bone,
                                 offset: offset.to_array(), turn: facing.to_array() },
                         });
@@ -3968,6 +4105,52 @@ mod tests {
         world.get_mut::<Transform>(actor).unwrap().translation = Vec3::ZERO;
         world.run_system_once(lock_rig_riders).unwrap();
         assert_eq!(world.get::<Transform>(actor).unwrap().translation, Vec3::ZERO);
+
+        // The same body now stands up. The watcher has no room or attachment.
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{
+            Phase2dAction, Phase2dCommand, Phase2dHost, SpaceEdit, WalkerPose,
+        };
+        use crate::locomotion::{ClipSet, Locomotion};
+        let mut legs = Locomotion::new(Arc::new(ClipSet::default()), 0.);
+        legs.sneak = Some(Arc::new(ClipSet::default()));
+        legs.velocity = [500., 0.];
+        world.entity_mut(actor).insert((crate::coop::Puppet, legs));
+        let bridge = Phase2dBridge::new();
+        bridge.set_coop_guest_mode(true);
+        let pose = WalkerPose { feet: [3., 8., 2.], yaw: 0.7, grounded: true, crouched: true };
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: key.0.clone(),
+            command: Phase2dCommand::Space {
+                token: key.1,
+                edit: SpaceEdit::Draw { peer: 1, ticket: 9, pose: Some(pose) },
+            },
+        }]);
+        bridge.sync_walkers(Some((2, 3, 0)), 0., |_| true);
+        world.insert_resource(bridge.clone());
+        world.init_resource::<PhysState>();
+        {
+            let mut state = world.resource_mut::<VehiclePassengersState>();
+            state.set_coop_role::<true>(true, false, 2);
+            state.set_peer_refs(HashMap::from([(1, 7)]));
+            state.set_peers_here([1].into());
+        }
+        world.run_system_once(prepare_walkers).unwrap();
+        assert!(world.resource::<VehiclePassengersState>().draw_riders.is_empty());
+        bridge.grant_walker(WalkerGrant { space: 3, peer: 1, ticket: 9, owner: "ride".into(), active: true });
+        let at = Vec3::new(120., -31., 50.);
+        let bank = Quat::from_rotation_y(0.35);
+        *world.get_mut::<Transform>(root).unwrap() = Transform {
+            translation: space::to_bevy(at.to_array()), rotation: space::view_rotation(bank), ..default()
+        };
+        world.run_system_once(prepare_walkers).unwrap();
+        world.run_system_once(lock_rig_riders).unwrap();
+        let got = world.get::<Transform>(actor).unwrap();
+        assert!(got.translation.distance(at + bank * Vec3::from_array(pose.feet)) < 0.01);
+        assert!(got.rotation.dot(bank * Quat::from_rotation_z(-pose.yaw)).abs() > 0.99999);
+        let legs = world.get::<Locomotion>(actor).unwrap();
+        assert!(legs.sneaking && legs.walker_stance && !legs.in_air);
+        assert_eq!(legs.velocity, [0.; 2]);
+        assert!(!bridge.walking_active());
     }
 
     #[test]

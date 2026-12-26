@@ -1376,7 +1376,7 @@ end
 fn moving_space_writes_are_scoped_and_bounded_on_host_and_guest() {
     use crate::phase2d::SpaceEdit;
     let component = super::script_host::bundled();
-    for name in ["moving-spaces@0.4.0", "spawn-nif-rig"] {
+    for name in ["moving-spaces@0.4.0", "spawn-nif-rig", "draw-walker"] {
         assert!(component.windows(name.len()).any(|w| w == name.as_bytes()), "rebuild the bundled Luau host for {name}");
     }
     for guest in [false, true] {
@@ -1391,8 +1391,8 @@ scripts = ["main.luau"]
 authors = ["Test"]
 license = "MIT"
 description = "A local room on an owned NIF"
-permissions = ["anim.rig", "world.walk"]
-script-permissions = ["anim.rig", "world.walk"]
+permissions = ["anim.rig", "world.walk", "net.sync"]
+script-permissions = ["anim.rig", "world.walk", "net.sync"]
 function-prefix = "WalkSpace_"
 "#).unwrap();
         fs::write(root.join("main.luau"), r#"
@@ -1401,6 +1401,18 @@ function on_init()
     local r = assert(anim_ik.spawn_nif_rig({asset_path="meshes/platform.nif",pos=p}))
     local box = {center=p,half={x=10,y=20,z=3},gate=8}
     local function refused(ok, err) assert(not ok and err) end
+    local pose = {x=1,y=2,z=3,yaw=-1,crouched=true,grounded=true}
+    refused(api.draw_walker(r, 255, 5, pose))
+    refused(api.draw_walker(r, 1, 0, pose))
+    pose.x = 8193
+    refused(api.draw_walker(r, 0, 5, pose))
+    pose.x, pose.yaw = 1, 101
+    refused(api.draw_walker(r, 0, 5, pose))
+    pose.yaw = -1
+    assert(not pcall(api.draw_walker, r, 0.5, 5, pose))
+    assert(not pcall(api.drive_space, r, p, p, 1.5))
+    assert(api.draw_walker(r, 0, 5, pose))
+    assert(api.draw_walker(r, 0, 5, nil))
     refused(api.enter_space(r, {}, p, 0))
     refused(api.enter_space(r, table.create(49, box), p, 0))
     refused(api.enter_space(r, {{center=p,half=p}}, p, 0))
@@ -1427,9 +1439,13 @@ end
             Phase2dAction::Command { command: Phase2dCommand::Space { token, edit }, .. } => Some((token, edit)),
             _ => None,
         }).collect();
-        let [(a, SpaceEdit::Enter(parts, _, yaw)), (b, SpaceEdit::Drive(_, _, 128)), (c, SpaceEdit::Leave(None, true))]
+        let [(shown, SpaceEdit::Draw { peer: 0, ticket: 5, pose: Some(pose) }),
+             (cleared, SpaceEdit::Draw { peer: 0, ticket: 5, pose: None }),
+             (a, SpaceEdit::Enter(parts, _, yaw)), (b, SpaceEdit::Drive(_, _, 128)), (c, SpaceEdit::Leave(None, true))]
             = edits.as_slice() else { panic!("guest {guest}: {edits:?}") };
-        assert!(a == b && b == c);
+        assert!(a == b && b == c && a == shown && shown == cleared);
+        assert_eq!(pose.feet, [1., 2., 3.]);
+        assert!(pose.crouched && pose.grounded);
         assert_eq!(parts[0].gate, 8);
         assert_eq!(*yaw, 1.);
     }

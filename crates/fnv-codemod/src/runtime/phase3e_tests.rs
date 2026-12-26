@@ -304,7 +304,7 @@ function on_init()
     assert(type(anim_ik.spawn_skinned_rig) == "function")
     assert(anim_ik.spawn_nif_rig == nil)
     assert(not rig_collision or (not rig_collision.enter_space and not rig_collision.drive_space
-        and not rig_collision.space_state and not rig_collision.leave_space))
+        and not rig_collision.space_state and not rig_collision.leave_space and not rig_collision.draw_walker))
     assert(anim_ik.set_rig_chain == nil)
     assert(anim_ik.drive_rig_chain == nil)
     assert(anim_ik.clear_rig_chain == nil)

@@ -1613,6 +1613,8 @@ impl Phase2dBridge {
     /// Forget a previous run before either door processing or a seat rebuild.
     pub fn release_guest_rider(&self, peer: u8, actors: [u32; 2]) {
         let mut st = self.lock();
+        st.walkers.forget(peer);
+        self.publish_activity(&st);
         st.doors.remote.retain(|r| r.2 != peer);
         st.doors.arrivals.retain(|(actor, ..)| !actors.contains(actor));
         for policy in st.doors.policies.values_mut() {

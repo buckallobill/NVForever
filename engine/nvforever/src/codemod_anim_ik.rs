@@ -99,14 +99,22 @@ impl Plugin for CodemodAnimIkPlugin {
                     .run_if(|runtime: Res<AnimIkRuntime>| !runtime.chains.is_empty()),
             )
             .add_systems(
+                Update,
+                crate::vehicle_passengers::prepare_walkers
+                    .after(advance_skinned_rigs_and_springs)
+                    .after(crate::vehicle_passengers::drive_passengers)
+                    .before(crate::locomotion::walk_test)
+                    .run_if(resource_exists::<crate::vehicle_passengers::VehiclePassengersState>)
+                    .run_if(|b: Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>| b.is_some_and(|b| b.walkers_active())),
+            )
+            .add_systems(
                 PostUpdate,
                 crate::vehicle_passengers::lock_rig_riders
                     .after(chains::simulate)
                     .after(crate::nif_mirror::MirrorSystems)
                     .before(crate::vehicle_passengers::lock_seated_rigs)
                     .before(bevy::transform::TransformSystems::Propagate)
-                    .run_if(resource_exists::<crate::vehicle_passengers::VehiclePassengersState>)
-                    .run_if(resource_exists::<nvf_play::codemod_p2d::Phase2dBridge>),
+                    .run_if(crate::vehicle_passengers::has_draw_riders),
             );
         chains::check_new_chains(app.world());
     }
@@ -297,6 +305,13 @@ impl RigTracks {
             RigDrawing::Between => track.sample(time - self.lag.steps as f64, 0.0),
             RigDrawing::Written => None,
         }
+    }
+
+    pub(crate) fn walker(
+        &self, samples: &TickTrack<nvf_play::codemod_p2d::WalkerSample>, clock: TickClock,
+    ) -> Option<fnv_codemod::phase2d::WalkerPose> {
+        self.draw(Some(samples), Some(clock), |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
+            .or_else(|| samples.newest().copied()).map(|s| s.0)
     }
 
     fn joint(&self, node: usize, latest: RigJointOverride, clock: Option<TickClock>) -> JointSample {
@@ -2563,6 +2578,34 @@ mod tests {
             hit_material: None,
             bounds: None,
             tracks: RigTracks::default(),
+        }
+    }
+
+    #[test]
+    fn walker_and_turning_root_share_every_draw_mode_and_write_lag() {
+        use nvf_play::codemod_p2d::WalkerSample;
+        use fnv_codemod::phase2d::WalkerPose;
+        let mut tracks = RigTracks::default();
+        let mut walkers = TickTrack::default();
+        for tick in 1..=4 {
+            let x = tick as f32;
+            tracks.write_root(Transform::from_xyz(10. * x, 0., 0.).with_rotation(Quat::from_rotation_y(x * 0.1)));
+            tracks.commit(tick);
+            walkers.write(WalkerSample(WalkerPose { feet: [x, 0., 0.], yaw: x * 0.2, crouched: tick >= 3, grounded: true }));
+            walkers.commit(tick);
+        }
+        tracks.lag.steps = 1;
+        for mode in [RigDrawing::Ahead, RigDrawing::Between, RigDrawing::Written] {
+            tracks.drawing = mode;
+            for frame in 0..=16 {
+                let clock = TickClock { tick: 4, alpha: frame as f32 / 16. };
+                let root = tracks.draw(Some(&tracks.root), Some(clock), |t, time| t.sample(time, MAX_EXTRAPOLATE_TICKS))
+                    .unwrap_or_else(|| *tracks.root.newest().unwrap()).0;
+                let local = tracks.walker(&walkers, clock).unwrap();
+                assert!((root.translation.x - local.feet[0] * 10.).abs() < 0.001);
+                assert!((local.yaw - local.feet[0] * 0.2).abs() < 0.001);
+                assert_eq!(local.crouched, local.feet[0] >= 2.5);
+            }
         }
     }
 

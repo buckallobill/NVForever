@@ -312,6 +312,7 @@ type Around<'w> = (Res<'w, PlayerControl>, Res<'w, Target>, Option<Res<'w, crate
 /// Find what could be held, pick it up, carry it, let it go (see the module notes).
 #[allow(clippy::too_many_arguments)]
 fn grab(
+    spaces: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     input: ControlInput,
     time: Res<Time>,
     clocks: (Option<Res<crate::pause::PlayClock>>, Option<Res<crate::pause::WorldAidClock>>),
@@ -343,7 +344,8 @@ fn grab(
         g.let_go = false;
     }
     let dt = time.delta_secs();
-    let playing = *state.get() == PlayState::Playing && seat.is_none_or(|s| s.hold.is_none()) && !vats.is_some_and(|v| v.holds_input());
+    let inside = spaces.is_some_and(|b| b.walking_active());
+    let playing = !inside && *state.get() == PlayState::Playing && seat.is_none_or(|s| s.hold.is_none()) && !vats.is_some_and(|v| v.holds_input());
     if g.weights.is_none() {
         let w = weights(&sim);
         info!("grab: picks up up to {:.0} kg, runs with up to {:.0} kg (fGrabMaxWeightWalking, fGrabMaxWeightRunning or the guesses)", w.0, w.1);
@@ -510,7 +512,7 @@ fn grab(
         By::ActivateGrab => input.pressed(Control::ActivateGrab),
         By::Aid => !aid_release,
     };
-    let throw = (h.by != By::Aid && input.just_pressed(Control::Use)) || aid_throw;
+    let throw = !inside && ((h.by != By::Aid && input.just_pressed(Control::Use)) || aid_throw);
     let gap = point.map(|p| dist(p, want));
     let why = if point.is_none() || phys.world.holding().is_none_or(|gr| gr.on != h.on) || !sim.present(h.on.form_id()) {
         Some("it is gone")
@@ -773,6 +775,15 @@ mod tests {
             app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
             app.update();
         };
+
+        // A pending boarding must also suppress picking up a world object.
+        app.insert_resource(crate::codemod_p2d::Phase2dBridge::pending_walk_for_test());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);
+        step(&mut app);
+        assert!(app.world().resource::<GrabState>().held.is_none());
+        assert_eq!(stat(&app, "_grabs"), 0.);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        app.world_mut().remove_resource::<crate::codemod_p2d::Phase2dBridge>();
 
         // 1. Hold Z to grab -> OnPlayerGrab fires once; holding across another frame does not double-fire.
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyZ);

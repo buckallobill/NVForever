@@ -19,6 +19,8 @@ mod attachments;
 pub mod rig_box;
 mod rig_collision;
 mod moving;
+mod walkers;
+pub use walkers::LocalPose as WalkerSample;
 mod part_draw;
 mod surfaces;
 pub use surfaces::SurfaceBridge;
@@ -578,6 +580,7 @@ struct Phase2dState {
     /// The rigs only this machine's own player bumps into, on the host and on a guest.
     local_rig_collision: rig_collision::Registry,
     walking: Option<Box<moving::Space>>,
+    walkers: walkers::Registry,
     native_view: Option<(u32, NativeRideView)>,
     mesh: mesh_mounts::Seats,
     doors: doors::State,
@@ -905,6 +908,8 @@ impl Phase2dState {
                     }
                 }
             }
+            Phase2dCommand::Space { token, edit: fnv_codemod::phase2d::SpaceEdit::Draw { peer, ticket, pose } } =>
+                self.walkers.edit(owner, token, peer, ticket, pose),
             Phase2dCommand::Space { token, edit } => moving::edit(&mut self.walking, owner, token, edit),
             Phase2dCommand::RigColliders { token, spec, local } => {
                 if local {
@@ -1272,6 +1277,7 @@ impl Phase2dState {
                     if self.attachments.active() { self.attachments.release(tok); }
                     if self.rig_collision.active() { self.rig_collision.release(tok); }
                     if self.local_rig_collision.active() { self.local_rig_collision.release(tok); }
+                    self.walkers.release(tok);
                     if let Some(w) = self.walking.as_mut().filter(|w| w.token == tok) { w.abort(); }
                     if self.surfaces.active() { self.surfaces.release(tok); }
                     self.mesh.release(tok);
@@ -1305,6 +1311,7 @@ impl Phase2dState {
                 self.attachments.retire(&owner);
                 self.rig_collision.retire(&owner);
                 self.local_rig_collision.retire(&owner);
+                self.walkers.retire(&owner);
                 if let Some(w) = self.walking.as_mut().filter(|w| w.owner == owner) { w.abort(); }
                 self.surfaces.retire(&owner);
                 self.mesh.retire(&owner);
@@ -1379,7 +1386,8 @@ impl Phase2dBridge {
             | (u8::from(st.attachments.smoothing()) << 2)
             | (u8::from(st.surfaces.active()) << 3)
             | (u8::from(st.local_rig_collision.active()) << 4)
-            | (u8::from(st.walking.is_some()) << 5);
+            | (u8::from(st.walking.is_some()) << 5)
+            | (u8::from(st.walkers.active()) << 6);
         if self.inner.active.load(std::sync::atomic::Ordering::Relaxed) != flags {
             self.inner.active.store(flags, std::sync::atomic::Ordering::Release);
         }
@@ -1778,6 +1786,7 @@ impl Phase2dBridge {
             let own = std::mem::replace(&mut st.own_at_join, next);
             st.coop_guest_mode = guest;
             st.surfaces.set_guest(guest);
+            st.walkers = default();
             if let Some(w) = st.walking.as_mut() { w.abort(); }
             self.publish_activity(&st);
             st.mesh = default();
@@ -2561,6 +2570,7 @@ impl Phase2dBridge {
         st.rig_collision = Default::default();
         st.local_rig_collision = Default::default();
         st.walking = None;
+        st.walkers = default();
         self.publish_activity(&st);
         let active_joints: Vec<HandleToken> = st.joints.keys().copied().collect();
         for jtok in active_joints {
@@ -2932,7 +2942,7 @@ impl Phase2dHost for Phase2dBridge {
                 }
                 Phase2dAction::Scope(ev) => {
                     st.apply_scope(ev.clone());
-                    if self.colliders_active() || self.local_colliders_active() || self.surfaces_active() {
+                    if self.colliders_active() || self.local_colliders_active() || self.surfaces_active() || self.walkers_active() {
                         self.publish_activity(&st);
                     }
                 }

@@ -107,7 +107,28 @@ pub(super) fn install(lua: &Lua) -> Result<()> {
 
 fn install_spaces(lua: &Lua, lib: &Table) -> Result<()> {
     use nvforever_codemod::v04::moving_spaces as walk;
-    lib.set("enter_space", lua.create_function(|lua, (rig, boxes, feet, yaw): (Value, Table, Value, f32)| {
+    use crate::api_v03::{checked_f32, checked_u32};
+    let byte = |v: &Value, field: &str| u8::try_from(checked_u32(v, field)?)
+        .map_err(|_| Error::runtime(format!("{field} must be an integer in 0..255")));
+    lib.set("draw_walker", lua.create_function(move |lua, (rig, peer, ticket, pose): (Value, Value, Value, Option<Table>)| {
+        let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
+        let pose = pose.map(|p| -> Result<_> {
+            let flag = |name: &str| match p.get::<Value>(name)? {
+                Value::Boolean(v) => Ok(v),
+                _ => Err(Error::runtime(format!("{name} must be a boolean"))),
+            };
+            Ok(walk::WalkerPose {
+                feet: parse_vec3_value(&Value::Table(p.clone()), "walker")?,
+                yaw: checked_f32(&p.get::<Value>("yaw")?, "yaw")?,
+                crouched: flag("crouched")?, grounded: flag("grounded")?,
+            })
+        }).transpose()?;
+        match walk::draw_walker(token, byte(&peer, "peer")?, checked_u32(&ticket, "ticket")?, pose) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    lib.set("enter_space", lua.create_function(move |lua, (rig, boxes, feet, yaw): (Value, Table, Value, f32)| {
         let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
         let count = boxes.pairs::<Value, Value>().take(49).count();
         let mut parts = Vec::new();
@@ -116,7 +137,7 @@ fn install_spaces(lua: &Lua, lib: &Table) -> Result<()> {
             parts.push(walk::Solid {
                 center: parse_vec3_value(&b.get::<Value>("center")?, "center")?,
                 half: parse_vec3_value(&b.get::<Value>("half")?, "half")?,
-                gate: b.get::<Option<u8>>("gate")?.unwrap_or(0),
+                gate: match b.get::<Value>("gate")? { Value::Nil => 0, v => byte(&v, "gate")? },
             });
         }
         if count != parts.len() {
@@ -127,9 +148,9 @@ fn install_spaces(lua: &Lua, lib: &Table) -> Result<()> {
             Err(e) => multi_err(lua, e),
         }
     })?)?;
-    lib.set("drive_space", lua.create_function(|lua, (rig, v, w, mask): (Value, Value, Value, u8)| {
+    lib.set("drive_space", lua.create_function(move |lua, (rig, v, w, mask): (Value, Value, Value, Value)| {
         let token = crate::api_v03::extract_anim_ik_handle(&rig)?.token;
-        match walk::drive_space(token, parse_vec3_value(&v, "velocity")?, parse_vec3_value(&w, "omega")?, mask) {
+        match walk::drive_space(token, parse_vec3_value(&v, "velocity")?, parse_vec3_value(&w, "omega")?, byte(&mask, "closed")?) {
             Ok(()) => multi_ok_unit(),
             Err(e) => multi_err(lua, e),
         }

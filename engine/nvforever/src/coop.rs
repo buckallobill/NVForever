@@ -6270,7 +6270,11 @@ fn act(
         }
     }
     if let Ok((_, Some(mut lo))) = actors.get_mut(e) {
-        lo.set_sneaking(sneaking);
+        // Applying the newest packet and then the delayed local stance every
+        // frame would keep restarting the same crouch transition.
+        if !std::mem::take(&mut lo.walker_stance) {
+            lo.set_sneaking(sneaking);
+        }
     }
     let melee = is_melee(world, weapon);
     let gun = weapon.filter(|_| drawn && !melee);

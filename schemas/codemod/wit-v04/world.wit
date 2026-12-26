@@ -1684,11 +1684,13 @@ interface limp-bodies {
     set-limp-feel: func(actor: u32, feel: option<limp-feel>) -> result<_, error>;
 }
 
-// Gated by world.walk. Local player only, on host and guests.
+// Local control under world.walk. Replica drawing also requires net.sync.
 interface moving-spaces {
     use nvforever:api/types@0.1.0.{error, vec3};
     record solid { center: vec3, half: vec3, gate: u8 }
     record walker { feet: vec3, yaw: f32, grounded: bool, crouched: bool, closed: u8 }
+    record walker-pose { feet: vec3, yaw: f32, crouched: bool, grounded: bool }
+    draw-walker: func(rig: u64, peer: u8, ticket: u32, pose: option<walker-pose>) -> result<_, error>;
     enter-space: func(rig: u64, boxes: list<solid>, feet: vec3, yaw: f32) -> result<_, error>;
     drive-space: func(rig: u64, velocity: vec3, omega: vec3, closed: u8) -> result<_, error>;
     space-state: func(rig: u64) -> result<option<walker>, error>;
