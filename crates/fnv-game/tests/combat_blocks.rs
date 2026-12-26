@@ -305,6 +305,18 @@ fn a_cell_reset_runs_on_reset_and_a_plain_reload_does_not() {
 }
 
 #[test]
+fn a_guest_resets_the_cell_without_running_world_reset_blocks() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world_logic_off = true;
+    g.player_entered(Some(FormId(CELL_B)));
+    g.world.advance_hours(72.0).unwrap();
+    g.player_entered(Some(FormId(CELL_A)));
+    assert_eq!(g.take_cell_resets().len(), 1, "the cell still resets");
+    assert_eq!(local(&g, 3), 0.0, "the host owns the script");
+}
+
+#[test]
 fn combat_groups_targets_and_the_wish_to_attack() {
     let f = fixture();
     let mut g = game(&f);
