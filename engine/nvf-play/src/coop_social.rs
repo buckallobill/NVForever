@@ -697,6 +697,15 @@ pub(crate) fn is_stand_in_target(t: &crate::activate::Targeted, mates: &SocialMa
     !matches!(t.action, crate::activate::outcome::Action::Revive { .. }) && mates.mates.iter().any(|m| m.reference == t.form_id)
 }
 
+/// The player's seat, whether the ride they were on still has Activate, and the bikes and cars
+/// `target` leaves the prompt to.
+type RidesNear<'w, 's> = (
+    Option<Res<'w, crate::furniture::PlayerSeat>>,
+    Local<'s, bool>,
+    Option<Res<'w, crate::codemod_ride::RideToggle>>,
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+);
+
 /// What may be up over the game when the prompt is looked for ([`MenuUp`]).
 type MenusUp<'w> = (Option<Res<'w, State<PlayState>>>, Option<Res<'w, crate::menu::ActiveMenu>>, Option<Res<'w, crate::weapon_wheel::WeaponWheel>>);
 
@@ -742,7 +751,7 @@ fn target(
     (mut social, combat, script, extra): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
-    (seat, mut ride_kept, bikes, cars): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>, Option<Res<crate::codemod_ride::RideToggle>>, Option<Res<crate::codemod_p2d::Phase2dBridge>>),
+    (seat, mut ride_kept, bikes, cars): RidesNear,
 ) {
     let on_ride = ride_takes_activate(&mut ride_kept, seat.is_some_and(|s| s.riding()), input.pressed(Control::Activate));
     let Some(player) = player else { return };
