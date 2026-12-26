@@ -217,6 +217,11 @@ pub enum Effect {
 /// The effects of activating `target` (whose name is `name`). `name_of` names other
 /// forms (items picked up, keys).
 pub fn effects(a: &Activation, target: u32, name: &str, index: &WorldIndex, name_of: impl Fn(FormId) -> String) -> Vec<Effect> {
+    effects_dyn(a, target, name, index, &name_of)
+}
+
+#[inline(never)]
+fn effects_dyn(a: &Activation, target: u32, name: &str, index: &WorldIndex, name_of: &dyn Fn(FormId) -> String) -> Vec<Effect> {
     let mut out = Vec::new();
     if let Some(k) = a.unlocked_with {
         out.push(Effect::Message(format!("Unlocked with {}", name_of(k))));

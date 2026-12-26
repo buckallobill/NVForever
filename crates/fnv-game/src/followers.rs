@@ -63,10 +63,9 @@ impl Game<'_> {
     }
 
     /// Companion Nerve of `actor`: for a teammate, the share its damage and armour go up
-    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [documented:
-    /// Fallout Wiki, Fallout: New Vegas derived statistics, "(CHA × 5)%"; Charisma (Fallout:
-    /// New Vegas), "+5% to their damage and armor, up to a maximum of +50% at 10
-    /// Charisma"; no setting in the masters names it, observed]; 0 for anyone else. The
+    /// by, 0.05 per point of the player's Charisma (0.25 at 5, 0.5 at 10) [hypothesis:
+    /// observer check 9672-companion-nerve; no setting in the masters names it, observed];
+    /// 0 for anyone else. The
     /// player's current Charisma within 1 to 10 [hypothesis: current, not permanent, as
     /// the other derived statistics here, docs/spec-notes/actor-values.md §1].
     pub fn companion_nerve(&mut self, actor: FormId) -> f64 {
@@ -259,6 +258,8 @@ impl Game<'_> {
         let Some(a) = self.awareness.actors.get_mut(&actor) else { return };
         for o in &gone {
             a.forget(*o);
+            // Nor what it last measured of them there (#8204).
+            self.detection.pairs.remove(&(actor, *o));
         }
         if a.fighting.is_some_and(|f| gone.contains(&f)) {
             a.fighting = None;
@@ -313,6 +314,17 @@ impl Game<'_> {
     /// when the cell's worldspace is not known).
     pub fn space_of(&self, r: FormId) -> Option<FormId> {
         self.cell_of(r).map(|c| self.world.placed.world_of(c).unwrap_or(c))
+    }
+
+    /// Whether the two are known to be in different spaces ([`Game::space_of`]). In the
+    /// frame the player and its companions change space, the bodies drawn still stand in
+    /// the old one: the engine measures no detection between two that are apart, whatever
+    /// their bodies say [design, #8204: ED-E, brought into the silo, detected the coyote
+    /// left in the Mojave again 20 ms after it had forgotten it, and fought and searched
+    /// for it for half a minute (smoke `ede-commissary-silo01`, one run in four with other
+    /// games running)].
+    pub fn apart(&self, a: FormId, b: FormId) -> bool {
+        matches!((self.space_of(a), self.space_of(b)), (Some(x), Some(y)) if x != y)
     }
 
     /// Whether an enabled reference is in the loaded area and, when known, in the
@@ -426,11 +438,19 @@ impl Game<'_> {
 /// `actor.OpenTeammateContainer [ignoreTeammate]`: the container menu on the actor's
 /// inventory, "which allows the player to freely swap inventory with the actor"; without
 /// the flag only for the player's teammates [documented: GECK wiki
-/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`) once no
-/// conversation is open [design: the calls are in result scripts of companions' lines].
+/// OpenTeammateContainer]. The engine shows it (`Game::teammate_containers`). From a result
+/// script of a line of the player's conversation it opens when the line is over, over the
+/// conversation, which goes on once it is closed ([`Game::open_held_container`], #10060).
 pub fn open_teammate_container(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if a.num_or(0, 0.0) == 0.0 && !g.is_teammate(r) {
+        return Ok(Value::NONE);
+    }
+    // A line that ends the conversation leaves the menu to open after it, over the world. A
+    // talk the host runs for a guest (party mode) holds nothing: its lines are said at once.
+    let ending = g.dialogue.as_ref().is_some_and(|c| c.ending);
+    if (g.line_beginning || ending) && g.party.acting.is_none() {
+        g.container_after_line.push(r);
         return Ok(Value::NONE);
     }
     g.teammate_containers.push(r);

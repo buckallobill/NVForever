@@ -449,6 +449,7 @@ fn native_mcm_json_rejects_and_guards_out_of_range_var_keys() {
                 ui_trait: None,
                 num_var: None,
                 default: 9.0,
+                has_default: true,
             }],
             call: None,
         };

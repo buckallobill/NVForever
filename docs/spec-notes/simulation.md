@@ -798,6 +798,17 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
     the floor [hypothesis]): any other box the ray enters before the first collision hit
     wins over it, nearer or not, so an item beside a body is taken rather than the body
     searched; with no such box the body is picked by its box as before (#3125) [design].
+    **A talking activator without collision is no target** (#9466): the box of a reference
+    whose base is a TACT and which has no collision body is left out [hypothesis: from the
+    data; the original not captured]. Dead Money's fountain hologram of Elijah 0x01013A5F
+    has a model without collision blocks; the add-on places an activator 0x01013C86 with a
+    collision-only model at the same spot, whose script activates the hologram, and a
+    trigger's script sets that activator destroyed when the talk is over [observed:
+    DeadMoney.esm, the models]. Picked by its drawn box, the hologram could still be spoken
+    to afterwards. In FalloutNV.esm, Fallout3.esm and their add-ons, the named TACTs with a
+    drawn model without collision are the two Elijah projectors and three of Mothership
+    Zeta's (`DLC05SteamSallyTACT`, `DLC05MZ3Viewscreen`, `DLC05FF01sallyBarkPoint`), all
+    five spoken through by scripts only [observed].
     **A bed yields to what lies in it**: when a box of a bed (furniture whose FURN marker
     flags include Sleep, bit 31; furniture.md §1) holds, along the ray, the whole stretch
     through another reference's precise box (not an actor's rough one) that the player
@@ -849,6 +860,17 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
     interior (0x030086CB); the radio's box reaches over the note, so the radio was the
     target wherever the crosshair was on the note [observed: player report R-FQ39PUHZ,
     every pick `target 0x0301057F Radio (Activate) by Bounds at 55-87`].
+  - **Activators through see-through collision** (#8964; the same walk): if the first
+    thing past the see-through colliders is a reference's own collider and that
+    reference is an activator (ACTI, TACT) whose prompt is Activate, it is the target (by
+    collision, at its own distance, the log line naming the see-through reference), and E
+    activates it as any activator, OnActivate included [hypothesis: Fallout 3's Harold's
+    Heart, `MS10HaroldsHeartNoDD` (ACTI 0x0004F23B, ref 0x00076EE5 in `OasisCave01`, a
+    capsule on layer 1), sits inside `Haroldroots` (STAT 0x0006FE61, ref 0x000AB4EF, one
+    fixed body on layer 3), every ray from in front of the roots meets the roots first,
+    and MS10 ends by activating the heart [observed: Fallout3.esm records and `fnvtool
+    phys cell --cell OasisCave01` rays, as #8964 reports them]; the quest was played
+    through in the original, so its crosshair reached the heart; observer-checks.md #251].
   - **Talking through bars** (#3233; `engine/nvf-play/src/activate/see_through.rs`): when
     the ray's first hit is a reference's collision on a see-through layer, Transparent (3),
     Transparent Small (26) or Transparent Small Anim (28), and nothing is offered (no
@@ -874,9 +896,9 @@ average either way, but 60–140 in the original. A container's CNTO count is ta
     Transparent Small Anim by its name [hypothesis]); for the activation pick the wiki
     says only that nothing but projectiles passes Transparent, so the original's
     crosshair on these layers is an observer question (observer-checks.md #251). The
-    rule is kept narrow on purpose [design]: only Talk passes, so items, containers,
-    doors, a body to search and a pocket to pick behind bars, a fence or a window stay
-    out of reach (render-bounds picks still count only before the first collision hit,
+    rule is kept narrow on purpose [design]: only Talk and activators pass, so items,
+    containers, doors, furniture, terminals, a body to search and a pocket to pick behind
+    bars, a fence or a window stay out of reach (render-bounds picks still count only before the first collision hit,
     and the activation ray itself still stops on the bars); anything else between the
     bars and the actor (a wall, a closed door) hides the actor; GetCrosshairRef and
     PlaceAtReticle's far ray keep the first collision hit. Shots (`layers::shot_ignores`)

@@ -97,6 +97,7 @@ original lacks it); **Save?**: *yes* (must be saved), *have* (already in the sna
 | Terminals hacked / locked out | `terminals: Terminals` | not found | **yes: add** |
 | Script-forced weather | `weather: WeatherState` ("not saved yet") | global type 8 (§5.1) | **yes: add** |
 | Pip-Boy radio on/station, NPC radios | `radio: Radios` (`pipboy`, `npc_radios`) | global type 10 holds a song path (§6.3) [hypothesis] | **yes: add** those two fields |
+| Placed radios switched on | `radios_switched` (`Radios::switched_receivers`) | not found | have (#8284). A save without it: the receivers whose OnLoad script switched them on (docs/spec-notes/radio.md §4) [design] |
 | Long-lived provocations | `provocations.grudges/forgiven` | not found | **yes: add** (cheap) |
 | Package scan time | `package_scan_due` | none | rebuild (reset on load) |
 | Trespass warnings | `crimes.warnings/trespassing` | not found | drop |
@@ -259,6 +260,21 @@ masters loads with `--plugins FalloutNV.esm GunRunnersArsenal.esm DeadMoney.esm`
 [observed 2026-10-21: 455 FormIDs remapped, 536 entries of Honest Hearts, Old World Blues
 and Lonesome Road dropped, 36 more by the game layer; the base game's changes back].
 
+[design] `game.aid_ingestions_v1` is an optional native-save field containing
+`[effect ID, historical ingestion ID]` rows, not FormIDs. The load-order walker
+never transforms this field; the same typed decoder sees it on identity and
+remapped loads, so a dropped plugin cannot erase a malformed row and validate
+the remainder. An absent or rejected field does not prevent a legacy load and
+does not infer proof. Check claim and anchor relationships before rewriting
+FormIDs and again before pruning the remapped effects, then discard whole groups
+with lost members. The retired-scene loader still remaps originals, keeps aliases
+and tombstones, and downgrades the retired-scene format when none remain (#7411).
+If cleanup
+removes an applied temporary Health or Endurance modifier, discard saved proof
+for its actor as well. This survives serializing the remapped snapshot again;
+other actors retain eligible groups. This does not reconcile stale modifier totals or
+restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-release.md#native-checkpoints).
+
 ## 5. Decisions (owner 2026-10-15: the recommendations below)
 
 1. **When saving is allowed**: in the world, from the pause menu and from the console.
@@ -295,7 +311,7 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
    `fnvtool` commands read the optional sibling `.nvse` co-save.
    The `fnvtool save convert <input.fos> --out <output.nvfsave>` (and
    `fnvtool save inspect-fos <input.fos>`) utility converts the decoded `.fos` subset
-   (`crates/fnv-save/src/fos.rs`, `crates/fnv-game/src/fos_convert.rs`) — and, when a
+   (`crates/fnv-save/src/fos.rs`, `crates/fnv-save-convert/src/fos_convert.rs`) — and, when a
    sibling `<input>.nvse` co-save is present, decodes its observed chunks
    (`crates/fnv-save/src/nvse.rs`, `docs/spec-notes/nvse-cosaves.md`, #4747) — into a
    standard `NVFSAVE\0` v1 save and emits a structured JSON report separating `converted`,

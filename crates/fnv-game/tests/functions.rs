@@ -981,8 +981,8 @@ fn crimes_against_a_factions_people_add_infamy() {
     use fnv_game::functions::{crime_infamy, reputations_of};
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(reputations_of(&g, FormId(F1)), vec![FormId(REP)]);
-    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![FormId(REP)]);
+    assert_eq!(reputations_of(&g, FormId(F1)), vec![(FormId(REP), 1)]);
+    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![(FormId(REP), 1)]);
     assert!(reputations_of(&g, FormId(ADULT_REF)).is_empty());
     assert!(crime_infamy(&mut g, Kind::Theft, FormId(F1), false).is_empty());
     assert_eq!(crime_infamy(&mut g, Kind::Theft, FormId(F1), true), vec![(FormId(REP), 0.0, 2.0)]);
@@ -2911,7 +2911,7 @@ fn fallout_3_functions_cells_screen_and_faces() {
 }
 
 /// A grenade placed in a child's pocket does not go live: it stays an ordinary item
-/// [documented: Fallout Wiki, Fallout 3 Pickpocket; hypothesis for New Vegas]
+/// [hypothesis: observer check 98]
 /// (docs/spec-notes/pickpocket.md §5).
 #[test]
 fn a_planted_explosive_stays_an_item_on_a_child() {
@@ -3185,4 +3185,59 @@ fn aim_anim_groups_and_braced_call_args_execute_through_game() {
         fnv_game::game::RunCtx::default(),
     );
     assert_eq!(res, Ok(fnv_script::vm::XVal::Num(121.0)));
+}
+
+/// #9265: with Perks per Level above 1, Tag! (AddTagSkills 1) and Intense Training
+/// (AddSPECIALPoints 1) taken at one level-up each get their page of the character menu,
+/// one after the other in the order their stages ran, and each takes effect; no request
+/// is left over once both have closed.
+#[test]
+fn two_perks_at_one_level_up_open_their_pages_in_turn() {
+    use fnv_game::chargen::{SpecialSheet, TagSheet};
+    use fnv_game::functions::ui::{CharMenuRequest, SpecialMenu};
+    use fnv_game::game::menus;
+    let f = fixture();
+    let mut g = game(&f);
+    g.player.tag_skills.extend([41u16, 43, 44]);
+    let attributes = (0..7).map(|i| (fnv_game::chargen::special_code(i), 5.0));
+    g.extra.entry(FormId::PLAYER_REF).or_default().actor_values.extend(attributes);
+    g.open_menu(menus::LEVEL_UP);
+    // The level-up menu's Done: the perks' stages run in the perks' order (Tag!'s form
+    // ID is the lower), each opening the character menu in the level-up menu's place.
+    call(&mut g, 0x121B, None, &[n(1.0)]);
+    call(&mut g, 0x1219, None, &[n(1.0)]);
+    assert_eq!(g.menu, Some(menus::TAG_SKILLS));
+    assert_eq!((g.ui.extra_tags, g.ui.special), (Some(1), None), "Tag!'s page first, alone");
+    assert_eq!(Vec::from(g.ui.char_menu_queue.clone()), vec![CharMenuRequest::Special(SpecialMenu::Add(1))]);
+    let reopens = g.ui.char_menu_reopens;
+
+    // Tag!'s page: one skill more to tag.
+    let mut t = TagSheet::for_menu(&mut g);
+    assert_eq!((t.count, t.remaining()), (4, 1));
+    let skill = *t.skills.iter().find(|s| !t.tagged.contains(s)).unwrap();
+    assert!(t.toggle(skill));
+    t.apply(&mut g);
+    assert!(g.player.tag_skills.contains(&skill), "Tag! took effect");
+    assert_eq!(g.close_menu(), Some(menus::TAG_SKILLS));
+
+    // Intense Training's attributes page opens in its place, as a new opening.
+    assert_eq!(g.menu, Some(menus::TAG_SKILLS));
+    assert_eq!(g.ui.char_menu_reopens, reopens + 1);
+    assert_eq!((g.ui.extra_tags, g.ui.special), (None, Some(SpecialMenu::Add(1))));
+    assert!(g.ui.char_menu_queue.is_empty());
+    let before = SpecialSheet::of_player(&mut g).values;
+    let mut s = SpecialSheet::for_menu(&mut g);
+    assert_eq!(s.remaining(), 1);
+    let i = (0..7).find(|&i| s.raise(i)).unwrap();
+    s.apply(&mut g);
+    assert_eq!(SpecialSheet::of_player(&mut g).values[i], before[i] + 1, "Intense Training took effect");
+    assert_eq!(g.close_menu(), Some(menus::TAG_SKILLS));
+
+    // Both done: nothing opens again and nothing is left for a later opening.
+    assert_eq!(g.menu, None);
+    assert!(!g.ui.char_menu_waiting() && g.ui.char_menu_queue.is_empty() && g.ui.set_tags.is_none());
+    // A single request opens the menu at once, as before.
+    call(&mut g, 0x121B, None, &[n(1.0)]);
+    assert_eq!((g.menu, g.ui.extra_tags), (Some(menus::TAG_SKILLS), Some(1)));
+    assert!(g.ui.char_menu_queue.is_empty());
 }

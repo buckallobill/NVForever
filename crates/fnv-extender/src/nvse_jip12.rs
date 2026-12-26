@@ -830,11 +830,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let refs: Vec<XVal> = items.into_iter().map(|i| XVal::Ref(g.temp_ref(owner, i).0)).collect();
             list(g, refs)
         }
-        // Bought (0) or sold (1); 0 without a trade (see docs/spec-notes/jip-world-12.md §3).
+        // Bought (0) or sold (1), without ShowBarterMenu's discount [observed]; a multiplier
+        // a script set as it was set [hypothesis with a discount]; 0 without a trade (see
+        // docs/spec-notes/jip-world-12.md §3).
         "getbarterpricemult" => {
             let k = usize::from(num(args, 0).unwrap_or(0.0) != 0.0);
             match &g.other.jip12.barter {
-                Some(b) => XVal::Num(f64::from(g.other.jip12.price_mults[k].unwrap_or(b.mult[k]))),
+                Some(b) => XVal::Num(f64::from(g.other.jip12.price_mults[k].unwrap_or(b.plain_mult[k]))),
                 None => zero,
             }
         }

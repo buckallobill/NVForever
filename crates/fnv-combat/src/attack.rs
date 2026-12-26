@@ -187,9 +187,8 @@ pub fn npc_clip_timing(clips: &ClipTiming, automatic: bool) -> ClipTiming {
 
 /// How fast an actor reloads, as a multiple of the reload clip's own speed, before its
 /// perks' Reload Speed entry point: 0.5 + 0.1 × Agility, so 1 at Agility 5, 0.6 at 1 and
-/// 1.5 at 10 [documented: Fallout Wiki, Agility (Fallout: New Vegas): the reload time is
-/// the weapon's ÷ ((0.5 + Agility × 0.1) × Rapid Reload's 1.25); no setting in the
-/// masters names it, observed]. Agility is read within 1 to 10.
+/// 1.5 at 10 [observed: combat-rules.md §2 "Reload speed", #9672; no setting in
+/// the masters names it, observed]. Agility is read within 1 to 10.
 pub fn reload_rate(agility: f32) -> f32 {
     0.5 + 0.1 * agility.clamp(1.0, 10.0)
 }
@@ -298,6 +297,13 @@ pub struct Cycle {
     /// An Ammo Swap's reload, waiting for the cycle to be `Ready` ([`Cycle::swap_ammo`]).
     swap_reload: bool,
     pub timing: Timing,
+    /// The weapon's figures `timing` came from ([`pace_of`]).
+    pace: [f32; 4],
+}
+
+/// The figures of a weapon that set how fast it attacks ([`Timing::of`]).
+fn pace_of(w: &WeaponStats) -> [f32; 4] {
+    [w.attack_mult, w.anim_mult, w.fire_rate, w.attack_shots_per_sec]
 }
 
 impl Cycle {
@@ -327,7 +333,25 @@ impl Cycle {
             queued: None,
             swap_reload: false,
             timing,
+            pace: pace_of(w),
         }
+    }
+
+    /// The weapon's figures may have changed while it is in use (a script's
+    /// `SetWeaponClipRounds` and its kin): the magazine's size, the rounds a shot, automatic
+    /// fire and the recharge follow `w`. Rounds past a smaller magazine go back to what is
+    /// carried; a larger one fills at the next reload [design]. True when the attack speed
+    /// or automatic fire changed, so `timing` is due again.
+    pub fn restat(&mut self, w: &WeaponStats) -> bool {
+        let pace = pace_of(w);
+        let retime = self.pace != pace || self.automatic != w.automatic;
+        self.pace = pace;
+        self.automatic = w.automatic;
+        self.clip_size = w.clip_size.max(1);
+        self.magazine = self.magazine.min(self.clip_size);
+        self.ammo_use = w.ammo_use;
+        self.regen = (w.regen_rate > 0.0).then_some(w.regen_rate);
+        retime
     }
 
     /// The loaded ammo changed: the magazine is empty and a reload follows. A shot still
@@ -342,6 +366,15 @@ impl Cycle {
             self.phase = Phase::Ready;
         }
         self.swap_reload = matches!(self.phase, Phase::Ready | Phase::Cooldown { .. });
+    }
+
+    /// The magazine is emptied into the reserve with the weapon put away (ammo chosen in the
+    /// Pip-Boy): as [`Cycle::swap_ammo`], but no reload follows by itself, not on drawing
+    /// the weapon either [observed: capture p58f_ammo_tab_10053, 2026-12-26; that the next
+    /// pull or the reload key starts it is design].
+    pub fn empty_put_away(&mut self) {
+        self.swap_ammo();
+        self.swap_reload = false;
     }
 
     /// A reload is under way (whole, or any part of a round-by-round one).

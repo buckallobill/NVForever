@@ -2,7 +2,7 @@
 name = "ssgi"
 source = "[design, #3827 part 4] engine/nvforever/src/ssgi.rs: with --graphics-only ssgi at Goodsprings at noon, the graphics line names the screen-space global illumination and the pass draws (its one 'ssgi: active' line; it returns without a word on a format, depth or size mismatch), without a pipeline or rendering error. The look and the cost are checked in pictures and GPU spans by hand"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/ssgi.rs", "engine/nvforever/src/ssgi.wesl"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/ssgi.rs", "engine/nvforever/src/ssgi.wesl"]
 env = { NVF_PLAY_TEST_PIPELINE_LOG = "1" }
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "ssgi", "--msaa", "4"]
 run_seconds = 20

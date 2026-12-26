@@ -83,6 +83,7 @@ fn authored_clip(cycle: i64, animated: bool) -> Arc<Clip> {
         materials: vec![],
         free: vec![],
         free_visibility: vec![],
+        head_track: None,
         lights: vec![],
     })
 }
@@ -182,7 +183,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         holstered_weapon: None,
         furniture_logged: None, idle_weapon_logged: None,
         attached: None,
-        weapon_model: None, weapon_root: Transform::IDENTITY,
+        weapon_model: None,
         weapon_emitter: None,
         weapon_materials: None,
         weapon_parts: vec![],
@@ -661,6 +662,7 @@ fn holstered_and_empty_hands_pipboy_raises_and_lowers_with_held_world_and_seam_s
                 materials: vec![],
                 free: vec![],
                 free_visibility: vec![],
+                head_track: None,
                 lights: vec![],
             }),
             None,
@@ -812,6 +814,7 @@ fn pipboy_seek_for_matching_path_clamps_to_clip_bounds_and_keeps_active_clip_on_
                 materials: vec![],
                 free: vec![],
                 free_visibility: vec![],
+                head_track: None,
                 lights: vec![],
             }),
             None,

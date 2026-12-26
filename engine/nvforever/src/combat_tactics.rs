@@ -380,6 +380,21 @@ pub fn flank_point(target: [f32; 3], from: [f32; 3], radius: f32, turn_deg: f32)
     [target[0] + radius * a.cos(), target[1] + radius * a.sin(), target[2]]
 }
 
+/// The flank place of the `index`-th gunman of a `group` (where they stand, in the order of
+/// their turns), `radius` from `target`: turned from the side the group's first is on. Not
+/// from their middle, which turns with each of them that walks: its place then stayed 35°
+/// ahead of it and it went round its target for good. None for an empty group.
+pub fn flank_place(target: [f32; 3], group: &[[f32; 3]], index: usize, radius: f32) -> Option<[f32; 3]> {
+    group.first().map(|lead| flank_point(target, *lead, radius, flank_turn(index)))
+}
+
+/// Whether a fighter at `feet` leaves its flank place `at`: it is there, does not see its
+/// target, and no line of sight leads to it (`clear`, asked only then). Not merely unseen:
+/// a creature faces the way it goes, and sees its target once it has turned to it.
+pub fn blind_flank(at: [f32; 3], feet: [f32; 3], sees: bool, clear: impl FnOnce() -> bool) -> bool {
+    !sees && flat(at, feet) < AT_POST && !clear()
+}
+
 /// Whether `other` stands in the line of fire from `from` to `to` (within `width` of the
 /// segment, between the two ends with a body's room at each, horizontally; and within
 /// 96 units of the line's height there).
@@ -1171,6 +1186,37 @@ mod tests {
         assert!((p[0] - 500.0).abs() < 1e-3 && p[1].abs() < 1e-3);
         let q = flank_point(t, [1000.0, 0.0, 0.0], 500.0, flank_turn(1));
         assert!((q[1] - 500.0 * 35f32.to_radians().sin()).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_group_that_walks_to_its_flank_places_comes_to_rest() {
+        // Three gunmen side by side 900 units east; each walks up to 400 units towards its
+        // place between two looks at it.
+        let t = [0.0, 0.0, 0.0];
+        let mut group = [[900.0, 0.0, 0.0], [900.0, 60.0, 0.0], [900.0, -60.0, 0.0]];
+        for look in 0..20 {
+            let places: Vec<_> = (0..group.len()).map(|i| flank_place(t, &group, i, 900.0).unwrap()).collect();
+            for (p, at) in group.iter_mut().zip(places) {
+                let d = [at[0] - p[0], at[1] - p[1]];
+                let far = d[0].hypot(d[1]);
+                assert!(look < 5 || far < FLANK_MIN_MOVE, "still {far:.0} units to go at look {look}");
+                let k = if far > 400.0 { 400.0 / far } else { 1.0 };
+                *p = [p[0] + d[0] * k, p[1] + d[1] * k, p[2]];
+            }
+        }
+        let bearing = group.map(|p| p[1].atan2(p[0]).to_degrees().round());
+        assert_eq!(bearing, [0.0, 35.0, -35.0]);
+        assert_eq!(flank_place(t, &[], 0, 900.0), None);
+    }
+
+    #[test]
+    fn a_flank_place_with_no_view_of_the_target_is_left() {
+        let (at, there, on_its_way) = ([500.0, 0.0, 0.0], [490.0, 10.0, -150.0], [300.0, 0.0, 0.0]);
+        assert!(blind_flank(at, there, false, || false));
+        // Turned away from its target but with a clear line, seeing it, or still walking.
+        assert!(!blind_flank(at, there, false, || true));
+        assert!(!blind_flank(at, there, true, || false));
+        assert!(!blind_flank(at, on_its_way, false, || false));
     }
 
     #[test]

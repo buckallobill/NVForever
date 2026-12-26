@@ -91,6 +91,7 @@ fn light(mut commands: Commands, time: Res<Time>, world: Option<Res<DrinkWorld>>
                     StageFill,
                     PointLight { color: crate::lights::display_color(FILL_COLOR), intensity: full * k, range: FILL_RADIUS, shadow_maps_enabled: false, ..default() },
                     Transform::from_translation(space::to_bevy(st.at)),
+                    crate::place_layers::SlotAware,
                 ))
                 .id();
             st.entity = Some(e);

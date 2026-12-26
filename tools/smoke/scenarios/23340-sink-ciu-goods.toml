@@ -1,0 +1,13 @@
+[[scenario]]
+name = "sink-ciu-goods"
+source = "#9608 (player report; docs/spec-notes/barter-menu.md §5.2): in Old World Blues' Sink the Sink CIU's merchant container (0x0301543B, Footlocker01Empty) is authored empty, and its goods are in the respawning container it owns in place (NVDLC03SinkVendorOwnedContainerREF 0x0300E30D), which barter left out"
+note = "The barter test aid opens barter with the CIU's talker as its result script does."
+areas = ["barter", "menus"]
+paths = ["engine/nvf-play/src/menu/model.rs", "engine/nvf-play/src/menu.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_BARTER = "0300F06C" }
+args = ["--cell", "NVDLC03TheSink", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 20
+expect = [
+  { re = 'menu: barter with 0x0300F06C: stock in 0x0301543B', label = "barter opens with the CIU, stock in its footlocker" },
+  { re = 'barter: 0x0300F06C also sells from \d+ container\(s\): .*0x0300E30D', label = "the goods of the container it owns are sold too" },
+]

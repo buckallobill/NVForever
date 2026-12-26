@@ -44,7 +44,9 @@
 //! simulation and the status line says so [documented: GECK wiki Category:Items, the
 //! player cannot drop one]. Storing one in a container is allowed [hypothesis: the page
 //! does not mention containers]. They cannot be sold [documented: the same page], so the
-//! barter menu does not list them [hypothesis: hidden rather than refused]. Keys
+//! barter menu does not list the player's [hypothesis: hidden rather than refused]; a
+//! merchant's are offered like its other goods [hypothesis, #10010: the shipped data
+//! stocks one for sale; observed for its owned loose items, #3350]. Keys
 //! (`ItemKind::Key`, `KEYM`) are also excluded from both sides of the barter menu (#3432)
 //! [hypothesis: issue #3432 reports that keys do not appear in barter in the original
 //! engine], while remaining listed in the inventory (`Keyring` folder) and in containers.
@@ -902,7 +904,8 @@ pub struct Trade {
     pub hidden: BTreeMap<FormId, i64>,
     /// Other containers whose goods the merchant sells beside its stock ([`owned_stock`],
     /// #6167: owned by an Allow Sell faction of the merchant's, or by the merchant and moved
-    /// there by a script): listed in its column and bought from after the stock. What the player
+    /// there by a script or, #9608, the goods of a shop whose own container is authored
+    /// empty): listed in its column and bought from after the stock. What the player
     /// sells still goes into [`Trade::stock`].
     pub also_from: Vec<FormId>,
     /// One111's value vectors (type 1) of the weapons, by weapon base, as the scripts had
@@ -976,9 +979,16 @@ impl Trade {
         worth_with_vectors(&self.value_vectors, &self.prices, r)
     }
 
-    /// The multipliers in use, buying and selling (GetBarterPriceMult).
+    /// The multipliers in use, buying and selling.
     pub fn mults(&self) -> [f32; 2] {
         [self.mult(Side::Container), self.mult(Side::Player)]
+    }
+
+    /// The rules' multipliers without ShowBarterMenu's discount, buying and selling:
+    /// GetBarterPriceMult's, whatever the prices shown [observed: capture job
+    /// `p53f_discount_prices_7355`, 2026-12-24, #9879].
+    pub fn plain_mults(&self) -> [f32; 2] {
+        [self.prices.buying(self.skill, 0), self.prices.selling(self.skill, 0)]
     }
 
     /// What holds a side's caps, in the order they are paid from: the merchant's stock,
@@ -1204,6 +1214,9 @@ pub struct Applied {
     /// An item the player used up (an aid item "equipped" from the inventory): its
     /// effects (and effect scripts) are the script runtime's (`crate::ItemUsed`).
     pub used: Option<FormId>,
+    /// The ammo the player chose for the weapon in hand (`crate::combat::Combat::load_chosen`,
+    /// #10053).
+    pub load_ammo: Option<FormId>,
     /// Items the player took out of the container, with their counts (`crate::crime`:
     /// taking owned items is theft).
     pub taken: Vec<(FormId, i32)>,
@@ -1328,13 +1341,19 @@ pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
 ///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
 ///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
 ///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load.
+///   is the reference's saved state, so it holds after a save and load; or
+/// - owned by the merchant and still where the plugin places them, when the merchant's own
+///   container is authored empty and they respawn ([`stock_authored_empty`], #9608)
+///   [hypothesis: the shop's goods can then only be in what it owns]. So the Sink CIU of Old
+///   World Blues sells `NVDLC03SinkVendorOwnedContainerREF` (0x0100E30D): its merchant
+///   container's base is `Footlocker01Empty` [observed: `fnvtool esm decode` of
+///   OldWorldBlues.esm, #9608].
 ///
-/// A container the merchant owns that is still in its authored cell (Blake's stand
-/// boxes) is not sold from: taking from it stays a theft [hypothesis: maintainer decision
-/// 2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
-/// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
-/// same observer check].
+/// Any other container the merchant owns that is still in its authored cell (Blake's stand
+/// boxes; his merchant container's record lists goods) is not sold from: taking from it
+/// stays a theft [hypothesis: maintainer decision 2026-12-06 on #6193, until question 3 of
+/// observer check 6167-allow-sell-containers answers]. The reach, the merchant's cell, is
+/// as for [`owned_loose`] [hypothesis: the same observer check].
 pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
@@ -1345,6 +1364,7 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         },
     };
     let Some(cell) = cell else { return Vec::new() };
+    let empty_stock = stock_authored_empty(world, stock);
     let mut here: Vec<FormId> = placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|&r| world.peek(r).is_none_or(|s| s.cell == Some(cell))).collect();
     world.changed_in_cell(cell, &mut here);
     here.sort();
@@ -1362,10 +1382,20 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         };
         // Moved: its cell now is not the one the plugin places it in.
         let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
-        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        // In place, but the shop's goods: its merchant container has none of its own (#9608).
+        let shop_goods = empty_stock && world.container_respawns(item);
+        let sold = owner.is_some_and(|o| factions.contains(&o) || ((moved || shop_goods) && (o == base || o == merchant)));
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here
+}
+
+/// Whether `stock` is a container whose CONT record lists no items (no CNTO), whatever
+/// scripts or sales have put in the reference since. A merchant without a
+/// merchant container is the other rule's (`owned_shop`, barter-menu.md §5.3).
+fn stock_authored_empty(world: &World<'_>, stock: FormId) -> bool {
+    let base = world.peek(stock).map(|s| s.base).or_else(|| world.placed.get(stock).map(|p| p.base));
+    base.and_then(|b| world.forms.get(b)).is_some_and(|b| matches!(&b.data, BaseData::Container(c) if c.entries.is_empty()))
 }
 
 /// Add `container`'s rows ([`listing`]) to the merchant's column: each to a row of the
@@ -1582,7 +1612,7 @@ impl MenuModel {
             caps,
             discount,
             skill,
-            prices: Prices::from_settings(world.forms),
+            prices: Prices::from_settings(|n| world.setting_f32(n)),
             offered: [BTreeMap::new(), BTreeMap::new()],
             purse: [0, 0],
             balance: 0,
@@ -1604,6 +1634,14 @@ impl MenuModel {
             t.also_from = containers;
         }
         self.refresh(world)
+    }
+
+    /// What the merchant's stock holds that no barter list shows, whatever the merchant
+    /// sells: its keys ([`MenuModel::refresh_trade`]). For the log (#10010).
+    pub fn unlisted_stock(&self, world: &mut World<'_>) -> Vec<FormId> {
+        let Some(l) = self.trade.as_ref().and_then(|t| listing(world, t.stock).ok()) else { return Vec::new() };
+        let key = |r: &Row| r.kind == Some(ItemKind::Key) || world.resolve_item(r.item).is_some_and(|i| i.kind == ItemKind::Key);
+        l.rows.iter().filter(|r| key(r)).map(|r| r.item).collect()
     }
 
     /// Limit the merchant's rows to what it sells, and list the trade again.
@@ -1634,6 +1672,28 @@ impl MenuModel {
     #[cfg(test)]
     pub(crate) fn test_empty(mode: Mode) -> MenuModel {
         Self::empty(mode, String::new())
+    }
+
+    /// Where the menu stands, for the log of the pause menu opened over it and gone back from
+    /// (`crate::pause::OverMenu`, #8995): the list with the keys, each list's selected and
+    /// first drawn row (merchant or container | player), the "How many?" prompt and the
+    /// barter's units put up. `"Refrigerator" container list, rows 2|0, first 0|0`.
+    pub fn at(&self) -> String {
+        let barter = matches!(self.mode, Mode::Barter(_));
+        let focus = match (self.focus, barter) {
+            (Side::Player, _) => "player",
+            (Side::Container, true) => "merchant",
+            (Side::Container, false) => "container",
+        };
+        let mut out = format!("\"{}\" {focus} list, rows {}|{}, first {}|{}", self.title, self.selected[0], self.selected[1], self.scroll[0], self.scroll[1]);
+        if let Some(q) = &self.quantity {
+            out.push_str(&format!(", How many? {} of {}", q.amount, q.max));
+        }
+        if let Some(t) = &self.trade {
+            let [theirs, ours] = &t.offered;
+            out.push_str(&format!(", offered {}|{}", theirs.values().sum::<i32>(), ours.values().sum::<i32>()));
+        }
+        out
     }
 
     /// Test-only empty inventory model for unit tests without a synthetic player plugin.
@@ -1920,6 +1980,16 @@ impl MenuModel {
         add_icons: bool,
         mut resolve: impl FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
     ) {
+        self.apply_ysi_options_dyn(sort_by_tag, add_icons, &mut resolve);
+    }
+
+    #[inline(never)]
+    fn apply_ysi_options_dyn(
+        &mut self,
+        sort_by_tag: bool,
+        add_icons: bool,
+        resolve: &mut dyn FnMut(FormId) -> Option<fnv_game::ui_ysi::YsiItemDisplay>,
+    ) {
         self.ysi_icons = add_icons;
         let has_ysi_cats = self.mode == Mode::Inventory && !self.ysi_categories.categories.is_empty();
         let columns = self.columns();
@@ -2192,14 +2262,15 @@ impl MenuModel {
             own[i] = l
                 .rows
                 .into_iter()
-                // Caps, quest items, keys (`ItemKind::Key`, #3432), and live explosives
+                // Caps, the player's quest items, keys (`ItemKind::Key`, #3432), and live explosives
                 // (`Row::live`, #1640) are not for trade; items hidden by
                 // `HideItemBarterEx` (`t.is_hidden`) stay off the requested side(s).
                 .filter(|r| {
                     r.item != t.caps
-                        // A merchant's owned loose item is offered though it is a quest
-                        // item (observer check 256: Blake's two books, `owned_loose`).
-                        && (!r.quest || r.reference.is_some())
+                        // The player cannot sell a quest item; a merchant offers its own,
+                        // from its stock (#10010) as from what lies loose (observer check
+                        // 256: Blake's two books, `owned_loose`).
+                        && !(side == Side::Player && r.quest)
                         && !r.live
                         && r.kind != Some(ItemKind::Key)
                         && world.resolve_item(r.item).is_none_or(|i| i.kind != ItemKind::Key)
@@ -2971,6 +3042,18 @@ impl MenuModel {
                 if r.kind == Some(ItemKind::CaravanCard) {
                     return Ok(format!("{} is played at a Caravan table", name(&r)));
                 }
+                // Ammo the weapon in hand fires is loaded into it, the type already loaded
+                // too; a dim row does nothing [observed: capture p58f_ammo_tab_10053,
+                // 2026-12-26].
+                if let (Some(ItemKind::Ammo), Some(firable)) = (r.kind, self.firable_ammo.as_ref()) {
+                    if !firable.contains(&r.item) {
+                        return Ok(format!("{} doesn't fit the weapon in hand", name(&r)));
+                    }
+                    self.current_ammo = Some(r.item);
+                    out.load_ammo = Some(r.item);
+                    out.changed = true;
+                    return Ok(format!("Loaded {}", name(&r)));
+                }
                 out.changed = true;
                 // An item a script locked on or off stays as it is (EquipItem's
                 // NoUnequipFlag, UnequipItem's NoEquipFlag, `fnv_sim::world::EquipLock`)
@@ -3139,11 +3222,16 @@ pub fn nearest_container(
 /// Whether the inventory's Enter (`Command::One` on the row `r`, an item row) does
 /// anything: the game takes off what is worn ([`World::unequip_check`]) and puts on or uses
 /// the rest ([`World::equip_check`], the checks `World::equip_at` runs: a book that teaches
-/// nothing, a broken weapon, misc and ammo are refused); a Caravan card is for the table.
+/// nothing, a broken weapon and misc are refused); a Caravan card is for the table. Ammo is
+/// loaded when the weapon in hand fires it, the kind in it too ([`Row::dim`]; #10053)
+/// [hypothesis: the original's hint on the loaded row was not looked at].
 /// The Pip-Boy's equip hint reads it (#1896). `false` for a folder row (Enter opens it).
 pub fn enter_acts(world: &World<'_>, r: &Row) -> bool {
     if r.folder.is_some() || r.kind == Some(ItemKind::CaravanCard) {
         return false;
+    }
+    if r.kind == Some(ItemKind::Ammo) {
+        return !r.dim;
     }
     if r.equipped {
         world.unequip_check(PLAYER, r.item).is_ok()
@@ -3270,7 +3358,7 @@ pub fn report_trade_progress_fixture(step: usize) -> MenuModel {
         caps: FormId(44),
         discount: 0,
         skill: 50.0,
-        prices: Prices::from_settings(&FormStore::default()),
+        prices: Prices::from_settings(|_| None),
         offered: Default::default(),
         purse: [100; 2],
         balance: 0,

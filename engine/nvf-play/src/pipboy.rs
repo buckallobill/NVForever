@@ -220,42 +220,76 @@ impl Page {
     /// The page's title at the screen's top left: its setting's text when the load order
     /// defines it (`labels`, #1443), else the setting's name in capitals [design: headings
     /// in capitals are NVForever's choice, the words the settings' names, #2984; the
-    /// built-in table's `sInventoryItems` and `sData` follow these, #2212].
+    /// built-in table's `sInventoryItems` and `sData` follow these, #2212], in the language
+    /// chosen for NVForever's own words (#6511).
     pub fn title(self) -> &'static str {
-        use labels::label;
-        match self {
-            Page::Stats => label("sStats", "STATS"),
-            Page::Items => label("sInventoryItems", "ITEMS"),
-            Page::Data => label("sData", "DATA"),
-        }
+        let (setting, ours) = self.title_word();
+        labels::word(setting, ours)
     }
 
     /// The page's tabs, left to right: each one's setting's text when the load order
     /// defines it (`labels`, #1443), else the words of the setting's name [design, #2984;
-    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740].
+    /// "S.P.E.C.I.A.L." as the data's own text spells it, #1740], in the language chosen for
+    /// NVForever's own words (#6511).
     pub fn tabs(self) -> [&'static str; 5] {
-        use labels::label;
+        self.tab_words().map(|(setting, ours)| labels::word(setting, ours))
+    }
+
+    /// The page and its tab `tab` for the log ("ITEMS Weapons"): in English whatever the
+    /// screen shows.
+    pub fn log_name(self, tab: usize) -> String {
+        format!("{} {}", self.log_title(), self.log_tab(tab))
+    }
+
+    /// The page's title where Bevy's own font draws it (the glance's and the touch screen's
+    /// page buttons): the setting's text, else English, as that font has no other letters.
+    pub fn title_latin(self) -> &'static str {
+        let (setting, ours) = self.title_word();
+        labels::label(setting, ours)
+    }
+
+    /// The page for the log, in English.
+    pub fn log_title(self) -> &'static str {
+        self.title_word().1
+    }
+
+    /// Its tab `tab` for the log.
+    pub fn log_tab(self, tab: usize) -> &'static str {
+        self.tab_words().get(tab).map_or("?", |w| w.1)
+    }
+
+    /// The title's setting, and NVForever's own word.
+    pub(crate) fn title_word(self) -> (&'static str, &'static str) {
+        match self {
+            Page::Stats => ("sStats", "STATS"),
+            Page::Items => ("sInventoryItems", "ITEMS"),
+            Page::Data => ("sData", "DATA"),
+        }
+    }
+
+    /// The tabs' settings, and NVForever's own words.
+    pub(crate) fn tab_words(self) -> [(&'static str, &'static str); 5] {
         match self {
             Page::Stats => [
-                label("sStatsStatus", "Status"),
-                label("sStatsSpecial", "S.P.E.C.I.A.L."),
-                label("sStatsSkills", "Skills"),
-                label("sStatsPerks", "Perks"),
-                label("sStatsGeneral", "General"),
+                ("sStatsStatus", "Status"),
+                ("sStatsSpecial", "S.P.E.C.I.A.L."),
+                ("sStatsSkills", "Skills"),
+                ("sStatsPerks", "Perks"),
+                ("sStatsGeneral", "General"),
             ],
             Page::Items => [
-                label("sInventoryWeapons", "Weapons"),
-                label("sInventoryApparel", "Apparel"),
-                label("sInventoryAid", "Aid"),
-                label("sInventoryMisc", "Misc"),
-                label("sInventoryAmmo", "Ammo"),
+                ("sInventoryWeapons", "Weapons"),
+                ("sInventoryApparel", "Apparel"),
+                ("sInventoryAid", "Aid"),
+                ("sInventoryMisc", "Misc"),
+                ("sInventoryAmmo", "Ammo"),
             ],
             Page::Data => [
-                label("sLocalMapTabText", "Local Map"),
-                label("sWorldMapTabText", "World Map"),
-                label("sQuestsTabText", "Quests"),
-                label("sMiscTabText", "Misc"),
-                label("sCommsTabText", "Radio"),
+                ("sLocalMapTabText", "Local Map"),
+                ("sWorldMapTabText", "World Map"),
+                ("sQuestsTabText", "Quests"),
+                ("sMiscTabText", "Misc"),
+                ("sCommsTabText", "Radio"),
             ],
         }
     }
@@ -993,7 +1027,7 @@ fn reset_manager(
         }
         on
     });
-    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.title(), pip.page.tabs()[pip.tab()], if lit { ", light off" } else { "" });
+    info!("pipboy: manager reset (ResetPipboyManager): page {} tab {}{}", pip.page.log_title(), pip.page.log_tab(pip.tab()), if lit { ", light off" } else { "" });
 }
 
 /// The reset's page half: the default page and first tabs when the Pip-Boy is down; while it is up the
@@ -1065,7 +1099,7 @@ fn follow_menu(active: Res<ActiveMenu>, mut pip: ResMut<PipBoy>, mut control: Re
             if pip.frame == Frame::Device && !keeps_view(&pip, &control) {
                 pip.saved_pov = Some(control.pov);
             }
-            info!("pipboy: up, page {} tab {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: up, page {} tab {}", pip.page.log_title(), pip.page.log_tab(pip.tab()));
             if keeps_view(&pip, &control) {
                 info!("pipboy glance: third person kept: the body raises its arm, the screen small in the corner");
             }
@@ -1345,7 +1379,7 @@ pub(crate) fn apply_input(bridge: Option<Res<crate::codemod_p3c::Phase3cBridge>>
         let before = (pip.page, pip.tab());
         pip.apply(i);
         if (pip.page, pip.tab()) != before {
-            info!("pipboy: {} {}", pip.page.title(), pip.page.tabs()[pip.tab()]);
+            info!("pipboy: {}", pip.page.log_name(pip.tab()));
         }
     }
 }

@@ -310,6 +310,11 @@ GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Ave
 
 - `Pass Chance = Disposition Value × Speech Value × Difficulty Value`, clamped to `0.0..=1.0`,
   with each factor floored at `0.0` before multiplication [design: avoids negative × negative].
+- The formula's karma is the player's, which stops at −1000 and 1000 (#9148,
+  [crime-karma](crime-karma.md) §4). At 1000 an actor of Responsibility 0 has a Karma Value
+  of −100: with Charisma 5 and the default settings, one of Disposition Base 30 or less has
+  no chance at all, whatever the Speech [computed from the formula]. Whether the original
+  shows 0% there is not known (observer check 9148-karma-limits).
 - When `SetDisposition`/`ModDisposition` overrode the actor's disposition toward the
   player, that value replaces `Actor Disposition + Charisma Value` so Charisma is not
   counted twice [design, matching `functions::actor::get_disposition`].
@@ -317,14 +322,14 @@ GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Ave
   [documented: GECK wiki Speech Formula (Fallout 3)] and reports `1.0` (`100%`) [hypothesis].
 - Choice display: the choice carries `Challenge::chance` even when `KNAM` is absent
   (resolving `AVSpeech` 0x000004BB when present, else `"Speech"` [design]) and `nvf-play`
-  shows `[Speech NN%]` [documented: GECK wiki Category:Dialogue "Speech Challenge" and
-  Fallout Wiki "Speech (Fallout 3)"; hypothesis: nearest-percent rounding and exact
-  FNV/TTW label format not yet captured in-game, §7 item 19].
+  shows `[Speech NN%]` [documented: GECK wiki Category:Dialogue "Speech Challenge", the
+  row shows a percentage chance, for Speech only; hypothesis: the label's form and nearest-percent rounding, §7 item 19,
+  observer check 9672-fallout-3-speech-challenges].
 - On pass: counts `Speech Successes`, awards `iXPRewardSpeechChallenge<class>` XP, and
   speaks the challenge line.
 - On failure: counts `Speech Failures` (no XP), marks the challenge line said without
   speaking it or running its result scripts (so a `Say Once` challenge cannot be retried
-  [documented: Fallout Wiki "Speech (Fallout 3)"; hypothesis: via the line's said state]),
+  [hypothesis: the same check]),
   and speaks the speaker's line of `SpeechChallengeFailure` (DIAL 0x000000FD) whose Link
   From names the challenge topic, falling back to an unlinked `SpeechChallengeFailure`
   line [documented: GECK wiki Topics Tab, SpeechChallengeFailure; observed: Fallout3.esm
@@ -362,6 +367,14 @@ line, which is also one of their choices; Jeannie May's Repcon line (to GOODBYE)
 King's north bodyguard's Topic002. So a line with choices passes over its Goodbye
 follow-ups and offers its choices; other follow-ups are said first, as above [design,
 issue #964; what the original does is observer check 65].
+
+A guest's trade line in Party mode: the vendors' lines 0x000E7593 and 0x00163CA6 carry
+the Goodbye flag, and their end script only opens the barter menu [observed: FalloutNV.esm,
+the DATA flags and result scripts of INFO 0x000E7593 and 0x00163CA6, read with `fnvtool esm
+decode`, #8568]. The guest's game says such a line and runs its
+script itself. Then the talk ends by the same rule as in single player
+(`Game::ends_conversation`), the barter menu stays open, and the host is told, so the
+vendor is free for the next player [design, #8568].
 
 When the player chooses a topic from a list, the topic's own lines that carry on a
 chain inside it (a line stored under the same topic names them as its follow-up) are
@@ -557,9 +570,13 @@ One rule for greetings, chosen topics and the script functions SayTo and Say (`G
 1. **Quest priority decides between quests.** The topic's lines are taken with the lines
    of higher-priority quests first [documented: Quest Data Tab, owner export: priority
    decides whose dialogue wins, higher wins; owner statement 2026-10-10].
-2. **Equal priority: stored order.** Lines of quests with the same priority keep the
-   stored order of §3.1, "the first in the array" [owner statement 2026-10-10, from GECK
-   use; not yet captured].
+2. **Equal priority: the topic's quest list.** The lines of the quest listed first in the
+   topic's DIAL record (its QSTI entries, §1) go first, whatever the stored order of the
+   lines [observed: jobs p65a_greeting_order_248, p65b_greeting_order_ttw_248,
+   p65c_greeting_order_more_248, 2026-12-26; §7 item A has the pairs]. Inside one quest
+   the stored order of §3.1 stays. Which record's list counts when several plugins change
+   the topic is not known. The runtime still keeps the stored order here
+   [owner statement 2026-10-10]; Engine: see #3061 and #3199.
 3. **Inside one quest: first eligible line from the top**, unless lines carry the
    Random flag [owner statement 2026-10-10, from GECK use; not yet captured; observed
    for SayTo: Doc Mitchell's VCG01Intro lines, layer5-captures.md §10.3].
@@ -1160,6 +1177,32 @@ stage +1), and only Tom's answer from that topic (INFO 0A0574FE, Goodbye, at atr
 stage 1) sets the stage 3 his CG04TomHoldenDeathRun needs; before, Tom never answered
 and never ran].
 
+**A self-targeted `StartConversation` is a speech in NVForever** [design, observer check
+8646-self-targeted-start-conversation]. The speaker says the topic aloud and follows its
+links and follow-ups. Line selection keeps the speaker as the conditions' target and
+uses the existing Conversation-line and HELLO rules. A disabled, dead, absent or busy
+speaker, or one with no eligible line, still refuses. The script wrapper logs non-player
+refusals at debug level. The speech holds and turns nobody, and sets no movement
+permission for a later conversation. A Dialogue package whose target is its own actor
+lasts until that speech ends [design].
+
+The package `JasonBrightRocketExodusPACKAGE` (PACK `0x0008D407`) starts
+`JasonBrightSpeech1` with Jason Bright as both speaker and target. FalloutNV.esm has
+eleven such calls [observed: `fnvtool script decompile --schema schemas/fnv <Data>
+FalloutNV.esm`, the `startconversation` lines whose first argument is the reference they
+are called on]. The PACK records are
+`0x0008D407`, `0x00129689`, `0x00127D99`, and `0x000DA4F5`. The SCPT records are
+`0x0017A848` and `0x00105960` (two calls each), plus `0x001009F2`, `0x0008D41A`, and
+`0x0008D40F`. The Festus case uses the reference `0x00104893` and topic `0x0010592B`.
+
+The exodus route and trigger are described in [packages.md §11](packages.md#11-package-places-no-walk-reaches-the-five-actors-of-issue-2405).
+Jason Bright (reference `JasonBright` `0x000834C0`, base `GhoulJasonBright`
+`0x001428ED`) has No Low Level Processing [observed: `fnvtool esm decode --schema
+schemas/fnv --formid 001428ED <Data>/FalloutNV.esm`, the ACBS flags].
+An unloaded actor with that flag does not advance its package here [hypothesis,
+packages.md §3]. The original game's behaviour when the player goes down ahead of
+Jason Bright remains open in observer check 8646-jason-bright-player-below.
+
 - **The player's talk ends the AI's conversations** [hypothesis, #9090]: a conversation
   between actors that the AI started (a Dialogue package's, `Game::start_ai_conversation`
   or `say_package_line`; a chat, §5.2) ends when the player talks to either side: the line
@@ -1228,7 +1271,8 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   [design: owner's playtest, #2156: NPCs "way too talkative", everyone in the Legion's
   Fort saying the same line, idle lines through walls, "the proximity cut down 33%"]:
   after one, nobody in the loaded area says another for 20 s and the same actor none
-  for 60 s; an actor the player comes up to during the area's wait has missed its hello;
+  for 60 s; an actor the player comes up to during the area's wait has missed its hello,
+  and so has one in a combat state with the player that close, whoever it fights;
   and a line said within the last 180 s is not said again by anyone
   (`Game::say_hello_fresh`): a Random pool picks among its other lines, and an actor
   whose plain line, or whose whole pool, was said of late says nothing rather than a
@@ -1332,20 +1376,24 @@ lines --all` against `fnvtool script coverage`, 2026-10-24].
 
 **To confirm** (owner statements of 2026-10-10, the rules the runtime follows):
 
-- A. Greeting choice when lines of several quests qualify: rules 1–3 of §4, including
-  equal priorities and the stored order of §3.1. Two counter-examples to "equal priority:
-  stored order" are in the data, where the shipped quests need the line stored later
-  [observed; observer check 248]: Hoover Dam's control panel in All or Nothing (House's
-  generic greeting 0x00125EBD, VDialogueMrHouse, stored before the panel's 0x001554D8,
-  VHDHouseBattle, the only line that sets its stage 20; #3199) and Doctor Zimmer in TTW
-  (MS08Fin's goodbye 0x0A0C84FF stored before MS08's hire line 0x0A02026A; #3061). Both
-  pairs are of priority-50/55 quests with no other condition between them. One rule fits
-  both and FormID or start order does not: the line that wins is the Say Once one
-  [hypothesis]. Applied to every line it would reorder lines inside 112 of the 228
-  quests with GREETING lines in the New Vegas masters (a plain line stored before one of
-  the quest's own Say Once lines) [observed: `fnvtool dialogue lines --topic GREETING`],
-  so if it holds it is a rule between quests, not inside one. Not changed in the runtime
-  until the original answers.
+- A. Greeting choice when lines of several quests qualify: rules 1 and 3 of §4. Rule 2
+  (equal priority) is **settled: the topic's quest list decides** [observed 2026-12-26: jobs
+  p65a_greeting_order_248, p65b_greeting_order_ttw_248, p65c_greeting_order_more_248]. Each
+  line was checked alone first, then an actor both quests' lines fit was made to greet:
+  - VEFR02LegionBad2CaesarsFoe's line is stored first, VDialogueVickyVance is listed first:
+    VDialogueVickyVance's is said, in the base game and in TTW.
+  - VDialogueVickyVance's are stored first, VHDLegionBattle is listed first
+    (against the order of the quests' FormIDs): VHDLegionBattle's is said.
+  - Doctor Zimmer in TTW: MS08Fin's goodbye 0x0A0C84FF is stored first, MS08 is listed first:
+    MS08's 0x0A02026A is said, and on later talks its plain line 0x0A05FAD6.
+  - The dam's control panel on House's path, retail masters: 0x001554D8 (VHDHouseBattle) is
+    first in both orders, and is said.
+  Not the quest started last (the first two pairs run again in the base game with the other quest
+  started last: same winners), not Say Once first (Zimmer's later talks), not the quests'
+  FormIDs. The rewritten masters (TTW's, "Fixed ESMs") group each quest's lines and sort the
+  quest list by FormID, which puts VDialogueMrHouse before VHDHouseBattle; the retail file
+  lists the quests by falling priority [observed: records]. So by this rule the panel would
+  say House's generic line there [hypothesis; not run].
 - B. A conversation with the player pauses the game (GameMode, game time); SayTo and Say
   lines do not (§5, §6). Game time and an attacker were seen to hold while the menu is
   open [observed 2026-10-19, owner-decision-captures.md §7].

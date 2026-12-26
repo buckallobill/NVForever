@@ -2,7 +2,7 @@
 name = "crash-report"
 source = "owner's playtest 2026-10-11 (crash outside Crimson Caravan, nothing logged): the run log and a crash report for a panic (engine/nvforever/src/crash.rs)"
 areas = ["crash"]
-paths = ["engine/nvforever/src/crash.rs"]
+paths = ["engine/nvforever/src/crash.rs", "engine/nvforever/src/change_ticks.rs"]
 # A thread of its own panics 5 s after the first frame; the game goes on.
 env = { NVF_PLAY_TEST_PANIC = "5" }
 args = ["--cell", "Goodsprings"]

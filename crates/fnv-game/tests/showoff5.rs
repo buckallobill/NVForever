@@ -344,6 +344,7 @@ fn calculated_item_value_includes_weapon_mods_and_live_barter_multipliers() {
         bought: Vec::new(),
         sold: Vec::new(),
         mult: [1.4, 0.5],
+        plain_mult: [1.5, 0.4],
     }));
     // Player selling: 326.497 * 0.5 = 163.249 -> 163.
     assert_eq!(on(&mut g, player_rifle, "GetCalculatedItemValue 1"), 163.0);

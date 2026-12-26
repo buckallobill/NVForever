@@ -106,8 +106,8 @@
 //! **Detection states** (docs/design/alert.md): each measurement goes to
 //! `Game::observe_threat`, which keeps those of actors the detector would attack; the
 //! impacts of shots and CreateDetectionEvent are detection events, owned by the shooter,
-//! measured like a target that makes the event's sound and cannot be seen
-//! (`Game::hear_event`); an actor that is hit is alarmed about whoever hit it
+//! measured like a target that makes the event's sound and cannot be seen, a script's from
+//! an unseen owner as only just noticed (`Game::measure_event`, `Game::hear_event`); an actor that is hit is alarmed about whoever hit it
 //! (`Game::hurt_by`); then `Game::settle_awareness` changes states. Changes and
 //! Detection topic lines are logged here (`alert:` lines); how alerted actors look is
 //! `alert.rs`.
@@ -246,6 +246,9 @@ pub struct DetectionState {
     last: HashMap<u32, ([f32; 3], f32)>,
     /// Each actor's compass heading at the last measurement, and when.
     headings: HashMap<u32, (f32, f32)>,
+    /// `NVF_PLAY_TEST_KILL_FIRST`: which placed actor first fought the player, since
+    /// when, killed.
+    first_fighter: Option<(FormId, f64, bool)>,
     /// The loudest shot each shooter fired since the last measurement.
     shots: HashMap<u32, f64>,
     /// Impacts (where, whose, how loud: [`impact_loudness`]), and actors hit (who, by
@@ -259,6 +262,8 @@ pub struct DetectionState {
     flying: HashMap<u64, ([f32; 3], u32, f64, bool)>,
     /// The player's highest band at the last measurement (the meter).
     meter: Option<Band>,
+    /// Who kept the player in combat at the last measurement, and in which state.
+    combat_holders: Vec<(FormId, State)>,
     /// Landscape heights of the exterior cells, for sight out of the collision world.
     land: LandCache,
     /// The pairs' lines of sight at the last measurement, for still pairs.
@@ -401,6 +406,21 @@ fn see_through() -> layers::LayerSet {
 fn unseen() -> bool {
     static UNSEEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UNSEEN.get_or_init(|| std::env::var("NVF_PLAY_TEST_UNSEEN").is_ok_and(|v| v == "1"))
+}
+
+/// Test aid `NVF_PLAY_TEST_KILL_FIRST=<seconds>`: of the actors the run itself placed, the
+/// first to go into Combat with the player ([`first_placed_fighter`]) dies by the player's hand that many seconds (`Game::time`) after its fight began,
+/// once a run, so a kill does not hang on when the actor happened to see the player (#9443).
+fn kill_first_after() -> Option<f64> {
+    static AFTER: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| std::env::var("NVF_PLAY_TEST_KILL_FIRST").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// The first of `changes` in which an actor made at run time goes into Combat with the
+/// player, and when: the cell's own actors do not count (a radscorpion on the runway fought
+/// the player before the scenario's `killall`, #9443).
+fn first_placed_fighter(changes: &[Change]) -> Option<(FormId, f64)> {
+    changes.iter().find(|c| c.actor >= FormId::FIRST_DYNAMIC && c.to == State::Combat && c.about == Some(FormId::PLAYER_REF)).map(|c| (c.actor, c.time))
 }
 
 /// An actor's eyes, game space: `eye` above its feet (its origin), but for a body that is
@@ -1179,6 +1199,8 @@ fn measure(
     let player_shot = shots.get(&FormId::PLAYER_REF.0).copied().unwrap_or(0.0);
     let mut player_noise = 0.0;
     let mut player_cover = 0.0;
+    let first_fighter = &mut state.first_fighter;
+    let combat_holders = &mut state.combat_holders;
     let (alert_changes, barks, held, companions) = with_world(rt, sim, |rt| {
         let g = &mut rt.game;
         // The player's own noise, for the sneak gauges (nvf_play::sneak_gauges).
@@ -1214,7 +1236,11 @@ fn measure(
         g.begin_detection_round();
         let player_unseen = unseen() || g.toggles.detection_off;
         let ai_off: Vec<bool> = people.iter().enumerate().map(|(i, p)| i != 0 && g.ai_off(FormId(p.id))).collect();
-        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i]).collect();
+        // Two in different spaces are in no pair: one was moved this frame and its body is
+        // still drawn where it was (`Game::apart`, #8204).
+        let spaces: Vec<Option<FormId>> = people.iter().map(|p| g.space_of(FormId(p.id))).collect();
+        let apart = |i: usize, j: usize| matches!((spaces[i], spaces[j]), (Some(a), Some(b)) if a != b);
+        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i] && !apart(i, j)).collect();
         // Who would attack whom, for every pair an NPC measures, worked out at once on the
         // compute pool and kept for the round (`Game::round_hostility`): nothing the pairs
         // do below changes what it reads, so each pair gets the answer it would have
@@ -1328,6 +1354,9 @@ fn measure(
                 light: light[j],
                 moving: t.moving,
                 running: t.running,
+                // The player's Walk toggle; an NPC's mode standing still is not modelled
+                // [design, #10085].
+                run_mode: if j == 0 { player_run_mode } else { t.running },
                 sneaking: t.sneaking,
                 action_sound: shots.get(&t.id).copied().unwrap_or(0.0),
                 sound_cover: if j == 0 { player_cover } else { 0.0 },
@@ -1369,15 +1398,15 @@ fn measure(
         // Detection events: impacts, projectiles in flight, explosions (the module
         // notes), CreateDetectionEvent.
         for (at, by, level) in impacts {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Bullet });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Bullet, scripted: false });
             raised[0] += 1;
         }
         for (at, by, level, beam) in flying {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: if beam { EventType::Beam } else { EventType::Bullet } });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: if beam { EventType::Beam } else { EventType::Bullet }, scripted: false });
             raised[1] += 1;
         }
         for (at, by, level) in explosions {
-            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Explosion });
+            g.queue_detection_event(DetectionEvent { owner: FormId(by), at, level, kind: EventType::Explosion, scripted: false });
             raised[2] += 1;
         }
         let evs: Vec<DetectionEvent> = g.take_detection_events().into_iter().filter(|ev| !((unseen() || g.toggles.detection_off) && ev.owner == FormId::PLAYER_REF)).collect();
@@ -1411,8 +1440,7 @@ fn measure(
                     detector_asleep: g.asleep(FormId(d.id)),
                     ..Default::default()
                 };
-                let pair = g.detection_pair(FormId(d.id), ev.owner);
-                let det = settings.evaluate(&pair, &sit);
+                let det = g.measure_event(&settings, FormId(d.id), &ev, &sit);
                 if g.hear_event(FormId(d.id), &ev, &det) {
                     heard.push((d.label.clone(), ev, det.value, dist));
                 }
@@ -1425,7 +1453,8 @@ fn measure(
             // friendly fire; `fnv_game::provocation`).
             g.attacked_by(FormId(id), FormId(by));
             let Some(at) = people.iter().find(|p| p.id == by).map(|p| p.feet) else { continue };
-            if g.hurt_by(FormId(id), FormId(by), at) {
+            // A hit just before one of them left for another space starts no search there.
+            if !g.apart(FormId(id), FormId(by)) && g.hurt_by(FormId(id), FormId(by), at) {
                 hurt += 1;
             }
         }
@@ -1441,7 +1470,23 @@ fn measure(
         for (topic, who, by) in &held {
             debug!("alert: {} does not say {topic}: {} said a line of that kind {:.0} s ago (group cooldown)", g.data.name(*who), g.data.name(*by), g.awareness.said.iter().rev().find(|s| s.speaker == *by).map_or(0.0, |s| g.time - s.time));
         }
+        let holders: Vec<(FormId, State)> = g.player_combat_holders().map(|(id, a)| (id, a.state)).collect();
+        if holders != *combat_holders {
+            info!("player combat: {}", combat_holders_text(g));
+            *combat_holders = holders;
+        }
         let changes = g.awareness.take_changes();
+        if let Some(after) = kill_first_after() {
+            if first_fighter.is_none() {
+                *first_fighter = first_placed_fighter(&changes).map(|(who, began)| (who, began, false));
+            }
+            if let Some((who, began, done)) = first_fighter.as_mut().filter(|f| !f.2 && g.time - f.1 >= after) {
+                *done = true;
+                if g.kill(*who, Some(FormId::PLAYER_REF)) {
+                    info!("test aid: the player killed {who}, the first to fight, {:.2} s after its fight began", g.time - *began);
+                }
+            }
+        }
         // Why each one that went into Combat about someone fights them (#3335: a player's
         // report showed an actor going for the companion and nothing saying why).
         let why: Vec<Option<String>> = changes.iter().map(|c| (c.to == State::Combat).then_some(c.about).flatten().map(|o| g.combat_reason(c.actor, o))).collect();
@@ -1547,6 +1592,23 @@ fn measure(
         }
         state.meter = Some(meter);
     }
+}
+
+/// Who keeps the player in combat (`IsInCombat`), for the log (#9141): each one's state,
+/// how long ago it last detected the player, and what its alarm about the player is.
+fn combat_holders_text(g: &fnv_game::Game) -> String {
+    let player = FormId::PLAYER_REF;
+    let who: Vec<String> = g
+        .player_combat_holders()
+        .map(|(id, a)| {
+            let seen = a.targets.get(&player).map_or("not a target".to_string(), |t| t.detected.map_or("never detected".to_string(), |d| format!("detected {:.1} s ago", g.time - d)));
+            let alarm = a.alarms.iter().filter(|x| x.owner == player).max_by(|x, y| x.refreshed.total_cmp(&y.refreshed));
+            let alarm = alarm.map_or(String::new(), |x| format!(", alarm: {}, {:.1} s left", x.cause.describe(), x.expires - g.time));
+            let calm = if g.hunts_player(id) { "" } else { ", does not hunt the player" };
+            format!("{} {id} ({}, {seen}{alarm}{calm})", g.data.name(id), a.state.name())
+        })
+        .collect();
+    if who.is_empty() { "over, nobody holds it".into() } else { format!("held by {}", who.join("; ")) }
 }
 
 type Bark = (&'static str, FormId, Option<FormId>);
@@ -1670,6 +1732,17 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<DetectionState>) {
 mod tests {
     use super::*;
     use fnv_game::sight::HALF_FIELD_OF_VIEW;
+
+    #[test]
+    fn the_first_fighter_is_one_the_run_placed() {
+        // #9443: the cell's own actor fights the player first and is passed over.
+        let change = |actor, to, about, time| Change { actor: FormId(actor), from: State::Normal, to, time, about: Some(FormId(about)), cause: None, at: None, value: None };
+        let player = FormId::PLAYER_REF.0;
+        let own = change(0x1234, State::Combat, player, 0.5);
+        assert_eq!(first_placed_fighter(&[own]), None);
+        let list = [own, change(0xFF00_0000, State::Alert, player, 6.0), change(0xFF00_0001, State::Combat, 0x1234, 6.1), change(0xFF00_0002, State::Combat, player, 6.2), change(0xFF00_0000, State::Combat, player, 6.3)];
+        assert_eq!(first_placed_fighter(&list), Some((FormId(0xFF00_0002), 6.2)));
+    }
 
     #[test]
     fn a_setting_changed_at_run_time_is_read_on_the_next_round() {

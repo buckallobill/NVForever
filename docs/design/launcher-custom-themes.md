@@ -2,7 +2,7 @@
 
 Status: phase 1 (custom colours, the editor, the way back, the update popup) is built in #6950, on top
 of the built-in themes (#6752); phase 2 (the background picture) is built in #7078; phase 3 (button
-pictures, the window icon) is planned. The maintainer answered #6949's questions on 2026-12-09. Everything here is [design]: no value or
+pictures, the window icon) is built in #7134. The maintainer answered #6949's questions on 2026-12-09. Everything here is [design]: no value or
 behaviour is read from the games. The built-in themes are `docs/design/launcher-themes.md`. Code:
 `src/theme.rs` (the palette at run time), `src/readable.rs` (the readability table, Simple mode),
 `src/custom_theme.rs` (files, names, theme.json), `src/app/themes.rs` (the dropdown, editor, popup).
@@ -28,15 +28,17 @@ always one click.
 ## Non-goals
 
 - Changing the built-in themes. A custom theme is a copy; the built-ins are never edited.
-- Fonts; animated pictures; the Android launcher (stays Classic); the game's in-game UI colour.
+- The Android launcher (stays Classic); the game's in-game UI colour. Fonts and animated pictures are not
+  part of phases 1-4; Phase 5 and Phase 6 (sections after Phase 4 below) are not decided yet.
 - Sharing themes (zip import or export, a gallery). Copying a theme folder by hand may be documented
   later, after this is merged.
 - Steam Deck Game Mode (no file manager or drag-and-drop there; Desktop Mode works).
 
 ## Anti-goals
 
-- Shipping pictures. NVForever ships none; pictures players add are their own files, and the docs say
-  not to use or share game art (LEGAL.md).
+- Shipping player-theme pictures. Built-in launcher styles are allowed (maintainer decision, 2026-12-25,
+  #6949); pictures players add to custom themes remain their own files, and the docs say not to use or share
+  game art (LEGAL.md).
 - An unreadable launcher by default: Simple mode can't make one, and the way back always stays readable.
 - Writing anywhere but the launcher's home (`EngineHome`, the folder of `NVForever.ini`).
 
@@ -47,6 +49,7 @@ Each phase is its own issue and pull request.
 1. Custom colours, the editor, revert and the update popup.
 2. A background picture behind the whole window.
 3. Pictures on buttons and the window icon (after #6646, which touches the same buttons).
+4. Full stylized launcher skins (`[design]`, #6949): nine-slice and picture skins for the top/side/bottom bars, content and card frames, text boxes, buttons and tabs, page icons, heading ornaments, and warning plates, with readability backing plates and a `Skin=0` off switch.
 
 ## Design
 
@@ -142,7 +145,7 @@ Save & Apply confirm and the update popup:
 | `accent_text` on `bg`, `panel`, `card`, `button`, `selected` | 4.5:1 |
 | `gold_text` on `bg`, `panel`, `card` | 4.5:1 |
 | `on_gold` on `gold`, `gold_hover`; `on_bad` on `bad` | 4.5:1 |
-| the big buttons' second line on their fill: drawn at 80% (`gamma_multiply(0.8)`) where that keeps 4.5:1, else at full strength (`readable::sub_line`; the built-ins keep 80%) | 4.5:1 |
+| the big buttons' second line on their fill: drawn at 80% (`gamma_multiply(0.8)`) where that keeps 4.5:1, else at full strength (`readable::sub_line`; the built-ins keep 80%); always at full strength over a button picture, because the plate is made for that | 4.5:1 |
 | `bad`, `good`, `loser`, `separator` on `bg`, `panel`, `card` | 4.5:1 |
 | text on the button-picture plate (phase 3) | 4.5:1 |
 | `gold_dim` on `bg`, `panel`, `card`; egui's check and radio marks on button states | 3:1 (warning only) |
@@ -281,15 +284,139 @@ number, recorded in `NVForever.ini` (`[Launcher] ThemeUpdateSeen=<folder>@<forma
     peaks of 225 MiB (PNG, baseline JPEG), 286 MiB (lossy WebP) and 427 MiB (lossless WebP), each
     under its estimate (0.47-0.89x); a 16-bit PNG, a progressive and a CMYK JPEG of that size are
     refused. Before the shrink buffers were counted the estimate fell short by up to 1.22x.
-- **Buttons:** four kinds, through wrappers: `primary_button` (main buttons), `nav_button` (tabs and
-  top-bar page buttons), `normal_button` (plain `ui.button`, `small_button`, `egui::Button`). Buttons with
-  their own fill (red, gold) keep it; combo boxes, radio buttons, selectable labels and menus keep palette
-  fills. Hover adds a light tint, press a darker one. Text sits on a plate of opposite brightness, coloured
-  and at least as opaque as the same bound as panels requires; order: picture, tint, plate, label.
-- **Window icon:** `main.rs` reads the INI and the theme's icon before the window is built (the one picture
-  read at start, decoded inline with the same caps). The editor shows it as a thumbnail; it is set on the
-  window on Save & Apply only, and a refusal is logged and shown. A theme without an icon puts NVForever's
-  icon back. The NVForever logo in the top bar is not swappable.
+- **Buttons** (built, #7134): every button is made through `theme::button` / `theme::selectable`
+  (#7210, `clippy.toml` refuses `egui::Button`), with a `theme::Kind`: `Play` (the big Play button),
+  `Regular` (Open folder, Cancel, Apply, the smaller big buttons) and `Tab` (the sidebar and the
+  Settings tabs) can wear a picture; `Own` (the red danger buttons, the gold Save-style buttons) keeps
+  its colours. `big_button`, which paints itself, goes through `theme::paint_look` with `Play` (primary)
+  or `Regular`. The theme's Reset, dropdowns, menus and dialogs are never dressed: a picture is drawn only
+  for a button on the launcher's own pages (not in a window, a dialog or a menu) and never in the theme
+  editor, which draws in its base theme's palette.
+  - theme.json: `buttons` holds `play`, `regular` and `tab`, each `{ "file", "hover_file", "pressed_file",
+    "copied", "hover_copied", "pressed_copied" }`; every key is optional except `file`, and a hover or
+    pressed picture counts only beside a `file`. `copied` marks a file the launcher copied in under its
+    own name (`button-<kind>.<ext>`, `button-<kind>-hover.<ext>`, `button-<kind>-pressed.<ext>`, then
+    `-<n>` if the name is taken), the only kind it replaces or deletes. Unknown keys and kinds, and values
+    that are not what they should be, are kept as they are. A button picture is stretched to the button.
+  - Drawing, in order: the picture; the hover picture when hovered and the pressed picture when pressed
+    (or, for a tab, on), else the picture with a tint (white at 40/255 for hover, black at 72/255 for
+    pressed); then a plate; then the label. The plate is the button's theme colour (gold for Play, `button`
+    for the others, the fill the caller gave a tab) behind the whole button less 3 px, and only as opaque
+    as it needs to be: the least alpha at which the label keeps 4.5:1 (the table's "text on the
+    button-picture plate" row) over the darkest and the brightest colour the picture can show, tint
+    included, and on the plate's side of the label's brightness. If the picture is already easy to read on
+    there is no plate. The same bounds as phase 2's floor (`theme_picture::Range`, over `bg` and `panel`).
+  - A theme with no button pictures draws exactly as before (a test compares the shapes with egui's own
+    button).
+- **Window icon** (built, #7134): theme.json's `icon` is `{ "file", "copied" }` (file `icon.<ext>`,
+  `icon-<n>.<ext>`). The window opens with NVForever's icon and `main.rs` reads no picture file, so one
+  that hangs or breaks the decoder cannot keep the launcher from opening. The theme's icon takes its
+  place once the loader has it: a moment after the start, or when the theme in use changes or is saved. A
+  theme without an icon, or with one that does not load, puts NVForever's icon back. The window gets the
+  icon through an egui viewport command, which on Windows changes the title bar's icon only; there the
+  launcher sets the title bar's and the taskbar's through winit, in a frame where the window has the
+  focus (eframe sets the icon the window opened with in the first such frame). The editor shows the icon as a
+  thumbnail and says that some Linux desktops (Wayland ones) do not let a program set its window icon. The
+  NVForever logo in the top bar is not swappable.
+- **The editor** has a "Button pictures and window icon" section in Advanced mode, under the background
+  picture: a row for each of the nine button pictures and the icon, each with a thumbnail, a path box
+  with **Use** (Windows adds **Choose…**) and **Remove**. Removing a kind's own picture takes its hover and
+  pressed ones with it. **Show** draws the draft's pictures across the launcher. A picture picked but
+  not saved is held in memory and copied on **Save & Apply**; a picture that did not load blocks the save
+  with its reason. **Customise** from a theme with these pictures copies them too.
+- Loading: the same loader, caps and `picture-loading` marker as the background, one slot for each
+  picture (`Slot::Part`) for the theme in use and for the draft, button pictures drawn from at most 1024
+  px and the icon at most 256 px. A picture nobody wants any more (the theme was switched, the editor
+  closed) is dropped and its texture freed.
+
+### Phase 4: full stylized launcher skins
+
+All items in this section are `[design]` (#6949). Built-in styles (code name `skin`, since egui has a
+`Style` type) are worn over the active theme without changing the theme's own file or setting. Without
+a style selected, the launcher draws pixel-for-pixel as before, and a skin without `metrics` leaves
+every widget's rect unchanged.
+
+- **Built-in styles and schema (`crates/nvf-launcher/skins/<id>/skin.json`, `src/skin_geometry.rs`):**
+  players cannot add custom styles; `theme.json` has no `skin` key. Each built-in style lives in its
+  own directory (`crates/nvf-launcher/skins/<id>/`) with a `skin.json` manifest, WebP pictures, and a
+  `CREDITS` file. The manifest is a JSON map preserving unknown keys and values on round-trip, stamped
+  with `format` (starting at `1`; a `format` above the launcher's own refuses the style and falls back
+  to the plain look) and optional `author` (one line, up to 60 characters, shown alongside selectable
+  styles so a style's artist is credited separately from the palette's author).
+  - Single parts: `top_bar`, `side_bar`, `bottom_bar`, `top_bar_centre`, `bottom_bar_strip`,
+    `message_frame`, `content_frame`, `content_decoration`, `card_frame`, `text_box_frame`,
+    `selected_marker`, `heading_ornament`, `warning_plate`.
+  - Three Phase-3-aligned button kinds with nested states (`normal`, `hovered`, `pressed`, `disabled`,
+    `selected`): `main_button`, `button`, `page_button`.
+  - Navigation icons (`icons.<key>`): `home`, `settings`, `mods`, `code_mods`, `game`, `coop`,
+    `benchmark`, `website`, `github`.
+  - Each part object holds `{ file, insets, edge, fit, density, anchor, copied }` (`insets`: `[l, t, r, b]`
+    whole numbers `>= 0`; `edge`: `"stretch"` default or `"tile"`; `fit`: `"cover"`, `"stretch"`,
+    `"contain"` or `"tile"`; `density`: `1` or `2`, unknown values read as `1` while kept raw; `anchor`:
+    `"top_left"`, `"top_right"`, `"bottom_left"`, or `"bottom_right"` default). Unknown keys stay intact,
+    and `referenced_files()` scans the entire manifest tree (including unknown parts) for `"file"` entries.
+  - Red (danger) buttons, `gold_button`, combo boxes, menus, tooltips, egui windows/dialogs, popups,
+    scrollbars, Mods rows, and the editor are never skinned.
+- **Metrics clamps and scale-back (`metrics`):** optional, in points, clamped per field:
+  `top_bar_height` `60..=120`, `top_bar_padding` `4..=24`, `content_margin` `8..=48`, `card_margin`
+  `8..=32`, `side_bar_margin` `8..=32`, `bottom_bar_height` `48..=160` (default height only; drag keeps
+  its `48..=160` range), `bottom_bar_padding` `4..=24`, `warning_padding` `4..=16` (`0` when no
+  `warning_plate` is set). Per frame, window size snaps down to `8 px` steps so dragging does not flap,
+  and metrics step down in table order toward their minimums until the content interior inside
+  `content_margin` keeps at least `500 x 300 px` (including at the `900 x 560` minimum window); if even
+  all minimums do not fit, minimums stay and `floored` is set.
+- **Nine-slice and tile geometry (`src/skin_geometry.rs`):** pure `nine_slice()` and `tiles()` functions
+  scale upright source-image insets by the decoder's per-axis shrink factor, snap the destination origin
+  and cumulative slice boundaries to physical pixels so neighbouring quads share exact edges, scale
+  insets proportionally when corners exceed the destination rect, and return empty with zero `NaN`s on
+  degenerate rects. Interior cuts apply a `0.5 / tex_dim` half-texel UV inset per axis only when that
+  axis is not drawn 1:1; outer edges rely on clamp-to-edge. `tile` emits per-tile quads with clamped UVs
+  (no GPU repeat wrap, keeping GLES 2 non-power-of-two textures valid) and caps each tiled edge or strip
+  axis at `64` tiles by growing the tile size when needed. Mipmaps are used only for whole pictures
+  (strips, content decoration, background), never for nine-slice parts.
+- **Texture and disk budgets:** Phase 2's background picture stays outside the skin budget. Skin parts
+  share a `64 MiB` GPU texture budget per theme (`width * height * 4`, ceiling `133/100` with mipmaps;
+  per-part side caps: `3840 px` bars/strips, `1024 px` frames/buttons, `256 px`
+  icons/marker/ornament/decoration, clamped to GPU `max_texture_side`) and a `200 MiB` on-disk cap across
+  referenced picture files (each file counted once). Admission runs in deterministic table order before
+  decoding so the same part always loses when a budget is exceeded.
+- **Readability layers:** drawn bottom to top as picture, content decoration, hover light (textured
+  additive mesh, only when no `hovered` picture is set), selected marker, plate, label. Skin art draws
+  outside `theme::backed`, while text readability reuses Phase 2's per-part `Range` and
+  `min_panel_alpha_over` generalised to each part's palette surface (`panel`, `card`, `bg`, `button*`,
+  `selected`, `gold`).
+- **Setting and crash safety:** `[Launcher] Style=<id>` in `NVForever.ini` selects a built-in style
+  (missing, empty, or unknown means none, the default; there is no `Skin=0` key). The theme dropdown
+  lists the built-in styles with a tick box each; clicking the ticked one turns it off. While a style's
+  pictures decode on startup, a `style-loading` marker stands in the launcher's home; if left over from
+  a crash, the next start keeps that style off until the player picks it again.
+- **Sequencing:** Step 1 (`src/skin_geometry.rs` pure geometry, schema, metrics, and budget planner +
+  this design section) lands independently without touching `app.rs`, `custom_theme.rs`, or
+  `theme_picture.rs`. Later steps (built-in style loading, drawing wrappers, plates, dropdown toggle,
+  and `style-loading` crash marker) build on Phase 3 (`#7210` / `#7134`) in follow-up pull requests.
+- **Built-in styles from the mockups:** three built-in styles are designed around mockups by
+  **Certified Unlucky** (from Discord): *Riveted Metal*, *Atomic Radio*, and *Desert Dusk*. The art
+  lives in `crates/nvf-launcher/skins/<id>/` with a `CREDITS` file beside it naming Certified Unlucky
+  and Nano Banana 3, contributed under `GPL-3.0-or-later` (matching the project licence). Art
+  provenance, licence, and maintainer approval for shipping built-in contributor styles are tracked on
+  `#6949` and `#9848`. No picture assets are committed in Step 1.
+
+### Phase 5: custom fonts (not decided)
+
+All items are `[design]` (#6949, not decided by the maintainer). A style may name a font file (`skin.font`). It
+replaces only the existing heading (`TITLE`) family: the title, page headings and sidebar labels; body
+text, the editor and the Mods page stay on the system font. The file is a TTF or OTF, at most 2 MiB,
+counted in the 200 MiB disk cap, checked when the theme is saved. A file that cannot be parsed, or a
+glyph it lacks, falls back to the system font, glyph by glyph, and is logged, never a crash. It adds no
+new dependency (egui already loads fonts). A font bundled with a built-in skin must be open-licensed
+(OFL or similar) and sit beside its licence text, and the credit names its author; a player's own skin
+carries the font's licence as the player's affair.
+
+### Phase 6: animation (not decided)
+
+All items are `[design]` (#6949, not decided by the maintainer). Animated parts (lamps, tube glow) come
+after Phase 5, as their own design. Skins up to Phase 5 are static. The cost to weigh then is repaint
+load on weak hardware.
 
 ### Tests
 
@@ -304,6 +431,10 @@ number, recorded in `NVForever.ini` (`[Launcher] ThemeUpdateSeen=<folder>@<forma
   frames), and `NVF_LAUNCHER_OPEN=theme-editor-picture` opens the editor scrolled to its picture section.
   `NVF_PICTURE_SAMPLES=<folder>` with the ignored test `floors_over_sample_pictures` prints each
   built-in's floor over each picture there. Test pictures are made by the tests; none are committed.
+- Phase 3: the picture schema round-trips with unknown keys; the plate keeps 4.5:1 over the darkest and
+  the brightest colour of test-made pictures, for every built-in's colours, with and without a tint, and
+  is absent over a picture easy to read on; both lines of a big button keep 4.5:1 on it; themes without
+  pictures draw exactly as before; the three kinds are dressed on a page and nothing else is.
 - Android untouched: `android()` and its test stay; all new code is behind the `desktop` feature.
 
 ## Left to the builder

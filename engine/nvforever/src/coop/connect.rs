@@ -355,8 +355,11 @@ pub(super) fn guest_link_again(r: &stack::Resume, name: &str) -> Result<(Link, C
     );
     let (stack, control) = Stack::guest_again(socks, me, r.host_key);
     let admission = stack.admission();
-    let s = Session::join_on(Box::new(stack), Box::new(admission), &to, 0, name, token);
-    Ok((Link::new(s).map_err(|e| e.to_string())?, control))
+    let mut s = Session::join_on(Box::new(stack), Box::new(admission), &to, 0, name, token);
+    // The network thread can receive a welcome as soon as it starts.
+    s.set_join_profile(nvf_build::describe(), &plugins());
+    let link = Link::new(s).map_err(|e| e.to_string())?;
+    Ok((link, control))
 }
 
 /// An address typed in (a host name or IP, with or without the port).

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "ttw-harden-comes-out-after-maggie"
+source = "[design] issue #9312, docs/design/actor-behaviour.md \"Catching up\": Harden Simms (HardenSimmsRef 0x0A003B45), a child on MegHardenPlayWithMaggie9x7, far behind Maggie and in another cell, sets off at up to 1.5 times a person's run, and the log says how fast he is and with which clips he is drawn as he comes out of the house"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player stands where the report had them, before the door of Lucas Simms's house (0x0A003A25), at the report's hour. Not run where it was written (no game data)"
+areas = ["ai", "packages"]
+paths = ["crates/fnv-ai/src/carry.rs", "engine/nvforever/src/residents.rs"]
+data_files = ["Fallout3.esm", "BrokenSteel.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "MegatonWorld", "--pos", "-4100,-26738,12596", "--hour", "15.2", "--play", "--no-voice", "--no-messages", "--npc-packages", "all,HardenSimmsRef,MaggieRef"]
+run_seconds = 200
+timeout = 900
+expect = [
+  { re = 'HardenSimmsRef: runs after MaggieRef .*in another cell, \d+ units to go, \d+ doors, at (?:3[4-9]\d|4\d\d|50\d|51[0-6]) units/s', label = "Harden sets off after Maggie at between a person's run and 1.5 times it" },
+  { re = 'HardenSimmsRef: first second drawn after its way through a load door \(a child\): \d+ walk frames, \d+ run frames', label = "the log says how he is drawn as he comes out" },
+]

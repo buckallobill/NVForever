@@ -107,11 +107,13 @@
 //! - **kNVSE replacements** (#1461, docs/spec-notes/knvse-anim-folders.md §4): an actor
 //!   whose AnimGroupOverride folders or SetActorAnimationPath give it third-person files
 //!   (`anim_paths::ActorAnimFiles`) plays the attack, reload, block and aim-form clips
-//!   above from the file of the same name where one loads (the later file of two), and
-//!   the folder's own clip otherwise; a replaced attack's up and down forms are the
-//!   replacement's where it has them [hypothesis: as the idles', `idles::clip_path_for`,
-//!   a replacement shares the replaced file's name]. A weapon's timing clips are looked
-//!   up once per weapon drawn, so a replacement that comes later is used for its clips
+//!   above from the file of the same name, or of that name with more after it
+//!   (`fnv_actor::clip_names`, #9842), where one loads (the later file of two), and
+//!   the folder's own clip otherwise; a replaced attack's up and down forms are those in
+//!   the replacement's folder where it has them (`anim_paths::form_beside`) [hypothesis:
+//!   as the idles', `idles::clip_path_for`, a replacement goes by its file's name]. A
+//!   weapon's timing clips are looked up once per weapon drawn, so a replacement that comes
+//!   later is used for its clips
 //!   but not its timing [design].
 
 use crate::actors::ActorWorld;
@@ -666,7 +668,7 @@ struct AttackClips {
     body: HashMap<(String, String), Vec<String>>,
     turn: HashMap<u32, usize>,
     /// Each actor's kNVSE replacement files (`anim_paths::ActorAnimFiles`): its clips are
-    /// taken from them where one has the clip's file name (module notes).
+    /// taken from them where one stands for the clip by its name (module notes).
     files: HashMap<u32, Vec<String>>,
     /// What `start` reads of each skeleton path every frame, worked out once (#9317).
     skeletons: HashMap<String, Arc<SkeletonFacts>>,
@@ -745,12 +747,11 @@ impl AttackClips {
     }
 
     /// The clip at `path` for `actor` and the path it was read from: a kNVSE replacement
-    /// of the same file name where the actor has one that loads (module notes), else the
-    /// clip itself.
+    /// of it (`anim_paths::replaced`) where the actor has one that loads (module notes),
+    /// else the clip itself.
     fn resolve(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, path: &str) -> Option<(String, Arc<BoundClip>)> {
-        if let Some(file) = self.files.get(&actor).and_then(|f| crate::anim_paths::replaced(f, path)) {
-            let key = (skeleton.to_string(), fnv_vfs::normalize(&file));
-            if let Some(c) = self.bound.entry(key).or_insert_with(|| ctx.clip(&file).map(|c| Arc::new(bind_clip(skel, c)))).clone() {
+        if let Some(file) = self.files.get(&actor).and_then(|f| crate::anim_paths::replaced(f, path, |p| ctx.models.data.vfs.exists(p))) {
+            if let Some(c) = self.bind_file(ctx, skeleton, skel, &file) {
                 return Some((file, c));
             }
         }
@@ -764,11 +765,42 @@ impl AttackClips {
             .map(|c| (path.to_string(), c))
     }
 
+    /// The clip of the file at `path` itself, whatever replaces it.
+    fn bind_file(&mut self, ctx: &mut ActorCtx, skeleton: &str, skel: &PreparedSkeleton, path: &str) -> Option<Arc<BoundClip>> {
+        let key = (skeleton.to_string(), fnv_vfs::normalize(path));
+        self.bound.entry(key).or_insert_with(|| ctx.clip(path).map(|c| Arc::new(bind_clip(skel, c)))).clone()
+    }
+
+    /// The up or down form of the attack that plays from `path`: for the clip of `folder` (the
+    /// skeleton's) as any clip there; for a kNVSE replacement the one in its own folder
+    /// (`anim_paths::form_beside`, #9842), else the form of the clip it stands for.
+    #[allow(clippy::too_many_arguments)]
+    fn form(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, folder: &str, path: &str, aim: Aim) -> Option<Arc<BoundClip>> {
+        if path.rsplit_once('\\').is_some_and(|(f, _)| f == folder) {
+            return self.bind(ctx, actor, skeleton, skel, &aim_variant(path, aim));
+        }
+        let in_folder = format!("{folder}\\");
+        let exists = |p: &str| ctx.models.data.vfs.exists(p);
+        let is_stock = |n: &str| crate::anim_paths::stock_beside(&in_folder, n, exists);
+        let own = aim_variant(&format!("{in_folder}{}.kf", fnv_actor::clip_names::clip_of(path, is_stock)), aim);
+        let files = self.files.get(&actor).map(Vec::as_slice).unwrap_or_default();
+        let beside = crate::anim_paths::form_beside(|_| files, path, aim, is_stock, exists);
+        beside.and_then(|p| self.bind_file(ctx, skeleton, skel, &p)).or_else(|| self.bind(ctx, actor, skeleton, skel, &own))
+    }
+
     /// The first of `paths` (file names in `folder`) that loads, and the path it was read
     /// from.
     fn first(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, folder: &str, names: &[String]) -> Option<(String, Arc<BoundClip>)> {
         names.iter().find_map(|n| self.resolve(ctx, actor, skeleton, skel, &format!("{folder}\\{n}")))
     }
+}
+
+/// Whether the reload clip at `path` is an opening one: they are named
+/// `<stem>reloadxstart.kf` [observed: base archives]. A kNVSE replacement with more in its
+/// name (`1hpReloadXStart v2.kf`, #9842) goes by the clip it stands for; the reloads have no
+/// separator in their own names [observed: as above], so that is its shortest name.
+fn opens_reload(path: &str) -> bool {
+    fnv_actor::clip_names::names(path).last().is_some_and(|n| n.ends_with("start"))
 }
 
 /// The folder of a skeleton path (`characters\_male\skeleton.nif` → `meshes\characters\_male`).
@@ -1063,6 +1095,12 @@ fn start(
                 })
             };
             let Some((path, clip)) = found else {
+                // A body gun that takes turns with others reloads without a clip, as most
+                // creatures' folders have none (`body_weapon::has_magazine`): no attack
+                // is missing one (#8204).
+                if hold.is_some_and(|h| h.body) && matches!(a.kind, Move::Reload | Move::ReloadRound) {
+                    continue;
+                }
                 *clips.stats.missing.entry(format!("{folder} {}", if creature { "creature attack".to_string() } else { weapon_prefix(a.weapon).to_string() })).or_default() += 1;
                 continue;
             };
@@ -1075,11 +1113,7 @@ fn start(
             // A reload has no up or down forms: it plays over the level aim.
             let reloads = a.kind.reloads();
             // A replacement's own up and down forms where it has them, else the folder's.
-            let mut form = |aim: Aim| {
-                let variant = aim_variant(&path, aim);
-                let own = variant.rsplit('\\').next().map(|n| format!("{folder}\\{n}")).filter(|p| *p != variant);
-                clips.bind(&mut ctx, id, &rig.skeleton, &skel, &variant).or_else(|| clips.bind(&mut ctx, id, &rig.skeleton, &skel, own.as_deref()?))
-            };
+            let mut form = |aim: Aim| clips.form(&mut ctx, id, &rig.skeleton, &skel, folder, &path, aim);
             let up = if reloads { None } else { form(Aim::Up) };
             let down = if reloads { None } else { form(Aim::Down) };
             let len = clip.clip.length().max(0.05);
@@ -1112,8 +1146,7 @@ fn start(
                 st.shots += 1;
             }
             let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-            // The opening clips are named `<stem>reloadxstart.kf` [observed: base archives].
-            let opening = a.kind == Move::Reload && name.to_ascii_lowercase().ends_with("start.kf");
+            let opening = a.kind == Move::Reload && opens_reload(&path);
             if st.logged.insert(path.to_ascii_lowercase()) {
                 info!("attack anims: {id:08X} plays {path} ({len:.2} s{}){}", hit_time(&clip).map_or(String::new(), |h| format!(", hit at {h:.2} s")), if new_pose.crouched { ", crouched" } else { "" });
             }
@@ -1347,6 +1380,19 @@ fn report(mut exit: MessageReader<AppExit>, clips: Res<AttackClips>, travel: Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reloads_opening_clip_is_told_by_the_clip_it_stands_for() {
+        for (path, opens) in [
+            (r"meshes\characters\_male\1hpreloadxstart.kf", true),
+            (r"meshes\X\_male\1hpReloadXStart v2.KF", true),
+            (r"meshes\X\_male\2hrReloadXStart_a.kf", true),
+            (r"meshes\characters\_male\1hpreloadx.kf", false),
+            (r"meshes\X\_male\1hpReloadX v2 start.kf", false),
+        ] {
+            assert_eq!(super::opens_reload(path), opens, "{path}");
+        }
+    }
+
     /// #8274: a throw clip's `Release` key, counted from the clip's start, with no `Hit`.
     #[test]
     fn a_throw_clips_release_key_is_found() {

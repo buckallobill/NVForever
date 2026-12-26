@@ -123,7 +123,7 @@ fn an_in_cell_sleep_package_prefers_the_bed_on_the_actors_floor() {
 fn an_in_cell_sandbox_finds_the_objects_a_floor_up_and_a_radius_one_does_not() {
     let objects = [(0x900, BED, [64.0, 0.0, 400.0]), (0x901, CHAIR, [128.0, 0.0, -400.0]), (0x902, CHAIR, [32.0, 0.0, 0.0])];
     with_cell(&objects, |game| {
-        let ids = |s: &Sandbox| s.objects(game, &crate::furniture::Held::default(), &Eligibility::default(), AT).into_iter().map(|o| o.0).collect::<Vec<_>>();
+        let ids = |s: &Sandbox| s.objects(game, &crate::furniture::Held::default(), &Eligibility::default(), AT).0.into_iter().map(|o| o.0).collect::<Vec<_>>();
         let def = PackageDef { ty: PackageType::Sandbox, ..Default::default() };
         let in_cell = Sandbox::start(game, ACTOR, PACKAGE, &def, &Goal::Inside { space: AT.space, at: AT }, AT);
         assert!(in_cell.radius.is_infinite());

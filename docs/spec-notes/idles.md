@@ -574,7 +574,7 @@ record order; `GetRandomPercent` in percent):
   rifle's about every 40 s.
 - **Replay delay** [hypothesis: seconds]: a leaf is skipped for its replay delay after
   the same actor last started it.
-- **Ends** [design]: a fidget fades out when its actor moves or puts the weapon away
+- **Ends** [design]: a fidget fades out when its actor moves, crouches or puts the weapon away
   (the player also: aims, fires, reloads, goes to first person, or a script package
   starts).
 - **IsWeaponOut and GetWeaponAnimType on NPCs**: the rules are now told each drawn
@@ -661,7 +661,9 @@ nails) and never smoked, a Goodsprings settler (neither) none.
   often [documented: GECK wiki, Idle Animations], with no numbers given; Energy is not
   used here. Observer check 116 asks the original's cadence; `docs/owner-review.md`
   has the choice.
-- **Ends** [design]: the fidget fades out when its actor moves, draws its weapon (or
+- **Ends** [design]: the fidget fades out when its actor moves, crouches (`GeneralIdles`
+  wants `IsSneaking` 0, §11.1; the drawn stance is asked, which on a co-op guest is the one
+  the network gives, and none starts on a crouched actor), draws its weapon (or
   starts to), is alerted, dies, is drawn into a conversation (so it can turn to the
   other and gesture, as a collection's idle does), or something with idles of its own
   takes over: furniture, a package with an idle collection or flagged No Idle Anims, an
@@ -1052,6 +1054,15 @@ sessions; the frame rate was lower, the clock normal):
   (docs/design/combat-ai.md §17.1). How often the original's Ghosts hop, and whether a
   hop moves them, is observer check 8449-ghost-people-dodges-and-throws.
 
+### 14.5 Switched off: the powered-down pose (#1977, #9167)
+
+A creature that a script set unconscious stands in its tree's idle that asks
+GetUnconscious, looping until SetUnconscious 0 (`Game::unconscious_idle`), as its standing
+look. It starts no fidget meanwhile. Knocked out or knocked down as well, or dead, it lies
+and takes no look (`idles.rs`, `lies_fallen`). Between #7043 and #9167 the filter for the
+fidgets kept the look from the switched-off too, and TTW's protectrons stood in their pods
+in the waking stance [observed: report R-LEUUB352].
+
 ## 15. Idles that hold their actor in place (issue #1072, 2026-10-31)
 
 **The case** [observed in the data, `fnvtool esm decode`, FalloutNV.esm]: Oliver Swanick
@@ -1109,6 +1120,15 @@ stop using the existing idle stop path.
 <name> (<ref>) stands while its idle shows`, `idle hold: <name> (<ref>) breaks out of its
 idle to walk` (or `for combat`) and `idle hold: <name> (<ref>) may walk again: its idle
 has gone`. Smoke `idle-hold-oliver`.
+
+**Liberty Prime's gate idle** (#8288; Tale of Two Wastelands, MQ11LD). At the last gate of
+his march the package 0x0A078828 ends with `LPpylonShake` (0x0008F7BD), asked for while he
+is still in combat. In NVForever it is not held (no `, its legs held` in its line), so
+combat does not break it off: he walked on 15.7 s after it began, the clip's length
+[observed in NVForever, 2026-12-24, smoke `ttw-prime-gate-idle-in-combat`]. Whether the
+original lets a package's end idle that *does* pose the legs play on through the combat it
+was asked for in is open: observer check
+[8288-package-end-idle-in-combat](../handoff/observer-checks/8288-package-end-idle-in-combat.md).
 
 ## 16. Activating: the drinking idles (issue #2349, 2026-11-14)
 
@@ -1201,6 +1221,8 @@ the original plays one. The tree holds it under a root of its own that nothing a
     so the crossing's snapshot holds the drink's bits, `release_ended` keeps them while the
     drink goes on, and `lock_holder` still names the crossing first for overlapping groups
     [design].
+  - The player's Cannibal act is held by the same system, in third person and with looking
+    about left free (`control::HeldBy::Devour`; perk-activation.md §3, #9523).
   - The log says `idle: the player's drink holds controls until it ends (Activate)` and
     `idle: the player's drink lets go of controls`. Unlike a scripted idle that drives the
     camera node (§4), it does not hold the position (`PlayerIdles::held` stays empty): the

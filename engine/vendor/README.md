@@ -444,6 +444,29 @@ The game selects this for submerged world marks so the water shades their color
 with the lakebed. Cameras without screen-space transmission use the decal's usual
 alpha blending.
 
+Transmission after readers (#8959), marked `NVForever transmission after readers` in
+`src/material.rs`, `src/extended_material.rs` and `src/transmission/`: a material whose
+`reads_view_transmission_texture_after_readers` is true (on `Material` and on
+`MaterialExtension`, default false; the game's refracting NIF shapes, nvf_assets
+`nif_material::refracts_after_water`) lists a marker draw function,
+`MainPassTransmissiveAfterReadersDrawFunction`, beside its transmissive one (the same
+draw function; `bevy_material`'s `MaterialProperties` is not vendored, so the marker
+carries the flag). Its `Transmissive3d` items get `after_readers` and sort after the other
+readers (sort key: before the copy, after the readers, distance). The transmissive pass
+splits the two groups of readers into ranges of their own (`reader_ranges`), so a fresh
+copy (or resolve) of the main texture is made before the late group and it sees what the
+first readers drew: a refracting shape in front of water bends the water instead of
+repainting it with the frame without it. Upstream's split is unchanged for a phase without
+such items. A reader that draws nothing (`Material::transmission_reader_draws_nothing`,
+marker `MainPassTransmissiveDrawsNothingDrawFunction`, `Transmissive3d::draws_nothing`:
+the game's always-visible transmission anchor) does not count as a first reader
+(`late_group_start`): with only such readers before the late group, all the readers share
+one copy. So the extra copy (or MSAA resolve) is made only when a first reader that draws
+(water) and a late reader (a refracting shape) are in view together. Tests:
+`transmission::node::tests::readers_after_the_others_get_a_copy_of_their_own` and
+`a_reader_that_draws_nothing_costs_no_second_copy` (run as the other node tests, outside
+the workspace).
+
 Decal front fade (#6939), marked `NVForever decal front fade` in `src/decal/forward.rs`
 and `forward.wesl`: `ForwardDecalMaterialExt::front_fade_factor` (`Option<f32>`, `None` by
 default) is how far a surface in front of the decal's plane (the side its normal faces)
@@ -1290,6 +1313,20 @@ later Bevy, port the hooks with the rest of the file and delete that one compari
 lands goes into its hook here and into the frozen copy alike: the copy's `display_shader.rs`
 carries the flashlight's near ramp on the display sum (#5647, `nvf_flashlight_near_diffuse`
 in `NVF_LIGHTS_DISPLAY`).
+
+Another change (shadow far fade, #8996), each part marked `NVForever shadow far fade`, for
+nvforever's `graphics.rs` `ShadowFarFade` (the moon's one cascade):
+
+- `src/render/light.rs`: the render-world component `NvfShadowFarFade`. `prepare_lights` sets
+  the new `DirectionalLightFlags::NVF_FAR_FADE` (bit 6; `mesh_view_types.wesl`
+  `DIRECTIONAL_LIGHT_FLAGS_NVF_FAR_FADE_BIT`) in the GPU flags of the directional light
+  whose render entity has it.
+- `src/render/shadows.wesl` `fetch_directional_shadow`: on the last cascade (no next one to
+  blend into) of a light with that bit, the shadow is mixed towards 1 (unshadowed) from
+  `(1 - cascades_overlap_proportion) * far_bound` to `far_bound`, the same share over which
+  upstream blends a cascade into the next, instead of ending in a hard edge at the far
+  bound. Without the bit the shadows are as upstream's. nvf-shader-tests
+  `shadow_far_fade.rs` compiles it.
 
 ## Slots NVForever takes
 
@@ -2252,6 +2289,16 @@ fallbacks (an empty list, e.g. capabilities not read); upstream panics there (`u
 FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan spec,
 `VkPresentModeKHR`]. Nothing else changes.
 
+Marks for the stall watch (marked `NVForever (#9254)` or by `crate::nvf_waits`; the new
+`src/nvf_waits.rs` holds them): counters around the calls that can hold a frame up
+(`block_on_render_pipeline`, a pipeline's compile task from its asking to its end, the
+swapchain's take and present, the frame's submissions, a screenshot's readback) and where the
+main and the render thread are in their frame (`pipelined_rendering.rs`). Relaxed atomics
+only, read by nvforever's `stall_watch.rs` from a thread of its own; nothing else changes.
+Since #3043 each call and each stage also adds up its time (two clock reads a call, one and an
+uncontended lock a stage), and the render thread's stages are marked too (`RENDER_PART`: before,
+in and after `render_system`), for a long frame's parts (nvforever `frame_parts.rs`).
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
@@ -2628,6 +2675,17 @@ their order and a click's tracking loop never starts inside the run loop observe
 is taken outside the default run loop mode (a window dragged or resized, a menu open) [design].
 No other platform changes. Drop it when winit hands over pending events before a redraw.
 
+Fourth change (#9862, Windows), marked `NVForever invalid monitor handle` in
+`src/platform_impl/windows/monitor.rs` and `window.rs`: a monitor handle becomes invalid when
+its monitor is turned off, unplugged or set up anew, and upstream's `name`,
+`native_identifier`, `size` and `set_fullscreen` unwrap the failed `GetMonitorInfoW`
+[observed: crash report, error 1461 "Invalid monitor handle.", in `name`, after the window's
+surface changed size twice in a second]. Now an invalid handle has no name, an empty
+identifier, and the primary monitor's size, position and scale factor (upstream gave the
+origin and 1.0 for the last two); exclusive full screen on it becomes borderless on the
+window's own monitor [design]. Its refresh rate and video modes were none already. A valid
+handle answers as before. Drop it when winit handles these errors itself.
+
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 
 Vendored at the repository root (`vendor/rapier3d/`) and wired via `[patch.crates-io]`
@@ -2637,3 +2695,28 @@ physics crate. Carries two bounded zero-dt collision-query refresh fixes in
 `dt <= 0.0` return) and `src/dynamics/island_manager/manager.rs`
 (`commit_sleeping_chunks` after persistent sleep bootstrap). Full baseline SHA-256,
 rationale, and test notes are in `vendor/rapier3d/README.nvforever.md`.
+
+## opus-rs 0.1.42+91f7e865 (BSD-3-Clause, restsend/opus-rs)
+
+Pure-Rust `#![forbid(unsafe_code)]` Opus audio codec used by co-op proximity voice chat
+(`engine/nvf-play/src/coop_voice/codec.rs`, #9995). Replaces `unsafe-libopus` 0.2.0
+(c2rust-transpiled libopus 1.3.1) so peer-supplied voice packets are decoded entirely in
+safe Rust without introducing a C toolchain or system library.
+
+Vendored from `https://github.com/restsend/opus-rs` at commit
+`91f7e8651f6a758b8a2e892b8641b6b2f53a220c` (post-PR #119, which added
+`#![forbid(unsafe_code)]` and bit-for-bit parity fixes against libopus `f1afc4222a`;
+crates.io `0.1.42` predates PR #119 and `deny.toml` disallows git dependencies).
+`engine/Cargo.toml` excludes `vendor/opus-rs` and `engine/nvf-play/Cargo.toml` depends
+on it by path (`opus-rs = { path = "../vendor/opus-rs" }`), matching the `wgpu-ffx`
+convention.
+
+- `src/` (143 files) and `COPYING` (Git blob SHA-256
+  `f9116d266d13dfd1350182113b59e007a32180642d158f789becb92bb4abef4b`, LF) are copied verbatim
+  from commit `91f7e8651f6a758b8a2e892b8641b6b2f53a220c`.
+- `Cargo.toml` omits only `[dev-dependencies]` (`criterion`, `proptest`, `opus`,
+  `opusic-sys`) and `[[bench]]` (`benches/opus_bench.rs`), and the repository's non-library
+  directories (`benches/`, `capi/`, `dnn-weights/`, `examples/`, `fixtures/`, `fuzz/`,
+  `scripts/`, `tests/`) are omitted. Default features (`std`, `heap`) do not enable `dnn`.
+- Drop this vendor directory and switch `engine/nvf-play/Cargo.toml` to a crates.io
+  version once `restsend/opus-rs` publishes a post-`91f7e865` release (`0.1.43+`).

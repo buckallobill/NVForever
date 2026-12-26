@@ -899,7 +899,9 @@ fn restore_mesh_rtt(world: &mut World, entity: Entity) {
     let Some(orig) = e.take::<RttOriginal>() else { return };
     if let Some((layers, no_shadow)) = orig.viewmodel {
         e.remove::<MeshMaterial3d<NifMaterial>>();
-        if let Some(layers) = layers {
+        // As its place's slot wants them now: a seamless door may have been crossed since.
+        let placed = e.get::<crate::place_layers::PlaceLayered>().copied();
+        if let Some(layers) = crate::place_layers::restored(placed.as_ref(), layers.as_ref()) {
             e.insert(layers);
         } else {
             e.remove::<RenderLayers>();
@@ -1728,7 +1730,9 @@ impl Plugin for CodemodRenderFxPlugin {
         app.init_resource::<CodemodRenderFxState>()
             .add_plugins(ExtractComponentPlugin::<CodemodPostShaders>::default())
             .init_resource::<bevy::render::globals::SurfaceWeather>()
-            .add_systems(PostUpdate, surface_weather)
+            .init_resource::<bevy::render::globals::SurfaceField>()
+            .init_resource::<crate::surface_weather::WeatherField>()
+            .add_systems(PostUpdate, (surface_weather, crate::surface_weather::update).chain())
             .add_systems(PostUpdate, (
                 (warm_world_rtt, sync_render_fx),
                 (sync_world_rtt_views, sync_scope_surface),

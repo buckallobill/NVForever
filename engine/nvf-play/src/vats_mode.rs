@@ -1610,7 +1610,11 @@ fn throw_sees(v: &VatsMode, combat: &Combat, script: Option<&ScriptState>) -> bo
 /// How much of a part at `point` the eye sees: the share of seven points about it (the
 /// middle and [`SEEN_SPREAD`] units off it each way) a line reaches [design].
 fn part_seen(phys: &mut PhysState, eye: [f32; 3], point: [f32; 3]) -> f32 {
-    let s = SEEN_SPREAD;
+    share_seen(phys, eye, point, SEEN_SPREAD)
+}
+
+/// The share of seven points a line from the eye reaches: `point` and `s` units off it each way.
+fn share_seen(phys: &mut PhysState, eye: [f32; 3], point: [f32; 3], s: f32) -> f32 {
     let offsets = [[0.0, 0.0, 0.0], [s, 0.0, 0.0], [-s, 0.0, 0.0], [0.0, s, 0.0], [0.0, -s, 0.0], [0.0, 0.0, s], [0.0, 0.0, -s]];
     let seen = offsets.iter().filter(|o| in_sight(phys, eye, [point[0] + o[0], point[1] + o[1], point[2] + o[2]])).count();
     seen as f32 / offsets.len() as f32
@@ -1618,6 +1622,17 @@ fn part_seen(phys: &mut PhysState, eye: [f32; 3], point: [f32; 3]) -> f32 {
 
 /// How far from the middle [`part_seen`] tries [design].
 const SEEN_SPREAD: f32 = 8.0;
+
+/// Whether the world hides all of a part at `point`: no line reaches its middle or
+/// [`HIDDEN_SPREAD`] off it. A post or a wagon in the line of fire changed neither the part
+/// the original aims at nor the box's chance [observed: #9886, 2026-12-24]; what it does for a
+/// part wholly out of sight is not known [design].
+fn hidden(phys: &mut PhysState, eye: [f32; 3], point: [f32; 3]) -> bool {
+    share_seen(phys, eye, point, HIDDEN_SPREAD) == 0.0
+}
+
+/// How far from the middle [`hidden`] tries: past what a post in the way covers [design].
+const HIDDEN_SPREAD: f32 = 24.0;
 
 /// Every mark's chance again (the marks and the player move).
 fn rechance(v: &mut VatsMode, combat: &Combat, eye: [f32; 3], mut script: Option<&mut ScriptState>, sim: &mut SimState) {
@@ -1762,7 +1777,7 @@ static SHIFT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 fn read_keys(
     input: ControlInput,
     real: Res<Time<Real>>,
-    (state, style): (Res<State<PlayState>>, Option<Res<VatsStyle>>),
+    (state, style, lobby): (Res<State<PlayState>>, Option<Res<VatsStyle>>, Option<Res<crate::lobby_settings::LobbySettings>>),
     (locks, idle_hold): (Res<ControlLocks>, Option<Res<crate::control::IdleHold>>),
     mut vats: ResMut<VatsMode>,
     mut control: ResMut<PlayerControl>,
@@ -1990,12 +2005,17 @@ fn read_keys(
     }
     // Classic VATS checks for a target in `update` before drawing a holstered weapon
     // (`vats.draw_weapon`); Dead Eye draws at once.
+    let waiting_for_host = lobby.as_ref().is_some_and(|l| l.waiting_for_vats_style_lock());
+    if waiting_for_host && vats.phase == Phase::Off && vats.rt.is_none() {
+        vats.keys.toggle = false;
+    }
     let requested_draw = std::mem::take(&mut vats.draw_weapon);
-    let draw_now = requested_draw || (vats.keys.toggle && style.as_deref().copied().unwrap_or_default() != VatsStyle::Classic);
+    let in_use = classic::in_use(style.as_deref().copied().unwrap_or_default(), lobby.as_deref());
+    let draw_now = !waiting_for_host && (requested_draw || (vats.keys.toggle && in_use != VatsStyle::Classic));
     if vats.phase == Phase::Off && vats.rt.is_none() && playing && draw_now && !control.weapon_out && !locks.fighting && !drinking {
         control.weapon_out = true;
         vats.drew_weapon = true;
-        if style.as_deref() == Some(&VatsStyle::RealTime) {
+        if in_use == VatsStyle::RealTime {
             vats.fired = 0;
         }
         vats.phase = Phase::Drawing;
@@ -2074,6 +2094,8 @@ fn read_keys(
 #[derive(SystemParam)]
 struct ClassicIn<'w, 's> {
     style: Res<'w, VatsStyle>,
+    /// The host's V.A.T.S. style lock in a co-op session beats `style` ([`classic::in_use`]).
+    lobby: Option<Res<'w, crate::lobby_settings::LobbySettings>>,
     slowdown: Res<'w, VatsSlowdown>,
     kill_cam: Option<Res<'w, crate::kill_cam::KillCam>>,
     cameras: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<PlayerCamera>>,
@@ -2102,7 +2124,9 @@ fn update(
     mut sounds: Sounds,
     (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
 ) {
-    let ClassicIn { style, slowdown, kill_cam, cameras, p4b } = settings;
+    let ClassicIn { style, lobby, slowdown, kill_cam, cameras, p4b } = settings;
+    let style = &classic::in_use(*style, lobby.as_deref());
+    let waiting_for_host = lobby.as_ref().is_some_and(|l| l.waiting_for_vats_style_lock());
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
     let v = &mut *vats;
     let was_firing = v.phase == Phase::Firing;
@@ -2162,6 +2186,8 @@ fn update(
         Some("the player died")
     } else if held {
         Some("a conversation or a script's menu began")
+    } else if v.phase == Phase::Drawing && waiting_for_host {
+        Some("waiting for the host's V.A.T.S. style lock")
     } else if v.phase == Phase::Drawing && !control.weapon_out {
         Some("the weapon was put away")
     } else if v.phase == Phase::Drawing && v.drawing_at.is_some_and(|t| v.now - t > f64::from(DRAW_LIMIT)) {
@@ -2169,7 +2195,7 @@ fn update(
     } else if locks.fighting {
         Some("a script disabled fighting")
     } else if drinking {
-        Some(crate::seamless::fade::LockHolder::Drink.why())
+        Some(crate::control::idle_hold_why(idle_hold.as_deref()))
     } else if v.active()
         && !v.run.as_ref().is_some_and(Run::all_fired)
         && v.weapon.as_ref().map(|w| w.id) != combat.player_weapon().filter(|_| control.weapon_out)
@@ -2203,12 +2229,12 @@ fn update(
                 v.regen_mult = Some(m);
             }
             // Real Time starts or ends at once; a drink in hand turns the start down as the rest.
-            if keys.toggle && (v.rt.is_some() || (*style == VatsStyle::RealTime && !drinking)) {
+            if keys.toggle && (v.rt.is_some() || (!waiting_for_host && *style == VatsStyle::RealTime && !drinking)) {
                 v.rt_ask = true;
-            } else if keys.toggle {
+            } else if keys.toggle && !waiting_for_host {
                 let allowed = playing && !dead && !held && !locks.fighting;
                 if allowed && drinking {
-                    info!("vats mode: turned down, {}", crate::seamless::fade::LockHolder::Drink.why());
+                    info!("vats mode: turned down, {}", crate::control::idle_hold_why(idle_hold.as_deref()));
                 } else {
                     (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
                     if !control.weapon_out && *style == VatsStyle::Classic {
@@ -2392,7 +2418,7 @@ fn update(
             // The marks' pace is the player's own (a camera shot's Player time multiplier).
             let pace = dt * v.player_rate();
             // An attack whose target has died, been destroyed, or gone is not played ([`AFTER_KILL`]).
-            drop_dead_marks(v, script.as_deref(), &sim, mines.as_deref(), &parts);
+            drop_dead_marks(v, &combat, script.as_deref(), &sim, mines.as_deref(), &parts);
             // A throw is in the hand until its clip's `Hit` key: the next waits for it.
             let held = v.throw_holds() || reload_wait;
             // An explosive the marks sent holds the mode's end, not the next mark.
@@ -2993,8 +3019,9 @@ fn classic_hit_camera(v: &mut VatsMode, i: usize, script: Option<&ScriptState>, 
 /// the queue played on at the body]. Attacks queued on other targets play on. Under
 /// the player's V.A.T.S. Drops Shots at a Lost Weapon tweak, so are the attacks marked on
 /// an actor's weapon once it holds none (disarmed, its weapon shot from its hand)
-/// [design: docs/design/tweaks.md].
-fn drop_dead_marks(v: &mut VatsMode, script: Option<&ScriptState>, sim: &SimState, mines: Option<&crate::mines::Mines>, parts: &ActorParts) {
+/// [design: docs/design/tweaks.md]. An attack on a body part that has gone meanwhile (a
+/// script's doing, on a living actor) is dropped too [design, #9886].
+fn drop_dead_marks(v: &mut VatsMode, combat: &Combat, script: Option<&ScriptState>, sim: &SimState, mines: Option<&crate::mines::Mines>, parts: &ActorParts) {
     if v.kill_end.is_some() {
         return;
     }
@@ -3014,7 +3041,7 @@ fn drop_dead_marks(v: &mut VatsMode, script: Option<&ScriptState>, sim: &SimStat
         .marks()
         .iter()
         .enumerate()
-        .map(|(k, m)| lost(k) || object_gone(k, m) || (m.target.0 != 0 && crate::combat::is_dead(script, m.target.0)) || disarmed(m))
+        .map(|(k, m)| lost(k) || object_gone(k, m) || (m.target.0 != 0 && crate::combat::is_dead(script, m.target.0)) || disarmed(m) || part_gone(combat, parts, script, m.target.0, m.part))
         .collect();
     if !gone.contains(&true) {
         return;
@@ -3055,7 +3082,8 @@ fn drop_dead_marks(v: &mut VatsMode, script: Option<&ScriptState>, sim: &SimStat
     let why = match dropped.first().and_then(|k| v.queue.marks().get(*k).zip(v.spots.get(*k))) {
         Some((_, s)) if s.lost => "flies no more",
         Some((_, s)) if s.part == "object" => "is destroyed",
-        Some((m, _)) if !crate::combat::is_dead(script, m.target.0) => "holds no weapon",
+        Some((m, _)) if !crate::combat::is_dead(script, m.target.0) && m.part == Some(WEAPON_PART) => "holds no weapon",
+        Some((m, _)) if !crate::combat::is_dead(script, m.target.0) => "has lost that body part",
         _ => "is dead",
     };
     info!(
@@ -3775,11 +3803,21 @@ impl PreviewPart {
     }
 }
 
-/// Which part of a choice a mark on it is aimed at: the part under the crosshair (`under`),
-/// which a click hits; else the one aimed at before (`was`) while it is in sight, so the label
+/// The part of a choice the classic style's attacks go to: the one with the lowest body part
+/// type, wherever the pointer is and whichever is nearest [observed: three creatures' groups,
+/// captures `p53i`, `p53m`, `p53q` and `p53s` (`…_9449`), 2026-12-24, #9886; hypothesis: that
+/// the type is what decides]. `parts` holds each part, its type
+/// (`fnv_combat::data::BodyPart::location`) and whether the world hides it ([`hidden`]). One
+/// hidden is passed over while another is not; without a type a part comes last, and of equal
+/// types the first in the record goes first [design: not seen in the original].
+fn fixed_part(parts: &[(u8, i32, bool)]) -> Option<u8> {
+    parts.iter().min_by_key(|p| (p.2, if p.1 < 0 { i32::MAX } else { p.1 })).map(|p| p.0)
+}
+
+/// Which part of a choice a mark on it is aimed at in the other styles, NVForever's own: the
+/// part under the crosshair (`under`), which a click hits; else the one aimed at before (`was`) while it is in sight, so the label
 /// stays put; else the nearest to the eye in sight, or the nearest of all. `parts` holds each
-/// part, its distance and whether it is in sight [design, #9449: not seen in the original,
-/// observer check 9449-which-leg-a-vats-shot-is-aimed-at].
+/// part, its distance and whether it is in sight [design, #9449].
 fn aim_part(parts: &[(u8, f32, bool)], under: Option<u8>, was: Option<u8>) -> Option<u8> {
     let has = |q: &u8| parts.iter().any(|p| p.0 == *q);
     let seen = |q: &u8| parts.iter().any(|p| p.0 == *q && p.2);
@@ -3875,6 +3913,21 @@ fn in_sight(phys: &mut PhysState, from: [f32; 3], to: [f32; 3]) -> bool {
         None => true,
         Some(h) => h.distance >= len - 2.0,
     }
+}
+
+/// Whether the classic style gives a choice of `parts` parts, aimed at `point`, a chance: one
+/// of several parts keeps it with a post in the line of fire ([`hidden`]).
+fn classic_sees(phys: &mut PhysState, eye: [f32; 3], point: [f32; 3], parts: usize) -> bool {
+    if parts > 1 { !hidden(phys, eye, point) } else { in_sight(phys, eye, point) }
+}
+
+/// Whether `actor` has lost body part `part` (`fnv_game::Game::limb_gone`).
+fn part_gone(combat: &Combat, parts: &ActorParts, script: Option<&ScriptState>, actor: u32, part: Option<u8>) -> bool {
+    let Some(rt) = script.and_then(|s| s.rt.as_ref()) else { return false };
+    if part == Some(WEAPON_PART) || rt.game.limbs_gone(FormId(actor)).is_empty() {
+        return false;
+    }
+    combat.vats_part(parts, actor, part).is_some_and(|b| rt.game.limb_gone(FormId(actor), b.location()))
 }
 
 /// Whether the line from `from` to placed object `object` at `to` is not blocked by other
@@ -3985,6 +4038,11 @@ fn preview(
         match target {
             Some(ClassicTarget::Actor(actor)) if barred(v, script.as_deref_mut(), sim, actor).is_ok() => {
                 let mut groups = parts_of(phys, parts, actor, |p| combat.vats_part(parts, actor, Some(p)).and_then(|b| fnv_game::combat::limb_condition(b.actor_value.as_deref()?)));
+                // A part that is gone is no choice, and no part of one (#9886).
+                for group in &mut groups {
+                    group.retain(|&p| !part_gone(combat, parts, script.as_deref(), actor, Some(p)));
+                }
+                groups.retain(|g| !g.is_empty());
                 if groups.is_empty() {
                     groups.push(Vec::new());
                 }
@@ -3993,6 +4051,16 @@ fn preview(
                     let part = match group.as_slice() {
                         [] => None,
                         &[one] => Some(one),
+                        several if v.style == VatsStyle::Classic => {
+                            let mut of = Vec::with_capacity(several.len());
+                            for &q in several {
+                                if let Some(at) = point_of(phys, actor, Some(q)) {
+                                    let kind = combat.vats_part(parts, actor, Some(q)).map_or(-1, |b| b.location());
+                                    of.push((q, kind, hidden(phys, player.eye(), at)));
+                                }
+                            }
+                            fixed_part(&of)
+                        }
                         several => {
                             let mut seen = Vec::with_capacity(several.len());
                             for &q in several {
@@ -4008,7 +4076,7 @@ fn preview(
                     if let (true, Some(w)) = (sees, v.weapon.as_ref()) {
                         spot.seen = Some(part_seen(phys, player.eye(), point));
                         spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
-                    } else if v.style == VatsStyle::Classic && !in_sight(phys, player.eye(), point) {
+                    } else if v.style == VatsStyle::Classic && !classic_sees(phys, player.eye(), point, group.len()) {
                         spot.chance = 0.0;
                     }
                     pv.parts.push(PreviewPart { part, group, spot, ..Default::default() });
@@ -4265,7 +4333,8 @@ fn preview(
                 // weighting).
                 p.spot.earlier = queued;
                 let visible = match target {
-                    ClassicTarget::Actor(_) | ClassicTarget::Projectile(_) => in_sight(phys, eye, p.spot.point),
+                    ClassicTarget::Actor(_) => classic_sees(phys, eye, p.spot.point, p.group.len()),
+                    ClassicTarget::Projectile(_) => in_sight(phys, eye, p.spot.point),
                     ClassicTarget::Object(object) => object_in_sight(phys, eye, object, p.spot.point),
                 };
                 let vanilla = if v.style == VatsStyle::Classic && p.spot.seen.is_none() && !visible {
@@ -4434,7 +4503,7 @@ fn mark_actor(
                 spot.seen = Some(part_seen(phys, player.eye(), point));
                 spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
                 info!("vats mode: the part is {:.0}% in sight (tweak)", spot.seen.unwrap_or(1.0) * 100.0);
-            } else if v.style == VatsStyle::Classic && !in_sight(phys, player.eye(), point) {
+            } else if v.style == VatsStyle::Classic && !classic_sees(phys, player.eye(), point, choice.map_or(1, |c| c.group.len())) {
                 spot.seen = Some(0.0);
                 spot.chance = 0.0;
             }
@@ -4471,6 +4540,12 @@ fn mark_actor(
                 v.weapon.as_ref().map_or(0.0, |w| w.skill),
                 combat.vats_cone.map_or("none".to_string(), |c| format!("{c:.2} deg")),
             );
+            // Which of the choice's parts it goes to, in the classic style by the lowest type (#9886).
+            if let (Some(q), Some(c)) = (part, choice.filter(|c| c.group.len() > 1)) {
+                let of: Vec<String> = c.group.iter().map(u8::to_string).collect();
+                let kind = combat.vats_part(parts, actor, part).and_then(|b| b.part_type).unwrap_or_else(|| "no type".into());
+                info!("vats mode: mark {k} goes to part {q} ({kind}) of {}", of.join("_"));
+            }
             v.spots.push(spot);
             sounds.play(v, MARK_SOUND);
         }
@@ -6578,6 +6653,25 @@ mod tests {
     }
 
     #[test]
+    fn a_joining_guest_waits_for_the_hosts_style_before_drawing() {
+        use crate::{bindings::InputDevice, lobby_settings::LobbySettings, pad::device::tests::control_button};
+
+        let device = InputDevice::KeyboardMouse;
+        for host_rows in [Some(Vec::new()), Some(vec![("vats-style-lock".into(), "Off".into())]), None] {
+            let waiting = host_rows.as_ref().is_some_and(Vec::is_empty);
+            let mut lobby = LobbySettings::default();
+            lobby.set_session(host_rows.is_some());
+            lobby.set_host(host_rows);
+            let (mut app, pad) = menu_key_app(device, VatsMode::default());
+            app.insert_resource(lobby).insert_resource(VatsStyle::DeadEye);
+            control_button(&mut app, pad, device, Control::Vats, true);
+            app.update();
+            assert_eq!(app.world().resource::<PlayerControl>().weapon_out, !waiting);
+            assert_eq!(app.world().resource::<VatsMode>().phase, if waiting { Phase::Off } else { Phase::Drawing });
+        }
+    }
+
+    #[test]
     fn kill_cam_hold_input_runs_before_vats_read_keys_and_preserves_classic_aiming() {
         use crate::{bindings::InputDevice, control::LockStats, furniture::PlayerSeat, kill_cam::{KillCam, KillCamPlugin}, pad::device::tests::playing_app};
         let gun = InHand { id: FormId(1), reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 55.0, skill: 50.0, hit: HitTuning::default(), special: None };
@@ -6778,6 +6872,51 @@ mod tests {
         assert!(!app.world().resource::<VatsMode>().classic_holds_aim());
     }
 
+    /// #10011: seven shots queued, the third kills. The second left the target barely
+    /// alive, so the third still goes to it; on the first look after the kill the other
+    /// four are dropped, before any of them can leave, and a mark on somebody else in the
+    /// queue plays on.
+    #[test]
+    fn a_kill_partway_through_a_queue_drops_the_rest_before_the_next_shot() {
+        const TARGET: FormId = FormId(0x500);
+        const OTHER: FormId = FormId(0x501);
+        for other_last in [false, true] {
+            let mut script = ScriptState::over_no_plugins();
+            let (forms, refs) = {
+                let game = &script.rt.as_ref().unwrap().game;
+                (game.world.forms, game.world.placed)
+            };
+            let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+            let (combat, parts) = (Combat::from_forms(Default::default()), ActorParts::default());
+            let n = if other_last { 8 } else { 7 };
+            let mut v = VatsMode { phase: Phase::Firing, queue: MarkQueue::new(20.0, 1, 100), run: Some(Run::Volley(Volley::new(n, SHOT_INTERVAL, AFTER_LAST))), ..Default::default() };
+            for k in 0..n {
+                v.queue.push(if k == 7 { OTHER } else { TARGET }, None, f32::INFINITY).unwrap();
+                v.spots.push(Spot { point: [200.0, 0.0, 60.0], ..Default::default() });
+            }
+            let shot = |v: &mut VatsMode| match v.run.as_mut() {
+                Some(Run::Volley(vo)) => {
+                    vo.release();
+                    vo.step(0.0)
+                }
+                _ => None,
+            };
+            for k in 0..3 {
+                drop_dead_marks(&mut v, &combat, Some(&script), &sim, None, &parts);
+                assert!(v.kill_end.is_none());
+                assert_eq!(shot(&mut v), Some(VolleyEvent::Shot { mark: k, round: 0 }), "alive: shot {k} is played");
+            }
+            script.rt.as_mut().unwrap().game.extra.entry(TARGET).or_default().dead = true;
+            drop_dead_marks(&mut v, &combat, Some(&script), &sim, None, &parts);
+            if other_last {
+                assert!(v.kill_end.is_none(), "one is left to play");
+                assert_eq!(shot(&mut v), Some(VolleyEvent::Shot { mark: 7, round: 0 }), "the next shot is the other target's");
+            } else {
+                assert!(v.kill_end.is_some() && v.run.as_ref().is_some_and(Run::all_fired), "none is left to play");
+            }
+        }
+    }
+
     #[test]
     fn early_mark_kill_keeps_watched_shot_exposed_when_later_marks_are_dropped() {
         const WEAPON: FormId = FormId(0x600);
@@ -6816,7 +6955,7 @@ mod tests {
 
         // TARGET dies on mark 1; drop_dead_marks skips marks 2 and 3 without advancing `v.started`.
         script.rt.as_mut().unwrap().game.extra.entry(TARGET).or_default().dead = true;
-        drop_dead_marks(&mut v, Some(&script), &sim, None, &parts);
+        drop_dead_marks(&mut v, &Combat::from_forms(Default::default()), Some(&script), &sim, None, &parts);
         assert_eq!(v.started, 1, "dropped marks do not advance started");
         assert!(v.kill_end.is_some());
         assert!(v.run.as_ref().is_some_and(Run::all_fired));
@@ -7554,6 +7693,106 @@ End)"#,
         assert_eq!(aim_part(&legs, None, None), Some(5));
         assert_eq!(aim_part(&legs[..1], None, None), Some(3), "none in sight");
         assert_eq!(aim_part(&[], None, None), None);
+    }
+
+    #[test]
+    fn a_classic_choice_goes_to_its_lowest_type() {
+        // Neither the nearest nor the first: the order of the list says nothing.
+        assert_eq!(fixed_part(&[(3, 9, false), (4, 8, false), (5, 4, false)]), Some(5), "the last");
+        assert_eq!(fixed_part(&[(3, 9, false), (4, 7, false), (5, 8, false)]), Some(4), "in the middle");
+        assert_eq!(fixed_part(&[(3, 9, false), (4, 7, true), (5, 8, false)]), Some(5), "the lowest is hidden");
+        assert_eq!(fixed_part(&[(3, 9, true), (4, 7, true)]), Some(4), "all are");
+        assert_eq!(fixed_part(&[(3, -1, false), (4, 12, false)]), Some(4), "no type comes last");
+        assert_eq!(fixed_part(&[(3, 7, false), (4, 7, false)]), Some(3));
+        assert_eq!(fixed_part(&[]), None);
+    }
+
+    #[test]
+    fn classic_attacks_go_to_the_choices_lowest_type_that_is_there() {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use fnv_phys::RefPose;
+        // A made-up creature: a body and three legs of one side, the lowest type neither the
+        // first in the list, nor the last, nor the nearest.
+        let leg = |kind: &str, side: f32| {
+            let mut l = limb("Left Legs", "LeftMobilityCondition", 60);
+            l.part_type = Some(kind.into());
+            (l, side, 20.0, 50.0, 6.0)
+        };
+        let mut app = classic_two_targets(vec![(limb("Body", "EnduranceCondition", 80), 0.0, 75.0, 110.0, 12.0), leg("Left Leg 2", 0.0), leg("Left Arm 2", -70.0), leg("Left Leg 1", 70.0)]);
+        // The world's box between the eye and leg `q`, so wide to each side.
+        fn block(app: &mut App, id: u32, actor: u32, q: u8, half: f32) {
+            let object = CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Static,
+                layer: layers::STATIC,
+                mass: 0.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Box { half_extents: [2.0, half, 100.0] }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            };
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            let at = phys.world.actor_part_center(actor, q).unwrap();
+            phys.world.add_ref(&RefPose { form_id: id, position: [at[0] * 0.9, at[1] * 0.9, 60.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 }, &[object]);
+            phys.world.update_queries();
+        }
+        // The legs' part and chance, worked out anew.
+        fn legs(app: &mut App) -> (Option<u8>, f32) {
+            app.world_mut().resource_mut::<VatsMode>().preview.built_at = -1.0e9;
+            app.update();
+            let v = app.world().resource::<VatsMode>();
+            let p = v.preview.parts.iter().find(|p| p.spot.part == "Left Legs").unwrap();
+            (p.part, p.spot.chance)
+        }
+        app.world_mut().resource_mut::<VatsMode>().keys.toggle = true;
+        app.update();
+        let actor = app.world().resource::<VatsMode>().selected().unwrap();
+        let (part, open) = legs(&mut app);
+        assert_eq!(part, Some(2));
+        assert!(open > 0.0);
+
+        // A post in the line of fire changes neither the part nor the chance, queued or not.
+        block(&mut app, 0x100, actor, 2, 3.0);
+        assert_eq!(legs(&mut app), (Some(2), open));
+        app.world_mut().resource_mut::<VatsMode>().classic.part = 1;
+        app.update();
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<VatsMode>().keys.mark = true;
+            app.update();
+        }
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.queue.marks().iter().map(|m| m.part).collect::<Vec<_>>(), [Some(2), Some(2)], "two attacks, the same leg");
+        assert!(v.spots.iter().all(|s| s.chance > 0.0));
+
+        // Wholly hidden, it leaves the attack to the next type.
+        block(&mut app, 0x101, actor, 2, 32.0);
+        let (part, chance) = legs(&mut app);
+        assert_eq!(part, Some(3));
+        assert!(chance > 0.0);
+
+        // Gone, a part is no part of the choice; all gone, the choice is.
+        let lose = |app: &mut App, location: i32| {
+            app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.extra.entry(FormId(actor)).or_default().limbs_gone.insert(location, false);
+        };
+        lose(&mut app, 7);
+        assert_eq!(legs(&mut app).0, Some(1));
+        assert_eq!(app.world().resource::<VatsMode>().preview.parts[1].group, [1, 2]);
+        lose(&mut app, 8);
+        lose(&mut app, 4);
+        app.world_mut().resource_mut::<VatsMode>().preview.built_at = -1.0e9;
+        app.update();
+        assert!(app.world().resource::<VatsMode>().preview.parts.iter().all(|p| p.spot.part != "Left Legs"));
+        // And the attacks queued on it are dropped as they are played.
+        app.world_mut().resource_mut::<VatsMode>().keys.accept = true;
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(app.world().resource::<VatsMode>().kill_end.is_some() || app.world().resource::<VatsMode>().phase == Phase::Off);
     }
 
     #[test]
@@ -9141,7 +9380,7 @@ End)"#,
 
         // Now next_mark is 1 (broken object), followed by 2 (detonated mine) and 3 (lost projectile):
         // drop_dead_marks must skip all three and land on mark 4 (living actor).
-        drop_dead_marks(&mut v, Some(&script), &sim, Some(&mines), &ActorParts::default());
+        drop_dead_marks(&mut v, &Combat::from_forms(Default::default()), Some(&script), &sim, Some(&mines), &ActorParts::default());
         let next = match v.run.as_ref() {
             Some(Run::Volley(vo)) => vo.next_mark(),
             _ => None,

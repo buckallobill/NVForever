@@ -161,9 +161,8 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `vats-style`: V.A.T.S. style
 
-- On the page: What the V.A.T.S. key starts. Classic: the world stops while you pick body
-  parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your
-  attacks auto-aim at the lit part.
+- On the page: Classic: the world stops while you pick body parts. Mark and Fire: time
+  crawls while you mark. Real Time: you move, and your attacks auto-aim at the lit part.
 - In full: What the V.A.T.S. key starts. Classic (the default): the world stops, you pick a
   target and its body parts from their chances to hit, then the queued attacks play. Mark and Fire:
   time runs very slowly while you mark targets under the crosshair. Real Time: the
@@ -421,12 +420,13 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 
 ### `gore-shake`: Gore shake
 
-- On the page: On: a body part blown apart near you (a gory kill) shakes the view too. Off:
-  only real explosions shake it.
+- On the page: On: a body part blown apart right by you (a melee or point-blank kill)
+  shakes the view too; one at range never does. Off: only real explosions shake it.
 - In full: A body part blown apart or severed sets off its own small blast, which shook the
   view like an explosion's whenever it went off within about 1,400 units, so many
-  critical kills shook the screen. Off by default; real explosions shake the view either
-  way (the Tweaks tab's Scale Explosion Shake sizes that shake).
+  critical kills shook the screen. On, it is felt within 200 units (about 3 m) of you and
+  no further. Off by default; real explosions shake the view either way (the Tweaks tab's
+  Scale Explosion Shake sizes that shake).
 - Registered in `engine/nvf-play/src/shake.rs`
 
 ## Gameplay › Dialogue
@@ -826,8 +826,11 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   card, Windows' hardware-accelerated GPU scheduling and NVIDIA's frame generation files in
   the dlss folder beside nvforever.exe; frames are generated only while the game's window is in front.
   Latency reduction turns on with either. The HUD and menus are not generated; menus and
-  loading screens show real frames only. Best from 60 real frames a second. Not in the
+  loading screens show real frames only. Best from 60 real frames a second. DLSS chosen while
+  the game runs starts at the next start; Off and FSR 3.1 take effect at once. Not in the
   original.
+- In its place on the page while a DLSS choice waits (#9543): DLSS frame generation starts the
+  next time the game starts; no frames are generated until then.
 - Command-line switches: `--frame-generation`
 - More: docs/design/frame-generation.md, docs/design/dlss-frame-generation.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -1585,8 +1588,8 @@ in `engine/nvf-play/src/pause.rs` (`row_note`, `AUTOMATIC_INPUT_NOTE`) and
 
 ### Match Hip-Fire Speed
 
-- On the page: Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.
-- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
+- On the page: Enter or a click: while you aim, the picture moves with the mouse (or the stick) as far as it does unzoomed, so a scope turns in smaller steps (Monitor Distance 0%, follows the zoom). Disables Aim Sensitivity.
+- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches; worth turning on if the mouse feels jumpy through a scope, #8269) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
 
 ### Aim Sensitivity
 
@@ -1721,13 +1724,15 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 
 ### `sun-shadows`: Sun shadows
 
-- On the page: The sun's shadows: Off, Performance (cheaper outdoors; moving shadows update
-  at half the frame rate) or Quality. The original casts none from the world.
-- In full: The sun's shadows, out to --shadow-distance: Off; Performance (the shadow maps
-  drawn every other frame in three cascades, the farthest every fourth, trees casting
-  shadows only near you, the first-person arms taking the world's shadows: saves frame time
-  outdoors, shadows of moving things update at half the frame rate); or Quality (four
-  cascades, the farther ones drawn less often). The original casts none from the world.
+- On the page: The sun's shadows: Off, Performance (cheaper outdoors; far moving shadows
+  update less often) or Quality. The original casts none from the world.
+- In full: The sun's shadows, out to --shadow-distance: Off; Performance (three cascades,
+  the nearest drawn every frame, the second every other frame, the farthest every fourth,
+  trees casting shadows only near you, the first-person arms taking the world's shadows:
+  saves frame time outdoors, shadows of moving things away from you update at a half or a
+  quarter of the frame rate; the nearest cascade, where you and the people near you shade
+  yourselves, is drawn every frame since #9191, `[design]`); or Quality (four cascades, the
+  farther ones drawn less often). The original casts none from the world.
   Quality by default in the game.
 - Shown as a list since the menu overhaul; an older slider number in the INI still loads as
   the nearest choice.
@@ -2025,6 +2030,20 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - On the page: How strongly the light in the air brightens lit air and darkens shaded air:
   100% is the look as tuned, 0% none.
 - 0 % to 200 % in steps of 10 %, 100 % by default; greyed while Volumetric light is off.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `interior-beams`: Interior light beams (experimental)
+
+- On the page: Daylight through windows shows as soft beams in the air indoors, in place of the flat ray cards. Not in the original.
+- Choices: Off and High. Off is the default in every preset. The row takes effect in the current room.
+- In full: while the row is High, the whole view is drawn through the HDR picture (fp16),
+  indoors and outdoors alike, so going through a door does not switch the camera's picture
+  format; Off gives the view back to the other rows' choice [design, #4698]. So with High the
+  passes that run only on an HDR view (subsurface scattering's screen pass, when that row is
+  on) run outdoors too, as they do with the volumetric clouds or the light in the air.
+- Command-line switches: `--graphics-only` (`interior-beams` is High)
+- Kept in the INI by name (`interior-beams=High`).
+- More: docs/design/room-beams.md
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `physical-pbr`: Physical lighting (experimental)
@@ -2815,13 +2834,15 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Its choices: Anyone, Vote, Host only (the default). A list of three.
 - In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
   script scene that holds the host's movement (an add-on's opening slideshow, the endings'
-  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  slides); an open conversation is none, and Jump's key there skips the spoken line only
+  (#8972). Anyone: the first player's press skips it for the whole party. Vote: each press is
   a vote and it is skipped once more than half the players in the session have pressed; every
   player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
   Host only: only the host's press. The press is Jump while the scene holds the player (Esc
   too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
-  times as fast until it lets the players go, so the game ends up where the scene would have
-  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+  times as fast (less while the host's frames take over 50 ms, down to its own pace) until it
+  lets the players go, so the game ends up where the scene would have left it. The host's row
+  decides for its session; a guest's row is kept for when it hosts.
 - Greyed while Co-op is off.
 - Registered in `engine/nvf-play/src/coop_skip.rs`
 
@@ -2829,7 +2850,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `advanced-movement`: Global Toggle
 
-- On the page: On: the movement switches below act. Off: they don't, as in the original, and each keeps its own choice. Weapon Inertia and Advanced Recoil go by their own switches alone.
+- On the page: On: the movement switches below act. Off: they don't, as in the original, but keep their choices. Weapon Inertia and Advanced Recoil are separate.
 - Command-line switches: `--no-advanced-movement`
 - On by default; with the parts' own defaults none of those under it acts.
 - Until 2026-12-23 it switched Weapon Inertia and Advanced Recoil off too (#9744). An INI saved
@@ -2946,9 +2967,10 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `weapon-inertia`: Weapon Inertia
 
-- On the page: On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they stay still.
+- On the page: On: in first person the arms and weapon lag behind turns and steps, bob, dip, breathe and recoil, heavier weapons more. Off: they only bob with your steps.
 - Command-line switches: `--weapon-sway`, `--no-weapon-sway` (a saved `weapon-sway` is read as this row)
 - On by default (the owner, 2026-11-30, #4682 and #4940: the first-person clips stay as they are and this row bobs the arms where they leave them still; off by default from 2026-11-16).
+- Off, a two-handed weapon or raised fists still dip once a footstep and swing with the stride, as far as a pistol does from its own clips, without the row's lag, dips and weight (the owner, 2026-12-22, #9603; player-body.md §1.4a, the plain bob).
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `animation-smoothing`: Animation Smoothing
@@ -3103,9 +3125,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `seamless-door-transition`: Door transition
 
-- On the page: Instant: a ready door cuts at once; an unready one fades to black. Fade:
-  every door fades to black and back. Fade, door opens a little: the door opens a little
-  as it fades.
+- On the page: Instant: a ready door cuts at once, others fade to black. Fade: every door
+  fades. Fade, door opens a little: it also opens a little as it fades.
 - In full: How a seamless door crossing looks, in three choices. Instant (the default):
   as before the row — a door whose far side is loaded ahead and drawn before takes you
   there at once in the next frame, and any other door fades to black over 0.18 s, stays
@@ -3530,3 +3551,14 @@ resolution: IPv4 `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
 when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
 `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, and Teredo
 `2001::/32`.
+
+## [UI]
+
+INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
+part of the `KNOWN` registry.
+
+- **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
+  ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
+  `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
+  (`0`): MCM's own XML files and scripts run as before. The environment variable
+  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

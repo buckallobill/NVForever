@@ -44,7 +44,7 @@ use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_
 use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d,
     FilterMode, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
-    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
     TextureUsages, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
@@ -81,15 +81,7 @@ pub struct TemporalAa {
     pub params: Vec4,
 }
 
-/// What the GPU gets (`taa.wesl` `Taa`).
-#[derive(Clone, Copy, Default, ShaderType)]
-struct TaaUniform {
-    reproject: Mat4,
-    /// x near, y camera-locked distance, z reset, w unused.
-    params: Vec4,
-    /// x still blend, y moving blend, z fast (pixels), w unused.
-    blend: Vec4,
-}
+use nvf_shader_types::TaaUniform;
 
 pub struct TaaPlugin;
 

@@ -1493,6 +1493,7 @@ fn store_now(world: &World) {
 }
 
 fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
+    let _inside = crate::waits::SETTINGS_FILE.enter();
     guard_write(path, None).map_err(|e| e.to_string())?;
     let old = match std::fs::read_to_string(path) {
         Ok(t) => t,

@@ -44,15 +44,15 @@ Graphics, the launcher on High performance [design].
   the tabs, categories, rows and rules) are the launcher's (`src/catalog.rs`): dev builds
   between releases share a version, the stamp keeps one from showing another build's rows.
   Another build's file still lends its words to the built-in copy (below): a row's label,
-  note, kind and default, and a tab's label, where the key is the same and the label is a
-  real name, not the key; the built-in rows, order and rules stay (`Catalog::load`,
-  `with_game_words`).
+  note, and a tab's label, where the key is the same and the label is a
+  real name, not the key; the built-in rows, order, rules, kinds and defaults stay
+  (`Catalog::load`, `with_game_words`).
   Rows are hidden and greyed as the game's page does it, by
   the same tables (`nvf_settings_layout::SHOWN_WITH`, `NEEDS`, `NEEDS_CHOICE`, the
   controller's rows by `[Controls] Input Device`), live as rows are changed on the page; a
   greyed row keeps its value and says why ("Greyed out: Needs Sun Shadows."). A rule's row
   the INI does not hold yet counts as the game's default for it (the menu file's); with no
-  default known (the built-in copy) the rule holds, so the launcher never greys or hides a row
+  default known the rule holds, so the launcher never greys or hides a row
   the game may not. No tab the launcher shows can have every row hidden (only the game's
   Controls tab can). Greying the game decides from the machine (the
   GPU, DLSS's files, a run's command line) is the game's alone. One hint stands in for it
@@ -71,19 +71,35 @@ Graphics, the launcher on High performance [design].
   older than the file, an update not started yet) it shows its built-in copy: the tabs,
   categories and order from the game's own table (`crates/nvf-settings-layout`, `SECTIONS`,
   which the game's pause menu draws from), the labels and notes from
-  `docs/settings-reference.md` (a test in the game holds the reference to the table; a
-  Tweaks row the reference does not name is shown only while the INI holds it, labelled in
-  sentence case from its key, `tweak-aiming-draws-weapon` as "Aiming draws weapon",
-  `readable_tweak`). A row with no kind
-  from the game goes by the value in the INI: `1`/`0` a switch, `0.50` a
+  `docs/settings-reference.md` (a test in the game holds the reference to the table), and
+  each row's kind, choices and default, with a Tweaks row's words, from a generated file
+  (`crates/nvf-settings-layout/default-menu.json`, #9903): the page as a player's start on a
+  fresh install registers it. A test of the game builds that registry without game data and
+  fails when the file is not it, saying how to write it again
+  (`engine/nvforever/src/settings/default_menu.rs`). A row in neither goes by the value in the INI: `1`/`0` a switch, `0.50` a
   slider (as a percentage, or the step's words for Difficulty; the words can be typed into it too), anything else text; Kill camera, V.A.T.S. style and the Display rows (Resolution as a Window and a Full screen
   list of the chosen display's sizes, Monitor from the displays Windows lists, Display sync,
   Frame rate limit; `src/display.rs`, words and values the game's)
   get their choices as a list (a test checks the engine still has them). A
-  row the game has not written yet shows "game default". There is no tab of the launcher's own: a
+  row the INI does not hold shows its control on the game's default, marked "default", and can
+  be changed like any other; one put back to the default is not written. The rows whose value
+  only this PC, the game's files or the player's answer gives (`defaults::LEFT_OUT`: Quality,
+  the display and language where the launcher cannot list them, sending reports) say "set by
+  the game" with the reason until the INI holds them; in particular **the launcher never offers
+  the reports switch before the player has answered the game's question**. There is no tab of the launcher's own: a
   `[Settings]` key the game's menu does not place (an older build's) is not shown. A slider the player
   moves is fitted onto its steps as the game fits it (from 0, to the thousandth); one only
   drawn keeps the INI's value, so opening a tab changes nothing. Save writes only the changed keys over the file as it is on disk then.
+  **The INI at the first launch** [design: #9903]. A launcher started with no `NVForever.ini`
+  in the home makes it (`launch::ensure_ini`) before it reads anything, so the settings can be
+  changed before the game has been started. It is the text the game's own first write makes
+  (`Config::to_ini`: the heading, `Path=`, `FirstStart=1`) and holds no settings: the defaults
+  stay the game's, a Steam Deck's first start still takes its preset, and nothing in it counts
+  as an answer about reports. An INI that is there, even an empty one, is not touched (the
+  file is opened only if none exists). On Windows a home of an earlier build
+  (`%LOCALAPPDATA%\NVForever`) with settings or saves in it is brought over first as the game
+  does it (`adopt_legacy`), which the game no longer does once the INI is there. A home that
+  cannot be written says so in the message line.
 - **Mods**: two panes, the mod list on the left and tabs on the right, with a splitter between
   them (`[Launcher] ModsSplit`: the list's share of the width in percent, written when the drag
   ends and put back by a double-click; a value that is not a finite number is read as the
@@ -339,7 +355,9 @@ Graphics, the launcher on High performance [design].
   the window only polls, never waits. A game that ended for a lost graphics device (the
   engine's own log lines for it, or a crash report it wrote since the start) is said as a
   graphics driver error, in our own words; one that crashed inside an overlay another program
-  put into it (ReShade, RivaTuner) names it and says what to do (#9767). A program the game started that keeps the pipe
+  put into it (ReShade, RivaTuner, GPU Tweak III) names it and says what to do (#9767); one that
+  ended with `0xC0000006` says that a file could not be read back from the disk and to check
+  the drive (#9936). A program the game started that keeps the pipe
   open delays the end by at most 2 s. While only the game runs the window is not woken
   every second; the watch asks for a repaint when the game ends (#6520 [hypothesis]: a
   window drawing through OpenGL while the driver is reset for the game may stop answering).

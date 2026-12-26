@@ -494,7 +494,7 @@ fn read(
     // rather than completing or resuming later [design, #8933].
     if drinking && wheel.swap_pending() {
         wheel.swap = SwapWait::default();
-        info!("hotkeys: pending weapon swap cancelled, {}", crate::seamless::fade::LockHolder::Drink.why());
+        info!("hotkeys: pending weapon swap cancelled, {}", crate::control::idle_hold_why(idle_hold.as_deref()));
     }
     // A swap waiting for the weapon in hand to go away: the clips of the last frame say
     // whether it has (`crate::combat::WeaponAnim`; no body to time it: at once).

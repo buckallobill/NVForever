@@ -90,6 +90,11 @@ fn position(v: &str, now: f32) -> f32 {
 /// Lay out a credits file (module notes): the items, and the height of the whole.
 /// `height(font)` is the height of a line in font `font`.
 pub fn parse(src: &str, height: impl Fn(u8) -> f32) -> (Vec<Item>, f32) {
+    parse_dyn(src, &height)
+}
+
+#[inline(never)]
+fn parse_dyn(src: &str, height: &dyn Fn(u8) -> f32) -> (Vec<Item>, f32) {
     let (mut x_base, mut y) = (0.0f32, 0.0f32);
     let (mut justify, mut font, mut color) = ('L', 7u8, [255u8, 255, 255, 255]);
     let mut out = Vec::new();

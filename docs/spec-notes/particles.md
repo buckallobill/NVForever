@@ -102,6 +102,9 @@ for models placed in cells (§5: fires, steam, smoke). Code:
   unlit shapes' vertex colours, nif.md §6; the impact dust's 0.27–0.43 greys drew as
   0.57–0.69 when used as linear values, too pale and too visible on walls (owner,
   playtest list 5 item 48)].
+  Converted once, as the mesh is built: the material leaves the shader's own conversion of
+  unlit vertex colours off (`nvf_assets::particles` `take_linear_colors`). Since #2435 both
+  ran, and the dirt dust's 0.27 drew as 0.06: a black cloud at noon [observed].
 
 ## 3. Engine
 
@@ -533,6 +536,24 @@ side it came from by a thousandth of a unit or four `f32` steps at its place,
 whichever is larger (`put_back`) [observed: a logged run at that globe, every escape
 began on the glass's surface; after the change a placed globe tipped on its side keeps
 its snow]. A test runs flakes in a globe placed there, upright and tilted.
+
+Carried (2026-12-21, #9481): a player who grabbed the Goodsprings globe four times and
+dropped it left its flakes scattered about the ground outside the glass [observed: player
+report R-H94EUFHW, NVForever]. Particles live in the world, each with its colliders where
+they were at its birth (`Particle::frame`), so the flakes and their glass stayed behind
+while the drawn globe went on [observed in code]. Now, when a placed model moves, the
+particles inside a spherical collider of its own go with it: their place, velocity and
+colliders are moved and turned as the model was (`particles.rs` `Live::carry_to`), and kept
+on the side of the glass and of the base plane they were on, as each frame's rounding far
+from the origin would take one through in time (`Collider::keep_side`). A bounce is also
+checked against the other colliders in the same step: in the corner of glass and base, the
+glass could put a flake back under the base, in a globe standing still too [observed: a
+simulation of the two colliders, 2 of 3,000 flakes, none since]. They still fall by
+the world's gravity. All other particles stay in the world. In the masters only the snow
+globes have such a collider (the count above) [observed]. That the original's flakes keep
+inside a carried globe is the owner's and the report's expectation; how they move in it
+(at once with the glass, or lagging and swirling) is not known [hypothesis: observer check
+9481-snow-globe-carried].
 
 ### 7.4 References a script enables (97 references; fixed)
 

@@ -208,6 +208,11 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
         BaseData::Activator | BaseData::Furniture => Action::Activate,
         BaseData::LeveledItem(_) | BaseData::Projectile { item: None, .. } => return None,
         BaseData::Projectile { item: Some(_), .. } => Action::Disarm,
+        // A named moveable static (#7011: the skeletons outside Nipton): its name
+        // alone, E does nothing [hypothesis: the player's report; reticle.md §9, observer
+        // check 7011-named-moveable-statics]. Only the collision ray names one
+        // ([`TargetPicker::at`] leaves its render box out).
+        BaseData::Static => Action::Name,
     };
     Some((name, action))
 }
@@ -465,7 +470,7 @@ struct TargetPicker<'a,'w,'s>{
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
-        let phys=self.phys.as_deref_mut();
+        let mut phys=self.phys.as_deref_mut();
         let sim=&mut *self.sim;
         let play=self.play;
         let visuals=self.visuals;
@@ -495,7 +500,7 @@ impl TargetPicker<'_,'_,'_>{
         };
         Some((id, distance))
     });
-    let hit = phys.and_then(|p| {
+    let hit = phys.as_deref_mut().and_then(|p| {
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
@@ -548,6 +553,11 @@ impl TargetPicker<'_,'_,'_>{
     // [design, #5771] While a seamless door holds a second place live only the current
     // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
     let place = here.map(|here| InPlace { here, sim: &*sim });
+    // A talking activator without collision is no target (#9466, simulation.md §5).
+    let intangible = |id: u32| {
+        let talks = sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| f.sig == *b"TACT");
+        talks && phys.as_deref().is_some_and(|p| !p.world.ref_has_body(id))
+    };
     let bounds = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
@@ -556,10 +566,16 @@ impl TargetPicker<'_,'_,'_>{
             return None;
         }
         let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
-        Some((r.0, entry, exit))
+        // Asked last: only of the few boxes the ray enters.
+        (!intangible(r.0)).then_some((r.0, entry, exit))
     });
+    // A named moveable static (`BaseData::Static`, #7011) is named only where the
+    // collision ray meets it: its render box is no candidate, so a dust cloud's box
+    // (RepConFXDustMyst) takes no crosshair, nor a stool's box the
+    // item lying on it [design].
+    let is_static = |id: u32| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| matches!(f.data, BaseData::Static));
     // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
+    let bounds: Vec<pick::BoxSpan> = bounds.filter(|b| !is_static(b.0)).map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
     // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
     // only once the prompt's target is known below, so a handler's
     // GetIsActivationPromptShown answers for this frame's target, not the last frame's
@@ -663,6 +679,10 @@ impl TargetPicker<'_,'_,'_>{
     // name where the template supplies it (playtest list 4, item 20). A destroyed door
     // or activator gives no rollover text (`fnv_game::Game::activation_refused`).
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
+    // What stands behind see-through collision, when it is an activator by its base
+    // (ACTI, TACT, TERM; a terminal's prompt is Access and furniture's base is no
+    // activator, so neither passes `see_through::talk_through` below; #8964).
+    let through_activator = through.filter(|b| !b.is_actor).map(|b| b.actor).filter(|&id| sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| matches!(f.data, BaseData::Activator)));
     let mut describe_once = |id: u32| {
         described
             .entry(id)
@@ -776,7 +796,13 @@ impl TargetPicker<'_,'_,'_>{
     let picked = pick::to_load_twin(picked, plain, twin, |id| describe_once(id).is_some());
     // Nothing offered and the ray stopped on bars: talk to whoever stands behind them
     // (#3233). Only Talk passes; GetCrosshairRef (above) stays the first collision hit.
-    let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));
+    // An activator (ACTI, TACT) by its own collision passes too (#8964: Harold's Heart in its
+    // roots); E activates it as usual.
+    let (picked, through) = see_through::talk_through(picked, through, REACH, |id, actor| match describe_once(id) {
+        Some((_, Action::Talk)) => actor,
+        Some((_, Action::Activate)) => !actor && Some(id) == through_activator,
+        _ => false,
+    });
     let chosen = picked.and_then(|p| describe_once(p.form_id).map(|d| (p, d)));
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let chosen = chosen.map(|(Pick { form_id, distance, source }, (name, action))| {
@@ -1108,12 +1134,15 @@ pub fn water_label(name: &str, h2o: Option<f64>) -> String {
 pub const HOLD_ACTIVATE: f32 = 0.5;
 
 /// Seconds between two sips from a water source (#5896) [hypothesis: the original paces
-/// drinking, about one sip a second; observer check 5896-drinking-pace].
+/// drinking, about one sip a second; observer check 5896-drinking-pace]. Where the drinking
+/// animation plays (about 2.4 s) it holds the player until it ends, and that sets the pace
+/// (#8582); this is the pace where none plays.
 pub const SIP_SECONDS: f32 = 1.0;
 
 /// The pace of drinking from water sources (#5896): a press drinks once, and no sooner
 /// than [`SIP_SECONDS`] after the last sip, so tapping faster drinks no faster; Activate
-/// held on the same water source drinks again every [`SIP_SECONDS`]. Before, every press
+/// held on the same water source drinks again every [`SIP_SECONDS`], or once the drinking
+/// animation has let the player go when that is later (#10051). Before, every press
 /// was a whole drink (presses 0.09 s apart in a report) and holding did nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SipPace {
@@ -1123,8 +1152,14 @@ pub struct SipPace {
 
 impl SipPace {
     /// Whether the player drinks from `source` now: `pressed` Activate was pressed this
-    /// frame, `down` it is held; `now` in seconds. A sip taken is remembered.
-    pub fn sip(&mut self, source: u32, pressed: bool, down: bool, now: f32) -> bool {
+    /// frame, `down` it is held; `now` in seconds. A sip taken is remembered. While the
+    /// player's movement is `locked` (the last drink's animation, a script) nothing can be
+    /// activated: a held key asks for nothing, and a press goes on to be turned down with
+    /// the lock's reason, no sip.
+    pub fn sip(&mut self, source: u32, pressed: bool, down: bool, locked: bool, now: f32) -> bool {
+        if locked {
+            return pressed;
+        }
         let ready = self.last.is_none_or(|(_, at)| now - at >= SIP_SECONDS);
         let held_on = down && self.last.is_some_and(|(id, _)| id == source);
         let drink = ready && (pressed || held_on);
@@ -1132,6 +1167,13 @@ impl SipPace {
             self.last = Some((source, now));
         }
         drink
+    }
+
+    /// A script refused the drink (`ShowOff:OnPreActivate`): nothing was drunk, so there is
+    /// no sip to wait out and the hold does not ask again each second [design, #9280: a
+    /// mod that fills a bottle instead does so once a press].
+    pub fn refused(&mut self) {
+        self.last = None;
     }
 
     /// Activate let go or the crosshair off the water: a hold no longer goes on drinking.
@@ -1308,7 +1350,7 @@ pub(crate) fn activate(
             let down = input.pressed(crate::bindings::Control::Activate);
             let now = elapsed;
             let pressed = pressed_now;
-            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), now);
+            pressed_now = sips.sip(t.form_id, pressed, down && needs_hold.is_none(), locks.as_deref().is_some_and(|l| l.movement), now);
             if pressed && !pressed_now {
                 debug!("activate 0x{:08X} {}: still drinking ({SIP_SECONDS} s a sip)", t.form_id, t.name);
             } else if pressed_now && !pressed {
@@ -1424,7 +1466,10 @@ pub(crate) fn activate(
         }
     }
     // Code Mods 0.2 Phase 2C: custom `[E]` activator prompts & programmatic dialogue roots.
-    if let Some(ref bridge2c) = p2c {
+    // A teammate keeps its companion wheel instead: E opens the wheel (its authored
+    // commands stay) and the wheel's Talk opens the dialogue root (#9728).
+    let wheel_first = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.has_companion_wheel(FormId(t.form_id)));
+    if let Some(bridge2c) = p2c.as_deref().filter(|_| !wheel_first) {
         let base_id = sim.base_of(t.form_id).map(|f| f.0);
         let guest_ref_id = bridge2c.resolve_bridge_ref(t.form_id);
         if let Some(prompt) = bridge2c.activator_prompt(t.form_id, base_id) {
@@ -1608,9 +1653,10 @@ pub(crate) fn activate(
     let before = sim.world.peek(FormId::PLAYER_REF).map(|p| (p.cell, p.pos, p.rot));
     // The player's Quick Use tweak: Shift held as an item is taken [design: docs/design/tweaks.md].
     let quick = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quick_use) && input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    // Picked through bars or a fence (#3233, [`see_through`]): E only opens the
-    // conversation; no OnActivate block, perks' choices, companion wheel or waking.
-    if let Some(bars) = t.through {
+    // Talked to through bars or a fence (#3233, [`see_through`]): E only opens the
+    // conversation; no OnActivate block, perks' choices, companion wheel or waking. An
+    // activator reached through them (#8964) is activated as usual below.
+    if let Some(bars) = t.through.filter(|_| t.action == Action::Talk) {
         match crate::script::talk_by_hand(script.map(|s| s.into_inner()), &mut sim, t.form_id) {
             Ok(crate::script::ByHand::Talk(_)) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): a conversation started", t.form_id, t.name),
             Ok(crate::script::ByHand::Greeted) => info!("activate 0x{:08X} {} (Talk through 0x{bars:08X}): it said its greeting, no conversation", t.form_id, t.name),
@@ -1675,6 +1721,9 @@ pub(crate) fn activate(
             return;
         }
         Ok(crate::script::ByHand::Refused) => {
+            if t.action == Action::Drink {
+                sips.refused();
+            }
             log_refused_activation(t, script.as_deref_mut(), &mut sim, recipes_before);
             return;
         }

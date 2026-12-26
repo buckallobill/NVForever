@@ -326,7 +326,7 @@ fn draw(mut commands: Commands, geometry: Res<Geometry>, state: Res<ModelTouch>,
         commands.spawn((Visual, VisualButton(button.page), UiTargetCamera(frame.camera), Node { position_type: PositionType::Absolute, left: px(r.min.x/frame.scale), top: px(r.min.y/frame.scale), width: px(r.width()/frame.scale), height: px(r.height()/frame.scale), border: UiRect::all(px((if pressed { 3.0 } else { 1.0 })/frame.scale)), align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
             BorderColor::all(nvf_play::interface::pipboy_amber(255.0).with_alpha(if pressed { 1.0 } else { 0.55 })),
             BackgroundColor(Color::srgba(0.02, 0.025, 0.02, if pressed { 0.65 } else { 0.2 })), GlobalZIndex(1800), Pickable::IGNORE))
-            .with_children(|p| { p.spawn((VisualCaption, Text::new(button.page.title()), TextFont { font_size: FontSize::Px(12.0/frame.scale), ..default() }, TextColor(nvf_play::interface::pipboy_amber(255.0)), Pickable::IGNORE)); });
+            .with_children(|p| { p.spawn((VisualCaption, Text::new(button.page.title_latin()), TextFont { font_size: FontSize::Px(12.0/frame.scale), ..default() }, TextColor(nvf_play::interface::pipboy_amber(255.0)), Pickable::IGNORE)); });
     }
 }
 fn paint_graphics(options:Res<super::pipboy_options::Options>,state:Res<ModelTouch>,mut buttons:Query<(&VisualButton,&mut BackgroundColor,&mut BorderColor),With<Visual>>,mut captions:Query<&mut TextColor,With<VisualCaption>>) {

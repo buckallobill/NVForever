@@ -56,8 +56,8 @@
 //! (the broad-phase refreshes, `fnv_phys::RefreshStats`) and
 //! `ai-counts: secs=<s> frames=<n> think=<n> path_searches=<n> …` (the residents' AI work).
 //! Every field is `key=value`; the keys are listed in [`phys_refresh_line`] and
-//! [`ai_counts_line`]. Without the variable nothing is logged and the AI counters (here,
-//! `fnv_nav::path::probe` and `fnv_ai::apart::probe`) are not touched.
+//! [`ai_counts_line`]. Without the variable nothing is logged and the AI counters (here and
+//! `fnv_ai::apart::probe`) are not touched; `fnv_nav::path::probe` counts always.
 
 use bevy::log::tracing::field::{Field, Visit};
 use bevy::log::tracing::span::{Attributes, Id};
@@ -362,8 +362,7 @@ impl Plugin for ProfilePlugin {
         }
         if counts_on() {
             info!("test aid NVF_PLAY_TEST_PROFILE_COUNTS: physics refresh and AI counts every {} s", interval().unwrap_or(COUNTS_SECONDS));
-            // The library counters count only from here, like `ai_count`.
-            fnv_nav::path::probe::enable();
+            // This library counter counts only from here, like `ai_count`; `fnv_nav`'s always.
             fnv_ai::apart::probe::enable();
             app.add_systems(Last, report_counts);
         }
@@ -1667,11 +1666,21 @@ pub(crate) fn threads_line(before: &[ThreadCpu], after: &[ThreadCpu], frames: u3
     format!("cpu time by thread: {} ms a frame ({threads} threads{changed})", groups.join(", "))
 }
 
+/// The processor time each group used between two samples, whole seconds and tenths, for the
+/// stall watch (stall_watch.rs): the main and render threads always, the others from 0.1 s.
+pub(crate) fn threads_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> String {
+    let (secs, _) = thread_group_secs(before, after);
+    let groups: Vec<String> =
+        THREAD_GROUPS.iter().zip(secs).filter(|((g, _), s)| matches!(*g, "main" | "render") || *s >= 0.05).map(|((g, _), s)| format!("{g} {s:.1}")).collect();
+    groups.join(", ")
+}
+
 /// Every thread of the process with its name and processor time so far: a Toolhelp
 /// snapshot of the threads, then each one opened for `GetThreadTimes` and
 /// `GetThreadDescription` (which std's `thread::Builder::name` sets) and closed. A thread
 /// that ended between the snapshot and its opening is left out. Costs a snapshot of the
-/// machine's threads, so it is only called by the frame-time aid, once a window.
+/// machine's threads, so it is only called by the frame-time aid, once a window, and by the
+/// stall watch while no frame comes (stall_watch.rs).
 #[cfg(windows)]
 pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE};

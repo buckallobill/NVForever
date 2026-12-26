@@ -91,6 +91,9 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    use crate::nvf_waits::{render_stage, RENDER_PART};
+    RENDER_PART.set(render_stage::RECORD);
+    let _drawing = crate::nvf_waits::DRAWING.enter();
     world.run_schedule(RenderGraph);
 
     {
@@ -103,6 +106,7 @@ pub fn render_system(
         crate::view::screenshot::submit_screenshot_commands(world, screenshot_state, &mut encoder);
         crate::gpu_readback::submit_readback_commands(world, &mut encoder);
 
+        let _inside = crate::nvf_waits::SUBMIT.enter();
         render_queue.submit([encoder.finish()]);
     }
 
@@ -135,6 +139,7 @@ pub fn render_system(
     }
 
     crate::view::screenshot::collect_screenshots(world);
+    RENDER_PART.set(render_stage::CLEANUP);
 }
 
 wgpu_wrapper! {

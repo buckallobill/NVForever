@@ -87,6 +87,8 @@ fn combat_snap_app(snap: BulletSnap) -> App {
     let combat = Combat {
         forms,
         rules: Rules::defaults(),
+        settings_at: None,
+        settings_revision: 0,
         tuning: CombatTuning::default(),
         weapon: None,
         equipped: None,

@@ -1528,6 +1528,15 @@ pub(crate) fn needs_cjk_line(face: &Face, line: &Line) -> bool {
     crate::cjk_font::enabled() && line.glyphs.iter().any(|g| face.font.needs_cjk_fallback(g.ch))
 }
 
+/// Whether an outline font draws a letter of the line, the face having no picture for it.
+pub(crate) fn needs_outline_line(face: &Face, line: &Line) -> bool {
+    line.glyphs.iter().any(|g| outline(face, g).is_some()) || needs_cjk_line(face, line)
+}
+
+fn outline(face: &Face, placed: &fnv_font::Placed) -> Option<(crate::cjk_font::GlyphKey, std::sync::Arc<crate::cjk_font::Raster>)> {
+    crate::cjk_font::lookup(face.font.placed_outline(placed)?, face.font.size, face.font.bold_outlines())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_marked(
     p: &mut ChildSpawnerCommands,
@@ -1556,7 +1565,7 @@ fn draw_marked(
         });
         return;
     }
-    if !needs_cjk_line(face, line) {
+    if !needs_outline_line(face, line) {
         set_bevy_line(p, face, line.text_spaced(&face.font), x, base, color, mark);
         return;
     }
@@ -1583,12 +1592,13 @@ fn draw_marked(
     let shift = face.vector.as_ref().map_or(0.0, |v| v.shift);
     for &placed in &line.glyphs {
         let mut native = placed;
+        if let Some((key, glyph)) = outline(face, &placed) {
+            flush(p, &mut run, start);
+            let place = face.font.outline_place(placed.ch, glyph.metrics);
+            set_cjk_glyph(p, key, glyph, place, x + shift + placed.x, base, 1.0, color, mark.clone(), halo);
+            continue;
+        }
         if face.font.needs_cjk_fallback(placed.ch) {
-            if let Some((key, glyph)) = crate::cjk_font::lookup(placed.ch, face.font.size) {
-                flush(p, &mut run, start);
-                set_cjk_glyph(p, key, glyph, x + shift + placed.x, base, 1.0, color, mark.clone(), halo);
-                continue;
-            }
             native.ch = '?';
         }
         if run.glyphs.is_empty() {
@@ -1660,7 +1670,7 @@ pub fn dark_ink(color: Color) -> bool {
 }
 
 /// Draw one bitmap glyph starting at `x` and standing on `base`. Its offsets and ink
-/// are in the face's units multiplied by `scale`. A missing CJK glyph can use an outline
+/// are in the face's units multiplied by `scale`. A missing glyph can use an outline
 /// atlas entry with precisely the metrics used in layout.
 #[allow(clippy::too_many_arguments)]
 pub fn set_glyph(
@@ -1688,11 +1698,10 @@ fn set_bitmap_glyph(
     mark: impl Bundle,
     halo: Option<Entity>,
 ) {
-    if face.font.needs_cjk_fallback(placed.ch) {
-        if let Some((key, glyph)) = crate::cjk_font::lookup(placed.ch, face.font.size) {
-            set_cjk_glyph(p, key, glyph, x, base, scale, color, mark, halo);
-            return;
-        }
+    if let Some((key, glyph)) = outline(face, placed) {
+        let place = face.font.outline_place(placed.ch, glyph.metrics);
+        set_cjk_glyph(p, key, glyph, place, x, base, scale, color, mark, halo);
+        return;
     }
     let Some((image, size)) = &face.image else {
         return;
@@ -1732,6 +1741,7 @@ fn set_cjk_glyph(
     p: &mut ChildSpawnerCommands,
     key: crate::cjk_font::GlyphKey,
     raster: std::sync::Arc<crate::cjk_font::Raster>,
+    g: fnv_font::Glyph,
     x: f32,
     base: f32,
     scale: f32,
@@ -1739,7 +1749,6 @@ fn set_cjk_glyph(
     mark: impl Bundle,
     halo: Option<Entity>,
 ) {
-    let g = raster.metrics;
     if !g.drawn() {
         return;
     }

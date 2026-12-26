@@ -3,7 +3,7 @@ name = "mesh-terrain-blend-live"
 source = "[design] #2661: the Graphics row mesh-terrain-blend switched on and off on the settings page while the game runs, no restart: on, the shapes and cells already drawn are taken in and the cache bakes; off, every converted shape gets its ordinary material back and nothing more is baked (engine/nvforever/src/mesh_terrain_blend.rs follow_setting, stop, close_gate; world.rs blend_backfill; terrain_surface.rs backfill_cells)"
 note = "the row starts off (a test run's vanilla look); it is flipped on at 11 s and off again at 22 s, each time on the settings page"
 areas = ["rendering", "terrain", "settings"]
-paths = ["engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain.*", "engine/nvforever/src/world.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings_layout.rs"]
+paths = ["engine/nvf-shader-types/src/lib.rs", "engine/nvforever/src/mesh_terrain_blend.rs", "engine/nvforever/src/terrain_surface.*", "engine/nvforever/src/terrain_surface_mips.wgsl", "engine/nvforever/src/terrain.*", "engine/nvforever/src/world.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/settings_layout.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:12,21:23", NVF_PLAY_TEST_SETTINGS = "11:mesh-terrain-blend,22:mesh-terrain-blend" }
 args = ["--play", "--cell", "Goodsprings", "--hour", "12.5", "--no-voice", "--no-messages"]
 run_seconds = 26

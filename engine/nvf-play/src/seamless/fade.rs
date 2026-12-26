@@ -326,6 +326,8 @@ pub enum LockHolder {
     Crossing,
     /// The player's drink, while its activation idle plays (`control::IdleHold`, #8933).
     Drink,
+    /// The player's Cannibal act (`control::HeldBy::Devour`, #9523).
+    Devour,
 }
 
 impl LockHolder {
@@ -335,6 +337,7 @@ impl LockHolder {
             LockHolder::Script => "a script has disabled the player's controls",
             LockHolder::Crossing => "a seamless door is moving the player",
             LockHolder::Drink => "the player is drinking",
+            LockHolder::Devour => "the player is devouring a corpse",
         }
     }
 }
@@ -346,12 +349,13 @@ pub type LockSources<'w> = (Option<Res<'w, ControlLocks>>, Option<Res<'w, Held>>
 /// Who holds `group` (`control::group`), locked now: the crossing, when it holds the controls
 /// (`hold`), `group` is in [`HELD`], and either the pre-crossing snapshot left `group` free
 /// or the player's drink added it (since the drink nests inside the crossing's snapshot);
-/// else the player's drink, when it added the group (`idle`, #8933); else a script.
+/// else the player's drink or Cannibal act, when it added the group (`idle`, #8933,
+/// #9523); else a script.
 pub fn lock_holder(hold: Option<&Held>, idle: Option<&crate::control::IdleHold>, group: usize) -> LockHolder {
     let drink_added = idle.and_then(|i| i.added).is_some_and(|added| added.flags()[group]);
     match hold.and_then(|h| h.0) {
         Some(own) if HELD.flags()[group] && (!own.flags()[group] || drink_added) => LockHolder::Crossing,
-        _ if drink_added => LockHolder::Drink,
+        _ if drink_added => idle.map_or(LockHolder::Drink, |i| i.by.holder()),
         _ => LockHolder::Script,
     }
 }
@@ -1063,13 +1067,13 @@ mod tests {
         use crate::control::group::{FIGHTING, LOOKING, MOVEMENT, PIPBOY, ROLLOVER};
         use crate::control::IdleHold;
         let drink_bits = ControlLocks { movement: true, pipboy: true, looking: true, ..ControlLocks::default() };
-        let drink = IdleHold { added: Some(drink_bits), frozen: None };
+        let drink = IdleHold { added: Some(drink_bits), frozen: None, ..Default::default() };
         assert_eq!(lock_holder(None, Some(&drink), MOVEMENT), LockHolder::Drink);
         assert_eq!(lock_holder(None, Some(&drink), PIPBOY), LockHolder::Drink);
         assert_eq!(lock_holder(None, Some(&drink), LOOKING), LockHolder::Drink);
         assert_eq!(lock_holder(None, Some(&drink), ROLLOVER), LockHolder::Script, "not one the drink holds");
         // A script locked movement itself: the drink added only looking and Pip-Boy.
-        let only_look = IdleHold { added: Some(ControlLocks { looking: true, ..ControlLocks::default() }), frozen: None };
+        let only_look = IdleHold { added: Some(ControlLocks { looking: true, ..ControlLocks::default() }), frozen: None, ..Default::default() };
         assert_eq!(lock_holder(None, Some(&only_look), MOVEMENT), LockHolder::Script);
         assert_eq!(lock_holder(None, Some(&IdleHold::default()), MOVEMENT), LockHolder::Script, "no drink");
         // Overlapping crossing and drink: crossing's snapshot holds the drink's bits (plus any
@@ -1082,7 +1086,7 @@ mod tests {
         assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), ROLLOVER), LockHolder::Crossing);
         assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), FIGHTING), LockHolder::Script, "not in HELD");
         // With a script-owned Pip-Boy bit: drink added only movement and looking, so Pip-Boy is Script.
-        let drink_no_pipboy = IdleHold { added: Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }), frozen: None };
+        let drink_no_pipboy = IdleHold { added: Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }), frozen: None, ..Default::default() };
         assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink_no_pipboy), MOVEMENT), LockHolder::Crossing);
         assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink_no_pipboy), PIPBOY), LockHolder::Script);
         assert_eq!(LockHolder::Drink.why(), "the player is drinking");

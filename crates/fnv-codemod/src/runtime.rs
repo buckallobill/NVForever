@@ -63,27 +63,7 @@ mod wasi;
 use epoch::{TickerLease, TICKERS};
 use visual_log::{SharedLog, VisualLog};
 
-wasmtime::component::bindgen!({
-    path: "../../schemas/codemod/wit",
-    world: "code-mod-host",
-    imports: {
-        "nvforever:api/forms": async | trappable,
-        "nvforever:api/refs": async | trappable,
-        "nvforever:api/actors": async | trappable,
-        "nvforever:api/inventory": async | trappable,
-        "nvforever:api/quests": async | trappable,
-        "nvforever:api/globals": async | trappable,
-        "nvforever:api/script": async | trappable,
-        "nvforever:api/random": trappable,
-        "nvforever:api/storage": trappable,
-        "nvforever:api/ui": async | trappable,
-        "nvforever:api/config": trappable,
-        "nvforever:api/visual-bones": trappable,
-        "nvforever:api/nif-data": trappable,
-        "nvforever:api/world-query": trappable,
-    },
-    exports: { default: async },
-});
+pub use fnv_codemod_wit::v01::*;
 
 use nvforever::api::{codemod, game_time, log, random, storage, types};
 

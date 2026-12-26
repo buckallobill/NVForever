@@ -141,6 +141,18 @@ pub struct ItemOverride {
     pub health: Option<i32>,
 }
 
+impl ItemOverride {
+    /// What of it a hit on worn armour reads: slots, DT, DR and full health.
+    fn armor_figures(&self) -> (Option<u32>, Option<f32>, Option<f32>, Option<i32>) {
+        (self.slots, self.armor_dt, self.armor_dr, self.health)
+    }
+}
+
+fn next_armor_override_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The offset across the ground, from the player's position, of place `slot` around a
 /// player facing `heading` (z rotation): ring `slot / PLAYER_DROP_RING`, in it straight
 /// ahead first, then alternately right and left of it a step further round, the last one
@@ -728,6 +740,8 @@ pub struct World<'a> {
     /// `SetArmorClass`, `SetIsPowerArmor`, `SetIsPlayable`, `SetArmorDT`,
     /// `SetArmorArmorRating`, `SetWeight`, `SetObjectHealth`). Not saved.
     item_overrides: BTreeMap<FormId, ItemOverride>,
+    /// [`World::armor_override_revision`].
+    armor_override_rev: u64,
     /// Game settings changed at run time (the console's `SetGameSetting`), by lower-case
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
@@ -869,6 +883,7 @@ impl<'a> World<'a> {
             created_inventory_sources: BTreeMap::new(),
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
+            armor_override_rev: 0,
             setting_changes: BTreeMap::new(),
             settings_generation: 0,
             power_armor_training: false,
@@ -1625,12 +1640,29 @@ impl<'a> World<'a> {
 
     /// Replace `item`'s session-only [`ItemOverride`].
     pub fn set_item_override(&mut self, item: FormId, ov: ItemOverride) {
-        self.item_overrides.insert(item, ov);
+        self.mutate_item_override(item, |o| *o = ov);
     }
 
     /// Mutate `item`'s session-only [`ItemOverride`], creating a default entry if needed.
     pub fn mutate_item_override(&mut self, item: FormId, f: impl FnOnce(&mut ItemOverride)) {
-        f(self.item_overrides.entry(item).or_default());
+        let o = self.item_overrides.entry(item).or_default();
+        let before = o.armor_figures();
+        f(o);
+        if o.armor_figures() != before {
+            self.armor_override_rev = next_armor_override_revision();
+        }
+    }
+
+    /// Changes whenever an item override gives armour another slot mask, DT, DR or full
+    /// health (never the same in two worlds; 0 while none did), so a reader can poll it
+    /// every frame.
+    pub fn armor_override_revision(&self) -> u64 {
+        self.armor_override_rev
+    }
+
+    /// Every session-only [`ItemOverride`], by item (`TempCloneForm` copies by their own ID).
+    pub fn item_overrides(&self) -> impl Iterator<Item = (FormId, &ItemOverride)> {
+        self.item_overrides.iter().map(|(id, o)| (*id, o))
     }
 
     /// Effective biped slot mask (`BMDT/biped_flags`) for `item`, honoring session overrides.
@@ -3087,7 +3119,35 @@ impl<'a> World<'a> {
         if !id.is_dynamic() || self.refs.contains_key(&id) || self.placed.get(id).is_some() {
             return Err(SimError::Taken(id));
         }
-        self.put_new(id, base, cell, pos, rot, 1)
+        let made = self.put_new(id, base, cell, pos, rot, 1)?;
+        // A guest's pre-join save may have retired this number. Only a successful
+        // placement supersedes that tombstone. A save cannot contain both (#9436).
+        self.deleted_created.remove(&id);
+        Ok(made)
+    }
+
+    /// Keep only the tombstone of a created reference that is deleted, as a save does
+    /// ([`Snapshot::deleted_created`]), so [`World::place_as`] can use its number in the
+    /// session that deleted it too [design]. Whether it was one.
+    pub fn retire_deleted(&mut self, id: FormId) -> bool {
+        if !id.is_dynamic() || self.transient_refs.contains(&id) {
+            return false;
+        }
+        let Some(base) = self.refs.get(&id).filter(|s| s.deleted).map(|s| s.base) else { return false };
+        if let Some(t) = self.touched.as_mut() {
+            t.insert(id);
+        }
+        self.refs.remove(&id);
+        self.touched_refs.insert(id);
+        self.sorted_refs.remove(&id);
+        self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id);
+        self.non_actor_created.remove(&id);
+        self.note_presence(Some(id));
+        self.ref_levels.remove(&id);
+        self.temporary_scene_ref_models.remove(&id);
+        self.note_dynamic_touch(id, None);
+        self.deleted_created.insert(id, base);
+        true
     }
 
     /// Move the dynamic counter to at least `next`: references created from now on are
@@ -3487,6 +3547,9 @@ impl<'a> World<'a> {
                 Outcome::Disarmed { item: *item, placed: Some(placed) }
             }
             BaseData::Projectile { item: None, .. } => Outcome::NoDefault { sig: "PROJ".into() },
+            // A named moveable static has no default action, as when it was no base form
+            // (docs/spec-notes/reticle.md §9).
+            BaseData::Static => Outcome::NoDefault { sig: "MSTT".into() },
         };
         Ok(done(outcome, unlocked_with))
     }

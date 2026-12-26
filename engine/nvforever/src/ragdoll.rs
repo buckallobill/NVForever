@@ -16,6 +16,8 @@
 //! - Where a corpse came to rest is remembered by reference ([`Ragdolls::rest`]): a
 //!   corpse whose ground unloads, or that is drawn again later, is put back there at rest
 //!   instead of falling again [design: the original keeps corpse poses in its saves].
+//! - A corpse a script moves (MoveTo, SetPos) goes there in the pose it lies in and falls
+//!   to rest there ([`move_bodies`], #6119).
 //! - A corpse that is hidden (a script disabled or deleted its reference) leaves the
 //!   physics world.
 //! - A corpse that gets under the terrain is lifted back above it (a guard, as for the
@@ -53,26 +55,19 @@ use std::sync::Arc;
 
 /// A corpse this far under the terrain has fallen through it, game units; it is put back
 /// this far above it, at most [`MAX_LIFTS`] times.
-/// A ragdoll whose bones all move slower than [`CALM_SPEED`] (game units per second)
-/// and turn slower than [`CALM_SPIN`] (radians per second) for [`CALM_TIME`] seconds
+/// A ragdoll whose bones are all calm (`fnv_phys::ragdoll::calm`: slower than
+/// [`CALM_SPEED`] and [`CALM_SPIN`], net over windows of [`CALM_WINDOW`] seconds; a short
+/// bone may turn faster) for [`CALM_TIME`] seconds, or going nowhere for as long,
 /// settles for [`MIN_SETTLE`] (unless it is all but still, [`CALM_QUIET`]) and is then set
 /// at rest (`PhysWorld::set_ragdoll_at_rest`:
 /// held where it lies until a hit or a blast): joints resting against their limits can
 /// keep a corpse creeping below what the eye sees but above what the physics engine calls
-/// rest.
-///
-/// The speeds are the bones' net motion over windows of [`CALM_WINDOW`] seconds, not the
-/// bodies' velocities: a limb pressed between the ground and a joint limit shivers, its
-/// velocity flipping from step to step at up to several radians per second while it goes
-/// nowhere, and read from the velocities such a corpse never came to rest
-/// (docs/spec-notes/ragdoll.md §4 "Rest").
-pub const CALM_SPEED: f32 = 12.0;
-pub const CALM_SPIN: f32 = 0.6;
-pub const CALM_TIME: f32 = 1.5;
-pub const CALM_WINDOW: f32 = 0.25;
+/// rest (docs/spec-notes/ragdoll.md §4 "Rest").
+pub(crate) use fnv_phys::ragdoll::calm::{net_motion, CALM_SPEED, CALM_SPIN, CALM_TIME, CALM_WINDOW};
+use fnv_phys::ragdoll::calm;
 
-/// A calm ragdoll whose fastest bone moved and turned less than this share of
-/// [`CALM_SPEED`] and [`CALM_SPIN`] over the last window is held at rest at once; one
+/// A calm ragdoll whose bones all stayed under this share of the calm rule's limits
+/// (`calm::all_under`) over the last window is held at rest at once; one
 /// still moving more settles for [`MIN_SETTLE`] first [design, 2026-11-11: 3 units and
 /// 0.15 radians a second do not show stopping].
 pub const CALM_QUIET: f32 = 0.25;
@@ -166,6 +161,13 @@ pub struct Ragdolls {
     /// just after they died were set at rest knelt upright, "after 0.0 s of physics",
     /// otherwise) [observed: buckallobill, in game, FNV 1.4.0.525].
     pub falling: HashSet<u32>,
+    /// The dead a script moved, and where to, until [`move_bodies`] has taken them there.
+    pub(crate) moved: Vec<(u32, [f32; 3])>,
+    /// Those [`move_bodies`] took along this frame: [`start`] leaves them until the next,
+    /// when one put in a place that is not drawn is known to be hidden. Built here for that
+    /// one frame, it would lie at the other place's coordinates in this one, and lose its
+    /// pose when found hidden ([`pose`]).
+    just_moved: HashSet<u32>,
     pub started: usize,
     pub restored: usize,
     pub rested: usize,
@@ -225,6 +227,10 @@ pub struct Ragdolls {
 struct Calm {
     speed: f32,
     spin: f32,
+    /// Over the last window a bone was not calm (`calm::all_calm`); all were under
+    /// [`CALM_QUIET`] of its limits.
+    moving: bool,
+    quiet: bool,
     /// The body (by bone name) that turned fastest over the last calm window.
     spinner: String,
     longest: f32,
@@ -361,7 +367,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -424,6 +430,8 @@ pub struct Corpse {
     /// the seconds since.
     since: Vec<Option<Iso>>,
     window: f32,
+    /// Its last windows' poses, for whether it is going nowhere (`calm::Past`).
+    past: calm::Past,
     /// Seconds awake since it started or was roused, and what woke it (which time limit
     /// it has).
     awake: f32,
@@ -502,6 +510,27 @@ impl Corpse {
     pub fn body_bones(&self) -> &[usize] {
         &self.bones
     }
+
+    /// Its ragdoll is not built again, and it is shown dead without it: it fell through the
+    /// ground too often, its pose was torn apart, or it could not be built. Not one waiting
+    /// for the ground under it, or set aside while the player is in another place.
+    pub fn given_up(&self) -> bool {
+        !self.live && self.laid_out && self.lifts > MAX_LIFTS
+    }
+
+    /// One whose ragdoll (of no bodies) is in the world.
+    #[cfg(test)]
+    pub(crate) fn in_the_world() -> Corpse {
+        Corpse { live: true, ..Default::default() }
+    }
+
+    /// Drop its ragdoll for good, as a build that fails does.
+    #[cfg(test)]
+    pub(crate) fn give_up(&mut self) {
+        self.live = false;
+        self.laid_out = true;
+        self.lifts = MAX_LIFTS + 1;
+    }
 }
 
 pub struct RagdollPlugin;
@@ -509,7 +538,7 @@ pub struct RagdollPlugin;
 impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Ragdolls>()
-            .add_systems(Update, pose.after(nvf_play::PlaySet::Physics).run_if(resource_exists::<PhysState>))
+            .add_systems(Update, (move_bodies, pose).chain().after(nvf_play::PlaySet::Physics).run_if(resource_exists::<PhysState>))
             .add_systems(PostUpdate, start.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<PhysState>))
             .add_systems(Last, report);
         app.world_mut().resource_mut::<Ragdolls>().fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
@@ -645,11 +674,12 @@ fn start(
 ) {
     let global = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity))
         .or_else(|| globals.get(entity).ok());
+    let just_moved = std::mem::take(&mut ragdolls.just_moved);
     for (any, mut c, mut dying, limbs, vis, lo, mut t) in &mut corpses {
         // Placed actors only: the player's body (`death_cam.rs`) has no death pose here.
         let actor = any.0.is_some();
         let rig = rig_of(any);
-        if c.live || !vis.get() {
+        if c.live || !vis.get() || just_moved.contains(&rig.reference) {
             continue;
         }
         // Set aside in another place (`pose`): built again only once the player is back
@@ -765,6 +795,7 @@ fn start(
         c.settled = false;
         c.calm = 0.0;
         c.since.clear();
+        c.past.clear();
         c.window = 0.0;
         c.awake = 0.0;
         c.woken = Woken::Fresh;
@@ -915,22 +946,46 @@ fn note_sinking(phys: &mut PhysState, ragdolls: &mut Ragdolls, id: u32, c: &Corp
     );
 }
 
-/// Per body, how fast its bone moved and turned on average between the poses `a` and `b`
-/// taken `seconds` apart: game units per second and radians per second (0 for a body
-/// missing from either).
-pub(crate) fn net_motion(a: &[Option<Iso>], b: &[Option<Iso>], seconds: f32) -> Vec<(f32, f32)> {
-    let t = seconds.max(1e-6);
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| {
-            let (Some(a), Some(b)) = (a, b) else { return (0.0, 0.0) };
-            let d = (0..3).map(|i| (a.translation[i] - b.translation[i]).powi(2)).sum::<f32>().sqrt();
-            // The angle of the turn from a to b: trace(aᵀ b) = 1 + 2 cos θ.
-            let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
-            let angle = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-            (d / t, angle / t)
-        })
-        .collect()
+/// Take the bodies of the dead a script moved to where it put them [design, #6119: the
+/// ragdoll stayed where the actor had died, so a body moved out of sight was still drawn
+/// there and `player.GetLineOfSight` on it looked there]. The original's body goes along with
+/// MoveTo and settles too; after SetPos its position stays where it was put [observed:
+/// docs/spec-notes/ragdoll.md §4, observer check 6119-moveto-on-a-corpse]. The
+/// pose goes whole ([`moved_pose`]) and starts again awake, to fall to rest. A body whose
+/// ragdoll has not started yet starts from its bones, where its actor now stands.
+pub(crate) fn move_bodies(residents: Option<ResMut<crate::residents::Residents>>, mut phys: ResMut<PhysState>, mut ragdolls: ResMut<Ragdolls>, mut corpses: Query<(AnyRig, &mut Corpse)>) {
+    if let Some(mut r) = residents {
+        ragdolls.moved.extend(r.bypass_change_detection().take_bodies_moved());
+    }
+    for (id, to) in std::mem::take(&mut ragdolls.moved) {
+        let live = phys.world.ragdoll_nodes(id).filter(|_| !phys.world.has_living_ragdoll(id));
+        let pose = live.map(|n| n.iter().map(|b| b.as_ref().map(iso_of)).collect::<Vec<_>>()).or_else(|| ragdolls.rest.get(&id).cloned());
+        let Some(pose) = pose.and_then(|p| moved_pose(&p, to)) else { continue };
+        phys.world.set_ragdoll_aside(id);
+        ragdolls.rest.insert(id, pose);
+        // Awake, not held in the pose it lay in somewhere else.
+        ragdolls.falling.insert(id);
+        ragdolls.just_moved.insert(id);
+        for (rig, mut c) in &mut corpses {
+            if rig_of(rig).reference == id {
+                (c.live, c.settled, c.lifts, c.place) = (false, false, 0, None);
+            }
+        }
+        info!("ragdoll: actor {id:08X}: a script moved it: its body goes to ({:.0}, {:.0}, {:.0})", to[0], to[1], to[2]);
+    }
+}
+
+/// A body's pose moved whole to `to`: its first body over that point, its lowest
+/// [`LIFT_ABOVE`] over it. `None` for a pose of no bodies.
+fn moved_pose(pose: &[Option<Iso>], to: [f32; 3]) -> Option<Vec<Option<Iso>>> {
+    let first = pose.iter().flatten().next()?.translation;
+    let low = pose.iter().flatten().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
+    let by = [to[0] - first[0], to[1] - first[1], to[2] + LIFT_ABOVE - low];
+    let shift = |mut i: Iso| {
+        i.translation = std::array::from_fn(|k| i.translation[k] + by[k]);
+        i
+    };
+    Some(pose.iter().map(|i| i.map(shift)).collect())
 }
 
 /// Write the ragdolls' bodies to their bones, and take out of the world the ragdolls
@@ -1049,6 +1104,7 @@ pub(crate) fn pose(
             c.settle_contacts = None;
             (c.calm, c.awake, c.window, c.settled, c.woken) = (0.0, 0.0, 0.0, false, Woken::Fresh);
             c.since.clear();
+            c.past.clear();
             // Drawn between its steps, as the camera carrying it is.
             let drawn = drawn_bones(&phys, id).unwrap_or_else(|| nodes.clone());
             write_bones(rig, &c, &drawn, &globals, &mut transforms);
@@ -1062,6 +1118,7 @@ pub(crate) fn pose(
             // Calm from scratch; a hit's shove alone moves it for less long.
             c.calm = 0.0;
             c.since.clear();
+            c.past.clear();
             c.awake = 0.0;
             c.settle = None;
             let shoved = if roused { ragdolls.shoved_at_rest.contains(&id) } else { ragdolls.shoved.contains(&id) };
@@ -1086,19 +1143,28 @@ pub(crate) fn pose(
         } else if c.window >= CALM_WINDOW {
             let moved = net_motion(&c.since, &now, c.window);
             let (v, w) = moved.iter().fold((0.0f32, 0.0f32), |m, &(v, w)| (m.0.max(v), m.1.max(w)));
-            let calm = v < CALM_SPEED && w < CALM_SPIN;
+            let reach = phys.world.ragdoll_reach(id);
+            let still = calm::all_calm(&moved, &reach);
+            let window = c.window;
+            let nowhere = c.past.going_nowhere(&now, window, &reach);
+            // Before it is judged again: a limb furniture holds off its joint shakes on.
+            let freed = phys.world.free_parted_limbs(id);
+            if freed > 0 {
+                info!("ragdoll: actor {id:08X}: {freed} bodies held off their joints by fixed references pass through them now");
+            }
             let seen_calm = ragdolls.calm.entry(id).or_default();
-            if !calm && c.calm > 0.0 {
+            if !still && c.calm > 0.0 {
                 // Which bodies ended the calm spell, for the exit report.
-                for (i, &(v, w)) in moved.iter().enumerate().filter(|(_, &(v, w))| v >= CALM_SPEED || w >= CALM_SPIN) {
+                for (i, &(v, w)) in moved.iter().enumerate().filter(|&(i, &m)| !calm::bone_calm(m, reach.get(i).copied().unwrap_or(f32::INFINITY))) {
                     let name = c.data.bodies.get(i).and_then(|b| b.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
                     *seen_calm.wake_breakers.entry(name.clone()).or_default() += 1;
                     let e = seen_calm.breakers.entry(name).or_default();
                     *e = (e.0 + 1, e.1.max(v), e.2.max(w));
                 }
             }
-            c.calm = if calm { c.calm + c.window } else { 0.0 };
+            c.calm = calm::calm_for(c.calm, c.window, still, nowhere);
             (seen_calm.speed, seen_calm.spin) = (v, w);
+            (seen_calm.moving, seen_calm.quiet) = (!still, calm::all_under(CALM_QUIET, &moved, &reach));
             let spinner = moved.iter().enumerate().max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|(i, _)| i);
             seen_calm.spinner = spinner.and_then(|i| c.data.bodies.get(i)).and_then(|b| b.object.node.clone()).unwrap_or_default();
             seen_calm.spinner_index = spinner;
@@ -1119,6 +1185,7 @@ pub(crate) fn pose(
         };
         let limit = if phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
         let last_window = ragdolls.calm.get(&id).map_or((0.0, 0.0), |m| (m.speed, m.spin));
+        let (moving, quiet) = ragdolls.calm.get(&id).map_or((false, true), |m| (m.moving, m.quiet));
         let spinner = ragdolls.calm.get(&id).map_or_else(String::new, |m| m.spinner.clone());
         let (awake, calm_for) = (c.awake, c.calm);
         // How it is set at rest this frame, if it is (#2083's probe logs it first).
@@ -1143,11 +1210,10 @@ pub(crate) fn pose(
                 phys.world.settle_ragdoll(id, s.elapsed / s.length);
             } else {
                 // Held at its time limit: still moving only if its last calm window was not
-                // calm ([`CALM_SPEED`], [`CALM_SPIN`]). One that calmed down while it settled
+                // calm (`calm::all_calm`). One that calmed down while it settled
                 // is held as still as a calm one, and is counted apart (#2083: in the
                 // 50-a-side battle 56 of the 90 counted as still moving were calm by then).
-                let moving = still_moving(last_window);
-                rest_how = Some(settle_end(s.calm, last_window));
+                rest_how = Some(settle_end(s.calm, moving));
                 if !s.calm && !moving {
                     ragdolls.held_calm += 1;
                     info!(
@@ -1179,7 +1245,7 @@ pub(crate) fn pose(
                     );
                 }
             }
-        } else if calm_for >= CALM_TIME && last_window.0 < CALM_QUIET * CALM_SPEED && last_window.1 < CALM_QUIET * CALM_SPIN {
+        } else if calm_for >= CALM_TIME && quiet {
             // Calm and all but still: held at once, nothing left to see stop.
             rest_how = Some("held still");
         } else if calm_for >= CALM_TIME || awake >= limit - settle_time(limit) {
@@ -1253,20 +1319,14 @@ pub(crate) fn pose(
     ragdolls.shoved.clear();
 }
 
-/// Whether a ragdoll held at its time limit is still moving: its fastest bone moved or
-/// turned at least [`CALM_SPEED`] or [`CALM_SPIN`] over its last calm window (net speed
-/// in game units a second, spin in radians a second). One under both is held as still as a
-/// calm one and counted apart (`held_calm`) [design, #2083].
-pub(crate) fn still_moving(last_window: (f32, f32)) -> bool {
-    last_window.0 >= CALM_SPEED || last_window.1 >= CALM_SPIN
-}
-
 /// How a ragdoll whose settle has run its length is held: after a settle that its calm
-/// began (`calm`), or at its time limit, still moving or calm by then ([`still_moving`]).
-pub(crate) fn settle_end(calm: bool, last_window: (f32, f32)) -> &'static str {
+/// began (`calm`), or at its time limit, still `moving` or calm by then: whether a bone was
+/// not calm over its last window. One calm by then is held as still as a calm one and
+/// counted apart (`held_calm`) [design, #2083].
+pub(crate) fn settle_end(calm: bool, moving: bool) -> &'static str {
     if calm {
         "held calm after settling"
-    } else if still_moving(last_window) {
+    } else if moving {
         "held moving at its time limit"
     } else {
         "held calm at its time limit"
@@ -1389,7 +1449,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
             let c = ragdolls.calm.get(&id).cloned().unwrap_or_default();
             let at = p.world.ragdoll_center(id).map_or_else(|| "unknown".to_string(), |a| format!("({:.0}, {:.0}, {:.0})", a[0], a[1], a[2]));
             info!(
-                "ragdoll: actor {id:08X} not at rest at exit: its fastest bone moved {:.1} units/s (calm below {CALM_SPEED}) and turned {:.2} rad/s (below {CALM_SPIN}) over the last {CALM_WINDOW} s; calm for {:.2} s at most ({CALM_TIME} s sets it at rest); trunk at {at}",
+                "ragdoll: actor {id:08X} not at rest at exit: its fastest bone moved {:.1} units/s (calm below {CALM_SPEED}) and turned {:.2} rad/s (below {CALM_SPIN}, more for a short bone) over the last {CALM_WINDOW} s; calm for {:.2} s at most ({CALM_TIME} s sets it at rest); trunk at {at}",
                 c.speed, c.spin, c.longest
             );
             let mut breakers: Vec<_> = c.breakers.iter().collect();
@@ -1401,7 +1461,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1424,13 +1484,9 @@ mod tests {
     /// the same and logged apart.
     #[test]
     fn a_ragdoll_held_at_its_limit_is_still_moving_only_when_its_last_window_was_not_calm() {
-        assert!(!still_moving((1.1, 0.04)), "all but still");
-        assert!(!still_moving((CALM_SPEED - 0.1, CALM_SPIN - 0.01)), "just under both limits");
-        assert!(still_moving((CALM_SPEED, 0.0)), "at the speed limit");
-        assert!(still_moving((7.7, 0.68)), "a foot still turning");
-        assert_eq!(settle_end(false, (61.4, 3.36)), "held moving at its time limit");
-        assert_eq!(settle_end(false, (1.3, 0.29)), "held calm at its time limit");
-        assert_eq!(settle_end(true, (61.4, 3.36)), "held calm after settling", "a settle its calm began stays calm");
+        assert_eq!(settle_end(false, true), "held moving at its time limit");
+        assert_eq!(settle_end(false, false), "held calm at its time limit");
+        assert_eq!(settle_end(true, true), "held calm after settling", "a settle its calm began stays calm");
     }
 
     /// #6140: a falling corpse taken out of the world high over the ground comes down
@@ -1488,10 +1544,10 @@ mod tests {
     }
 
     /// A clip of no tracks, one second long.
-    fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
+    pub(crate) fn clip() -> Arc<nvf_assets::anim_play::BoundClip> {
         Arc::new(nvf_assets::anim_play::BoundClip {
             clip: Arc::new(nvf_assets::anim_play::Clip {
-                name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+                name: String::new(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0, tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None, text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(), free: Vec::new(), head_track: None, free_visibility: Vec::new(), lights: Vec::new(),
             }),
             tracks: Vec::new(),
             root: None,
@@ -1570,7 +1626,7 @@ mod tests {
         run_start(&mut world);
         assert!(up(&world, e).z.abs() < 1e-5, "laid on its back: up {:?}", up(&world, e));
         let c = world.get::<Corpse>(e).unwrap();
-        assert!(!c.live && c.laid_out && c.lifts > MAX_LIFTS, "never built again");
+        assert!(c.laid_out && c.given_up(), "never built again");
         assert!(!world.resource::<PhysState>().world.has_ragdoll(KILLED));
         assert_eq!(world.resource::<Ragdolls>().unbuilt, 1);
         // Not turned again, nor counted, on the frames after.
@@ -1611,6 +1667,53 @@ mod tests {
         assert_eq!(world.resource::<Ragdolls>().unbuilt, 0);
     }
 
+    #[test]
+    fn a_body_a_script_moves_goes_there_and_falls_again() {
+        use bevy::ecs::system::RunSystemOnce;
+        // #6119: the roach the gecko had killed stayed where it died when moved.
+        let to = [300.0, 200.0, 50.0];
+        let at = |w: &World| w.resource::<PhysState>().world.ragdoll_center(KILLED).unwrap();
+        let (mut world, e) = killed(false, false, false);
+        run_start(&mut world);
+        world.resource_mut::<PhysState>().world.set_ragdoll_at_rest(KILLED);
+        world.resource_mut::<Ragdolls>().moved.push((KILLED, to));
+        world.run_system_once(move_bodies).unwrap();
+        run_start(&mut world);
+        assert!(!world.get::<Corpse>(e).unwrap().live, "not before it is known whether it is drawn there");
+        // Hidden at the new place (one not drawn): not built, its pose kept.
+        world.entity_mut(e).insert(InheritedVisibility::HIDDEN);
+        run_start(&mut world);
+        assert!(!world.get::<Corpse>(e).unwrap().live && world.resource::<Ragdolls>().rest.contains_key(&KILLED));
+        world.entity_mut(e).insert(InheritedVisibility::VISIBLE);
+        run_start(&mut world);
+        assert!(world.get::<Corpse>(e).unwrap().live);
+        let p = at(&world);
+        assert!((p[0] - to[0]).hypot(p[1] - to[1]) < 1.0 && (p[2] - to[2] - LIFT_ABOVE).abs() < 1.0, "{p:?}");
+        assert!(!world.resource::<PhysState>().world.ragdoll_asleep(KILLED), "it falls to rest there");
+        // Moved while its ragdoll is out of the world: its kept pose goes there.
+        let (mut world, _) = killed(false, false, false);
+        world.resource_mut::<Ragdolls>().rest.insert(KILLED, vec![Some(Iso { translation: [9.0, 9.0, 9.0], ..Iso::IDENTITY })]);
+        world.resource_mut::<Ragdolls>().moved.push((KILLED, to));
+        world.run_system_once(move_bodies).unwrap();
+        let kept = world.resource::<Ragdolls>().rest[&KILLED][0].unwrap().translation;
+        assert_eq!(kept, [to[0], to[1], to[2] + LIFT_ABOVE]);
+        // Its ragdoll not started yet: nothing kept, it starts from its bones.
+        let (mut world, _) = killed(false, false, false);
+        world.resource_mut::<Ragdolls>().moved.push((KILLED, to));
+        world.run_system_once(move_bodies).unwrap();
+        assert!(world.resource::<Ragdolls>().rest.is_empty());
+    }
+
+    #[test]
+    fn a_moved_pose_keeps_its_shape() {
+        let iso = |t| Some(Iso { translation: t, ..Iso::IDENTITY });
+        let moved = moved_pose(&[None, iso([10.0, 20.0, 30.0]), iso([15.0, 20.0, 5.0])], [100.0, 200.0, 300.0]).unwrap();
+        assert_eq!(moved[0], None);
+        assert_eq!(moved[1].unwrap().translation, [100.0, 200.0, 325.0 + LIFT_ABOVE]);
+        assert_eq!(moved[2].unwrap().translation, [105.0, 200.0, 300.0 + LIFT_ABOVE]);
+        assert_eq!(moved_pose(&[None], [0.0; 3]), None);
+    }
+
     /// Its physics cell unloaded: killed out where physics does not reach (#9144).
     fn unload(world: &mut World) {
         let mut phys = world.resource_mut::<PhysState>();
@@ -1644,7 +1747,7 @@ mod tests {
         let d = world.get::<Dying>(e).unwrap();
         assert!(d.clip.is_some() && d.t == 0.0, "its death pose plays from its first frame");
         let c = world.get::<Corpse>(e).unwrap();
-        assert!(!c.live && c.laid_out && c.lifts == 0, "waiting, not given up on");
+        assert!(!c.live && c.laid_out && c.lifts == 0 && !c.given_up(), "waiting, not given up on");
         assert!(!world.resource::<PhysState>().world.has_ragdoll(KILLED));
         assert_eq!((world.resource::<Ragdolls>().waited, world.resource::<Ragdolls>().unbuilt), (1, 0));
         // Not shown again, nor counted, on the frames after.

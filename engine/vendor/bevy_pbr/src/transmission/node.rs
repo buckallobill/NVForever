@@ -119,7 +119,19 @@ pub fn main_transmissive_pass_3d(
 
             // `transmissive_phase.items` are depth sorted, so we split them into N = `steps`
             // ranges, rendering them back-to-front in multiple steps, allowing multiple levels of transparency.
-            for range in split_range(first_reader..transmissive_phase.items.len(), steps) {
+            // NVForever transmission after readers (#8959): the readers that must see the
+            // others (`Transmissive3d::after_readers`, sorted last) get ranges of their own,
+            // so the copy before them holds what the other readers drew; only when one of
+            // those others draws something.
+            let first_after = late_group_start(
+                first_reader,
+                transmissive_phase
+                    .items
+                    .values()
+                    .skip(first_reader)
+                    .map(|item| (item.after_readers, item.draws_nothing)),
+            );
+            for range in reader_ranges(first_reader, first_after, transmissive_phase.items.len(), steps) {
                 if target.resolve_deferred() {
                     // NVForever one resolve: the main texture's samples have not been
                     // resolved (`begin_deferred_resolve`); a pass that draws nothing
@@ -220,6 +232,45 @@ fn transmission_copy_region(
     (origin, size)
 }
 
+/// NVForever transmission after readers (#8959): the ranges of the transmissive phase's
+/// readers, each drawn after a fresh copy of the main texture: the readers from
+/// `first_reader` to `first_after` split into at most `steps` ranges, then those from
+/// `first_after` to `len` (the readers that must see the others) split likewise. An empty
+/// group gives no range, so a phase without such readers is split as upstream splits it.
+fn reader_ranges(
+    first_reader: usize,
+    first_after: usize,
+    len: usize,
+    steps: usize,
+) -> impl Iterator<Item = Range<usize>> {
+    let group = move |range: Range<usize>| {
+        (!range.is_empty()).then(|| split_range(range, steps)).into_iter().flatten()
+    };
+    group(first_reader..first_after).chain(group(first_after..len))
+}
+
+/// NVForever transmission after readers (#8959): where the readers that must see the
+/// others start, from the readers' (`first_reader` on) `(after_readers, draws_nothing)` in
+/// phase order. When every reader before them draws nothing (the game's transmission
+/// anchor alone), nothing is there to see, so the late group starts at `first_reader` and
+/// all the readers share one copy, as upstream draws them.
+fn late_group_start(first_reader: usize, readers: impl Iterator<Item = (bool, bool)>) -> usize {
+    let mut early = 0;
+    let mut early_draws = false;
+    for (after_readers, draws_nothing) in readers {
+        if after_readers {
+            break;
+        }
+        early += 1;
+        early_draws |= !draws_nothing;
+    }
+    if early_draws {
+        first_reader + early
+    } else {
+        first_reader
+    }
+}
+
 /// Splits a [`Range`] into at most `max_num_splits` sub-ranges without overlaps
 ///
 /// Properly takes into account remainders of inexact divisions (by adding extra
@@ -249,8 +300,41 @@ fn split_range(range: Range<usize>, max_num_splits: usize) -> impl Iterator<Item
 
 #[cfg(test)]
 mod tests {
-    use super::transmission_copy_region;
+    use super::{late_group_start, reader_ranges, transmission_copy_region};
     use bevy_math::UVec2;
+
+    #[test]
+    fn readers_after_the_others_get_a_copy_of_their_own() {
+        // One bed decal (0), two water tiles (1, 2), one refracting gas blob (3), one step.
+        assert_eq!(reader_ranges(1, 3, 4, 1).collect::<Vec<_>>(), vec![1..3, 3..4]);
+        // No reader after the others: upstream's single range.
+        assert_eq!(reader_ranges(0, 3, 3, 1).collect::<Vec<_>>(), vec![0..3]);
+        // Only readers after the others (refraction without water): one range.
+        assert_eq!(reader_ranges(0, 0, 2, 1).collect::<Vec<_>>(), vec![0..2]);
+        // Steps split each group.
+        assert_eq!(reader_ranges(0, 4, 6, 2).collect::<Vec<_>>(), vec![0..2, 2..4, 4..5, 5..6]);
+    }
+
+    #[test]
+    fn a_reader_that_draws_nothing_costs_no_second_copy() {
+        // (after_readers, draws_nothing) of the readers, in phase order.
+        let (anchor, water, gas) = ((false, true), (false, false), (true, false));
+        let ranges = |first_reader: usize, readers: &[(bool, bool)]| {
+            let start = late_group_start(first_reader, readers.iter().copied());
+            reader_ranges(first_reader, start, first_reader + readers.len(), 1).collect::<Vec<_>>()
+        };
+        // Heat haze or an explosion with no water: the anchor and the refracting shapes
+        // share one copy.
+        assert_eq!(ranges(0, &[anchor, gas, gas]), vec![0..3]);
+        assert_eq!(ranges(1, &[anchor, gas]), vec![1..3]);
+        // Water alone (with the anchor): one copy.
+        assert_eq!(ranges(0, &[water, anchor, water]), vec![0..3]);
+        // The anchor alone: one copy.
+        assert_eq!(ranges(0, &[anchor]), vec![0..1]);
+        // Water and a refracting shape in view: the shape gets a copy holding the water.
+        assert_eq!(ranges(0, &[anchor, water, gas]), vec![0..2, 2..3]);
+        assert_eq!(ranges(2, &[water, anchor, gas, gas]), vec![2..4, 4..6]);
+    }
 
     #[test]
     fn override_inside_the_target_is_copied_from_the_corner() {

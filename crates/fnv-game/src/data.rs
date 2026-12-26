@@ -1411,6 +1411,8 @@ pub struct GameData {
     nif_block_scripts: OnceLock<bool>,
     /// [`GameData::story_reads`], found the first time it is asked.
     story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::quest_tools`], found the first time it is asked.
+    quest_tools: OnceLock<crate::coop_quest_tools::QuestTools>,
     /// [`GameData::camera_path_tree`], built once on first use.
     camera_path_tree: OnceLock<crate::camera_paths::CameraPathTree>,
     /// [`GameData::attached_models`], found the first time it is asked.
@@ -2406,6 +2408,7 @@ impl GameData {
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            quest_tools: OnceLock::new(),
             divided_factions: OnceLock::new(),
             talking_actor_calls: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
@@ -2863,6 +2866,12 @@ impl GameData {
     /// (`Game::scripted_talking_actor`): found once, the first time it is asked.
     pub(crate) fn talking_actor_calls(&self) -> &crate::talking_activators::TalkingActorCalls {
         self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
+    }
+
+    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
+    /// found once, the first time it is asked.
+    pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
+        self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
 
     /// Whether `faction` names no reactions and the records put it on actors whose other

@@ -1,0 +1,23 @@
+[[scenario]]
+name = "ttw-mq01-ambush-mutant-runs"
+source = "issue #9214 (player report R-66CXVA7T), docs/design/dialogue.md: at the MQ01 checkpoint the ambush mutant MQ01AmbushMutantREF (0x06020777) runs at the group while it says one line after another to Colvin (0x0601D431). Those lines held it on its spot, so it was never shot and the scene waited for good. Its package MQ01AmbushMutantToColvin (0x06020779) has it run with its weapon drawn, so a line does not hold it (fnv_game Game::package_charges); shot dead, it sets MQ01 stage 72"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). The player stands by the group, as in the report, and the scene starts by itself; which line the mutant shouts first varies. FormIDs in the source line are in the report's load order (06), those in the expectations in this one's (0A). Run on 2026-12-26: without the change it shouted 24 lines, never moved and MQ01 stayed at 71; with it, it ran at 349 units/s and was shot after 9 s. If it stands again, its line 'stands still on its way ...: <reason>' says why"
+areas = ["ai", "dialogue", "mods"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/residents/walk_stall.rs", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/functions/senses.rs"]
+data_files = ["Fallout3.esm", "BrokenSteel.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--world", "DCworld01", "--pos", "57171,-20371,11612", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all,MQ01AmbushMutantREF"]
+run_seconds = 60
+timeout = 900
+order = [[
+  { re = 'MQ01AmbushMutantREF says 0x0A', label = "the mutant shouts at Colvin" },
+  { re = 'MQ01 stage 71 set', label = "Sarah has asked for the report" },
+  { re = 'MQ01AmbushMutantREF 0A020777: its character stops \(dead', label = "it is shot dead on its run" },
+  { re = 'MQ01 stage 74 set', label = "and the scene goes on" },
+]]
+expect = [
+  { re = 'ai .*MQ01AmbushMutantREF: runs to \(', label = "its package sends it at the group" },
+]
+forbid = [
+  { re = 'MQ01AmbushMutantREF.*stands still on its way', label = "the mutant on its way without moving" },
+]

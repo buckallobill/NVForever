@@ -37,6 +37,8 @@ pub struct Check {
     /// Pre-rolled value in `[0, 1)` from Classic VATS (`crate::vats_mode`), so actual
     /// dismemberment matches the pre-rolled `VatsOutcome::dismember` / `explode`.
     pub roll: Option<f32>,
+    /// Asked by an OnLoad block, dressing its place as it loads (`Dismembered::dressing`).
+    pub dressing: bool,
 }
 
 /// A body part went (docs/spec-notes/dismemberment.md §5).
@@ -52,6 +54,17 @@ pub struct Dismembered {
     /// Where the hit landed and the way it was going (game space).
     pub point: V3,
     pub dir: V3,
+    /// An OnLoad block's KillActor took it as its place loaded: the renderer lays its pieces
+    /// where the part was, with no blast, sound or throw (dismemberment.md §5, #9164).
+    pub dressing: bool,
+}
+
+/// Whether a dressed part's gore ([`Dismembered::dressing`]) is still being laid: its
+/// models read or its pieces dropping to the floor. The renderer (nvforever `dismember`)
+/// sets it, and the loading screen's picture waits for it (`crate::loading`).
+#[derive(Resource, Default)]
+pub struct Dressing {
+    pub busy: bool,
 }
 
 /// The queue and the rolls (their own generator, so the other rolls keep their sequences).
@@ -64,7 +77,8 @@ pub struct Dismemberment {
     /// part goes decides the kill camera's path, and the seeded rolls shift with the
     /// timing of the hits before).
     forced: Option<f32>,
-    settings: Option<Settings>,
+    /// The settings, and the [`Combat::settings_revision`] they were read at.
+    settings: Option<(u64, Settings)>,
     /// Parts gone so far (for the run report).
     pub severed: u32,
     pub exploded: u32,
@@ -134,7 +148,10 @@ fn roll(c: &Combat, d: &mut Dismemberment, sim: &mut SimState, rt: &mut Runtime,
     if d.checks.is_empty() {
         return;
     }
-    let settings = *d.settings.get_or_insert_with(|| Settings::from_forms(&c.forms));
+    let settings = match d.settings {
+        Some((at, s)) if at == c.settings_revision => s,
+        _ => d.settings.insert((c.settings_revision, Settings::from_forms(&c.forms))).1,
+    };
     for k in std::mem::take(&mut d.checks) {
         let Some(data_id) = parts.data_of(k.target.0) else {
             debug!("dismember: {} has no body parts drawn", k.target);
@@ -214,7 +231,7 @@ fn announce(
         }
         let name = name.map_or_else(|| k.target.to_string(), str::to_string);
         info!("dismember: {name} {}: {} {} ({why})", k.target, part.name.as_deref().unwrap_or("part"), if exploded { "exploded" } else { "severed" });
-        out.write(Dismembered { form_id: k.target.0, data: data_id, part: i, location: part.location(), exploded, point: k.point, dir: k.dir });
+        out.write(Dismembered { form_id: k.target.0, data: data_id, part: i, location: part.location(), exploded, point: k.point, dir: k.dir, dressing: k.dressing });
     }
 }
 
@@ -235,7 +252,7 @@ pub fn scripted_check(c: &Combat, parts: &ActorParts, sim: &SimState, actor: For
         None => fate,
     };
     let point = sim.world.peek(actor).map_or([0.0; 3], |s| [s.pos[0], s.pos[1], s.pos[2] + 40.0]);
-    Some(Check { target: actor, part, on_hit: OnHit::Normal, crippled: true, corpse: true, overkill: 0.0, max_health: 0.0, by, point, dir: [0.0, 0.0, 1.0], scripted: Some(fate), roll: None })
+    Some(Check { target: actor, part, on_hit: OnHit::Normal, crippled: true, corpse: true, overkill: 0.0, max_health: 0.0, by, point, dir: [0.0, 0.0, 1.0], scripted: Some(fate), roll: None, dressing: false })
 }
 
 #[cfg(test)]
@@ -292,6 +309,7 @@ mod tests {
             dir: [1.0, 0.0, 0.0],
             scripted,
             roll,
+            dressing: false,
         });
 
         let mut app = App::new();

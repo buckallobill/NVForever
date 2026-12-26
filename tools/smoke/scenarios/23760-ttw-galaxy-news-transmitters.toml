@@ -1,0 +1,19 @@
+[[scenario]]
+name = "ttw-galaxy-news-transmitters"
+source = "#9937: the relay dish swaps Galaxy News Radio's transmitter with a radius (RadioGalaxyNewsRef01 0x0A022488) for one that reaches everywhere (RadioGalaxyNewsRef02 0x0A099360, disabled at the start); the Pip-Boy looked at the first alone, so the station was gone after the swap (docs/spec-notes/radio.md section 8)"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise; the owner's merged folder, run with --data on it). The player stands in an interior, never outdoors, so no radius reaches them. At 4 s a script call makes the dish's swap; at 6 s the Pip-Boy is tuned to the second transmitter; at 14 s the first is enabled too, as the add-ons' travel scripts leave them; at 18 s the second is disabled and the station is lost"
+areas = ["radio", "pipboy"]
+paths = ["engine/nvf-play/src/radio.rs", "crates/fnv-world/src/radio.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:call:0x0A022488:Disable,4:call:0x0A099360:Enable,14:call:0x0A022488:Enable,18:call:0x0A099360:Disable", NVF_PLAY_TEST_RADIO = "6:tune=0A099360" }
+args = ["--plugins", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "YUPTTW.esm", "--cell", "zJuryStreetGrocer", "--play", "--no-messages"]
+run_seconds = 24
+timeout = 900
+order = [[
+  { re = 'radio: .* broadcasts from 0A099360 \(Everywhere\) now' },
+  { re = 'pipboy radio: on, tuned to .* \(static 0 %\)' },
+  { re = 'radio: .* broadcasts from 0A022488 \(radius \d+\), 0A099360 \(Everywhere\) now' },
+  { re = 'radio: .* broadcasts from 0A022488 \(radius \d+\) now' },
+  { re = 'pipboy radio: on, tuned to .*, which is not received here: silent' },
+]]
+forbid = ["cannot be tuned to here"]

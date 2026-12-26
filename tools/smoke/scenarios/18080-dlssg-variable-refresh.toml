@@ -1,7 +1,7 @@
 [[scenario]]
 name = "dlssg-variable-refresh"
-source = "docs/spec-notes/display-sync.md, docs/design/dlss-frame-generation.md: Display sync Variable refresh picked on the settings page while Frame generation is DLSS: DLSS-G, dimmed under the start's Vertical sync, runs; the window presents with vsync off while it is asked for and variable refresh's cap stays (through Reflex)"
-note = "needs NVF_DLSS_DIR with the four DLSS Frame Generation files (docs/dlss.md), an RTX 40 series or newer and Windows' GPU scheduling on; front = true as dlssg-on. The home of its own starts at the default Vertical sync, so DLSS-G is held off until the page's choice; the page picks Vertical sync first (as display-sync-write), so a home that kept Variable refresh from an earlier run ends up the same way (a rerun found nothing to change and logged no choice, 2026-11-23)."
+source = "docs/spec-notes/display-sync.md, docs/design/dlss-frame-generation.md, #9543: Display sync Variable refresh picked on the settings page while Frame generation is DLSS: the start's Vertical sync unloaded DLSS-G, and it is not loaded in play, so the choice waits for the next start and the window keeps vsync on under variable refresh's cap; dlssg-variable-refresh-start is that start"
+note = "needs NVF_DLSS_DIR with the four DLSS Frame Generation files (docs/dlss.md), an RTX 40 series or newer and Windows' GPU scheduling on; front = true as dlssg-on. The home of its own starts at the default Vertical sync, so DLSS-G is unloaded at the start; the page picks Vertical sync first (as display-sync-write), so a home that kept Variable refresh from an earlier run ends up the same way (a rerun found nothing to change and logged no choice, 2026-11-23)."
 areas = ["graphics", "settings"]
 paths = ["engine/nvforever/src/dlss/**", "engine/nvforever/src/frame_gen.rs", "engine/nvforever/src/frame_pace.rs"]
 requires = ["NVF_DLSS_DIR"]
@@ -11,13 +11,12 @@ args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--upscaler", "
 run_seconds = 30
 expect = [
   { text = "settings: display-sync Variable refresh", label = "Variable refresh is chosen" },
-  { re = 'frame pace: vsync off \(variable refresh with DLSS Frame Generation', label = "the window presents with vsync off for DLSS-G" },
-  { re = 'frame pace: variable refresh, at most \d+ fps \(the monitor.s \d+ Hz\), vsync off for DLSS Frame Generation', label = "variable refresh's cap kept" },
-  { re = 'DLSS-G: options: mode On, 1 generated frame\(s\) per real frame', label = "frame generation on in play" },
-  { re = 'DLSS-G: Reflex options: mode eLowLatency, frame limit \d+ us a frame shown: eOk', label = "variable refresh's cap handed to Reflex whole, on frames shown" },
+  { text = "frame generation: DLSS chosen: it starts at the next start of the game", label = "DLSS-G waits for the next start" },
+  { re = 'frame pace: variable refresh, at most \d+ fps \(the monitor.s \d+ Hz\), vsync on', label = "vsync stays on: no DLSS-G runs" },
 ]
-order = [["settings: display-sync Variable refresh", "frame pace: vsync off (variable refresh with DLSS Frame Generation"]]
+order = [["settings: display-sync Variable refresh", "frame generation: DLSS chosen: it starts at the next start of the game"]]
 forbid = [
+  { text = "slSetFeatureLoaded(DLSS-G, true)", label = "DLSS-G loaded in play" },
   { text = "Couldn't get swap chain texture", label = "an acquire timeout or failure after the present mode changed" },
   { text = "Validation Error", label = "a Vulkan validation error" },
   { text = "Caught rendering error", label = "a rendering error while DLSS-G switched on" },

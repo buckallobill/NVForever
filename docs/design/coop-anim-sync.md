@@ -15,8 +15,9 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - An act is who did it (an NPC's reference or a player's id), its count, and what it was.
 - Each act has a tag and a length. A build skips a tag it does not know, so another kind of
   act (a flinch, a stance, a killing blow) is a new tag and not a new revision.
-- A packet goes three times (`net::COPIES`) and each act is taken once, by its count. It is
-  not resent: the counts in the pose and state say that there was an attack.
+- A packet goes three times (`net::COPIES`) and each act is taken once, by its count. An
+  attack or a reload is not resent: the counts in the pose and state say that there was an
+  attack.
 - The host tells a guest what the NPCs near it did, before the poses that count it. A guest
   tells only its own player's attacks (`acts::check`), and the host's network passes them on
   at once, as it does the state that counts them.
@@ -47,6 +48,68 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - A player's shots, power attacks and reloads are in its state already; the lane adds which
   swing it was, from the clip its own game played.
 
-Not covered: an NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
+## Swimming and in the air (#6407)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 3 | moves | How the NPC moves from now on: swimming, in the air, or neither |
+
+- The host tells what its own drawn copy does (`Locomotion::swimming`, `Locomotion::in_air`),
+  so an NPC standing on the bed of a lake stands on the guest's screen too. A dead or
+  knocked-down body does neither.
+- This is a state and not an event, so its count goes up when it changes, and the host tells
+  it again each second while it lasts and for three seconds after the NPC walks again. A guest
+  that comes near later hears it then. An NPC that only walks is told nothing of.
+  A copy told nothing for four seconds walks: its host's game started again, or the news that
+  it ended was lost.
+- A guest has no physics body for the host's NPCs, so its own water and air checks never
+  answer for them. A swimmer goes into `swimming::Swimmers`, as another player does, and one
+  in the air plays the jump clips (`nav::Who::air`), with the take-off and landing sounds.
+- The copy is drawn a little behind the newest pose, so it takes the change at the moment it
+  is drawn at: it leaves the ground as its pose does.
+- An NPC near a guest and not drawn on the host is told as walking.
+- The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
+  `flag::AIR`).
+
+## Hit reactions and a limp (#6408)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 4 | reacts | A hit reaction began, and its hit location (the torso's for a broken guard) |
+| 5 | limps | Whether the actor limps on a crippled leg from now on |
+
+- The host decides which hits stagger (`deaths.rs`): it knows the limbs and the guard. It tells
+  each reaction it began, its NPCs' to the guests near them and a player's stand-in's to every
+  other guest. The copy plays it as a forced one, so the stagger rule is not asked twice; one whose body is
+  still loading waits for it, a second at most. A
+  player's own body is left to that player's game.
+- A limp is a state, told as swimming is. The host tells its NPCs', and each player's game its
+  own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
+  game's own limb conditions for those actors; one nothing was told of is left to them, as
+  before the lane.
+- A copy is not slowed by its leg here: it moves as fast as its pose does.
+
+## A killed NPC (#6406)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 6 | dies | A blow killed it: its hit location, and the shove its body took (point and change of velocity, whole game units) |
+
+- That it is dead goes on the reliable stream as before. This says of what: the copy's death is
+  given the blow's hit location, and its body the shove once it falls as a ragdoll, waiting up
+  to two seconds for it. The shoves of one frame (a shotgun's pellets) go as one, at
+  the middle of where they struck. The kill is told once more 0.15 s later, for a burst of
+  loss, and a body the guest's own shot shoved as it lay is not shoved for it again.
+- The two games' ragdolls still fall by their own physics from slightly different poses, so
+  the body lands about the same way and not in the same spot; where it comes to rest is told
+  as before (`corpses_out`).
+- A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
+  of. A blast strikes no one part of the body, and this engine does not throw somebody the
+  blast itself kills, on the host either, so the body drops where it stood in both games. An
+  NPC that a blast knocks down and does not kill is #9904.
+
+## Not covered
+
+An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
 the host, so there is no clip to tell and its copy plays its own; and the timing within an
 automatic weapon's burst.

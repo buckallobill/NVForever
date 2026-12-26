@@ -170,7 +170,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 - [design] Every player's game shows and sounds a blast the others caused: a projectile's, a
   throw's or a charge's (item kind 0x13, net `VERSION` 150), so a grenade or a missile
   that goes off in one game is seen and heard in all. Damage is not part of it: it already
-  reaches the host's world as hits.
+  reaches the host's world as hits. The impact on the ground under it (the EXPL's data set:
+  dirt, decal, sound) is not sent: each game picks it from its own ground when the blast
+  arrives, as for its own blasts.
 - [design] A guest runs none of the host world's scripts, so a script's blast (a
   `PlaceAtMe` of an explosion, which has no cause) exists only in the host's game. The
   host shares it like any other. [observed: FalloutNV.esm] The Boomers' artillery at Nellis is such a
@@ -219,6 +221,14 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
   `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
   player carry their effects.
+- [design] A blast's knockdown and its limb damage (the torso and the legs) are decided by
+  the game that applies the hit, as for a blast of its own: by its own EXPL record's flags,
+  the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
+  guest's blast has them only with a weapon that can set that explosion off. A blast's hit
+  fills the message's place with the blast's centre and its way with the push on that target,
+  for the way the body is thrown. The message's layout is the same, and a game from before
+  this drops both for a blast; without them the body is thrown level away from the shooter.
+- As before, the scripts' hit blocks read no place for a blast.
 - The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
   form must be an explosion and the poison form an item a player can carry; a point must lie within
   `BLAST_REACH` (30000 units) of the guest's feet, and is only used within `HIT_POINT_REACH`
@@ -279,10 +289,19 @@ with three tabs; Back closes it to the pause menu. The Co-op screen has no Lobby
 `nvf_play::lobby_settings` (one place to add a setting):
 
 - **Gameplay** (the host's): friendly fire (off by default), players can kill NPCs in conversation
-  (`kill-in-conversation`), the difficulty lock, asking before players join.
+  (`kill-in-conversation`), the difficulty lock, the V.A.T.S. style lock, asking before players join.
   The difficulty lock (`difficulty-lock`: Off, the five levels, or Custom; Off by default) applies the host's level to every
   player while a session is open: every player's own Difficulty rows, the host's too (the host owns the lock instead), are greyed and the lock's level is handed to the game
   each frame, and the player's own choice returns when the lock is Off or the session ends (single player is never locked). While the lock is Custom, the host's own three Custom rows (shown while its own level is Custom) stay editable: they are the numbers it sends; a guest's stay greyed.
+  The V.A.T.S. style lock (`vats-style-lock`: Off, Classic, Mark and Fire or Real Time; Off by default) is the same for
+  the V.A.T.S. key: while a session is open, every player's V.A.T.S. key starts the locked style, the host's too, and every
+  player's own "V.A.T.S. style" row is greyed ("Set by the host."); the player's own choice is kept and
+  counts again when the lock is Off or the session ends (`nvf_play::vats_classic::in_use`) [design: the fork owner
+  2026-12-11]. The row uses the negotiated required wire feature `vats-style-lock`
+  (issue #5257, revision 1, `engine/nvf-coop/features/vats-style-lock.wire`).
+  A build without it refuses to join because it would drop the unknown lobby key and keep its own style.
+  [design] A joining guest can start V.A.T.S. once the host's style row arrives, including when
+  it says Off. The time slowdown setting follows the effective style while in the game.
 - **Progression**: a guest's own switch, Quest Sync (and its Questlines): whether the host's quest progress
   also counts in the guest's own save (`quest-sync`; a guest in a lobby with a character has it as the Quest
   Sync button, the same answer). It does nothing for the host of an open lobby and is greyed there. The rest

@@ -10,7 +10,7 @@ What NVForever does now (`engine/nvf-play/src/script_input.rs` `script_input`,
 
 - While a menu is open on a controller, a button the menu takes for its keys holds no game
   control for the control events: LT paging the Pip-Boy fires no `OnControlDown` for Aim
-  (control 6) [hypothesis].
+  (control 6), and `IsControlPressed 6` reads 0 there (#9280) [hypothesis].
 - A button that is the menu's own (the Pip-Boy's LT and RT) reads as up to the controller
   functions too: `GetLeftTrigger` reads 0 and `SetOnTriggerDownEventHandler` does not fire
   while it pages the Pip-Boy [hypothesis]. NVForever's pause menu leaves the trigger reads

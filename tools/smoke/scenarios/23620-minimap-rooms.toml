@@ -1,0 +1,14 @@
+[[scenario]]
+name = "minimap-rooms"
+source = "[design] #8923, menu-xml.md §11: Modern Minimap's picture shows the rooms the player's eye does not see, which rooms.rs hides from the player's camera"
+note = "A stand-in for the mod's window with the traits the renderer reads, in RocketLabMid (17 room markers), round the player, 2048 units each way. What the picture holds is not in the log: the shot is to be looked at"
+areas = ["renderer", "ui"]
+paths = ["engine/nvforever/src/minimap_render.rs", "engine/nvforever/src/rooms.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = '10:InjectUIComponent "HUDMainMenu" "<rect name=%qModernMinimap%q><x>40</x><y>40</y><width>500</width><height>500</height><_Render>0</_Render><_FrustumSize>2048</_FrustumSize><_CameraOffset>10000</_CameraOffset><_PlrX>0</_PlrX><_PlrY>0</_PlrY><_PlrZ>0</_PlrZ><image name=%qMapRender%q><width>500</width><height>500</height><filename>solid.dds</filename></image></rect>";10.4:SetUIFloat "HUDMainMenu/ModernMinimap/_PlrX" (player.GetPos X);10.6:SetUIFloat "HUDMainMenu/ModernMinimap/_PlrY" (player.GetPos Y);10.8:SetUIFloat "HUDMainMenu/ModernMinimap/_PlrZ" (player.GetPos Z);11:SetUIFloat "HUDMainMenu/ModernMinimap/_Render" 1;11.5:close', NVF_PLAY_TEST_SHOTS = "15:minimap_rooms.png" }
+args = ["--cell", "RocketLabMid", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 17
+expect = [
+  { re = 'rooms: 00081D1F: camera in room [0-9A-F]{8}, (?P<n>\d+) of 17 rooms in view', range = [2, 16], label = "some rooms are out of the player's view" },
+  { re = 'modern minimap: map picture rendered round \(-?\d+, -?\d+\), 2048 units each way', label = "the picture is rendered" },
+]
+manual = "minimap_rooms.png: the square at the top left shows the facility's floor from above, the rooms out of the player's view too, not only the room the player stands in and those seen from it"

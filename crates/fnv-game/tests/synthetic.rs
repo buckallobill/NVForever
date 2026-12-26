@@ -502,7 +502,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(), "Test.esm".into()).unwrap()];
+    fixture_from_bytes(&plugin_bytes())
+}
+
+fn fixture_from_bytes(bytes: &[u8]) -> Fixture {
+    let plugins = vec![Plugin::parse(bytes, "Test.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = schema();
     let (table, j) = catalogue();
@@ -1502,6 +1506,37 @@ fn a_disabled_reference_runs_on_load_when_its_cell_loads() {
     assert_eq!(loads(&g), 2.0);
     g.tick();
     assert_eq!(loads(&g), 2.0);
+}
+
+/// #9164: a limb taken by a reference's OnLoad block dresses the place while it loads. The
+/// same block of a reference a script enables during play runs in front of the player, and
+/// the limb it takes goes as any other's.
+#[test]
+fn a_limb_an_onload_block_takes_dresses_the_place_only_as_it_loads() {
+    use fnv_game::combat::CombatRequest;
+    let mut f = fixture();
+    // The activator's script, all of it an OnLoad block that kills the NPC and takes a limb.
+    let mut unit = game(&f).compile_statements("TestNpcREF.KillActor TestNpcREF 3\n", "test", "TEST").unwrap().0.clone();
+    let body = std::mem::take(&mut unit.program.top);
+    unit.program.blocks = vec![fnv_script::ir::Block { event: 0x15, params: None, body }];
+    let id = f.data.scripts[&FormId(ACT_SCRIPT)];
+    f.data.units[id] = unit;
+    let mut g = game(&f);
+    g.new_game();
+    let asked = |g: &mut Game| {
+        let all = std::mem::take(&mut g.combat_requests);
+        all.iter().filter_map(|r| if let CombatRequest::Dismember { location: 3, dressing, .. } = r { Some(*dressing) } else { None }).collect::<Vec<_>>()
+    };
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(asked(&mut g), [true], "the cell's load");
+    g.world.set_enabled(FormId(ACT_REF), false).unwrap();
+    g.world.set_enabled(FormId(ACT_REF), true).unwrap();
+    g.note_enabled(FormId(ACT_REF));
+    g.tick();
+    assert_eq!(asked(&mut g), [false], "enabled during play");
+    // Outside any OnLoad block.
+    g.run_source("TestNpcREF.KillActor TestNpcREF 3\n", Default::default()).unwrap();
+    assert_eq!(asked(&mut g), [false]);
 }
 
 /// #6018: a disabled actor runs no `OnLoad` when its cell loads; an enabled one does, and
@@ -2644,6 +2679,27 @@ fn saving_functions_ask_the_engine() {
     assert_eq!((g.ui.autosaves, g.ui.system_saves, g.ui.force_saves), (2, 2, 2));
 }
 
+/// #10011: an actor left with a fraction of a point still lives, so the next hit is the
+/// kill and not one on a corpse; the log's health says so.
+#[test]
+fn a_fraction_of_health_left_is_alive_and_the_log_shows_it() {
+    use fnv_game::combat::{health_text, HitInfo};
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), ..HitInfo::default() };
+    let r = g.hit(npc, 54.875, by_player);
+    assert!(!r.died && !g.is_dead(npc) && r.health == 0.125, "{r:?}");
+    assert_eq!(health_text(r.health), "0.12");
+    let r = g.hit(npc, 20.0, by_player);
+    assert!(r.died && !r.corpse && r.dealt == 0.125, "{r:?}");
+    assert_eq!(health_text(r.health), "0");
+    let r = g.hit(npc, 20.0, by_player);
+    assert!(r.corpse && r.dealt == 0.0, "a corpse takes nothing: {r:?}");
+    assert_eq!((health_text(0.001).as_str(), health_text(1.0).as_str(), health_text(24.6).as_str()), ("0.01", "1", "25"));
+}
+
 #[test]
 fn combat_hits_damage_health_kill_and_reward() {
     use fnv_game::combat::HitInfo;
@@ -2955,7 +3011,7 @@ fn dismembered_parts_are_kept_and_read_by_scripts() {
     call(&mut g, KILL_ACTOR, &[]);
     assert!(g.combat_requests.is_empty());
     call(&mut g, KILL_ACTOR, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), ArgValue::Value(Value::Num(3.0))]);
-    assert_eq!(g.combat_requests, vec![CombatRequest::Dismember { actor: npc, location: 3, by: Some(FormId::PLAYER_REF), explode: None }]);
+    assert_eq!(g.combat_requests, vec![CombatRequest::Dismember { actor: npc, location: 3, by: Some(FormId::PLAYER_REF), explode: None, dressing: false }]);
     // #1846: ResurrectActor 1 does not update the body; ResurrectActor 0 brings it back whole.
     g.resurrect(npc, true);
     assert_eq!(g.limbs_gone(npc), vec![(1, true), (13, false)], "animate 1 keeps them gone");
@@ -3292,10 +3348,18 @@ fn a_teammate_brought_along_leaves_the_foes_of_the_other_cell_behind() {
     g.awareness.actors.insert(npc, searching.clone());
     g.leave_foes_behind(npc);
     assert_eq!(g.awareness.state(npc), State::Alert);
-    // Left behind in the other cell: forgotten, and the search is over.
+    // Left behind in the other cell: forgotten, with what was measured of it, and the
+    // search is over (#8204: a reading kept here brought the foe back).
+    assert!(!g.apart(npc, foe));
     put(&mut g, foe, CELL);
+    assert!(g.apart(npc, foe) && g.apart(foe, npc) && !g.apart(npc, near));
+    let seen = fnv_game::detection::Detection { value: 50.0, band: Band::Detected, ..Default::default() };
+    for o in [foe, near] {
+        g.detection.record(npc, o, seen, g.time);
+    }
     g.leave_foes_behind(npc);
     assert_eq!(g.awareness.state(npc), State::Normal);
+    assert!(g.detection.get(npc, foe).is_none() && g.detection.get(npc, near).is_some());
     // One left behind, one in the new cell: only the first is forgotten.
     searching.targets.insert(near, target);
     g.awareness.actors.insert(npc, searching);
@@ -6332,6 +6396,240 @@ fn console_plm_clm_s1st_setvel_and_the_small_ones() {
     assert_eq!(g.race_menu, fnv_game::game::RaceMenu::Creator);
 }
 
+// #8804. Each quest pays on every GameMode run and counts runs independently.
+fn replay_fixture() -> Fixture {
+    const REWARD_XP: u16 = 0x1177; // schemas/script/functions.json
+    let body = [set(var(b's', 1), ex(&[var(b's', 1), a("1"), a("+")])), call(REWARD_XP, &[n(7)])].concat();
+    let mut subs = vec![sub(b"EDID", z("ReplayScript"))];
+    subs.extend(unit(1, &script(&[(0, None, body)]), &[(1, "runs", 1)], &[]));
+    let scpt = record(b"SCPT", 0, QUEST_SCRIPT, &subs);
+    let quest = |id, name: &str, delay: f32| {
+        let mut fields = vec![
+            sub(b"EDID", z(name)),
+            sub(b"SCRI", QUEST_SCRIPT.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![0; 4], delay.to_le_bytes().to_vec()].concat()),
+            sub(b"INDX", 10i16.to_le_bytes().to_vec()),
+            sub(b"QSDT", vec![0]),
+            sub(b"INDX", 20i16.to_le_bytes().to_vec()),
+            sub(b"QSDT", vec![fnv_game::quest::STAGE_COMPLETE]),
+        ];
+        if id == QUEST {
+            fields.push(sub(b"INDX", 30i16.to_le_bytes().to_vec()));
+            fields.push(sub(b"QSDT", vec![0]));
+            fields.extend(unit(0, &call(SET_STAGE, &[r(1), n(10)]), &[], &[QUEST + 2]));
+        }
+        record(b"QUST", 0, id, &fields)
+    };
+    let quests = [quest(QUEST, "Slow", 0.5), quest(QUEST + 2, "Fast", 0.25), quest(QUEST + 3, "Live", 0.25)].concat();
+    // One quest completed finishes this challenge (DATA type 11 = a statistic, value1 0 =
+    // Quests Completed); its reward script pays 100 XP.
+    let mut reward = vec![sub(b"EDID", z("ReplayChallengeScript"))];
+    let pay = script(&[(fnv_game::game::event::SCRIPT_EFFECT_START, None, call(REWARD_XP, &[n(100)]))]);
+    reward.extend(unit(0x100, &pay, &[], &[]));
+    let challenge_script = record(b"SCPT", 0, QUEST + 4, &reward);
+    let challenge = record(
+        b"CHAL",
+        0,
+        QUEST + 5,
+        &[sub(b"EDID", z("ReplayChallenge")), sub(b"SCRI", (QUEST + 4).to_le_bytes().to_vec()), sub(b"DATA", [[11u32, 1, 0, 0].map(u32::to_le_bytes).concat(), vec![0; 8]].concat())],
+    );
+    let scripts = [scpt, challenge_script].concat();
+    fixture_from_bytes(&[tes4(), top(b"SCPT", &scripts), top(b"QUST", &quests), top(b"CHAL", &challenge)].concat())
+}
+
+fn replay_stage(g: &mut Game, quest: FormId, stage: i32) {
+    g.player.claims.stages.entry(quest).or_default().push(fnv_game::coop_joint::ClaimedStage { stage, line: None });
+    g.replay_claims();
+}
+
+#[test]
+fn replay_waits_for_each_quest_after_loading_and_menu_mode() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    let live = FormId(QUEST + 3);
+    g.start_quest(fast);
+    g.start_quest(live);
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 10);
+    replay_stage(&mut g, fast, 10);
+    g.loading = true;
+    g.frames(2);
+    g.loading = false;
+    g.menu = Some(fnv_game::game::menus::INVENTORY);
+    g.frames(2);
+    g.menu = None;
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp + 7.0, "only the unrelated quest pays");
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: q() }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp + 21.0, "fast pays again while slow runs muted");
+    g.frames(2);
+    assert_eq!(g.player.xp, xp + 56.0, "all later runs pay");
+    assert!(!g.coop_replaying);
+}
+
+#[test]
+fn replay_does_not_mute_live_rewards_or_a_restarted_quest() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.5;
+    let xp = g.player.xp;
+    g.start_quest(q());
+    assert!(g.replay_claims().is_empty());
+    assert!(!serde_json::to_string(&g.snapshot()).unwrap().contains("coop_replay_hold"));
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+    replay_stage(&mut g, q(), 99);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 14.0, "undefined stage");
+    replay_stage(&mut g, q(), 10);
+    g.start_quest(FormId(QUEST + 2));
+    g.tick();
+    assert_eq!(g.player.xp, xp + 21.0, "same frame, different quest");
+    let mut restarted = game(&f);
+    restarted.new_game();
+    replay_stage(&mut restarted, q(), 10);
+    restarted.stop_quest(q());
+    restarted.start_quest(q());
+    let before = restarted.player.xp;
+    restarted.frames(30);
+    assert_eq!(restarted.player.xp, before + 7.0);
+
+    let mut reset = game(&f);
+    reset.new_game();
+    replay_stage(&mut reset, q(), 10);
+    let ctx = Ctx { unit: "test".into(), opcode: 0x11DB, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    reset.call_function(&ctx, &[ArgValue::Value(Value::Ref(QUEST))]); // ResetQuest
+    reset.start_quest(q());
+    let before = reset.player.xp;
+    reset.frames(30);
+    assert_eq!(reset.player.xp, before + 7.0);
+}
+
+#[test]
+fn replay_includes_claims_set_by_an_earlier_result_and_skips_guest_story_ticks() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    for (quest, stage) in [(q(), 30), (fast, 10)] {
+        g.player.claims.stages.entry(quest).or_default().push(fnv_game::coop_joint::ClaimedStage { stage, line: None });
+        g.player.claims.order.push(quest);
+    }
+    let xp = g.player.xp;
+    assert_eq!(g.replay_claims().len(), 1, "the first result already set the second stage");
+    g.world_logic_off = true;
+    g.story_plugins = vec![0];
+    g.frames(2);
+    g.world_logic_off = false;
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
+fn replay_holds_a_quest_a_result_moves_though_no_claim_names_it() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    let fast = FormId(QUEST + 2);
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 30);
+    assert!(g.quest_state(fast).stages_done.contains(&10), "the first quest's result set it");
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp, "its first run is part of the replay");
+    // Slow's own first run, muted too, comes on the same frame as this one.
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(2.0));
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
+fn replay_restarts_a_helper_on_a_repeated_stage_without_paying_again() {
+    let mut f = replay_fixture();
+    let fast = FormId(QUEST + 2);
+    f.data.quests.get_mut(&fast).unwrap().flags |= fnv_game::quest::ALLOW_REPEATED_STAGES;
+    let mut g = game(&f);
+    g.new_game();
+    g.cfg.frame_seconds = 0.25;
+    assert!(g.set_stage(fast, 10));
+    assert!(g.stop_quest(fast));
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 30);
+    g.tick();
+    assert_eq!(g.var(InstKey::Quest { quest: fast }, 1), Value::Num(1.0));
+    assert_eq!(g.player.xp, xp);
+    g.tick();
+    assert_eq!(g.player.xp, xp + 7.0);
+}
+
+#[test]
+fn replay_pays_no_xp_for_a_challenge_its_completed_quest_finishes() {
+    let f = replay_fixture();
+    let mut live = game(&f);
+    live.new_game();
+    let xp = live.player.xp;
+    live.set_stage(q(), 20);
+    live.tick();
+    assert_eq!(live.player.xp, xp + 100.0, "a quest completed in play pays the challenge");
+
+    let mut g = game(&f);
+    g.new_game();
+    let xp = g.player.xp;
+    replay_stage(&mut g, q(), 20);
+    assert!(g.player.challenges[&FormId(QUEST + 5)].completed);
+    g.loading = true;
+    g.frames(2);
+    g.loading = false;
+    g.tick();
+    assert_eq!(g.player.xp, xp);
+    assert!(!g.coop_replaying);
+}
+
+#[test]
+fn replay_completion_does_not_claim_a_hosts_live_script_xp() {
+    use fnv_game::coop_rewards::SCRIPT_XP;
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.coop_rewards.on = true;
+    replay_stage(&mut g, q(), 20);
+    assert_eq!(g.coop_rewards.ended, [(q(), false)]);
+    g.start_quest(FormId(QUEST + 3));
+    g.cfg.frame_seconds = 0.25;
+    g.tick();
+    let due: Vec<_> = g.coop_rewards.due(u64::MAX).iter().map(|r| (r.quest, r.xp, r.caps)).collect();
+    assert_eq!(due, [(SCRIPT_XP, 7.0, 0)]);
+}
+
+#[test]
+fn replay_survives_a_save_before_a_waited_hour() {
+    let f = replay_fixture();
+    let mut g = game(&f);
+    g.new_game();
+    replay_stage(&mut g, q(), 10);
+    let snap: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let mut back = fnv_extender::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+    let xp = back.player.xp;
+    back.begin_rest(false, 2);
+    back.run_quests_for_waited_hour(120.0);
+    assert_eq!(back.var(InstKey::Quest { quest: q() }, 1), Value::Num(1.0));
+    assert_eq!(back.player.xp, xp);
+    back.run_quests_for_waited_hour(120.0);
+    assert_eq!(back.player.xp, xp + 7.0);
+}
+
 /// A co-op guest takes a quest's reward the host completed: the XP as
 /// RewardXP gives it. On a host, caps that reach the player count towards the reward of
 /// a quest completed around then (`coop_rewards`). (The fixture has no caps form, so the
@@ -6355,7 +6653,7 @@ fn a_guest_takes_the_hosts_quest_reward() {
     let frame = g.frame;
     g.coop_rewards.completed(frame, FormId(QUEST));
     let due = g.coop_rewards.due(frame + fnv_game::coop_rewards::AFTER);
-    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), xp: 0.0, caps: 40 }]);
+    assert_eq!(due, [fnv_game::coop_rewards::QuestReward { quest: FormId(QUEST), award: 1, xp: 0.0, caps: 40 }]);
 }
 
 // ---- TTW's extender functions (issue #1408, crate::nvse_ttw) -------------------------

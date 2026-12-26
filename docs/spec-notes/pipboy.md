@@ -481,6 +481,17 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     and 128 in the list drawn from the menu file; only in the player's inventory, not in a
     container's or a trade's columns [design]. Not observed: a holstered weapon (ours
     treats it as equipped), dropping a dim row or putting it on a hotkey (ours allows both).
+  - **Choosing an ammo row** that the weapon in hand fires loads it, the row already loaded
+    too (#10053): the loaded mark is on it at once, the magazine reads 0 and its rounds are
+    back in the reserve. With the weapon out one reload plays when the Pip-Boy closes, with
+    the last row chosen; put away, none plays, and none within about 5 s of drawing it. A
+    dim row does nothing and shows no message [observed: capture `p58f_ammo_tab_10053`,
+    2026-12-26, base game, .357 Magnum Revolver; results on #10053]. What starts the reload
+    of a weapon emptied while put away was not tried: ours is firing or the reload key
+    [design]. The sound was not heard either: ours is the item's own as it is put on
+    [design]. It is remembered over a weapon switch only under Keep Chosen Ammo [design]
+    (`Combat::load_chosen`, `Cycle::empty_put_away`). Ammo Swap with the weapon put away
+    (a tweak of ours) still reloads once it is out.
   - Added 2026-10-23 (owner's playtest list 7, items 5, 6, 15, 20, 33):
     - **HP** is the STATS page's health out of its whole; **DT** the threshold a hit on
       the player meets (worn armour at its condition plus the Damage Threshold actor
@@ -593,7 +604,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
 
     Dim also: the equip action when Enter would do nothing,
     by the game's own checks (`menu::model::enter_acts`: `World::equip_check`, which
-    `World::equip_at` runs, and `World::unequip_check`): misc and ammo, a book that
+    `World::equip_at` runs, and `World::unequip_check`): misc, ammo the weapon in hand
+    cannot fire (bright on the loaded kind, which can be chosen again, #10053 [hypothesis:
+    the original's hint there was not looked at]), a book that
     teaches nothing, a broken weapon not worn, what a script locked; the hotkey on what a
     hotkey cannot hold (misc, ammo; weapon-wheel.md); drop on a quest item or a folder
     row; every hint on an empty tab [design]. [documented: `IM_DropButton`'s X; observed:
@@ -1015,7 +1028,9 @@ not written into `screen()`, because other menus share the tree [design].
   not isolated.
 - 960 / window height (`resolution_converter`) is what the shared tree holds, and the original
   reads the same with the Pip-Boy open, above. So lines differ from the hand-built `THICK` of 2
-  behind the switch.
+  behind the switch. The converter is that while the Pip-Boy is the open menu, and
+  under the live one while its "How many?" prompt is up; otherwise under the live one, and while
+  it goes down, it is the HUD's, divided by the HUD scale (menu-xml.md §4.2, #9909).
 
 **Hand-built value, tile target, what must stay** [design: values come from `Snapshot` and
 `StatsView`; a writer works no figure out again]:
@@ -1135,8 +1150,8 @@ tile in the file holds it), the button's alternating names, the line of an empty
 settings `sKarmicTitle…`, `sStatsGeneral`, `sPCMenuHintR` or the pad's own names; NVForever's own
 "Reputation", the "(n)" of a rank; figures, and the "--" of §5.1.1. From the model and no data file,
 as on the hand-built page: the 43 statistics' names (`misc_stats::NAMES`) [documented: GECK wiki
-GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`) [documented:
-GECK wiki GetReputationThreshold, and the Fallout wiki's table], the alignment's words spelled from
+GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`)
+[design: NVForever's own words, #2982], the alignment's words spelled from
 the globals' Editor IDs (`model::karma_alignment`) [hypothesis], "(+)" and "(-)"
 (`model::modified_mark`, §5.1.1). They stay until the maintainer settles the words or a setting is
 found for them.
@@ -1488,7 +1503,12 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   without it lists all its quests as first seen together [design]. Done quests are drawn at
   half strength [hypothesis: greyed on the
   screenshot]. The active quest's square is filled; a click or Enter on a running quest
-  makes it active [hypothesis: the PC's form of "Make Active Quest"]; until the player
+  makes it active [observed for the click: capture `p58d_active_quest_9935`, 2026-12-26;
+  hypothesis for Enter], and the active one used again stays active, its square filled
+  [observed: the same capture, three quests]. In the original only a script leaves no quest
+  active (`ClearActiveQuest`): then no row has a square, also after a save and a load, until
+  a quest starts or shows an objective, which makes it active [observed: the same and
+  `p58e_no_active_quest_loaded_9935`]. In ours, until the player
   picks one, the newest running quest is active [design]. When the page comes up the
   active quest is selected [hypothesis: the screenshot shows its objectives with the
   pointer elsewhere].
@@ -1800,8 +1820,22 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
     - In the Divide the way back has several legs, with a round node at each door on the
       picture; its quest marker was not in view.
     - So the original's marker there shows no place the player can walk to; only the first
-      leg of the dotted line and the compass lead to the way out. NVForever draws neither the
-      marker nor a line for a target outside the map's family.
+      leg of the dotted line and the compass lead to the way out.
+    - **NVForever** (#9772) draws the dotted way as above, with every point outside the
+      map's family at its raw coordinates by the shown worldspace's numbers, but puts the
+      quest marker at the door out, the first door of the way that stands on the map shown
+      and the one the compass points at [design; owner-review.md; one switch,
+      `MARK_THE_DOOR_OUT` in `engine/nvf-play/src/pipboy/data.rs`]. The way is the
+      compass's (`fnv_game::quest_targets::DoorGraph`: the fewest doors, none locked unless
+      the target ignores locks). Doors inside an interior on the way count as points too, by
+      their coordinates there [hypothesis]. A target indoors ends its way at the door
+      outdoors into its building, where the original's marker was read. A door is placed as the
+      compass marks it (hud.md, #9314) [design]. While the player is
+      indoors the arrow stands outdoors, so the way starts at the first door outdoors
+      [design]. The faint line has 0.4 of a walk's strength and dots half as large [design:
+      the amounts]. No way there: no marker and no line [design]. Show Location centres on
+      the same marker when the quest has no target on this map [design]. Targets inside the
+      family, and the Local Map, are as before.
   - Not captured: whether the original keeps the marker in its saves (the capture's save
     was made before any marker existed) [hypothesis: it does]. NVForever saves it
     (`custom_map_marker` in the engine's part of a save, the worldspace or cell moved to
@@ -2234,7 +2268,7 @@ original's code writes there]; ours move by DATA's continuous pane.
   game is paused whatever the menu-pause setting says, and the Pip-Boy's keys and pointer
   take nothing (`crate::pad::PageKeys` reads none). Save, Load and Settings work from it;
   a load or the main menu closes the Pip-Boy, as a load closes any menu
-  (`nvf_play::pause::OverPipBoy`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
+  (`nvf_play::pause::OverMenu`). F1, F2, F3 show STATS, ITEMS, DATA; A/D and
   Left/Right the tabs [design]. On the controller LT/RT step the pages (round again)
   and the D-pad's left/right the tabs [design: owner 2026-11-02; controller.md §3]. ITEMS: Up/Down (W/S), Page Up/Down, the wheel, Enter or
   Space to equip, unequip or use [design]. A right click on a row drops one (a stack asks

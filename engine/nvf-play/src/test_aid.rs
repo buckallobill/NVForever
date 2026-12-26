@@ -88,7 +88,10 @@
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
 //!   `orbit=<yaw deg>:<pitch deg>` (Toggle POV held with the camera circled that far
-//!   round the player) or `release` (Toggle POV let go); for combat (step C4): `fire`
+//!   round the player), `release` (Toggle POV let go) or `camera` (log how far the camera
+//!   stands from the player and, square to it, from the terrain's slope: `test aid: camera
+//!   101 units from 117.7 above the feet, 101 to the side, 113 up, 5.8 off the slope, in the
+//!   last frame`); for combat (step C4): `fire`
 //!   (Use pressed, or let go if held), `reload` (a Ready Item tap with the weapon out),
 //!   `swap` (Ammo Swap), `aimactor` (turn the view to the nearest actor's aim point: its
 //!   torso, or the middle of its single capsule), `aimflat` (face the nearest actor
@@ -294,6 +297,8 @@ enum Press {
     Zoom(f32),
     Orbit(f32, f32),
     Release,
+    /// `camera`: log where the camera stands from the player's feet ([`camera_place`]).
+    Camera,
     Fire,
     Reload,
     /// Lower Weapon (H): lower or raise the weapon (`PlayerControl::lowered`).
@@ -329,6 +334,7 @@ fn press(rest: &str) -> Result<Press, String> {
         "view" => Press::View,
         "jump" => Press::Jump,
         "release" => Press::Release,
+        "camera" => Press::Camera,
         "fire" => Press::Fire,
         "reload" => Press::Reload,
         "lower" => Press::Lower,
@@ -362,7 +368,7 @@ fn press(rest: &str) -> Result<Press, String> {
             } else if let Some(Ok((y, p))) = rest.strip_prefix("orbit=").map(look_angles) {
                 Press::Orbit(y, p)
             } else {
-                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap, aimactor or aimmate"));
+                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, camera, fire, reload, swap, aimactor or aimmate"));
             }
         }
     })
@@ -1052,6 +1058,7 @@ fn keys_and_controls(
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
     (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
+    cams: Query<&Transform, With<crate::PlayerCamera>>,
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
@@ -1080,6 +1087,14 @@ fn keys_and_controls(
                 control.orbit = crate::control::Orbit { yaw, pitch, held: true, moved: true, ..default() };
             }
             Press::Release => control.orbit = control.orbit.released(),
+            Press::Camera => {
+                if let Ok(t) = cams.single() {
+                    let at = crate::space::to_game(t.translation);
+                    let (from, side, up) = camera_place(at, player.feet);
+                    let gap = slope_gap(at, |x, y| phys.terrain_z(x, y)).map(|g| format!(", {g:.1} off the slope")).unwrap_or_default();
+                    info!("test aid: camera {from:.0} units from {CAMERA_FROM} above the feet, {side:.0} to the side, {up:.0} up{gap}, in the last frame");
+                }
+            }
             Press::Fire => aids.fire_held = !aids.fire_held,
             Press::Reload => control.reload = true,
             Press::Lower => control.lowered = !control.lowered,
@@ -1133,6 +1148,27 @@ fn keys_and_controls(
     if aids.fire_held {
         control.trigger = control.weapon_out;
     }
+}
+
+/// The height above the feet the `camera` press measures from: the point the original's camera
+/// turns around [observed: docs/spec-notes/controls.md §3.1].
+const CAMERA_FROM: f32 = 117.7;
+
+/// Where a camera at `at` stands: how far from the point [`CAMERA_FROM`] above `feet`, how
+/// far to the side of the feet and how high over them.
+fn camera_place(at: [f32; 3], feet: [f32; 3]) -> (f32, f32, f32) {
+    let side = (at[0] - feet[0]).hypot(at[1] - feet[1]);
+    let up = at[2] - feet[2];
+    (side.hypot(up - CAMERA_FROM), side, up)
+}
+
+/// How far `at` is from the terrain `ground`, square to its slope under that spot (taken over
+/// 16 units each way), as the original's camera was measured (controls.md §3.1).
+fn slope_gap(at: [f32; 3], ground: impl Fn(f32, f32) -> Option<f32>) -> Option<f32> {
+    let [x, y, z] = at;
+    let lean = |dx: f32, dy: f32| Some((ground(x + dx, y + dy)? - ground(x - dx, y - dy)?) / 32.0);
+    let steep = lean(16.0, 0.0)?.hypot(lean(0.0, 16.0)?);
+    Some((z - ground(x, y)?) / steep.hypot(1.0))
 }
 
 /// Turn the view to the middle of the nearest actor hit volume that `keep` accepts
@@ -1754,6 +1790,13 @@ mod tests {
         assert!(press("shoot").is_err());
         assert_eq!(press("orbit=180:0").unwrap(), Press::Orbit(std::f32::consts::PI, 0.0));
         assert_eq!(press("release").unwrap(), Press::Release);
+        assert_eq!(press("camera").unwrap(), Press::Camera);
+        let (from, side, up) = camera_place([13.0, 24.0, 135.7], [10.0, 20.0, 30.0]);
+        assert!((from - 13.0).abs() < 1e-3 && side == 5.0 && (up - 105.7).abs() < 1e-3, "{from} {side} {up}");
+        // A slope of 3 in 4: 10 over the ground straight down is 8 square to it.
+        let gap = slope_gap([100.0, 200.0, 160.0], |_, y| Some(y * 0.75)).unwrap();
+        assert!((gap - 8.0).abs() < 1e-3, "{gap}");
+        assert_eq!(slope_gap([0.0; 3], |_, _| None), None);
     }
 
     #[test]

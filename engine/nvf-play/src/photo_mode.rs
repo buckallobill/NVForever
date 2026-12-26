@@ -99,7 +99,7 @@ use crate::photo_lights::{CameraHold, Inputs, PhotoLights, Route, Row};
 use crate::photo_path::{self, Here};
 use crate::photo_path_tab::{self, Added, Lens, PathEdit, PathPlay, PathRow};
 use crate::player::Player;
-use fnv_util::words::{self, tr, trf};
+use fnv_util::words::{self, tr, tr_str, trf};
 use crate::{space, PlaySet, PlayState, PlayerCamera};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::input::keyboard::KeyboardInput;
@@ -179,10 +179,10 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Camera => "CAMERA",
-            Tab::Look => "LOOK",
-            Tab::Frame => "FRAME",
-            Tab::Lights => "LIGHTS",
+            Tab::Camera => tr("CAMERA"),
+            Tab::Look => tr("LOOK"),
+            Tab::Frame => tr("FRAME"),
+            Tab::Lights => tr("LIGHTS"),
             Tab::Path => tr("PATH"),
             Tab::Save => tr("SAVE"),
         }
@@ -492,7 +492,8 @@ impl PhotoSettings {
         ((self.get(s) - lo) / (hi - lo)).clamp(0.0, 1.0)
     }
 
-    /// The value as the panel writes it.
+    /// The value as the panel writes it, in English (the log and the test aids read it);
+    /// the panel shows its words in the language chosen (`tr_str`, #6511).
     pub fn text(&self, s: Setting) -> String {
         if let Some(c) = s.choices() {
             return c.get(self.get(s) as usize).copied().unwrap_or("?").to_string();
@@ -2424,7 +2425,7 @@ fn developed(
             }
             Err(e) => {
                 warn!("photo mode: the photo was not saved: {e}");
-                photo.notice = Some(("Photo not saved".to_string(), NOTICE_SECONDS));
+                photo.notice = Some((tr("Photo not saved").to_string(), NOTICE_SECONDS));
             }
         }
     }
@@ -2615,7 +2616,8 @@ pub fn light_help_lines(controller: bool, editing: bool) -> [&'static str; 5] {
     }
 }
 
-/// The help lines for the device in use and the camera's mode.
+/// The help lines for the device in use and the camera's mode, in English as
+/// [`light_help_lines`]: the panel shows each in the language chosen.
 pub fn help_lines(controller: bool, free: bool) -> [&'static str; 5] {
     match (controller, free) {
         (true, true) => ["A) Take Photo   Y) Hide", "X) Reset   B) Exit", "LB/RB) Tabs   D-Pad) Options", "R Stick) Look   L Stick) Fly   R3) Lock", "LT/RT) Down/Up   L3) Slow"],
@@ -2698,9 +2700,9 @@ fn draw(
 /// chosen folder could not be used (#6639) a last line says the default took the photo.
 fn saved_notice(path: &Path, fell_back: bool) -> String {
     if fell_back {
-        format!("Photo saved\n{}\n{}", path.display(), tr("The chosen folder could not be used: saved to the default folder"))
+        format!("{}\n{}\n{}", tr("Photo saved"), path.display(), tr("The chosen folder could not be used: saved to the default folder"))
     } else {
-        format!("Photo saved\n{}", path.display())
+        format!("{}\n{}", tr("Photo saved"), path.display())
     }
 }
 
@@ -2823,7 +2825,7 @@ fn list_rows(f: &PhotoMode, tab: Tab) -> (Vec<ListRow>, usize) {
                 .map(|&r| {
                     let track = (r.slider().is_some() && !none).then(|| f.lights.share(r));
                     // Rows of a light that is not there yet are dim.
-                    ListRow { label: r.label(), text: f.lights.text(r), track, usable: !none || matches!(r, Row::Light | Row::Add), arrows: track.is_none(), detail: None }
+                    ListRow { label: crate::photo_lights::shown_label(r), text: f.lights.shown(r), track, usable: !none || matches!(r, Row::Light | Row::Add), arrows: track.is_none(), detail: None }
                 })
                 .collect();
             (rows, f.light_row.min(Row::ALL.len() - 1))
@@ -2865,6 +2867,51 @@ fn folder_list_row(f: &PhotoMode, r: FolderRow) -> ListRow {
     ListRow { label: r.label(), text, track: None, usable, arrows: r != FolderRow::Folder && usable, detail }
 }
 
+/// The line under the panel's title: what the game does behind it, and the camera's lock.
+fn under_title(coop: bool, locked: bool) -> &'static str {
+    match (coop, locked) {
+        (false, false) => tr("Paused"),
+        (true, false) => tr("Co-op: the world goes on"),
+        (false, true) => tr("Paused - camera locked"),
+        (true, true) => tr("Co-op - camera locked"),
+    }
+}
+
+/// The help lines under the rows of `tab`.
+fn tab_help(f: &PhotoMode, tab: Tab, controller: bool) -> [&'static str; 5] {
+    match tab {
+        Tab::Lights => light_help_lines(controller, f.lights.editing.is_some()),
+        Tab::Path => photo_path_tab::path_help_lines(controller),
+        Tab::Save => photo_folder::folder_help_lines(controller, f.typing.is_some()),
+        _ => help_lines(controller, f.settings.free_camera()),
+    }
+}
+
+/// How wide the panel must be for the rows and help lines of every tab in a language whose
+/// words are longer than the English ones it was laid out for (0 in English, whose panel
+/// keeps its width), so a name does not run into its value and the panel does not change
+/// width between tabs [design, #6511].
+fn translated_width(c: &mut Ctx, f: &PhotoMode, controller: bool) -> f32 {
+    if words::language() == words::ENGLISH {
+        return 0.0;
+    }
+    let mut widest = 0.0f32;
+    for tab in Tab::ALL {
+        for line in tab_help(f, tab, controller) {
+            widest = widest.max(c.text_width(FontKind::Body, tr(line)));
+        }
+        let mut rows: Vec<(&str, String)> = tab.settings().iter().map(|&s| (tr(s.label()), tr_str(&f.settings.text(s)).to_string())).collect();
+        rows.extend(list_rows(f, tab).0.into_iter().map(|r| (r.label, r.text)));
+        for (label, value) in rows {
+            widest = widest.max(24.0 + c.text_width(FontKind::Menu, label) + TAB_GAP + c.text_width(FontKind::Menu, &format!("< {value} >")));
+        }
+    }
+    (widest + 2.0 * PAD).min(PANEL_MOST_W)
+}
+
+/// The widest [`translated_width`] makes the panel, in interface units (a 4:3 view is 1280).
+const PANEL_MOST_W: f32 = 760.0;
+
 /// The least gap between two tabs' names on the strip.
 const TAB_GAP: f32 = 16.0;
 
@@ -2880,12 +2927,7 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
     // The panel keeps the height of its longest tab, so it does not jump between tabs.
     let most = Tab::ALL.iter().map(|t| t.settings().len()).max().unwrap_or(1) as f32;
     let (list, chosen) = list_rows(f, tab);
-    let help = match tab {
-        Tab::Lights => light_help_lines(controller, f.lights.editing.is_some()),
-        Tab::Path => photo_path_tab::path_help_lines(controller),
-        Tab::Save => photo_folder::folder_help_lines(controller, f.typing.is_some()),
-        _ => help_lines(controller, f.settings.free_camera()),
-    };
+    let help = tab_help(f, tab, controller);
     let help_step = c.font_size(FontKind::Body) + 4.0;
     let title_h = 56.0;
     let tabs_h = 44.0;
@@ -2893,7 +2935,7 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
     // The tabs' names, and the panel wide enough for all of them with a gap between (five
     // tabs, and longer names in other languages, may not fit the usual width).
     let widths: Vec<f32> = Tab::ALL.iter().map(|t| c.text_width(FontKind::Menu, t.label())).collect();
-    let panel_w = PANEL_W.max(widths.iter().sum::<f32>() + (Tab::ALL.len() - 1) as f32 * TAB_GAP + 2.0 * PAD);
+    let panel_w = PANEL_W.max(widths.iter().sum::<f32>() + (Tab::ALL.len() - 1) as f32 * TAB_GAP + 2.0 * PAD).max(translated_width(c, f, controller));
     let panel = Node { position_type: PositionType::Absolute, right: u(PANEL_RIGHT), top: u(PANEL_TOP), width: u(panel_w), height: u(height), ..default() };
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     commands.spawn((PhotoRoot, full, GlobalZIndex(60))).with_children(|r| {
@@ -2901,8 +2943,8 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
             // The fade (up to SOFT_EDGE x SOFT_SCALE pixels) lies outside the text.
             glass(p, -110.0, -80.0, panel_w + 220.0, height + 160.0);
             let mut y = PAD;
-            c.text_in(p, FontKind::Title, "PHOTO MODE", PAD, y - 4.0, false, bright);
-            c.text_in(p, FontKind::Body, match (f.coop, f.locked) { (false, false) => "Paused", (true, false) => "Co-op: the world goes on", (false, true) => "Paused - camera locked", (true, true) => "Co-op - camera locked" }, PAD, y + title_h - 14.0, false, dim);
+            c.text_in(p, FontKind::Title, tr("PHOTO MODE"), PAD, y - 4.0, false, bright);
+            c.text_in(p, FontKind::Body, under_title(f.coop, f.locked), PAD, y + title_h - 14.0, false, dim);
             y += title_h + 30.0;
             // The tabs: the one shown bright and underlined.
             // Spread by their text's widths with even gaps, so four tabs never run together
@@ -2979,12 +3021,12 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
                 if on {
                     c.text_in(p, FontKind::Menu, ">", PAD - 2.0, y, false, bright);
                 }
-                c.text_in(p, FontKind::Menu, s.label(), x, y, false, col);
+                c.text_in(p, FontKind::Menu, tr(s.label()), x, y, false, col);
                 if s.choices().is_some() {
                     // A choice: its value between arrows, no track.
-                    c.text_in(p, FontKind::Menu, &format!("< {} >", f.settings.text(s)), panel_w - PAD, y, true, col);
+                    c.text_in(p, FontKind::Menu, &format!("< {} >", tr_str(&f.settings.text(s))), panel_w - PAD, y, true, col);
                 } else {
-                    c.text_in(p, FontKind::Menu, &f.settings.text(s), panel_w - PAD, y, true, col);
+                    c.text_in(p, FontKind::Menu, tr_str(&f.settings.text(s)), panel_w - PAD, y, true, col);
                     let ty = y + TRACK_DROP;
                     if sharp {
                         sharp_slider(p, c, x, ty, track_w, f.settings.share(s), (dim, col));
@@ -3000,7 +3042,7 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
             let used = if list.is_empty() { rows.len() as f32 } else { (list.len() as f32).min(most) };
             y += (most - used) * ROW_STEP + 14.0;
             for line in help {
-                c.text_in(p, FontKind::Body, line, PAD, y, false, dim);
+                c.text_in(p, FontKind::Body, tr(line), PAD, y, false, dim);
                 y += help_step;
             }
         });

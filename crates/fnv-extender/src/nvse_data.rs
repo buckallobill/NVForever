@@ -10,6 +10,13 @@ use fnv_sim::FormId;
 pub use fnv_game::ext_state::nvse_data::{CLONE_BASE, CLONE_LOCAL};
 pub(crate) use fnv_game::ext_state::nvse_data::next_revision;
 
+/// Whether `id` is a temporary clone's identity (above [`CLONE_LOCAL`] or [`CLONE_BASE`]). Each game
+/// numbers its own clones, so the host's `0x00FE0018` is not the form a guest's
+/// `0x00FE0018` is, and a reference of one cannot be shared between games.
+pub fn is_clone_alias(id: FormId) -> bool {
+    (CLONE_LOCAL + 1..=0x00FF_FFFF).contains(&id.0) || (CLONE_BASE + 1..fnv_game::game::COMPILED_BASE).contains(&id.0)
+}
+
 fn text(args: &[XVal], k: usize) -> String {
     match args.get(k) {
         Some(XVal::Str(s)) => s.clone(),

@@ -3061,6 +3061,30 @@ mod tests {
         assert_eq!(second_smallest(0.5, 0.5, 0.5, 0.02), 0.5);
     }
 
+    /// Both horizon marches cap their reach on screen in pixels: `ao.proj.z` is a share of the
+    /// picture's height (`MAX_SCREEN_RADIUS`), so it is only a pixel count times the height
+    /// (`size.y`). Compared bare with pixels, the macro horizon's cap was 0.12 pixels, under its
+    /// 4-pixel floor, and the sky visibility was always 1 (#5373).
+    #[test]
+    fn horizon_marches_cap_their_reach_in_pixels() {
+        let source = include_str!("ssao.wesl").replace("\r\n", "\n");
+        let body = |name: &str| {
+            let at = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"));
+            source[at..at + source[at..].find("\n}\n").expect("its end")].to_string()
+        };
+        let code = |b: String| b.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let gtao = code(body("occlusion"));
+        assert!(gtao.contains("ao.proj.z * size.y);"), "the main estimate's cap (occlusion)");
+        let macro_sky = code(body("macro_sky_visibility"));
+        assert!(macro_sky.contains("let max_px = ao.proj.z * size.y * 1.6;"), "macro_sky_visibility");
+        for b in [&gtao, &macro_sky] {
+            assert_eq!(b.matches("ao.proj.z").count(), b.matches("ao.proj.z * size.y").count(), "every use of the share is times the height");
+        }
+        // At 1080 lines the macro cap is 128 pixels, well over the 4-pixel floor.
+        let cap = MAX_SCREEN_RADIUS * 1080.0 * 1.6;
+        assert!((cap - 128.0).abs() < 1e-3 && cap >= 4.0, "{cap}");
+    }
+
     /// Depth-pyramid mip selection in `ssao.wesl`: inner contact steps (< 8 px) always sample
     /// full-resolution depth (`mip == 0`); outer steps march half (`mip 1`), quarter (`mip 2`)
     /// and eighth (`mip 3`) resolution, clamped to `pyramid_mips`. #4287's macro horizon

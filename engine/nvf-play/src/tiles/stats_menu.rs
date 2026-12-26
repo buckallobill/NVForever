@@ -677,7 +677,7 @@ impl GeneralShown {
             rep_title: standing.map_or(String::new(), |s| s.title.to_string()),
             rep_name: standing.map_or(String::new(), |s| s.name.clone()),
             hint: words.switch_hint.clone(),
-            switch_word: if at.reputation { words.switch_general.clone() } else { SWITCH_REPUTATION.to_string() },
+            switch_word: if at.reputation { words.switch_general.clone() } else { fnv_util::words::tr(SWITCH_REPUTATION).to_string() },
         }
     }
 }
@@ -894,11 +894,67 @@ pub fn write_model(ui: &mut Ui, p: &Paths, rows: &[MadeRow], s: &Shown) {
         }
     }
     ui.write_changed(p.desc, "string", Value::Str(selected.map(|r| r.description.clone()).unwrap_or_default()));
-    // Only a name the reader left unresolved: a replacement's or a script's words stand.
-    if ui.tile(p.title).get("string").is_some_and(|v| v.text().trim_start().starts_with('&')) {
-        ui.set_trait(p.title, "string", Value::Str(Page::Stats.title().to_string()));
+}
+
+/// The page's title, whose name the file writes without its `;`, so the reader leaves it as it
+/// is [observed: `stats_menu.xml`, `&-sStats`]. Only that name, or what was written here before
+/// it in another language: a replacement's or a script's words stand. `true` when it changed.
+fn write_title(ui: &mut Ui, title: TileId, written: &mut Option<&'static str>) -> bool {
+    let Some(now) = ui.tile(title).get("string").map(Value::text) else { return false };
+    let ours = now.trim_start().starts_with('&') || *written == Some(now.as_str());
+    let word = Page::Stats.title();
+    if !ours {
+        *written = None;
+    }
+    if !ours || now == word {
+        return false;
+    }
+    ui.set_trait(title, "string", Value::Str(word.to_string()));
+    *written = Some(word);
+    true
+}
+
+/// The least a title or a side tab is drawn at to fit its place [design].
+const LEAST_FIT: f64 = 0.45;
+
+/// Draw a one-line text smaller where it is wider than `room`, and at its size where it is not
+/// [design: `frame::heading_title`'s rule].
+fn fit_line(ui: &mut Ui, fonts: &mut dyn PageFonts, text: TileId, room: f64) {
+    let string = ui.tile(text).get("string").map(Value::text).unwrap_or_default();
+    let Some((width, _)) = fonts.text_size(num(ui, text, "font"), &string, None) else { return };
+    let fit = if width > room { (room / width).max(LEAST_FIT) } else { 1.0 };
+    let marked = ui.tile(text).get(layout::ZOOM_SCALE_TEXT).is_some();
+    if fit < 1.0 && !marked {
+        ui.set_trait(text, layout::ZOOM_SCALE_TEXT, Value::Num(1.0));
+    }
+    if (fit < 1.0 || marked) && num(ui, text, "zoom") != 100.0 * fit {
+        ui.set_trait(text, "zoom", Value::Num(100.0 * fit));
     }
 }
+
+/// Status' side buttons on one line each. Their file wraps the words at the box's width less
+/// its margins [observed: `text_box.xml`], a syllable's width, which Latin words of one piece
+/// run past and Korean and Chinese words break at.
+fn fit_side_buttons(ui: &mut Ui, fonts: &mut dyn PageFonts, subs: &[TileId]) {
+    for &button in subs {
+        let Some(text) = find_named(ui, button, "button_text") else { continue };
+        let fixed = num(ui, button, "_fixedwidth");
+        if fixed <= 0.0 {
+            continue;
+        }
+        let cjk = ui.tile(text).get("string").is_some_and(|v| v.text().chars().any(fnv_font::is_cjk));
+        if cjk && num(ui, text, "wrapwidth") != 0.0 {
+            ui.set_trait(text, "wrapwidth", Value::Num(0.0));
+        }
+        let room = if cjk { fixed - num(ui, text, "x") - SIDE_BUTTON_EDGE } else { f64::INFINITY };
+        fit_line(ui, fonts, text, room);
+    }
+}
+
+/// The room kept between the title and the line after it [design].
+const TITLE_EDGE: f64 = 6.0;
+/// The room kept between a side button's word and its box's right edge [design].
+const SIDE_BUTTON_EDGE: f64 = 8.0;
 
 /// General's side and switch. The mode's trait is the list's parent's `user0`, 1 the reputations
 /// [observed: run07]: the file shows each list and side from it. Each picture and word is shown
@@ -1432,6 +1488,8 @@ pub(crate) struct Written {
     flat: Option<FlatChanges>,
     /// What is under the tabs' inner rects is marked ([`write_tabs`]).
     tabs_marked: bool,
+    /// The title as [`write_title`] wrote it.
+    title: Option<&'static str>,
     /// What is shown changed since the log last said so.
     tell: bool,
     /// The description's scroll, the text's place and the bound last logged.
@@ -1787,7 +1845,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
             changed = true;
         }
     }
-    let changed = changed || !w.shown.as_ref().is_some_and(|s| s.same(snap, at, &words));
+    let changed = write_title(ui, p.title, &mut w.title) || changed || !w.shown.as_ref().is_some_and(|s| s.same(snap, at, &words));
     if changed {
         let shown = Shown::of(snap, at, &words);
         write_model(ui, &p, &w.rows, &shown);
@@ -1806,6 +1864,16 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
     if changed || late {
         write_file_sizes(ui, p.menu, &mut w.file_sizes, &mut w.file_texels, fonts);
         ui.update();
+        if let TabPaths::Status(st) = &p.tab {
+            fit_side_buttons(ui, fonts, &st.subs);
+        }
+        // Up to the line, where the file gives it a place of its own.
+        let line = w.flat.as_ref().map_or_else(|| Some(num(ui, p.line, "x")), |f| f.line.map(|(x, _)| x));
+        let placed = ui.tile(p.line).trait_index("x").is_some_and(|k| ui.tile(p.line).traits[k].expr.is_none());
+        if let Some(x) = line.filter(|_| placed && w.title.is_some()) {
+            let room = x - num(ui, p.title, "x") - TITLE_EDGE;
+            fit_line(ui, fonts, p.title, room);
+        }
         let texts = menus::texts(ui, p.menu);
         // Three rounds: a size leads to a place and a place to a wrap width [design: as
         // `super::tutorial_menu::settle`].
@@ -1991,7 +2059,7 @@ fn describe(ui: &Ui, p: &Paths, w: &Written) -> String {
         (1, _) => "page".to_string(),
         (GENERAL_TAB, true) => "General (Reputation)".to_string(),
         (GENERAL_TAB, false) => "General (General)".to_string(),
-        (tab, _) => Page::Stats.tabs()[tab].to_string(),
+        (tab, _) => Page::Stats.log_tab(tab).to_string(),
     };
     let status = s.status.as_ref().map_or(String::new(), |st| {
         let bars: Vec<String> = st.limbs.iter().map(|c| n(*c)).collect();
@@ -4075,6 +4143,49 @@ mod tests {
         ui.set_trait(title, "string", Value::Str("&sSomeName".into()));
         run(&mut ui, &snap(), &mut v, true, &mut t).unwrap();
         assert_eq!(text(&ui, title, "string"), Page::Stats.title());
+        // Another language's word, written before, is ours to replace; a script's is not.
+        for (now, written, changes) in [("STATUS", Some("STATUS"), true), ("Mod", Some("STATUS"), false)] {
+            ui.set_trait(title, "string", Value::Str(now.into()));
+            let mut last = written;
+            assert_eq!(write_title(&mut ui, title, &mut last), changes);
+            assert_eq!(text(&ui, title, "string"), if changes { Page::Stats.title() } else { now });
+        }
+    }
+
+    /// Side buttons and the title at 20 a letter, as the file wraps them (`text_box.xml`'s rule).
+    #[test]
+    fn a_korean_side_button_stays_on_one_line_and_fits() {
+        struct Wide;
+        impl PageFonts for Wide {
+            fn write_sizes(&mut self, _: &mut Ui, _: &[TileId], _: &mut SizesWritten) -> usize {
+                0
+            }
+            fn set_out(&mut self, _: &Ui, _: TileId) -> Vec<Piece> {
+                Vec::new()
+            }
+            fn text_size(&mut self, _: f64, text: &str, _: Option<f64>) -> Option<(f64, f64)> {
+                Some((20.0 * text.chars().count() as f64, 26.0))
+            }
+        }
+        let xml = r#"<menu name="M"><rect name="B"><_fixedwidth>84</_fixedwidth><string>CND</string><text name="button_text"><string><copy src="parent()" trait="string"/></string><x>20</x><wrapwidth><copy src="parent()" trait="_fixedwidth"/><sub>40</sub></wrapwidth></text></rect></menu>"#;
+        let mut ui = Ui::new();
+        ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+        ui.update();
+        let (button, words) = (ui.find_tile("M/B").unwrap(), ui.find_tile("M/B/button_text").unwrap());
+        let mut shown = |word: &str| {
+            ui.set_trait(button, "string", Value::Str(word.into()));
+            ui.update();
+            fit_side_buttons(&mut ui, &mut Wide, &[button]);
+            ui.update();
+            let scale = layout::text_scale(&ui, words, &|_, t, _| (20.0 * t.chars().count() as f64, 26.0));
+            (num(&ui, words, "wrapwidth"), 20.0 * word.chars().count() as f64 * scale)
+        };
+        assert_eq!(shown("CND"), (44.0, 60.0), "a Latin word as the file has it");
+        assert_eq!(shown("상태"), (0.0, 40.0));
+        assert_eq!(shown("耐久"), (0.0, 40.0));
+        let (wrap, width) = shown("방사능");
+        assert!(wrap == 0.0 && (width - 56.0).abs() < 1e-6, "one line, inside its box: {width}");
+        assert_eq!(shown("CND").1, 60.0, "its own size again");
     }
 
     /// One step of the pointer on the canvas.

@@ -180,6 +180,7 @@ struct Counts {
 pub struct AnimSounds {
     by_edid: HashMap<String, FormId>,
     built: bool,
+    pub(crate) surface: Option<Box<crate::surface_weather::Footfalls>>,
     /// Clip time last frame, by clip playing.
     last: HashMap<Playing, f32>,
     /// Armour sounds by the worn list (player) or the reference (actors).
@@ -220,6 +221,7 @@ impl Default for AnimSounds {
         AnimSounds {
             by_edid: HashMap::new(),
             built: false,
+            surface: None,
             last: HashMap::new(),
             worn: HashMap::new(),
             actor_worn: HashMap::new(),
@@ -328,7 +330,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
 
 /// The Havok material of the landscape texture showing most at `p` in exterior cell
 /// (`x`, `y`); `None` for the default texture.
-fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
+pub(crate) fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
     let cover = s
         .land
         .entry((world, x, y))
@@ -429,6 +431,11 @@ fn sound_heard(
                 (true, _) => ("Water", false),
                 (false, Some(p)) => ground(s, p, d, world, feet, exclude),
                 (false, None) => ("Dirt", false),
+            };
+            let family = if let Some(field) = s.surface.as_mut().filter(|_| !swimming) {
+                field.contact(feet, family)
+            } else {
+                family
             };
             let Some(sound) = footstep_candidates(family, stairs, gait, side).iter().find_map(|n| s.by_edid.get(&n.to_ascii_lowercase()).copied()) else {
                 s.counts.unknown_keys += 1;
@@ -995,7 +1002,7 @@ fn actor_jumps(
     location: Res<Location>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
     rigs: Query<&ActorRig>,
-    (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
+    (mut out, mut by_actors, swimmers): (MessageWriter<PlaySound>, MessageWriter<ActorSound>, Option<Res<crate::swimming::Swimmers>>),
 ) {
     let (Some(sfx), Some(player), Some(p)) = (sfx, player, phys.as_deref_mut()) else {
         air.clear();
@@ -1013,8 +1020,9 @@ fn actor_jumps(
         if out_of_range(Vec3::from_array(m.feet), listener, second.as_deref()) {
             continue;
         }
-        // Coming up out of water or falling into it is no jump on the ground.
-        if p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
+        // Coming up out of water or falling into it is no jump on the ground. A copy of
+        // another game's actor has no character here: that game's word.
+        if swimmers.as_deref().is_some_and(|s| s.0.contains(&m.reference)) || p.npcs.get(&m.reference).is_some_and(|n| n.ch.swimming) {
             continue;
         }
         let Ok(rig) = rigs.get(m.actor) else { continue };
@@ -1185,6 +1193,7 @@ mod tests {
             materials: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
             lights: Vec::new(),
         }
     }

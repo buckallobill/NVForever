@@ -1,0 +1,10 @@
+[[scenario]]
+name = "interior-beams-off"
+source = "[design, #4698] the default-Off row does not request room beam pipelines"
+areas = ["rendering"]
+paths = ["engine/nvforever/src/room_beam*", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/emittance.rs", "engine/nvforever/src/world.rs", "engine/nvf-assets/src/room_rays.rs"]
+env = { NVF_PLAY_TEST_PIPELINE_LOG = "1" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages", "--graphics-only", "no-glow"]
+run_seconds = 14
+expect = [{ re = 'loading screen down after .*the start: cells, actors and scripts ready', label = "the interior loaded" }]
+forbid = [{ re = 'room beam:|pipeline \d+ asked: room_beam_', label = "the beam renderer was idle" }]

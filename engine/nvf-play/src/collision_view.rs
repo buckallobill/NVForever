@@ -4,9 +4,8 @@
 //! physics sees.
 //!
 //! - **Switch**: the console's `tcg` (ToggleCollisionGeometry), the original's command
-//!   for "a color-coded view of the collision geometry" [documented: Fallout Wiki,
-//!   "Fallout: New Vegas console commands", `tcg`; GECK wiki ToggleCollisionGeometry, seen
-//!   in search summaries]; `tcg <radius>` switches it on with that radius. The original
+//!   for a view of the collision shapes in colours [documented: GECK wiki,
+//!   Category:Designer Debug Tools]; `tcg <radius>` switches it on with that radius. The original
 //!   colours by the layer a modeller gave the shape; ours colour by what the shape is in
 //!   our physics [design]. At start: `NVF_COLLISION_VIEW` (`1` the default radius, a
 //!   number above 1 that radius in game units).
@@ -151,6 +150,11 @@ pub fn env_radius(v: Option<&str>) -> Option<f32> {
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub struct CollisionGizmos;
 
+/// On the entity that keeps the still outlines' lines: the program that draws the places
+/// keeps it on the current one's render layer (nvforever place_layers.rs, #9819).
+#[derive(Component)]
+pub struct StillOutlines;
+
 pub struct CollisionViewPlugin;
 
 impl Plugin for CollisionViewPlugin {
@@ -258,7 +262,7 @@ fn draw(
             None => {
                 let h = assets.add(asset);
                 let line_config = GizmoLineConfig { width: LINE_WIDTH, ..default() };
-                let e = commands.spawn(Gizmo { handle: h.clone(), line_config, depth_bias: DEPTH_BIAS }).id();
+                let e = commands.spawn((Gizmo { handle: h.clone(), line_config, depth_bias: DEPTH_BIAS }, StillOutlines)).id();
                 view.still_gizmo = Some((e, h));
             }
         }

@@ -241,8 +241,10 @@ fn load_removes_flag_eight_and_rebases_only_retained_registration_clocks() {
     loaded.time = 100.0;
     loaded.put_session(session);
     ticks(&mut loaded, 1);
-    assert_eq!(read(&mut loaded, NPC_REF, "count"), 0.0);
-    assert_eq!(read(&mut loaded, 0x14, "count"), 1.0);
+    // The counts are `*` variables, which the load keeps (#9324): only the retained
+    // callback's goes on.
+    assert_eq!(read(&mut loaded, NPC_REF, "count"), 12.0);
+    assert_eq!(read(&mut loaded, 0x14, "count"), 13.0);
     assert_eq!(read(&mut loaded, 0x14, "elapsed"), 1.0 / 64.0);
     ticks(&mut loaded, 1);
     assert_eq!(read(&mut loaded, 0x14, "elapsed"), 1.0 / 64.0);

@@ -31,9 +31,10 @@ exactly as actor-behaviour.md §2.1 gives it [documented: GECK wiki Category:Det
 The doc comment of `fnv_game::detection` spells out every term. Two readings the page
 leaves open:
 
-- A running target also counts as moving in the visual movement multiplier
-  (1 + 0.01 + 0.2) [documented since 2026-10-24: the Fallout Wiki's Sneak (New Vegas)
-  page gives 0.21 for running, §9].
+- A running target that moves also counts as moving in the visual movement multiplier
+  (1 + 0.01 + 0.2) [hypothesis: the page's formula has both terms and does not say
+  whether they exclude each other; the difference, a hundredth of the visual term, is too
+  small for a capture to show].
 - The distance falloff is 0 at and beyond the reach, so only the base and the target's
   skill remain there: a target out of reach is hidden (−35 or lower).
 - The target's Sneak (TargetSkill) counts whenever it sneaks, seen or not, heard or not,
@@ -327,6 +328,24 @@ private survey]: WEAP 57 Loud / 119 Normal / 85 Silent; PROJ 1 / 90 / 4; EXPL 71
 8; IPCT 11 / 96 / 18; CREA 0 / 1,554 / 24. A level is worth iSoundLevelLoud, Normal or
 Silent (100 / 50 / 10), as a shot's.
 
+- **How loud a shot is in the original** [observed: `p60b_gunfire_at_range_out_9445` and
+  `_in`, `p60d_firing_from_cover_out_9445` and `_in`, `p60e_far_hits_and_wide_shots_9445`,
+  2026-12-26, #9445; the player sneaking, one unaware hostile facing away]: the value of
+  the detection rises by **2** × the weapon's level × fSneakSoundsMult × the falloff of
+  §2 (ratio 1.98 to 2.07 against one level), so a Loud shot counts as 200 and a Normal one
+  as 100. **Ours counts the level once.** Whether the shot and its report are heard as two
+  sounds, or the level is doubled, the readings do not tell.
+  - Outdoors the reach is 5,000 and indoors 2,500: indoors Normal +60 / +7 / 0 and Loud
+    +112 / +12 / 0 at 1,000 / 2,000 / 3,000 units.
+  - Without a line of sight the whole of it counts for a tenth (fSneakSoundLosMult):
+    Normal +13 / +10 / +6 and Loud +26 / +21 / +12 at 500 / 1,000 / 2,000 outdoors,
+    Normal +10 / +6 / +1 and Loud +20 / +11 / +1 indoors. Ten shots do not add up; the
+    value goes back to rest between them. 19 of 20 such trials of ten shots started no
+    fight; one (Normal, 1,000 units, outdoors, the ninth shot, value −61) did, unexplained.
+  - A sound that lifts the value above 0 is a detection like any other: a hostile was in
+    combat after the first shot in 8 of 8 trials with the bullet landing far from it
+    (Normal at 1,000 and 1,500, Loud at 1,000 and 2,000), and stayed calm below 0 (Loud
+    at 3,000, −32; Normal at 2,000, −21, and at 3,000, −59).
 - **Each shot carries its own level** (#7418, #7364): the firing weapon's sound level as
   fired, its unit's mods on (a Silence mod makes it Silent; weapon-mods.md §7), is set on
   the shot when it leaves (`combat::By::sound`, `combat::shot_level`) and travels with its
@@ -372,23 +391,19 @@ Silent (100 / 50 / 10), as a shot's.
 Checks: the `detection summary` line counts events by kind (impacts, projectiles,
 explosions) and the targets measured in shade. Smoke `detection-shade`, `detection-events-levels`.
 
-## 9. Audit against the Fallout Wiki's Sneak page (2026-10-24)
+## 9. Audit of the sneaking formulas (2026-10-24)
 
-The owner asked for the detection system, mainly sneaking, to be checked against the
-formulas of the Fallout Wiki's Sneak (Fallout: New Vegas) page (owner's saved copy,
-`C:nv-privateallout fandom`), taking nothing the game data or the GECK wiki
-contradicts. The page is a secondary source; its formulas are the GECK wiki's
-Category:Detection with the default settings filled in.
+The owner asked for the detection system, mainly sneaking, to be checked term by term. The
+page used beside the GECK wiki then was a fan wiki's, which is not a source (LEGAL.md,
+#9672); what stands here rests on the GECK wiki's Category:Detection, the game's records
+and the captures.
 
-**Agrees with what was built** (no change): the reach (2,500 inside, 5,000 outside);
-the falloff squared; `D = A·(Sound + Visual + DetectorSkill/2) − TargetSkill/2 − 35`
-(ours applies the falloff inside each term, the same sum); sound × 1.6 in sight and 0.16
-out of it (fSneakSoundsMult × fSneakSoundLosMult); movement sound `(12 + weight/2) ×
-1.5 running`; action sound 100 / 50 / 10 doubled; visual 0 out of sight or for an
-invisible or chameleon target (fSneakStealthboyMult 0); night eye × 3 with the cap at
-100; light × 1.4; visual movement 0 / 0.01 / 0.21 (the running reading of §2 was right);
-detector skill `10 + 8·Perception`; sleeping 0.8; the target skill with the level terms,
-the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0.
+**Agrees with the GECK wiki's formula** (no change) [documented: Category:Detection, with
+the settings of actor-behaviour.md §2.1]: the reach inside and outside; the falloff
+squared, applied inside each term; sound in sight and out of it; movement and action sound;
+no visual term out of sight or for an invisible or chameleon target; night eye with its
+cap; light; the detector skill; sleeping; the target skill with the level terms, the start
+bonus and the armour class penalty; the thresholds.
 
 **Changed:**
 
@@ -396,10 +411,8 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
   detector in Combat with someone other than the target, from the setting's description
   on the GECK wiki ("in active combat against someone else"). The same page's formula
   writes it `IsCombatTarget * fSneakCombatMod`, IsCombatTarget being 1 when the target
-  *is* one of the detector's combat targets, and the Fallout Wiki gives 0.8 for "In
-  Combat and trying to Detect a Current Combat Target" and 1.2 for anyone else, or for
-  an Alert or Lost detector [documented: both pages]. Two readings of the sources agree
-  against one, so a fighter now perceives its own foes at 1 + 0.2 − 0.4 = 0.8 and
+  *is* one of the detector's combat targets [documented: Category:Detection]. We followed
+  the formula, so a fighter then perceived its own foes at 1 + 0.2 − 0.4 = 0.8 and
   everyone else at 1.2; a Lost detector at 1.2 (its targets are on its list, but it is not
   in Combat). It makes a sneaking target easier to lose in a fight. A capture could settle
   it: GetDetected of a sneaking player by a fighter it is shooting against one it is not
@@ -409,8 +422,7 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
   check 200]. With the NPC roles swapped, its own combat target read 3-4 higher
   than out of combat at comparable distances; a bystander read 2-4 lower (fewer
   samples as sight came and went). This reverses the 2026-10-24 decision: the
-  GECK setting description was right, while the formula and Fallout Wiki table
-  had the direction reversed. A fighter now perceives its own targets at 1.2,
+  GECK setting description was right, while the formula has the direction reversed. A fighter now perceives its own targets at 1.2,
   others at 0.8; a Lost detector stays at 1.2 [design: only State::Combat applies
   fSneakCombatMod; no timer change]. The earlier decision above is kept as history.
 - **The Pip-Boy light gives the player away.** We left the light out of detection as
@@ -429,15 +441,14 @@ the start bonus and the armour class penalty 10 / 20; the thresholds −20 and 0
 
 **Not taken: contradicted.**
 
-- "Movement Multiplier 0 … or has Silent Running": the GECK wiki says the Ignore Running
+- That Silent Running drops all movement sound: the GECK wiki says the Ignore Running
   During Detection entry point (Silent Running's) only drops fSneakRunningMult, so
   walking and running both make the walking sound. Built so since PR #672.
-- "Equipped Weight", all equipped items with the weapon in hand: the GECK wiki's
+- That every equipped item's weight counts, the weapon in hand too: the GECK wiki's
   fSneakBootWeightMult "multiplies the weight of worn body armor". We keep the torso
   armour's weight.
 
-**Not built, from the page's prose** (no number, or a feature of its own; none
-contradicted): touching or bumping into an actor while sneaking detects you at once;
+**Not built** [hypothesis: that the original has them; no source we use says so]: touching or bumping into an actor while sneaking detects you at once;
 dead bodies seen put an actor in Caution and draw it to them (in one capture a passer-by
 walking past a body did not react [observed: npc-behaviour-compare.md §15.4]; whether it
 perceived the body is not known); looking around counting
@@ -447,6 +458,79 @@ formula (capped 5–85 %), not built at all.
 
 Checks: `fnv_game::detection` test `perception_night_eye_stealth_boys_and_the_detectors_state`
 (a fighter's foe at 0.8, anyone else at 1.2); smoke `detection-pipboy-light`.
+
+**A Stealth Boy without sneaking** [observed: capture job `p52e_stealthboy_9149`,
+2026-12-24, save nvfairport, daylight, one hostile Powder Ganger (0x0016BA69) facing the
+player, player's Sneak 60, one run each of about 7 s, #9149]. Read: `GetDetected player`,
+`IsInCombat`, JIP's `GetPCDetectionState`.
+
+| Player | At 300, 600 and 1,200 units |
+|---|---|
+| standing, no Stealth Boy | detected at the first sample, in combat within 0.4 s |
+| sneaking, no Stealth Boy (600 only) | the same |
+| standing still, Stealth Boy | never detected, state hidden; the hostile wandered past to about 170 units |
+| sneaking still, Stealth Boy | never detected, state hidden; to about 100 units |
+| running sideways, Stealth Boy (600 only) | detected within 0.4 s and out to about 1,200 units, then lost; not in combat in those 4 s |
+
+So in the original the Stealth Boy hides a player who stands still without sneaking, and
+the noise of running gives them away. Ours holds the same standing player at *noticed* near a
+hostile (visual 0, but the detector's skill term alone passes −20) [documented: §2's
+formula]: the original's state stayed hidden. Not checked: a walk (the moving trial was
+a run), and the captives' [DANGER] of #9149.
+
+**The same, moving, close, fighting and shooting** [observed: capture job
+`p53d_stealthboy_walk_9149`, 2026-12-24, same save and hostile, player not sneaking, the
+Stealth Boy put on 2 to 3 s before the hostile's AI was turned on; one run each, two for each run
+of 20 s; #9149]. Meant as a walk too, but the walk key did not take: those trials moved at the
+running speed (about 340 units a second), so a walk is still not checked.
+
+| Player with a Stealth Boy | Detected | A fight? |
+|---|---|---|
+| running from 1,200 units, 11 s | never (detection value at most 0) | no |
+| running from 600, three runs | from 0.6 s to 3.5-4.0 s, lost at 1,265-1,502 units | no, in 11 and 20 s |
+| running from 300, three runs | from 0.3-0.6 s to 3.5-4.3 s, lost at 1,258-1,391 units | no, in 11 and 20 s |
+| running from 150 | from 0.3 s to 4.3 s, lost at 1,239 units | no |
+| running from 600, no Stealth Boy | at once | within 0.3 s |
+| standing at 100 and at 50, 11 s | never (value -2 to -13) | no |
+| standing in touch (42 units) | from the start to 2.7 s, then not again in 8 s | no |
+| in a fight begun at 150 or 600, then the Stealth Boy, standing still, 40 s | lost by the first readings with it on (3.5-3.7 s) | over 1 to 2 s later, none again, the hostile as near as 59 units |
+| standing at 600, one shot past the hostile | from 2.6 s to 7.9 s (value up to 142) | no; it came to within 148 units |
+
+Detected here is `GetDetected` 1 with `GetPCDetectionState` 2; the state was 0 at all other
+times with the Stealth Boy on. Being detected with it on never began a fight in these runs.
+What the hostile did meanwhile (searching or walking up) was not read.
+
+**Against the measurement of every term** (#10085) [observed: the original, jobs det_01 to
+det_13, three runs each; the numbers are in #9907's last comment].
+
+Matched:
+
+- **Sneak counts to 100 at most.** Built before (`actor_values::capped`), now with a test. The
+  detector's Sneak is not in New Vegas's formula.
+- **The light bonus for running follows the run mode**, standing still too
+  (`Situation::run_mode`: the player's Walk toggle). An NPC's is still whether it runs
+  [design: its run mode standing still is not modelled]. The running sound needs movement.
+- **A cloak removes the whole visual term**, whatever fSneakStealthboyMult says; the setting
+  is no longer read.
+- **A script's CreateDetectionEvent whose owner the detector does not see** is measured at
+  −19, whatever its level and distance, and never detects (`Game::measure_event`). Measured
+  outdoors at 500 to 3,000 units with a sneaking owner; one above fSneakNoticedMin, the whole
+  reach, indoors and an owner that stands are [hypothesis]. A hostile that hears one now
+  searches, also where the formula had it hidden. Shots, impacts and explosions keep the
+  formula: real shots do detect.
+
+Known differences, nothing changed:
+
+- **A detector that fights someone else**: the few trials that do not match are 2 to 8 off.
+  No cause is known, and most trials match.
+- **An NPC target at 5,200 units** reads −50, ours −35. One distance, beyond the reach, no
+  cause known; both are hidden, so nothing follows from it.
+- **What starts and ends a fight with a cloaked target**: cloaked and not sneaking, a fight
+  began in 48 of 48 trials (Chameleon 75), in 19 without a reading of detected; sneaking too,
+  in 7 of 48. A cloak alone ended no fight within 28 s; with sneaking, 11 of 12 ended after
+  about 19 to 25 s. The Stealth Boy captures above say the opposite (no fight began, one under
+  way ended in 1 to 2 s), and the rules of #9149, #9881 and #9213 rest on those and on player
+  reports. They stay until the owner decides (#10085).
 
 ## 10. Light and noise gauges (owner request 2026-10-24)
 
@@ -503,3 +587,42 @@ under the world's C: not heard` and `… is heard again` as it changes, and `sou
 summary: …` at the end. Checks: `fnv_game::detection` test
 `a_louder_world_covers_the_targets_noise`, `nvf_play::sound_cover` tests, smoke
 `sneak-sound-cover`.
+
+## 12. Co-op guests: the host's word (#8176, 2026-12-15)
+
+A co-op guest's game draws the host's actors with their AI off (the host runs the world,
+nvforever `coop::follow_npcs`), and an actor whose AI is off detects no one (§3, SetActorsAI
+[documented: GECK wiki SetActorsAI]). So a guest measured nothing of its own player: its
+sneak word was always `[HIDDEN]`, a foe fighting it included, and every hit it made
+crouched was a sneak critical, which the host then applied [observed: player report
+R-XBCEVNCY, #8176: a guest's log with `hud: sneak [HIDDEN]` on every press, a hostile in
+range, and no `detection:` or `alert:` line]. The host does measure each guest's stand-in
+(its actor, measured as its own player is, the guest's sneaking with it).
+
+Built [design]:
+- **The host** sends each guest, four times a second, what its actors know of that guest's
+  stand-in (`fnv_game::Game::sneak_seen`): the first actor fighting it, the first searching
+  for it, and those with it in their Detected band, by the same rules as the player's own
+  word (`fights_player`, `searches_for_player`, `player_detectors_for_sneak`: companions,
+  the dead and the players themselves left out; one searching for a cloaked player it
+  detects counts as detecting alone, #9881). It goes on the optional sneak lane
+  (`nvf_coop::sneak`, feature 8176; docs/design/coop-net-core.md, "The sneak lane"), to that
+  guest alone. Log: `co-op: player N is [WORD] to the host's actors (...)` when it changes.
+- **The guest** keeps the newest view heard within 1 s (`Game::coop_sneak`, nvforever
+  `coop::sneak`). Its sneak word (`nvf_play::hud::sneak_why`) reads it
+  (`Game::player_sneak_seen`), and so do its sneak attacks
+  (`Game::sees_player_for_sneak_attack`): no sneak attack on an actor that has it
+  Detected, nor on one fighting it, whatever that one's band. Log: `detection: the player is
+  [WORD] (the host's word: ...)` when it changes.
+- **Nothing heard** (before the first view, the host lost, a host without the lane): every
+  one of the host's actors hostile to the players (`Game::coop_hostile`, the compass's mark)
+  counts as searching for the guest and seeing it, so `[CAUTION]` and no sneak attack on
+  them; with none, `[HIDDEN]`. The guest cannot measure, so it does not claim to be hidden
+  from a foe it cannot vouch for.
+- Single player and the host are as before: the same functions read their own measure.
+
+Not built: the other readings of the player's detection on a guest (a script's GetDetected
+on the player, say) still read the guest's own, empty, measure. Checks: `fnv_game` `coop_sneak` tests,
+`nvf_play::combat` test `a_guests_sneak_attacks_go_by_the_hosts_word`, `nvf_coop` `sneak`
+tests and `the_sneak_view_goes_to_its_own_guest_on_the_negotiated_lane_only`, nvforever
+`coop::sneak` tests.

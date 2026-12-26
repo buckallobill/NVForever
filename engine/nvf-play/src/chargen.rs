@@ -114,6 +114,10 @@ pub struct ChargenMenus {
     answered: bool,
     /// Counted up each time a menu opens, so nothing a drawing queued for one acts on the next.
     generation: u64,
+    /// The game's count of character menu reopenings (`UiRequests::char_menu_reopens`) when
+    /// the open menu was built: a new count is a new opening under the same code, the next
+    /// waiting perk's page (#9265).
+    char_reopens: u64,
     /// Counted up each time the keys or the test aid move the chosen row: a tile list brings
     /// that row into view, and leaves it where it is for the pointer's choice
     /// (`crate::tiles::trait_menu`). Not part of [`ListMenu`], so the hand-built drawing is
@@ -314,9 +318,13 @@ fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: 
     // is answered and goes on (#6085).
     let vigor_fell_back = vigor.as_deref().is_some_and(vigor::VigorMenu::fell_back);
     let code = open_code(&script).filter(|&c| has_own_menu(c) && (c != menus::LOVE_TESTER || vigor_fell_back));
-    if st.open.as_ref().map(OpenMenu::code) == code {
+    // The character menu closed and opened again in one step for a request that waited
+    // (`fnv_game::functions::ui::open_next_char_menu`): the same code, a new opening.
+    let reopens = script.rt.as_ref().map_or(0, |rt| rt.game.ui.char_menu_reopens);
+    if st.open.as_ref().map(OpenMenu::code) == code && (code != Some(menus::TAG_SKILLS) || st.char_reopens == reopens) {
         return;
     }
+    st.char_reopens = reopens;
     if st.open.is_some() {
         info!("chargen: menu closed");
     }
@@ -1043,6 +1051,89 @@ mod tests {
         assert_eq!((m.text_scroll, m.scroll), (2, 2), "the wheel over the list scrolls the list");
         move_in(&mut m, &Op::Select(5), most);
         assert_eq!(m.text_scroll, 0, "another trait's text starts at its top");
+    }
+
+    /// #9265: Tag! and Intense Training taken at one level-up (Perks per Level 2): the
+    /// level-up menu's Done opens Tag!'s page; its Done opens Intense Training's attributes
+    /// page under the same code, built anew; both take effect and nothing is left over.
+    #[test]
+    fn two_perks_follow_ups_open_one_after_another() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::chargen::SpecialSheet;
+        use fnv_game::functions::ui::{request_char_menu, CharMenuRequest, SpecialMenu};
+        let mut script = ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.player.tag_skills.extend([41u16, 43, 44]);
+        let attributes = (0..7).map(|i| (fnv_game::chargen::special_code(i), 5.0));
+        game.extra.entry(FormId::PLAYER_REF).or_default().actor_values.extend(attributes);
+        game.open_menu(menus::LEVEL_UP);
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let world = std::mem::replace(&mut game.world, fnv_sim::World::new(forms, refs, Default::default()));
+        let sim = SimState { forms, refs, world };
+        let mut w = World::new();
+        w.insert_resource(script);
+        w.insert_resource(sim);
+        w.init_resource::<ChargenMenus>();
+        let done = |w: &mut World, edit: &dyn Fn(&mut ListMenu)| {
+            w.resource_scope(|w, mut st: Mut<ChargenMenus>| {
+                w.resource_scope(|w, mut script: Mut<ScriptState>| {
+                    let mut sim = w.resource_mut::<SimState>();
+                    let Some(OpenMenu::List(m)) = st.open.as_mut() else { panic!("no list menu open") };
+                    edit(m);
+                    assert_eq!(apply(&mut st, &mut script, &mut sim, Op::Done, "test"), Some(UiEvent::Accepted));
+                    script.rt.as_mut().unwrap().finish_answer();
+                })
+            })
+        };
+        let sync_now = |w: &mut World| w.run_system_once(sync).unwrap();
+        fn with_game<R>(w: &mut World, f: impl FnOnce(&mut fnv_game::game::Game) -> R) -> R {
+            f(&mut w.resource_mut::<ScriptState>().rt.as_mut().unwrap().game)
+        }
+
+        // The level-up menu's Done: both perks' stages ask for the character menu.
+        w.resource_scope(|w, mut script: Mut<ScriptState>| {
+            let mut sim = w.resource_mut::<SimState>();
+            assert!(finish(&mut script, &mut sim, menus::LEVEL_UP, "test level-up", |g| {
+                request_char_menu(g, CharMenuRequest::AddTags(1));
+                request_char_menu(g, CharMenuRequest::Special(SpecialMenu::Add(1)));
+            }));
+        });
+        sync_now(&mut w);
+        let before = with_game(&mut w, |g| SpecialSheet::of_player(g).values);
+        let tagged = std::cell::Cell::new(0u16);
+        {
+            let st = w.resource::<ChargenMenus>();
+            let Some(OpenMenu::List(m)) = st.open.as_ref() else { panic!("Tag!'s page did not open") };
+            assert!(matches!(&m.sheet, lists::Sheet::Tags { now, .. } if now.remaining() == 1), "Tag!'s page first");
+        }
+        done(&mut w, &|m| {
+            let lists::Sheet::Tags { now, .. } = &mut m.sheet else { unreachable!() };
+            let skill = *now.skills.iter().find(|s| !now.tagged.contains(s)).unwrap();
+            assert!(now.toggle(skill));
+            tagged.set(skill);
+        });
+        with_game(&mut w, |g| {
+            assert!(g.player.tag_skills.contains(&tagged.get()), "Tag! took effect");
+            assert_eq!(g.menu, Some(menus::TAG_SKILLS), "Intense Training's page waits in its place");
+        });
+        sync_now(&mut w);
+        {
+            let st = w.resource::<ChargenMenus>();
+            assert!(!st.answered);
+            let Some(OpenMenu::List(m)) = st.open.as_ref() else { panic!("Intense Training's page did not open") };
+            assert!(m.attributes(), "the attributes page, built anew");
+        }
+        done(&mut w, &|m| {
+            let lists::Sheet::Special { now, .. } = &mut m.sheet else { unreachable!() };
+            assert!(now.raise(0));
+        });
+        with_game(&mut w, |g| {
+            assert_eq!(SpecialSheet::of_player(g).values[0], before[0] + 1, "Intense Training took effect");
+            assert_eq!(g.menu, None);
+            assert!(!g.ui.char_menu_waiting() && g.ui.char_menu_queue.is_empty());
+        });
+        sync_now(&mut w);
+        assert!(w.resource::<ChargenMenus>().open.is_none());
     }
 
 }

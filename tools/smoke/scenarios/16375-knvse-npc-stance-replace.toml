@@ -1,0 +1,15 @@
+[[scenario]]
+name = "knvse-npc-stance-replace"
+source = "#1461: an NPC's draw, aim and holster clips come from its kNVSE replacement files where one has the clip's file name (engine/nvforever/src/anim_paths.rs apply_stances, weapons::Stance::with_replacements). As in knvse-npc-weapon-replace, SetActorAnimationPath names first-person files the base archives hold under the same names as the third-person ones"
+areas = ["scripts", "actors", "combat"]
+paths = ["engine/nvforever/src/anim_paths.rs", "engine/nvforever/src/weapons.rs", "engine/nvforever/src/locomotion.rs", "crates/fnv-extender/src/nvse_anim.rs", "crates/fnv-extender/src/nvse_anim_folders.rs"]
+note = "WeapNVServiceRifle is a 2ha weapon"
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = "9:RingoRef.MoveTo player 0 600 0;9.5:RingoRef.AddItem WeapNVServiceRifle 1;RingoRef.AddItem Ammo556mm 200;RingoRef.EquipItem WeapNVServiceRifle;10:PrintC \"nvf set %g %g %g\", (RingoRef.SetActorAnimationPath 0 1 \"characters\\_1stperson\\2haaim.kf\"), (RingoRef.SetActorAnimationPath 0 1 \"characters\\_1stperson\\2haequip.kf\"), (RingoRef.SetActorAnimationPath 0 1 \"characters\\_1stperson\\2haunequip.kf\");10.5:close;12:RingoRef.StartCombat player;12.5:close;19:PrintC \"nvf unset %g %g %g\", (RingoRef.SetActorAnimationPath 0 0 \"characters\\_1stperson\\2haaim.kf\"), (RingoRef.SetActorAnimationPath 0 0 \"characters\\_1stperson\\2haequip.kf\"), (RingoRef.SetActorAnimationPath 0 0 \"characters\\_1stperson\\2haunequip.kf\");19.5:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice"]
+run_seconds = 23
+expect = [
+  { re = 'script: print "nvf set 1 1 1"', label = "the files are there: the setter gives 1" },
+  { re = 'anim paths: 00104C7D holds its 2ha with 3 replaced clip', label = "Ringo draws, aims and holsters with his own files" },
+  { re = 'script: print "nvf unset 1 1 1"', label = "taking them back gives 1" },
+  { re = 'anim paths: 00104C7D holds its 2ha in the shared stance again', label = "the shared stance returns" },
+]

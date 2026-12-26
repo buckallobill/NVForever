@@ -660,7 +660,7 @@ fn an_alarmer_that_heard_an_event_stays_in_its_partys_search_past_the_event_sett
     let factions = &mut g.extra.entry(mate).or_default().factions;
     factions.insert(FormId(PLAYER_FACTION), -1);
     factions.insert(FormId(RAIDERS), 0);
-    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
     assert!(g.hear_event(alarmer, &shot, &heard));
     // The mate is called about the player (a noticed alarm of its own).
@@ -688,7 +688,7 @@ fn an_actor_with_its_ai_off_hears_no_event() {
     let f = fixture_with_gmsts(&[]);
     let mut g = game(&f);
     let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
-    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted: false };
     let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
     g.extra.entry(actor).or_default().ai_off = true;
     assert!(!g.hear_event(actor, &shot, &heard));

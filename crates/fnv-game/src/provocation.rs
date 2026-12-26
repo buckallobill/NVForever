@@ -58,13 +58,15 @@
 //!   lets them fight each other], except kin only by factions that are no side of a
 //!   fight, where just one of the two has a faction that names reactions
 //!   (`Game::help_reaction`, `GameData::divided_faction`, #8576:
-//!   they take no side for each other). Only a fight the ally did not start alone is taken
-//!   up: not one a script gave it (StartCombat) against a player who has not hit it and
-//!   whom it would leave alone otherwise (`Game::unprovoked_scripted_fight`; no alarm
-//!   either, `crate::combat_group`) [hypothesis: Assistance answers an ally being
-//!   attacked; the Silver Rush intro's customer is made to run out by his StartCombat and
-//!   only his OnHit player sets the Van Graffs against the player, #2520; observer-checks
-//!   question 180]. The player is helped too (#2794) [hypothesis: whether Assistance
+//!   they take no side for each other). A fight a script gave the ally (StartCombat)
+//!   against a player who has not hit it and whom it would leave alone otherwise is taken
+//!   up only once the ally has itself detected the player
+//!   (`Game::unprovoked_scripted_fight`; its alarm waits for that too,
+//!   `crate::combat_group`) [observed: #9901, four cases in the Silver Rush, captures
+//!   obs_silver_rush_intro_01_alone, p55k, p55l, p55o, p55p, p55q, p55r, observer-checks
+//!   question 180; the rule drawn from them: hypothesis]. One whose script gives
+//!   it a package that goes on during combat leaves such a fight about 0.1 s in, before it detects
+//!   anybody: the Silver Rush intro's customer (`Game::combat_blocks`, #2520). The player is helped too (#2794) [hypothesis: whether Assistance
 //!   counts the player as an ally to help is not documented; the maintainer expects it]:
 //!   whoever is in a combat state with the player on its target list is fought by a
 //!   watcher that detects the player and whose Assistance covers its reaction to the
@@ -254,6 +256,11 @@ pub enum Note {
     /// and `foe` (the player) did not provoke it (module notes, "Assistance"); noted once
     /// per pair.
     Unprovoked { victim: FormId, foe: FormId },
+    /// `actor`, whom only a script set on the player, left the fight for its script package
+    /// (`Game::combat_blocks`, #9901), `after` seconds.
+    RunsOut { actor: FormId, after: f64 },
+    /// ... and detects the player, for the first time since, `after` seconds later.
+    RunawaySees { actor: FormId, after: f64 },
 }
 
 /// The grudges, friendly hits and forgiveness of every actor. The grudges and the
@@ -284,6 +291,9 @@ pub struct Provocations {
     /// (victim, foe) pairs whose unprovoked scripted fight was noted ([`Note::Unprovoked`],
     /// once).
     pub unprovoked: std::collections::BTreeSet<(FormId, FormId)>,
+    /// (actor, foe) pairs whose combat alarm was held back while the actor's allies stayed
+    /// out of its scripted fight: it goes out once they no longer do (`Game::raise_alarms`).
+    pub held_alarms: std::collections::BTreeSet<(FormId, FormId)>,
 }
 
 impl Provocations {
@@ -297,6 +307,7 @@ impl Provocations {
         self.grudges.retain(|(a, _), _| *a != actor);
         self.friend_hits.retain(|(a, _), _| *a != actor);
         self.attacked.remove(&actor);
+        self.held_alarms.retain(|(a, _)| *a != actor);
     }
 
     pub fn take_notes(&mut self) -> Vec<Note> {
@@ -409,7 +420,8 @@ impl Game<'_> {
     }
 
     /// Whether `victim`'s allies leave its fight against `foe` alone (module notes,
-    /// "Assistance": a scripted fight against a player who did not provoke it); the first
+    /// "Assistance": a scripted fight against a player who did not provoke it and whom it
+    /// has not detected yet); the first
     /// time for the pair it is noted ([`Note::Unprovoked`]).
     pub fn allies_stay_out(&mut self, victim: FormId, foe: FormId) -> bool {
         let out = self.unprovoked_scripted_fight(victim, foe);
@@ -688,7 +700,8 @@ impl Game<'_> {
         // 2026-11-07, #1799].
         let mut attacks: HashMap<(FormId, FormId), bool> = HashMap::new();
         for (victim, mut foes) in fights {
-            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe));
+            // Nor before it has the target a script's StartCombat gave it (#10064).
+            foes.retain(|&(foe, _)| !self.allies_stay_out(victim, foe) && !self.awaits_target(victim));
             if foes.is_empty() {
                 continue;
             }

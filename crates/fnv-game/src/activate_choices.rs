@@ -30,12 +30,13 @@
 //! **Cannibal** (`victim.StartCannibal eater`): the eater is in the cannibalism
 //! animation for [`CANNIBAL_SECONDS`] (GetCannibal 1 at once) [documented: GetCannibal
 //! "returns 1 while the calling actor is in the cannibalism animation"; observed:
-//! capture ac4, 1 at once and still 1 after 600 frames], and plays the IDLE
+//! captures ac4, 1 at once, and `p52m_cannibal_view_key_9523`, 8.5 s], and plays the IDLE
 //! `StartCannibal` (`3rdP_Cannibal.kf`, conditioned on GetCannibal 1 [observed]) and the
 //! sound `NPCHumanPerkCannibal` [observed: the SOUN's name; hypothesis: that it is the
-//! act's]. The victim has been eaten (HasBeenEaten 1 from then on, saved) only when the
-//! act is over [observed: ac4, HasBeenEaten still 0 600 frames after StartCannibal, the
-//! act not yet over; hypothesis: that it turns 1 at the end]. StartCannibal itself adds
+//! act's]. The victim has been eaten (HasBeenEaten 1 from then on, saved) as the act
+//! begins [observed: `p52l_cannibal_ai_on_9523`, 1 from 0.2 s after the choice on; in ac4,
+//! called on a corpse the player was not at, still 0 after 600 frames: not copied]. A dead
+//! eater's act is over [design]. StartCannibal itself adds
 //! no health and no karma [observed: ac4, both unchanged]. It is a hostile act [documented: catalogue notes];
 //! seen, "a crime against nature" [documented: Cannibal's DESC]: every witness turns on
 //! the player as for an assault [hypothesis]. Health, Hunger, radiation, karma, the
@@ -69,11 +70,11 @@ use serde::{Deserialize, Serialize};
 pub const ACTIVATE: u8 = 27;
 /// Entry point function Add Activate Choice [hypothesis, module notes].
 pub const ADD_ACTIVATE_CHOICE: u8 = 9;
-/// How long the eater is in the cannibalism animation, seconds of game time: the clip's
-/// length [observed: `3rdP_Cannibal.kf`, sequence SpecialIdle_Cannibal 7.667 s;
-/// hypothesis: that the act lasts the clip; capture ac4 saw it last more than 600 frames
-/// with the player not at the corpse].
-pub const CANNIBAL_SECONDS: f64 = 7.667;
+/// How long the eater is in the cannibalism animation, seconds of game time [observed:
+/// `p52m_cannibal_view_key_9523`, 8.48 to 8.51 s from the choice to the end, each to about
+/// 0.15 s, the weapon drawn or not]. The clip itself is 7.667 s (`3rdP_Cannibal.kf`); what
+/// the rest is, is not known.
+pub const CANNIBAL_SECONDS: f64 = 8.5;
 /// How long the killer is in the Mister Sandman act: the clips' length [observed: the
 /// four `SandMan*.kf`, 5.967 s each; hypothesis, as above].
 pub const SANDMAN_SECONDS: f64 = 5.967;
@@ -236,15 +237,18 @@ impl Game<'_> {
         self.perk_acts.push(PerkAct { actor, victim, act, until: self.time + seconds });
     }
 
-    /// The acts whose time is over end: a cannibalism's victim has been eaten (module
-    /// notes). Each frame (`Game::tick`).
+    /// The acts whose time is over end, and a dead eater's (module notes). Each frame
+    /// (`Game::tick`).
     pub fn finish_perk_acts(&mut self) {
         let now = self.time;
+        let mut acts = std::mem::take(&mut self.perk_acts);
+        acts.retain(|a| a.act != Act::Cannibal || !self.is_dead(a.actor));
+        self.perk_acts = acts;
         let (over, going): (Vec<PerkAct>, Vec<PerkAct>) = self.perk_acts.drain(..).partition(|a| a.until <= now);
         self.perk_acts = going;
         for a in over {
             match a.act {
-                Act::Cannibal => self.extra.entry(a.victim).or_default().eaten = true,
+                Act::Cannibal => {}
                 Act::Sandman => {
                     self.kill(a.victim, Some(a.actor));
                 }
@@ -266,6 +270,7 @@ impl Game<'_> {
     /// `victim.StartCannibal eater` (module notes).
     pub fn start_cannibal(&mut self, victim: FormId, eater: FormId) {
         self.begin_act(eater, victim, Act::Cannibal, CANNIBAL_SECONDS);
+        self.extra.entry(victim).or_default().eaten = true;
         if let Some(idle) = self.data.by_edid("StartCannibal") {
             self.ask_idle(eater, idle, IdleSource::Script);
         }

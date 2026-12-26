@@ -729,7 +729,7 @@ is at its start [observed].
 
 ### 6.6 Offline `.fos` converter (`fnvtool save inspect-fos` / `convert`) [design; converted fields tagged below]
 
-`crates/fnv-game/src/fos_convert.rs` and `crates/fnvtool/src/save_cmd.rs` build an offline
+`crates/fnv-save-convert/src/fos_convert.rs` and `crates/fnvtool/src/save_cmd.rs` build an offline
 converter on top of `fnv_save::fos`. It populates a `World` and `Game` from the active load
 order plus the decoded sections of §§3–6.5, then emits a standard `NVFSAVE\0` v1 file through
 `Game::checked_snapshot` and `fnv_save::write`.
@@ -855,7 +855,7 @@ records (script variables), the player and every actor.
   type 9, which grows with play.
 
 None of these is needed for NVForever's own format. The offline `fnvtool save convert`
-importer (§6.6, `crates/fnv-game/src/fos_convert.rs`) converts only the decoded sections
+importer (§6.6, `crates/fnv-save-convert/src/fos_convert.rs`) converts only the decoded sections
 documented above, explicitly tags and counts every `[hypothesis]` field written into
 `.nvfsave` in `ConversionReport::hypothesis_fields`, and truthfully counts every unmapped
 global table (or unmapped trailing bytes of type 2), unsupported created `0xFF` kind

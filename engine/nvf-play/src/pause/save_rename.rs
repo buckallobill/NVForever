@@ -81,13 +81,13 @@ impl RenameAsk {
 }
 
 /// What the prompt says when `fnv_save::rename` refuses a name [design: our own words].
-pub(super) fn refusal(e: &fnv_save::SaveError) -> String {
+pub(super) fn refusal(e: &fnv_save::SaveError) -> &'static str {
     match e {
-        fnv_save::SaveError::Taken(_) => "Another save has that name.".into(),
-        fnv_save::SaveError::SlotName(_) => "That name is the quick, auto or system save's.".into(),
-        fnv_save::SaveError::BadName(n) if n.trim().is_empty() => "Type a name.".into(),
-        fnv_save::SaveError::BadName(_) => "Not a name a save can have.".into(),
-        _ => "The save could not be renamed.".into(),
+        fnv_save::SaveError::Taken(_) => "Another save has that name.",
+        fnv_save::SaveError::SlotName(_) => "That name is the quick, auto or system save's.",
+        fnv_save::SaveError::BadName(n) if n.trim().is_empty() => "Type a name.",
+        fnv_save::SaveError::BadName(_) => "Not a name a save can have.",
+        _ => "The save could not be renamed.",
     }
 }
 
@@ -131,7 +131,7 @@ mod tests {
     fn an_edit_clears_the_refusal_and_the_name_is_trimmed() {
         let mut ask = RenameAsk::new(0, " Kept ");
         assert_eq!(ask.name(), "Kept");
-        ask.error = Some(refusal(&fnv_save::SaveError::Taken("Kept".into())));
+        ask.error = Some(refusal(&fnv_save::SaveError::Taken("Kept".into())).into());
         ask.backspace();
         assert_eq!(ask.error, None);
         assert_eq!(refusal(&fnv_save::SaveError::BadName(" ".into())), "Type a name.");

@@ -74,7 +74,9 @@ Two ways of choosing:
   chooses; even a Must Complete package is dropped [documented].
 - **`update_package`** (the game's own periodic choice): leaves the current package
   alone while it is **held**: Must Complete or Must Reach Location and its goal not
-  met, or Continue If PC Near with the player in the actor's cell [documented]. The
+  met, or Continue If PC Near with the player in the actor's cell [documented]. With
+  nothing valid it also keeps an unfinished package whose own begin script made its
+  conditions fail [hypothesis; packages.md §1, #9863]. The
   goal is reported by the layer that carries the package out (`package_goal_met`).
 
 **How long a package runs** (2026-10-13, playtest list 4 item 18; only with
@@ -228,7 +230,9 @@ plan for a second, or slower than 20 units/s), else 64 units inside it; so do th
 a column (below). Before #2122 every follower used that rule, and a run of main
 (bdd4cb8ba) had GoodspringsSettler01Ref on DefaultFollowPlayerFar stop at 404 of 512
 [observed: issue #2122]. A target that is gone or dead
-is not followed. With no way after the target (it stands on a separate navmesh island,
+is not followed. One that stands where its way ends already, its
+target off the navmesh but nearer than those 512 units, stays there and looks again every
+half second, without that counting as a failure [design, #10013]. With no way after the target (it stands on a separate navmesh island,
 more than 512 units off the navmesh, or behind a locked door) the follower stands and
 keeps the package, trying again after 2 seconds, doubled at each failure in a row up to
 16 (`Ai::follow_no_way`, the waits of `alert::NO_WAY_RETRY_SECONDS`); before #7047 one
@@ -272,7 +276,12 @@ speed boost to close the distance, faster than their top speed). A follower more
 the length of its way) goes faster than its own pace, by up to half again (`CATCH_UP_BOOST`), rising
 evenly over the next 1024 units (`CATCH_UP_SPAN`) [our choice]. The boost is worked out
 again at every update while it walks, so it eases off as the gap closes; nearer, in
-step with a moving target, the pace is the target's (Follow, above). The engine
+step with a moving target, the pace is the target's (Follow, above). A person whose way
+leads through a door with more than about 1,400 units to go beyond its distance so comes out of the
+door at 516 units/s (1.5 × 344), a child too (#9312; whether the original does this for
+people is observer check 9312-child-follower-far-behind). Log: the speed ends the `runs after`
+line, and `first second drawn after its way through a load door` (with `(a child)`) gives
+the clips and speeds it was drawn with. The engine
 plays the run clip faster to match (up to its 2.5 rate limit), so the feet do not slide.
 
 ### 5.2 Getting there
