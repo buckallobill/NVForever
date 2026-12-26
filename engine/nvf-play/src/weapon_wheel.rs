@@ -170,6 +170,14 @@ impl WeaponWheel {
         }
     }
 
+    // A mod can claim a hotkey in Scripts after Input saw it go down.
+    // Its disappearance next frame is cancellation, not a tap [design].
+    fn discard_claimed_press(&mut self, claimed: impl Fn(usize) -> bool) {
+        if self.press.is_some_and(|(slot, _)| claimed(slot)) {
+            self.press = None;
+        }
+    }
+
     /// Feed one frame; returns what happened.
     pub fn step(&mut self, f: &Frame) -> Vec<Outcome> {
         let mut out = Vec::new();
@@ -595,6 +603,7 @@ fn read(
         f.pressed = Some(n);
         f.down[n] = false;
     }
+    wheel.discard_claimed_press(|slot| input.consumed_by_mod(CONTROLS[slot]));
     let was_open = wheel.is_open();
     for o in wheel.step(&f) {
         match o {
@@ -1042,6 +1051,19 @@ mod tests {
             // Just inside each edge of the slice.
             assert_eq!(slot_at(point(angle_of(i) + 22.0, 100.0)), i);
             assert_eq!(slot_at(point(angle_of(i) - 22.0, 100.0)), i);
+        }
+    }
+
+    #[test]
+    fn mod_claim_cancels_only_its_pending_hotkey() {
+        for slot in [0, 2] {
+            let mut w = WeaponWheel::default();
+            let mut f = down(frame(0.016), slot);
+            f.pressed = Some(slot);
+            assert!(w.step(&f).is_empty());
+            w.discard_claimed_press(|n| n == 0);
+            let expected = if slot == 0 { vec![] } else { vec![Outcome::Tap(slot)] };
+            assert_eq!(w.step(&frame(0.016)), expected);
         }
     }
 
