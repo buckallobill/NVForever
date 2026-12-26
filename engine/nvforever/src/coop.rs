@@ -1210,7 +1210,7 @@ impl Coop {
             return false;
         }
         let local = frame.inverse() * (Vec3::from_array(state.feet) - center);
-        local.distance(local.clamp(-half, half)) <= nvf_play::vehicle_prompt::USE_RANGE
+        local.distance(local.clamp(-half, half)) <= nvf_play::VEHICLE_USE_RANGE
     }
 
     /// A guest's: where the host's player is, as last heard (the quest pilot's follower,

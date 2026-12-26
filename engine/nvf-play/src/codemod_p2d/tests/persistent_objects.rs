@@ -369,7 +369,7 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     }
 
     let play = crate::script_draw::tests::play_over(&[]);
-    let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
     let item = FormId(0x1234);
     sim.forms.upsert_runtime_base(misc_item(item));
     let host = Phase2dBridge::new();

@@ -61,9 +61,8 @@ pub(super) fn check_new_chains(world: &World) {
     let last: Mutex<Option<(String, String, NodeTree)>> = Mutex::new(None);
     bridge.set_chain_validator(move |owner, path, bones| {
         let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-        if last.as_ref().is_some_and(|(o, p, (names, parents))| {
-            o == owner && p == path && resolve(bones, (names, parents)).is_ok()
-        }) {
+        let known = last.as_ref().filter(|(o, p, _)| o == owner && p == path);
+        if known.is_some_and(|(_, _, tree)| resolve(bones, (&tree.0, &tree.1)).is_ok()) {
             return Ok(());
         }
         // Another model, or the mod was loaded again with this one changed.
