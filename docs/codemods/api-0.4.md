@@ -719,6 +719,20 @@ The speeds are in game units per second, measured into the surface with a slope 
 or as speed lost to heavy loose objects. Countersteer or ease off to recover.
 Passing `{ 0 }` or a zero first value with a second value in range cancels active wobbles.
 
+[design] `SetRideHandling` holds for the player's own bike and names no model, so the host cannot
+know from it how a friend's bike of another model should handle. A file beside the model with
+`.ride.json` after its name (`bike.glb.ride.json`, at most 4,096 bytes) says so, for the bikes other
+players drive on the host:
+
+```json
+{ "accel": 0.42, "both": [0.8, 975], "single": [0.65, 870], "pitch_rad": 0.17, "delay_s": 0.2 }
+```
+
+`accel` and the pairs (sideways g, and the speed from which all of it is there) are those of
+`SetRideHandling`. `both` holds on two wheels, `single` with one wheel off the ground and the bike
+pitched over by more than `pitch_rad`, once that has lasted `delay_s` seconds. All five are needed.
+Without the file, or with a wrong one, such a bike takes the host's own `SetRideHandling` values.
+
 The following two calls describe the current mount and are forgotten on dismount.
 
 | Call | What it says |

@@ -827,6 +827,59 @@ impl CrashMonitor {
 
 #[derive(Component)]
 pub struct RideOwner(pub fnv_codemod::modifiers::OwnerScope);
+
+/// [design] Optional model data for a remote driver. The local script owns its
+/// own SetRideHandling calls. Those calls contain neither a target nor the
+/// other steering mode, so a host cannot infer this table from them.
+#[derive(Component, Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHandling {
+    accel: f32,
+    both: [f32; 2],
+    single: [f32; 2],
+    pitch_rad: f32,
+    delay_s: f32,
+}
+
+impl RemoteHandling {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let model: Self = serde_json::from_slice(bytes).ok()?;
+        let valid = |[g, speed]: [f32; 2]| (0.0..=3.0).contains(&g) && (0.0..=5000.0).contains(&speed);
+        ((0.0..=1.5).contains(&model.accel) && valid(model.both) && valid(model.single)
+            && (0.0..=std::f32::consts::PI).contains(&model.pitch_rad)
+            && (0.0..=5.0).contains(&model.delay_s)).then_some(model)
+    }
+}
+
+#[derive(Default)]
+struct WheelMode {
+    single: Option<bool>,
+    elapsed: f32,
+}
+
+impl WheelMode {
+    fn resolve(&mut self, base: RideHandling, model: Option<&RemoteHandling>, bike: &Suspension, dt: f32) -> RideHandling {
+        let Some(model) = model else {
+            *self = default();
+            return base;
+        };
+        let [front, rear] = bike.comp.map(|c| c > 0.0);
+        let want = !bike.airborne() && bike.pitch.abs() > model.pitch_rad && front != rear;
+        let single = self.single.get_or_insert(want);
+        if *single == want {
+            self.elapsed = 0.0;
+        } else {
+            self.elapsed += dt;
+            if self.elapsed >= model.delay_s {
+                *single = want;
+                self.elapsed = 0.0;
+            }
+        }
+        let [turn_g, turn_speed] = if *single { model.single } else { model.both };
+        RideHandling { accel: model.accel, turn_g, turn_speed, ..base }
+    }
+}
+
 #[derive(Default)]
 struct RemoteBike {
     generation: u32,
@@ -849,6 +902,8 @@ struct RemoteBike {
     /// heading cannot be read back from the turn.
     drawn: Option<(Quat, f32)>,
     burnout: Burnout,
+    mode: WheelMode,
+    slide: Slide,
     bank: Bank,
     stop: Stop,
     /// The lean it is drawn at, radians.
@@ -885,17 +940,8 @@ impl RemoteBike {
         }
     }
 
-    /// Lean the bike as its rider's own would for `turn` (radians a second): into the turn on
-    /// the ground, held in the air, onto a foot at a stop. `foot` is the ground under that foot,
-    /// if the bike is stopping and there is any ([`foot_ground`]).
-    fn lean_over(&mut self, limits: LeanLimits, turn: f32, grounded: bool, foot: Option<Vec3>, gravity: f32, dt: f32) {
-        self.bank.limits = limits;
-        if grounded {
-            let limit = self.bank.handling.lean_limit();
-            self.bank.steer_with_limit(turn, self.speed, gravity, limit, dt, dt);
-        } else {
-            self.bank.velocity = 0.0;
-        }
+    /// The ground step already integrated the bank. Only blend the stand and foot here.
+    fn finish_lean(&mut self, foot: Option<Vec3>, dt: f32) {
         self.stop.step(foot, dt);
         self.lean = self.bank.angle + (REST_BANK - self.bank.angle) * self.stop.blend();
         if let Some(settle) = &mut self.stand {
@@ -3217,6 +3263,32 @@ impl Slide {
         let swung = 0.5 * (before.swing + self.swing);
         (ease_in_out(0.5 * (before.lock + self.lock)), ease_in_out(swung.abs()).copysign(swung))
     }
+
+    /// Rear braking and yaw kick after the ground step, shared by both drivers.
+    fn apply(&mut self, controls: RideControls, handling: RideHandling, speed: &mut f32, yaw: &mut f32, slip: &mut f32, dt: f32) {
+        let held = controls.handbrake && *speed > 40.0;
+        let (lock, swing) = if handling.slide > 0.0 {
+            self.step(held, controls.steer, *speed, handling, dt)
+        } else if held {
+            (1.0, controls.steer)
+        } else {
+            (0.0, 0.0)
+        };
+        if (lock > 0.0 || swing != 0.0) && *speed > 40.0 {
+            const HANDBRAKE_DECEL: f32 = 520.0;
+            const HANDBRAKE_YAW_KICK: f32 = 1.45;
+            const HANDBRAKE_MAX_SLIP: f32 = 0.34;
+            *speed = (*speed - HANDBRAKE_DECEL * lock * dt).max(0.0);
+            let mut speed_factor = ((*speed - 40.0) / 280.0).clamp(0.0, 1.0);
+            if handling.slide > 0.0 {
+                speed_factor *= ease_in_out(((*speed - SLIDE_SLOW) / SLIDE_SLOW_SPAN).clamp(0.0, 1.0));
+            }
+            let yaw_kick = swing * HANDBRAKE_YAW_KICK * handling.swing_share() * speed_factor;
+            *yaw += yaw_kick * dt;
+            let target_slip = -swing * HANDBRAKE_MAX_SLIP * speed_factor;
+            *slip += (target_slip - *slip) * (8.0 * dt).clamp(0.0, 1.0);
+        }
+    }
 }
 
 /// How long the stick is held back at full throttle before a wheel lifts, and how far back that is.
@@ -3564,16 +3636,14 @@ fn register_parked(
 fn step_parked(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
-    mut roots: Query<(&mut Transform, &Visibility, &RideMesh)>,
+    mut roots: Query<(&mut Transform, &Visibility, &RideMesh, Option<&RemoteHandling>)>,
     phys: Option<ResMut<PhysState>>,
-    (tokens, vehicles): (
-        Query<&crate::vehicle_custom::VehicleHandleToken>,
-        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
-    ),
+    (vehicles, custom): (DriveVehicles, Option<Res<crate::vehicle_custom::VehicleCustomState>>),
     mut bars: Query<&mut Transform, Without<RideMesh>>,
     mut commands: Commands,
 ) {
     let Some(mut phys) = phys else { return };
+    let DriveVehicles { handle_tokens, assets, bridge: vehicles } = vehicles;
     phys.bike_anchors.clear();
     let cars = vehicles.as_deref().map(|b| b.vehicles_snapshot()).unwrap_or_default();
     let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
@@ -3581,6 +3651,7 @@ fn step_parked(
     let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     // Bikes that threw the player this game moves them for.
     let mut thrown: Vec<(ThrownGuest, DownedBike)> = Vec::new();
+    let base_top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
     let RideToggle {
         parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, wobble_limits, ..
     } = &mut *ride;
@@ -3590,7 +3661,7 @@ fn step_parked(
         if *local_pillion == Some(root) || stand_up_elsewhere.contains(&root) {
             continue;
         }
-        let Ok((mut tf, vis, mesh)) = roots.get_mut(root) else {
+        let Ok((mut tf, vis, mesh, profile)) = roots.get_mut(root) else {
             continue;
         };
         if *vis == Visibility::Hidden {
@@ -3606,43 +3677,63 @@ fn step_parked(
             let dt = time.delta_secs().min(MAX_DT);
             r.age += dt;
             let limit = vehicles.as_deref().and_then(|b| {
-                b.bound_ride_key(tokens.get(root).ok()?.0).map(|key| b.ride_power(&key))
+                ride_power_key(root, b, &handle_tokens, &assets).map(|key| b.ride_power(&key))
             }).unwrap_or(1.0);
-            let limits = ride_limits(root, vehicles.as_deref(), &tokens);
+            let limits = ride_limits(root, vehicles.as_deref(), &handle_tokens);
+            let record = handle_tokens.get(root).ok().and_then(|t| custom.as_deref()?.get_by_token(t.0));
+            let (stage, armor) = record.map_or((0, 0), |v| (v.engine_stage, v.armor_tier));
+            let (top, accel_mult) = crate::vehicle_custom::apply_bike_upgrades(base_top, 1.0, stage, armor);
             suspension.feel = vehicles.as_deref()
-                .and_then(|b| b.ride_feel(tokens.get(root).ok()?.0))
+                .and_then(|b| b.ride_feel(handle_tokens.get(root).ok()?.0))
                 .unwrap_or_default();
-            suspension.handling = *handling;
+            let handling = r.mode.resolve(*handling, profile, suspension, dt);
+            suspension.handling = handling;
             let rising = r.stand.as_ref().is_some_and(Settle::lying);
-            // Nothing heard from its driver for a while: it brakes, and no longer steers as last told.
-            let mut c = if rising || r.age > 0.4 { RideControls::HELD } else {
+            let held = rising || r.age > 0.4;
+            let mut c = if held { RideControls::HELD } else {
                 RideControls { weight_shift: r.weight, ..r.controls.limited(r.speed, limit) }
             };
-            let clutch_pop = r.assist.step(r.speed, c, dt).1;
+            let (reversing, clutch_pop) = r.assist.step(r.speed, c, dt);
             let stop = c.handbrake;
             let before = r.speed;
             let flying = suspension.airborne();
-            let grounded = !flying && !stop;
-            let burning = r.burnout.held(handling.burn, &mut c, r.speed, grounded);
-            // No tyre forces in flight.
-            if !burning && !flying {
-                r.speed = next_speed_scaled(r.speed, if stop { 0.0 } else { c.gas },
-                    if stop { 1.0 } else { c.brake }, !stop, DEFAULT_TOP_SPEED, 1.0, dt);
-                if stop && r.speed < 0.0 { r.speed = 0.0; }
-            }
-            r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
+            let burning = r.burnout.held(handling.burn, &mut c, r.speed, !flying);
             let half = suspension.half_wheelbase_u();
-            let turn = if burning || flying {
-                0.0
+            let (mut to, mut heading) = (pos, yaw);
+            if flying {
+                let way = *r.flight_yaw.get_or_insert(yaw);
+                to += Vec3::new(way.cos(), way.sin(), 0.0) * r.speed * dt;
+                r.bank.velocity = 0.0;
+                r.slide = default();
+            } else if burning {
+                r.bank.stand_up(dt);
+                r.slide = default();
+                r.slip = 0.0;
+                r.burnout.step(handling.burn, c.steer, (&mut to, &mut heading, &mut r.speed), half, dt);
             } else {
-                let share = if suspension.is_up() { WHEELIE_STEER_SCALE } else { 1.0 };
-                (r.speed * r.steering.tan() / (2.0 * half.max(1.0))).clamp(-2.2, 2.2) * share
-            };
+                let mut controls = c;
+                if stop {
+                    controls.gas = 0.0;
+                }
+                if held {
+                    // A lost driver must brake to rest, including from reverse.
+                    controls = controls.to_a_stop(r.speed);
+                    r.slide = default();
+                }
+                r.bank.limits = *lean_limits;
+                r.bank.handling = handling;
+                r.bank.integrate_scaled(
+                    phys.world.params.gravity, &mut to, &mut heading, &mut r.speed,
+                    RideStep { controls, reversing, up: suspension.is_up(), top, accel_mult, feel: suspension.feel, dt },
+                );
+                r.slide.apply(controls, handling, &mut r.speed, &mut heading, &mut r.slip, dt);
+            }
+            let turn = if dt > 0.0 { (heading - yaw) / dt } else { 0.0 };
+            r.steering = steer_angle(r.steering, c.steer, r.speed, dt);
             r.skid = [
                 wheel_slip(r.speed, wheel_lateral(r.speed, r.slip, turn, half, r.steering), false),
                 if burning { 1.0 } else { wheel_slip(r.speed, wheel_lateral(r.speed, r.slip, turn, -half, 0.0), stop) },
             ];
-            let mut heading = yaw + turn * dt;
             ease_bars(&mut r.bar_angle, &mut r.bar_rate, r.steering, dt);
             if r.bars.is_none() {
                 if let Some((node, rest)) = mesh.steer.and_then(|node| Some((node, *bars.get(node).ok()?))) {
@@ -3666,18 +3757,13 @@ fn step_parked(
                     }
                 }
             }
-            let mut to = if burning {
-                let mut to = pos;
-                r.burnout.step(handling.burn, c.steer, (&mut to, &mut heading, &mut r.speed), half, dt);
-                to
-            } else {
-                let way = if flying { *r.flight_yaw.get_or_insert(yaw) } else { heading };
-                pos + Vec3::new(way.cos(), way.sin(), 0.0) * r.speed * dt
-            };
             let went = r.speed;
             let clearance = if flying { LANDING_CLEARANCE } else { STEP_HEIGHT };
             let sweep = constrain_with_pillion(&mut phys, (pos, yaw), &mut to, &mut heading,
                 &mut r.speed, ([bike, pillion.get(&root).copied()], r.actor, clearance, suspension.grade), &mut r.slip);
+            if !flying && matches!(sweep, Sweep::Clear(_)) {
+                r.slip *= (-4.0 * dt).exp();
+            }
             let struck = match &sweep {
                 Sweep::Hit(_, normal, hit) | Sweep::Loose(_, normal, _, hit)
                     if limits.is_none() || hit.throws() =>
@@ -3709,6 +3795,12 @@ fn step_parked(
                 r.wheel_speed = [0.0; 2];
                 continue;
             }
+            let foot = if comes_to_rest(r.speed, before) && !flying && !suspension.is_up() {
+                foot_ground(&mut phys, to, None, Quat::from_rotation_z(heading) * Vec3::Y, bike)
+            } else {
+                None
+            };
+            r.finish_lean(foot, dt);
             let fell = (-suspension.vz).max(0.0);
             let rose = suspension.vz;
             let flown = (suspension.pitch, suspension.pitch_rate, suspension.pitch_mode);
@@ -3721,7 +3813,7 @@ fn step_parked(
                     brake: if burning { 0.0 } else { c.brake },
                     weight_shift: if burning { 0.0 } else { c.weight_shift },
                     speed: before,
-                    top_speed: DEFAULT_TOP_SPEED,
+                    top_speed: top,
                     clutch_pop,
                     lean: if rising { 0.0 } else { r.lean },
                 },
@@ -3794,12 +3886,6 @@ fn step_parked(
             if !suspension.airborne() {
                 r.flight_yaw = None;
             }
-            let foot = if comes_to_rest(r.speed, before) && !suspension.airborne() && !suspension.is_up() {
-                foot_ground(&mut phys, to, None, Quat::from_rotation_z(heading) * Vec3::Y, bike)
-            } else {
-                None
-            };
-            r.lean_over(*lean_limits, turn, !suspension.airborne(), foot, phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
             tf.rotation = bike_rotation(heading, suspension.pitch, r.lean + r.wobble.lean());
             r.drawn = Some((tf.rotation, heading));
@@ -6820,30 +6906,7 @@ fn drive(
             if rear_terrain && m.suspension.comp[1] > 0.0 && !controls.handbrake && !is_up {
                 m.slip = terrain_slip(m.slip, controls.steer, m.speed, top, feel, dt);
             }
-            // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
-            // rear slip angle sliding out smoothly (no low-speed crash).
-            let held = controls.handbrake && m.speed > 40.0;
-            let (lock, swing) = if handling.slide > 0.0 {
-                m.slide.step(held, controls.steer, m.speed, handling, dt)
-            } else if held {
-                (1.0, controls.steer)
-            } else {
-                (0.0, 0.0)
-            };
-            if (lock > 0.0 || swing != 0.0) && m.speed > 40.0 {
-                const HANDBRAKE_DECEL: f32 = 520.0;
-                const HANDBRAKE_YAW_KICK: f32 = 1.45;
-                const HANDBRAKE_MAX_SLIP: f32 = 0.34;
-                m.speed = (m.speed - HANDBRAKE_DECEL * lock * dt).max(0.0);
-                let mut speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
-                if handling.slide > 0.0 {
-                    speed_factor *= ease_in_out(((m.speed - SLIDE_SLOW) / SLIDE_SLOW_SPAN).clamp(0.0, 1.0));
-                }
-                let yaw_kick = swing * HANDBRAKE_YAW_KICK * handling.swing_share() * speed_factor;
-                m.yaw += yaw_kick * dt;
-                let target_slip = -swing * HANDBRAKE_MAX_SLIP * speed_factor;
-                m.slip += (target_slip - m.slip) * (8.0 * dt).clamp(0.0, 1.0);
-            }
+            m.slide.apply(controls, handling, &mut m.speed, &mut m.yaw, &mut m.slip, dt);
         }
         let pre_yaw = m.yaw;
         let pre_speed = m.speed;
@@ -12131,6 +12194,71 @@ mod tests {
     }
 
     #[test]
+    fn remote_modes_are_independent_and_ignore_brief_contact_changes() {
+        let data = br#"{"accel":0.51,"both":[0.9,840],"single":[0.6,730],"pitch_rad":0.15,"delay_s":0.2}"#;
+        let model = RemoteHandling::decode(data).unwrap();
+        assert!(RemoteHandling::decode(br#"{"accel":9,"both":[1,2],"single":[1,2],"pitch_rad":0,"delay_s":0}"#).is_none());
+        let base = handling();
+        let mut a = WheelMode::default();
+        let mut b = WheelMode::default();
+        let mut bike = Suspension { pitch: 0.3, comp: [1.0, 1.0], ..default() };
+        let step = |mode: &mut WheelMode, bike: &Suspension| mode.resolve(base, Some(&model), bike, 0.1);
+        assert_eq!(step(&mut a, &bike).turn_g, 0.9);
+        bike.comp[0] = 0.0;
+        assert_eq!(step(&mut a, &bike).turn_g, 0.9);
+        assert_eq!(step(&mut b, &bike).turn_g, 0.6, "a new driver samples immediately");
+        bike.comp = [1.0, 1.0];
+        step(&mut a, &bike);
+        bike.comp[1] = 0.0;
+        bike.pitch = -0.3;
+        assert_eq!(step(&mut a, &bike).turn_g, 0.9);
+        let up = step(&mut a, &bike);
+        assert_eq!((up.accel, up.turn_g, up.turn_speed, up.fall), (0.51, 0.6, 730.0, base.fall));
+        bike.comp = [0.0; 2];
+        assert_eq!(step(&mut a, &bike).turn_g, 0.6);
+        assert_eq!(step(&mut a, &bike).turn_g, 0.9);
+        assert_eq!(a.resolve(base, None, &bike, 0.1), base);
+        assert_eq!(b.single, Some(true));
+    }
+
+    #[test]
+    fn remote_wheelie_matches_one_local_bank_step_without_changing_the_host() {
+        let floor = [(900, [0.0, 0.0, -5.0], [40000.0, 40000.0, 5.0])];
+        let (mut world, root) = bare_bike_world(&floor, Vec3::ZERO);
+        let model = RemoteHandling { accel: 0.51, both: [0.9, 840.0], single: [0.6, 730.0], pitch_rad: 0.15, delay_s: 0.2 };
+        world.entity_mut(root).insert(model);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        tick_riderless(&mut world);
+        let base = handling();
+        {
+            let mut ride = world.resource_mut::<RideToggle>();
+            ride.handling = base;
+            assert!(ride.reserve_driver(root, 42));
+            ride.remote_bikes.get_mut(&root).unwrap().speed = 500.0;
+            let bike = ride.parked.get_mut(&root).unwrap();
+            bike.pitch = 0.32;
+            bike.pitch_mode = PitchMode::Wheelie;
+            bike.comp = [0.0, bike.sag(1)];
+            assert!(bike.is_up());
+        }
+        let gravity = world.resource::<PhysState>().world.params.gravity;
+        let dt = world.resource::<Time<Fixed>>().delta_secs();
+        let mut local = Bank { handling: RideHandling { accel: model.accel, turn_g: 0.6, turn_speed: 730.0, ..base }, ..default() };
+        let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 500.0);
+        let controls = RideControls { gas: 1.0, steer: 0.6, ..default() };
+        local.integrate_scaled(gravity, &mut pos, &mut yaw, &mut speed, RideStep::new(controls, false, true, DEFAULT_TOP_SPEED, dt));
+        guest_steers(&mut world, root, controls.steer, false);
+        let ride = world.resource::<RideToggle>();
+        let guest = &ride.remote_bikes[&root];
+        assert_eq!(ride.handling, base);
+        assert_eq!(guest.bank.handling, local.handling);
+        assert!((guest.speed - speed).abs() < 1e-3);
+        assert!((guest.drawn.unwrap().1 - yaw).abs() < 1e-5);
+        assert!((guest.bank.angle - local.angle).abs() < 1e-5);
+        assert!((guest.bank.velocity - local.velocity).abs() < 1e-5);
+    }
+
+    #[test]
     fn a_guests_bike_with_no_road_under_it_waits_without_its_wobble() {
         let (mut world, root) = bare_bike_world(&[], Vec3::ZERO);
         let mut ride = world.resource_mut::<RideToggle>();
@@ -12509,7 +12637,7 @@ mod tests {
                 let before = bike.speed;
                 bike.speed = (bike.speed - 1.0).max(0.0);
                 let foot = ground.filter(|_| comes_to_rest(bike.speed, before));
-                bike.lean_over(LeanLimits::default(), 0.0, true, foot, 686.0, 1.0 / 60.0);
+                bike.finish_lean(foot, 1.0 / 60.0);
             }
             bike.lean
         };
@@ -12520,7 +12648,7 @@ mod tests {
         assert!(lean.abs() < 1e-3, "{lean}");
         // In the air it keeps the lean it left the ground with.
         let mut bike = RemoteBike { speed: 900.0, bank: Bank { angle: 0.3, ..default() }, ..default() };
-        bike.lean_over(LeanLimits::default(), -2.0, false, None, 686.0, 1.0 / 60.0);
+        bike.finish_lean(None, 1.0 / 60.0);
         assert_eq!(bike.lean, 0.3);
     }
 

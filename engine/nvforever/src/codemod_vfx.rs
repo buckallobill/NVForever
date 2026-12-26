@@ -1304,6 +1304,16 @@ pub fn drive_vfx(
                                 ) {
                                     Ok((root, named)) => {
                                         if let Some(&(rider, _)) = named.get("rider") {
+                                            // Optional, bounded data beside the model. Only the host's remote
+                                            // simulation reads it. No script or guest supplies a physics packet.
+                                            let profile = format!("{}.ride.json", spec.asset);
+                                            if let Ok(bytes) = bridge.read_mod_asset(&owner.mod_id, &profile, &[".json"], 4096) {
+                                                if let Some(settings) = nvf_play::codemod_ride::RemoteHandling::decode(&bytes) {
+                                                    commands.entity(root).insert(settings);
+                                                } else {
+                                                    warn!("mod ride: invalid remote handling, using shared settings");
+                                                }
+                                            }
                                             if let Some(side) = nvf_play::codemod_ride::get_off_side(named.keys().map(String::as_str)) {
                                                 commands.entity(root).insert(nvf_play::codemod_ride::RideGetOff(side));
                                             }
