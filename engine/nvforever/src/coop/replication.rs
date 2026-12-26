@@ -3587,7 +3587,7 @@ mod tests {
         }
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let world = bevy::ecs::world::World::new();
-        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None), now);
+        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None, None), now);
     }
 
     #[test]
