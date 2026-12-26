@@ -41,7 +41,8 @@
 //! draw lasts; `turnback` turns the back to the nearest other player over
 //! [`AID_TURNBACK_SECONDS`], only while a duel is getting into position with the two far
 //! enough apart (a duel's stance, for recorded demos: give it again and again);
-//! `pick=duel|trade|caravan` points the open wheel at a slice.
+//! `pick=duel|trade|caravan` points the open wheel at a slice; `teleport` presses the story offer's
+//! key (a host's wait on this guest), only while it is shown.
 
 pub mod barter;
 pub mod draw;
@@ -154,6 +155,14 @@ pub fn caravan_seed(nonce: u16) -> u64 {
 #[derive(Resource, Default, Debug)]
 pub struct Social {
     pub invites: Invites,
+    /// A guest the host's story talk waits for: the host's name, while it is offered a
+    /// teleport to the host (set by `nvforever::coop::scene::story_offer`, only while this
+    /// player plays and the host waits for it; an invitation goes first). It ends with the wait.
+    pub story: Option<String>,
+    /// The story offer's key was held long enough: taken by `nvforever::coop::scene::story_offer`.
+    pub story_accepted: bool,
+    /// Since when (real seconds) the story offer's key is held, while the offer shows.
+    story_hold_since: Option<f32>,
     pub wheel: Option<Wheel>,
     pub duel: Option<Duel>,
     pub trade: Option<TradeUi>,
@@ -349,6 +358,14 @@ fn input(
     let playing = *state.get() == PlayState::Playing;
     let mut out: Vec<(u8, Msg)> = Vec::new();
     let keys = &input.keys;
+    // The story offer on screen (under an invitation, which goes first): holding the
+    // invitation's accept key for STORY_HOLD_SECONDS takes it, so a tap of the same button
+    // (Jump on a controller) does not; there is nothing to decline.
+    let shown = story_shown(s, playing);
+    if story_hold(s, shown, yes_held(&input), now) {
+        info!("co-op social: the story wait's teleport to the host taken");
+        s.story_accepted = true;
+    }
     // The invitation on screen.
     if playing && s.wheel.is_none() && s.invites.shown().is_some() {
         if let Some(mut yes) = answer(&input) {
@@ -426,6 +443,36 @@ fn input(
     }
 }
 
+/// How long the story offer's key must be held to take it (seconds): longer than a tap, so
+/// the same button's own use (Jump on a controller, North) does not take it [design].
+pub const STORY_HOLD_SECONDS: f32 = 1.0;
+
+/// Whether the story offer is on screen to be taken: no wheel, no invitation over it, and
+/// the player plays.
+fn story_shown(s: &Social, playing: bool) -> bool {
+    playing && s.wheel.is_none() && s.invites.shown().is_none() && s.story.is_some()
+}
+
+/// Tracks the story offer's key hold: true once it has been held, while the offer shows,
+/// for [`STORY_HOLD_SECONDS`]; a release or the offer going away starts over.
+fn story_hold(s: &mut Social, shown: bool, held: bool, now: f32) -> bool {
+    if !(shown && held) {
+        s.story_hold_since = None;
+        return false;
+    }
+    let since = *s.story_hold_since.get_or_insert(now);
+    if now - since >= STORY_HOLD_SECONDS {
+        s.story_hold_since = None;
+        return true;
+    }
+    false
+}
+
+/// The answer's yes key is held this frame: Y or Enter, on a controller Y (North) [design].
+fn yes_held(input: &ControlInput) -> bool {
+    input.keys.any_pressed([KeyCode::KeyY, KeyCode::Enter, KeyCode::NumpadEnter]) || input.pads.iter().any(|p| p.pressed(GamepadButton::North))
+}
+
 /// The answer to the question on screen this frame: Y or Enter yes, N or Esc no (as the
 /// pause menu's questions, `crate::pause`); on a controller Y yes and X no [design].
 fn answer(input: &ControlInput) -> Option<bool> {
@@ -450,6 +497,8 @@ enum AidStep {
     /// Turn the back to the other player, smoothly.
     TurnBack,
     Pick(Kind),
+    /// Press the story offer's key.
+    Teleport,
 }
 
 /// How long the test aid's `drawface` turn takes (seconds).
@@ -481,10 +530,11 @@ fn aid_steps(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "drawface" => AidStep::DrawFace,
                 "drawshoot" => AidStep::DrawShoot,
                 "turnback" => AidStep::TurnBack,
+                "teleport" => AidStep::Teleport,
                 "pick=duel" => AidStep::Pick(Kind::Duel),
                 "pick=trade" => AidStep::Pick(Kind::Trade),
                 "pick=caravan" => AidStep::Pick(Kind::Caravan),
-                _ => return Err(format!("{rest:?}: expected face, drawface, drawshoot, turnback or pick=duel|trade|caravan")),
+                _ => return Err(format!("{rest:?}: expected face, drawface, drawshoot, turnback, teleport or pick=duel|trade|caravan")),
             };
             Ok((t, step))
         })
@@ -569,6 +619,11 @@ fn social_aid(
                 let chest = [m.feet[0], m.feet[1], m.feet[2] + BODY_HEIGHT * 0.6];
                 (player.heading, player.pitch) = crate::control::Crosshair::aim_at(control.crosshair.as_ref(), player.eye(), chest);
                 info!("test aid: social face {} at ({:.0}, {:.0}, {:.0}): heading {:.1}", m.name, m.feet[0], m.feet[1], m.feet[2], player.heading.to_degrees().rem_euclid(360.0));
+            }
+            AidStep::Teleport => {
+                let shown = story_shown(&social, true);
+                info!("test aid: social teleport: {}", if shown { "taken" } else { "no offer shown" });
+                social.story_accepted = shown;
             }
             AidStep::Pick(kind) => match social.wheel.as_mut() {
                 Some(w) => {
@@ -1624,6 +1679,33 @@ mod tests {
     }
 
     #[test]
+    fn the_story_offer_is_taken_only_while_it_shows_and_the_player_plays() {
+        let mut s = Social::default();
+        assert!(!story_shown(&s, true), "no offer");
+        s.story = Some("Host".into());
+        assert!(story_shown(&s, true));
+        assert!(!story_shown(&s, false), "in a menu");
+        let mut sink = Vec::new();
+        s.invites.heard(0, 1, Kind::Trade, 1 << 12 | 1, 0.0, false, &mut sink);
+        assert!(!story_shown(&s, true), "an invitation answers first");
+    }
+
+    #[test]
+    fn the_story_offer_takes_a_hold_not_a_tap() {
+        let mut s = Social::default();
+        // A tap (Jump on a controller shares the button) never reaches the hold time.
+        assert!(!story_hold(&mut s, true, true, 10.0));
+        assert!(!story_hold(&mut s, true, true, 10.1));
+        assert!(!story_hold(&mut s, true, false, 10.2), "released");
+        assert!(!story_hold(&mut s, true, true, 10.3), "a new press starts over");
+        assert!(!story_hold(&mut s, true, true, 10.3 + STORY_HOLD_SECONDS - 0.05));
+        assert!(story_hold(&mut s, true, true, 10.3 + STORY_HOLD_SECONDS), "held long enough");
+        assert!(!story_hold(&mut s, true, true, 20.0), "taken once; holding on starts over");
+        assert!(!story_hold(&mut s, false, true, 30.0), "no offer on screen");
+        assert!(!story_hold(&mut s, true, true, 30.0 + STORY_HOLD_SECONDS - 0.05), "the hold began when it showed");
+    }
+
+    #[test]
     fn the_footer_names_the_device_in_use() {
         use crate::bindings::{Bindings, InputDevice};
         let mut b = Bindings::default();
@@ -1661,6 +1743,7 @@ mod tests {
     fn the_social_aid_reads_its_steps() {
         assert_eq!(aid_steps("3:face, 4.5:pick=trade, 6:drawface, 7:turnback, 8:drawshoot").unwrap(), vec![(3.0, AidStep::Face), (4.5, AidStep::Pick(Kind::Trade)), (6.0, AidStep::DrawFace), (7.0, AidStep::TurnBack), (8.0, AidStep::DrawShoot)]);
         assert_eq!(aid_steps("4:pick=caravan").unwrap(), vec![(4.0, AidStep::Pick(Kind::Caravan))]);
+        assert_eq!(aid_steps("3:teleport").unwrap(), vec![(3.0, AidStep::Teleport)]);
         assert!(aid_steps("3:wave").is_err());
     }
 
