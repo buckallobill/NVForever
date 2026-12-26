@@ -2002,6 +2002,29 @@ fn a_full_trunk_refuses_one_more_stack() {
         assert!(m.apply(&mut w, Command::OneSingle).changed);
         assert_eq!(count(&mut w, 0x14, AID), left);
     }
+    // A weightless item still needs room for a pending legacy return.
+    let inv = w.inventory_mut(trunk).unwrap();
+    let item = FormId(AID);
+    inv.add(item, i32::MAX - 1 - inv.count(item));
+    w.mutate_item_override(item, |o| o.weight = Some(0.0));
+    assert_eq!(crate::codemod_p2d::trunk_fits(&w, trunk, 300.0, &[(AID, 1)], AID, 0, 1), 0);
+}
+
+#[test]
+fn a_trunk_never_saturates_the_temporary_take() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.trunk_limit = Some(300.0);
+    let item = FormId(AID);
+    let pack = w.inventory_mut(PLAYER).unwrap();
+    pack.add(item, i32::MAX - pack.count(item));
+    for command in [Command::OneSingle, Command::TakeAll] {
+        select(&mut m, Side::Container, "Aid");
+        m.apply(&mut w, command);
+        assert_eq!(count(&mut w, 0x14, AID), i32::MAX);
+        assert_eq!(count(&mut w, BOX_REF, AID), 1);
+    }
 }
 
 #[test]
