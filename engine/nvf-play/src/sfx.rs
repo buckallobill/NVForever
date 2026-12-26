@@ -2414,7 +2414,9 @@ fn play(
     mut assets: ResMut<Assets<PcmSound>>,
     loop_scale: Option<Res<LoopScale>>,
     mut pipeline: Option<ResMut<crate::audio_decide::AudioPipeline>>,
+    seat: Option<Res<crate::coop_downed::CoopSeat>>,
 ) {
+    let _timed = seat.is_some_and(|s| s.host).then(|| crate::waits::AUDIO.enter());
     let (Some(mut sfx), Some(data)) = (sfx, data) else {
         requests.clear();
         scaled.clear();

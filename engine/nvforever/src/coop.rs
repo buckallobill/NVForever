@@ -181,7 +181,7 @@ mod games;
 mod loot;
 pub(crate) mod net_settings;
 mod test_service;
-mod areas;
+pub(crate) mod areas;
 mod arm;
 mod drink;
 pub(crate) mod checks;
@@ -2507,6 +2507,7 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut was_loading, mut last, mut limp): (Local<bool>, Local<bool>, Local<Option<PlayerState>>, Local<acts::OwnLimp>)) {
+    let _timed = coop.is_host().then(|| areas::SEND.enter());
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
@@ -2928,6 +2929,7 @@ fn take_events(
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
+    let _timed = coop.is_host().then(|| areas::EVENTS.enter());
     // The host: Hellos turned away without the lobby's secret since the last look.
     if coop.is_host() && now - coop.hello_drops.1 >= DROPS_EVERY {
         let total = coop.link.as_ref().map_or(0, |l| hello_secret_drops(&l.guard_stats()));
@@ -3581,6 +3583,7 @@ fn draw(
         return;
     }
     let now = time.elapsed_secs();
+    let _timed = coop.is_host().then(|| areas::PUPPETS.enter());
     // Bodies to take away: of players who left, of players drawn anew, and (once a
     // second) any body of a player that is not its puppet: a stray left behind.
     let sweep = now - coop.swept_at >= SWEEP_EVERY;
@@ -3768,6 +3771,7 @@ fn stand_ins(
 ) {
     let coop = &mut *coop;
     let host = coop.link.as_ref().is_some_and(|l| l.is_host());
+    let _timed = host.then(|| areas::STAND_INS.enter());
     // This game's seat, for what only the host's world makes (`nvf_play::combat`'s death drops).
     if let Some(seat) = seat.as_deref_mut() {
         let want = nvf_play::coop_downed::CoopSeat { host, guest: coop.link.as_ref().is_some_and(|l| !l.is_host()) };
@@ -3986,6 +3990,18 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
     (live, live && !down)
 }
 
+/// [design, #9598] A drawn resident also has a simulated pose. Read its game
+/// facts once in first-seen order. The two pose lists themselves stay separate.
+fn npc_fact_refs(refs: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
+    let mut seen = HashSet::new();
+    refs.filter(move |r| seen.insert(*r))
+}
+
+/// The count the guest can represent, including after many resurrections.
+fn npc_rolls(rolls: Option<&HashMap<u32, u32>>, reference: u32) -> u8 {
+    rolls.and_then(|m| m.get(&reference)).copied().unwrap_or(0).min(127) as u8
+}
+
 /// A host's NPCs as it draws them, for the guests (module notes).
 #[allow(clippy::type_complexity)]
 fn share_npcs(
@@ -4060,15 +4076,16 @@ fn share_npcs(
     coop.areas.poses_secs += began.elapsed().as_secs_f64();
     // Those round a guest away from the host and not drawn (`areas`), as
     // `Residents::simulated_undrawn` has them.
-    let undrawn: Vec<_> = match world.as_deref() {
-        Some(world) if !streamer.coop_areas.is_empty() => simulated.iter().filter(|u| !crate::residents::in_cells(world, &streamer, u.2, u.3)).copied().collect(),
-        _ => Vec::new(),
-    };
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-        rt.game.party.undrawn = undrawn.iter().map(|&(r, _, space, feet, ..)| {
-            let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
-            (FormId(r), (FormId(c), feet))
-        }).collect();
+        rt.game.party.undrawn = match world.as_deref() {
+            Some(world) if !streamer.coop_areas.is_empty() => simulated.iter()
+                .filter(|u| !crate::residents::in_cells(world, &streamer, u.2, u.3))
+                .map(|&(r, _, space, feet, ..)| {
+                    let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
+                    (FormId(r), (FormId(c), feet))
+                }).collect(),
+            _ => Default::default(),
+        };
     }
     // Hostile to the players in this game: fighting one or ready to attack one, as this
     // game's compass judges it for its own player. A guest's game runs none of the
@@ -4086,12 +4103,13 @@ fn share_npcs(
     let mut hurt: Vec<(u32, f32, f32, Option<u32>)> = Vec::new();
     let read_health = time.elapsed_secs() - coop.repl.vitals_at >= HEALTH_EVERY;
     // Hurt at the last reading: a one that dies since still goes with Health 0.
-    let was_hurt: HashSet<u32> = coop.repl.host_vitals.keys().copied().collect();
+    let facts = areas::FACTS.enter();
+    let was_hurt = &coop.repl.host_vitals;
     // Sent below where they are not drawn: the players' own bodies are not.
     simulated.retain(|u| u.0 != FormId::PLAYER_REF.0 && !is_puppet(u.0) && !players.contains(&u.0));
     if let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
-        let refs: Vec<u32> = actors.iter().map(|(v, ..)| v.0).filter(|r| !is_puppet(*r) && !players.contains(r)).chain(simulated.iter().map(|u| u.0)).collect();
-        let others: Vec<FormId> = players.iter().map(|&p| FormId(p)).collect();
+        let rigs = actors.iter().map(|(v, ..)| v.0).filter(|r| !is_puppet(*r) && !players.contains(r));
+        let refs = npc_fact_refs(rigs.chain(simulated.iter().map(|u| u.0)));
         nvf_play::script::with_world(rt, sim, |rt| {
             let g = &mut rt.game;
             for r in refs {
@@ -4101,13 +4119,13 @@ fn share_npcs(
                     if read_health {
                         let full = g.max_health(id);
                         let cur = fnv_game::functions::actor_health(g, id).unwrap_or(full);
-                        if let Some(now) = replication::vitals_reading(true, was_hurt.contains(&r), cur as f32, full as f32) {
+                        if let Some(now) = replication::vitals_reading(true, was_hurt.contains_key(&r), cur as f32, full as f32) {
                             hurt.push((r, now, full as f32, None));
                         }
                     }
                     continue;
                 }
-                let fighting = g.awareness.get(id).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF || others.contains(&t));
+                let fighting = g.awareness.get(id).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF || players.contains(&t.0));
                 if fighting || g.would_attack(id, FormId::PLAYER_REF) {
                     hostile.insert(r);
                 }
@@ -4141,9 +4159,7 @@ fn share_npcs(
     if read_health {
         coop.repl.host_vitals = vitals;
     }
-    // What decides each one's look: its base, and the level and rolls its leveled picks
-    // were drawn with ([`follow_looks`]).
-    let rolls = actor_world.as_deref().and_then(|w| w.rolls.lock().ok().map(|r| r.clone())).unwrap_or_default();
+    drop(facts);
     let mut npcs = Vec::new();
     let mut moving = HashSet::new();
     let being_put_on = residents.as_deref().map(|res| res.being_put_on()).unwrap_or_default();
@@ -4212,7 +4228,7 @@ fn share_npcs(
             base: sim.as_deref().and_then(|s| s.base_of(r)).map_or(0, |b| b.0),
             level: level.level,
             all_levels: level.all_levels,
-            rolls: rolls.get(&r).copied().unwrap_or(0).min(127) as u8,
+            rolls: 0,
             hostile: hostile.contains(&r),
             // Where its AI has it first: a script's MoveTo of a resident moves the walker,
             // and the reference's cell can still name where it was (Jeannie May, moved
@@ -4264,7 +4280,7 @@ fn share_npcs(
                 base: sim.as_deref().and_then(|s| s.base_of(r)).map_or(base, |b| b.0),
                 level: level.level,
                 all_levels: level.all_levels,
-                rolls: rolls.get(&r).copied().unwrap_or(0).min(127) as u8,
+                rolls: 0,
                 hostile: hostile.contains(&r),
                 space: match space {
                     fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c) => c,
@@ -4311,12 +4327,19 @@ fn share_npcs(
                 base: sim.as_deref().and_then(|s| s.base_of(r)).map_or(0, |b| b.0),
                 level: level.level,
                 all_levels: level.all_levels,
-                rolls: rolls.get(&r).copied().unwrap_or(0).min(127) as u8,
+                rolls: 0,
                 hostile: false,
                 space: match space {
                     fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c) => c,
                 },
             });
+        }
+    }
+    // Read all three kinds of pose under one short lock, without copying the
+    // world's rolls or holding the lock while taking the level lock.
+    if let Some(rolls) = actor_world.as_deref().and_then(|w| w.rolls.lock().ok()) {
+        for n in &mut npcs {
+            n.rolls = npc_rolls(Some(&rolls), n.reference);
         }
     }
     for r in sending {
@@ -5264,6 +5287,7 @@ fn share_doors(
         return;
     };
     let is_host = link.is_host();
+    let _timed = is_host.then(|| areas::DOORS.enter());
     for u in used.read() {
         coop.door_used.insert(u.reference, now);
     }
@@ -5459,6 +5483,7 @@ fn kept_bodies(peers: &BTreeMap<u8, Peer>) -> HashMap<u32, Option<Entity>> {
 /// said as a warning: a second body has a cause to find [design, #6070: the host drew a
 /// guest twice, up to minutes, in 25 of 42 sampled hosted sessions of 0.9.1].
 fn one_body_each(mut commands: Commands, coop: Res<Coop>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, rigs: Query<(Entity, &crate::limbs::ActorRig)>) {
+    let _timed = coop.is_host().then(|| areas::PUPPETS.enter());
     if coop.peers.is_empty() || at_main_menu(main_menu.as_deref()) {
         return;
     }
@@ -6128,6 +6153,18 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npc_facts_match_both_lists_with_one_read_per_actor() {
+        let refs = [9, 3, 9, 5, 3, 7];
+        let rolls = HashMap::from([(3, 1), (7, 130), (9, 127)]);
+        let old: HashMap<_, _> = refs.iter().map(|r| (*r, rolls.get(r).copied().unwrap_or(0).min(127) as u8)).collect();
+        let reads: Vec<_> = npc_fact_refs(refs.into_iter()).collect();
+        assert_eq!(reads, [9, 3, 5, 7]);
+        let facts: HashMap<_, _> = reads.into_iter().map(|r| (r, npc_rolls(Some(&rolls), r))).collect();
+        assert_eq!(facts, old);
+        assert_eq!(npc_rolls(None, 3), 0);
+    }
 
     #[test]
     fn a_restarted_guests_stand_in_uses_only_the_new_run() {
