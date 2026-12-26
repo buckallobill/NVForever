@@ -106,6 +106,7 @@ fn script(table: &FunctionTable, fid: u32, edid: &str, src: &str) -> Vec<u8> {
     }
     out.extend(c.refs.iter().filter_map(|r| match r {
         RefSlot::Form(f) => Some(sub(b"SCRO", f.to_le_bytes().to_vec())),
+        RefSlot::Local(i) => Some(sub(b"SCRV", i.to_le_bytes().to_vec())),
         _ => None,
     }));
     record(b"SCPT", 0, fid, &out)
@@ -373,6 +374,18 @@ fn a_delayed_talk_does_not_authorize_a_world_inventory_wipe() {
     assert_eq!(use_it(&f, &mut g, PANEL_REF, PANEL_SCRIPT), 1.0);
     assert!(!g.guest_own_refs.contains_key(&FormId(PANEL_REF)));
     assert!(fixture().data.script(FormId(PANEL_SCRIPT)).unwrap().game_mode_activates_itself());
+}
+
+#[test]
+fn a_local_target_can_be_the_player_when_the_panel_runs() {
+    let src = PANEL_SRC.replace("short framesLeft", "short framesLeft\nref recipient")
+        .replace("begin GameMode", "begin GameMode\n  set recipient to player\n  recipient.RemoveAllItems");
+    let f = with_panel(&src);
+    let mut g = game(&f, true);
+    g.world_logic_off = true;
+    g.coop_host_story = hosts(&f, &[(PANEL_REF, PANEL_SCRIPT, "unlocked", 1.0)]);
+    assert_eq!(use_it(&f, &mut g, PANEL_REF, PANEL_SCRIPT), 1.0);
+    assert!(!g.guest_own_refs.contains_key(&FormId(PANEL_REF)));
 }
 
 #[test]

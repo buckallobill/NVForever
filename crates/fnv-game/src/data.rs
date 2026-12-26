@@ -228,7 +228,11 @@ impl Compiled {
                 // The local grant runs every frame block, including unrelated branches.
                 // RemoveItem, RemoveAllItems and RemoveAllTypedItems can spend guest gear.
                 debits |= matches!(call.opcode, 0x1052 | 0x10AD | 0x1249)
-                    && call.on.is_some_and(|r| self.unit.slot(r) == Some(RefSlot::Form(player)));
+                    && call.on.is_some_and(|r| match self.unit.slot(r) {
+                        Some(RefSlot::Form(id)) => id == player,
+                        // [design] A local can hold the player when the frame runs.
+                        _ => true,
+                    });
                 let by_player = match call.args.as_slice() {
                     [] => true,
                     [Arg::Ref(r)] | [Arg::Ref(r), Arg::Int(0) | Arg::Float(0.0)] => self.unit.slot(*r) == Some(RefSlot::Form(player)),
