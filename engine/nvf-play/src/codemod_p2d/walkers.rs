@@ -248,7 +248,7 @@ mod tests {
             b.grant_walker(WalkerGrant { space: 7, peer, ticket: 7, owner: "deck".into(), active: true });
         }
         let mut seen = Vec::new();
-        b.visit_walkers(1, |peer, ..| seen.push(peer));
+        b.visit_walkers(1, |peer, _, _, _| seen.push(peer));
         assert_eq!(seen, [0]);
         b.release_guest_rider(0, [100, 101]);
         assert!(sample(&b, 2).is_none());

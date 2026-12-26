@@ -2705,7 +2705,7 @@ fn remembered<T: Copy>(known: &Mutex<HashMap<String, T>>, key: String, compute: 
 #[cfg(test)]
 mod tests {
     use super::first_person_texture;
-    use super::{alpha_shares, dds_image, remembered, AlphaShares, TextureFormat};
+    use super::{alpha_shares, dds_image, remembered, rig_dds, AlphaShares, TextureFormat, TextureUsage};
     use std::collections::HashMap;
     use std::sync::Mutex;
 
