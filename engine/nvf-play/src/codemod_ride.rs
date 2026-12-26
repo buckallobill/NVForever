@@ -9898,8 +9898,10 @@ mod tests {
 
     #[test]
     fn nobody_steps_off_from_behind_above_a_walking_pace() {
-        // The host behind a guest.
+        // The host behind a guest. In the game's order: the seat takes the bike's speed
+        // (`sync_seat`) before the press is read.
         let (mut app, root, bridge) = guest_at_bars();
+        app.configure_sets(Update, (PlaySet::Input, PlaySet::Activation).chain());
         assert_eq!(seat_now(&mut app, &bridge, Some(1)), UseState::Seated);
         for (speed, stays) in [(STEP_OFF_SPEED + 1.0, true), (STEP_OFF_SPEED - 1.0, false)] {
             app.world_mut().resource_mut::<RideToggle>().remote_bikes.get_mut(&root).unwrap().speed = speed;
