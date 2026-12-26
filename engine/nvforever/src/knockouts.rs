@@ -136,7 +136,15 @@ type Shown = (
     Option<&'static mut Corpse>,
     Option<&'static crate::outfits::Dressed>,
     Option<&'static mut ActorIdle>,
+    Has<crate::vehicle_passengers::VehicleSeatedPose>,
 );
+
+/// `t` turned the way it faces and upright: a body thrown off a seat had the seat's lean, and
+/// gets up without it.
+fn upright(t: Transform) -> Transform {
+    let ahead = t.rotation * Vec3::Y;
+    Transform { rotation: Quat::from_rotation_z((-ahead.x).atan2(ahead.y)), ..t }
+}
 
 /// A bone's world position, by name.
 pub(crate) fn bone(rig: &ActorRig, globals: &Query<&GlobalTransform>, name: &str) -> Option<Vec3> {
@@ -208,7 +216,7 @@ fn show_knockouts(
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let now = time.elapsed_secs();
-    for (e, r, rig, lo, mut t, gt, ko, dying, mut corpse, dressed, idle) in &mut actors {
+    for (e, r, rig, lo, mut t, gt, ko, dying, mut corpse, dressed, idle, seated) in &mut actors {
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
@@ -232,7 +240,7 @@ fn show_knockouts(
             }
             let falls = body.is_some() && phys.as_deref().is_some_and(|p| p.ready_at(nvf_play::space::to_game(gt.translation())));
             let clip = lo.filter(|lo| !falls && !lo.set.death.is_empty()).map(|lo| lo.set.death[(r.0 as usize) % lo.set.death.len()].clone());
-            let stood = *t;
+            let stood = if seated { upright(*t) } else { *t };
             if clip.is_none() && !falls {
                 t.rotate_local_x(-std::f32::consts::FRAC_PI_2);
             }
@@ -622,6 +630,16 @@ mod got_up_tests {
     /// `lies`, and under its feet 60 units along x.
     fn heights(lies: f32, at: impl Fn(f32) -> Vec<f32>) -> Option<(f32, f32)> {
         get_up_ground([0.0, 0.0, lies + 9.0], [60.0, 0.0], look(at)).map(|(under, stands, _)| (under.drawn, stands.drawn))
+    }
+
+    #[test]
+    fn a_body_thrown_off_a_leaning_seat_gets_up_upright_and_faces_as_it_did() {
+        let faces = Quat::from_rotation_z(2.1);
+        let leans = Transform::from_xyz(10.0, 20.0, 30.0).with_scale(Vec3::splat(1.1))
+            .with_rotation(faces * Quat::from_rotation_x(0.3) * Quat::from_rotation_y(0.5));
+        let stood = upright(leans);
+        assert!(stood.rotation.angle_between(faces) < 1.0e-3);
+        assert_eq!((stood.translation, stood.scale), (leans.translation, leans.scale));
     }
 
     /// However little the ground it lies on differs from where it stood, it gets up on it.

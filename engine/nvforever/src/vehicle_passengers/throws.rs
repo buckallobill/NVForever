@@ -19,6 +19,40 @@ const FALLS_WITHIN: f32 = 3.0;
 const POSE_KEEPS: f32 = 0.5;
 /// [design] How far beside the seat the player's own place goes, clear of the vehicle.
 const BESIDE_SEAT: f32 = 130.0;
+/// Seconds after a throw in which a player's stand-in may lose its seat and still fall from it.
+const STAND_IN_FALLS_WITHIN: f32 = 1.5;
+/// Seconds a stand-in without its seat keeps its seated pose until its ragdoll has the bones: its
+/// fall is known only when that player's own game says that its body lies.
+const POSE_WITHOUT_SEAT: f32 = 0.3;
+
+/// The way a thrown body is put clear of what it sat on, from the level part `out` that is told:
+/// what `out` is short of one is upwards. Off a bike that is most of it, out of a car nothing.
+fn way_clear(out: [f32; 2]) -> [f32; 3] {
+    [out[0], out[1], (1.0 - out[0] * out[0] - out[1] * out[1]).max(0.0).sqrt()]
+}
+
+/// Another player's stand-in, thrown off its seat, whose ragdoll has not started.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ThrownStandIn {
+    velocity: Vec3,
+    /// Seconds since the throw, and since the seat was gone.
+    age: f32,
+    seatless: f32,
+}
+
+impl ThrownStandIn {
+    fn new(velocity: [f32; 3]) -> Self {
+        Self { velocity: Vec3::from(velocity), age: 0.0, seatless: 0.0 }
+    }
+
+    /// How far the seated body goes this frame without its seat, `None` once it is let go.
+    /// `body`: its corpse's `(live, laid_out)`, when it has one.
+    pub(super) fn carried(&mut self, body: Option<(bool, bool)>, dt: f32) -> Option<Vec3> {
+        self.seatless += dt;
+        let falls = body.is_some_and(|(live, laid_out)| live || laid_out);
+        (!falls && self.seatless <= POSE_WITHOUT_SEAT).then_some(self.velocity * dt)
+    }
+}
 
 /// A throw can beat both the vehicle and its collider to a guest.
 const WAIT_FOR_VEHICLE: f32 = 1.0;
@@ -55,9 +89,24 @@ impl VehiclePassengersState {
         {
             return;
         }
+        if let VehicleOccupant::Player(id) = who {
+            if actor != PLAYER_REF {
+                // The seat can be empty before the throw is acted on.
+                let stand_in = self.peer_refs.get(&id).copied().unwrap_or(actor);
+                self.thrown_stand_ins.insert(stand_in, ThrownStandIn::new(velocity));
+            }
+        }
         self.heard_throws.push(Heard {
             vehicle_id, who, actor, velocity, spin, out, seat: current.map(|(_, seat)| seat),
             left: WAIT_FOR_VEHICLE, from: None, departed: None,
+        });
+    }
+
+    /// Whose stand-ins still fall from their seats.
+    pub(super) fn age_thrown_stand_ins(&mut self, dt: f32) {
+        self.thrown_stand_ins.retain(|_, t| {
+            t.age += dt;
+            t.age <= STAND_IN_FALLS_WITHIN
         });
     }
 
@@ -184,7 +233,7 @@ impl ThrowWorld<'_, '_> {
     fn mark(&mut self, actor: u32, vehicle: Option<u32>, out: [f32; 2], spin: [f32; 3]) {
         self.ragdolls.thrown.insert(
             actor,
-            crate::ragdoll::Thrown { vehicle, out: [out[0], out[1], 0.0], spin, left: FALLS_WITHIN },
+            crate::ragdoll::Thrown { vehicle, out: way_clear(out), spin, left: FALLS_WITHIN },
         );
     }
 
@@ -214,7 +263,7 @@ impl ThrowWorld<'_, '_> {
                 pivot: pose.rider.to_array(),
                 angvel: spin,
                 chassis: vehicle,
-                push_dir: [out[0], out[1], 0.0],
+                push_dir: way_clear(out),
                 throw_dir: Vec2::new(velocity[0], velocity[1]).try_normalize().unwrap_or(Vec2::from(out)).to_array(),
             }),
             _ => self.mark(PLAYER_REF, vehicle, out, spin),
@@ -231,6 +280,9 @@ impl ThrowWorld<'_, '_> {
         let vehicle_id = crate::vehicle_lights::car_id(bridge.seat_net(token));
         if let Some(seat) = self.state.seat_in(vehicle_id, actor).filter(|_| lane.is_some()) {
             self.state.motion.flung.insert((vehicle_id, seat), 0.0);
+        }
+        if let (Some(_), Some(lane)) = (peer, &lane) {
+            self.state.thrown_stand_ins.insert(actor, ThrownStandIn::new(lane.velocity));
         }
         if let Some(peer) = peer {
             // Their own game falls, or puts them beside the vehicle.
@@ -296,8 +348,11 @@ impl ThrowWorld<'_, '_> {
             let pose = self.ride.as_deref_mut()
                 .and_then(|r| r.fall_off_host_pillion(self.seat.as_deref_mut(), self.phys.as_deref_mut(), Some(bridge)));
             self.player_falls(pose.map(|pose| Seated { pose, root, age: 0.0 }), chassis, out, (velocity, spin), None);
-        } else if chassis.is_some() {
-            self.mark(actor, chassis, out, spin);
+        } else {
+            self.state.thrown_stand_ins.insert(actor, ThrownStandIn::new(velocity));
+            if chassis.is_some() {
+                self.mark(actor, chassis, out, spin);
+            }
         }
         if let Some(t) = self.tables.as_deref_mut().filter(|t| t.on && t.host) {
             if own {
@@ -538,6 +593,53 @@ mod tests {
         guest.locate_throws(|_| Some(LiveVehicleRef::Bike(Entity::PLACEHOLDER)));
         assert!(guest.ready_throws(WAIT_FOR_VEHICLE, |_| Some(33)).is_empty());
         assert!(guest.heard_throws.is_empty(), "expired");
+    }
+
+    #[test]
+    fn a_body_thrown_off_a_bike_is_put_clear_mostly_upwards_and_out_of_a_car_sideways() {
+        // What a bike's crash tells: the level part of half ahead and one up.
+        let ahead = Vec3::new(-0.86, -0.51, 0.0).normalize();
+        let way = (ahead * 0.5 + Vec3::Z).normalize();
+        let told = Vec3::from(way_clear([way.x, way.y]));
+        assert!(told.distance(way) < 1.0e-4, "{told}");
+        assert_eq!(way_clear([-1.0, 0.0]), [-1.0, 0.0, 0.0]);
+        assert_eq!(way_clear([0.0; 2]), [0.0, 0.0, 1.0]);
+        assert_eq!(way_clear([1.0, 0.01])[2], 0.0, "no root of less than nothing");
+    }
+
+    #[test]
+    fn a_thrown_stand_in_keeps_its_seated_pose_until_its_ragdoll_has_the_bones() {
+        let dt = 1.0 / 60.0;
+        let thrown = || ThrownStandIn::new([-600.0, 0.0, 60.0]);
+        let mut t = thrown();
+        let by = t.carried(None, dt).expect("its fall is not known yet");
+        assert!(by.distance(Vec3::new(-10.0, 0.0, 1.0)) < 1.0e-3, "{by}");
+        assert!(t.carried(Some((false, false)), dt).is_some(), "fallen, its ragdoll starts after this frame's pose");
+        assert!(t.carried(Some((true, false)), dt).is_none());
+        assert!(thrown().carried(Some((false, true)), dt).is_none(), "shown lying without one");
+        let mut t = thrown();
+        assert!((0..30).any(|_| t.carried(None, dt).is_none()), "one that never falls is let go");
+
+        let mut state = VehiclePassengersState::default();
+        state.thrown_stand_ins.insert(7, thrown());
+        state.age_thrown_stand_ins(1.0);
+        assert!(state.thrown_stand_ins.contains_key(&7), "still on its seat, it waits for the fall");
+        state.age_thrown_stand_ins(1.0);
+        assert!(state.thrown_stand_ins.is_empty(), "a later way off the seat is no fall");
+    }
+
+    #[test]
+    fn a_guest_hears_of_another_players_throw_before_that_seat_is_emptied() {
+        let mut guest = VehiclePassengersState::default();
+        guest.set_coop_role::<true>(true, false, 3);
+        guest.set_peer_refs(HashMap::from([(2, 42)]));
+        let throw = |peer| SeatWireMsg::Throw {
+            vehicle_id: 7, peer, actor: 99, velocity: [500., 0., 50.], spin: [0.; 3], out: [0.4, 0.],
+        };
+        guest.queue_throw(throw(3));
+        assert!(guest.thrown_stand_ins.is_empty(), "the player's own body has no stand-in");
+        guest.queue_throw(throw(2));
+        assert_eq!(guest.thrown_stand_ins.keys().copied().collect::<Vec<_>>(), [42]);
     }
 
     #[test]

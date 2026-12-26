@@ -170,7 +170,7 @@ pub enum Msg {
     Shove { actor: u32, velocity: [f32; 3] },
     /// Guest -> Host: throw me out of this car; `peer` and `actor` are not read.
     /// Host -> Everyone: `peer`, or with [`NO_PEER`] the host's `actor`, was thrown out of it
-    /// to the side `out` (level, world).
+    /// to the side `out` (the level part of a way one long, world; the rest is upwards).
     Throw { vehicle_id: u32, peer: u8, actor: u32, velocity: [f32; 3], spin: [f32; 3], out: [f32; 2] },
     DoorIntent {vehicle_id:u32,door:u32},
     DoorPlaced {vehicle_id:u32,world:u32,pos:[f32;3],rot:[f32;4]},

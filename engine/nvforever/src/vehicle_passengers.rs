@@ -554,6 +554,8 @@ pub struct VehiclePassengersState {
     guest_local_seat: Option<(u32, usize)>,
     /// Guest only: throws the host sent, for [`throws::throw_people`].
     heard_throws: Vec<throws::Heard>,
+    /// The other players' stand-ins thrown off their seats, by reference, until they fall.
+    thrown_stand_ins: HashMap<u32, throws::ThrownStandIn>,
     /// Guest only: how the player sits now.
     seated: Option<throws::Seated>,
     /// Guest only: the vehicle the player was just thrown from, and how long the host's seat table
@@ -1340,6 +1342,7 @@ pub struct PassengerQueryParams<'w, 's> {
     pub transforms: Query<'w, 's, &'static mut Transform>,
     pub parents: Query<'w, 's, &'static ChildOf>,
     pub rigs: Query<'w, 's, (Entity, &'static ActorRig, Option<&'static mut VehicleSeatedPose>)>,
+    pub corpses: Query<'w, 's, &'static crate::ragdoll::Corpse>,
     pub cameras: Query<'w, 's, Entity, With<PlayerCamera>>,
 }
 
@@ -3643,6 +3646,7 @@ fn apply_seated_actor_poses(
         models: &mut actor_p.models,
     };
     let mut active_now = BTreeSet::new();
+    state.age_thrown_stand_ins(dt);
 
     for (entity, rig, existing_pose) in &mut q.rigs {
         if let Some(&(seat_pos, seat_rot, _, sit)) = targets.get(&rig.reference) {
@@ -3687,7 +3691,14 @@ fn apply_seated_actor_poses(
                     BodyHeld,
                 ));
             }
-        } else if existing_pose.is_some() {
+        } else if let Some(mut pose) = existing_pose {
+            // Thrown off: seated in the air until its ragdoll takes over, or it stood for a frame.
+            let body = q.corpses.get(entity).ok().map(|c| (c.live, c.laid_out));
+            if let Some(by) = state.thrown_stand_ins.get_mut(&rig.reference).and_then(|t| t.carried(body, dt)) {
+                pose.marker += by;
+                active_now.insert(rig.reference);
+                continue;
+            }
             q.commands
                 .entity(entity)
                 .remove::<(VehicleSeatedPose, BodyHeld)>();

@@ -975,7 +975,7 @@ pub struct ThrownGuest {
     /// Game units a second, then radians a second about the world's axes.
     pub velocity: [f32; 3],
     pub spin: [f32; 3],
-    /// Level, the way they leave the bike.
+    /// The level part of the way they are put clear of the bike; the rest of it is upwards.
     pub out: [f32; 2],
 }
 

@@ -59,17 +59,16 @@ pub(crate) struct Kept {
     frames: u32,
 }
 
-/// Seconds after the last pose in which a fall still starts from it: the end of the pose and
-/// the fall can come in two states [design].
+/// Seconds the last pose stays drawn after its end, and in which a fall still starts from it: the
+/// end of the pose and the fall can come in two states, and the copy is drawn that far behind
+/// them, still where it rode [design].
 const FALL_COMES_WITHIN: f32 = 0.1;
 
 /// What becomes of a [`Kept`] pose its player no longer sends.
 #[derive(Debug, PartialEq, Eq)]
 enum After {
-    /// The copy fell and its ragdoll has not started: drawn on.
+    /// Its ragdoll has not started, or it has not fallen (yet): drawn on.
     Draw,
-    /// Not fallen (yet).
-    Wait,
     Drop,
 }
 
@@ -78,7 +77,7 @@ impl Kept {
     fn after(&mut self, fell: bool, body: Option<(bool, bool)>, dt: f32) -> After {
         if !fell {
             self.idle += dt;
-            return if self.frames == 0 && self.idle <= FALL_COMES_WITHIN { After::Wait } else { After::Drop };
+            return if self.frames == 0 && self.idle <= FALL_COMES_WITHIN { After::Draw } else { After::Drop };
         }
         if !crate::codemod_motion::keeps_fallen_pose(body, self.frames) {
             return After::Drop;
@@ -265,7 +264,7 @@ pub(crate) fn apply_rider_poses(
             let fell = rt.is_some_and(|rt| rt.game.is_dead(r) || rt.game.knockout(r).is_some_and(|k| k.lying()));
             let body = corpses.get(k.root).ok().map(|c| (c.live, c.laid_out));
             if !skeletons.contains(k.root) { return false; }
-            let first = k.frames == 0;
+            let first = fell && k.frames == 0;
             match k.after(fell, body, dt) {
                 After::Draw => {
                     if first {
@@ -273,10 +272,6 @@ pub(crate) fn apply_rider_poses(
                     }
                     overrides.track_actor(k.root);
                     lay(&mut overrides, &mut riding, actor, k.root, &k.pose, &k.laid);
-                    true
-                }
-                After::Wait => {
-                    riding.active = true;
                     true
                 }
                 After::Drop => false,
@@ -328,7 +323,7 @@ mod tests {
         assert_eq!(k.after(true, Some((true, false)), dt), After::Drop, "the ragdoll has the bones");
         // The pose ends a state before the fall.
         let mut k = kept();
-        assert_eq!(k.after(false, None, dt), After::Wait);
+        assert_eq!(k.after(false, None, dt), After::Draw, "it did not stand up for that frame");
         assert_eq!(k.after(true, Some((false, false)), dt), After::Draw);
         // Got off and on their own feet: a later fall is from there.
         let mut k = kept();
