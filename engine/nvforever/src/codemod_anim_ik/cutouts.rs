@@ -330,7 +330,7 @@ mod tests {
             assert!((v[0] - (t[0]*4.-2.)).abs() < 1e-5 && (v[1] - (t[1]*4.-2.)).abs() < 1e-5);
         }
         let idx: Vec<_> = mesh.indices().unwrap().iter().collect();
-        idx.chunks_exact(3).map(|t| {
+        idx.as_chunks::<3>().0.iter().map(|t| {
             let [a,b,c] = [t[0],t[1],t[2]].map(|i| Vec3::from_array(p[i]));
             let twice = (b-a).cross(c-a).z;
             assert!(twice >= -1e-5, "winding reversed");

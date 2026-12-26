@@ -1737,7 +1737,7 @@ fn advance_skinned_rigs_and_springs(
             }
         }
         let drawn = drawn_root(rig, clock);
-        if let Some((b, p)) = walking.and_then(|b| player.as_deref_mut().map(|p| (b, p))) {
+        if let Some((b, p)) = walking.zip(player.as_deref_mut()) {
             let pose = |t: Transform| {
                 let basis = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
                 (nvf_play::space::to_game(t.translation), (basis * t.rotation * basis.conjugate()).to_array(), t.scale.x)
