@@ -2125,6 +2125,23 @@ impl Game<'_> {
         for (item, debt, reserve) in mixed {
             let have = self.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0);
             let take = (have - reserve).clamp(0, debt);
+            // [design] After exhausting the loan, spending reduces unearned
+            // grants before earned ones, as on reload. Limit the later undo
+            // before the locker puts the guest's own units back.
+            let mut spent = (reserve - have).max(0);
+            let claims = &self.player.claims;
+            self.coop_story.hand_outs.retain_mut(|h| {
+                if spent > 0 && h.item == item && h.kind == crate::coop_story::HandOutKind::Item
+                    && h.quest.is_some_and(|q| q.0 >> 24 == container.0 >> 24)
+                    && !crate::coop_uniques::hand_out_earned(claims, h)
+                {
+                    let used = spent.min(h.count);
+                    spent -= used;
+                    h.count -= used;
+                    return h.count > 0;
+                }
+                true
+            });
             if take > 0 {
                 self.coop_take_gear_back(item, take, false);
             }
