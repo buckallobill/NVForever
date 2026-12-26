@@ -124,6 +124,26 @@ fn spending_a_plain_gift_keeps_the_modded_weapon_brought_from_home() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The same with the gift still carried, but fitted with other mods and worn: the gift
+/// goes, whichever of the two is found first.
+#[test]
+fn a_story_gift_fitted_with_mods_is_taken_back_and_the_own_weapon_stays() {
+    let dir = std::env::temp_dir().join(format!("nvf-modded-gift-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    let own = Extra { condition: Some(0.4), mods: 3, ..Extra::default() };
+    on_game(&mut world, |g| g.world.add_item_extra(ME, RIFLE, 1, own).unwrap());
+    join(&mut world);
+    on_game(&mut world, |g| {
+        g.world.add_item_extra(ME, RIFLE, 1, Extra { mods: 4, equipped: true, ..Extra::default() }).unwrap();
+        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+    });
+    let path = save(&mut world, "fitted");
+    drop(world);
+    assert_eq!(carried(&mut run(&dir, Some(&path))), [(RIFLE, own, 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_guests_loot_purchases_and_worn_gear_survive_leaving_joining_again_and_hosting() {
     let dir = std::env::temp_dir().join(format!("nvf-coop-items-{}", std::process::id()));
