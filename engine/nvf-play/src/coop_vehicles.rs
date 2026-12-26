@@ -685,11 +685,14 @@ pub trait GuestInventory {
 pub struct GuestTrunks {
     next_req: u32,
     waiting: BTreeMap<u32, Waiting>,
+    // Positive grants already applied in this session. A reset can lose their Ack.
+    receipts: BTreeSet<u32>,
 }
 
 impl GuestTrunks {
     fn next(&mut self) -> u32 {
         self.next_req = self.next_req.wrapping_add(1);
+        self.receipts.remove(&self.next_req);
         self.next_req
     }
 
@@ -720,6 +723,9 @@ impl GuestTrunks {
     /// store's ungranted rest comes back. The acknowledgement to send, when the host has a
     /// grant waiting for it.
     pub fn granted(&mut self, inv: &mut impl GuestInventory, req: u32, count: i32) -> Option<Msg> {
+        if count > 0 && self.receipts.contains(&req) {
+            return Some(Msg::Ack { req });
+        }
         let w = self.waiting.remove(&req)?;
         let n = count.clamp(0, w.count);
         if w.put {
@@ -730,7 +736,11 @@ impl GuestTrunks {
         } else if n > 0 {
             inv.add(w.base, n);
         }
-        (n > 0).then_some(Msg::Ack { req })
+        if n == 0 {
+            return None;
+        }
+        self.receipts.insert(req);
+        Some(Msg::Ack { req })
     }
 
     /// An exit snapshot cannot wait for the host. Refuse only unanswered puts.
@@ -747,6 +757,7 @@ impl GuestTrunks {
     /// not acknowledged), unanswered takes get nothing (the host puts them back). The units
     /// given back.
     pub fn link_lost(&mut self, inv: &mut impl GuestInventory) -> i32 {
+        self.receipts.clear();
         std::mem::take(&mut self.waiting).into_values().filter(|w| w.put).map(|w| inv.add(w.base, w.count)).sum()
     }
 
@@ -1027,6 +1038,14 @@ pub(crate) fn sync(
 }
 
 impl CoopVehicles {
+    /// A new stream in the same slot may have lost either the grant or its Ack.
+    /// Repeat only the unsettled results, even if the view has since closed.
+    pub fn replay_grants(&self, peer: u8, tables: &mut Tables) {
+        for (&(_, req), w) in self.trunks.waiting.range((peer, 0)..=(peer, u32::MAX)) {
+            send_to(tables, peer, &Msg::Granted { req, count: w.count });
+        }
+    }
+
     /// A new process in the same slot has no grants from the old one.
     pub fn guest_restarted(&mut self, peer: u8, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
         self.synced.remove(&peer);

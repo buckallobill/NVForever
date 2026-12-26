@@ -3465,6 +3465,9 @@ fn take_events(
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
                     if is_host {
+                        if let (Some(v), Some(t)) = (vehicles.as_deref(), tables.as_deref_mut()) {
+                            v.replay_grants(*id, t);
+                        }
                         coop.progress.places.started_again(*id);
                     }
                 }

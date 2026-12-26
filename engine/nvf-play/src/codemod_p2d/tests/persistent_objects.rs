@@ -355,6 +355,84 @@ fn a_guest_away_for_the_last_motion_sample_returns_to_the_stop() {
 }
 
 #[test]
+fn a_reset_after_a_trunk_grant_repeats_the_receipt_without_moving_units_twice() {
+    use crate::coop_tables::{Tables, game};
+    use crate::coop_vehicles::{CoopVehicles, GuestInventory, GuestTrunks, Msg, sync};
+    use bevy::ecs::message::Messages;
+
+    struct Pack(i32);
+    impl GuestInventory for Pack {
+        fn add(&mut self, _: u32, count: i32) -> i32 {
+            self.0 += count;
+            count
+        }
+    }
+    let play = crate::script_draw::tests::play_over(&[]);
+    let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+    let item = FormId(0x1234);
+    sim.forms.upsert_runtime_base(misc_item(item));
+    let bridge = Phase2dBridge::new();
+    let own = owner("test");
+    define(&bridge, &own, true);
+    let token = persistent(&bridge, &own, 1, "slot");
+    let net = token.get();
+    bridge.lock().reconcile_objects(SavedObjectSpace::Exterior(5), |_| true);
+    let mut world = vehicle_world(&bridge);
+    world.insert_resource(sim);
+    world.insert_resource(State::new(crate::PlayState::Playing));
+    world.init_resource::<NextState<crate::PlayState>>();
+    world.init_resource::<Messages<crate::OpenContainer>>();
+    world.init_resource::<CoopVehicles>();
+    world.init_resource::<Time>();
+    let mut tables = Tables { on: true, host: true, me: Some(0), ..default() };
+    tables.names.insert(1, String::new());
+    tables.spots.insert(1, (5, [1., 200., 50.]));
+    world.insert_resource(tables);
+    let mut guest = GuestTrunks::default();
+    let mut pack = Pack(2);
+    for put in [true, false] {
+        let request = if put {
+            guest.put(net, item.0, std::mem::take(&mut pack.0))
+        } else {
+            guest.take(net, item.0, 2)
+        }.unwrap();
+        for msg in [Msg::Open { net }, request, Msg::Close { net }] {
+            world.resource_mut::<Tables>().actions_in.push((1, 0, game::VEHICLES, msg.encode()));
+        }
+        world.run_system_once(sync).unwrap();
+        let reply = std::mem::take(&mut world.resource_mut::<Tables>().actions_out)
+            .into_iter().find_map(|(to, _, bytes)| match Msg::decode(&bytes)? {
+                Msg::Granted { req, count } if to == 1 => Some((req, count)),
+                _ => None,
+            }).unwrap();
+        let lost = guest.granted(&mut pack, reply.0, reply.1).unwrap();
+        let host = world.resource::<CoopVehicles>();
+        assert_eq!(host.deposit_pending(), put);
+        let mut reset = Tables { on: true, ..default() };
+        host.replay_grants(2, &mut reset);
+        assert!(reset.actions_out.is_empty());
+        host.replay_grants(1, &mut reset);
+        let (to, g, bytes) = reset.actions_out.pop().unwrap();
+        assert_eq!((to, g), (1, game::VEHICLES));
+        let Some(Msg::Granted { req, count }) = Msg::decode(&bytes) else { panic!() };
+        let ack = guest.granted(&mut pack, req, count).unwrap();
+        assert_eq!(ack, lost);
+        for _ in 0..2 {
+            world.resource_mut::<Tables>().actions_in.push((1, 0, game::VEHICLES, ack.encode()));
+        }
+        world.run_system_once(sync).unwrap();
+        assert!(!world.resource::<CoopVehicles>().deposit_pending());
+        let trunk = FormId(bridge.test_trunk_id(token).unwrap());
+        let stored = world.resource_mut::<crate::sim::SimState>().world.item_count(trunk, item).unwrap();
+        assert_eq!((stored, pack.0), if put { (2, 0) } else { (0, 2) });
+    }
+    world.resource_mut::<Tables>().names.clear();
+    world.run_system_once(sync).unwrap();
+    assert_eq!(guest.link_lost(&mut pack), 0);
+    assert_eq!(pack.0, 2);
+}
+
+#[test]
 fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
     use crate::coop_tables::{game, Tables};
     use crate::coop_vehicles::{sync, CoopVehicles, Msg};
