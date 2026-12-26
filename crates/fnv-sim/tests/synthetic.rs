@@ -3059,6 +3059,26 @@ fn builtin_default_gmsts_resolve_mutate_and_yield_to_esm_overrides() {
     assert_eq!(w_esm.setting_f32("fCharacterDefaultTurningSpeed"), Some(225.0));
 }
 
+#[test]
+fn the_host_shares_non_player_drops_without_linking_them_to_a_corpse() {
+    let f = fixture();
+    for host in [false, true] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        w.share_inventory_drops = host;
+        let actor = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let weapon = w.drop_equipped(actor, id(LONG_GUN)).unwrap()[0];
+        let holder = id(SAFE_REF);
+        w.add_item(holder, id(PISTOL), 2).unwrap();
+        let stack = w.drop_item(holder, id(PISTOL), 1).unwrap()[0];
+        let fresh = w.drop_item_fresh(holder, id(PISTOL), 1).unwrap()[0];
+        for r in [weapon, stack, fresh] {
+            let s = w.peek(r).unwrap();
+            assert_eq!(s.player_drop, host);
+            assert_eq!(s.dropped_by, None);
+        }
+    }
+}
+
 /// An actor's death drop is the host's to make in co-op: it is marked as one every player
 /// sees and any one can take, which is what sends it to the guests (`player_drop`); in a
 /// single-player world it stays an ordinary created reference. Either way it is listed

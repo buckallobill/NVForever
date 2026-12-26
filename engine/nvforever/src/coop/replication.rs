@@ -1858,7 +1858,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         }
     }
     r.early_acts.retain(|(_, at)| now - at < acts::WAIT);
-    guest_drops(link, r, sim, phys, now);
+    let here = loc.zip(player).map(|(l, p)| (super::space_of(place_of(l)), p.feet));
+    guest_drops(link, r, sim, phys, here, now);
     // The perks and traits of this game's character, for the host's scripts that run for
     // it (a perk trigger it walks into that asks `player.HasPerk`).
     if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
@@ -2442,7 +2443,12 @@ fn own_drops(world: &fnv_sim::World, drops_sent: &BTreeSet<u32>, host_items: &BT
         .collect()
 }
 
-fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phys: Option<&nvf_play::phys::PhysState>, now: f32) {
+/// The host checks the guest's last state when the settled drop arrives.
+fn drop_in_reach(here: Option<(u32, [f32; 3])>, space: u32, pos: [f32; 3]) -> bool {
+    here.is_some_and(|(at, feet)| at == space && Vec3::from_array(feet).distance(Vec3::from_array(pos)) <= nvf_coop::world::DROP_REACH)
+}
+
+fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phys: Option<&nvf_play::phys::PhysState>, here: Option<(u32, [f32; 3])>, now: f32) {
     let mine = own_drops(&sim.world, &r.drops_sent, &r.host_items);
     r.drops_waiting.retain(|k, _| mine.iter().any(|m| m.0 .0 == *k));
     for (k, base, count, cell, pos, rot, data) in mine {
@@ -2453,6 +2459,11 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phy
         }
         let (since, still) = (w.0, w.2);
         if !sleeping && now - still < DROP_REST && now - since < CARRY_FALL_MAX {
+            continue;
+        }
+        // Wait instead of spending the one send on a drop the host must refuse.
+        let space = sim.world.placed.world_of(FormId(cell)).map_or(cell, |w| w.0);
+        if !drop_in_reach(here, space, pos) {
             continue;
         }
         send_loose(link, &mut r.loose_out, None, &Loose::Dropped { local: k.0, base, count, cell, pos, rot, data });
@@ -4214,6 +4225,20 @@ mod tests {
         assert_ne!(repl::digest_of(&whole), repl::digest_of(&worn));
     }
 
+    #[test]
+    fn a_hosts_scripted_npc_drop_reaches_a_guest_with_private_loot() {
+        let (mut host, mut guest) = (gun_world(), gun_world());
+        host.world.share_inventory_drops = true;
+        let actor = host.world.place(FormId(PLAYER_BASE), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        host.world.add_item_extra(actor, FormId(GUN), 2, damaged(0.5)).unwrap();
+        let drop = host.world.drop_item(actor, FormId(GUN), 2).unwrap()[0];
+        host_shows_to(&host, drop, &mut guest);
+        let there = guest.world.peek(drop).unwrap();
+        assert_eq!((there.base, there.count, there.extra.condition), (FormId(GUN), 2, Some(0.5)));
+        host.world.set_deleted(drop, true).unwrap();
+        assert!(taken_there(&mut host, &mut guest, drop.0, false));
+    }
+
     // ---- Items between players: the paths a drop and a pickup take, end to end ----
 
     type Extra = fnv_sim::inventory::Extra;
@@ -4271,6 +4296,16 @@ mod tests {
 
     fn damaged(c: f32) -> Extra {
         Extra { condition: Some(c), ..Default::default() }
+    }
+
+    #[test]
+    fn a_settled_guest_drop_waits_for_the_player_to_come_back() {
+        let pos = [0.0; 3];
+        assert!(!drop_in_reach(None, 7, pos));
+        assert!(!drop_in_reach(Some((8, pos)), 7, pos));
+        let reach = nvf_coop::world::DROP_REACH;
+        assert!(!drop_in_reach(Some((7, [0.0, 0.0, reach + 1.0])), 7, pos));
+        assert!(drop_in_reach(Some((7, [reach, 0.0, 0.0])), 7, pos));
     }
 
     /// What single player does with the same drop: the unit dropped and picked up again in
