@@ -1687,8 +1687,12 @@ impl Game<'_> {
     /// - each stage reached runs OnDestructionStageChange [hypothesis: once per change]
     ///   and its explosion is returned for the engine to set off.
     ///
-    /// `None` when the reference has no destruction data or nothing changed hands.
+    /// `None` when the reference has no destruction data or nothing changed hands, and for a
+    /// co-op guest whose host decides it ([`Game::coop_host_destruction`]).
     pub fn damage_object(&mut self, r: FormId, amount: f64) -> Option<DestructionChange> {
+        if self.coop_host_destruction {
+            return None;
+        }
         self.damage_object_inner(r, amount, ObjectDamage::Hit)
     }
 
@@ -1698,7 +1702,11 @@ impl Game<'_> {
     /// 211 s, and the vertibird 0x000AC3AE did the same]. The wiki's "not already
     /// destroyed" [documented: GECK wiki DamageObject] is not what the game does. An object
     /// a script's SetDestroyed marked is taken the same way [hypothesis: not tried].
+    /// `None` for a co-op guest whose host decides it, as there.
     pub fn script_damage_object(&mut self, r: FormId, amount: f64) -> Option<DestructionChange> {
+        if self.coop_host_destruction {
+            return None;
+        }
         self.damage_object_inner(r, amount, ObjectDamage::Script)
     }
 
@@ -1808,8 +1816,12 @@ impl Game<'_> {
     }
 
     /// Advance burning objects (a stage's self-damage per second) by `dt` seconds; the
-    /// changes that reached new stages, with their references.
+    /// changes that reached new stages, with their references. None for a co-op guest whose
+    /// host burns them down ([`Game::coop_host_destruction`]).
     pub fn destruction_tick(&mut self, dt: f64) -> Vec<(FormId, DestructionChange)> {
+        if self.coop_host_destruction {
+            return Vec::new();
+        }
         self.extra.refresh_index();
         if self.extra.index.burning.is_empty() {
             return Vec::new();
