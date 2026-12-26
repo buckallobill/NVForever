@@ -188,54 +188,44 @@ these go in one.
 
 ## A player's fall
 
-[design] Feature 5983 revision 1 is optional per link. Tags 1–8 on 6398
-stay unchanged. Kind 32 on 5983 starts with a byte selecting the body.
-For 255, send a challenge and nonce (u64 each) and generation (u32).
-A guest asks with a fresh challenge, its session nonce and generation zero.
-The host echoes the challenge with its own random nonce and the assigned
-generation. Until answered, retry the request and send pings in place of
-state. The lobby admission token stays private to the handshake.
-
-[design] A new occupant or a recognized restart advances the generation.
-A repeated Hello retains it. A different guest process reusing both token
-and address must return the offered generation in a valid state or act
-before displacing the active one. A host change invalidates every old stream.
-
-[observed: net.rs, decode] The core state reader rejects extra bytes.
-[design] For byte 0, send the 16-byte identity below followed by the
-kind-4 fields starting at the player id. Zero in the fall number means
-no ordinary knockdown, including during revival, death or loading.
-A plain state never authorizes a shove. Older links keep the core packet.
-The host supplies the generation even when relaying an older guest's state,
-with no fall number. Within a generation, take only newer state sequences.
-A new generation retires the previous puppet even if the goodbye was lost.
-
-[design] Byte 1 is the act count. The two acts travel singly on 5983
-under the usual rate, size and ownership checks. Relay the owner's counts unchanged. Compare counts per
-fall and tag, independently of reliable stream resets. Only the exact fall
-in the latest lying state can use a queued act, including one heard before
-the roster. A new lying state can name a different fall even without a
-standing sample in between.
+[design] Feature 5983 revision 1 is optional per link. Its kind-32 body
+holds one act. Each game picks a random nonzero u64 once per process
+and numbers its knockdowns from one. Only these two acts carry the pair.
+Player state travels as usual, whether or not either side knows 5983.
+Tags 1–8 on 6398 stay unchanged.
 
 | Tag | After the player and wrapping count |
 |---|---|
-| 9 | Host run (u64), slot generation and fall number (u32 each), place, 0 for launch or 1 for a further push, then three signed 16-bit velocities in whole game units per second |
+| 9 | Process (u64), knockdown (u32), place as in player state, 0 for launch or 1 for another push, then three signed 16-bit velocities in whole game units per second |
 | 10 | Same identity and place, then the tag 8 body at rest |
 
-[design] The player's game tells each shove it takes once, whatever caused it.
-Skip a zero or non-finite shove. Limit each axis to 4096 units/s and reject
-larger values on receipt. A shove can precede the lying state or the local
-body by up to one second. Launch the whole body from the pose on this screen,
-even if it has just started falling. Push an already fallen body at its pelvis.
-Only the ordinary lying flag starts and ends the fall. Death wins over it.
-With a lost packet or no agreement, the ordinary fall still works.
+[design] The host accepts only the sending slot's own acts, applies the
+usual bounds and rate checks and relays them unchanged to other subscribers.
+Each receiver keeps the newest knockdown per slot and a count per tag for
+that knockdown. Ignore older numbers and duplicate or late counts even
+across Hello, reconnect or a host load. A different process starts over.
+Remember and reject the immediately preceding process for that slot.
+
+[design] Skip zero and non-finite shoves. Limit each axis to 4096 units/s
+and reject larger values on receipt. Up to eight acts per slot can wait
+one second from receipt, including time in the link's event queue. A throw
+can beat the roster or the first fresh state after loss. Use a rest only
+in the lying spell in which it arrived. Only the newest ordinary state
+can put the player on the ground here. Death, revival, loading and other
+places rule out a throw. Launch once, within a second of seeing the fall
+here, from this screen's pose. Apply later pushes at the pelvis.
+
+[design] Missing acts leave the ordinary fall intact. Since state carries
+no identity, a delayed push can appear on the wrong one of two quick
+knockdowns. A missed standing sample can also hide the second launch.
+The effect is visual only and ends with the get-up.
 
 [design] While lying still, tell the resting pose again for late arrivals.
 Move a copy as one piece only if it lay before it was drawn here or out of
 sight for half a second of consecutive eligible checks, within 4096 units
 of its player's feet. Wait for loaded collision and rebuild awake to settle
 on local ground. A resting pose never launches a body. Discard pending
-work on departure, loading, loss or a change of place. Retire the live
+work on departure, restart, loading, loss or a change of place. Retire the live
 body and its cached pose before a reference passes to another occupant.
 Start the get-up over the local body and close the gap to the player's feet
 and heading during the rising part of the clip.

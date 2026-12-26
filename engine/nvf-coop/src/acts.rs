@@ -147,30 +147,30 @@ fn turns(q: [i16; 4]) -> bool {
     (length - 1.0).abs() < 0.01
 }
 
-/// [design] Host run, generation of the slot, and knockdown in that generation.
-/// Zero names no fall (state only).
+/// [design] A knockdown numbered by its own game, across lobby changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FallId {
-    pub host: u64,
-    pub run: u32,
+    pub process: u64,
     pub number: u32,
 }
 
 impl FallId {
-    pub(crate) const LEN: usize = 16;
+    const LEN: usize = 12;
 
-    pub(crate) fn write(self, b: &mut Vec<u8>) {
-        b.extend_from_slice(&self.host.to_le_bytes());
-        b.extend_from_slice(&self.run.to_le_bytes());
+    pub fn local(number: u32) -> Self {
+        static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Self { process: *PROCESS.get_or_init(crate::net::new_token), number }
+    }
+
+    fn write(self, b: &mut Vec<u8>) {
+        b.extend_from_slice(&self.process.to_le_bytes());
         b.extend_from_slice(&self.number.to_le_bytes());
     }
 
-    pub(crate) fn read(bytes: &[u8]) -> Option<(Self, &[u8])> {
-        let (host, bytes) = bytes.split_first_chunk::<8>()?;
-        let (run, bytes) = bytes.split_first_chunk::<4>()?;
+    fn read(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let (process, bytes) = bytes.split_first_chunk::<8>()?;
         let (number, bytes) = bytes.split_first_chunk::<4>()?;
-        let id = Self { host: u64::from_le_bytes(*host), run: u32::from_le_bytes(*run), number: u32::from_le_bytes(*number) };
-        (id.host != 0 && id.run != 0).then_some((id, bytes))
+        Some((Self { process: u64::from_le_bytes(*process), number: u32::from_le_bytes(*number) }, bytes))
     }
 }
 
@@ -277,7 +277,7 @@ impl Act {
 
     fn valid_fall(&self) -> bool {
         matches!(self.who, Who::Player(p) if usize::from(p) <= MAX_GUESTS)
-            && self.fall().is_some_and(|f| f.host != 0 && f.run != 0 && f.number != 0)
+            && self.fall().is_some_and(|f| f.process != 0 && f.number != 0)
             && match self.what {
                 What::PlayerThrow { velocity, .. } => velocity != [0; 3] && velocity.iter().all(|v| (-PUSH_MAX..=PUSH_MAX).contains(v)),
                 What::PlayerRest { lie, .. } => lie.at_rest && lie.valid(),
@@ -463,14 +463,22 @@ const JUST_NOW: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct FallCounts {
     fall: Option<FallId>,
+    previous_process: Option<u64>,
     last: [Option<u16>; 2],
 }
 
 impl FallCounts {
     fn take(&mut self, fall: FallId, a: &Act) -> bool {
         if self.fall != Some(fall) {
-            if self.fall.is_some_and(|old| old.host == fall.host && (old.run, old.number) > (fall.run, fall.number)) {
-                return false;
+            if let Some(old) = self.fall {
+                if old.process != fall.process {
+                    if self.previous_process == Some(fall.process) {
+                        return false;
+                    }
+                    self.previous_process = Some(old.process);
+                } else if fall.number < old.number {
+                    return false;
+                }
             }
             self.fall = Some(fall);
             self.last = [None; 2];
@@ -781,7 +789,7 @@ mod tests {
     #[test]
     fn player_falls_are_bounded_and_only_the_players_own() {
         let place = Place::Exterior(12);
-        let fall = FallId { host: 9, run: 2, number: 1 };
+        let fall = FallId { process: 9, number: 1 };
         let push = |velocity| What::PlayerThrow { fall, place, again: true, velocity };
         let act = |what| Act { who: Who::Player(2), count: 9, what };
         let rest = What::PlayerRest { fall, place: Place::Interior(2), lie: Lie { at_rest: true, ..lie() } };
@@ -804,7 +812,7 @@ mod tests {
             for who in [Who::Npc(2), Who::Player(u8::MAX)] {
                 assert!(encode(&[Act { who, ..a }]).is_none());
             }
-            for offset in [0, 8, 12] {
+            for offset in [0, 8] {
                 let mut bad = b.clone();
                 bad[1 + HEAD + offset] = 0;
                 assert!(decode(&bad).is_none(), "zero identity field");
@@ -830,7 +838,7 @@ mod tests {
 
     #[test]
     fn a_player_launch_and_push_are_each_taken_once_per_fall() {
-        let fall = FallId { host: 7, run: 3, number: 1 };
+        let fall = FallId { process: 7, number: 1 };
         let now = Instant::now();
         let mut r = Receiver::default();
         let launch = Act { who: Who::Player(1), count: u16::MAX, what: player_throw(fall, Place::Interior(1), false, [5.0; 3]).unwrap() };
@@ -845,6 +853,15 @@ mod tests {
         assert!(r.take(vec![push], now + RESYNC).is_empty());
         let next = Act { what: player_throw(FallId { number: 2, ..fall }, Place::Interior(1), false, [5.0; 3]).unwrap(), ..launch };
         assert_eq!(r.take(vec![next, push], now + RESYNC), [next]);
+        let fresh = FallId { process: 2, number: 1 };
+        let rest = Act { what: What::PlayerRest { fall: fresh, place: Place::Interior(1), lie: Lie { at_rest: true, ..lie() } }, ..launch };
+        let restarted = Act { what: player_throw(fresh, Place::Interior(1), false, [5.0; 3]).unwrap(), ..launch };
+        assert_eq!(r.take(vec![rest, restarted, rest, restarted], now), [rest, restarted]);
+        r.forget(1);
+        r.clear();
+        let late = Act { count: 1, ..next };
+        let other = Act { who: Who::Player(2), ..late };
+        assert_eq!(r.take(vec![late, rest, restarted, other], now), [other]);
     }
 
     #[test]

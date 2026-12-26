@@ -890,7 +890,8 @@ impl Plugin for CoopPlugin {
                         games::sync_lobby_settings,
                     )
                         .chain(),
-                    (scene::share_scene, downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
+                    // Allocate the stand-in before assigning its death or knockout.
+                    (scene::share_scene, stand_ins.after(nvf_play::PlaySet::Sync), downed, revive::bodies, replication::hud).chain().run_if(coop_runs),
                 )
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
@@ -942,9 +943,8 @@ impl Plugin for CoopPlugin {
             .init_resource::<LitPuppets>()
             .add_systems(
                 Update,
-                (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
+                (second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
-                    .after(nvf_play::PlaySet::Sync)
                     // Publish the get-up deadline before draw can retire a lying root.
                     .after(downed)
                     .before(crate::locomotion::walk_test)
@@ -1257,6 +1257,7 @@ impl Coop {
     /// Discard the old run's positions and action counts. Retire its body too so a
     /// clip already playing cannot continue while we wait for the first new state.
     fn restart_peer(&mut self, id: u8, fighters: &mut Fighters) {
+        self.fall_in.forget(id);
         if let Some(p) = self.peers.get_mut(&id) {
             fighters.set_puppet(p.reference(id), None);
             self.strays.extend(p.references(id));
@@ -2261,6 +2262,16 @@ impl Peer {
         std::iter::once(PUPPET_REF + id as u32).chain(self.actor.map(|r| r.0))
     }
 
+    /// If placement failed, leave DOWN pending for the host's real actor.
+    /// Guests always use the puppet reference.
+    fn change_down(&mut self, id: u8, host: bool, down: bool) -> Option<u32> {
+        if down == self.down || (host && self.actor.is_none()) {
+            return None;
+        }
+        self.down = down;
+        Some(self.reference(id))
+    }
+
     /// Publish the deadline on the transition, before draw sees the standing state.
     fn change_knockdown(&mut self, lying: bool, now: f32) -> bool {
         if self.knocked == lying {
@@ -2559,7 +2570,6 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
                 info!("co-op: sent: this player is behind a loading screen ({})", if in_state { "state" } else { "trip" });
             }
             s.more |= net::more_flag::LOADING;
-            s.fall = None;
             link.set_state(s);
             *last = Some(s);
         }
@@ -2596,9 +2606,6 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     flags |= if doing.script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(FormId::PLAYER_REF)) { flag::DOWN } else { 0 };
     let lying = doing.knockdown.as_ref().is_some_and(|k| k.lying());
     flags |= if lying { flag::LYING } else { 0 };
-    if flags & flag::DOWN == 0 {
-        s.fall = doing.knockdown.as_deref().and_then(|k| k.fall_number()).and_then(|n| link.fall_id(n));
-    }
     if lying != *was_lying {
         *was_lying = lying;
         // The others' copies of this player get up when this ends (`revive::bodies`).
@@ -3054,6 +3061,7 @@ fn take_events(
                     p.reset_reload();
                 }
                 note_loading(p, state.loading(), now);
+                p.fall.needs_state = false;
                 p.samples.push_back((now, state));
                 while p.samples.len() > 16 {
                     p.samples.pop_front();
@@ -3063,7 +3071,7 @@ fn take_events(
                 coop.fall_in.forget(id);
                 let p = coop.peers.entry(id).or_default();
                 p.lost = true;
-                p.fall = default();
+                p.fall.suspend();
                 // A guest hears of the host's loss as HostLost too: say it once.
                 if id != 0 || is_host {
                     notes.push(trf("{name} lost connection, waiting for them", &[("name", &p.shown_name(id))]));
@@ -3144,17 +3152,14 @@ fn take_events(
                 }
             }
             Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone => {
-                if matches!(e, Event::HostRestarting | Event::HostLost) {
+                if matches!(e, Event::HostRestarting | Event::HostLost | Event::HostGone) {
                     coop.fall_in = default();
                     for p in coop.peers.values_mut() {
-                        p.fall = default();
+                        p.fall.suspend();
                     }
                 }
                 if matches!(e, Event::HostRestarting) {
-                    coop.host = None;
-                    for id in coop.peers.keys().copied().collect::<Vec<_>>() {
-                        coop.restart_peer(id, &mut fighters);
-                    }
+                    coop.restart_peer(0, &mut fighters);
                 }
                 if let Some(n) = coop.host_event(&e) {
                     notes.push(n);
@@ -3381,7 +3386,7 @@ fn take_events(
                 coop.uses_heard.push(u);
             }
             // What the host's NPCs or another player did ([`acts`]).
-            Event::Acts { from, acts } => {
+            Event::Acts { from, received, acts } => {
                 let mut npcs_acts = Vec::new();
                 for a in &acts {
                     match (a.who, a.what) {
@@ -3406,9 +3411,7 @@ fn take_events(
                             }
                         }
                         (nvf_coop::acts::Who::Player(id), what @ (nvf_coop::acts::What::PlayerThrow { .. } | nvf_coop::acts::What::PlayerRest { .. })) => {
-                            if !coop.peers.get(&id).is_some_and(|p| p.lost) {
-                                coop.fall_in.hear(id, what, now);
-                            }
+                            coop.fall_in.receive(id, what, now, received, coop.peers.get(&id));
                         }
                         // In their place among its poses ([`replication`]).
                         (nvf_coop::acts::Who::Npc(_), _) => npcs_acts.push(*a),
@@ -3421,7 +3424,7 @@ fn take_events(
                     }
                 }
                 if !npcs_acts.is_empty() && !is_host {
-                    coop.repl.inbox.push(Event::Acts { from, acts: npcs_acts });
+                    coop.repl.inbox.push(Event::Acts { from, received, acts: npcs_acts });
                 }
             }
             // The host's cloaked actors near this guest (`stealth`, #9147): the newest only.
@@ -5883,6 +5886,7 @@ fn downed_body(
         say(n);
     }
     // The others' puppets: down, they lie down as the dead do; up, they are drawn anew.
+    let host = coop.is_host();
     for (&id, p) in coop.peers.iter_mut() {
         let Some(&(_, s)) = p.samples.back() else { continue };
         let down = s.has(flag::DOWN);
@@ -5897,18 +5901,16 @@ fn downed_body(
         // the others saw it standing].
         // Not while it is being revived (`revive`): its game keeps saying lying then too.
         let lying = s.has(flag::LYING) && !down && !p.down && p.rising.is_none() && !s.loading() && s.place == here;
-        // Two lying samples can straddle a lost get-up. Do not launch
-        // the previous ragdoll when a new fall starts in the same place.
-        if lying && p.knocked && p.fall.id.is_some() && p.fall.id != s.fall {
-            coop.strays.extend(p.references(id));
-            p.undraw();
-            p.knocked = false;
-        }
         let drawn = lying && !p.knocked && p.root.is_some() && p.samples.iter().any(|(_, was)| was.place == here && !was.loading() && !was.has(flag::LYING));
-        p.fall.observe(&s, here, p.lost || p.down || p.rising.is_some(), lying, drawn, now);
-        if lying {
+        if !p.lost && !p.fall.needs_state {
+            if down || p.down || p.rising.is_some() || s.loading() || s.place != here || (p.knocked && !lying) {
+                coop.fall_in.forget(id);
+            }
+            p.fall.observe(&s, here, lying, drawn, now);
             coop.fall_in.deliver(id, &mut p.fall, now);
             p.fall.expire(&s, now);
+        }
+        if lying {
             p.shared_fall = (p.knocked && p.shared_fall) || p.fall.pending();
         } else if down || s.loading() || s.place != here || (!p.knocked && now >= p.getup_until) {
             p.shared_fall = false;
@@ -5931,11 +5933,7 @@ fn downed_body(
                 }
             }
         }
-        if down == p.down {
-            continue;
-        }
-        p.down = down;
-        let r = p.reference(id);
+        let Some(r) = p.change_down(id, host, down) else { continue };
         g.extra.entry(FormId(r)).or_default().dead = down;
         if down {
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
@@ -6192,6 +6190,18 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_death_waits_for_the_hosts_stand_in() {
+        let mut p = Peer::default();
+        assert_eq!(p.change_down(1, true, true), None);
+        assert!(!p.down);
+        p.actor = Some(FormId(42));
+        assert_eq!(p.change_down(1, true, true), Some(42));
+        assert_eq!(p.change_down(1, true, true), None);
+        assert_eq!(p.change_down(1, true, false), Some(42));
+        assert_eq!(Peer::default().change_down(1, false, true), Some(PUPPET_REF + 1));
+    }
 
     #[test]
     fn the_first_standing_sample_keeps_the_lying_root_for_getup() {
@@ -7520,11 +7530,11 @@ mod tests {
         guest.start_joining(&crate::split::join_text(port, secret));
         let link = guest.link.as_ref().unwrap();
         let until = Instant::now() + Duration::from_secs(5);
-        while link.fall_id(1).is_none() {
+        while link.id().is_none() {
             assert!(Instant::now() < until, "waiting for agreement");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let fall = host.link.as_ref().unwrap().fall_id(1).unwrap();
+        let fall = nvf_coop::acts::FallId::local(1);
         let mut app = App::new();
         app.insert_resource(host)
             .insert_resource(Location { world: 1, interior: None })
@@ -7551,10 +7561,7 @@ mod tests {
             while !lying || received.is_empty() {
                 for event in link.events() {
                     match event {
-                        Event::State { id: 0, state } if state.has(flag::LYING) => {
-                            assert_eq!(state.fall, Some(fall));
-                            lying = true;
-                        }
+                        Event::State { id: 0, state } if state.has(flag::LYING) => lying = true,
                         Event::Acts { acts, .. } => received.extend(acts.into_iter().filter(|a| matches!(a.what, What::PlayerThrow { .. }))),
                         _ => {}
                     }
