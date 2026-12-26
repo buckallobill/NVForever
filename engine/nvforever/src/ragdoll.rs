@@ -956,8 +956,9 @@ fn note_sinking(phys: &mut PhysState, ragdolls: &mut Ragdolls, id: u32, c: &Corp
 
 /// Take the bodies of the dead a script moved to where it put them [design, #6119: the
 /// ragdoll stayed where the actor had died, so a body moved out of sight was still drawn
-/// there and `player.GetLineOfSight` on it looked there; what the original does with a
-/// ragdoll that has started is not known: observer check 6119-moveto-on-a-corpse]. The
+/// there and `player.GetLineOfSight` on it looked there]. The original's body goes along with
+/// MoveTo and settles too; after SetPos its position stays where it was put [observed:
+/// docs/spec-notes/ragdoll.md §4, observer check 6119-moveto-on-a-corpse]. The
 /// pose goes whole ([`moved_pose`]) and starts again awake, to fall to rest. A body whose
 /// ragdoll has not started yet starts from its bones, where its actor now stands.
 pub(crate) fn move_bodies(residents: Option<ResMut<crate::residents::Residents>>, mut phys: ResMut<PhysState>, mut ragdolls: ResMut<Ragdolls>, mut corpses: Query<(AnyRig, &mut Corpse)>) {

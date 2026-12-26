@@ -641,8 +641,8 @@ brutal ... im at agility 10", "movement speed seems lower"; `MovementInertia::eq
 `aim_seconds`, kept from the player's current Agility and Strength by `combat::perk_speed`):
 
 - Draws and holsters play at the original's Agility rate, 0.5 + 0.1 × Agility (1 at 5,
-  1.5 at 10, 0.6 at 1) [hypothesis: as the reload's; observer check
-  9672-agility-weapon-handling-times], times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
+  1.5 at 10, 0.6 at 1) [observed 2026-12-26: as the reload's, save about 0.3 s
+  that does not scale, and fixed when the weapon is equipped: combat-rules.md §2 "Reload speed"], times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
   handling: draws at x<rate>, aims in <s>s (<lb> lb, Agility <a>, Strength <s>, ...)`.
 - With Weapon Handling each point of Agility or Strength from 5 adds or takes the
   original's tenth times its share for the weapon's class (`weight_class`: light to 3 lb,

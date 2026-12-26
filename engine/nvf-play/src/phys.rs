@@ -2859,10 +2859,18 @@ impl PhysState {
     pub fn npc_beside(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
         let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
         let &(_, first) = spots.first()?;
-        self.with_npc_character(id, first, |world, c| {
-            let walked = spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?)));
-            walked.or_else(|| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?))))
-        })
+        self.npc_reach(id, from, &spots.iter().map(|s| s.1).collect::<Vec<_>>())
+            .map(|(i, feet)| (spots[i].0, feet))
+            .or_else(|| self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_spot(c, s).ok()?)))))
+    }
+
+    /// The first of `spots` actor `id`'s body could walk straight to from `from`
+    /// ([`PhysWorld::character_way`]), as [`PhysState::npc_beside`] tries them: its index
+    /// and the feet there. None when it could walk to none of them.
+    pub fn npc_reach(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
+        let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
+        let &(_, first) = spots.first()?;
+        self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?))))
     }
 
     /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way

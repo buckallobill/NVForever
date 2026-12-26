@@ -199,15 +199,15 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 | 16 | Health | the maximum health of combat-rules.md §9 | as there |
 | 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength), rounded down | the form [documented: Weapon Damage Formula]; the rounding [observed: o43a, 2026-12-13, #4363: on the player, Strength 1 to 10 read 0, 1, 1, 2, 2, 3, 3, 4, 4, 5 with GetAV and GetPermanentActorValue alike; Strength 6 damaged by 3 read 1, restored 3; settings 0.5 and 0] |
 | 56 | Unarmed Damage | `fAVDUnarmedDamageBase` (0.5) + `fAVDUnarmedDamageMult` (0.05) × Unarmed | [documented: Weapon Damage Formula] |
-| 19 | Poison Resistance | (Endurance − 1) × 5 | the share of poison damage ignored, derived from Endurance [documented: Stats Tab - NPC]; the figures [hypothesis: no GECK wiki page gives any; observer check 9672-poison-and-rad-resistance; no setting in the masters] |
-| 20 | Rad Resistance | (Endurance − 1) × 2 | as Poison Resistance, for radiation; the figures too [hypothesis: the same check] |
+| 19 | Poison Resistance | (Endurance − 1) × 5 | the share of poison damage ignored, derived from Endurance [documented: Stats Tab - NPC]; the figures [observed: `p61d_reads_resist_karma_addiction`, 2026-12-26, #9672: 0 to 45 at Endurance 1 to 10, and 45 still at 12 and 14; from the current value: 5 raised to 8 by Buffout read 35, 8 damaged by 3 read 20]. A Powder Ganger (0x0016BA69) and a mole rat (0x0001CF9F) follow the same rule; a protectron (0x0001CF8F) reads 100 more on both resistances, which the base getter leaves out [observed: the same job] |
+| 20 | Rad Resistance | (Endurance − 1) × 2 | as Poison Resistance, for radiation: 0 to 18 at Endurance 1 to 10, 18 above it [observed: the same job] |
 | 21 | Speed Multiplier | ACBS "Speed Multiplier" (percent) | [documented: xEdit; Stats Tab pages, "Speed Mult %"] |
 | 22 | Fatigue | ACBS "Fatigue" | creatures [documented: Stats Tab - Creatures]; NPCs [hypothesis: the page calls the field unused] |
 | 23 | Karma | ACBS "Karma" of the actor's own record | [documented: xEdit; GetBaseKarma] |
 | 46 | Inventory Weight | the weight the actor carries | an actor value [documented: GetCalculatedMaxCarryWeight]; that it is the carried weight [hypothesis] |
 | 18, 76 | Damage Resistance, Damage Threshold | 0 | worn armour is added by the engine's combat, outside the actor value |
 | — | Companion Nerve | a teammate's damage and armour × (1 + 0.05 × the player's Charisma) | [hypothesis: observer check 9672-companion-nerve; the player's Charisma does not change a teammate's DT or DR actor values, observed: `w6d6p2_10`, Wave 6D-6 below]; no setting in the masters [observed]; not an actor value. `Game::companion_nerve`; combat-rules.md §2 says where it applies [hypothesis] |
-| — | Reload speed | the reload clips play at (0.5 + 0.1 × Agility) × the Reload Speed perks (Rapid Reload × 1.25) | Agility's part [hypothesis: observer check 9672-agility-weapon-handling-times], Rapid Reload's [observed: its PRKE, entry point 37, Multiply Value 1.25]; no setting in the masters [observed]. `fnv_combat::attack::reload_rate`; combat-rules.md §2 |
+| — | Reload speed | the reload clips play at (0.5 + 0.1 × Agility) × the Reload Speed perks (Rapid Reload × 1.25) | Agility's part [observed 2026-12-26: `p61k_agility_times_at_equip_9672`, #9672; read when the weapon is equipped, NPCs too], Rapid Reload's [observed: its PRKE, entry point 37, Multiply Value 1.25]; no setting in the masters [observed]. `fnv_combat::attack::reload_rate`; combat-rules.md §2 |
 
 Settings not in the load order take the number in brackets: the wiki's default where it
 gives one [documented], else the masters' value [observed].

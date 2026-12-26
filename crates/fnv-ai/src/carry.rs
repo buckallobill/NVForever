@@ -352,6 +352,9 @@ pub enum AiEvent {
     /// Out of sight, with no door joining where it is and where its package sends it: it
     /// is put there (docs/spec-notes/packages.md §11).
     PutThere { package: FormId, from: Place, to: Place },
+    /// Out of sight and not updated before: it is at the place of its first package, the
+    /// walk there skipped (docs/spec-notes/packages.md §8.1).
+    StartedThere { package: FormId, from: Place, to: Place },
     /// Out of sight, put back where it stood before a [`AiEvent::PutThere`]: `package`,
     /// which it has now, leads out of the place no door leads out of.
     PutBack { package: FormId, from: Place, to: Place },
@@ -818,6 +821,9 @@ pub(crate) struct FollowDoors {
 pub struct Agent {
     /// Off-screen handovers share the 18-second interval for their first low update.
     pub(crate) first_low: bool,
+    /// Not updated yet since it was handed over: its first package may still be taken up at
+    /// its place, out of sight ([`Ai::start_at_place`]).
+    pub(crate) unstarted: bool,
     pub walker: Walker,
     pub activity: Activity,
     /// The package the actor was last seen with.
@@ -1104,6 +1110,9 @@ pub struct Ai {
     /// When (`Game::time`) a script last put each actor somewhere ([`Ai::relocate`]):
     /// [`Ai::arrive`] leaves such an actor where it was put for a while.
     pub(crate) script_moved: BTreeMap<FormId, f64>,
+    /// The actor whose first way is being looked for, to be skipped and not walked
+    /// ([`Ai::start_at_place`]): locked doors do not close it.
+    pub(crate) starting: Option<FormId>,
     /// Actors whose walk under way stands because their speeds are 0 (a Speed Mult of 0),
     /// with the gait it goes on in when they come back ([`Ai::set_speeds`], issue #2118).
     /// Not saved, as the walks are not (`crate::progress`): after a load the walk is
@@ -1270,7 +1279,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), laid: Default::default(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), laid: Default::default(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), starting: None, restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1895,7 +1904,7 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         let was_in_combat = game.awareness.state(actor).in_combat();
-        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
+        self.agents.insert(actor, Agent { first_low: false, unstarted: true, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
         Ok(())
     }
 
@@ -2387,6 +2396,9 @@ impl Ai {
         let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
         let mode = if quiet { StepMode::Wait } else { StepMode::Live };
         for actor in actors {
+            if self.start_at_place(game, nav, actor) {
+                continue;
+            }
             self.step_actor(game, nav, actor, dt, open, mode);
         }
     }
@@ -3155,6 +3167,17 @@ impl Ai {
         match a.walker.go_to(nav, target, &params) {
             Ok(path) => {
                 let (length, doors) = (path.length, path.legs.iter().filter_map(|l| l.door.map(|d| FormId(d.door))).collect::<Vec<_>>());
+                // It stands where the way ends already, the target further off the navmesh
+                // than its distance: as near as it gets. It looks again after
+                // [`REPLAN_SECONDS`], for as long as that lasts: this is no way failed
+                // [design, #10013: a follower at the end of the navmesh outside Vault 11
+                // set off anew at every update for as long as the player stood at the door].
+                if first && away.is_finite() && doors.is_empty() && length <= self.cfg.arrive {
+                    let now = game.time;
+                    (a.walker.follower, a.activity, a.following) = (None, Activity::There, None);
+                    a.follow_no_way = Some(FollowNoWay { package, target: f.target, until: now + REPLAN_SECONDS, wait: 0.0, since: now, short: false });
+                    return;
+                }
                 // Said again when a way planned on the go takes other doors: the log had
                 // only the first way's, "0 doors" for a walk that then went through one
                 // (#9509). The rest of a way already said is not other doors.
@@ -3787,6 +3810,7 @@ impl Ai {
     /// locks name a key form].
     pub(crate) fn path_params(&self, game: &mut Game, actor: FormId) -> PathParams {
         let mut params = self.cfg.params.clone();
+        params.open_locked |= self.starting == Some(actor);
         // "Allow Swimming: Actors will not swim to reach destinations unless this flag is
         // set"; "Allow Falls: Actors will not jump off of an elevation that will cause
         // damage unless this flag is set" [documented: GECK wiki Packages, Flags tab].
@@ -5612,7 +5636,7 @@ mod tests {
             let mut ai = Ai::new(AiConfig::default());
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
-                first_low: false,
+                first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
                 package: Some(FOLLOW_PKG),
@@ -5679,7 +5703,7 @@ mod tests {
             let mut ai = Ai::new(AiConfig::default());
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
-                first_low: false,
+                first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
                 package: None,
@@ -5737,7 +5761,7 @@ mod tests {
         let seed = |ai: &mut Ai, game: &mut Game, rooted: bool| {
             let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
             ai.agents.insert(ACTOR, Agent {
-                first_low: false,
+                first_low: false, unstarted: false,
                 walker,
                 activity: Activity::None,
                 package: Some(FOLLOW_PKG),

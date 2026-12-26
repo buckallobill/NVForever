@@ -1969,9 +1969,16 @@ impl Game<'_> {
     /// player's loaded space or shares its cell-less headless world. Offscreen
     /// awareness can time out normally.
     pub fn player_in_combat(&self) -> bool {
+        self.player_combat_holders().next().is_some()
+    }
+
+    /// Who keeps the player in combat ([`Game::player_in_combat`]), in FormID order, for the
+    /// engine's log (#9141: a script waited 30 s for the player's IsInCombat to read 0, and
+    /// nothing said whom it was waiting for).
+    pub fn player_combat_holders(&self) -> impl Iterator<Item = (FormId, &Awareness)> + '_ {
         let player = FormId::PLAYER_REF;
         let space = self.space_of(player);
-        self.awareness.actors.iter().any(|(&id, a)| a.hunts(player) && self.present_in_loaded_space(id, space))
+        self.awareness.actors.iter().filter(move |(&id, a)| a.hunts(player) && self.present_in_loaded_space(id, space)).map(|(&id, a)| (id, a))
     }
 
     /// After a round of measurements: every actor's alarms and targets time out and its

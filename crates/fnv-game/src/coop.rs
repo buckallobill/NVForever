@@ -917,6 +917,7 @@ impl Game<'_> {
     pub fn coop_forget_host_quests(&mut self) {
         self.guest_wrote.clear();
         self.guest_wrote_own.clear();
+        self.guest_tool_wrote.clear();
         self.coop_host_quest = None;
         self.coop_host_ended.clear();
         self.coop_host_objectives.clear();
@@ -959,9 +960,10 @@ impl Game<'_> {
     }
 
     /// A guest's: the host's story for a script running as `inst`, when it reads the
-    /// host's ([`HostStory`]: a guest's game, a placed reference's script).
+    /// host's ([`HostStory`]: a guest's game, a placed reference's script, a quest weapon's
+    /// (`crate::coop_quest_tools`), or anything while [`Game::reads_host`]).
     pub fn host_story(&self, inst: Option<crate::game::InstKey>) -> Option<&HostStory> {
-        (self.coop_guest && matches!(inst, Some(crate::game::InstKey::Ref { .. }))).then_some(&self.coop_host_story)
+        (self.coop_guest && (self.reads_host || matches!(inst, Some(crate::game::InstKey::Ref { .. })) || self.guest_tool(inst))).then_some(&self.coop_host_story)
     }
 
     /// A guest's: the host's value of variable `index` of `own`, for the script of `own`
@@ -1010,6 +1012,7 @@ impl Game<'_> {
             || !self.coop_rewards_taken.is_empty()
             || !self.guest_wrote.is_empty()
             || !self.guest_wrote_own.is_empty()
+            || !self.guest_tool_wrote.is_empty()
             || self.coop_host_story != HostStory::default()
     }
 

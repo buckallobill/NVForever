@@ -127,10 +127,12 @@ The ActorValue page's three pools (actor-values.md §1) [documented: ActorValue]
     [hypothesis]. Cast once it acts at once. A stage change swaps the rate in the frame
     [observed: obs284_rad_child_regen]; a perk added or lost is noticed within a second
     (0.3 to 0.9 s [observed: obs284_rad_child_regen, obs284_stage250]), here at the next
-    condition check (§13). A wait gives the seconds its hours stand for (§6)
-    [hypothesis: observer check 3471-rad-child-regeneration-rate, still open for the Wait
-    menu; moving `GameHour` or `TimeScale` gave nothing extra [observed:
-    obs284_rad_child_regen]]. A game saved before
+    condition check (§13). An hour in the Wait menu gives the seconds it stands for (§6),
+    120: 240 Health at 2 a second (rads 250, twice) and 480 at 4 (rads 450), exactly, all
+    of it in the reading in which the menu closes, and never past the maximum [observed:
+    `p64a_rad_child_wait_3471`, 2026-12-26, TimeScale 30, #3471]. Moving `GameHour` or
+    `TimeScale` by script gives nothing extra [observed:
+    obs284_rad_child_regen]. A game saved before
     2026-11-23 holds it as a single restoration, which a load turns into the rate.
   - Left acting once, for want of evidence that they repeat [hypothesis]: "Restore Health"
     (without the flag) in `GhoulRadHeal` (10, with the subject in radiation), Lonesome
@@ -458,12 +460,16 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
 - The Cure Addiction archetype (31) removes every addiction of the target [hypothesis
   from its name]; no aid item of the masters uses it [observed].
 - `Dispel` of an addiction takes it off as RemoveSpell does: its effects end, it leaves the
-  spell list and the Pip-Boy, and its withdrawal does not come back (#9321) [hypothesis:
-  Tale of Two Wastelands' doctors cure with a script function that only calls
-  `player.Dispel` on each addiction of a form list (observed: SCPT 0x0C01CA02's source,
-  its load order's numbering), so the original must end one; observer check
-  9321-dispel-an-addiction]. Until #9321 Dispel left addictions alone. DispelAllSpells
-  still does, as it does abilities [hypothesis].
+  spell list and the Pip-Boy, and its withdrawal does not come back (#9321) [observed 2026-12-26:
+  `p61i_addiction_dispelled_9321`, `p61j_dispelled_addiction_loaded_9321`: a Jet addiction
+  ended at once by Dispel or RemoveSpell, off the Pip-Boy too, and still gone after a save
+  and load]. Tale of Two Wastelands' doctors cure with a script function that only calls
+  `player.Dispel` on each addiction of a form list [observed: SCPT 0x0C01CA02's source,
+  its load order's numbering]. Until #9321 Dispel left addictions alone. DispelAllSpells
+  still does [observed: the first job], as it does abilities [hypothesis]. Dispel of a
+  radiation sickness ended its Endurance loss for the 8 s watched, and the loss was not back
+  after rads went to 0 and to 250 again; IsSpellTarget went on reading 1 while the rads stayed
+  [observed: `p61f_karma_addiction`].
 
 ## 6. Effect timers
 
@@ -472,9 +478,11 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   Cateye's 120 s].
 - **Waiting and sleeping advance them**: each hour that passes in the Sleep / Wait menu
   counts as the seconds of play in which an hour passes at the TimeScale, 3600 / 30 =
-  120 s (`Game::pass_hours`) [hypothesis: the game's help says "waiting, sleeping, and
+  120 s (`Game::pass_hours`) [observed for a regeneration over an hour waited, §3:
+  `p64a_rad_child_wait_3471`, #3471; for other effects, and for sleeping, hypothesis: the
+  game's help says "waiting, sleeping, and
   Fast Travel will also affect your needs" (HelpHardcoreNeeds, observed in
-  FalloutNV.esm); that effects go with them, and at the TimeScale's pace, is ours].
+  FalloutNV.esm)].
   Buffout (240 s) wears off in the second hour waited; the usage monitors (108,000 s)
   last 900 hours waited. Each effect runs one ScriptEffectUpdate with the hour's
   seconds, a value changed by the second changes by the seconds of its duration left

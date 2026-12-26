@@ -262,6 +262,8 @@ pub struct DetectionState {
     flying: HashMap<u64, ([f32; 3], u32, f64, bool)>,
     /// The player's highest band at the last measurement (the meter).
     meter: Option<Band>,
+    /// Who kept the player in combat at the last measurement, and in which state.
+    combat_holders: Vec<(FormId, State)>,
     /// Landscape heights of the exterior cells, for sight out of the collision world.
     land: LandCache,
     /// The pairs' lines of sight at the last measurement, for still pairs.
@@ -1200,6 +1202,7 @@ fn measure(
     let mut player_noise = 0.0;
     let mut player_cover = 0.0;
     let first_fighter = &mut state.first_fighter;
+    let combat_holders = &mut state.combat_holders;
     let (alert_changes, barks, held, companions) = with_world(rt, sim, |rt| {
         let g = &mut rt.game;
         // The player's own noise, for the sneak gauges (nvf_play::sneak_gauges).
@@ -1469,6 +1472,11 @@ fn measure(
         for (topic, who, by) in &held {
             debug!("alert: {} does not say {topic}: {} said a line of that kind {:.0} s ago (group cooldown)", g.data.name(*who), g.data.name(*by), g.awareness.said.iter().rev().find(|s| s.speaker == *by).map_or(0.0, |s| g.time - s.time));
         }
+        let holders: Vec<(FormId, State)> = g.player_combat_holders().map(|(id, a)| (id, a.state)).collect();
+        if holders != *combat_holders {
+            info!("player combat: {}", combat_holders_text(g));
+            *combat_holders = holders;
+        }
         let changes = g.awareness.take_changes();
         if let Some(after) = kill_first_after() {
             if first_fighter.is_none() {
@@ -1586,6 +1594,23 @@ fn measure(
         }
         state.meter = Some(meter);
     }
+}
+
+/// Who keeps the player in combat (`IsInCombat`), for the log (#9141): each one's state,
+/// how long ago it last detected the player, and what its alarm about the player is.
+fn combat_holders_text(g: &fnv_game::Game) -> String {
+    let player = FormId::PLAYER_REF;
+    let who: Vec<String> = g
+        .player_combat_holders()
+        .map(|(id, a)| {
+            let seen = a.targets.get(&player).map_or("not a target".to_string(), |t| t.detected.map_or("never detected".to_string(), |d| format!("detected {:.1} s ago", g.time - d)));
+            let alarm = a.alarms.iter().filter(|x| x.owner == player).max_by(|x, y| x.refreshed.total_cmp(&y.refreshed));
+            let alarm = alarm.map_or(String::new(), |x| format!(", alarm: {}, {:.1} s left", x.cause.describe(), x.expires - g.time));
+            let calm = if g.hunts_player(id) { "" } else { ", does not hunt the player" };
+            format!("{} {id} ({}, {seen}{alarm}{calm})", g.data.name(id), a.state.name())
+        })
+        .collect();
+    if who.is_empty() { "over, nobody holds it".into() } else { format!("held by {}", who.join("; ")) }
 }
 
 type Bark = (&'static str, FormId, Option<FormId>);

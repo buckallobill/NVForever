@@ -72,6 +72,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         CHAT => Some("Co-op Chat"),
         MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
+        10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         PARTY_USE => Some("Party Talks From Objects"),

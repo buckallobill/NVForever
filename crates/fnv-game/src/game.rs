@@ -3108,6 +3108,14 @@ pub struct Game<'a> {
     /// itself here, with what the host's value was then: the guest's own value is read
     /// while the host's is still that ([`Game::guest_hand_value`]). Not saved.
     pub(crate) guest_wrote_own: BTreeMap<(FormId, u16), Value>,
+    /// A co-op guest's: the (quest, variable) pairs its own quest weapon wrote, which are this
+    /// player's own from then on (`crate::coop_quest_tools`). Not saved.
+    pub(crate) guest_tool_wrote: BTreeSet<(FormId, u16)>,
+    /// A co-op guest's: scripts and conditions read the story as the host has it now, whatever
+    /// asks ([`Game::with_host_reads`]). Not saved.
+    pub(crate) reads_host: bool,
+    /// Seconds since a guest last looked at the quests' supplies ([`Game::guest_supplies`]).
+    pub(crate) supply_since: f64,
     /// On a guest: the host's character name, for "Wait for <host>".
     pub coop_host_name: Option<String>,
     /// On a co-op host: what its scripts gave the player around each completed quest, for
@@ -4929,6 +4937,9 @@ impl<'a> Game<'a> {
             guest_wrote: BTreeSet::new(),
             guest_hand_run: None,
             guest_wrote_own: BTreeMap::new(),
+            guest_tool_wrote: BTreeSet::new(),
+            reads_host: false,
+            supply_since: 0.0,
             coop_host_name: None,
             coop_rewards: crate::coop_rewards::RewardLedger::default(),
             coop_rewards_taken: crate::coop_rewards::TakenRewards::default(),
@@ -5819,6 +5830,12 @@ impl<'a> Game<'a> {
                 (false, None)
             }
         }
+    }
+
+    /// Run `body`, a part of quest script `unit`, as quest instance `key`
+    /// (`crate::coop_quest_tools::Supply`).
+    pub(crate) fn run_supply(&mut self, unit: &'a Compiled, body: &'a [Stmt], key: InstKey, ctx: RunCtx) {
+        self.exec(unit, body, Locals::Instance(key), ctx);
     }
 
     /// Run a result script (quest stage, dialogue, package, terminal): the top-level
@@ -7639,6 +7656,16 @@ impl<'a> Game<'a> {
             self.coop_replay_hold.remove(&q);
         }
         if opened {
+            // A quest's supply is each player's own to ask for (`crate::coop_quest_tools`).
+            let data = self.data;
+            match key {
+                InstKey::Quest { quest } if self.story_quest(quest) => {
+                    for s in data.quest_tools().supplies.iter().filter(|s| s.quest == quest) {
+                        self.coop_rewards.not_handed_out(&s.items);
+                    }
+                }
+                _ => {}
+            }
             self.coop_rewards.close_script();
         }
         self.other.jip14.item_running = before;
@@ -8132,7 +8159,7 @@ impl<'a> Game<'a> {
                 continue;
             }
             self.pending_onload.retain(|&x| x != r);
-            if (world_logic || r == FormId::PLAYER_REF) && self.present(r) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
+            if (world_logic || r == FormId::PLAYER_REF || self.guest_tool_loads(r)) && self.present(r) && self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)) {
                 self.ref_event(r, event::ON_LOAD, None, None);
             }
         }
@@ -8170,6 +8197,8 @@ impl<'a> Game<'a> {
         // does not stop the world ([`Game::world_runs_in_menu`]) the menu's own MenuMode pass
         // runs as well, as it does under a menu in a single-player game.
         self.run_frame_blocks(in_menu, dt, world_logic, true);
+        // What the story's quests supply each player with (`crate::coop_quest_tools`).
+        self.guest_supplies(dt);
         if self.world_runs_in_menu && self.in_menu() {
             self.run_frame_blocks(true, dt, world_logic, false);
         }
@@ -13224,6 +13253,9 @@ impl Host for Exec<'_, '_> {
                 Locals::Temp(m) => m.get(&index).copied().unwrap_or_default(),
                 Locals::Shared(slot) => self.game.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(&index)).copied().unwrap_or_default(),
                 Locals::Console => self.game.console_locals.values.get(&index).copied().unwrap_or_default(),
+                // A quest's own variable in a supply a guest asks of the host's quest
+                // (`crate::coop_quest_tools`).
+                Locals::Instance(k @ InstKey::Quest { quest }) if self.game.reads_host => self.game.host_quest_var(Some(*k), *quest, index).unwrap_or_else(|| self.game.var(*k, index)),
                 Locals::Instance(k) => match self.game.guest_hand_value(k, index) {
                     Some(v) => v,
                     None => self.game.var(*k, index),
@@ -13239,7 +13271,12 @@ impl Host for Exec<'_, '_> {
                 // a quest's variable, or another placed reference's.
                 if let Locals::Instance(own) = &self.locals {
                     let on = match (key, own) {
-                        (InstKey::Quest { quest }, _) => Some(quest),
+                        (InstKey::Quest { quest }, _) => {
+                            if let Some(v) = self.game.host_quest_var(Some(*own), quest, index) {
+                                return Ok(v);
+                            }
+                            None
+                        }
                         // Not where this reference's own script wrote the pair.
                         (InstKey::Ref { reference }, InstKey::Ref { reference: me }) if reference != *me && !self.game.guest_wrote.contains(&(*me, reference, index)) => Some(reference),
                         _ => None,
@@ -13341,6 +13378,12 @@ impl Host for Exec<'_, '_> {
                 // that script, not the host's.
                 if let (true, InstKey::Ref { reference }, Locals::Instance(InstKey::Ref { reference: me })) = (self.game.coop_guest, key, &self.locals) {
                     self.game.guest_wrote.insert((*me, reference, index));
+                }
+                // What its quest weapon writes in a quest is this player's own.
+                if let (true, InstKey::Quest { quest }, Locals::Instance(own)) = (self.game.coop_guest, key, &self.locals) {
+                    if self.game.guest_tool(Some(*own)) {
+                        self.game.guest_tool_wrote.insert((quest, index));
+                    }
                 }
                 let value = self.game.var(key, index);
                 let name = self.game.var_name(Some(script), index);

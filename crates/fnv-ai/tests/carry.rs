@@ -34,6 +34,9 @@ mod unconscious_sleep;
 #[path = "carry/bed_entry.rs"]
 mod bed_entry;
 
+#[path = "carry/first_place.rs"]
+mod first_place;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 
@@ -3049,6 +3052,33 @@ fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)), "{ev:?}");
     assert!(dist(s.feet(R_COMPANION), [10500.0, 10900.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
     assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+}
+
+/// #10013: the target stands off the navmesh, near enough for a way to end at the edge: the
+/// follower walks there once and stands, however long that lasts, and follows again when
+/// the target moves on.
+#[test]
+fn a_follower_at_the_edge_of_the_navmesh_stands_there() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // The player 450 units past the edge of cell C's navmesh (x 11,000).
+    for (r, x) in [(player, 11450.0), (mate, 10500.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [x, 10500.0, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP + 30.0);
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { .. })).count();
+    assert_eq!(follows(&s), 1, "{:?}", s.events(R_COMPANION));
+    assert!(s.feet(R_COMPANION)[0] > 10900.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+    // The player goes on, back on the navmesh.
+    s.game.world.get(player).unwrap().pos = [10200.0, 10500.0, 0.0];
+    s.run(20.0);
+    assert_eq!(follows(&s), 2, "{:?}", s.events(R_COMPANION));
+    assert!(dist(s.feet(R_COMPANION), [10200.0, 10500.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
 }
 
 /// A follower whose target never comes back within reach does not stand and search for

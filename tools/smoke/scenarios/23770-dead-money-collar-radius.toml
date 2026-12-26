@@ -1,0 +1,29 @@
+[[scenario]]
+name = "dead-money-collar-radius"
+source = "#8275: how far Dead Money's radios and speakers set off the collar, as measured in the original (observer job o45o_collar_range_8275, docs/spec-notes/radio.md section 12): 512 units from a radio, 768 from a speaker, in three dimensions"
+note = "NVDLC01Suites: the radio 0x0100A826 and the wall speaker 0x0100A844, the collar global set by the console, collision off, god mode. The player is put 500 and 530 units along x from the radio, then 756 and 786 from the speaker, and the reference's own script variables are read each time. A collar that goes off does not end the run"
+areas = ["scripts", "radio"]
+paths = ["crates/fnv-game/src/functions/refs.rs", "engine/nvf-play/src/player.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "4:tcl;4.1:set NVDLC01Collars to 1;4.2:player.moveto 0100A826 500 0 0;4.4:close;5.5:prid 0100A826;5.6:sv;5.8:player.moveto 0100A826 530 0 0;6:close;7:prid 0100A826;7.1:sv;7.3:player.moveto 0100A844 756 0 0;7.5:close;8.5:prid 0100A844;8.6:sv;8.8:player.moveto 0100A844 786 0 0;9:close;10:prid 0100A844;10.1:sv;10.3:close" }
+args = ["--cell", "NVDLC01Suites", "--play", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [
+  { re = 'console:   iRadius = 512', count = 2, label = "a radio's radius" },
+  { re = 'console:   iRadius = 768', count = 2, label = "a speaker's radius" },
+  { re = 'console:   fDistance = (49[5-9]|50[0-9])(\.|$)', label = "500 from the radio" },
+  { re = 'console:   fDistance = (52[5-9]|53[0-9])(\.|$)', label = "530 from the radio" },
+  { re = 'console:   fDistance = (75[1-9]|76[0-5])(\.|$)', label = "756 from the speaker" },
+  { re = 'console:   fDistance = (78[1-9]|79[0-5])(\.|$)', label = "786 from the speaker" },
+  { re = 'console:   bInRadius = 1', count = 2, label = "in range inside each radius" },
+  { re = 'console:   bInRadius = 0', count = 2, label = "out of range past each radius" },
+]
+order = [[
+  { re = 'console: > prid 0100A826' },
+  { re = 'console:   bInRadius = 1' },
+  { re = 'console: > prid 0100A826' },
+  { re = 'console:   bInRadius = 0' },
+  { re = 'console: > prid 0100A844' },
+  { re = 'console:   bInRadius = 1' },
+  { re = 'console: > prid 0100A844' },
+  { re = 'console:   bInRadius = 0' },
+]]

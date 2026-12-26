@@ -2482,7 +2482,7 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
                 radio.tune_codemod_station(None);
             }
             let Some(places) = game.places.as_ref() else { return };
-            let Some(&station) = places.station_ref.get(base) else { return };
+            let Some(station) = places.first_transmitter(*base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
             if l.playing == Some(*base) {

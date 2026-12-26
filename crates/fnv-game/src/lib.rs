@@ -93,6 +93,7 @@ pub mod coop_perks;
 pub mod coop_party;
 pub mod coop_party_menu;
 pub mod coop_party_use;
+pub mod coop_quest_tools;
 pub mod coop_story;
 pub mod coop_story_items;
 pub mod coop_rewards;

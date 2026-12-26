@@ -224,8 +224,17 @@ impl Compiled {
         }
         let player = fnv_sim::FormId::PLAYER_REF.0;
         let mut found = false;
+        let mut debits = false;
         self.program.walk_event(crate::game::event::GAME_MODE, &mut |st| {
             if let Stmt::Call { call } = st {
+                // The local grant runs every frame block, including unrelated branches.
+                // RemoveItem, RemoveAllItems and RemoveAllTypedItems can spend guest gear.
+                debits |= matches!(call.opcode, 0x1052 | 0x10AD | 0x1249)
+                    && call.on.is_some_and(|r| match self.unit.slot(r) {
+                        Some(RefSlot::Form(id)) => id == player,
+                        // [design] A local can hold the player when the frame runs.
+                        _ => true,
+                    });
                 let by_player = match call.args.as_slice() {
                     [] => true,
                     [Arg::Ref(r)] | [Arg::Ref(r), Arg::Int(0) | Arg::Float(0.0)] => self.unit.slot(*r) == Some(RefSlot::Form(player)),
@@ -234,7 +243,7 @@ impl Compiled {
                 found |= call.opcode == ACTIVATE && call.on.is_none() && by_player;
             }
         });
-        found
+        found && !debits
     }
 
     /// Declared type of a local variable.
@@ -1447,6 +1456,8 @@ pub struct GameData {
     nif_block_scripts: OnceLock<bool>,
     /// [`GameData::story_reads`], found the first time it is asked.
     story_reads: OnceLock<crate::coop::StoryReads>,
+    /// [`GameData::quest_tools`], found the first time it is asked.
+    quest_tools: OnceLock<crate::coop_quest_tools::QuestTools>,
     /// [`GameData::camera_path_tree`], built once on first use.
     camera_path_tree: OnceLock<crate::camera_paths::CameraPathTree>,
     /// [`GameData::attached_models`], found the first time it is asked.
@@ -2440,6 +2451,7 @@ impl GameData {
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            quest_tools: OnceLock::new(),
             divided_factions: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
             attached_models: OnceLock::new(),
@@ -2890,6 +2902,12 @@ impl GameData {
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
+    /// found once, the first time it is asked.
+    pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
+        self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
 
     /// Whether `faction` names no reactions and the records put it on actors whose other

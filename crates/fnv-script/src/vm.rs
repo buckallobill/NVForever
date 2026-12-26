@@ -2557,22 +2557,9 @@ impl Vm<'_, '_> {
             None => None,
         };
         const INLINE_ARGS: usize = 8;
-        let mut inline_buf: [std::mem::MaybeUninit<ArgValue>; INLINE_ARGS] =
-            [const { std::mem::MaybeUninit::uninit() }; INLINE_ARGS];
-        struct InlineArgs {
-            buf: [std::mem::MaybeUninit<ArgValue>; INLINE_ARGS],
-            len: usize,
-        }
-        impl Drop for InlineArgs {
-            fn drop(&mut self) {
-                for slot in &mut self.buf[..self.len] {
-                    // SAFETY: slots `0..self.len` were initialized in order.
-                    unsafe { slot.assume_init_drop() };
-                }
-            }
-        }
         if c.args.len() <= INLINE_ARGS {
-            let mut args = InlineArgs { buf: inline_buf, len: 0 };
+            let mut args = [const { ArgValue::Enum(0) }; INLINE_ARGS];
+            let mut len = 0;
             for (k, a) in c.args.iter().enumerate() {
                 let val = match a {
                     XExpr::Enum { code } => ArgValue::Enum(*code),
@@ -2590,14 +2577,11 @@ impl Vm<'_, '_> {
                         (v, _) => ArgValue::Value(v.value()?),
                     },
                 };
-                args.buf[args.len].write(val);
-                args.len += 1;
+                args[len] = val;
+                len += 1;
             }
-            // SAFETY: `args.buf[..args.len]` are initialized `ArgValue` elements.
-            let slice = unsafe { std::slice::from_raw_parts(args.buf.as_ptr().cast::<ArgValue>(), args.len) };
-            return Ok(XVal::from_value(self.host.call(opcode, on, slice).map_err(VmError::Host)?));
+            return Ok(XVal::from_value(self.host.call(opcode, on, &args[..len]).map_err(VmError::Host)?));
         }
-        let _ = &mut inline_buf;
         let mut args = Vec::with_capacity(c.args.len());
         for (k, a) in c.args.iter().enumerate() {
             args.push(match a {
