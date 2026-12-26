@@ -7581,22 +7581,24 @@ End)"#,
         app.update();
         app.world_mut().resource_mut::<VatsMode>().keys.toggle = true;
         app.world_mut().resource_mut::<ViewEase>().ask(0.4, false);
-        let mut step = |paused: bool| {
+        let mut step = |paused: bool, scaled_ms: u64| {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(scaled_ms));
             app.world_mut().resource_mut::<crate::pause::Paused>().0 = paused;
             app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_millis(50));
             *app.world_mut().get_mut::<Transform>(cam).unwrap() = close;
             app.update();
             assert!(app.world().resource::<VatsMode>().holds_view());
-            assert_eq!(app.world().resource::<Time>().delta_secs(), 0.0);
+            assert_eq!(app.world().resource::<Time>().delta().as_millis(), u128::from(scaled_ms));
             app.world().get::<Transform>(cam).unwrap().translation
         };
-        let first = step(false);
+        let first = step(false, 0);
         assert!(first.distance(chase.translation) < 30.0, "no jump: {first}");
-        assert_eq!(step(true), first, "a menu over it holds the move");
+        assert_eq!(step(true, 0), first, "stopped world");
+        assert_eq!(step(true, 10), first, "pause requested while the shared world advances");
         for _ in 0..8 {
-            step(false);
+            step(false, 10);
         }
-        assert_eq!(step(false), close.translation);
+        assert_eq!(step(false, 10), close.translation);
     }
 
     #[test]

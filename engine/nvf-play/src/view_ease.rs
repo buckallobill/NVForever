@@ -565,8 +565,16 @@ fn ease_view(
         Some(asked) if ease.moving && ease.drawn == Some(now) => asked,
         _ => now,
     };
-    let vats_view = vats.is_some_and(|v| v.active() || v.holds_view()) && !paused.is_some_and(|p| p.0);
-    let dt = real.filter(|_| vats_view).map_or(time.delta_secs(), |r| r.delta_secs().min(0.25));
+    let dt = if ease.busy() && vats.is_some_and(|v| v.active() || v.holds_view()) {
+        // Asked for, the pause may be a frame away, and in co-op the clock goes on under it.
+        if paused.is_some_and(|p| p.0) {
+            0.0
+        } else {
+            real.map_or(time.delta_secs(), |r| r.delta_secs().min(0.25))
+        }
+    } else {
+        time.delta_secs()
+    };
     let out = ease.step(target, dt);
     if out != now {
         let before = camera.compute_affine();
