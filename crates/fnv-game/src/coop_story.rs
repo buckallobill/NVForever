@@ -247,6 +247,9 @@ impl CoopStory {
                     // Set the character's own units aside first, so that one of them
                     // does not end the search while another unit is still there.
                     let mut took = 0;
+                    // [design] Fitting another mod can move an original unit to a
+                    // new row. Only a surplus can pay for a differently fitted gift.
+                    let mut surplus = (inv.free_count(item) - original.map_or(0, |old| old.free_count(item))).max(0);
                     let mut own: Vec<(Extra, i32)> = Vec::new();
                     while took < n {
                         let units = inv.take_like(item, n - took, extra);
@@ -260,11 +263,13 @@ impl CoopStory {
                                 let before = original.map_or(0, |old| old.count_at(item, row));
                                 let aside: i32 = own.iter().filter(|(u, _)| u.mods == unit.mods).map(|&(_, c)| c).sum();
                                 keep = (before - inv.count_at(item, row) - aside).clamp(0, count);
+                                keep = keep.max(count - surplus);
                                 if keep > 0 {
                                     own.push((unit, keep));
                                 }
                             }
                             took += count - keep;
+                            surplus = (surplus - (count - keep)).max(0);
                         }
                     }
                     for (unit, count) in own {

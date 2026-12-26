@@ -124,6 +124,33 @@ fn spending_a_plain_gift_keeps_the_modded_weapon_brought_from_home() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn spending_a_gift_then_refitting_the_second_own_weapon_keeps_both() {
+    let dir = std::env::temp_dir().join(format!("nvf-refit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    let rifle = |mods| Extra { mods, ..Extra::default() };
+    on_game(&mut world, |g| {
+        for mods in [1, 2] {
+            g.world.add_item_extra(ME, RIFLE, 1, rifle(mods)).unwrap();
+        }
+    });
+    join(&mut world);
+    on_game(&mut world, |g| {
+        // The plain gift was spent. Only the originals remain.
+        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+        let inv = g.world.inventory_mut(ME).unwrap();
+        assert_eq!(inv.take_at(RIFLE, 1, fnv_sim::inventory::Pick::row(None, 2)), [(rifle(2), 1)]);
+        inv.add_extra(RIFLE, 1, rifle(6));
+    });
+    let path = save(&mut world, "refitted");
+    drop(world);
+    let mut saved = carried(&mut run(&dir, Some(&path)));
+    saved.sort_by_key(|(_, unit, _)| unit.mods);
+    assert_eq!(saved, [(RIFLE, rifle(1), 1), (RIFLE, rifle(6), 1)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The same with the gift still carried, but fitted with other mods and worn: the gift
 /// goes, whichever of the two is found first.
 #[test]
