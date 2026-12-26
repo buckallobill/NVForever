@@ -3965,9 +3965,16 @@ const BODY_AWAY: f32 = 256.0;
 /// stays where it fell until it gets up, and the guests near an NPC are told by the place
 /// sent: a settler dragged 110 m behind a horse was not sent to a guest beside the horse,
 /// and was not drawn there until it got up [observed in NVForever, 2026-12-25].
-fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>) {
+fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>, saved: Option<&crate::ragdoll::Ragdolls>) {
     for n in npcs {
-        if let Some(&at) = bodies.get(&n.reference).filter(|at| (at[0] - n.feet[0]).hypot(at[1] - n.feet[1]) > BODY_AWAY) {
+        // A knocked-out actor set aside with its cell has no live physics nodes.
+        let at = bodies.get(&n.reference).copied().or_else(|| {
+            if !n.has(npc_flag::KNOCKED) {
+                return None;
+            }
+            Some(saved?.rest.get(&n.reference)?.iter().flatten().next()?.translation)
+        });
+        if let Some(at) = at.filter(|at| (at[0] - n.feet[0]).hypot(at[1] - n.feet[1]) > BODY_AWAY) {
             n.feet = at;
         }
     }
@@ -3982,7 +3989,7 @@ fn share_npcs(
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
     (mut sim, actor_world, time, combat): (Option<ResMut<nvf_play::sim::SimState>>, Option<Res<ActorWorld>>, Res<Time>, Option<Res<nvf_play::combat::Combat>>),
     (residents, streamer, world, mut script): (Option<Res<Residents>>, Res<Streamer>, Option<Res<WorldData>>, Option<ResMut<nvf_play::script::ScriptState>>),
-    (motion, phys): (Option<Res<nvf_play::codemod_p4a::MotionFrame>>, Option<Res<nvf_play::phys::PhysState>>),
+    (motion, phys, ragdolls): (Option<Res<nvf_play::codemod_p4a::MotionFrame>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<crate::ragdoll::Ragdolls>>),
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
@@ -4313,7 +4320,7 @@ fn share_npcs(
             }
         }
     }
-    at_their_bodies(&mut npcs, &bodies);
+    at_their_bodies(&mut npcs, &bodies, ragdolls.as_deref());
     // The replication build sends them on its compact stream (`replication`).
     // One not drawn here any more is not known to swim or fly; its leg stays as it was.
     let mut states = Vec::new();
@@ -7511,13 +7518,21 @@ mod tests {
         let (fell, dragged) = ([100.0, 200.0, 30.0], [100.0, 9200.0, 10.0]);
         let other = net::NpcState { reference: EDE + 1, ..ede_state(fell, 0) };
         let mut npcs = [ede_state(fell, 0), other];
-        at_their_bodies(&mut npcs, &HashMap::from([(EDE, [160.0, 200.0, 10.0])]));
+        at_their_bodies(&mut npcs, &HashMap::from([(EDE, [160.0, 200.0, 10.0])]), None);
         assert_eq!(npcs[0].feet, fell, "lying where it fell");
-        at_their_bodies(&mut npcs, &HashMap::from([(EDE, dragged)]));
+        at_their_bodies(&mut npcs, &HashMap::from([(EDE, dragged)]), None);
         assert_eq!(npcs[0].feet, dragged);
         assert_eq!(npcs[1].feet, fell, "nobody else");
-        at_their_bodies(&mut npcs[1..], &HashMap::new());
+        at_their_bodies(&mut npcs[1..], &HashMap::new(), None);
         assert_eq!(npcs[1].feet, fell, "no body known");
+
+        let mut saved = crate::ragdoll::Ragdolls::default();
+        let bone = fnv_collide::Iso { translation: dragged, ..fnv_collide::Iso::IDENTITY };
+        saved.rest.insert(EDE, vec![None, Some(bone)]);
+        let mut down = [ede_state(fell, npc_flag::KNOCKED), ede_state(fell, 0)];
+        at_their_bodies(&mut down, &HashMap::new(), Some(&saved));
+        assert_eq!(down[0].feet, dragged);
+        assert_eq!(down[1].feet, fell, "up again");
     }
 
     /// #6094: a guest's shot knocks the host's ED-E down on the host, so it lies on the
