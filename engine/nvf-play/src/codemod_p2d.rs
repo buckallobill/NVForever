@@ -2499,7 +2499,8 @@ impl Phase2dHost for Phase2dBridge {
     }
 
     fn door_policy(&self, token: HandleToken) -> (bool,f32) { self.lock().doors.policy(token) }
-    fn frozen(&self,token:HandleToken) -> bool { self.lock().doors.pose_frozen(token) }
+    fn frozen(&self,token:HandleToken) -> bool { self.lock().doors.frozen(token) }
+    fn pose_frozen(&self,token:HandleToken) -> bool { self.lock().doors.pose_frozen(token) }
     fn rider_frozen(&self,actor:u32) -> bool { self.lock().doors.rider_frozen(actor) }
     fn forget_rig(&self,token:HandleToken) { self.lock().doors.remove(token); }
     fn object_load_failed(&self, owner: &OwnerScope, token: HandleToken) -> bool {

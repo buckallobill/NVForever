@@ -1803,6 +1803,10 @@ pub(crate) mod tests {
         state.landing = true;
         assert!(!state.pose_frozen(token), "the pose written while it is told counts");
         assert!(state.frozen(token), "and nothing else");
+        let bridge = Phase2dBridge::new();
+        bridge.lock().doors = state;
+        assert!(Phase2dHost::frozen(&bridge, token), "no motion tickets during placement");
+        assert!(!Phase2dHost::pose_frozen(&bridge, token), "direct placement is still allowed");
     }
 
     #[test]
