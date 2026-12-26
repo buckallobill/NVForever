@@ -170,7 +170,9 @@ impl PhysWorld {
         let colliders: Vec<ColliderHandle> = b.colliders().to_vec();
         for (i, c) in colliders.into_iter().enumerate() {
             if let Some(c) = self.w.colliders.get_mut(c) {
-                c.user_data = owner.encode_segment(i as u16);
+                use crate::rig_collision::{QUERY_SHELL, RIG_BOX, TARGET};
+                let flags = c.user_data & (QUERY_SHELL | RIG_BOX | TARGET);
+                c.user_data = owner.encode_segment(i as u16) | flags;
             }
         }
         // Into or out of a layer without contacts: loose bodies stop or start

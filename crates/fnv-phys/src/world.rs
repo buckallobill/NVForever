@@ -929,7 +929,16 @@ impl PhysWorld {
         } else {
             c.user_data &= !TARGET;
             // A rig's box never makes contacts.
-            if c.user_data & crate::rig_collision::RIG_BOX != 0 { crate::actors::NO_CONTACTS } else { InteractionGroups::all() }
+            if c.user_data & (crate::rig_collision::RIG_BOX | crate::rig_collision::QUERY_SHELL) != 0
+                || crate::layers::no_contacts().contains(match Owner::decode(c.user_data) {
+                    Some(Owner::Ref { layer, .. }) => layer,
+                    _ => crate::layers::STATIC,
+                })
+            {
+                crate::actors::NO_CONTACTS
+            } else {
+                InteractionGroups::all()
+            }
         };
         c.set_collision_groups(groups);
         c.set_solver_groups(groups);
@@ -949,6 +958,7 @@ impl PhysWorld {
         }
         for &body in self.refs.get(&form_id).into_iter().flatten() {
             for c in self.w.bodies[body].colliders().to_vec() {
+                self.w.colliders[c].user_data |= crate::rig_collision::QUERY_SHELL;
                 self.w.colliders[c].set_collision_groups(crate::actors::NO_CONTACTS);
                 self.w.colliders[c].set_solver_groups(crate::actors::NO_CONTACTS);
             }
@@ -1107,6 +1117,10 @@ impl PhysWorld {
         }
         let groups = if crate::layers::no_contacts().contains(layer) { crate::actors::NO_CONTACTS } else { InteractionGroups::all() };
         for c in b.colliders().to_vec() {
+            use crate::rig_collision::{QUERY_SHELL, RIG_BOX, TARGET};
+            if self.w.colliders[c].user_data & (QUERY_SHELL | RIG_BOX | TARGET) != 0 {
+                continue;
+            }
             self.w.colliders[c].set_collision_groups(groups);
             self.w.colliders[c].set_solver_groups(groups);
         }

@@ -44,6 +44,8 @@ const LEAN: f32 = 6.0;
 pub(crate) const TARGET: u128 = 1 << 127;
 /// Marks the box round a mod rig ([`PhysWorld::set_rig_box`]).
 pub(crate) const RIG_BOX: u128 = 1 << 126;
+/// A ray target whose shape never participates in contact pairs.
+pub(crate) const QUERY_SHELL: u128 = 1 << 125;
 const TAG: u128 = 0x524947ff;
 pub(crate) fn blocks(rigs: &[Live], data: u128, actor: u32) -> Option<bool> {
     if data & TARGET != 0 {
@@ -465,6 +467,20 @@ mod tests {
 
     fn walker(w: &mut PhysWorld, id: u32) -> crate::Character {
         w.add_character(id, crate::CharacterParams { air_control: false, ..Default::default() }, [0.; 3])
+    }
+
+    #[test]
+    fn changing_layers_cannot_turn_a_query_shell_solid() {
+        let mut w = still();
+        let vertices = [[0., 0., 0.], [100., 0., 0.], [0., 100., 0.]];
+        assert!(w.add_query_trimesh(42, &vertices, &[[0, 1, 2]]));
+        for layer in [crate::layers::NON_COLLIDABLE, crate::layers::STATIC] {
+            assert!(w.set_script_layer(42, 0, layer));
+            let body = w.refs[&42][0];
+            let c = &w.w.colliders[w.w.bodies[body].colliders()[0]];
+            assert_eq!(c.collision_groups(), crate::actors::NO_CONTACTS);
+            assert_eq!(c.solver_groups(), crate::actors::NO_CONTACTS);
+        }
     }
 
     #[test]
