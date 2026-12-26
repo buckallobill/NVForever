@@ -401,6 +401,10 @@ impl Phase3aInner {
         if !self.is_host {
             return;
         }
+        // A join, a new stream and a changed list can come in one frame. Only the last of them
+        // needs an answer: twice everything does not fit into the stream.
+        self.outbound.retain(|packet| packet.to != Some(peer_id) || !matches!(packet.wire,
+            CodemodWireMsg::StateSnapshot { .. } | CodemodWireMsg::StateSet { .. } | CodemodWireMsg::EntityUpdate { .. }));
         // Group replicated KV state by mod_id.
         let mut by_mod: BTreeMap<String, Vec<(String, String, Vec<u8>)>> = BTreeMap::new();
         for ((m, t, k), v) in &self.replicated_state {
@@ -1044,10 +1048,12 @@ impl Phase3aBridge {
                 {
                     return events;
                 }
-                // After a break this can be the first page of a longer table: what is not said
-                // again yet stays readable until it is, or its time is up.
+                // This can be the first page of a longer table, after a break or a changed list:
+                // what is not said again yet stays readable until it is, or its time is up.
                 let Phase3aInner { replicated_state, unsaid, .. } = &mut *inner;
-                replicated_state.retain(|k, _| k.0 != mod_id || unsaid.state.contains_key(k));
+                for key in replicated_state.keys().filter(|k| k.0 == mod_id) {
+                    unsaid.state.entry(key.clone()).or_insert(SAID_AGAIN);
+                }
                 for (table_key, entry_key, value) in
                     entries.into_iter().take(MAX_REPLICATED_ENTRIES_PER_MOD)
                 {
@@ -2430,6 +2436,59 @@ mod tests {
         assert_eq!(told.len(), 2);
         assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedEntityUpdated { entity_key, removed: true, .. } if entity_key == "sold")));
         assert!(told.iter().any(|e| matches!(e, EventV03::ReplicatedStateChanged { entry_key, value: None, .. } if entry_key == "sold")));
+    }
+
+    #[test]
+    fn a_join_and_a_new_stream_in_one_frame_send_everything_once() {
+        let host = Phase3aBridge::new();
+        host.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        host.update_lobby_meta(true, true, 0, Vec::new());
+        host.drain_outbound();
+        // Nine of these do not fit into the first page.
+        for n in 0..9 {
+            host.lock().replicated_state.insert(("ride".into(), "t".into(), n.to_string()), vec![1; 4096]);
+        }
+        host.on_peer_joined(PeerInfo { peer_id: 2, name: String::new(), is_host: false, ping_ms: 0 });
+        host.on_peer_joined(PeerInfo { peer_id: 1, name: String::new(), is_host: false, ping_ms: 0 });
+        host.on_rel_reset(1);
+        let sent = host.drain_outbound();
+        for peer in [1, 2] {
+            let entries: usize = sent.iter().filter(|p| p.to == Some(peer)).map(|p| match &p.wire {
+                CodemodWireMsg::StateSnapshot { entries, .. } => entries.len(),
+                CodemodWireMsg::StateSet { .. } => 1,
+                _ => 0,
+            }).sum();
+            assert_eq!(entries, 9, "{peer}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_replay_keeps_the_second_page_readable() {
+        let guest = Phase3aBridge::new();
+        guest.set_local_manifests(vec![LocalModManifest {
+            mod_id: "ride".into(), version: "1".into(), api: "0.3".into(), sha256: [1; 32],
+        }]);
+        guest.update_lobby_meta(true, false, 1, Vec::new());
+        let list = guest.lock().handshake_wire();
+        guest.ingest_wire(0, true, list);
+        let set = |key: &str, n| CodemodWireMsg::StateSet {
+            mod_id: "ride".into(), table_key: "t".into(), entry_key: key.into(), value: vec![n],
+        };
+        guest.ingest_wire(0, true, set("later", 1));
+        guest.ingest_wire(0, true, set("gone", 1));
+        let first = CodemodWireMsg::StateSnapshot {
+            mod_id: "ride".into(), entries: vec![("t".into(), "first".into(), vec![2])],
+        };
+        guest.ingest_wire(0, true, first.clone());
+        assert_eq!(guest.get_replicated_state("ride", "t", "later"), Some(vec![1]));
+        guest.tick_clocks(0., 4.);
+        guest.ingest_wire(0, true, first);
+        guest.ingest_wire(0, true, set("later", 3));
+        guest.tick_clocks(0., 1.);
+        assert_eq!(guest.get_replicated_state("ride", "t", "later"), Some(vec![3]));
+        assert_eq!(guest.get_replicated_state("ride", "t", "gone"), None);
     }
 
     #[test]
