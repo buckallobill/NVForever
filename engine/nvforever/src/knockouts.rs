@@ -212,9 +212,13 @@ fn show_knockouts(
         let id = fnv_sim::FormId(r.0);
         // Lying knocked out; a knockout already getting up waits for its clip here.
         let down = rt.game.knockout(id).is_some_and(|k| k.lying());
+        // A new fall while rising starts in the pose on screen, without waiting
+        // for the old clip to expire. The normal fall path replaces both components.
+        let again = down && !rt.game.is_dead(id) && ko.as_deref().is_some_and(|k| !matches!(k.phase, Phase::Down));
+        let ko = ko.filter(|_| !again);
         let Some(mut ko) = ko else {
             // Knocked out now (a corpse already shown is not).
-            if !down || dying || rt.game.is_dead(id) {
+            if !down || (dying && !again) || rt.game.is_dead(id) {
                 continue;
             }
             let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), dressed.map_or(&[][..], |d| &d.worn));
@@ -235,6 +239,9 @@ fn show_knockouts(
             shows.fell += 1;
             shows.ragdolls += usize::from(falls);
             let mut ec = commands.entity(e);
+            if again {
+                ec.remove::<GetUpEase>();
+            }
             ec.insert((Dying { clip, t: 0.0 }, KnockedOut { stood, face_up: None, left_up: None, phase: Phase::Down }));
             ec.remove::<Flinch>();
             if let Some(mut c) = body {

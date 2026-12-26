@@ -642,6 +642,25 @@ fn keep_head_out(time: Res<Time>, mut kd: ResMut<PlayerKnockdown>, mut phys: Res
 }
 
 impl PlayerKnockdown {
+    /// The ragdoll has the bones from now on, from how they are drawn. What keeps the head out of a wall lets go
+    /// itself ([`keep_head_out`]).
+    fn cancel_rise(&mut self) {
+        self.clip = None;
+        self.hold = None;
+        self.relaid = false;
+        self.leaving = None;
+    }
+
+    /// A new knockdown: a get-up under way ends, and the fall starts afresh. One that still lies goes on.
+    fn fall_again(&mut self) {
+        if self.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. })) {
+            self.down = None;
+        }
+        if self.down.is_none() {
+            self.cancel_rise();
+        }
+    }
+
     /// Whether a hand-over is moving the player under a foot that stays where it is.
     pub(crate) fn planting(&self) -> bool {
         self.hold.as_ref().is_some_and(|h| h.plant.is_some())
@@ -1020,6 +1039,15 @@ pub(crate) fn watch(
         }
     }
     let knocked = rt.game.knockout(me);
+    // The game can replace a rise with a second knockdown, including during hand-over.
+    if rt.game.is_dead(me) || death.down() {
+        kd.cancel_rise();
+    } else if knocked.is_some_and(|k| k.lying()) {
+        if kd.down.as_ref().is_some_and(|d| matches!(d.phase, Phase::Rising { .. })) {
+            rt.game.stop_idle(me);
+        }
+        kd.fall_again();
+    }
     // Killed while down, or the knockdown gone (a load, ResurrectActor): let go.
     if kd.down.is_some() && (rt.game.is_dead(me) || death.down() || knocked.is_none()) {
         kd.crash_pose = None;
@@ -1928,6 +1956,19 @@ mod tests {
 
     fn rising() -> Phase {
         Phase::Rising { idle: None, lay: None, aligned: false, frames: 0, since: 0.0, seen: false }
+    }
+
+    #[test]
+    fn a_second_fall_takes_the_bones_back_from_the_old_rise() {
+        let mut kd = down(None, true, rising());
+        kd.clip = Some(FormId(123));
+        kd.hold = Some(PoseHold::new(std::iter::empty(), None));
+        kd.relaid = true;
+        kd.fall_again();
+        assert!(!kd.active() && kd.clip.is_none() && kd.hold.is_none() && !kd.relaid);
+        let mut lying = down(None, true, Phase::Lying);
+        lying.fall_again();
+        assert!(lying.active());
     }
 
     /// A code mod's camera has the view of a fall only when it asked and gives a place; when it lets go, lying, getting
