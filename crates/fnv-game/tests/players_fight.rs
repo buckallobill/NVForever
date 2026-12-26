@@ -320,6 +320,58 @@ fn a_cloaked_player_that_gave_itself_away_is_searched_for_and_fought() {
     assert_eq!(g.player_sneak_state(), (SneakState::Caution, Some(FIRST)));
 }
 
+/// #10085: a script's noise from a sneaking player the raider does not see is only just
+/// noticed, near or far, soft or loud; a shot goes by its loudness; and with the player in
+/// view a script's noise goes by the formula too. Made-up settings.
+#[test]
+fn a_scripts_noise_from_an_unseen_player_never_detects() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture();
+    let settings = Settings { noticed_min: -30.0, base_value: -60.0, ..Settings::default() };
+    let unseen = |distance| Situation { distance, exterior: true, line_of_sight: true, sneaking: true, light: 100.0, ..Default::default() };
+    let noise = |scripted, level| DetectionEvent { owner: PLAYER, at: [100.0, 0.0, 0.0], level, kind: EventType::Bullet, scripted };
+    for level in [5.0, 60.0, 200.0] {
+        for distance in [200.0, 4000.0] {
+            let mut g = game(&f);
+            let sit = Situation { action_sound: level, ..unseen(distance) };
+            g.detect(&settings, FIRST, PLAYER, &unseen(distance));
+            assert!(g.detection.get(FIRST, PLAYER).unwrap().value < -60.0);
+            let det = g.measure_event(&settings, FIRST, &noise(true, level), &sit);
+            assert_eq!((det.value, det.band), (-29.0, Band::Noticed), "{level} at {distance}");
+            assert!(g.hear_event(FIRST, &noise(true, level), &det));
+            assert_eq!(g.detection.get(FIRST, PLAYER).unwrap().value, -29.0);
+            g.settle_awareness();
+            assert_eq!(g.awareness.state(FIRST), State::Alert, "it looks, and does not fight");
+            // The engine's own noise of that level.
+            let pair = g.detection_pair(FIRST, PLAYER);
+            assert_eq!(g.measure_event(&settings, FIRST, &noise(false, level), &sit), settings.evaluate(&pair, &sit));
+        }
+    }
+    let mut g = game(&f);
+    let sit = Situation { action_sound: 200.0, ..unseen(200.0) };
+    assert_eq!(g.measure_event(&settings, FIRST, &noise(false, 200.0), &sit).band, Band::Detected);
+    // Nothing to hear, or out of reach.
+    let silent = g.measure_event(&settings, FIRST, &noise(true, 0.0), &unseen(200.0));
+    let far = g.measure_event(&settings, FIRST, &noise(true, 200.0), &Situation { action_sound: 200.0, ..unseen(9000.0) });
+    assert_eq!((silent.band, far.band), (Band::Hidden, Band::Hidden));
+    // In view.
+    g.detect(&settings, FIRST, PLAYER, &Situation { in_view: true, ..unseen(200.0) });
+    assert_eq!(g.measure_event(&settings, FIRST, &noise(true, 200.0), &sit).band, Band::Detected);
+}
+
+/// #10085: a Sneak over 100 hides no better than 100.
+#[test]
+fn sneak_counts_to_100_at_most() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (sneak, over) in [(40, false), (165, true)] {
+        g.run_source(&format!("player.SetActorValue Sneak {sneak}"), Default::default()).unwrap();
+        let has = fnv_game::functions::actor::actor_value(&mut g, PLAYER, fnv_game::actor_values::SNEAK).unwrap();
+        assert_eq!(has > 100.0, over);
+        assert_eq!(g.detection_pair(FIRST, PLAYER).target_sneak, has.min(100.0));
+    }
+}
+
 /// A measurement of the sneaking player with a clear line to it.
 fn sneaker(band: Band) -> Detection {
     Detection { target_sneaking: true, clear: true, ..seen(band) }

@@ -1922,6 +1922,9 @@ impl Ai {
     /// are given up) [design: until 2026-10-11 the walker kept the old place, so the
     /// actor was drawn, and went on, where it had stood: Sunny Smiles stayed in the
     /// Prospector Saloon after VMS16's MoveTo to the gas station, owner playtest].
+    /// A Dialogue package that is talking to the player is not begun afresh: the talk
+    /// goes on, or is over if the move ended it, and the package is then done (#10009).
+    /// One already done stays so ([`Ai::begin`]).
     pub fn relocate(&mut self, game: &mut Game, actor: FormId) {
         let Some(place) = goal::place_of_ref(game, actor) else { return };
         // From the new place a package set aside as out of reach may be reachable (#3472).
@@ -1956,14 +1959,19 @@ impl Ai {
         let w = &mut a.walker;
         (w.space, w.feet, w.heading, w.tri) = (place.space, place.pos, heading, fnv_nav::graph::NONE);
         (w.follower, w.turning, w.moving) = (None, false, false);
-        a.activity = Activity::None;
-        // A package seen afresh: `step` begins it again from here.
-        a.package = None;
-        a.goal = None;
+        let talks = a.talk == Some(Talking::Speaking) && matches!(&a.goal, Some(Goal::Talk(t)) if t.target == FormId::PLAYER_REF);
+        if talks {
+            a.activity = Activity::There;
+        } else {
+            // A package seen afresh: `step` begins it again from here.
+            a.activity = Activity::None;
+            a.package = None;
+            a.goal = None;
+            a.talk = None;
+        }
         a.sandbox = None;
         a.wait_until = None;
         a.waiting_at = None;
-        a.talk = None;
         a.pushed_at = None;
         a.chat = None;
         a.search = None;
@@ -4118,6 +4126,10 @@ impl Ai {
                 let (point, place) = route.points[start];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
+            Goal::Talk(_) if talk_was_had(game, actor, package) => {
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.talk, a.activity) = (Some(Talking::Done), Activity::There);
+            }
             Goal::Talk(talk) => self.talk_to_wait(game, nav, actor, package, talk, feet),
             // `follow_step` sets off after the target when it is away.
             Goal::Follow(_) => {
@@ -4220,9 +4232,10 @@ impl Ai {
         // [documented: GECK wiki SetRestrained, restrained actors still "go into
         // dialogue"; hypothesis: a wait location out of reach is not waited for].
         if let Goal::Talk(talk) = &goal {
-            let settle = at(&talk.wait);
+            let had = talk_was_had(game, actor, package);
+            let settle = !had && at(&talk.wait);
             let a = self.agents.get_mut(&actor).expect("listed");
-            (a.talk, a.activity) = (Some(Talking::Waiting), Activity::There);
+            (a.talk, a.activity) = (Some(if had { Talking::Done } else { Talking::Waiting }), Activity::There);
             a.goal = Some(goal);
             if settle {
                 self.settle(game, actor);
@@ -5189,6 +5202,18 @@ fn marker_heading(game: &Game, actor: FormId, def: &fnv_game::package::PackageDe
     };
     let Goal::Near { reference: Some(r), .. } = destination else { return None };
     game.world.placed.get(*r).filter(|p| p.base == X_MARKER_HEADING).map(|p| p.rot[2])
+}
+
+/// Whether `actor`'s current package, the Dialogue package `package`, has had its talk (its
+/// goal is met). It is then not talked again when this layer sees the package afresh without
+/// a new choice of it: the actor was taken through a door or moved by a script
+/// ([`Ai::relocate`]), or a save was loaded. What does ask for the talk again (ResetAI, the
+/// package chosen anew or added again) forgets the met goal first. A finished script package
+/// stays current for [`fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD`], and one whose talk was
+/// begun again at each door inside that time never went (#10009: ED-E's PACK 0x0015882D)
+/// [hypothesis, from the report's log; observer check 10009-talked-package-after-a-door].
+fn talk_was_had(game: &Game, actor: FormId, package: FormId) -> bool {
+    game.extra.get(&actor).is_some_and(|e| e.current_package == Some(package) && e.package_goal_met)
 }
 
 /// The actor is where its package wants it: the package's goal is met, or, for a Use

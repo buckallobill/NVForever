@@ -3379,6 +3379,9 @@ pub struct Game<'a> {
     /// The trades (ShowBarterMenu) the begin script of the line being said asked for: they
     /// open when the line is over ([`Game::open_held_barter`]). Not saved.
     pub(crate) barter_after_line: Vec<BarterRequest>,
+    /// The companions' inventories (OpenTeammateContainer) that line asked for, the same way
+    /// ([`Game::open_held_container`]). Not saved.
+    pub(crate) container_after_line: Vec<FormId>,
     /// A force greet (`StartConversation player`) asked for by that end script, as
     /// (speaker, topic): it starts after the line's Add Topics
     /// ([`Game::hold_force_greet`]). Both are set and put back by each `end_line`, so
@@ -5005,6 +5008,7 @@ impl<'a> Game<'a> {
             line_after_menu: None,
             line_beginning: false,
             barter_after_line: Vec::new(),
+            container_after_line: Vec::new(),
             farewell_then: None,
             farewell_said: None,
             voice: None,
@@ -9281,6 +9285,7 @@ impl<'a> Game<'a> {
         }
         match code {
             menus::BARTER => drop(&mut self.barter_requests),
+            menus::CONTAINER => drop(&mut self.teammate_containers),
             crate::crafting::RECIPE_MENU => drop(&mut self.recipe_requests),
             crate::repair::REPAIR_SERVICES_MENU => drop(&mut self.repair_requests),
             crate::roulette::MENU_CODE => drop(&mut self.roulette_requests),

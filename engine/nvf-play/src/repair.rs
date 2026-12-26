@@ -139,7 +139,7 @@ impl Plugin for RepairPlugin {
         app.init_resource::<RepairServices>()
             .add_message::<RepairServicesInput>()
             .insert_resource(RepairAid(aid))
-            .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw.after(crate::menu::MenuCommands)).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
             .add_systems(OnExit(PlayState::Menu), close);
     }
 }

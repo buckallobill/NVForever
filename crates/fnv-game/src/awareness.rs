@@ -670,7 +670,7 @@ impl Awareness {
 
     /// Whether it knows where `who`, a target of its, is now: it detects it, or still knows
     /// of it ([`TARGET_HOLD`]) and has it in plain view [design, #9213: a cloak takes the
-    /// whole visual term away (fSneakStealthboyMult 0), so a cloaked gunman was detected for
+    /// whole visual term away, so a cloaked gunman was detected for
     /// the quarter of a second its shot was heard and gone again, and the fighter it stood
     /// in front of never got to fire back].
     pub fn perceives(&self, who: FormId) -> bool {
@@ -835,6 +835,8 @@ pub struct DetectionEvent {
     /// Its sound level, in place of the action sound in the formula.
     pub level: f64,
     pub kind: EventType,
+    /// A script raised it (CreateDetectionEvent): see [`Game::measure_event`].
+    pub scripted: bool,
 }
 
 /// Seconds after the player hits a living actor during which `player.GetCombatTarget`
@@ -1814,6 +1816,25 @@ impl Game<'_> {
         std::mem::take(&mut self.awareness.events)
     }
 
+    /// How well `detector` perceives `ev` in `s`: the formula's value, the event's level as
+    /// the action sound. A script's event whose owner it does not see is only just noticed:
+    /// one above fSneakNoticedMin (−19), however loud and however near, so it never detects
+    /// [observed: #9907, job det_07, a sneaking player or NPC outdoors, levels 10, 50 and 100
+    /// at 500, 1,500 and 3,000 units, two whole runs and most of a third; hypothesis: that it
+    /// is the threshold plus one, and holds indoors and for an owner who does not sneak].
+    /// Shots, impacts and explosions of the engine keep the formula: a real shot detects by
+    /// its loudness and distance [observed: same comment, job det_07b_shots].
+    pub fn measure_event(&mut self, settings: &crate::detection::Settings, detector: FormId, ev: &DetectionEvent, s: &crate::detection::Situation) -> Detection {
+        let pair = self.detection_pair(detector, ev.owner);
+        let mut det = settings.evaluate(&pair, s);
+        let sees = self.detection.get(detector, ev.owner).is_some_and(|d| d.seen);
+        if ev.scripted && ev.level > 0.0 && det.attenuation > 0.0 && !sees {
+            det.value = settings.noticed_min + 1.0;
+            det.band = Band::Noticed;
+        }
+        det
+    }
+
     /// `detector` measured `ev` at `det`: one that would attack the event's owner, is not
     /// in Combat and detects it (above −20) is alarmed [documented: Category:Detection,
     /// "Actors ignore the event if they would not act aggressively toward its owner, or if
@@ -1835,6 +1856,13 @@ impl Game<'_> {
         let t = self.awareness_timers();
         let now = self.time;
         self.awareness.actors.entry(detector).or_default().alarm(ev.owner, ev.at, det.value, Cause::Event(ev.kind), now, &t);
+        // GetDetectionValue reads the noise too, until the next measurement [observed: that it
+        // does, det_07; design: how long, which was not reported].
+        if ev.scripted {
+            if let Some((pair, _)) = self.detection.pairs.get_mut(&(detector, ev.owner)).filter(|(d, _)| !d.seen && d.value < det.value) {
+                (pair.value, pair.band) = (det.value, det.band);
+            }
+        }
         true
     }
 
@@ -3147,7 +3175,7 @@ pub fn create_detection_event(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     let kind = EventType::from_code(a.num_or(2, 3.0) as i64);
     let at = if at_ref == FormId::PLAYER_REF { g.player_pos() } else { position(g, at_ref) };
     if let Some(at) = at {
-        g.queue_detection_event(DetectionEvent { owner, at, level, kind });
+        g.queue_detection_event(DetectionEvent { owner, at, level, kind, scripted: true });
     }
     none()
 }

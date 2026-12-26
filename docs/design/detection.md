@@ -31,7 +31,7 @@ exactly as actor-behaviour.md §2.1 gives it [documented: GECK wiki Category:Det
 The doc comment of `fnv_game::detection` spells out every term. Two readings the page
 leaves open:
 
-- A running target also counts as moving in the visual movement multiplier
+- A running target that moves also counts as moving in the visual movement multiplier
   (1 + 0.01 + 0.2) [hypothesis: the page's formula has both terms and does not say
   whether they exclude each other; the difference, a hundredth of the visual term, is too
   small for a capture to show].
@@ -481,6 +481,38 @@ running speed (about 340 units a second), so a walk is still not checked.
 Detected here is `GetDetected` 1 with `GetPCDetectionState` 2; the state was 0 at all other
 times with the Stealth Boy on. Being detected with it on never began a fight in these runs.
 What the hostile did meanwhile (searching or walking up) was not read.
+
+**Against the measurement of every term** (#10085) [observed: the original, jobs det_01 to
+det_13, three runs each; the numbers are in #9907's last comment].
+
+Matched:
+
+- **Sneak counts to 100 at most.** Built before (`actor_values::capped`), now with a test. The
+  detector's Sneak is not in New Vegas's formula.
+- **The light bonus for running follows the run mode**, standing still too
+  (`Situation::run_mode`: the player's Walk toggle). An NPC's is still whether it runs
+  [design: its run mode standing still is not modelled]. The running sound needs movement.
+- **A cloak removes the whole visual term**, whatever fSneakStealthboyMult says; the setting
+  is no longer read.
+- **A script's CreateDetectionEvent whose owner the detector does not see** is measured at
+  −19, whatever its level and distance, and never detects (`Game::measure_event`). Measured
+  outdoors at 500 to 3,000 units with a sneaking owner; one above fSneakNoticedMin, the whole
+  reach, indoors and an owner that stands are [hypothesis]. A hostile that hears one now
+  searches, also where the formula had it hidden. Shots, impacts and explosions keep the
+  formula: real shots do detect.
+
+Known differences, nothing changed:
+
+- **A detector that fights someone else**: the few trials that do not match are 2 to 8 off.
+  No cause is known, and most trials match.
+- **An NPC target at 5,200 units** reads −50, ours −35. One distance, beyond the reach, no
+  cause known; both are hidden, so nothing follows from it.
+- **What starts and ends a fight with a cloaked target**: cloaked and not sneaking, a fight
+  began in 48 of 48 trials (Chameleon 75), in 19 without a reading of detected; sneaking too,
+  in 7 of 48. A cloak alone ended no fight within 28 s; with sneaking, 11 of 12 ended after
+  about 19 to 25 s. The Stealth Boy captures above say the opposite (no fight began, one under
+  way ended in 1 to 2 s), and the rules of #9149, #9881 and #9213 rest on those and on player
+  reports. They stay until the owner decides (#10085).
 
 ## 10. Light and noise gauges (owner request 2026-10-24)
 

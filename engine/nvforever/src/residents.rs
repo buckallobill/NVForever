@@ -83,6 +83,7 @@ mod knock_run;
 mod leaf_round;
 pub(crate) mod melee_knockback;
 mod sandbox_interrupt;
+mod walk_stall;
 
 /// The game's periodic package choice, seconds [documented: GECK wiki; packages.md §3].
 const PACKAGE_INTERVAL: f64 = 10.0;
@@ -1684,6 +1685,8 @@ struct Core {
     skip_refusals: SkipRefusals,
     /// Walks round the open leaves of doors (`leaf_round`).
     leaf_rounds: leaf_round::LeafRounds,
+    /// Who is on its way and goes nowhere, for the log.
+    stalls: walk_stall::Stalls,
     /// Followers brought along through a door, to be given room for their bodies.
     brought: BroughtAlong,
     /// Updates in which an actor was moved by physics; times physics gave up; the most
@@ -2340,6 +2343,7 @@ impl Residents {
             coasting: HashMap::new(),
             skip_refusals: SkipRefusals::default(),
             leaf_rounds: Default::default(),
+            stalls: Default::default(),
             brought: BroughtAlong::default(),
             physics: [0; 4],
             jumps: [0; 3],
@@ -4219,6 +4223,7 @@ impl Core {
         if let Some(p) = phys.as_deref_mut() {
             self.fall(game, &nav.graph, p, now);
         }
+        self.tell_stalls(game, phys.as_deref(), &held, now);
         // No character is kept for an actor that is not on its way, nor for one that is
         // dead, restrained or out cold: the AI no longer walks it (`fnv_ai`), so its
         // character would go on at the velocity of its last step, the body drawn gliding
@@ -4442,6 +4447,37 @@ impl Core {
             let rooted = if self.ai.agents.get(&r.actor).is_some_and(|a| a.rooted) { ", rooted: it cannot move" } else { "" };
             info!("ai [{}] {}, this hour's outcome: {outcome} ({}{process}{rooted})", self.clock_text, r.label, game.package_choice_state(r.actor));
         }
+    }
+
+    /// Log who is on its way and goes nowhere, with the reason (`walk_stall`, #9214).
+    fn tell_stalls(&mut self, game: &Game, phys: Option<&PhysState>, held: &HashSet<u32>, now: f32) {
+        let mut on_way = HashSet::new();
+        for r in self.list.iter().filter(|r| r.joined && !r.failed && r.present && self.ai.is_high(r.actor)) {
+            let Some(a) = self.ai.agents.get(&r.actor).filter(|a| a.activity == Activity::Travelling && a.walker.follower.is_some()) else { continue };
+            if game.is_dead(r.actor) || game.ai_off(r.actor) || game.extra.get(&r.actor).is_some_and(|e| e.restrained || e.out_cold()) {
+                continue;
+            }
+            let (id, w) = (r.actor.0, &a.walker);
+            on_way.insert(id);
+            if !self.stalls.step(id, w.feet, now) {
+                continue;
+            }
+            let why = walk_stall::reason(&walk_stall::Facts {
+                line: game.in_say_to_between_actors(r.actor),
+                talk: held_by_talk(game, &self.ai, r.actor),
+                furniture: matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_)),
+                staggers: self.staggering.contains(&id),
+                draws: self.drawing.contains(&id),
+                idle: self.posed.contains(&id),
+                held: held.contains(&id),
+                speed: w.moving_speed(),
+                physics: phys.is_some_and(|p| in_loaded_space(w, p) && p.ready_at(w.feet)),
+            });
+            let state = game.awareness.state(r.actor).name();
+            let package = game.extra.get(&r.actor).and_then(|e| e.current_package).map_or("no package".to_string(), |p| game.data.name(p));
+            info!("ai [{}] {} {id:08X}: stands still on its way at ({:.0}, {:.0}, {:.0}), {state}, package {package}: {why}", self.clock_text, r.label, w.feet[0], w.feet[1], w.feet[2]);
+        }
+        self.stalls.keep(&on_way);
     }
 
     /// Count and log what the AI did since the last call.

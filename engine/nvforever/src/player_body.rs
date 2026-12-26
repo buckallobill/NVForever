@@ -7737,7 +7737,7 @@ mod tests {
         };
         let clip = |name: &str, stop: f32, cycle_type: i64, tracks: Vec<(String, Arc<TransformTrack>)>, priorities: Vec<i32>| Clip {
             name: name.into(), start: 0.0, stop, frequency: 1.0, cycle_type, tracks, priorities, skipped: 0, accum_root: None,
-            text_keys: vec![], visibility: vec![], emitters: vec![], materials: vec![], free: vec![], free_visibility: vec![], lights: vec![],
+            text_keys: vec![], visibility: vec![], emitters: vec![], materials: vec![], free: vec![], head_track: None, free_visibility: vec![], lights: vec![],
         };
         // `sneakmtidle.kf`: the node 40 units down, at 28, with the camera node.
         let sneak_idle = Arc::new(clip("sneakmtidle", 2.0, 0, vec![(CROUCH_NODE.into(), at(-40.0)), (crate::idles::CAMERA_NODE.into(), at(118.0))], vec![28, 20]));
@@ -8813,6 +8813,7 @@ mod tests {
             lights: Vec::new(),
             free: Vec::new(),
             free_visibility: Vec::new(),
+            head_track: None,
         };
         assert_eq!(pipboy_clip_timing(&vanilla), PipBoyTiming::default());
 
@@ -8916,6 +8917,7 @@ mod tests {
                 materials: vec![],
                 free: vec![],
                 free_visibility: vec![],
+                head_track: None,
                 lights: vec![],
             })
         };
