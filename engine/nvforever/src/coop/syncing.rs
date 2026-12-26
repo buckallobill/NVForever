@@ -178,7 +178,9 @@ pub(super) fn syncing(
     }
     let here = loc.as_deref().map(place_of);
     let host_here_since = coop.host_place.filter(|(p, _)| Some(*p) == here).map(|(_, since)| since);
-    if ready(now, st.answered, coop.presence.complete, host_here_since) {
+    // (Not onto the picture a load keeps for the code mods' models, which ends by itself.)
+    let picture = loading.as_deref().is_some_and(Loading::mods_picture);
+    if !picture && ready(now, st.answered, coop.presence.complete, host_here_since) {
         down(&mut st, &mut screen, &format!("synced ({})", if host_here_since.is_some() { "the host's NPCs placed here" } else { "the host elsewhere" }));
     }
 }
