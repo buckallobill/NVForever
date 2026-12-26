@@ -3248,11 +3248,16 @@ pub(crate) fn trunk_refuses(
 }
 
 /// How many of `count` of `item` go into `trunk` under `limit` beside what it holds and
-/// `held`, the (item, count) on their way into it. What weighs nothing always does.
+/// `held`, the (item, count) on their way into it. Weightless units still need count space.
 pub(crate) fn trunk_fits(
     world: &fnv_sim::World<'_>, trunk: FormId, limit: f32, held: &[(u32, i32)], item: u32, mods: u8, count: i32,
 ) -> i32 {
     use crate::menu::model::{item_unit_weight, weight_fits};
+    // A later legacy Ack or cancelled take must still fit in this stack.
+    let Ok(inv) = world.inspect_inventory(trunk) else { return 0 };
+    let room = i32::MAX.saturating_sub(inv.count(FormId(item)));
+    let room = held.iter().filter(|h| h.0 == item).fold(room, |n, h| n.saturating_sub(h.1));
+    let count = count.min(room.max(0));
     let unit = item_unit_weight(world, trunk, FormId(item), mods);
     if unit <= 0.0 {
         return count;
