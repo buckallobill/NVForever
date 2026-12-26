@@ -83,6 +83,9 @@ pub(super) struct Shared {
     pub own: Option<Own>,
     /// The space it stands in, when that is known ([`LiveVehicle::settle_space`]).
     pub space: Option<u32>,
+    /// This game's own: it stands in another space than this player is in, so it is not drawn
+    /// here and nobody here gets in.
+    pub elsewhere: bool,
     /// Its place is from a save that did not say in which space.
     pub space_unsaid: bool,
     /// This game's own: it is held still.
@@ -102,7 +105,7 @@ struct Remote {
     leaving: bool,
     /// The log line about a definition that is not the host's was written.
     told: bool,
-    /// The physics refused a body for it: not tried again.
+    /// Its model or its body could not be made here: not tried again.
     refused: bool,
     /// When this player last asked for a seat of it.
     asked: Option<f32>,
@@ -230,12 +233,17 @@ impl LiveVehicle {
     /// Whether a mod or the player can use it now: on a guest, the host has it, it is where
     /// this player is, and a mod has its handle.
     pub(super) fn usable(&self) -> bool {
-        self.is_local() || (self.coop.here && !self.coop.unclaimed)
+        self.drawn() && !self.coop.unclaimed
     }
 
-    /// Whether it is drawn and solid.
+    /// Whether this game has it: its own, wherever that stands, or the host's in this space.
     pub(super) fn in_world(&self) -> bool {
         self.is_local() || self.coop.here
+    }
+
+    /// Whether it is drawn: it is in the space this player is in.
+    pub(super) fn drawn(&self) -> bool {
+        self.in_world() && !self.coop.elsewhere
     }
 
     /// Whether `base` is its trunk's, or that of the trunk put aside.
@@ -254,9 +262,11 @@ impl LiveVehicle {
     /// to it. And whatever was thought before, one the player sits in is where they are.
     pub(super) fn settle_space(&mut self, here: u32, settled: bool, feet: [f32; 3]) {
         let found = self.coop.space.is_none() && (!self.coop.space_unsaid || self.distance(feet) <= COOP_USE_REACH);
-        if settled && (found || self.seats.contains(&Some(PLAYER_REF))) {
+        let sits = self.seats.contains(&Some(PLAYER_REF));
+        if settled && (found || sits) {
             (self.coop.space, self.coop.space_unsaid) = (Some(here), false);
         }
+        self.coop.elsewhere = !sits && self.coop.space.is_some_and(|space| space != here);
     }
 
     /// Whether this game must hold its own vehicle still, or it would fall out of the world: the
@@ -352,6 +362,7 @@ impl LiveVehicle {
             space_unsaid: space.is_none(),
         });
         self.coop.waiting = true;
+        self.coop.elsewhere = false;
         self.ai_drive = None;
         self.ai_drive_dirty = true;
         self.controls = VehicleControls::default();
@@ -408,7 +419,7 @@ impl Phase2dState {
                     if v.coop.driver.is_some() {
                         v.controls = let_go();
                     }
-                    v.coop = Shared { held: v.coop.held, space: v.coop.space, space_unsaid: v.coop.space_unsaid, ..Shared::default() };
+                    v.coop = Shared { held: v.coop.held, elsewhere: v.coop.elsewhere, space: v.coop.space, space_unsaid: v.coop.space_unsaid, ..Shared::default() };
                 }
             }
             CoopRole::Guest => {
@@ -467,6 +478,19 @@ impl Phase2dState {
         }
     }
 
+    /// The host's vehicle that `token` stands for could not be made here (false: it stands for
+    /// none). The mod's handle waits on: this player's own vehicle and trunk are put aside in it.
+    pub(super) fn refuse_proxy(&mut self, token: HandleToken) -> bool {
+        let Some(v) = self.vehicles.get(&token).filter(|v| !v.is_local()) else { return false };
+        let Some(net) = v.coop.net else { return false };
+        if v.seats.contains(&Some(PLAYER_REF)) {
+            self.tell_leave(token);
+        }
+        self.coop.not_made(net);
+        self.unbind(token);
+        true
+    }
+
     /// A guest's: every vehicle of the host's has one here that stands for it, a mod's handle
     /// before one of our own making.
     pub(super) fn bind(&mut self) {
@@ -482,6 +506,9 @@ impl Phase2dState {
         }
         for net in self.coop.remotes.keys().copied().collect::<Vec<_>>() {
             let r = &self.coop.remotes[&net];
+            if r.refused {
+                continue;
+            }
             let held = self.vehicles.values().find(|v| v.coop.net == Some(net)).map(|v| (v.token, v.coop.unclaimed));
             if held.is_some_and(|(_, unclaimed)| !unclaimed) {
                 continue;
@@ -590,8 +617,15 @@ impl Phase2dState {
             let Some(r) = v.coop.net.and_then(|n| self.coop.remotes.get(&n)) else { continue };
             let motion = r.motion.as_ref().filter(|(m, _)| m.space == here);
             let Some((m, at)) = motion else {
+                // This player went somewhere else (a fast travel): out of the seat, and left
+                // where they came to, not beside the vehicle. A stream that starts again is no
+                // such change: then nothing is known of its place.
+                let left = r.motion.is_some() && v.seats.contains(&Some(PLAYER_REF));
+                if left {
+                    v.seats.iter_mut().filter(|s| **s == Some(PLAYER_REF)).for_each(|s| *s = None);
+                }
+                gone.push((v.token, left));
                 v.coop.here = false;
-                gone.push(v.token);
                 continue;
             };
             v.follow(m, now - at, dt);
@@ -602,7 +636,10 @@ impl Phase2dState {
         for net in come {
             self.seat_as_host(net);
         }
-        for token in gone {
+        for (token, leave) in gone {
+            if leave {
+                self.tell_leave(token);
+            }
             self.drop_body(token);
         }
     }
@@ -719,7 +756,7 @@ impl Phase2dBridge {
             .vehicles
             .values()
             .find(|v| v.coop.net == Some(net))
-            .is_some_and(|v| v.seats.contains(&Some(actor)) || (v.coop.space == Some(space) && v.distance(feet) <= COOP_USE_REACH))
+            .is_some_and(|v| v.coop.space == Some(space) && (v.seats.contains(&Some(actor)) || v.distance(feet) <= COOP_USE_REACH))
     }
 
     /// The guest whose actor is `actor` asks for a seat: whether it has it now. The caller has
@@ -834,7 +871,7 @@ impl Phase2dBridge {
     pub fn coop_riders(&self) -> Vec<(u32, [f32; 3])> {
         let st = self.lock();
         let mut out = Vec::new();
-        for v in st.vehicles.values().filter(|v| v.in_world()) {
+        for v in st.vehicles.values().filter(|v| v.drawn()) {
             for (spec, seat) in v.spec.seats.iter().zip(&v.seats) {
                 if let Some(actor) = seat.filter(|&a| a != PLAYER_REF) {
                     out.push((actor, transform_point(v.last_state.pos, v.last_state.rot, spec.local_pos)));

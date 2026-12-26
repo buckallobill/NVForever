@@ -1,0 +1,19 @@
+[[scenario]]
+name = "coop-vehicle-shared"
+source = "[design] docs/design/code-mods-0.2.md, vehicles between players: the host runs every code mod vehicle and tells the guests of it (#8855)"
+note = "Hosts a lobby with the buggy example and has it make its buggy: the host's game gives it a number for the guests. One window, so nobody rides along; what a guest sees, drives and takes from the trunk is in the tests of nvf-play and nvf-coop. The example's engine sound is made by its make_audio.py and is not needed here."
+areas = ["coop", "codemod"]
+paths = ["engine/nvf-play/src/codemod_p2d.rs", "engine/nvf-play/src/codemod_p2d/**", "engine/nvforever/src/coop/vehicles.rs", "engine/nvforever/src/codemod_vehicles.rs", "examples/codemods/wasteland-buggy/**"]
+env = { NVFOREVER_HOME = "coop-vehicle-shared-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27994", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "16:Buggy_Spawn;17:close" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--no-voice", "--codemod", "{repo}/examples/codemods/wasteland-buggy"]
+run_seconds = 40
+expect = [
+  { text = "co-op: hosting on UDP port 27994", label = "the lobby opens" },
+  { text = "wasteland-buggy: spawned mojave-buggy", label = "the example makes its buggy" },
+  { text = "co-op: code mod vehicles shared with the guests: 1", label = "the host shares it" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
+  { text = "codemod[wasteland-buggy]: gameplay stopped", label = "the example runs on" },
+  { text = "codemod[vehicles]: failed to", label = "its model and its body are made" },
+]

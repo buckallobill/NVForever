@@ -499,6 +499,11 @@ impl PhysWorld {
         true
     }
 
+    /// Whether [`PhysWorld::hold_vehicle`] holds it.
+    fn vehicle_held(&self, vehicle_id: u32) -> bool {
+        self.vehicles.get(&vehicle_id).and_then(|v| self.w.bodies.get(v.body)).is_some_and(|b| !b.is_enabled())
+    }
+
     /// Where the ground must stay loaded for the vehicles `ids`: each one's place, and where
     /// its speed takes it in [`GROUND_AHEAD`] seconds (game units).
     pub fn vehicle_ground_anchors(&self, ids: &[u32]) -> Vec<[f32; 3]> {
@@ -881,6 +886,15 @@ impl PhysWorld {
 
         for vid in vehicle_ids {
             if self.vehicles.get(&vid).is_some_and(|v| v.proxy) {
+                continue;
+            }
+            if self.vehicle_held(vid) {
+                // It stands still: it reaches no waypoint, and what pushes it meanwhile is not
+                // kept for when it goes on.
+                if let Some(v) = self.vehicles.get_mut(&vid) {
+                    v.pending_forces.clear();
+                    v.pending_torques.clear();
+                }
                 continue;
             }
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, pending_forces, pending_torques)) =
@@ -1471,6 +1485,10 @@ impl PhysWorld {
                 }
                 continue;
             }
+            if !self.w.bodies[body_a].is_enabled() || !self.w.bodies[body_b].is_enabled() {
+                // One end is held: it neither pulls nor breaks.
+                continue;
+            }
 
             let (pose_a, com_a, lv_a, av_a, mass_a) = {
                 let b = &self.w.bodies[body_a];
@@ -1792,6 +1810,26 @@ mod tests {
         assert!((w.vehicle_state(9).unwrap().pos[0] - 50.0).abs() < 0.5);
         assert!(!w.set_vehicle_proxy_pose(9, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
         assert!(!w.set_vehicle_proxy_pose(10, [0.0; 3], [0.0, 0.0, 0.0, 1.0]), "no such vehicle");
+    }
+
+    #[test]
+    fn a_held_vehicle_reaches_no_waypoint_and_keeps_no_push() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let at = [0.0, 0.0, 300.0];
+        w.add_vehicle(9, parked(at)).unwrap();
+        let route = VehicleAiDrive { waypoints: vec![at], max_speed_kmh: 35.0, loop_route: false, arrival_radius: 90.0, cruise_altitude: None, current_waypoint: 0, completed: false };
+        w.set_vehicle_ai_drive(9, route).unwrap();
+        w.hold_vehicle(9, true);
+        for _ in 0..30 {
+            w.apply_vehicle_force(9, [10_000.0, 0.0, 0.0], [0.0; 3]).unwrap();
+            w.step();
+        }
+        assert!(w.drain_vehicle_ai_arrivals().is_empty());
+        assert_eq!(w.vehicle_state(9).unwrap().linear_vel, [0.0; 3]);
+        w.hold_vehicle(9, false);
+        w.step();
+        assert!(w.drain_vehicle_ai_arrivals().iter().any(|e| e.completed));
+        assert!(w.vehicle_state(9).unwrap().linear_vel[0].abs() < 1.0, "the pushes of the hold are gone");
     }
 
     #[test]

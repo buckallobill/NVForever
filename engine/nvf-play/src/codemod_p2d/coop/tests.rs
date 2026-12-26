@@ -429,6 +429,25 @@ fn a_car_held_without_its_ground_goes_on_when_the_ground_is_back() {
 }
 
 #[test]
+fn a_car_left_outside_is_not_drawn_nor_entered_indoors() {
+    let cars = Phase2dBridge::new();
+    define(&cars, spec());
+    spawn(&cars, 1, [100.0, 100.0, 50.0]);
+    let world = &mut alone(&cars);
+    falls(world, &cars, Space::Exterior, &[OUTSIDE]);
+    // Asked for outside, and the player is indoors by the time it is done.
+    command(&cars, Phase2dCommand::MountActor { token: token(1), seat_index: 0, actor: PLAYER_REF });
+    falls(world, &cars, Space::Interior(ROOM), &[PhysCell::Interior(ROOM)]);
+    assert!(!world.resource::<crate::furniture::PlayerSeat>().seated);
+    assert!(cars.render_snapshot().is_empty() && cars.vehicles_snapshot().is_empty());
+    assert!(cars.validate_mount(&owner(), token(1), 0, PLAYER_REF).is_err());
+    assert!(cars.get_vehicle_state(&owner(), token(1)).is_ok(), "its mod still knows where it is");
+    falls(world, &cars, Space::Exterior, &[OUTSIDE]);
+    assert_eq!(cars.render_snapshot().len(), 1);
+    assert!(cars.validate_mount(&owner(), token(1), 0, PLAYER_REF).is_ok());
+}
+
+#[test]
 fn a_car_of_a_save_made_indoors_goes_on_once_the_player_is_outside() {
     let cars = Phase2dBridge::new();
     cars.lock().saved_vehicles.push(SavedCodemodVehicle {
@@ -502,6 +521,26 @@ fn a_guest_sits_only_in_a_car_that_is_there_and_that_it_can_leave() {
 }
 
 #[test]
+fn a_driver_in_another_space_is_released_without_using_the_old_exit() {
+    let (host, guest) = session_with_mod([100.0, 0.0, 50.0]);
+    let n = net(&host);
+    assert!(host.coop_seat(n, 0, GUEST, 0.0));
+    carry(&host, &guest, 0.1);
+    let mut world = alone(&guest);
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(world.resource::<crate::furniture::PlayerSeat>().seated);
+    guest.coop_role(CoopRole::Guest, ROOM);
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert_eq!(world.resource::<crate::furniture::PlayerSeat>().hold, None);
+    assert_eq!(world.resource::<crate::player::Player>().feet, [0.0; 3]);
+    assert!(guest.coop_driving().is_none());
+    assert!(!host.coop_at(n, GUEST, ROOM, [0.0; 3]));
+    assert_eq!(guest.coop_requests(), [VehicleMsg::Leave { net: n }]);
+    world.run_system_once(pre_physics_vehicles).unwrap();
+    assert!(guest.coop_requests().is_empty());
+}
+
+#[test]
 fn a_mod_that_asks_every_frame_asks_the_host_twice_a_second() {
     let (_, guest) = session_with_mod([0.0; 3]);
     for f in 0..60 {
@@ -538,6 +577,24 @@ fn a_host_cannot_tell_of_vehicles_without_end_nor_have_one_tried_for_ever() {
     guest.lock().retire_vehicle(made);
     guest.coop_hear_record(known);
     assert!(guest.lock().vehicles.is_empty());
+}
+
+#[test]
+fn a_failed_guest_model_stays_gone_and_the_private_vehicle_survives() {
+    let (host, guest) = session([100.0; 3]);
+    guest.report_load_failed(mine(&guest).token);
+    carry(&host, &guest, 0.1);
+    assert!(guest.render_snapshot().is_empty());
+    assert!(guest.lock().finished_handles.is_empty());
+
+    let (host, guest) = session_with_mod([100.0; 3]);
+    guest.report_load_failed(token(5));
+    carry(&host, &guest, 0.1);
+    assert!(guest.render_snapshot().is_empty());
+    let sim = crate::codemods::m3b_tests::sim();
+    assert_eq!(guest.build_save_section(&sim).unwrap().vehicles[0].pos, [0.0; 3]);
+    guest.coop_role(CoopRole::Off, HERE);
+    assert_eq!(mine(&guest).token, token(5));
 }
 
 #[test]

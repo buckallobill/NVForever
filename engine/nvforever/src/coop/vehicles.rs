@@ -220,6 +220,9 @@ fn host_frame(coop: &mut Coop, bridge: &Phase2dBridge, guests: &[u8], inbound: V
     let st = &mut coop.vehicles;
     let list = || VehicleMsg::List { nets: records.keys().copied().collect() };
     let new_list = !records.keys().eq(st.records.keys());
+    if new_list {
+        info!("co-op: code mod vehicles shared with the guests: {}", records.len());
+    }
     for &id in guests {
         let first = st.told.insert(id);
         if first || new_list {
@@ -337,9 +340,19 @@ fn drive(st: &mut State, net: u32, controls: Controls, now: f32) -> Option<Vehic
 
 /// A guest's: its copies of the trunks follow the host's, and what the player did in one is
 /// asked for. As shared loot's (`loot::guest_tick`), by the vehicles' ids.
-fn guest_trunks(copies: &mut wire::Guest, of: &BTreeMap<u32, FormId>, words: &[Loot], restarted: bool, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>) -> Vec<Loot> {
+pub(super) fn guest_trunks(copies: &mut wire::Guest, of: &BTreeMap<u32, FormId>, words: &[Loot], restarted: bool, sim: &mut nvf_play::sim::SimState, mut active: Option<&mut ActiveMenu>) -> Vec<Loot> {
+    // What the player did since the last frame is read before the host's words are written
+    // over it: a copy written first would swallow a take made in the same frame.
+    let mut out = Vec::new();
+    for net in copies.open_ones().collect::<Vec<_>>() {
+        // Not of a vehicle that is gone, its trunk with it: nothing was taken out.
+        if let Some(r) = of.get(&net) {
+            out.extend(copies.frame(net, &loot::local_items(&mut sim.world, r.0)));
+        }
+    }
     if restarted {
         // The answers of the stream that ended do not come; the open one is asked for again.
+        out.clear();
         let fixes = copies.abandon();
         loot::fix(copies, |n| of.get(&n).copied(), sim, active.as_deref_mut(), &fixes);
     }
@@ -353,19 +366,11 @@ fn guest_trunks(copies: &mut wire::Guest, of: &BTreeMap<u32, FormId>, words: &[L
         loot::fix(copies, |n| of.get(&n).copied(), sim, active.as_deref_mut(), &fixes);
     }
     let up = active.as_deref().and_then(loot::open_container).and_then(|r| of.iter().find(|(_, &t)| t == r)).map(|(&net, _)| net);
-    let mut out = Vec::new();
     for net in copies.open_ones().filter(|&n| Some(n) != up).collect::<Vec<_>>() {
-        // The vehicle is gone, its trunk with it: nothing was taken out.
-        if of.contains_key(&net) {
-            out.extend(copies.frame(net, &local(sim, net)));
-        }
         out.extend(copies.close(net));
     }
     if let Some(net) = up.filter(|&n| !copies.open_ones().any(|o| o == n)) {
         out.push(copies.open(net, local(sim, net)));
-    }
-    if let Some(net) = up {
-        out.extend(copies.frame(net, &local(sim, net)));
     }
     out
 }

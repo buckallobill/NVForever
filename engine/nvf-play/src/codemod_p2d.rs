@@ -514,7 +514,7 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
-            .filter(|v| v.in_world())
+            .filter(|v| v.drawn())
             .map(|v| VehicleRenderItem {
                 token: v.token,
                 mod_id: v.owner.mod_id.to_string(),
@@ -560,6 +560,9 @@ impl Phase2dBridge {
 
     pub fn report_load_failed(&self, token: HandleToken) {
         let mut st = self.lock();
+        if st.refuse_proxy(token) {
+            return;
+        }
         if let Some(owner) = st.vehicles.get(&token).map(|v| v.owner.clone()) {
             st.finished_handles.push((owner, token));
             st.retire_vehicle(token);
@@ -708,6 +711,9 @@ impl Phase2dHost for Phase2dBridge {
             // Vehicle may have been spawned in the same still-open transaction.
             return Ok(());
         };
+        if v.coop.elsewhere {
+            return Err(format!("vehicle '{}' is somewhere else", v.vehicle_key));
+        }
         let Some(slot) = v.seats.get(seat_index as usize) else {
             return Err(format!(
                 "seat_index {seat_index} out of range for vehicle '{}' ({} seats)",
@@ -898,15 +904,11 @@ pub(crate) fn pre_physics_vehicles(
                 }
                 Err(e) => {
                     warn!("codemod[vehicles]: failed to spawn physics body for {}: {e}", v.vehicle_key);
-                    let (owner, unclaimed) = (v.owner.clone(), v.coop.unclaimed);
-                    let of_host = v.coop.net.filter(|_| !v.is_local());
-                    if let Some(net) = of_host {
-                        st.coop.not_made(net);
-                    }
-                    if !unclaimed {
+                    let owner = v.owner.clone();
+                    if !st.refuse_proxy(tok) {
                         st.finished_handles.push((owner, tok));
+                        st.retire_vehicle(tok);
                     }
-                    st.retire_vehicle(tok);
                     continue;
                 }
             }
@@ -1042,7 +1044,7 @@ pub(crate) fn pre_physics_vehicles(
         let seat_available = st
             .vehicles
             .get(&tok)
-            .filter(|v| v.owner == owner)
+            .filter(|v| v.owner == owner && !v.coop.elsewhere)
             .and_then(|v| v.seats.get(seat_idx as usize))
             .is_some_and(|slot| slot.is_none() || *slot == Some(actor));
         if !seat_available {

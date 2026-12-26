@@ -236,8 +236,22 @@ fn changes(told: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<Move> {
     v
 }
 
+/// `moves` in steps of at most [`COUNT_MAX`], the most the wire takes: whoever reads them adds
+/// the steps of one item up.
+fn steps(moves: impl IntoIterator<Item = Move>) -> Vec<Move> {
+    let mut out = Vec::new();
+    for (base, mut d) in moves {
+        while d != 0 {
+            let step = d.clamp(-COUNT_MAX, COUNT_MAX);
+            out.push((base, step));
+            d -= step;
+        }
+    }
+    out
+}
+
 fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
-    let all: Vec<Move> = items.iter().map(|(&b, &n)| (b, n)).collect();
+    let all = steps(items.iter().map(|(&b, &n)| (b, n)));
     let mut chunks: Vec<&[Move]> = all.chunks(STOCK_MAX).collect();
     if chunks.is_empty() {
         chunks.push(&[]);
@@ -247,7 +261,7 @@ fn stock(reference: u32, items: &BTreeMap<u32, i32>) -> Vec<Loot> {
 }
 
 fn deltas(reference: u32, to: &BTreeSet<u8>, moves: Vec<Move>, out: &mut Vec<Out>) {
-    for chunk in moves.chunks(MOVES_MAX) {
+    for chunk in steps(moves).chunks(MOVES_MAX) {
         for &g in to {
             out.push((g, Loot::Delta { reference, moves: chunk.to_vec() }));
         }
@@ -533,14 +547,7 @@ impl Guest {
     /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let mut moves = Vec::new();
-        for (base, mut d) in changes(&s.copy, copy) {
-            while d != 0 {
-                let step = d.clamp(-COUNT_MAX, COUNT_MAX);
-                moves.push((base, step));
-                d -= step;
-            }
-        }
+        let moves = steps(changes(&s.copy, copy));
         s.copy = copy.clone();
         for &(base, d) in &moves {
             let p = s.pending.entry(base).or_insert(0);
@@ -587,7 +594,8 @@ impl Guest {
             Loot::Stock { reference, last, items } => {
                 let Some(s) = self.seen.get_mut(reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
                 for &(base, n) in items {
-                    *s.building.entry(base).or_insert(0) += n.max(0);
+                    let held = s.building.entry(base).or_insert(0);
+                    *held = held.saturating_add(n.max(0));
                 }
                 if !*last {
                     return Vec::new();
@@ -600,7 +608,7 @@ impl Guest {
                 let Some(host) = s.host.as_mut() else { return Vec::new() };
                 for &(base, d) in moves {
                     let n = host.entry(base).or_insert(0);
-                    *n = (*n + d).max(0);
+                    *n = n.saturating_add(d).max(0);
                     if *n == 0 {
                         host.remove(&base);
                     }
@@ -779,6 +787,21 @@ mod tests {
         for (asked, applied) in [(-2, -3), (-2, 1), (2, -1), (2, 3), (0, 0)] {
             assert_eq!(unpack_loot(&pack_loot(&Loot::Result { reference: SAFE, moves: vec![(CAPS, asked, applied)] })), None, "{asked} {applied}");
         }
+    }
+
+    #[test]
+    fn a_stack_larger_than_one_count_on_the_wire_reaches_the_guest_whole() {
+        let mut w = World::with(SAFE, &[(CAPS, COUNT_MAX + 1), (STIMPAK, 2)]);
+        let mut shared = Shared::default();
+        let mut guest = Guest::default();
+        guest.open(SAFE, BTreeMap::new());
+        let mut hear = |out: Vec<Out>| -> Vec<Fix> { out.iter().flat_map(|(_, l)| guest.hear(&unpack_loot(&pack_loot(l)).expect("the wire takes it"))).collect() };
+        let caps = |to| Fix::Container { reference: SAFE, base: CAPS, to };
+        assert!(hear(shared.open(&mut w, 1, SAFE)).contains(&caps(COUNT_MAX + 1)));
+        w.take(SAFE, CAPS, COUNT_MAX + 1);
+        assert_eq!(hear(shared.sweep(&mut w)), [caps(0)]);
+        w.put(SAFE, CAPS, COUNT_MAX + 1);
+        assert_eq!(hear(shared.sweep(&mut w)), [caps(COUNT_MAX + 1)]);
     }
 
     #[test]

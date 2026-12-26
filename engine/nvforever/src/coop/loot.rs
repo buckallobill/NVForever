@@ -516,6 +516,24 @@ mod tests {
     }
 
     #[test]
+    fn a_trunk_delta_does_not_swallow_a_take_on_the_same_frame() {
+        let mut sim = host_world();
+        let mut copies = wire::Guest::default();
+        let of = BTreeMap::from([(7, FormId(CAN))]);
+        let initial = held(&mut sim, CAN);
+        copies.open(7, initial.clone());
+        copies.hear(&Loot::Stock { reference: 7, last: true, items: initial.into_iter().collect() });
+        sim.world.remove_item(FormId(CAN), FormId(STIMPAK), 1).unwrap();
+        let words = [Loot::Delta { reference: 7, moves: vec![(CAPS, -1)] }];
+        let sent = super::super::vehicles::guest_trunks(&mut copies, &of, &words, false, &mut sim, None);
+        assert_eq!(sent, [
+            Loot::Request { reference: 7, moves: vec![(STIMPAK, -1)] },
+            Loot::Close { reference: 7 },
+        ]);
+        assert_eq!(held(&mut sim, CAN), BTreeMap::from([(CAPS, 99), (STIMPAK, 1)]));
+    }
+
+    #[test]
     fn shared_loot_leaves_temporary_items_in_their_own_game() {
         let mut sim = host_world();
         let alias = 0x00FE_0018;

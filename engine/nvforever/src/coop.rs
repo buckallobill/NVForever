@@ -2323,6 +2323,10 @@ impl Peer {
         if newest.place != place {
             return None;
         }
+        // The host already knows where a rider is, including during a turn or stop.
+        if let Some(seat) = self.seat {
+            return Some(seat);
+        }
         // The latest earlier state at least a gap before the newest.
         let before = self.samples.iter().rev().skip(1).find(|(t, _)| tn - *t >= MIN_GAP);
         let Some(&(tp, prev)) = before else { return Some(newest.feet) };
@@ -6681,6 +6685,18 @@ mod tests {
     /// A peer that walked at `speed` for a second over a steady link, as the host has it then.
     fn walked(speed: f32) -> Peer {
         seen(&came(speed, 1.0, |_| 0.0), 1.0)
+    }
+
+    #[test]
+    fn a_riders_hit_position_follows_the_host_seat() {
+        let mut peer = walked(200.0);
+        let at = [800.0, 90.0, 40.0];
+        peer.seat = Some(at);
+        let (place, drawn, _) = peer.drawn_at(0.9).unwrap();
+        assert_eq!(drawn, at);
+        assert_eq!(peer.hit_feet(1.0, place), Some(at));
+        peer.seat = None;
+        assert_ne!(peer.hit_feet(1.0, place), Some(at));
     }
 
     /// A stand-in moves its legs only for a player who moves: a shift of a unit or two
