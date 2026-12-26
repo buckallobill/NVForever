@@ -21,6 +21,7 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2d::{CrashTolerance, RideFeel, RideRise, UseState};
+use fnv_phys::rig_collision::RigFilter;
 use fnv_sim::FormId;
 use std::f32::consts::FRAC_PI_2;
 
@@ -677,19 +678,19 @@ impl WallHit {
     }
 }
 
-/// The first wall on the way, a mod's rig too unless it ignores one of `riders`.
+/// The first wall on the way, a mod's rig too unless `rigs` lets it through.
 fn sweep_ride_walls(
     queries: &fnv_phys::Queries,
     shape: &fnv_collide::Shape,
     at: &fnv_collide::Iso,
     motion: Vec3,
-    (filter, riders): (&fnv_phys::Filter, &[u32]),
+    (filter, rigs): (&fnv_phys::Filter, RigFilter),
     walkable: f32,
 ) -> Result<Option<WallHit>, fnv_phys::ConvertError> {
     let motion = motion.to_array();
     let wall = queries.sweep_walls(shape, at, motion, filter, walkable)?
         .map(|h| WallHit { owner: Some(h.owner), fraction: h.fraction, point: h.point, normal: h.normal });
-    let rig = queries.sweep_rig_walls(shape, at, motion, riders, walkable)?
+    let rig = queries.sweep_rig_walls(shape, at, motion, rigs, walkable)?
         .map(|h| WallHit { owner: None, fraction: h.fraction, point: h.point, normal: h.normal });
     Ok(match (wall, rig) {
         (Some(wall), Some(rig)) => Some(if rig.fraction < wall.fraction { rig } else { wall }),
@@ -5240,7 +5241,7 @@ fn constrain(
 /// Sweep the bike from `from` (the previous tick's `(position, yaw)`) to `pos`/`yaw`.
 /// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep, then its driver, the
 /// height its box starts above the wheels and the grade it is climbing (radians). A mod's rig that
-/// ignores the driver or the pillion lets the bike through.
+/// ignores the driver or the pillion lets the bike through, and one the bike is in lets it out.
 fn constrain_with_pillion(
     phys: &mut PhysState,
     (start, old): (Vec3, f32),
@@ -5288,7 +5289,6 @@ fn constrain_with_pillion(
     };
     // The own player has physics ID zero, as in the rigs' ignore lists.
     let ids = [driver, pillion.unwrap_or(driver)].map(|id| if id == FormId::PLAYER_REF.0 { 0 } else { id });
-    let riders = &ids[..];
     let queries = phys.world.queries_no_hitvol().for_character(ignore, passes);
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
@@ -5298,9 +5298,15 @@ fn constrain_with_pillion(
     // Loose things are no walls: they are found first, left out of what follows and knocked away.
     let heading = Quat::from_rotation_z(*slip) * (Quat::from_rotation_z(*yaw) * Vec3::X) * speed.signum();
     let mut loose = Vec::new();
+    let leaving = if distance > 0.0 {
+        queries.rigs_to_leave(&shape, &pose(start, old), heading.to_array(), &ids).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rigs = RigFilter { actors: &ids, leaving: &leaving };
     while distance > 0.0 && loose.len() < LOOSE_HITS {
         let ahead = heading * (distance + 1.0);
-        let Ok(Some(hit)) = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), ahead, (&filter, riders), walkable) else {
+        let Ok(Some(hit)) = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), ahead, (&filter, rigs), walkable) else {
             break;
         };
         let Some(fnv_phys::Owner::Ref { form_id, .. }) = hit.owner else {
@@ -5321,7 +5327,7 @@ fn constrain_with_pillion(
         let deeper = |at| {
             let after = pose(at, angle);
             let wall = queries.deeper_wall(&shape, &before, &after, &filter, walkable)?;
-            let rig = queries.deeper_rig_wall(&shape, &before, &after, riders, walkable)?;
+            let rig = queries.deeper_rig_wall(&shape, &before, &after, rigs, walkable)?;
             Ok::<_, fnv_phys::ConvertError>(match (wall, rig) {
                 (Some(wall), Some(rig)) => Some(if rig.1 > wall.1 { rig } else { wall }),
                 (wall, rig) => wall.or(rig),
@@ -5345,7 +5351,7 @@ fn constrain_with_pillion(
                         &shape,
                         &pose(center, angle - step),
                         shift,
-                        (&filter, riders),
+                        (&filter, rigs),
                         walkable
                     ),
                     Ok(None)
@@ -5373,7 +5379,7 @@ fn constrain_with_pillion(
     // box is then in it and backing out counts as driving into it too: backing, let that go.
     if *speed < 0.0 {
         for _ in 0..2 {
-            let held = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), motion, (&filter, riders), walkable);
+            let held = sweep_ride_walls(&queries, &shape, &pose(start, *yaw), motion, (&filter, rigs), walkable);
             let Ok(Some(hit)) = held else { break };
             let Some(fnv_phys::Owner::Ref { form_id, .. }) = hit.owner else { break };
             if distance * hit.fraction > 1.0 || hit.normal[2] > -walkable {
@@ -5384,7 +5390,7 @@ fn constrain_with_pillion(
     }
     // Ignore separating contacts on both casts, including when backing out.
     let cast = |at, delta: Vec3| {
-        sweep_ride_walls(&queries, &shape, &pose(at, *yaw), delta, (&filter, riders), walkable)
+        sweep_ride_walls(&queries, &shape, &pose(at, *yaw), delta, (&filter, rigs), walkable)
     };
     let closing = speed.abs();
     let swept = match cast(start, motion) {
@@ -5394,6 +5400,8 @@ fn constrain_with_pillion(
             *pos = start + dir * advance;
             let initial = speed.abs();
             let incoming_vel = dir * initial;
+            // The contact that took the most: it says whether the rider is thrown.
+            let mut worst = hit;
             let mut loss = normal_loss(incoming_vel, hit.normal);
             let mut outgoing = rebound(incoming_vel, hit.normal);
             let tangent = Vec3::Z
@@ -5406,7 +5414,10 @@ fn constrain_with_pillion(
                     Ok(Some(block)) => {
                         let free = (slide.length() * block.fraction - 1.0).max(0.0);
                         *pos += slide.normalize() * free;
-                        loss = loss.max(normal_loss(outgoing, block.normal));
+                        let second = normal_loss(outgoing, block.normal);
+                        if second > loss {
+                            (loss, worst) = (second, block);
+                        }
                         outgoing = rebound(outgoing, block.normal);
                     }
                     Err(_) => {
@@ -5420,7 +5431,7 @@ fn constrain_with_pillion(
             *speed = sign * outgoing.length().clamp(initial * RESTITUTION, initial);
             let axis = outgoing * sign;
             *slip = forward.cross(axis).z.atan2(forward.dot(axis));
-            Sweep::Hit(travel, loss, hit)
+            Sweep::Hit(travel, loss, worst)
         }
         Ok(None) => Sweep::Clear(distance),
         Err(_) => {
@@ -5919,15 +5930,14 @@ fn sweep_downed_compound(
     motion: Vec3,
     world_filter: &fnv_phys::Filter,
     walkable: f32,
-) -> Result<Option<(Option<u32>, fnv_phys::SweepHit)>, fnv_phys::ConvertError> {
+) -> Result<Option<(Option<u32>, WallHit)>, fnv_phys::ConvertError> {
     let world_hit = {
         let queries = phys.world.queries_no_hitvol();
-        let mut best: Option<fnv_phys::SweepHit> = None;
+        let mut best: Option<WallHit> = None;
         for (iso, half) in boxes {
             let shape = fnv_collide::Shape::Box { half_extents: *half };
-            if let Some(hit) =
-                queries.sweep_walls(&shape, iso, motion.to_array(), world_filter, walkable)?
-            {
+            let rigs = RigFilter::default();
+            if let Some(hit) = sweep_ride_walls(&queries, &shape, iso, motion, (world_filter, rigs), walkable)? {
                 if best.is_none_or(|b| hit.fraction < b.fraction) {
                     best = Some(hit);
                 }
@@ -5937,7 +5947,8 @@ fn sweep_downed_compound(
     };
     let rag_hit = phys
         .world
-        .sweep_boxes_against_ragdolls(boxes, motion.to_array());
+        .sweep_boxes_against_ragdolls(boxes, motion.to_array())
+        .map(|(actor, h)| (actor, WallHit { owner: Some(h.owner), fraction: h.fraction, point: h.point, normal: h.normal }));
     Ok(match (world_hit, rag_hit) {
         (Some(w), Some((actor, r))) => {
             if r.fraction <= w.fraction {
@@ -6092,6 +6103,9 @@ fn sweep_downed_tip(
                     };
                     !matches!(
                         queries.deeper_wall(&shape, b_iso, a_iso, &world_filter, walkable),
+                        Ok(None)
+                    ) || !matches!(
+                        queries.deeper_rig_wall(&shape, b_iso, a_iso, RigFilter::default(), walkable),
                         Ok(None)
                     )
                 })
@@ -10454,6 +10468,7 @@ mod tests {
         };
         let player = FormId::PLAYER_REF.0;
         let horse = Primitive {
+            rig: 1,
             geometry: Geometry::Capsule(20.0, 24.0),
             pos: [120.0, 0.0, 76.0],
             rot: [0.0, 0.0, 0.0, 1.0],
@@ -10483,6 +10498,78 @@ mod tests {
         }
         let (sweep, ..) = ride(&theirs, player, None, Vec3::ZERO, 0.0, 1.0);
         assert!(matches!(sweep, Sweep::Hit(..)), "{sweep:?}");
+    }
+
+    /// A horse walked over a standing bike and touches both its ends: either gear leads out, a little
+    /// turned too, but not through a wall, and back in it is a wall again.
+    #[test]
+    fn a_ride_gets_out_of_a_rig_that_walked_over_it() {
+        use fnv_phys::rig_collision::{Geometry, Primitive};
+        let part = |x: f32| Primitive {
+            rig: 1,
+            geometry: Geometry::Box([4.0, 100.0, 60.0]),
+            pos: [x, 0.0, 51.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            actors: true,
+            world: true,
+            ignore: std::sync::Arc::from([0u32; 0]),
+        };
+        for (way, turn, wall) in [(1.0, 0.0, false), (-1.0, 0.0, false), (1.0, 0.02, false), (1.0, 0.0, true)] {
+            let mut phys = PhysState::default();
+            phys.world.sync_rig_colliders([part(78.0), part(-78.0)]);
+            if wall {
+                assert!(phys.world.add_static_box(500, [122.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+            }
+            let mut ride = |at: &mut Vec3, yaw: &mut f32, way: f32, turn: f32| {
+                let (from, mut speed) = ((*at, *yaw), 120.0 * way);
+                *yaw += turn;
+                *at += Quat::from_rotation_z(*yaw) * Vec3::X * (2.0 * way);
+                constrain(&mut phys, from, at, yaw, &mut speed, None, &mut 0.0)
+            };
+            let (mut at, mut yaw) = (Vec3::ZERO, 0.0);
+            let first = ride(&mut at, &mut yaw, way, turn);
+            assert!(matches!(first, Sweep::Clear(_)) && yaw == turn, "{way} {turn}: {first:?} {yaw}");
+            for _ in 0..100 {
+                ride(&mut at, &mut yaw, way, 0.0);
+            }
+            if wall {
+                assert!((at.x - 38.5).abs() < 0.2, "{at:?}");
+                continue;
+            }
+            assert!((at.x * way - 202.0).abs() < 1.0, "{way} {turn}: {at:?}");
+            for _ in 0..100 {
+                ride(&mut at, &mut yaw, -way, 0.0);
+            }
+            assert!(at.x * way > 160.0, "{way} {turn}: back in it, {at:?}");
+        }
+    }
+
+    #[test]
+    fn a_bike_on_its_side_stops_at_a_solid_rig() {
+        use fnv_phys::rig_collision::{Geometry, Primitive};
+        let mut phys = PhysState::default();
+        for (world, x) in [(false, 30.0), (true, 10.0)] {
+            phys.world.sync_rig_colliders([Primitive {
+                rig: 1,
+                geometry: Geometry::Box([7.0, 100.0, 60.0]),
+                pos: [95.0, 0.0, 30.0],
+                rot: [0.0, 0.0, 0.0, 1.0],
+                actors: true,
+                world,
+                ignore: std::sync::Arc::from([0u32; 0]),
+            }]);
+            let (mut pos, mut speed, mut slip) = (Vec3::ZERO, 600.0, 0.0);
+            constrain_downed_slide(
+                &mut phys,
+                DownedPose { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, lean: 0.0 },
+                &mut pos,
+                &mut speed,
+                &mut slip,
+                None,
+                0.05,
+            );
+            assert!((pos.x - x).abs() < 0.2, "{world}: {pos:?}");
+        }
     }
 
     #[test]

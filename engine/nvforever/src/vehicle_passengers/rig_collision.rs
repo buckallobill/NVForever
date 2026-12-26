@@ -121,6 +121,7 @@ fn decode(
             _ => return None,
         };
         parts.push(Primitive {
+            rig: id,
             geometry,
             pos,
             rot: q.normalize().to_array(),
@@ -237,6 +238,7 @@ mod tests {
         let mut ids = vec![PLAYER_REF, 77];
         ids.resize(64, 123);
         let p = Primitive {
+            rig: 9,
             geometry: Geometry::Box([1., 2., 3.]),
             pos: [4., 5., 6.],
             rot: Quat::IDENTITY.to_array(),
@@ -254,6 +256,7 @@ mod tests {
         let frame = state.frame(1.);
         assert!(decode(1, &blob, 2, &peers).unwrap().1.is_empty());
         assert_eq!(frame.len(), MAX_RIG_SHAPES);
+        assert!(frame.iter().all(|p| p.rig == 9));
         assert_eq!(&frame[0].ignore[..2], &[88, PLAYER_REF]);
         state.receive(&encode(0, 9, &[], &peers), 1.1, 2, &peers);
         assert!(state.frame(1.1).is_empty());

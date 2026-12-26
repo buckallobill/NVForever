@@ -5,11 +5,12 @@ use crate::{
     world::{probe, PhysWorld, Queries},
 };
 use fnv_collide::{Iso, Shape as Probe};
-use rapier3d::parry::{query, shape::Shape as Part};
+use rapier3d::parry::{bounding_volume::BoundingVolume, query, shape::Shape as Part};
 use rapier3d::{
     math::{Pose, Rotation, Vector},
     prelude::*,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -21,6 +22,8 @@ pub enum Geometry {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Primitive {
+    /// The rig it is part of: the same for all of that rig's parts.
+    pub rig: u32,
     pub geometry: Geometry,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -405,23 +408,66 @@ pub struct RigHit {
     pub normal: [f32; 3],
 }
 
-/// The other queries leave rigs out. These two are for what moves by its own sweeps: they see the
-/// rigs that are solid for the world, but for those that ignore one of `actors`, who are on it.
+/// The rigs something moving does not meet.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RigFilter<'a> {
+    /// Who is on it: a rig that ignores one of them lets it through.
+    pub actors: &'a [u32],
+    /// [`Primitive::rig`] of those it is on its way out of ([`Queries::rigs_to_leave`]).
+    pub leaving: &'a [u32],
+}
+
+impl PhysWorld {
+    fn rig_part(&self, rig: &Live) -> Option<(&Pose, &dyn Part)> {
+        let body = self.w.bodies.get(rig.body)?;
+        let part = self.w.colliders.get(*body.colliders().first()?)?;
+        Some((body.position(), part.shape()))
+    }
+
+}
+
+/// The other queries leave rigs out. These are for what moves by its own sweeps: they see the
+/// rigs that are solid for the world.
 impl Queries<'_> {
-    fn world_rigs(&self, actors: &[u32]) -> Vec<(&Pose, &dyn Part)> {
-        let w = &self.world.w;
+    fn world_rigs(&self, but: RigFilter<'_>) -> Vec<(u32, &Pose, &dyn Part)> {
         self.world.rig_bodies.iter()
-            .filter(|r| r.sample.world && !actors.iter().any(|a| r.sample.ignore.contains(a)))
+            .filter(|r| {
+                let s = &r.sample;
+                s.world && !but.leaving.contains(&s.rig) && !but.actors.iter().any(|a| s.ignore.contains(a))
+            })
             .filter_map(|r| {
-                let body = w.bodies.get(r.body)?;
-                let part = w.colliders.get(*body.colliders().first()?)?;
-                Some((body.position(), part.shape()))
+                let (at, part) = self.world.rig_part(r)?;
+                Some((r.sample.rig, at, part))
             })
             .collect()
     }
 
+    /// The rigs `shape` is in that going along `way` (a unit vector) takes it out of: their middle
+    /// is not ahead. One that moved over it can touch it on both sides, and with every part a wall
+    /// there would be no way out.
+    pub fn rigs_to_leave(&self, shape: &Probe, at: &Iso, way: [f32; 3], actors: &[u32]) -> Result<Vec<u32>, ConvertError> {
+        if !self.world.has_rig_colliders() {
+            return Ok(Vec::new());
+        }
+        let k = self.world.k;
+        let (pose, shape) = probe(shape, at, k)?;
+        // Of each rig: its parts' places added up, how many, and whether one is met.
+        let mut rigs = BTreeMap::<u32, (Vector, f32, bool)>::new();
+        for (rig, at, part) in self.world_rigs(RigFilter { actors, leaving: &[] }) {
+            let r = rigs.entry(rig).or_insert((Vector::ZERO, 0.0, false));
+            r.0 += at.translation;
+            r.1 += 1.0;
+            r.2 |= query::intersection_test(at, part, &pose, shape.as_ref()).is_ok_and(|i| i.intersecting);
+        }
+        // Right over it, either way leads out.
+        Ok(rigs.into_iter()
+            .filter(|(_, (sum, n, met))| *met && (*sum / *n - pose.translation).dot(vec3(way)) <= k)
+            .map(|(rig, _)| rig)
+            .collect())
+    }
+
     /// [`Self::sweep_walls`] against those rigs.
-    pub fn sweep_rig_walls(&self, shape: &Probe, from: &Iso, motion: [f32; 3], actors: &[u32], walkable_z: f32) -> Result<Option<RigHit>, ConvertError> {
+    pub fn sweep_rig_walls(&self, shape: &Probe, from: &Iso, motion: [f32; 3], but: RigFilter<'_>, walkable_z: f32) -> Result<Option<RigHit>, ConvertError> {
         if !self.world.has_rig_colliders() {
             return Ok(None);
         }
@@ -429,8 +475,13 @@ impl Queries<'_> {
         let (pose, shape) = probe(shape, from, k)?;
         let vel = vec3(motion) * k;
         let opts = query::ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: false, compute_impact_geometry_on_penetration: true, ..Default::default() };
+        let end = Pose::from_parts(pose.translation + vel, pose.rotation);
+        let way = shape.compute_aabb(&pose).merged(&shape.compute_aabb(&end));
         let mut first: Option<RigHit> = None;
-        for (at, part) in self.world_rigs(actors) {
+        for (_, at, part) in self.world_rigs(but) {
+            if !way.intersects(&part.compute_aabb(at)) {
+                continue;
+            }
             let Ok(Some(hit)) = query::cast_shapes(at, Vector::ZERO, part, &pose, vel, shape.as_ref(), opts) else {
                 continue;
             };
@@ -450,14 +501,15 @@ impl Queries<'_> {
     }
 
     /// [`Self::deeper_wall`] against those rigs.
-    pub fn deeper_rig_wall(&self, shape: &Probe, before: &Iso, after: &Iso, actors: &[u32], walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
+    pub fn deeper_rig_wall(&self, shape: &Probe, before: &Iso, after: &Iso, but: RigFilter<'_>, walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
         if !self.world.has_rig_colliders() {
             return Ok(None);
         }
         let k = self.world.k;
         let (old, _) = probe(shape, before, k)?;
         let (new, shape) = probe(shape, after, k)?;
-        Ok(self.world_rigs(actors).into_iter().filter_map(|(at, part)| {
+        let near = shape.compute_aabb(&new);
+        Ok(self.world_rigs(but).into_iter().filter(|(_, at, part)| near.intersects(&part.compute_aabb(at))).filter_map(|(_, at, part)| {
             let contact = |pose: &Pose| {
                 query::contact(at, part, pose, shape.as_ref(), 0.0)
                     .ok().flatten().filter(|c| c.normal1.z < walkable_z)
@@ -481,7 +533,7 @@ mod tests {
         let boxed = Shape::Box { half_extents: [50., 20., 30.] };
         let at = |x: f32| Iso { translation: [x, 0., 0.], rotation: Iso::IDENTITY.rotation };
         let hit = |w: &mut PhysWorld, x: f32, motion: f32, actors: &[u32]| {
-            w.queries_no_hitvol().sweep_rig_walls(&boxed, &at(x), [motion, 0., 0.], actors, 0.7).unwrap()
+            w.queries_no_hitvol().sweep_rig_walls(&boxed, &at(x), [motion, 0., 0.], RigFilter { actors, leaving: &[] }, 0.7).unwrap()
         };
         assert_eq!(hit(&mut w, 0., 100., &[0]), None);
         w.sync_rig_colliders([wall()]);
@@ -497,17 +549,24 @@ mod tests {
         assert!(hit(&mut w, 45., 20., &[0]).unwrap().fraction < 1e-3);
 
         let q = w.queries_no_hitvol();
-        let deeper = |from, to, actors: &[u32]| q.deeper_rig_wall(&boxed, &at(from), &at(to), actors, 0.7).unwrap();
+        let deeper = |from, to, actors: &[u32]| q.deeper_rig_wall(&boxed, &at(from), &at(to), RigFilter { actors, leaving: &[] }, 0.7).unwrap();
         assert_eq!(deeper(0., 30., &[0]), None);
         assert!((deeper(30., 45., &[0]).unwrap().1 - 5.).abs() < 0.1);
         assert_eq!(deeper(45., 43., &[0]), None);
         assert_eq!(deeper(30., 45., &[7]), None);
+        // Out of it: away from its middle only.
+        let leave = |x, way| q.rigs_to_leave(&boxed, &at(x), [way, 0., 0.], &[0]).unwrap();
+        assert_eq!((leave(45., -1.), leave(45., 1.), leave(30., -1.)), (vec![3], vec![], vec![]));
+        assert_eq!((leave(100., -1.), leave(100., 1.)), (vec![3], vec![3]));
+        let leaving = RigFilter { actors: &[0], leaving: &[3] };
+        assert_eq!(q.sweep_rig_walls(&boxed, &at(0.), [100., 0., 0.], leaving, 0.7).unwrap(), None);
         // The queries for everything else do not see it.
         assert_eq!(q.sweep_walls(&boxed, &at(0.), [100., 0., 0.], &Default::default(), 0.7).unwrap(), None);
     }
 
     fn wall() -> Primitive {
         Primitive {
+            rig: 3,
             geometry: Geometry::Box([10., 200., 500.]),
             pos: [100., 0., 0.],
             rot: [0., 0., 0., 1.],

@@ -102,6 +102,7 @@ impl Registry {
                 RigGeometry::Capsule(r, h) => Geometry::Capsule(r, h),
             };
             e.frame.push(Primitive {
+                rig: e.wire,
                 pos: pos.to_array(),
                 rot: rot.to_array(),
                 geometry,
