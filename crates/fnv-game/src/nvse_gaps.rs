@@ -126,6 +126,9 @@ pub struct GapsState {
     pub ride_handling_request: Option<[f32; 12]>,
     /// SetRideRebound's ask: the share of damping a hard landing takes off for a moment.
     pub ride_rebound_request: Option<f32>,
+    /// SetRideWobble's ask: the hit, in units a second lost, that starts a wobble and the one
+    /// that counts full.
+    pub ride_wobble_request: Option<[f32; 2]>,
     /// SetRideRider's ask: the rider's torso roll (degrees), hip shift (units) and head level share.
     pub ride_rider_request: Option<[f32; 3]>,
     pub sneak_request: Option<bool>,

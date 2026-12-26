@@ -285,7 +285,9 @@ impl Game<'_> {
     /// down and gets up, for as long as one of them gives a place; 0 ends that.
     /// `SetRideLean into [up flick accel]` limits how fast the ridden bike's lean moves, in degrees a
     /// second (and a second squared), `into` 0 for no limit; `SetRideRebound share` takes that share
-    /// of the damping off after a hard landing. `SetRideRider roll [hips level]` sets the bike rider's
+    /// of the damping off after a hard landing. `SetRideWobble from full` has a hit that does not
+    /// throw the rider, but takes at least `from` units a second, kick the bike into a wobble the
+    /// rider must steer out of, `full` the hit that counts whole; 0 ends that. `SetRideRider roll [hips level]` sets the bike rider's
     /// pose in a turn: degrees of torso roll into it at full lean (1.5 unasked, below 0 out of it), units the hips move to the
     /// inside, and the share of the bike's bank the head is held level against (1 unasked, all of it).
     /// `SetRideHandling accel [turnG turnSpeed fall lift air land slide regrip burn lean kick]` changes how ridden bikes handle,
@@ -385,6 +387,18 @@ impl Game<'_> {
                     }
                 }
                 self.gaps.ride_rider_request = Some(style);
+                Some(Ok(XVal::from_value(Value::ZERO)))
+            }
+            "setridewobble" => {
+                let mut limits = [0.0_f32; 2];
+                for (i, limit) in limits.iter_mut().enumerate() {
+                    match args.get(i) {
+                        Some(XVal::Num(n)) if (0.0..=10000.0).contains(n) => *limit = *n as f32,
+                        None if i > 0 => {}
+                        _ => return Some(Err("SetRideWobble takes from [full], 0 to 10000".to_string())),
+                    }
+                }
+                self.gaps.ride_wobble_request = Some(limits);
                 Some(Ok(XVal::from_value(Value::ZERO)))
             }
             "setriderebound" => {

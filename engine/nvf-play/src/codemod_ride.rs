@@ -12,6 +12,7 @@ use crate::falls::Fell;
 use crate::furniture::PlayerSeat;
 use crate::phys::PhysState;
 use crate::player::Player;
+use crate::ride_wobble::{toward_left, Wobble};
 use crate::script::ScriptState;
 use crate::{space, PlaySet, PlayState};
 use bevy::app::{RunFixedMainLoop, RunFixedMainLoopSystems};
@@ -710,6 +711,7 @@ struct Mount {
     /// The bike's and the rider's give after a landing, and the rider's past the bike's before the last step.
     give: [[f32; 2]; 2],
     give_before: f32,
+    wobble: Wobble,
     contacts: [fnv_codemod::phase2d::RideWheel; 2],
     wheel_spin: [f32; 2],
     wheel_speed: [f32; 2],
@@ -794,6 +796,7 @@ struct RemoteBike {
     stop: Stop,
     /// The lean it is drawn at, radians.
     lean: f32,
+    wobble: Wobble,
     /// Just got on: the lean still coming over from the stand's.
     stand: Option<Settle>,
     /// The bars' node and its turn at rest.
@@ -930,6 +933,9 @@ pub struct RideToggle {
     lean_limits: LeanLimits,
     handling: RideHandling,
     landing_rebound: f32,
+    /// What `SetRideWobble` asked: the hit that starts a wobble and the one that counts full;
+    /// zero is off.
+    wobble_limits: [f32; 2],
     rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
     /// Co-op guest: the bikes the host says somebody drives.
@@ -1512,6 +1518,11 @@ impl RideToggle {
     pub fn set_lean_limits(&mut self, [into, up, flick, accel]: [f32; 4]) {
         let [into, up, flick, accel] = [into, up, flick, accel].map(f32::to_radians);
         self.lean_limits = LeanLimits { into, up, flick, accel };
+    }
+
+    /// `SetRideWobble`: hits short of a throw that still kick the bike.
+    pub fn set_wobble(&mut self, limits: [f32; 2]) {
+        self.wobble_limits = limits;
     }
 
     /// The rider's pose in a turn: torso roll (degrees), hip shift (units) and head level share.
@@ -3483,7 +3494,7 @@ fn step_parked(
     // Bikes that threw the player this game moves them for.
     let mut thrown: Vec<(ThrownGuest, DownedBike)> = Vec::new();
     let RideToggle {
-        parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, ..
+        parked, remote_bikes, pillion, chassis, local_pillion, stand_up_elsewhere, lean_limits, handling, wobble_limits, ..
     } = &mut *ride;
     for (&root, suspension) in parked.iter_mut() {
         // Another game moves these, or has them lie there: standing them on their stand here
@@ -3554,7 +3565,7 @@ fn step_parked(
             }
             if let Some((node, rest)) = r.bars {
                 if let Ok(mut bar) = bars.get_mut(node) {
-                    bar.rotation = rest * Quat::from_rotation_y(r.bar_angle);
+                    bar.rotation = rest * Quat::from_rotation_y(r.bar_angle + r.wobble.bars());
                 }
             }
             for (wheel, (node, name)) in r.wheels.iter_mut()
@@ -3623,7 +3634,22 @@ fn step_parked(
                 (evaluate_air_landing(heading, suspension.pitch, r.lean, r.flight_yaw, went, normal), fell)
             });
             let step = GuestStep { outcome, landed, struck, speed: Vec2::new(went, rose).length() };
-            let crash = guest_crash(suspension, r.lean, limits, &step).filter(|_| !rising);
+            let crash = guest_crash(suspension, r.lean, limits, &step).filter(|_| !rising).or_else(|| {
+                if rising {
+                    return None;
+                }
+                if let Sweep::Hit(_, _, hit) | Sweep::Loose(_, _, _, hit) = &sweep {
+                    if struck.2.is_none_or(|mass| mass >= LOOSE_THROWS) {
+                        r.wobble.hit(struck.0, *wobble_limits, toward_left(hit.normal, heading));
+                    }
+                }
+                r.wobble.step(c.steer, c.gas, r.speed, suspension.airborne(), dt).then(|| {
+                    r.lean += r.wobble.lean();
+                    r.wobble = default();
+                    info!("mod ride: another player's bike crashed by its wobble");
+                    (CrashKind::Impact, went.abs().max(CRASH_IMPACT_SPEED))
+                })
+            });
             if let Some((kind, lost)) = crash {
                 let forward = Quat::from_rotation_z(heading) * Vec3::X;
                 let velocity = bike_horizontal_velocity(heading, r.slip, went, r.flight_yaw) + Vec3::Z * rose;
@@ -3675,7 +3701,7 @@ fn step_parked(
             };
             r.lean_over(*lean_limits, turn, !suspension.airborne(), foot, phys.world.params.gravity, dt);
             tf.translation = space::to_bevy(to.to_array());
-            tf.rotation = bike_rotation(heading, suspension.pitch, r.lean);
+            tf.rotation = bike_rotation(heading, suspension.pitch, r.lean + r.wobble.lean());
             r.drawn = Some((tf.rotation, heading));
             r.roll(suspension.comp, c.handbrake, dt);
             if burning {
@@ -6536,6 +6562,7 @@ fn drive(
         return;
     }
     let crash_payload = {
+        let wobble_limits = ride.wobble_limits;
         let Some(m) = ride.mounted.as_mut() else {
             return;
         };
@@ -6770,6 +6797,9 @@ fn drive(
                         hit.normal, hit.owner
                     );
                     kick = lost;
+                    if !matches!(m.sweep, Sweep::Loose(_, _, mass, _) if mass < LOOSE_THROWS) {
+                        m.wobble.hit(impact_normal_loss, wobble_limits, toward_left(hit.normal, m.yaw));
+                    }
                     // A heavy loose thing shakes the bars.
                     if let Sweep::Loose(_, _, mass, _) = m.sweep {
                         let side = if m.bank.angle.abs() > 1e-3 { m.bank.angle.signum() } else { 1.0 };
@@ -7043,6 +7073,16 @@ fn drive(
             m.speed = 0.0;
             m.sweep = Sweep::Error;
         }
+        if crash_lost.is_none()
+            && m.wobble.step(controls.steer, controls.gas, m.speed, m.suspension.airborne(), dt)
+        {
+            // It falls from where it is drawn.
+            m.pose.lean += m.wobble.lean();
+            m.wobble = default();
+            crash_kind = CrashKind::Impact;
+            crash_lost = Some(pre_linvel.length().max(CRASH_IMPACT_SPEED));
+            info!("mod ride: crash cause=wobble lean={:.1}", m.pose.lean.to_degrees());
+        }
         if let Some(lost) = crash_lost {
             let start_lean = m.pose.lean;
             let delta = m.pos - start;
@@ -7168,7 +7208,7 @@ fn drive(
                         static ON: std::sync::Once = std::sync::Once::new();
                         ON.call_once(|| info!("mod ride: steering bars on"));
                     }
-                    tf.rotation = rest * Quat::from_rotation_y(m.bar_angle);
+                    tf.rotation = rest * Quat::from_rotation_y(m.bar_angle + m.wobble.bars());
                 }
             }
             // The body sinks into its give; the wheels above stay where they were.
@@ -7182,7 +7222,7 @@ fn drive(
                 static ON: std::sync::Once = std::sync::Once::new();
                 ON.call_once(|| info!("mod ride: idle vibration on"));
             }
-            root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.shown_lean() + idle);
+            root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.shown_lean() + idle + m.wobble.lean());
             m.pose.seconds = time.elapsed_secs();
             m.pose.speed_fraction = (m.speed.abs() / top.max(1.0)).min(1.0);
             let brake_pose = if previous_speed > 0.0 || !reversing {
@@ -8266,6 +8306,7 @@ fn mount(
         wheel_spin: [0.0; 2],
         wheel_speed: [0.0; 2],
         stunt_log_timer: 1.0,
+        wobble: default(),
         yaw_rate: 0.0,
         pitch_rate: 0.0,
         root,

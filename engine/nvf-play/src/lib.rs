@@ -60,6 +60,7 @@ pub mod codemod_p2c;
 pub mod codemod_p2c1;
 pub mod codemod_p2d;
 pub mod codemod_ride;
+mod ride_wobble;
 pub mod vehicle_hits;
 pub mod vehicle_custom;
 pub mod vehicle_damage;

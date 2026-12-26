@@ -377,6 +377,10 @@ fn a_code_mod_camera_ease_files_the_move() {
     assert_eq!(g.gaps.ride_handling_request, Some([0.42, 0.8, 1070.0, 80.0, 55.0, 0.7, 60.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
     assert!(matches!(g.invoke_gameplay_extender("SetRideHandling", &ctx, &[XVal::Num(9.0)]), Some(Err(_))));
     assert_eq!(g.gaps.ride_rebound_request, Some(0.6));
+    let wobble = [XVal::Num(650.0), XVal::Num(1600.0)];
+    assert_eq!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &wobble), Some(Ok(XVal::Num(0.0))));
+    assert!(matches!(g.invoke_gameplay_extender("SetRideWobble", &ctx, &[XVal::Num(-1.0)]), Some(Err(_))));
+    assert_eq!(g.gaps.ride_wobble_request, Some([650.0, 1600.0]));
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(10.0), XVal::Num(4.0), XVal::Num(0.8)]), Some(Ok(XVal::from_value(Value::ZERO))));
     assert_eq!(g.gaps.ride_rider_request, Some([10.0, 4.0, 0.8]));
     assert_eq!(g.invoke_gameplay_extender("SetRideRider", &ctx, &[XVal::Num(-4.0)]), Some(Ok(XVal::from_value(Value::ZERO))));

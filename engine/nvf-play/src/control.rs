@@ -789,6 +789,11 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
             ride.set_rider_style(style);
         }
     }
+    if let Some(limits) = g.gaps.ride_wobble_request.take() {
+        if let Some(ride) = ride.as_deref_mut() {
+            ride.set_wobble(limits);
+        }
+    }
     if let Some(share) = g.gaps.ride_rebound_request.take() {
         if let Some(ride) = ride.as_deref_mut() {
             ride.set_landing_rebound(share);
