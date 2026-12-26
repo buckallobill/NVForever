@@ -958,7 +958,7 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
             // but for the unique rewards of the stages this character claimed
             // (docs/design/coop-save.md §5).
             let mut now = game;
-            let undone = story.undo_on(&mut now);
+            let undone = story.undo_for_guest(&mut now, Some(&solo.game));
             if !undone.log.is_empty() {
                 info!("save: the host's story taken off the guest's save: {}", undone.log.join(", "));
             }

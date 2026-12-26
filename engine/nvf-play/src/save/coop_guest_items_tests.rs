@@ -222,6 +222,33 @@ fn quest_items_removed_from_the_guest_save_can_be_taken_again() {
     });
 }
 
+/// The story's plain rifle was put away in the host's world. Taking the gift back must not
+/// take the modded one the character brought from its own game.
+#[test]
+fn spending_a_plain_gift_keeps_the_modded_weapon_brought_from_home() {
+    let dir = std::env::temp_dir().join(format!("nvf-own-weapon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut world = run(&dir, None);
+    let rifle = Extra { condition: Some(0.4), mods: 3, ..Extra::default() };
+    on_game(&mut world, |g| {
+        g.world.add_item_extra(ME, RIFLE, 1, rifle).unwrap();
+        g.world.equip(ME, RIFLE).unwrap();
+    });
+    let own = carried(&mut world);
+    join(&mut world);
+    on_game(&mut world, |g| {
+        let crate_ref = g.world.place(CRATE, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        g.world.add_item(ME, RIFLE, 1).unwrap();
+        g.coop_story.record_items(&[], &[(RIFLE, Extra::default(), 1)]);
+        assert_eq!(g.world.transfer(ME, crate_ref, RIFLE, 1), Ok(1));
+    });
+    assert_eq!(carried(&mut world), own);
+    let path = save(&mut world, "spent");
+    drop(world);
+    assert_eq!(carried(&mut run(&dir, Some(&path))), own);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_guests_loot_purchases_and_worn_gear_survive_leaving_joining_again_and_hosting() {
     let dir = std::env::temp_dir().join(format!("nvf-coop-items-{}", std::process::id()));
