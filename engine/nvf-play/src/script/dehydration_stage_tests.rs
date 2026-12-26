@@ -304,7 +304,14 @@ fn photo_mode_holds_the_scripts_frame_alone_and_not_in_co_op() {
     let mut app = app();
     let frame = |app: &mut App| game(app, |g| g.frame);
     let start = frame(&mut app);
+    // Without a code mod switched on, the scripts go on as they always did.
     app.insert_resource(crate::photo_mode::open_for_test(false));
+    app.update();
+    assert!(frame(&mut app) > start);
+    let (_temp, launch) = crate::codemods::m3b_tests::hooks_on();
+    assert!(launch.any_enabled());
+    app.insert_resource(launch);
+    let start = frame(&mut app);
     for _ in 0..5 {
         app.update();
     }

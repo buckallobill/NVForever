@@ -46,7 +46,8 @@ pub(crate) fn discover(home: &EngineHome) -> Launch {
     .unwrap()
 }
 
-pub(crate) fn load_hooks(script: &mut ScriptState) {
+/// The hook test's mod, installed and switched on; its folder goes with the first value.
+pub(crate) fn hooks_on() -> (tempfile::TempDir, Launch) {
     let temp = tempfile::tempdir().unwrap();
     let home = EngineHome::new(temp.path());
     installed(
@@ -57,6 +58,11 @@ pub(crate) fn load_hooks(script: &mut ScriptState) {
     );
     let mut launch = discover(&home);
     launch.set_enabled("hook-test", Some("hooks")).unwrap();
+    (temp, launch)
+}
+
+pub(crate) fn load_hooks(script: &mut ScriptState) {
+    let (_temp, launch) = hooks_on();
     let rt = script.rt.as_mut().unwrap();
     rt.codemods = Session::start(Some(&launch), Saved::default(), &mut rt.game);
     assert!(
