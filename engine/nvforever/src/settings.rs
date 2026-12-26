@@ -5664,8 +5664,9 @@ mod benchmark_tests {
     use clap::Parser;
     use nvf_play::settings::{Settings, SettingsFile};
 
-    /// The rows its plugin registers in every run, a benchmark's too (tone_presets.rs).
-    const BY_PLUGIN: [&str; 1] = ["tonemap-preset"];
+    /// The rows registered elsewhere or not always: the plugin's, in every run, a benchmark's
+    /// too (tone_presets.rs), and the dust's, only where there are code mods to raise it.
+    const BY_PLUGIN: [&str; 2] = ["tonemap-preset", "volumetric-dust"];
 
     /// An app with the resources the explorer has when a benchmark registers its rows, and the
     /// rows registered.
