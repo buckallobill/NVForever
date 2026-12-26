@@ -33,10 +33,13 @@ Ubuntu 24.04.5 LTS, runner image `ubuntu24` `20261129.29.1`, Rust 1.100.1
 `20ddd0171`, WASI SDK 34.0, `wasi-libc` `2e6fb9d8ee0c`, LLVM/Clang
 `23.1.0-wasi-sdk` `895aa2c896ad`, `--locked`, `incremental=0`, remapped
 `/nvf-src` and `/cargo-registry`) in run
-<https://github.com/buckallobill/NVForever/actions/runs/51892440249>
-(3,202,958 bytes, SHA-256
-`8bff0479374f82a976cd3c273735fa834b2837c3332fef922aad4654b22fe8ea`,
+<https://github.com/buckallobill/NVForever/actions/runs/51994122776>
+(3,204,471 bytes, SHA-256
+`ed35aa11fa96a30338921be900076abe3edc4f60e9c3611d90b052d9f2a9df64`,
 from the unchanged locked dependency graph, superseding run
+<https://github.com/buckallobill/NVForever/actions/runs/51892440249>
+of 3,202,958 bytes, SHA-256
+`8bff0479374f82a976cd3c273735fa834b2837c3332fef922aad4654b22fe8ea`, run
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/50822322015>
 of 2,803,095 bytes, SHA-256
 `71f989f51379a9235a430764d4cf19987eb61d3636962c59d225dbd9c5b931ea`, run
