@@ -372,7 +372,10 @@ pub(crate) fn place(
     // places both feet. Even easing out a previous drop would move the pelvis.
     // A player lying as a ragdoll keeps a grounded capsule too, but the physics places
     // the legs, as an NPC's `Corpse`: feet raised off the ground they lay on stuck up in the air.
-    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || (bridge.is_some() && knock.as_deref().is_some_and(|k| k.ragdolled())) {
+    // Without code mods this goes with Experimental ragdolls.
+    let falling = knock.as_deref().is_some_and(|k| k.ragdolled())
+        && (bridge.is_some() || phys.as_deref().is_none_or(|p| p.world.careful_falls()));
+    if seat.as_deref().is_some_and(|s| s.seated && s.on.is_none()) || falling {
         if let Some(root) = body.as_deref().and_then(PlayerBody::third_person_root) {
             if let Ok(mut st) = states.get_mut(root) {
                 *st = FootIk { legs: st.legs, tilt: [Quat::IDENTITY; 2], ..default() };
@@ -658,7 +661,7 @@ mod tests {
         use nvf_play::codemod_ride::{bike_frame_from_rotation, RidePose};
         let pose = RidePose { rider: [0.0, 0.0, 70.0].into(), bike_frame: bike_frame_from_rotation(Quat::IDENTITY), ..default() };
         let (a, root) = crate::player_body::ride::posed_test_rider(pose);
-        let run = |lying: bool| {
+        let run = |lying: bool, experimental: bool| {
             let mut app = App::new();
             let nodes: Vec<_> = a.locals.iter().map(|&t| app.world_mut().spawn(t).id()).collect();
             let actor = ActorRig {
@@ -675,6 +678,11 @@ mod tests {
             if lying {
                 app.insert_resource(crate::player_knockdown::PlayerKnockdown::lying_for_test(nodes[0], actor.clone()));
             }
+            if experimental {
+                let mut p = PhysState::default();
+                p.world.set_limp_feel_of_all(Some(fnv_phys::LimpFeel::natural()));
+                app.insert_resource(p);
+            }
             // No time passes: whatever is kept of the drop and the raise is written.
             app.init_resource::<Time>()
                 .init_resource::<FootIkStats>()
@@ -686,8 +694,9 @@ mod tests {
             let moved = legs.legs.iter().flatten().chain([&legs.body]).any(|&i| *world.get::<Transform>(nodes[i]).unwrap() != a.locals[i]);
             (moved, world.get::<FootIk>(nodes[0]).unwrap().at_rest())
         };
-        assert_eq!(run(true), (false, true));
-        assert!(run(false).0, "a standing player's feet are placed");
+        assert_eq!(run(true, false), (false, true));
+        assert_eq!(run(true, true), (false, true));
+        assert!(run(false, false).0, "a standing player's feet are placed");
     }
 
     fn close(a: Vec3, b: Vec3) -> bool {
