@@ -644,6 +644,8 @@ impl MotionStats {
 /// The motion tier's per-frame state shared by both stages.
 #[derive(Resource, Default)]
 pub struct MotionFrame {
+    /// Only these owners receive a distant actor, in both motion callbacks.
+    far: HashMap<u32, BTreeSet<Arc<str>>>,
     /// Claimed actors not sent last frame and why (logged when it changes).
     unsent: HashMap<u32, &'static str>,
     /// Actors claimed last frame (a claim's end is logged).
@@ -779,6 +781,13 @@ impl MotionFrame {
     /// CowerIdles, was suspended and never rose].
     fn busy(&self, actor: u32) -> bool {
         actor != PLAYER && self.npc_busy.contains(&actor) && !self.rising.contains(&actor)
+    }
+
+    /// A near actor is shared by all claimants. A distant rig is its owner's exception.
+    pub fn filter_far_claims(&self, claims: &mut Vec<PoseClaimInfo>) {
+        if !self.far.is_empty() {
+            claims.retain(|c| self.far.get(&c.actor).is_none_or(|mods| mods.contains(&c.owner.mod_id)));
+        }
     }
 
     /// The LOD of an NPC that stands at `feet`, seen from the player's feet
@@ -1122,18 +1131,19 @@ pub const MAX_FAR_RIGS: usize = 4;
 
 /// The actors past [`MOTION_RANGE`] that are sent for their rigs ([`RIG_RANGE`],
 /// [`MAX_FAR_RIGS`]). `rigs`: the mod, the actor and how far off it is.
-fn far_rigs(mut rigs: Vec<(Arc<str>, u32, f32)>) -> HashSet<u32> {
+fn far_rigs(mut rigs: Vec<(Arc<str>, u32, f32)>) -> HashMap<u32, BTreeSet<Arc<str>>> {
     rigs.retain(|&(_, _, away)| away > MOTION_RANGE && away <= RIG_RANGE);
     rigs.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)));
     let mut sent: HashMap<Arc<str>, usize> = HashMap::new();
-    rigs.into_iter()
-        .filter(|(mod_id, _, _)| {
-            let n = sent.entry(mod_id.clone()).or_default();
+    let mut selected = HashMap::<u32, BTreeSet<Arc<str>>>::new();
+    for (mod_id, actor, _) in rigs {
+        let n = sent.entry(mod_id.clone()).or_default();
+        if *n < MAX_FAR_RIGS {
+            selected.entry(actor).or_default().insert(mod_id);
             *n += 1;
-            *n <= MAX_FAR_RIGS
-        })
-        .map(|(_, actor, _)| actor)
-        .collect()
+        }
+    }
+    selected
 }
 
 /// Whether an actor at `lod` runs on frame `tick`. Actors are staggered by
@@ -1630,7 +1640,7 @@ pub fn motion_prepare(
     if frame.dt <= 0.0 {
         return;
     }
-    let claims = bridge.pose_claims();
+    let mut claims = bridge.pose_claims();
     let movement = bridge.movement_claims();
     let first_person = !control.as_deref().is_some_and(|c| c.own_third_person());
     let sprint = sprinting
@@ -1658,17 +1668,26 @@ pub fn motion_prepare(
             events
         })
         .unwrap_or_default();
+    let rigs = bridge.rigs_by_mod();
     let far = far_rigs(
-        bridge
-            .rigs_by_mod()
-            .into_iter()
-            .filter(|&(_, actor)| actor != PLAYER)
+        claims.iter()
+            .filter(|c| c.actor != PLAYER && c.owner.tier == TierKind::Gameplay)
+            .map(|c| (c.owner.mod_id.clone(), c.actor))
+            .filter(|pair| rigs.contains(pair)).collect::<BTreeSet<_>>().into_iter()
             .filter_map(|(mod_id, actor)| {
                 let feet = phys.npcs.get(&actor).map(|b| b.ch.feet).or_else(|| frame.npc_feet.get(&actor).copied())?;
                 Some((mod_id, actor, frame.distance_of(actor, feet, player.feet)))
             })
             .collect(),
     );
+    for (actor, mods) in &far {
+        if frame.far.get(actor) != Some(mods) {
+            // Never replay an excluded owner's displacement on a skipped frame.
+            frame.last_root.remove(actor);
+        }
+    }
+    frame.far = far;
+    frame.filter_far_claims(&mut claims);
     // Every claimed actor in range, once.
     let mut inputs: HashMap<u32, ActorFrameIn> = HashMap::new();
     let mut unsent: HashMap<u32, &'static str> = HashMap::new();
@@ -1685,7 +1704,7 @@ pub fn motion_prepare(
                 unsent.insert(actor, "it has no walking body and is not drawn");
                 continue;
             };
-            let Some(lod) = frame.lod_of(actor, f, player.feet).or_else(|| far.contains(&actor).then_some(2)) else {
+            let Some(lod) = frame.lod_of(actor, f, player.feet).or_else(|| frame.far.contains_key(&actor).then_some(2)) else {
                 unsent.insert(actor, "it is out of the motion range");
                 continue;
             };
@@ -2634,7 +2653,7 @@ mod tests {
     fn a_rig_is_sent_from_past_the_motion_range_the_nearest_few_of_each_mod() {
         let (a, b): (Arc<str>, Arc<str>) = ("mod-a".into(), "mod-b".into());
         let far = |rigs: &[(&Arc<str>, u32, f32)]| {
-            let mut sent: Vec<u32> = far_rigs(rigs.iter().map(|&(m, actor, away)| (m.clone(), actor, away)).collect()).into_iter().collect();
+            let mut sent: Vec<u32> = far_rigs(rigs.iter().map(|&(m, actor, away)| (m.clone(), actor, away)).collect()).into_keys().collect();
             sent.sort_unstable();
             sent
         };
@@ -2643,6 +2662,23 @@ mod tests {
         // Six of one mod: the nearest four. Those in range do not count, nor the other mod's.
         let crowd = [(&a, 1, 8000.0), (&a, 2, 7000.0), (&a, 3, 6000.0), (&a, 4, 5000.0), (&a, 5, 4500.0), (&a, 6, 8500.0), (&a, 7, 100.0), (&b, 8, 8900.0)];
         assert_eq!(far(&crowd), [2, 3, 4, 5, 8]);
+    }
+
+    #[test]
+    fn a_far_rig_does_not_extend_another_mods_claim() {
+        let bridge = Phase4aBridge::new();
+        for (id, token, actor) in [("a", 1, 7), ("b", 2, 7), ("b", 3, 8)] {
+            bridge.apply_actions(&[Phase4aAction::Command {
+                owner: owner(id), command: claim(token, actor, 1),
+            }]);
+        }
+        let mut claims = bridge.pose_claims();
+        let frame = MotionFrame { far: far_rigs(vec![("a".into(), 7, 5000.)]),
+            ..Default::default() };
+        frame.filter_far_claims(&mut claims);
+        let batches = claims_by_mod(&claims);
+        assert_eq!(batches["a"], [7]);
+        assert_eq!(batches["b"], [8]);
     }
 
     #[test]

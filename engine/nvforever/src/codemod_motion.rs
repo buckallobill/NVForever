@@ -697,7 +697,8 @@ fn pose_finalize(
         actors.last_writes.clear();
         return;
     }
-    let claims = bridge.pose_claims();
+    let mut claims = bridge.pose_claims();
+    frame.filter_far_claims(&mut claims);
     let dt = frame.dt;
     if dt <= 0.0 {
         let MotionActors {
