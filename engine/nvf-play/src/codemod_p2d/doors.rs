@@ -62,6 +62,10 @@ struct Trip {
     travel: Travel,
     origin: u32,
 }
+struct Follow {
+    travel: Travel,
+    replica: Option<(Mount, RiderArrival)>,
+}
 type Projection = (u32, [f32; 3]);
 #[derive(Default)]
 pub(super) struct State {
@@ -90,10 +94,9 @@ pub(super) struct State {
     arrivals: Vec<(u32, crate::coop_vehicles::Msg, HandleToken)>,
     outgoing: Option<(HandleToken, u32, [f32; 3], [f32; 4])>,
     remote: std::collections::VecDeque<(HandleToken, u32, u8, u32)>,
-    follow: Option<Travel>,
+    follow: Option<Follow>,
     /// Co-op guest: the last trip asked for to stay with the host's vehicle.
     followed: Option<Travel>,
-    replica: Option<(Mount, u32, [f32; 3], [f32; 4])>,
     pub(super) here: Option<SavedObjectSpace>,
     pub(super) worlds: BTreeMap<HandleToken, u32>,
 }
@@ -181,6 +184,9 @@ impl State {
     /// The session changed: nothing is left to follow.
     pub(super) fn forget_follow(&mut self) {
         (self.follow, self.followed) = (None, None);
+        if self.pending.as_ref().is_some_and(|p| p.event.phase == "replica") {
+            self.pending = None;
+        }
     }
     /// A trip under way whose travel has gone out, taking `token` to `to`.
     #[cfg(test)]
@@ -261,6 +267,9 @@ impl State {
             .is_some_and(|p| p.mount.riders.contains_key(&id))
     }
     pub(super) fn remove(&mut self, t: HandleToken) {
+        if self.follow.as_ref().and_then(|f| f.replica.as_ref()).is_some_and(|(m, _)| m.token == t) {
+            self.follow = None;
+        }
         if self.ride.is_some_and(|r| r.token == t) {
             self.ride = None;
         }
@@ -1622,7 +1631,7 @@ impl Phase2dBridge {
         id: &str,
         arrival: RiderArrival,
     ) {
-        let RiderArrival { door, world, pos, rot, feet } = arrival;
+        let RiderArrival { world, rot, feet, .. } = arrival;
         let mut st = self.lock();
         if !st.coop_guest_mode {
             return;
@@ -1650,13 +1659,15 @@ impl Phase2dBridge {
             || Quat::from_array(rot) * Vec3::Y,
             |m| m.forward(rot),
         );
-        st.doors.replica = local.filter(|m| m.phys.is_none()).map(|m| (m, door, pos, rot));
-        st.doors.follow = Some(Travel {
-            world: Some(world),
-            interior: None,
-            feet,
-            heading_deg: forward.x.atan2(forward.y).to_degrees(),
-            pitch_deg: None,
+        st.doors.follow = Some(Follow {
+            travel: Travel {
+                world: Some(world),
+                interior: None,
+                feet,
+                heading_deg: forward.x.atan2(forward.y).to_degrees(),
+                pitch_deg: None,
+            },
+            replica: local.filter(|m| m.phys.is_none()).map(|m| (m, arrival)),
         });
     }
 }
@@ -1755,12 +1766,15 @@ impl Phase2dBridge {
         let Some(s) = seat.and_then(|i| v.spec.seats.get(i)) else { return false };
         let feet = transform_point(pos, rot, s.local_pos);
         let forward = Quat::from_array(rot) * Vec3::Y;
-        st.doors.follow = Some(Travel {
-            world: Some(world),
-            interior: None,
-            feet,
-            heading_deg: forward.x.atan2(forward.y).to_degrees(),
-            pitch_deg: None,
+        st.doors.follow = Some(Follow {
+            travel: Travel {
+                world: Some(world),
+                interior: None,
+                feet,
+                heading_deg: forward.x.atan2(forward.y).to_degrees(),
+                pitch_deg: None,
+            },
+            replica: None,
         });
         true
     }
@@ -1773,6 +1787,44 @@ pub(crate) struct RiderArrival {
     pub(crate) pos: [f32; 3],
     pub(crate) rot: [f32; 4],
     pub(crate) feet: [f32; 3],
+}
+
+impl Phase2dState {
+    /// The screen may have held this request across a dismount or a new ride.
+    fn take_follow(&mut self, sim: &SimState, here: Location) -> Option<Travel> {
+        let Follow { travel, replica } = self.doors.follow.take()?;
+        if let Some((old, arrival)) = replica {
+            if here.interior.is_some() || self.doors.ride.is_some_and(|r| r.token != old.token)
+                || self.vehicles.values().any(|v| v.seats.contains(&Some(PLAYER_REF)))
+            {
+                return None;
+            }
+            let mount = self.mount_for(old.token, PLAYER_REF)?;
+            if mount.owner != old.owner || mount.persist_id != old.persist_id || mount.kind() != old.kind() {
+                return None;
+            }
+            let (from_cell, to_cell, to_worldspace) = link(sim, arrival.door, here.world)?;
+            if travel.world != Some(to_worldspace) {
+                return None;
+            }
+            let event = DoorEvent {
+                token: mount.token,
+                kind: mount.kind(),
+                persist_id: mount.persist_id.clone(),
+                door: arrival.door,
+                from_cell,
+                to_cell,
+                to_worldspace,
+                phase: "replica",
+                pos: arrival.pos,
+                rot: arrival.rot,
+                seat_pos: travel.feet,
+            };
+            self.doors.pending = Some(Trip { departed: false, mount, event, travel, origin: here.world });
+        }
+        self.doors.followed = Some(travel);
+        Some(travel)
+    }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -1812,32 +1864,7 @@ pub(crate) fn remote_doors(
     let (trip, project, driver_actor) = {
         let mut st = b.lock();
         if st.coop_guest_mode {
-            if let Some(t) = st.doors.follow.take() {
-                st.doors.followed = Some(t);
-                if let Some((mount, door, pos, rot)) = st.doors.replica.take() {
-                    if let Some((from_cell, to_cell, to_worldspace)) = link(sim, door, here.world) {
-                        let event = DoorEvent {
-                            token: mount.token,
-                            kind: mount.kind(),
-                            persist_id: mount.persist_id.clone(),
-                            door,
-                            from_cell,
-                            to_cell,
-                            to_worldspace,
-                            phase: "replica",
-                            pos,
-                            rot,
-                            seat_pos: t.feet,
-                        };
-                        st.doors.pending = Some(Trip {
-                            departed: false,
-                            mount,
-                            event,
-                            travel: t,
-                            origin: here.world,
-                        });
-                    }
-                }
+            if let Some(t) = st.take_follow(sim, here) {
                 send(t)
             }
             return;
@@ -2385,10 +2412,10 @@ pub(crate) mod tests {
         assert!(bridge.lock().doors.follow.is_none());
         bridge.follow_declared("test", id, arrival);
         let st = bridge.lock();
-        let follow = st.doors.follow.unwrap();
+        let follow = st.doors.follow.as_ref().unwrap().travel;
         assert_eq!(follow.feet, *feet);
         assert!((follow.heading_deg - 90.).abs() < 0.001);
-        assert_eq!(st.doors.replica.as_ref().unwrap().0.token, token);
+        assert_eq!(st.doors.follow.as_ref().unwrap().replica.as_ref().unwrap().0.token, token);
     }
 
     /// Door 42 in worldspace 1 leads to door 43 in worldspace 2.
@@ -2464,6 +2491,49 @@ pub(crate) mod tests {
         assert_eq!(st.doors.remote.pop_front().unwrap().2, 2);
         assert_eq!(st.doors.remote.pop_front().unwrap().2, 3);
         assert!(st.doors.remote.is_empty());
+    }
+
+    #[test]
+    fn a_deferred_rig_arrival_cannot_borrow_a_cars_travel() {
+        let (bridge, car) = seated_player();
+        let token = HandleToken::new(7).unwrap();
+        let owner = super::super::tests::owner("test");
+        let rot = Quat::IDENTITY.to_array();
+        let sim = gate_between_two_worlds();
+        let here = Location { world: 1, interior: None };
+        bridge.engine_dismount_actor(car, PLAYER_REF);
+        {
+            let mut st = bridge.lock();
+            st.coop_guest_mode = true;
+            st.doors.configure(owner.clone(), token, true, 4.);
+            st.doors.rigs.insert(token, ([0.; 3], rot, 1.));
+            st.doors.rider(owner.clone(), token, PLAYER_REF, Some([0.; 3]));
+        }
+        let arrival = RiderArrival { door: 42, world: 2, pos: [0.; 3], rot, feet: [0.; 3] };
+        bridge.follow_declared("test", "", arrival);
+        assert!(bridge.lock().doors.follow.as_ref().unwrap().replica.is_some());
+        bridge.lock().doors.rider(owner.clone(), token, PLAYER_REF, None);
+        assert!(bridge.follow_vehicle_door(car, 3, [100., 0., 0.], rot, Some(1)));
+        let travel = bridge.lock().take_follow(&sim, here).unwrap();
+        assert_eq!((travel.world, travel.feet), (Some(3), [120., 0., 25.]));
+        assert!(bridge.lock().doors.pending.is_none());
+
+        bridge.lock().doors.rider(owner.clone(), token, PLAYER_REF, Some([0.; 3]));
+        bridge.follow_declared("test", "", RiderArrival { world: 3, ..arrival });
+        assert!(bridge.lock().take_follow(&sim, here).is_none());
+        bridge.follow_declared("test", "", arrival);
+        bridge.lock().doors.rider(owner.clone(), token, PLAYER_REF, None);
+        assert!(bridge.lock().take_follow(&sim, here).is_none());
+        bridge.lock().doors.rider(owner, token, PLAYER_REF, Some([0.; 3]));
+        bridge.follow_declared("test", "", arrival);
+        assert_eq!(bridge.lock().take_follow(&sim, here).unwrap().world, Some(2));
+        assert!(bridge.lock().doors.pending.is_some());
+        bridge.set_coop_guest_mode(false);
+        assert!(bridge.lock().doors.pending.is_none());
+        bridge.set_coop_guest_mode(true);
+        bridge.follow_declared("test", "", arrival);
+        bridge.set_coop_guest_mode(false);
+        assert!(bridge.lock().take_follow(&sim, here).is_none());
     }
 
     #[test]
@@ -2641,7 +2711,7 @@ pub(crate) mod tests {
         assert!(b.vehicles_snapshot().is_empty());
         let hidden = b.hidden_moving_car(|net| net == 42).unwrap();
         assert!(b.follow_vehicle_door(hidden, 2, pos, rot, Some(1)));
-        let trip = b.lock().doors.follow.take().unwrap();
+        let trip = b.lock().doors.follow.take().unwrap().travel;
         assert_eq!((trip.world, trip.feet), (Some(2), [1020., 200., 75.]));
         assert!(b.lock().doors.follow.is_none());
     }
