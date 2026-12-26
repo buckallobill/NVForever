@@ -1079,10 +1079,10 @@ pub(crate) fn watch(
     // The game can replace a rise with a second knockdown, including during hand-over.
     if rt.game.is_dead(me) || death.down() {
         kd.cancel_rise();
-    } else if knocked.is_some_and(|k| k.lying()) {
-        if kd.fall_again(phys.as_deref().is_some_and(|p| p.world.careful_falls())) {
-            rt.game.stop_idle(me);
-        }
+    } else if knocked.is_some_and(|k| k.lying())
+        && kd.fall_again(phys.as_deref().is_some_and(|p| p.world.careful_falls()))
+    {
+        rt.game.stop_idle(me);
     }
     // Killed while down, or the knockdown gone (a load, ResurrectActor): let go.
     if kd.down.is_some() && (rt.game.is_dead(me) || death.down() || knocked.is_none()) {
