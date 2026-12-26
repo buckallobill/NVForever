@@ -717,6 +717,11 @@ impl Launch {
             .is_some_and(|p| p.manifest.permissions.contains("vehicles.control")))
     }
 
+    pub(crate) fn provides_vehicles(&self, id: &str) -> bool {
+        self.plan.order.iter().any(|active| active == id)
+            && self.discovery.packages.get(id).is_some_and(|p| p.manifest.permissions.contains("vehicles.control"))
+    }
+
     pub fn set_phase2d_bridge(&mut self, bridge: crate::codemod_p2d::Phase2dBridge) {
         self.phase2d = Some(bridge);
     }

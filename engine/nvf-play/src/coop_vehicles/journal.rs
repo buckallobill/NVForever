@@ -95,6 +95,8 @@ impl Packet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Step {
     Asking,
+    /// A store given up that does not fit back into the pack yet.
+    Refund,
     Offered,
     Accepted,
     Done(Groups),
@@ -109,6 +111,12 @@ struct Row {
     born: u64,
     step: Step,
     peer_saved: bool,
+    /// In a save: its units are in the pack too ([`Row::owed`]).
+    #[serde(default)]
+    projected: bool,
+    /// In a save: the vehicle this store went into is not in it.
+    #[serde(default)]
+    omitted: bool,
     #[serde(skip)]
     saved: bool,
     #[serde(skip)]
@@ -129,7 +137,7 @@ impl Row {
             id, ask, host, peer, born: now(), saved: false, peer_saved: false,
             ticket: if host { nvf_coop::net::new_token() } else { 0 },
             step: if host { Step::Offered } else { Step::Asking },
-            last: Some(Instant::now()), polls: 0, confirmed: false,
+            last: Some(Instant::now()), polls: 0, confirmed: false, projected: false, omitted: false,
         }
     }
 
@@ -148,21 +156,49 @@ impl Row {
     // again. Only while it is open whether the units arrived: once the other
     // side has said so, they are its own, saved or not. Two players who stop for
     // a week after a trip would find everything they shared a second time else.
-    // A save holds the same units, for a game that does not know the journal.
     fn recovery(&self) -> Groups {
+        if matches!(self.step, Step::Done(_)) && (!self.host || self.confirmed) {
+            return Vec::new();
+        }
+        self.owed()
+    }
+
+    // The source's units until the other side's save is known to hold them. A save
+    // has them in the pack too, for a game that does not know the journal or has its
+    // mod off: the other side may have ended without a save, whatever it said.
+    fn owed(&self) -> Groups {
         if self.peer_saved {
             return Vec::new();
         }
         match (&self.step, self.host, self.ask.store) {
-            (Step::Done(g), true, None) if !self.confirmed => g.clone(),
-            (Step::Asking | Step::Accepted, false, Some(e)) => vec![(e, self.ask.count)],
+            (Step::Done(g), true, None) | (Step::Done(g), false, Some(_)) => g.clone(),
+            (Step::Asking | Step::Refund | Step::Accepted, false, Some(e)) => vec![(e, self.ask.count)],
             _ => Vec::new(),
         }
+    }
+
+    // The mod whose vehicle this is, out of its [`key`].
+    fn provider(&self) -> Option<&str> {
+        let (n, rest) = self.ask.car.split_once(':')?;
+        let n = n.parse::<usize>().ok()?;
+        let name = rest.get(n..)?;
+        let name = name.strip_prefix(":0:").or_else(|| name.strip_prefix(":1:"))?;
+        rest.get(..n).filter(|id| !id.is_empty() && !name.is_empty())
     }
 
     // Every answer that could change anything has been given.
     fn settled(&self) -> bool {
         self.confirmed && matches!(self.step, Step::Done(_))
+    }
+
+    // Whether the host may still have something to tell this guest. A confirmed take
+    // waits for the guest's own save, or a new link; a store for the host's save.
+    fn unanswered(&self) -> bool {
+        match &self.step {
+            Step::Accepted => true,
+            Step::Done(g) => !self.confirmed || self.ask.store.is_some() && !self.peer_saved && !g.is_empty(),
+            _ => false,
+        }
     }
 
     fn poll_wait(&self) -> Duration {
@@ -354,7 +390,7 @@ impl Journal {
         }
         self.sweep = Some(at);
         let wall = now();
-        if !self.rows.values().any(|r| r.step == Step::Asking || wall.saturating_sub(r.born) >= WEEK) {
+        if !self.rows.values().any(|r| matches!(r.step, Step::Asking | Step::Refund) || wall.saturating_sub(r.born) >= WEEK) {
             for r in self.rows.values_mut().filter(|r| r.step == Step::Offered && (force || r.timed_out(at))) {
                 r.step = Step::Done(Vec::new());
             }
@@ -366,18 +402,20 @@ impl Journal {
 
     fn expire(&mut self, guest: &mut GuestTrunks, inv: &mut fnv_sim::Inventory, at: Instant, wall: u64, force: bool) {
         self.rows.retain(|id, r| {
+            if r.step == Step::Refund {
+                return !give(inv, r.ask.base, &r.recovery());
+            }
             let old = wall.saturating_sub(r.born) >= WEEK;
             if force || old || r.timed_out(at) {
                 if r.step == Step::Offered {
                     r.step = Step::Done(Vec::new());
                 }
                 if r.step == Step::Asking {
-                    if !give(inv, r.ask.base, &r.recovery()) {
-                        return true;
-                    }
+                    // Given up whether it fits or not: no late Ready may take it on.
                     guest.out.retain(|m| !matches!(m, Msg::Journal(Packet::Ask(k, _)) if k == id));
                     guest.say(Msg::Cancel { req: id.req });
-                    return false;
+                    r.step = Step::Refund;
+                    return !give(inv, r.ask.base, &r.recovery());
                 }
             }
             if old {
@@ -403,7 +441,7 @@ impl Journal {
         use std::ops::Bound::{Excluded, Unbounded};
         let start = self.cursor.map_or(Unbounded, Excluded);
         let keys: Vec<_> = self.rows.range((start, Unbounded)).chain(self.rows.iter().take_while(|(id, _)| Some(**id) <= self.cursor))
-            .filter(|(_, r)| !r.host && r.step != Step::Asking && !(r.confirmed && r.saved && r.peer_saved)
+            .filter(|(_, r)| !r.host && r.unanswered()
                 && r.last.is_none_or(|t| at.saturating_duration_since(t) >= r.poll_wait()))
             .take(8).map(|(&id, _)| id).collect();
         for id in keys {
@@ -465,11 +503,26 @@ fn withdraw(inv: &mut fnv_sim::Inventory, a: &Proposal) -> Groups {
 }
 
 impl Journal {
-    pub(super) fn receive_host(&mut self, peer: u8, packet: Packet, trunks: &HostTrunks, store: &mut HostStore<'_>) -> Option<Packet> {
+    pub(super) fn receive_host(&mut self, peer: u8, packet: Packet, trunks: &HostTrunks, store: &mut HostStore<'_>) -> Option<(Packet, bool)> {
         let bridge = store.bridge;
-        self.host(peer, packet,
+        let mut changed = false;
+        let reply = self.host(peer, packet,
             |id, a| trunks.views(peer, id.net) && bridge.trunk_identity(id.net).as_deref() == Some(a.car.as_str()),
-            |id, a| store.commit_group(trunks, id, a))
+            |id, a| {
+                let groups = store.commit_group(trunks, id, a);
+                changed = !groups.is_empty();
+                groups
+            })?;
+        Some((reply, changed))
+    }
+
+    /// Whether this answer may put something into the pack, or is the first to refuse.
+    pub(super) fn may_credit(&self, p: &Packet) -> bool {
+        match p {
+            Packet::Ready(id, 0) => self.rows.get(id).is_some_and(|r| r.step == Step::Asking),
+            Packet::Decision(id, ..) => self.rows.get(id).is_some_and(|r| r.step == Step::Accepted),
+            _ => false,
+        }
     }
 
     pub(super) fn receive_guest(&mut self, packet: Packet, guest: &mut GuestTrunks, sim: &mut crate::sim::SimState) -> Option<(u64, i32)> {
@@ -494,17 +547,25 @@ impl Journal {
 pub(crate) type WrittenTrunks = Vec<(Id, u64)>;
 
 fn restored(value: &serde_json::Value) -> Journal {
+    restore_rows(value, |_, _| true)
+}
+
+/// The rows of a save that hold together. `keep` gets each with the units it put into the
+/// saved pack, named as the pack names them: a removed plugin's owner is still in both.
+fn restore_rows(value: &serde_json::Value, mut keep: impl FnMut(&mut Row, Groups) -> bool) -> Journal {
     let mut j = Journal::default();
     let Some(rows) = value.as_array().filter(|rows| rows.len() <= CAP) else { return j };
     for value in rows {
         let Ok(mut r) = serde_json::from_value::<Row>(value.clone()) else { continue };
+        let projected = if std::mem::take(&mut r.projected) { r.owed() } else { Vec::new() };
         let clear_missing = |e: &mut Extra| {
             e.owner = e.owner.filter(|id| !fnv_save::is_gone(id.0));
         };
         if let Some(e) = &mut r.ask.store {
             clear_missing(e);
         }
-        if r.id.run == 0 || r.id.net == 0 || r.id.req == 0 || r.ticket == 0 || !r.ask.valid() {
+        if r.id.run == 0 || r.id.net == 0 || r.id.req == 0 || !r.ask.valid()
+            || (r.ticket == 0) != (r.step == Step::Refund) || j.rows.contains_key(&r.id) {
             continue;
         }
         match &mut r.step {
@@ -513,8 +574,9 @@ fn restored(value: &serde_json::Value) -> Journal {
                 if !r.ask.accepts(groups) {
                     continue;
                 }
-                r.saved = true;
+                r.saved = !r.omitted;
             }
+            Step::Refund if !r.host && !r.peer_saved && r.ask.store.is_some() => {}
             Step::Accepted if !r.host && !r.peer_saved => {}
             _ => continue,
         }
@@ -522,9 +584,20 @@ fn restored(value: &serde_json::Value) -> Journal {
             r.confirmed = false;
         }
         r.born = r.born.min(now());
-        j.rows.entry(r.id).or_insert(r);
+        if keep(&mut r, projected) {
+            j.rows.insert(r.id, r);
+        }
     }
     j
+}
+
+/// Whether a store went into a vehicle that is not among the saved ones. Such a save
+/// is no proof that the units are kept.
+fn missing_destination(r: &Row, section: Option<&fnv_save::CodemodVehiclesSection>) -> bool {
+    r.host && r.ask.store.is_some() && matches!(&r.step, Step::Done(g) if !g.is_empty())
+        && !section.is_some_and(|s| s.vehicles.iter().any(|v| {
+            key(&v.mod_id, v.object.as_ref().map(|o| o.persist_id.as_str()), &v.vehicle_key) == r.ask.car
+        }))
 }
 
 impl CoopVehicles {
@@ -534,57 +607,58 @@ impl CoopVehicles {
         Msg::Journal(Packet::Ask(id, Proposal { car, base, count: 2, store: Some(e) }))
     }
 
-    /// The journal into a save. Never a reason not to save: what it cannot
-    /// write is left out with a warning.
+    /// The journal into a save. Never a reason not to save: what does not fit
+    /// into the pack is in the journal alone.
     pub(crate) fn save_trunks(&self, body: &mut crate::save::SaveBody) {
         body.engine.extra.remove(KEY);
-        if self.journal.rows.is_empty() {
-            return;
-        }
+        body.shared_trunks_v1 = None;
         // Old readers see unacknowledged units in the source player's pack.
         // New readers take them out again before the scripts see the save.
         let mut rows = Vec::new();
-        for r in self.journal.rows.values() {
-            let fallback = r.recovery();
-            let held = fallback.is_empty()
-                || body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut())
-                    .is_some_and(|inv| give(inv, r.ask.base, &fallback));
-            if !held {
-                warn!("vehicle share: {} units of {} on their way are not in this save", total(&fallback), r.ask.base);
-            } else if !matches!(r.step, Step::Asking | Step::Offered) {
-                // Those two have moved nothing: in the save they never began.
-                rows.push(r);
+        for mut r in self.journal.rows.values().cloned() {
+            let owed = r.owed();
+            r.projected = !owed.is_empty()
+                && body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut())
+                    .is_some_and(|inv| give(inv, r.ask.base, &owed));
+            if !owed.is_empty() && !r.projected {
+                warn!("vehicle share: no room for {} units of {}, only the journal has them in this save", total(&owed), r.ask.base);
             }
+            match r.step {
+                // Nothing moved, or all of it is back: in the save it never began.
+                Step::Offered => continue,
+                Step::Asking | Step::Refund if r.projected || owed.is_empty() => continue,
+                Step::Asking => r.step = Step::Refund,
+                _ => {}
+            }
+            r.omitted |= !r.saved && missing_destination(&r, body.codemod_vehicles_v1.as_ref());
+            rows.push(r);
         }
         match serde_json::to_value(&rows) {
             Ok(_) if rows.is_empty() => {}
-            Ok(v) => {
-                body.engine.extra.insert(KEY.into(), v);
-            }
+            Ok(v) => body.shared_trunks_v1 = Some(v),
             Err(e) => warn!("vehicle share: the trunk journal is not in this save: {e}"),
         }
     }
 
-    pub(crate) fn unproject(body: &mut crate::save::SaveBody, vehicles: bool) {
-        let Some(value) = body.engine.extra.get(KEY) else { return };
-        if !vehicles {
-            body.engine.extra.remove(KEY);
-            return;
-        }
-        let mut journal = restored(value);
-        journal.rows.retain(|_, r| {
-            let fallback = r.recovery();
+    /// The journal out of a loaded save, and the copies it put into the pack. A row whose
+    /// mod does not run (`enabled`) goes and leaves its copy.
+    pub(crate) fn unproject(body: &mut crate::save::SaveBody, enabled: impl Fn(&str) -> bool) {
+        body.engine.extra.remove(KEY);
+        let Some(value) = body.shared_trunks_v1.take() else { return };
+        let journal = restore_rows(&value, |r, fallback| {
+            if !r.provider().is_some_and(&enabled) {
+                return false;
+            }
+            r.omitted |= missing_destination(r, body.codemod_vehicles_v1.as_ref());
             if fallback.is_empty() {
                 return true;
             }
             let Some(inv) = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).and_then(|p| p.inventory.as_mut()) else { return false };
-            let mut next = inv.clone();
-            if !fallback.into_iter().all(|(e, n)| remove_exact(&mut next, r.ask.base, e, n)) {
-                return false;
-            }
-            *inv = next;
-            true
+            inv.try_remove_groups(r.ask.base, &fallback)
         });
+        if journal.rows.is_empty() {
+            return;
+        }
         body.engine.extra.insert(KEY.into(), serde_json::to_value(journal.rows.values().collect::<Vec<_>>()).unwrap_or_default());
     }
 
@@ -598,12 +672,12 @@ impl CoopVehicles {
         }
     }
 
-    pub(crate) fn written_trunks(engine: &fnv_save::EngineSnapshot) -> WrittenTrunks {
-        engine.extra.get(KEY).map(|v| restored(v).rows.into_values()
+    pub(crate) fn written_trunks(body: &crate::save::SaveBody) -> WrittenTrunks {
+        body.shared_trunks_v1.as_ref().map(|v| restored(v).rows.into_values()
             .filter(|r| r.saved).map(|r| (r.id, r.ticket)).collect()).unwrap_or_default()
     }
 
-    pub(crate) fn mark_written(&mut self, written: &WrittenTrunks) {
+    pub(crate) fn mark_written(&mut self, written: &[(Id, u64)]) {
         for &(id, ticket) in written {
             if let Some(r) = self.journal.rows.get_mut(&id).filter(|r| r.ticket == ticket && matches!(r.step, Step::Done(_))) {
                 if !r.saved {
@@ -617,20 +691,6 @@ impl CoopVehicles {
             }
         }
     }
-}
-
-pub(super) fn remove_exact(inv: &mut fnv_sim::Inventory, base: FormId, extra: Extra, n: i32) -> bool {
-    let held = inv.take_group(base, extra);
-    if held < n {
-        if held > 0 {
-            inv.add_extra(base, held, extra);
-        }
-        return false;
-    }
-    if held > n {
-        inv.add_extra(base, held - n, extra);
-    }
-    true
 }
 
 #[cfg(test)]
@@ -845,14 +905,14 @@ mod tests {
         let mut share = CoopVehicles::default();
         let untouched = serde_json::to_vec(&body).unwrap();
         share.save_trunks(&mut body);
-        CoopVehicles::unproject(&mut body, true);
+        CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(serde_json::to_vec(&body).unwrap(), untouched, "no shared trunk used: nothing written or read");
         let (mut h, g, ready) = offered(true);
         share.journal = g;
         // Not accepted yet: in the save it never began, and the units are in the pack.
         let mut early = body.clone();
         share.save_trunks(&mut early);
-        assert!(!early.engine.extra.contains_key(KEY));
+        assert!(early.shared_trunks_v1.is_none());
         assert_eq!(early.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().count(ITEM), 5);
         let mut pack = Inventory::new();
         let accept = share.journal.guest(ready, &mut pack).unwrap();
@@ -861,38 +921,106 @@ mod tests {
         let mut raw: crate::save::SaveBody = serde_json::from_slice(&bytes).unwrap();
         let count = |b: &crate::save::SaveBody| b.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap().count(ITEM);
         assert_eq!(count(&raw), 5);
-        CoopVehicles::unproject(&mut raw, false);
+        // Another mod with vehicles does not claim this one's.
+        CoopVehicles::unproject(&mut raw, |id| id == "another");
         assert_eq!(count(&raw), 5);
-        assert!(!raw.engine.extra.contains_key(KEY));
-        CoopVehicles::unproject(&mut body, true);
+        assert!(raw.shared_trunks_v1.is_none() && !raw.engine.extra.contains_key(KEY));
+        // The owner's plugin is gone: the same units go, not the others like them.
+        let mut missing = body.clone();
+        let gone = Extra { owner: Some(FormId(0xFE00_002A)), ..worn() };
+        let unowned = Extra { owner: None, ..worn() };
+        let inv = missing.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        assert_eq!(inv.take_group(ITEM, worn()), 5);
+        inv.add_extra(ITEM, 5, gone);
+        inv.add_extra(ITEM, 5, unowned);
+        missing.shared_trunks_v1.as_mut().unwrap()[0]["ask"]["store"]["owner"] = serde_json::json!(gone.owner);
+        CoopVehicles::unproject(&mut missing, |id| id == "mod");
+        let inv = missing.game.sim.refs[&FormId::PLAYER_REF].inventory.as_ref().unwrap();
+        assert_eq!(inv.groups().collect::<Vec<_>>(), [(ITEM, unowned, 5)]);
+        assert_eq!(restored(&missing.engine.extra[KEY]).rows[&ID].ask.store, Some(unowned));
+        let earlier = CoopVehicles::written_trunks(&body);
+        CoopVehicles::unproject(&mut body, |id| id == "mod");
         assert_eq!(count(&body), 0);
         share.load_trunks(&body.engine);
         assert_eq!(share.journal.rows[&ID].step, Step::Accepted);
-        let earlier = CoopVehicles::written_trunks(&body.engine);
         let result = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
         share.journal.guest(result, &mut pack).unwrap();
         share.mark_written(&earlier);
         assert!(!share.journal.rows[&ID].saved);
         body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory = Some(pack);
         share.save_trunks(&mut body);
+        assert_eq!(count(&body), 5, "three refused, and two the host has not saved");
+        share.mark_written(&CoopVehicles::written_trunks(&body));
+        CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(count(&body), 3);
-        share.mark_written(&CoopVehicles::written_trunks(&body.engine));
         assert!(share.journal.rows[&ID].saved);
         share.load_trunks(&fnv_save::EngineSnapshot::new());
         assert!(share.journal.rows.is_empty());
 
-        // A pending take must survive a downgrade too. Strip only those
-        // two units on a journal load, keeping the three identical ones.
+        // The host's save without the vehicle is no proof that it has the units.
+        share.journal = h;
+        share.save_trunks(&mut body);
+        assert!(CoopVehicles::written_trunks(&body).is_empty());
+        CoopVehicles::unproject(&mut body, |_| true);
+        share.load_trunks(&body.engine);
+        assert!(!share.journal.rows[&ID].saved);
+
+        // A pending take must survive a downgrade too, also one the guest has but
+        // not saved. Strip only those two units on a journal load, keeping the
+        // three identical ones.
         let (mut h, mut g, ready) = offered(false);
         let accept = g.guest(ready, &mut Inventory::new()).unwrap();
-        let _ = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+        let result = h.host(1, accept, |_, _| false, |_, _| vec![(worn(), 2)]).unwrap();
+        let receipt = g.guest(result, &mut Inventory::new()).unwrap();
+        replay(&mut h, receipt).unwrap();
         share.journal = h;
         share.save_trunks(&mut body);
         assert_eq!(count(&body), 5);
-        CoopVehicles::unproject(&mut body, true);
+        CoopVehicles::unproject(&mut body, |_| true);
         assert_eq!(count(&body), 3);
         share.load_trunks(&body.engine);
         assert!(matches!(replay(&mut share.journal, Packet::Poll(ID)), Some(Packet::Decision(_, _, _, true))));
+
+        // No room for the copy: the save is written all the same and the journal has it.
+        let inv = body.game.sim.refs.get_mut(&FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        inv.add(ITEM, i32::MAX - 3);
+        share.save_trunks(&mut body);
+        assert_eq!(count(&body), i32::MAX);
+        CoopVehicles::unproject(&mut body, |_| true);
+        assert_eq!(count(&body), i32::MAX);
+        share.load_trunks(&body.engine);
+        assert_eq!(total(&share.journal.rows[&ID].owed()), 2);
+    }
+
+    #[test]
+    fn a_refund_waits_for_room_across_a_save() {
+        let (_, mut g, ready) = offered(true);
+        let mut pack = Inventory::new();
+        pack.add(ITEM, i32::MAX);
+        let mut out = GuestTrunks::default();
+        g.expire(&mut out, &mut pack, Instant::now(), now(), true);
+        assert_eq!(g.rows[&ID].step, Step::Refund);
+        assert!(g.guest(ready, &mut pack).is_none(), "given up: a late Ready does not take it on");
+        let mut g = reload(&g);
+        pack.remove(ITEM, 5);
+        for _ in 0..2 {
+            g.expire(&mut out, &mut pack, Instant::now(), now(), false);
+        }
+        assert_eq!(pack.count(ITEM), i32::MAX);
+        assert_eq!(pack.take_group(ITEM, worn()), 5);
+        assert!(g.rows.is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_key_names_its_mod() {
+        for (id, object) in [("mod", Some("slot")), ("a:0:b", None), ("wägen", None)] {
+            let r = Row::new(ID, Proposal { car: key(id, object, "cart"), ..ask(true) }, None);
+            assert_eq!(r.provider(), Some(id));
+        }
+        for car in ["cart", "9:mod:0:cart", "0::0:cart", "3:mod:0:", "3:mod:2:cart"] {
+            let r = Row::new(ID, Proposal { car: car.into(), ..ask(true) }, None);
+            assert_eq!(r.provider(), None);
+        }
     }
 
     #[test]
@@ -921,6 +1049,15 @@ mod tests {
         }
         assert_eq!(inv.count(ITEM), 2);
         assert!(g.rows[&ID].confirmed);
+        // Nothing more to ask until its own save is written.
+        g.poll(&mut out, at + Duration::from_secs(60));
+        assert!(out.out.is_empty());
+        let mut share = CoopVehicles { journal: g, ..default() };
+        let ticket = share.journal.rows[&ID].ticket;
+        share.mark_written(&[(ID, ticket)]);
+        share.journal.poll(&mut out, at + Duration::from_secs(61));
+        assert!(matches!(out.out.pop_front(), Some(Msg::Journal(Packet::Poll(ID)))));
+        let g = share.journal;
         let mut next = reload(&g);
         assert!(next.begin(&mut out, ID.net, "cart", ITEM.0, 1, None));
         assert_eq!(next.rows.len(), 2);
@@ -1011,7 +1148,13 @@ mod tests {
         assert!(withdraw(&mut trunk, &ask(false)).is_empty());
         let mut inv = Inventory::new();
         assert!(give(&mut inv, ITEM, &first));
-        assert!(remove_exact(&mut inv, ITEM, Extra::default(), 1));
+        assert!(inv.try_remove_groups(ITEM, &[(Extra::default(), 1)]));
         assert_eq!(inv.groups().collect::<Vec<_>>(), [(ITEM, worn(), 2)]);
+        // All of it or nothing, and what stays keeps its order.
+        let other = Extra { magazine: Some(5), ..worn() };
+        inv.add_extra(ITEM, 1, other);
+        assert!(!inv.try_remove_groups(ITEM, &[(worn(), 1), (other, 2)]));
+        assert!(inv.try_remove_groups(ITEM, &[(worn(), 1)]));
+        assert_eq!(inv.take(ITEM, 1), [(worn(), 1)]);
     }
 }

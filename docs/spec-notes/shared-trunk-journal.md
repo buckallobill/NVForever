@@ -20,3 +20,15 @@ player's pack. Players who lose a game that was not saved lose what was shared s
 A partition or a rollback can leave two copies. A bounded pair of independent
 saves cannot distinguish a lost receipt from a lost destination. No expiry
 or replay may debit an unrelated item to make up the difference.
+
+[design] A save has the journal in a field of its own, shared_trunks_v1, read apart
+from the rest: a damaged or oversized one is dropped and the save loads. It also has a
+source's units in the pack until the other side's save is known to hold them, for a
+game without the journal or with the vehicle's mod off. A game with both takes exactly
+those out again. Where the pack has no room for them the journal alone has them, and a
+save is never refused. In a game without the journal both players can then hold units
+that did arrive.
+
+[design] A store given up that does not fit back into the pack is kept and tried again;
+no late answer takes it on. A host's save without the vehicle is no proof for a store.
+A confirmed take is asked about again only after the guest's own save or on a new link.

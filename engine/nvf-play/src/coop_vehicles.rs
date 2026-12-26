@@ -1432,8 +1432,8 @@ fn host_tick(
             match msg {
                 Msg::Journal(packet) => {
                     if tables.trunk_peers.contains(&from) {
-                        if let Some(reply) = share.journal.receive_host(from, packet, &share.trunks, &mut store) {
-                            touched |= matches!(reply, TrunkPacket::Decision(..));
+                        if let Some((reply, changed)) = share.journal.receive_host(from, packet, &share.trunks, &mut store) {
+                            touched |= changed;
                             send_to(tables, from, &Msg::Journal(reply));
                         }
                     }
@@ -1712,7 +1712,7 @@ fn reconcile_view(share: &mut CoopVehicles, sim: &mut crate::sim::SimState, menu
             // The temporary view added plain units, never another group of
             // the same base already in the character's inventory.
             let exact = sim.world.inventory_mut(FormId::PLAYER_REF)
-                .is_ok_and(|inv| journal::remove_exact(inv, FormId(base), Extra::default(), n));
+                .is_ok_and(|inv| inv.try_remove_groups(FormId(base), &[(Extra::default(), n)]));
             // Put on in the menu, say: out all the same, the host still has them.
             let n = if exact { n } else { sim.world.remove_item(FormId::PLAYER_REF, FormId(base), n).unwrap_or(0) };
             if n > 0 {
@@ -1773,8 +1773,10 @@ fn guest_tick(
                 if !tables.trunk_peers.contains(&0) {
                     continue;
                 }
+                // A repeated answer or a proof changes nothing the menu shows.
+                let credits = share.journal.may_credit(&packet);
                 let refused = share.journal.receive_guest(packet, &mut share.guest, sim);
-                if let Some(view) = &share.view {
+                if let Some(view) = share.view.as_ref().filter(|_| credits) {
                     refresh_menu(menu.as_deref_mut(), sim, Some(view.container));
                     if let Some((_, n)) = refused.filter(|(net, _)| *net == view.net) {
                         if let Some(m) = menu.as_deref_mut().and_then(|a| a.0.as_mut())
