@@ -716,7 +716,16 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
     // loaded again come back now (below: a Leave, then an Enter for one still touching);
     // the rest still count as inside, so their trigger's cell staying away keeps them.
     let back = returning(&mut rt.triggers.away, |t| trigger_cell_loaded(&rt.game, t));
-    let before: BTreeSet<(FormId, FormId)> = rt.triggers.inside.union(&rt.triggers.away).copied().collect();
+    let mut before: BTreeSet<(FormId, FormId)> = rt.triggers.inside.union(&rt.triggers.away).copied().collect();
+    // [design] Losing permission is not a physical exit. Neither a held
+    // overlap nor a Leave may run a script against its new target.
+    before.retain(|&(t, a)| {
+        if rt.game.is_coop_actor(a) {
+            rt.game.trigger_admits(t, a, rt.triggers.from_model.contains(&t))
+        } else {
+            !rt.triggers.stand_ins.contains(&a) || rt.game.coop_shared_triggers().contains(&t) || rt.game.coop_perk_trigger(t)
+        }
+    });
     now.extend(kept_by_stand_ins(&rt.game, &before));
     let ch = trigger_changes(&before, &now);
     let g = &mut rt.game;
@@ -1656,6 +1665,22 @@ mod tests {
             assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0));
             sim.world.get(TRIG_REF).unwrap().pos = [TRIG_AT[0], TRIG_AT[1] - 5000.0, TRIG_AT[2]];
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1));
+        }
+
+        #[test]
+        fn a_revoked_overlap_neither_runs_nor_fires_a_leave() {
+            for down in [false, true] {
+                let (mut state, mut sim, play, phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                let guest = stand_in(rt, &mut sim, TRIG_AT);
+                // Model the previous frame's pair after admission has changed.
+                rt.triggers.inside.insert((PLAIN_REFR, guest));
+                rt.triggers.stand_ins.insert(guest);
+                rt.game.extra.entry(guest).or_default().dead = down;
+                let expected = if down { (0, 0) } else { (1, 0) };
+                assert_eq!(frame(rt, &mut sim, &play, &phys), expected);
+                assert!(!rt.triggers.inside.contains(&(PLAIN_REFR, guest)));
+            }
         }
 
         #[test]
