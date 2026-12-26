@@ -358,6 +358,12 @@ impl Ragdolls {
             .clone()
     }
 
+    /// `skeleton`'s ragdoll, given instead of read from its file.
+    #[cfg(test)]
+    pub(crate) fn give(&mut self, skeleton: &str, data: Ragdoll) {
+        self.cache.insert(fnv_vfs::normalize(skeleton), Some(Arc::new(data)));
+    }
+
     /// The [`Corpse`] of an actor, when its skeleton has a ragdoll and a bone for each
     /// of its bodies; `templates` are the Ragdoll Templates of the armour it wears
     /// ([`worn_templates`]).

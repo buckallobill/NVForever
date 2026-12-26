@@ -13,6 +13,11 @@ const KEY_FRAMES_PER_SECOND: f32 = 30.0;
 /// movement clips' default].
 pub const DEFAULT_FADE: f32 = 0.2;
 
+/// The longest loop, seconds, that holds a pose rather than repeats a movement, and how
+/// near the clip's end it closes ([`IdleKeys::ends_in_pose`]) [design, #9506].
+const POSE_LOOP: f32 = 0.5;
+const POSE_TAIL: f32 = 0.1;
+
 /// What an idle clip's text keys say about playing it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdleKeys {
@@ -59,6 +64,15 @@ impl IdleKeys {
             _ => None,
         };
         IdleKeys { length, loop_range, blend_in: blend_in.unwrap_or(DEFAULT_FADE), blend_out: blend_out.unwrap_or(DEFAULT_FADE) }
+    }
+
+    /// Whether the clip ends in a pose it holds: its loop keys mark a stretch too short to
+    /// be a movement ([`POSE_LOOP`]) at the clip's end ([`POSE_TAIL`]), after a lead-in at
+    /// least that long: Dad's death at Project Purity, `LooseDadsDeath`, 8.00 s with its
+    /// loop from 7.67 to 7.97 s [observed: report R-NXC7T555's log, #9506; design: that
+    /// such a loop is a held pose, and the limits].
+    pub fn ends_in_pose(&self) -> bool {
+        self.loop_range.is_some_and(|(from, to)| to - from <= POSE_LOOP && self.length - to <= POSE_TAIL && from >= POSE_LOOP)
     }
 
     /// The stretch a loop repeats: the keys', else the whole clip.
@@ -161,6 +175,21 @@ impl IdlePlay {
     /// package is over) [design].
     pub fn leave_loop(&mut self) {
         self.passes = Some(1);
+    }
+
+    /// Play to the end of the clip, whatever is left of its loop, and hold the last pose
+    /// there for `seconds` before the idle ends. Asked again it changes nothing: the hold
+    /// is not made longer [design, #9506].
+    pub fn hold_last_pose(&mut self, seconds: f32) {
+        if self.hold <= 0.0 {
+            (self.passes, self.clamp, self.hold) = (Some(1), false, seconds);
+        }
+    }
+
+    /// Hold the last pose no longer: the idle ends at the end of its clip, now if that is
+    /// past.
+    pub fn let_go(&mut self) {
+        self.hold = 0.0;
     }
 
     /// End now: the idle fades out from where it is.
@@ -313,6 +342,42 @@ mod tests {
         let ended = run(&mut p, 10.0).unwrap();
         assert!((ended - 2.0).abs() < 0.02, "{ended}");
         assert_eq!(p.time(), 2.0);
+    }
+
+    #[test]
+    fn a_short_loop_at_the_end_is_a_held_pose() {
+        let k = |length: f32, loop_range| IdleKeys { length, loop_range, blend_in: 0.2, blend_out: 0.2 };
+        assert!(k(8.0, Some((7.67, 7.97))).ends_in_pose(), "Dad's death (#9506)");
+        assert!(!k(8.0, None).ends_in_pose(), "no loop");
+        assert!(!k(8.0, Some((2.0, 7.97))).ends_in_pose(), "a movement repeated");
+        assert!(!k(8.0, Some((3.0, 3.3))).ends_in_pose(), "the clip goes on after it");
+        assert!(!k(0.3, Some((0.0, 0.3))).ends_in_pose(), "the whole of a short clip");
+    }
+
+    #[test]
+    fn the_last_pose_is_held_for_its_time_and_no_longer() {
+        let dad = IdleKeys { length: 8.0, loop_range: Some((7.67, 7.97)), blend_in: 0.2, blend_out: 0.2 };
+        // Looping until replaced, some passes, or one: all the same once the pose is held.
+        for passes in [None, Some(40), Some(1)] {
+            let mut p = IdlePlay::new(dad, passes);
+            p.advance(0.57);
+            p.hold_last_pose(15.0);
+            assert_eq!(run(&mut p, 14.0), None);
+            assert_eq!((p.time(), p.weight(), p.ended()), (8.0, 1.0, false), "{passes:?}");
+            p.hold_last_pose(15.0);
+            let ended = run(&mut p, 60.0).unwrap();
+            assert!((ended - (23.0 - 14.57)).abs() < 0.05, "asked again it is not held longer: {ended}");
+        }
+        // Let go while it is held: it ends at once. Let go before: at its clip's end.
+        let mut p = IdlePlay::new(dad, None);
+        p.hold_last_pose(15.0);
+        run(&mut p, 10.0);
+        p.let_go();
+        assert!(p.advance(0.01) && p.ended());
+        let mut p = IdlePlay::new(dad, None);
+        p.hold_last_pose(15.0);
+        p.let_go();
+        assert!((run(&mut p, 60.0).unwrap() - 8.0).abs() < 0.02);
     }
 
     #[test]

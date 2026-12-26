@@ -38,25 +38,24 @@ pub trait NvseHudGame {
 }
 
 impl NvseHudGame for Game<'_> {
-    /// Enqueue a ShowOff `SetShowOffOnCornerMessageEventHandler` callback for an
-    /// engine-originated corner notification (such as `AddItem`/`RemoveItem` inventory
-    /// banners from `nvf-play`) without incrementing `hud.corner_queue` (which the
-    /// engine syncs from `CornerMessages::total()`). No-op when no handlers are
-    /// registered [design]. `ITR:OnCornerMessage`'s handlers get the same messages
-    /// (#9041; `nvse_showoff4::corner_handlers_run`).
+    /// A corner message's handlers: ShowOff's `SetShowOffOnCornerMessageEventHandler`
+    /// functions, then `ITR:OnCornerMessage`'s, both inside the call that queued it, for
+    /// every message (MessageEx, MessageExAlt, the engine's own lines, `nvf-play`'s
+    /// corner lines such as `AddItem`'s notice) [observed: o49e_quest_or_challenge_9041,
+    /// both handlers' counts moved together, in the frame, for every message, MessageExAlt
+    /// too (#9310)]. Does not touch `hud.corner_queue` (the engine syncs it from
+    /// `CornerMessages::total()`). Nothing when no handler listens [design]. ShowOff's
+    /// before ITR's [design: the capture counted both, not their order].
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
-        if !self.showoff.corner_handlers.is_empty() {
-            self.showoff.corner_pending.push((text.to_string(), icon.to_string(), seconds));
-        }
-        if self.handled("itr:oncornermessage") {
-            self.other.itr.corner_pending.push((text.to_string(), icon.to_string(), seconds));
-        }
+        self.showoff_corner_message(text, icon, seconds);
+        self.itr_corner_message(text, icon, seconds);
     }
 }
 
 /// The `Game` methods of this module that only this crate uses.
 pub(crate) trait NvseHudOwn {
     fn queue_corner_message(&mut self, text: &str, icon: &str, seconds: f64);
+    fn itr_corner_message(&mut self, text: &str, icon: &str, seconds: f64);
     fn count_corner_message(&mut self);
     fn hud_tick(&mut self);
     fn compass_hostiles(&self) -> Vec<(FormId, f32)>;
@@ -67,17 +66,41 @@ impl NvseHudOwn for Game<'_> {
     /// A corner message joins the queue (MessageEx, ShowMessage without a box)
     /// [documented: GetNumQueuedCornerMessages counts the one shown too; observed: hud1,
     /// three MessageEx calls raise the count by 3 in their frame].
-    /// ShowOff's corner-message handlers get the text, the icon path and the seconds
-    /// (`nvse_showoff4`, run on the next frame).
+    /// ShowOff's and ITR's corner-message handlers get it at once
+    /// ([`NvseHudGame::notify_corner_message`]).
     fn queue_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
         self.notify_corner_message(text, icon, seconds);
         self.count_corner_message();
     }
 
+    /// `ITR:OnCornerMessage`'s handlers for one corner message, run at once, inside the
+    /// call that queued it, every message (a duplicate too) [observed:
+    /// o48a_itr_corner_and_version_9040_9041: a counting handler's count rose by one in
+    /// the frame of each MessageEx, MessageExAlt, a duplicate MessageEx and AddItem,
+    /// before the call returned (#9310)]. A quest's notices are not corner messages: no
+    /// handler ran for "Quest added" or "Quest FAILED" [observed:
+    /// o49e_quest_or_challenge_9041; o48a's count at a quest's completion was the challenge
+    /// line it also shows]. Six arguments: the text, the type, the icon path, the sound
+    /// path, the seconds and the meta value [observed: ELMO 1.2.0's `ln_ELMO.txt` handler
+    /// takes `string text, int type, string icon, string sound, float seconds, int meta`
+    /// (#9041)]. The type and the meta value 0, and an icon or sound that is none `""`
+    /// (ShowOff's `"<void>"`) [observed: o49e, MessageEx and MessageExAlt]. An item notice
+    /// passes its icon and a sound in the original [observed: o49e, `player.AddItem f 7`:
+    /// a 54-character icon path and a 15-character sound]; NVForever passes `""` for the
+    /// sound, its corner lines carry none [design; which sound is not known]. Nothing when
+    /// no handler listens.
+    fn itr_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
+        if !self.handled("itr:oncornermessage") {
+            return;
+        }
+        let args = vec![XVal::Str(text.to_string()), XVal::Num(0.0), XVal::Str(icon.to_string()), XVal::Str(String::new()), XVal::Num(seconds), XVal::Num(0.0)];
+        self.dispatch_event("ITR:OnCornerMessage", args, None);
+    }
+
     /// Increment the corner-message queue count (and arm the headless fallback timer when
-    /// unsynced) without enqueueing ShowOff `corner_pending` callbacks [design]. Used by
-    /// `MessageExAlt` so same-frame `GetNumQueuedCornerMessages` stays accurate without
-    /// changing ShowOff handler dispatch behavior.
+    /// unsynced), without running the handlers [design]. `MessageExAlt` counts with it and
+    /// runs the handlers itself (`Game::notify_corner_message`), so a same-frame
+    /// `GetNumQueuedCornerMessages` stays accurate.
     fn count_corner_message(&mut self) {
         if !self.hud.corner_queue_synced && self.hud.corner_queue == 0 {
             self.hud.corner_until = self.time + CORNER_SECONDS;
@@ -88,7 +111,6 @@ impl NvseHudOwn for Game<'_> {
     /// Each frame (`Game::tick`): the shown corner message ends after its time, and the
     /// weapon changes due take effect.
     fn hud_tick(&mut self) {
-        self.corner_handlers_run();
         if !self.hud.corner_queue_synced && self.hud.corner_queue > 0 && self.time >= self.hud.corner_until {
             self.hud.corner_queue -= 1;
             self.hud.corner_until = self.time + CORNER_SECONDS;
@@ -354,27 +376,26 @@ mod tests {
     }
 
     #[test]
-    fn message_ex_alt_counts_without_enqueueing_showoff_corner_pending() {
+    fn message_ex_alt_counts_and_runs_showoff_corner_handlers_at_once() {
         let f = fixture();
         let mut g = game(&f);
-        g.showoff.corner_handlers.push(XVal::Ref(1));
+        let handler = r#"SetShowOffOnCornerMessageEventHandler 1 (Begin Function {string_var text, int kind, string_var icon, string_var sound, float seconds}
+PrintC "%z|%g|%z|%z|%g" text kind icon sound seconds
+End)"#;
+        g.run_source(handler, RunCtx::default()).unwrap();
 
-        // MessageExAlt increments GetNumQueuedCornerMessages without pushing to ShowOff
-        // corner_pending, while MessageEx still enqueues ShowOff corner_pending.
-        let count = eval(
-            &mut g,
-            "MessageExAlt 3 \"alt notice\"\nSetFunctionValue (GetNumQueuedCornerMessages)",
-        );
+        // MessageExAlt counts in GetNumQueuedCornerMessages and ShowOff's handler hears it
+        // inside the call [observed: o49e, ShowOff 184, #9310].
+        let count = eval(&mut g, "MessageExAlt 3 \"alt notice\"\nSetFunctionValue (GetNumQueuedCornerMessages)");
         assert_eq!(count, 1.0);
-        assert!(g.showoff.corner_pending.is_empty(), "MessageExAlt must not enqueue ShowOff corner_pending");
+        assert_eq!(g.console_out, ["alt notice|0|<void>|<void>|3"]);
 
-        let count2 = eval(
-            &mut g,
-            "MessageEx \"plain notice\"\nSetFunctionValue (GetNumQueuedCornerMessages)",
-        );
+        let count2 = eval(&mut g, "MessageEx \"plain notice\"\nPrintC \"after the call\"\nSetFunctionValue (GetNumQueuedCornerMessages)");
         assert_eq!(count2, 2.0);
-        assert_eq!(g.showoff.corner_pending.len(), 1);
-        assert_eq!(g.showoff.corner_pending[0].0, "plain notice");
+        assert_eq!(g.console_out[1..], ["plain notice|0|<void>|<void>|2", "after the call"]);
+        // Nothing is left for the next frame.
+        g.hud_tick();
+        assert_eq!(g.console_out.len(), 3);
 
         let cleared = eval(&mut g, "ClearMessageQueue\nSetFunctionValue (GetNumQueuedCornerMessages)");
         assert_eq!(cleared, 0.0);
@@ -382,42 +403,68 @@ mod tests {
     }
 
     #[test]
-    fn itr_on_corner_message_gets_each_queued_message_next_frame() {
+    fn itr_on_corner_message_runs_inside_the_queueing_call_for_every_message() {
         let f = fixture();
         let mut g = game(&f);
-        // No listener: nothing is kept (an unmodded game pays nothing).
+        // No listener: nothing runs (an unmodded game pays nothing).
         g.notify_corner_message("before", "", 2.0);
-        assert!(g.other.itr.corner_pending.is_empty());
+        assert!(g.console_out.is_empty());
 
         // ELMO 1.2.0's handler shape (#9041).
         let handler = r#"SetEventHandler "ITR:OnCornerMessage" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}
 PrintC "%z|%g|%z|%z|%g|%g" text type icon sound seconds meta
 End)"#;
         g.run_source(handler, RunCtx::default()).unwrap();
-        eval(&mut g, "MessageEx \"Picked up a stimpak\"\nSetFunctionValue 0");
+        // The handler has run before the call returns: the script reads its output on the
+        // next line [observed: o48a, the count up in the same frame, #9310].
+        eval(&mut g, "MessageEx \"Picked up a stimpak\"\nPrintC \"after the call\"\nSetFunctionValue 0");
+        assert_eq!(g.console_out, ["Picked up a stimpak|0|||2|0", "after the call"]);
+        // A duplicate is sent again, and MessageExAlt's message is sent too [observed: o48a].
+        eval(&mut g, "MessageEx \"Picked up a stimpak\"\nMessageExAlt 5 \"alt probe\"\nSetFunctionValue 0");
+        assert_eq!(g.console_out[2..], ["Picked up a stimpak|0|||2|0", "alt probe|0|||5|0"]);
+        // An engine line (nvf-play's corner) runs them at once too.
         g.notify_corner_message("Critical hit on Radroach's torso", "interface\\icons\\pain.dds", 3.5);
-        assert!(g.console_out.is_empty(), "handlers run on the next frame, not inside the queueing call");
+        assert_eq!(g.console_out[4], "Critical hit on Radroach's torso|0|interface\\icons\\pain.dds||3.5|0");
+        // Nothing is left for the next frame.
         g.hud_tick();
-        assert_eq!(g.console_out, ["Picked up a stimpak|0|||2|0", "Critical hit on Radroach's torso|0|interface\\icons\\pain.dds||3.5|0"]);
-        g.hud_tick();
-        assert_eq!(g.console_out.len(), 2, "each message is sent once");
+        assert_eq!(g.console_out.len(), 5, "each message is sent once");
+    }
+
+    /// A handler that queues a corner message runs itself again inside that call: the
+    /// nesting limit ends it with a script error, never the game.
+    #[test]
+    fn a_corner_handler_that_queues_a_message_is_stopped() {
+        let f = fixture();
+        let mut g = game(&f);
+        for handler in [
+            "SetShowOffOnCornerMessageEventHandler 1 (Begin Function {string_var text, int kind, string_var icon, string_var sound, float seconds}\nMessageEx \"again\"\nEnd)",
+            "SetEventHandler \"ITR:OnCornerMessage\" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}\nMessageExAlt 3 \"again\"\nEnd)",
+        ] {
+            g.run_source(handler, RunCtx::default()).unwrap();
+            g.notify_corner_message("first", "", 2.0);
+            g.showoff.corner_handlers.clear();
+        }
+        assert!(g.hud.corner_queue < 1000, "{}", g.hud.corner_queue);
+        assert_eq!(eval(&mut g, "SetFunctionValue 7"), 7.0, "scripts still run");
     }
 
     #[test]
-    fn notify_corner_message_queues_showoff_without_double_counting_hud_queue() {
+    fn notify_corner_message_runs_showoff_without_double_counting_hud_queue() {
         let f = fixture();
         let mut g = game(&f);
 
         // No handlers registered: no-op (vanilla untouched).
         g.notify_corner_message("Caps (10) added", "", 2.0);
-        assert!(g.showoff.corner_pending.is_empty());
+        assert!(g.console_out.is_empty());
         assert_eq!(g.hud.corner_queue, 0);
 
-        // With a registered handler: queues callback payload without incrementing corner_queue.
-        g.showoff.corner_handlers.push(XVal::Ref(1));
+        // With a registered handler: it runs at once, and corner_queue is not counted.
+        let handler = r#"SetShowOffOnCornerMessageEventHandler 1 (Begin Function {string_var text, int kind, string_var icon, string_var sound, float seconds}
+PrintC "%z|%z|%g" text icon seconds
+End)"#;
+        g.run_source(handler, RunCtx::default()).unwrap();
         g.notify_corner_message("9mm Round (30) added", "", 2.0);
-        assert_eq!(g.showoff.corner_pending.len(), 1);
-        assert_eq!(g.showoff.corner_pending[0], ("9mm Round (30) added".to_string(), String::new(), 2.0));
+        assert_eq!(g.console_out, ["9mm Round (30) added|<void>|2"]);
         assert_eq!(g.hud.corner_queue, 0);
     }
 }

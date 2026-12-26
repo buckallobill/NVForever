@@ -151,6 +151,7 @@ mod distant_lights;
 mod knockouts;
 mod coop;
 mod emote_play;
+mod end_idles;
 mod puppet_pipboy;
 mod puppet_use;
 mod mate_heads;
