@@ -1063,6 +1063,10 @@ pub struct RideToggle {
     wobble_limits: [f32; 2],
     rider_style: Option<RiderStyle>,
     remote_bikes: std::collections::HashMap<Entity, RemoteBike>,
+    /// The bike whose prompt the player on foot has this frame ([`activate`]).
+    aimed: Option<Entity>,
+    /// Co-op guest: who drives the bikes, by the host's word.
+    drivers_elsewhere: std::collections::HashMap<Entity, u32>,
     /// Co-op guest: the bikes the host says somebody drives.
     stand_up_elsewhere: std::collections::HashSet<Entity>,
     /// Co-op guest: the bikes that lie on the ground by the host's pose, and whether somebody
@@ -2096,6 +2100,42 @@ impl RideToggle {
         pose
     }
 
+    /// Who drives `root`, on a co-op guest by the host's word.
+    pub fn set_driver_elsewhere(&mut self, root: Entity, actor: Option<u32>) {
+        match actor {
+            Some(id) => self.drivers_elsewhere.insert(root, id),
+            None => self.drivers_elsewhere.remove(&root),
+        };
+    }
+
+    pub fn clear_drivers_elsewhere(&mut self) {
+        self.drivers_elsewhere.clear();
+    }
+
+    fn riders(&self, root: Entity) -> [Option<u32>; 2] {
+        [self.remote_driver(root).or_else(|| self.drivers_elsewhere.get(&root).copied()), self.pillion(root)]
+    }
+
+    /// The bike `actor` sits on, while it has a seat left: they are part of it for somebody who
+    /// aims at it to get on.
+    fn seat_left_beside(&self, actor: u32) -> Option<Entity> {
+        self.remote_bikes.keys().chain(self.drivers_elsewhere.keys()).chain(self.pillion.keys()).copied().find(|&root| {
+            let riders = self.riders(root);
+            riders.contains(&Some(actor)) && riders.contains(&None)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aimed_for_test(driver: u32) -> Self {
+        let root = Entity::PLACEHOLDER;
+        Self { enabled: true, aimed: Some(root), drivers_elsewhere: [(root, driver)].into(), ..default() }
+    }
+
+    /// Whether the player has the prompt of the bike `actor` sits on.
+    pub fn aimed_past(&self, actor: u32) -> bool {
+        self.enabled && self.aimed.is_some_and(|root| self.riders(root).contains(&Some(actor)))
+    }
+
     /// The bikes that by the host's word somebody drives or that lie on the ground
     /// ([`STAND_LYING_UP`]), on a co-op guest: their stands are up and the host sets their pose.
     pub fn set_stand_up_elsewhere(&mut self, bikes: impl IntoIterator<Item = Entity>) {
@@ -2667,6 +2707,10 @@ fn enabled(ride: Res<RideToggle>) -> bool {
 
 pub struct CodemodRidePlugin;
 
+/// Where a bike takes the prompt and the press that gets the player on or off.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RideActivate;
+
 impl Plugin for CodemodRidePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RideToggle>()
@@ -2708,6 +2752,7 @@ impl Plugin for CodemodRidePlugin {
                     activate
                         .pipe(consume_activate)
                         .in_set(PlaySet::Activation)
+                        .in_set(RideActivate)
                         .after(crate::activate::find_target)
                         .before(crate::quick_loot::follow),
                 )
@@ -7702,11 +7747,15 @@ impl Bikes<'_, '_> {
         filter
             .exclude
             .extend(ride.chassis.values().copied().map(fnv_phys::Key::Ref));
-        let mut nearest = target
-            .0
-            .as_ref()
-            .filter(|t| !ride.chassis.values().any(|id| *id == t.form_id))
-            .map_or(pick::REACH, |t| t.distance.min(pick::REACH));
+        for (root, ..) in &self.roots {
+            for id in ride.riders(root).into_iter().flatten().filter(|&id| ride.seat_left_beside(id).is_some()) {
+                filter.exclude.extend([fnv_phys::Key::Actor(id), fnv_phys::Key::Character(id)]);
+            }
+        }
+        let other = target.0.as_ref().filter(|t| !ride.chassis.values().any(|id| *id == t.form_id));
+        // Somebody who sits on a bike hides the others behind them, not their own.
+        let sat_on = other.and_then(|t| Some((ride.seat_left_beside(t.form_id)?, t.distance)));
+        let mut nearest = other.filter(|_| sat_on.is_none()).map_or(pick::REACH, |t| t.distance.min(pick::REACH));
         if let Some(hit) = phys.ray(eye, dir, nearest, filter) {
             nearest = hit.distance;
         }
@@ -7729,7 +7778,7 @@ impl Bikes<'_, '_> {
                     aabb.center.into(),
                     aabb.half_extents.into(),
                 ) {
-                    if d < nearest {
+                    if d < nearest && sat_on.is_none_or(|(own, at)| root == own || d < at) {
                         nearest = d;
                         chosen = Some((root, d));
                     }
@@ -8387,6 +8436,7 @@ fn activate(
     mut target: ResMut<Target>,
     time: Option<Res<Time>>,
 ) -> bool {
+    ride.aimed = None;
     if let Some(bridge) = rider.vehicles.as_deref().filter(|b| b.uses_held()).cloned() {
         let seated = ride.mounted_root().or(ride.local_pillion)
             .and_then(|root| bikes.handle_tokens.get(root).ok())
@@ -8456,8 +8506,8 @@ fn activate(
         return false;
     };
     let picked = bikes.pick(player, &rider.view, &target, &ride, phys).or_else(|| {
-        let other = target.0.as_ref().is_some_and(|t| !ride.chassis.values().any(|id| *id == t.form_id));
-        if other { None } else { bikes.underfoot(player, &ride) }
+        let other = target.0.as_ref().filter(|t| !ride.chassis.values().any(|id| *id == t.form_id));
+        bikes.underfoot(player, &ride).filter(|(root, _)| other.is_none_or(|t| ride.seat_left_beside(t.form_id) == Some(*root)))
     }).or_else(|| {
         if !ride.coop_guest || target.0.is_some() {
             return None;
@@ -8472,6 +8522,7 @@ fn activate(
     if set_prompt == Some(fnv_codemod::phase2d::VehicleUsePrompt::None) {
         return false;
     }
+    ride.aimed = Some(root);
     if !pressed {
         let steal_decision = entry_decision(&bikes, &rider, root);
         // find_target refreshes the native pick each frame before this system.
@@ -9894,6 +9945,47 @@ mod tests {
         let feet = Vec3::from_array(app.world().resource::<Player>().feet);
         assert!((feet.z - bike.z - 24.0).abs() < 0.01, "{feet} beside {bike}");
         assert!((feet.truncate().distance(bike.truncate()) - GET_OFF_SIDE).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_rider_does_not_hide_their_bike_while_a_seat_is_left() {
+        let (mut app, root, _bridge) = guest_at_bars();
+        let friend = |form_id| Targeted {
+            form_id,
+            name: String::new(),
+            action: Action::Talk,
+            distance: 1.0,
+            source: pick::Source::Bounds,
+            crime: false,
+            empty: false,
+            through: None,
+        };
+        let shown = |app: &mut App, form_id| {
+            app.world_mut().resource_mut::<Target>().0 = Some(friend(form_id));
+            app.update();
+            app.world().resource::<Target>().0.as_ref().unwrap().form_id
+        };
+        let bike = app.world().resource::<RideToggle>().chassis[&root];
+        // At the bars, the back free.
+        assert_eq!(shown(&mut app, 42), bike);
+        assert!(app.world().resource::<RideToggle>().aimed_past(42) && !app.world().resource::<RideToggle>().aimed_past(43));
+        // Somebody who stands in front of it hides it as before.
+        assert_eq!(shown(&mut app, 43), 43);
+        assert!(!app.world().resource::<RideToggle>().aimed_past(42));
+        // Both seats taken: nothing to get on, so the friends keep their own prompt.
+        app.world_mut().resource_mut::<RideToggle>().set_pillion(root, Some(43));
+        assert_eq!(shown(&mut app, 42), 42);
+        assert_eq!(shown(&mut app, 43), 43);
+        // Behind, the bars free.
+        app.world_mut().resource_mut::<RideToggle>().clear_remote_drivers();
+        assert_eq!(shown(&mut app, 43), bike);
+        // On a guest the driver is the one the host names.
+        let mut ride = app.world_mut().resource_mut::<RideToggle>();
+        ride.set_pillion(root, None);
+        ride.set_driver_elsewhere(root, Some(44));
+        assert_eq!(shown(&mut app, 44), bike);
+        app.world_mut().resource_mut::<RideToggle>().clear_drivers_elsewhere();
+        assert_eq!(shown(&mut app, 44), 44);
     }
 
     #[test]

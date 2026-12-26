@@ -1639,6 +1639,7 @@ pub fn drive_passengers(
         if !is_guest {
             ride.set_stand_up_elsewhere([]);
             ride.follow_bikes_elsewhere([]);
+            ride.clear_drivers_elsewhere();
         }
         if !is_host { ride.clear_remote_drivers(); }
     }
@@ -2679,6 +2680,7 @@ fn handle_guest_coop_sync(
                 if let Some(ride) = world_p.ride.as_deref_mut() {
                     let pillion = seat_actors.get(1).copied().flatten();
                     ride.set_pillion(root, pillion);
+                    ride.set_driver_elsewhere(root, seat_actors.first().copied().flatten());
                 }
             }
         }

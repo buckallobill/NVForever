@@ -318,7 +318,7 @@ impl Plugin for CoopSocialPlugin {
             .add_systems(Update, social_aid_trigger.in_set(PlaySet::Input).after(crate::control::read_controls))
             .add_systems(Update, input.in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
             .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks))
-            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).before(crate::activate::activate))
+            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).after(crate::codemod_ride::RideActivate).before(crate::activate::activate))
             .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
             .add_systems(Update, trade_screen.in_set(PlaySet::Ui).after(crate::menu::MenuSystems).after(trade_step))
             .add_systems(Last, report);
@@ -742,7 +742,7 @@ fn target(
     (mut social, combat, script, extra): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     (state, menu, weapon_wheel): MenusUp,
-    (seat, mut ride_kept): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>),
+    (seat, mut ride_kept, bikes): (Option<Res<crate::furniture::PlayerSeat>>, Local<bool>, Option<Res<crate::codemod_ride::RideToggle>>),
 ) {
     let on_ride = ride_takes_activate(&mut ride_kept, seat.is_some_and(|s| s.riding()), input.pressed(Control::Activate));
     let Some(player) = player else { return };
@@ -792,6 +792,13 @@ fn target(
         }
         return;
     };
+    // On a bike the player can get on: the prompt and the press are the bike's.
+    if bikes.is_some_and(|b| b.aimed_past(m.reference)) {
+        if found.0.as_ref().is_some_and(|t| is_stand_in_target(t, &mates)) {
+            found.0 = None;
+        }
+        return;
+    }
     // Something nearer than the other player keeps the prompt.
     if found.0.as_ref().is_some_and(|t| t.distance + 8.0 < d && t.form_id != m.reference) {
         return;
@@ -1660,6 +1667,22 @@ mod tests {
         app.insert_resource(PlayerSeat { hold: Some([0.0; 3]), on: Some(5), seated: true, ..default() });
         press_activate(&mut app);
         assert!(wheel(&app));
+    }
+
+    #[test]
+    fn a_bike_keeps_the_prompt_from_the_player_who_sits_on_it() {
+        use crate::codemod_ride::RideToggle;
+        let mut app = wheel_app(PlayState::Playing);
+        // The other player (77) sits on the bike this one can get on.
+        app.insert_resource(RideToggle::aimed_for_test(77));
+        press_activate(&mut app);
+        assert!(app.world().resource::<crate::activate::Target>().0.is_none());
+        assert!(app.world().resource::<Social>().wheel.is_none(), "the press is the bike's");
+        // Somebody else sits there: this one stands beside it.
+        let mut app = wheel_app(PlayState::Playing);
+        app.insert_resource(RideToggle::aimed_for_test(78));
+        press_activate(&mut app);
+        assert!(app.world().resource::<Social>().wheel.is_some());
     }
 
     #[test]
