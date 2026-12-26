@@ -859,6 +859,13 @@ impl PhysWorld {
     /// cut stay cut: those of the ragdoll it replaces, or of one set aside
     /// ([`PhysWorld::set_ragdoll_aside`]).
     pub fn add_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
+        self.add_ragdoll_for_launch(s, false, false)
+    }
+
+    /// [`PhysWorld::add_ragdoll`] for a body that is given its motion next: thrown as a whole (`rigid`,
+    /// [`PhysWorld::set_ragdoll_rigid_velocity`]) or turned over if it goes fast enough (`tumble`,
+    /// [`PhysWorld::tumble_ragdoll`]). Those swing the limbs themselves, so it is not scattered here.
+    pub fn add_ragdoll_for_launch(&mut self, s: &RagdollStart, rigid: bool, tumble: bool) -> RagdollReport {
         let nodes: Vec<Option<Iso>> = (0..s.ragdoll.bodies.len()).map(|i| s.nodes.get(i).copied()).collect();
         let cut = self.kept_cuts.remove(&s.form_id).or_else(|| self.ragdolls.get(&s.form_id).map(|r| r.cut.clone())).unwrap_or_default();
         let cut: Vec<usize> = cut.into_iter().filter(|&j| j < s.ragdoll.joints.len()).collect();
@@ -866,7 +873,9 @@ impl PhysWorld {
         let data = if s.asleep || !self.careful_falls() { s.ragdoll.clone() } else { fit_anchors(s.ragdoll, &nodes, &cut, s.scale.max(1e-3), self.k) };
         let report = self.build_ragdoll(s.form_id, data, s.scale, s.parts.to_vec(), cut, &nodes, s.velocity, s.asleep, false);
         self.limp_falls(s.form_id);
-        self.scatter_limbs(s.form_id);
+        if !rigid && !(tumble && vec3(s.velocity).length() > TUMBLE_FROM) {
+            self.scatter_limbs(s.form_id);
+        }
         report
     }
 
@@ -2435,6 +2444,16 @@ mod query_refresh_lifecycle_tests {
         // Head is 35 units above pivot: +6 * 35 = +210 u/s forward.
         assert!((vh[0] - 2210.0).abs() < 0.5 && (vh[2] - 200.0).abs() < 0.1, "{vh:?}");
         assert!((wh.y - 6.0).abs() < 1e-4, "{wh:?}");
+        world.set_limp_feel_of_all(Some(crate::LimpFeel::natural()));
+        let fast = RagdollStart { form_id: 0x14, ragdoll: &rag, scale: 1.0, nodes: &[pelvis, head],
+            velocity: [500.0, 0.0, 200.0], parts: &[], asleep: false };
+        world.add_ragdoll_for_launch(&fast, false, true);
+        assert!(world.tumble_ragdoll(0x14, fast.velocity));
+        assert!(!world.limp_flies(0x14));
+        world.add_ragdoll_for_launch(&fast, true, false);
+        assert!(!world.limp_flies(0x14));
+        world.add_ragdoll(&fast);
+        assert!(world.limp_flies(0x14), "the first actual scatter has no cooldown");
     }
 
     #[test]

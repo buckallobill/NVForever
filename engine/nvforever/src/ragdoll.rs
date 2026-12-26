@@ -830,7 +830,8 @@ fn start(
         let built = if ragdolls.fail.contains(&rig.reference) {
             Err("refused by the test aid NVF_PLAY_TEST_RAGDOLL_FAIL".to_string())
         } else {
-            guarded(|| Ok(phys.world.add_ragdoll(&start))).map_err(|e| e.to_string())
+            let tumble = rig.reference == FormId::PLAYER_REF.0 && phys.world.careful_falls();
+            guarded(|| Ok(phys.world.add_ragdoll_for_launch(&start, rigid.is_some(), tumble))).map_err(|e| e.to_string())
         };
         let r = match built {
             Ok(r) => r,
