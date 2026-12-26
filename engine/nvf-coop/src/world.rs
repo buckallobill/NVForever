@@ -971,6 +971,16 @@ mod tests {
         assert_eq!(g.admit_item(2, &ask(1), now + Duration::from_secs(31)), Verdict::Accept);
     }
 
+    /// Why a guest whose syncing screen has yet to ask does not tell of its travel.
+    #[test]
+    fn a_travels_ask_uses_up_the_syncing_screens() {
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let ask = |serial: u32| repl::pack_effects(&[Effect::Sync { serial, done: false }], 1100).remove(0);
+        assert_eq!(g.admit_item(1, &ask(0), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &ask(1), now + Duration::from_millis(500)), Verdict::Drop(Reason::Rate));
+    }
+
     // ---- through the session -----------------------------------------------------
 
     /// Over the in-memory transport: a guest's carry far away and a second syncing ask

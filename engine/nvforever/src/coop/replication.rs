@@ -313,6 +313,8 @@ pub(super) struct Repl {
     summon_arrived: BTreeSet<u8>,
     /// A guest's: the serial of the host's last answer to its `Effect::Sync`.
     pub sync_done: Option<u32>,
+    /// A guest's: its syncing screen is up and has yet to ask (`coop::tells_area`).
+    pub sync_ask_due: bool,
     /// A guest's: when the stream last set each reference's enabled flag. The host's
     /// presence list, made up to two seconds before and paged, does not undo it
     /// (`coop::STREAM_WINS`: references enabled by the stream at a join were disabled
