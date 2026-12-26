@@ -712,6 +712,12 @@ type Waiting = (
     &'static mut Transform,
 );
 
+// The physics builder takes a dense array. A partial rest pose cannot be
+// restored by dropping slots, since the remaining body indices would shift.
+fn rest_for_start(rest: Option<&Vec<Option<Iso>>>, count: usize) -> Option<&[Option<Iso>]> {
+    rest.map(Vec::as_slice).filter(|s| s.len() == count && s.iter().all(Option::is_some))
+}
+
 /// Put waiting corpses' ragdolls in the world where the ground is loaded, and pass on
 /// the frame's shoves.
 fn start(
@@ -746,7 +752,7 @@ fn start(
         }
         let Some(root) = global(rig.nodes[0]) else { continue };
         let scale = root.affine().matrix3.x_axis.length();
-        let stored = ragdolls.rest.get(&rig.reference).filter(|s| s.len() == c.bones.len());
+        let stored = rest_for_start(ragdolls.rest.get(&rig.reference), c.bones.len());
         let nodes: Option<Vec<Iso>> = match stored {
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),
@@ -1550,6 +1556,18 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_rest_pose_falls_back_to_the_skeleton() {
+        let full = vec![Some(Iso::IDENTITY); 2];
+        assert_eq!(rest_for_start(Some(&full), 2), Some(full.as_slice()));
+        assert!(rest_for_start(Some(&full), 3).is_none());
+        for gap in 0..2 {
+            let mut partial = full.clone();
+            partial[gap] = None;
+            assert!(rest_for_start(Some(&partial), 2).is_none());
+        }
+    }
 
     #[test]
     fn a_ragdoll_built_in_another_place_is_not_here() {

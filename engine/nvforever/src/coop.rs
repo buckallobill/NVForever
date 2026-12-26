@@ -3981,6 +3981,15 @@ fn lingering_flags(dead: bool, knocked: bool, seated: bool) -> u8 {
     if dead { npc_flag::DEAD } else if knocked { npc_flag::KNOCKED } else if seated { npc_flag::SEATED } else { 0 }
 }
 
+// A saved body can stay in a guest's area after its walker left simulation.
+// Give the wake-up a full departure window once the hold ends.
+fn keep_lingering(since: &mut Option<f32>, now: f32, held: bool) -> bool {
+    if held {
+        *since = Some(now);
+    }
+    now - *since.get_or_insert(now) < NPC_LINGER
+}
+
 /// How far (level distance, game units) a body held down in a mod's rig, or knocked down,
 /// lies from its character before the guests are told the body's place [design: a fall on
 /// the spot stays as it was].
@@ -3993,9 +4002,9 @@ const BODY_AWAY: f32 = 256.0;
 /// and was not drawn there until it got up [observed in NVForever, 2026-12-25].
 fn at_their_bodies(npcs: &mut [NpcState], bodies: &HashMap<u32, [f32; 3]>, saved: Option<&crate::ragdoll::Ragdolls>) {
     for n in npcs {
-        // A knocked-out actor set aside with its cell has no live physics nodes.
+        // After set-aside both knockouts and corpses have only a saved pose.
         let at = bodies.get(&n.reference).copied().or_else(|| {
-            if !n.has(npc_flag::KNOCKED) {
+            if !n.has(npc_flag::KNOCKED | npc_flag::DEAD) {
                 return None;
             }
             Some(saved?.rest.get(&n.reference)?.iter().flatten().next()?.translation)
@@ -4296,7 +4305,10 @@ fn share_npcs(
         if since.is_none() {
             info!("co-op: {r:08X} not drawn here: sent from where its AI has it for {NPC_LINGER} s");
         }
-        now_secs - *since.get_or_insert(now_secs) < NPC_LINGER
+        let held = knocked(*r)
+            && ragdolls.as_deref().is_some_and(|saved| saved.rest.contains_key(r))
+            && sim.as_deref().is_some_and(|s| s.present(*r));
+        keep_lingering(since, now_secs, held)
     });
     if let Some(res) = residents.as_deref() {
         for (&r, _) in coop.sent_npcs.iter().filter(|(r, _)| !sending.contains(r)) {
@@ -4341,7 +4353,7 @@ fn share_npcs(
     // Let go, the body is the engine's until it gets up, and still lies where it was dragged.
     let mut bodies = motion.as_deref().map(|m| m.stunned_at.clone()).unwrap_or_default();
     if let Some(p) = phys.as_deref() {
-        for n in npcs.iter().filter(|n| n.has(npc_flag::KNOCKED)) {
+        for n in npcs.iter().filter(|n| n.has(npc_flag::KNOCKED | npc_flag::DEAD)) {
             if let Some(at) = p.world.first_ragdoll_node(n.reference) {
                 bodies.insert(n.reference, at);
             }
@@ -7542,6 +7554,18 @@ mod tests {
         g.knockout(FormId(r)).is_some_and(|k| k.lying())
     }
 
+    #[test]
+    fn a_saved_knockout_outlives_linger_and_can_send_its_recovery() {
+        let mut since = None;
+        assert!(keep_lingering(&mut since, 0., true));
+        assert!(keep_lingering(&mut since, 2. * NPC_LINGER, true));
+        assert!(keep_lingering(&mut since, 2. * NPC_LINGER + 0.1, false));
+        assert!(!keep_lingering(&mut since, 3. * NPC_LINGER, false));
+        let mut ordinary = None;
+        assert!(keep_lingering(&mut ordinary, 0., false));
+        assert!(!keep_lingering(&mut ordinary, NPC_LINGER, false));
+    }
+
     /// An NPC dragged far off in a mod's rig is sent at its body; one that only fell over,
     /// or that no mod holds, where its character is.
     #[test]
@@ -7564,6 +7588,23 @@ mod tests {
         at_their_bodies(&mut down, &HashMap::new(), Some(&saved));
         assert_eq!(down[0].feet, dragged);
         assert_eq!(down[1].feet, fell, "up again");
+    }
+
+    #[test]
+    fn a_dead_resident_is_sent_at_its_body_even_after_set_aside() {
+        let origin = [4000., 100., 0.];
+        let rest = [12500., 100., 0.];
+        let mut saved = crate::ragdoll::Ragdolls::default();
+        saved.rest.insert(EDE, vec![Some(fnv_collide::Iso {
+            translation: rest, ..fnv_collide::Iso::IDENTITY
+        })]);
+        let mut actors = [ede_state(origin, npc_flag::DEAD), ede_state(origin, 0)];
+        at_their_bodies(&mut actors, &HashMap::new(), Some(&saved));
+        assert_eq!(actors[0].feet, rest);
+        assert_eq!(actors[1].feet, origin);
+        let live = [12000., 100., 0.];
+        at_their_bodies(&mut actors[..1], &HashMap::from([(EDE, live)]), Some(&saved));
+        assert_eq!(actors[0].feet, live);
     }
 
     /// #6094: a guest's shot knocks the host's ED-E down on the host, so it lies on the

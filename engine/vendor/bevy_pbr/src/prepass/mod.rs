@@ -1430,6 +1430,17 @@ fn nvf_colour_pending(state: &CachedPipelineState) -> bool {
     )
 }
 
+// Rigid attachments and skinned parts both write depth before forward colour.
+// A deferred part writes its colour in the prepass itself.
+fn nvf_forward_colour(
+    deferred: bool,
+    main: Option<&crate::SpecializedMaterialViewPipelineCache>,
+    entity: &MainEntity,
+) -> Option<CachedRenderPipelineId> {
+    if deferred { return None; }
+    main?.get(entity).copied()
+}
+
 pub fn queue_prepass_material_meshes(
     render_mesh_instances: Res<RenderMeshInstances>,
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
@@ -1562,14 +1573,7 @@ pub fn queue_prepass_material_meshes(
                 OpaqueRendererMethod::Auto => unreachable!(),
             };
 
-            // NVForever cold skins: a ready depth pass can occlude the scene
-            // while SetItemPipeline still skips colour. Retry only this skin,
-            // leaving both specializations in place. Deferred writes its colour
-            // in the prepass itself. set_mesh_motion_vector_flags marks all skins.
-            if !deferred
-                && mesh_instance.flags().contains(RenderMeshInstanceFlags::HAS_PREVIOUS_SKIN)
-                && let Some(&id) = main.and_then(|cache| cache.get(visible_entity))
-            {
+            if let Some(id) = nvf_forward_colour(deferred, main, visible_entity) {
                 let state = pipelines.get_render_pipeline_state(id);
                 if nvf_colour_pending(state) {
                     static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -1578,7 +1582,7 @@ pub fn queue_prepass_material_meshes(
                     let pair = (*render_entity, *visible_entity);
                     if *LOG && !view_pending_prepass_mesh_material_queues.prev_frame.contains(&pair) {
                         tracing::info!(
-                            "skin prepass: holding depth pipeline {} for main pipeline {}",
+                            "forward prepass: holding depth pipeline {} for main pipeline {}",
                             pipeline_id.id(), id.id()
                         );
                     }
@@ -1796,6 +1800,17 @@ mod tests {
     use bevy_app::{App, TaskPoolPlugin, Update};
     use bevy_math::Vec3;
     use bevy_transform::components::Transform;
+
+    #[test]
+    fn a_rigid_forward_part_waits_for_its_own_colour_too() {
+        let mut main = crate::SpecializedMaterialViewPipelineCache::default();
+        let part = MainEntity::from(Entity::PLACEHOLDER);
+        let pipeline = CachedRenderPipelineId::new(7);
+        main.insert(part, pipeline);
+        assert_eq!(nvf_forward_colour(false, Some(&main), &part), Some(pipeline));
+        assert_eq!(nvf_forward_colour(true, Some(&main), &part), None);
+        assert_eq!(nvf_forward_colour(false, None, &part), None);
+    }
 
     #[test]
     fn cold_skin_retries_only_while_colour_can_still_arrive() {

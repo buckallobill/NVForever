@@ -2,7 +2,7 @@
 name = "pipeline-cache-write"
 source = "perf/pipeline-cache (2026-11-19): pipelines compile on their own pool, the start's screen draws every mesh unculled to ask for their pipelines, and the composed shaders and the driver's pipeline cache are saved in the home once the pipelines are quiet (engine/nvforever/src/pipeline_disk_cache.rs, pipeline_prewarm.rs; vendor bevy_shader nvf_composed.rs, bevy_render pipeline_cache.rs)"
 areas = ["renderer"]
-paths = ["engine/nvforever/src/pipeline_disk_cache.rs", "engine/nvforever/src/pipeline_prewarm.rs", "engine/vendor/bevy_shader/**", "engine/vendor/bevy_render/src/render_resource/pipeline_cache.rs", "engine/vendor/bevy_render/src/render_resource/nvf_manifest.rs"]
+paths = ["engine/nvforever/src/pipeline_disk_cache.rs", "engine/nvforever/src/pipeline_prewarm.rs", "engine/nvforever/src/pipeline_prewarm/model.rs", "engine/vendor/bevy_shader/**", "engine/vendor/bevy_render/src/render_resource/pipeline_cache.rs", "engine/vendor/bevy_render/src/render_resource/nvf_manifest.rs"]
 # The home may hold what an earlier smoke run saved: only the saving is checked here, the reading in pipeline-cache-read.
 env = { NVFOREVER_HOME = "pipeline-cache-home" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]

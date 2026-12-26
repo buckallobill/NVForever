@@ -1038,6 +1038,14 @@ impl Phase2dBridge {
         }
         self.frozen(trip.mount.token)
     }
+    /// A restart cover took the trip away before placement. No fade can finish it.
+    pub(crate) fn cancel_door(&self, travel: Travel) {
+        let mut st = self.lock();
+        if st.doors.pending.as_ref().is_some_and(|p| p.travel == travel && p.event.phase != "placed") {
+            st.doors.pending = None;
+        }
+    }
+
     pub(crate) fn finish_door(
         &self,
         sim: &mut SimState,
@@ -1128,6 +1136,31 @@ impl std::fmt::Display for Misses {
         Ok(())
     }
 }
+fn check_riders(
+    queries: &fnv_phys::Queries<'_>,
+    f: &fnv_phys::Filter,
+    m: &Mount,
+    pos: [f32; 3],
+    rot: [f32; 4],
+) -> Result<(), Miss> {
+    let rotation = Mat3::from_quat(Quat::from_array(rot)).transpose().to_cols_array();
+    for a in m.riders.values() {
+        let feet = Vec3::from_array(a.world(pos, rot));
+        let at = fnv_collide::Iso {
+            translation: (feet + Vec3::Z * 48.).to_array(),
+            rotation,
+        };
+        let body = fnv_collide::Shape::Box {
+            half_extents: [16., 16., 46.],
+        };
+        match queries.overlap(&body, &at, f) {
+            Ok(hits) if hits.is_empty() => {}
+            hits => return Err(Miss::Rider(hits.ok().and_then(|h| h.first().copied()))),
+        }
+    }
+    Ok(())
+}
+
 fn placement(
     phys: &mut PhysState,
     trip: &Trip,
@@ -1193,20 +1226,7 @@ fn placement(
         } else {
             center - Vec3::Z * half.z
         };
-        for a in m.riders.values() {
-            let feet = Vec3::from_array(a.world(root.to_array(), q.to_array()));
-            let at = fnv_collide::Iso {
-                translation: (feet + Vec3::Z * 48.).to_array(),
-                rotation,
-            };
-            let body = fnv_collide::Shape::Box {
-                half_extents: [16., 16., 46.],
-            };
-            match queries.overlap(&body, &at, &f) {
-                Ok(hits) if hits.is_empty() => {}
-                hits => return Err(Miss::Rider(hits.ok().and_then(|h| h.first().copied()))),
-            }
-        }
+        check_riders(&queries, &f, m, root.to_array(), q.to_array())?;
         Ok(root)
     };
     let mut misses = Misses::default();
@@ -1237,6 +1257,25 @@ fn move_record(object: Option<&mut SavedObject>, world: u32) {
     }
 }
 impl Phase2dState {
+    fn adopt_clear_pose(
+        &mut self, destination: &mut PhysState, m: &Mount, event: &mut DoorEvent, rider: u32,
+    ) -> bool {
+        let mut candidate = event.clone();
+        if !self.doors.adopt_pose(m, &mut candidate, rider) {
+            return false;
+        }
+        let filter = m.filter(destination);
+        if check_riders(&destination.world.queries_no_hitvol(), &filter, m, candidate.pos, candidate.rot).is_err() {
+            // The callback already wrote the rig. Restore the checked landing too.
+            if !self.relocate(destination, m, event.to_worldspace, event.pos, event.rot) {
+                warn!("door: could not restore the rig after a blocked seat correction");
+            }
+            return false;
+        }
+        *event = candidate;
+        true
+    }
+
     fn relocate(
         &mut self,
         phys: &mut PhysState,
@@ -1424,12 +1463,12 @@ impl Phase2dBridge {
                 }
             });
         }
-        self.notify_placed(script, sim, &trip);
+        self.notify_placed(script, sim, &trip, replica);
         let mut st = self.lock();
         if !st.doors.frozen(m.token) {
             return None;
         }
-        if !replica && st.doors.adopt_pose(m, &mut trip.event, PLAYER_REF) {
+        if !replica && st.adopt_clear_pose(phys, m, &mut trip.event, PLAYER_REF) {
             let (pos, rot) = (trip.event.pos, trip.event.rot);
             for (&actor, &seat) in &m.riders {
                 let feet = seat.world(pos, rot);
@@ -1453,14 +1492,23 @@ impl Phase2dBridge {
         }
         None
     }
-    fn notify_placed(&self, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, trip: &Trip) {
-        self.lock().doors.landing = true;
+    fn notify_placed(
+        &self, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState,
+        trip: &Trip, replica: bool,
+    ) {
+        self.lock().doors.begin_placement(&trip.mount, replica);
         notify(script, sim, trip, "placed");
         self.lock().doors.landing = false;
     }
 }
 
 impl State {
+    fn begin_placement(&mut self, mount: &Mount, replica: bool) {
+        // A replicated rig and its passenger feet already share the sender's frame.
+        // Still deliver the callback, but don't let it turn that rig a second time.
+        self.landing = !replica || mount.mesh.is_some() || mount.phys.is_some();
+    }
+
     /// A rig's placed callback may have changed the frame its seat offsets use.
     fn adopt_pose(&self, m: &Mount, event: &mut DoorEvent, rider: u32) -> bool {
         if m.mesh.is_some() || m.phys.is_some() {
@@ -1864,13 +1912,13 @@ pub(crate) fn remote_doors(
                     trip.event.seat_pos = feet;
                 }
             }
-            b.notify_placed(script.as_deref_mut(), sim, &trip);
+            b.notify_placed(script.as_deref_mut(), sim, &trip, false);
             {
                 let mut st = b.lock();
                 if !st.doors.frozen(trip.mount.token) {
                     return;
                 }
-                if st.doors.adopt_pose(&trip.mount, &mut trip.event, driver_actor) {
+                if st.adopt_clear_pose(&mut destination, &trip.mount, &mut trip.event, driver_actor) {
                     for (&actor, &seat) in &trip.mount.riders {
                         if let Ok(r) = sim.world.get(FormId(actor)) {
                             r.pos = seat.world(trip.event.pos, trip.event.rot);
@@ -1911,6 +1959,24 @@ pub(crate) mod tests {
         st.doors.ride = Some(mesh_ride(token));
         st.doors.configure(super::super::tests::owner("test"), token, enabled, 1.);
         st.mount_for(token, PLAYER_REF)
+    }
+
+    #[test]
+    fn a_cancelled_crossing_releases_only_its_own_unplaced_mount() {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let to = Travel { world: Some(2), interior: None, feet: [0.; 3], heading_deg: 0., pitch_deg: None };
+        bridge.lock().doors.depart_for_test(token, to);
+        bridge.lock().doors.pending.as_mut().unwrap().departed = false;
+        bridge.cancel_door(Travel { world: Some(3), ..to });
+        assert!(Phase2dHost::frozen(&bridge, token));
+        bridge.cancel_door(to);
+        assert!(!Phase2dHost::pose_frozen(&bridge, token));
+        assert!(!bridge.lock().doors.rider_frozen(PLAYER_REF));
+        bridge.lock().doors.depart_for_test(token, to);
+        bridge.lock().doors.put_down_for_test();
+        bridge.cancel_door(to);
+        assert!(Phase2dHost::frozen(&bridge, token), "a placed mount waits for its fade");
     }
 
     #[test]
@@ -1955,6 +2021,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_authority_can_correct_a_rigs_arrival() {
+        let bridge = Phase2dBridge::new();
+        let token = HandleToken::new(7).unwrap();
+        let pos = [10., 20., 30.];
+        let turn = [0., 0., 1., 0.];
+        {
+            let mut st = bridge.lock();
+            st.doors.depart_for_test(token, Travel {
+                world: Some(2), interior: None, feet: pos, heading_deg: 0., pitch_deg: None,
+            });
+            st.doors.rigs.insert(token, (pos, turn, 1.));
+        }
+        let mount = bridge.lock().doors.pending.as_ref().unwrap().mount.clone();
+        bridge.lock().doors.begin_placement(&mount, true);
+        Phase2dHost::capture_rig(&bridge, token, pos, Quat::IDENTITY.to_array(), 1.);
+        assert_eq!(bridge.lock().doors.rigs[&token].1, turn);
+        bridge.lock().doors.begin_placement(&mount, false);
+        assert!(!Phase2dHost::pose_frozen(&bridge, token));
+        assert!(Phase2dHost::frozen(&bridge, token));
+    }
+
+    #[test]
     fn a_placed_rigs_turn_reaches_the_rider_and_passenger() {
         let mut state = State::default();
         let token = HandleToken::new(7).unwrap();
@@ -1973,6 +2061,19 @@ pub(crate) mod tests {
         state.replicate(&trip.mount, e.door, 2, e.pos, e.rot);
         let crate::coop_vehicles::Msg::RiderArrival { feet, rot: sent, .. } = &state.arrivals[0].1 else { panic!() };
         assert_eq!((*feet, *sent), ([10., 60., 70.], rot));
+    }
+
+    #[test]
+    fn turning_a_clear_seat_under_a_beam_is_refused() {
+        let mut m = pick_mount(true).unwrap();
+        m.mesh = None;
+        m.riders = BTreeMap::from([(PLAYER_REF, Attachment::Declared([0., -40., 40.]))]);
+        let mut phys = PhysState::default();
+        assert!(phys.world.add_static_box(500, [0., 40., 110.], [8.; 3]));
+        let filter = m.filter(&phys);
+        let q = phys.world.queries_no_hitvol();
+        assert!(check_riders(&q, &filter, &m, [0.; 3], Quat::IDENTITY.to_array()).is_ok());
+        assert!(matches!(check_riders(&q, &filter, &m, [0.; 3], [0., 0., 1., 0.]), Err(Miss::Rider(_))));
     }
 
     #[test]

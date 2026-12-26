@@ -493,6 +493,12 @@ fn catch_up(from: [f32; 3], to: [f32; 3], run: f32, dt: f32) -> [f32; 3] {
     [from[0] + d[0] * k, from[1] + d[1] * k, from[2] + d[2] * k]
 }
 
+// Snapping to a different floor changes only the position. The turn still
+// has the rest of the get-up clip to finish.
+fn rise_pose((laid, heading, left): ([f32; 3], f32, f32), host: [f32; 3]) -> ([f32; 3], f32, f32) {
+    (rises_at(laid, host, left).unwrap_or(host), heading, left)
+}
+
 /// Keep the same turn across the point opposite the laid heading.
 fn rise_heading(turn: &mut Option<f32>, laid: f32, host: f32, left: f32) -> f32 {
     if left >= 1.0 {
@@ -5452,13 +5458,9 @@ pub fn drive(
         // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
         let host_pose = remote.and_then(|m| m.get(&r.actor.0));
         // Getting up here: its feet, and the heading it lay with, with the share left of it.
-        let rise = rising.get(&r.actor.0).filter(|_| host_pose.is_some()).and_then(|&(laid, heading, left)| Some((rises_at(laid, w.feet, left)?, heading, left)));
+        let rise = rising.get(&r.actor.0).filter(|_| host_pose.is_some()).map(|&pose| rise_pose(pose, w.feet));
         let feet = if let Some((feet, ..)) = rise {
             feet
-        } else if host_pose.is_some() && rising.contains_key(&r.actor.0) {
-            // A different floor or a long move. Even a short horizontal catch-up
-            // would draw the actor through the floor.
-            w.feet
         } else if host_pose.is_some() {
             let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
             if r.spawned && visible && !on {
@@ -7595,6 +7597,21 @@ mod moved_seat_tests;
 #[cfg(test)]
 mod rising_tests {
     use super::*;
+
+    #[test]
+    fn changing_floors_does_not_end_the_turn() {
+        let (laid, host) = ([0., 0., 620.], [10., 0., 20.]);
+        let mut turn = None;
+        let draw = |turn: &mut Option<f32>, left| {
+            let (feet, from, weight) = rise_pose((laid, 0., left), host);
+            (feet, rise_heading(turn, from, 179_f32.to_radians(), weight))
+        };
+        let (before, a) = draw(&mut turn, 1.);
+        let (after, b) = draw(&mut turn, 0.999);
+        assert_eq!((before, after), (laid, host));
+        assert!(heading_delta(a, b).abs() < 1_f32.to_radians());
+        assert!(heading_delta(draw(&mut turn, 0.).1, 179_f32.to_radians()).abs() < 1e-5);
+    }
 
     #[test]
     fn a_rising_copy_keeps_turning_across_the_opposite_heading() {

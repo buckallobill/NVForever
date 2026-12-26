@@ -48,6 +48,11 @@ impl Requests {
         }
     }
 
+    fn discard_evicted(&mut self, meshes: &Assets<Mesh>) {
+        // Code-mod meshes retain MAIN_WORLD usage while upload is pending.
+        self.0.retain(|r| meshes.contains(r.mesh));
+    }
+
     fn process(&mut self, mut specialize: impl FnMut(&Request) -> bool) {
         for _ in 0..self.0.len().min(PER_FRAME) {
             let mut request = self.0.pop_front().unwrap();
@@ -85,6 +90,11 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn extract(mut main: ResMut<MainWorld>, mut pending: ResMut<Pending>) {
+    if !pending.requests.0.is_empty() {
+        if let Some(meshes) = main.get_resource::<Assets<Mesh>>() {
+            pending.requests.discard_evicted(meshes);
+        }
+    }
     if let Some(mut cache) = main.get_resource_mut::<CodemodAssetCache>() {
         if let Some(new) = &mut cache.bypass_change_detection().prewarm {
             let free = CAPACITY - pending.requests.0.len();
@@ -145,6 +155,23 @@ mod tests {
             }],
             children: vec![],
         }
+    }
+
+    #[test]
+    fn evicted_meshes_free_slots_before_the_next_transfer() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut old = node();
+        old.primitives[0].mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let mut survivor = node();
+        survivor.primitives[0].mesh = meshes.add(Mesh::from(Cuboid::default()));
+        let mut queue = Requests::default();
+        queue.add(&vec![old.clone(); CAPACITY - 1]);
+        queue.add(std::slice::from_ref(&survivor));
+        queue.process(|_| false);
+        meshes.remove(old.primitives[0].mesh.id());
+        queue.discard_evicted(&meshes);
+        assert_eq!(queue.0.len(), 1);
+        assert_eq!(queue.0[0].mesh, survivor.primitives[0].mesh.id());
     }
 
     #[test]

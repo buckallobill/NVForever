@@ -696,6 +696,7 @@ fn begin_start(
 fn begin(
     mut commands: Commands,
     mut requests: MessageReader<TravelRequest>,
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     mut loading: ResMut<Loading>,
     location: Res<Location>,
     real: Res<Time<Real>>,
@@ -715,6 +716,9 @@ fn begin(
         return;
     }
     if loading.cover {
+        if let Some(m) = mounts.as_deref() {
+            m.cancel_door(travel);
+        }
         info!("loading screen: travel ignored under a screen held for a restart");
         return;
     }
@@ -788,6 +792,7 @@ fn hold(
     mut commands: Commands,
     mut up: MessageReader<CoverRequest>,
     mut down: MessageReader<Uncover>,
+    mounts: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
     mut loading: ResMut<Loading>,
     mut clock: ResMut<Time<Virtual>>,
     (state, mut next): (Res<State<PlayState>>, ResMut<NextState<PlayState>>),
@@ -816,7 +821,9 @@ fn hold(
     set_turn(&mut loading, false);
     if loading.active() {
         // A travel's screen is up: it becomes this one, and stays.
-        loading.trip = None;
+        if let (Some(trip), Some(m)) = (loading.trip.take(), mounts.as_deref()) {
+            m.cancel_door(trip.travel);
+        }
         loading.cover = true;
         return;
     }
