@@ -240,6 +240,11 @@ class Repository(unittest.TestCase):
         self.assertEqual(self.cov.uncovered, [],
                          "no scenario and no fallback: add the file to a scenario's paths, or its crate to fallback.toml")
 
+    def test_scripted_death_fixture_selects_its_smoke_scenario(self):
+        # Integration tests are outside the source fallback.
+        path = "crates/fnv-game/tests/coop_scripted_death.rs"
+        self.assertIn("coop-scripted-death", {s.name for s in self.scen if fallback.matches(path, s.paths)})
+
     def test_files_without_scenario_do_not_grow(self):
         """A source file this branch adds is named in some scenario's `paths` (or an `always`
         rule). The files main already has without one are only counted: a cap on main's total

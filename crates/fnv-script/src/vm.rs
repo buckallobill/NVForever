@@ -243,6 +243,11 @@ pub trait Host {
     /// variable (`on`), or a global.
     fn get_var(&mut self, var: &VarRef) -> Result<Value, String>;
     fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String>;
+    /// [`Host::set_var`] for a variable counted up or down from its own value
+    /// (`set n to n - 1`). The signed step is the evaluated operand before storage.
+    fn step_var(&mut self, var: &VarRef, value: Value, _step: f64) -> Result<(), String> {
+        self.set_var(var, value)
+    }
     /// The value of a reference list entry: the form of an `SCRO`, the variable of an
     /// `SCRV`.
     fn ref_value(&mut self, r: RefIndex) -> Result<Value, String>;
@@ -918,6 +923,12 @@ impl<'t, 'h> Vm<'t, 'h> {
     /// [observed: 2026-12-12, the script profiler, 244-plugin load order: about 1 µs per
     /// statement, ~900 ns even in scripts of plain math and variables].
     pub fn eval(&mut self, e: &Expr) -> Result<Value, VmError> {
+        self.eval_with_step(e, None).map(|(v, _)| v)
+    }
+
+    /// Keep the operand of a simple counter update without evaluating it a second time.
+    fn eval_with_step(&mut self, e: &Expr, target: Option<&VarRef>) -> Result<(Value, Option<f64>), VmError> {
+        let mut step = None;
         let mut stack = EvalStack::new();
         for t in &e.0 {
             let v = match t {
@@ -957,6 +968,13 @@ impl<'t, 'h> Vm<'t, 'h> {
                         let a = stack
                             .pop()
                             .ok_or_else(|| VmError::Expression(format!("{} with one operand", op.symbol())))?;
+                        if matches!(&e.0[..], [Token::Var { var }, _, Token::Op { .. }] if Some(var) == target) {
+                            step = match op {
+                                Op::Add => Some(b.num()),
+                                Op::Sub => Some(-b.num()),
+                                _ => None,
+                            };
+                        }
                         binary(*op, a, b)
                     }
                 }
@@ -967,7 +985,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                     }
                     self.skip(&e);
                     // The rest of the expression is unknown: the value is 0.
-                    return Ok(Value::ZERO);
+                    return Ok((Value::ZERO, None));
                 }
             };
             stack.push(v);
@@ -980,7 +998,7 @@ impl<'t, 'h> Vm<'t, 'h> {
             self.host.malformed(e);
         }
         match stack.len {
-            1 => Ok(stack.inline[0]),
+            1 => Ok((stack.inline[0], step)),
             0 => Err(VmError::Expression("empty".into())),
             n => Err(VmError::Expression(format!("{n} values left on the stack"))),
         }
@@ -1043,13 +1061,17 @@ impl<'t, 'h> Vm<'t, 'h> {
             let mark = self.skips;
             match &stmts[i] {
                 Stmt::Set { target, expr } => {
-                    let v = self.eval(expr)?;
+                    let (v, step) = self.eval_with_step(expr, Some(target))?;
                     // A call in the expression that stops the script (a call on an
                     // empty reference) leaves the variable unchanged.
                     if self.host.take_return() {
                         return Ok(Flow::Return);
                     }
-                    self.host.set_var(target, v).map_err(VmError::Host)?;
+                    let set = match step {
+                        Some(n) => self.host.step_var(target, v, n),
+                        None => self.host.set_var(target, v),
+                    };
+                    set.map_err(VmError::Host)?;
                     if self.capture_last {
                         let stored = self.host.get_var(target).unwrap_or(v);
                         self.record_last(XVal::from_value(stored));

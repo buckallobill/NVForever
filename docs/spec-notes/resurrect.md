@@ -180,6 +180,17 @@ captures tried ResurrectActor only].
 - Log: `resurrect: <ref> (<name>) alive again (animate N): its ragdoll taken away, …`,
   then `resurrect: <ref> drawn standing again N s after, package <package>`.
 
+### Co-op scripted deaths [design, #6601]
+
+On revive or respawn, undo the killing event or stage through its last block and
+flags, leaving later work by its caller intact. Only its own outstanding wait is
+cancelled. Restore locals only on a surviving instance of the same script. Send
+cleared quest slots as zero so guests can replace an earlier value. Apply a later
+counter step to the saved value before converting it to the variable's type.
+For ten seconds of game time, hold that instance's per-frame blocks or the
+particular repeatable stage entry that killed the player. See
+[shared progress](../design/coop-shared-progress.md) for the limits.
+
 ## 4. Not done
 
 - GetPos of a corpse does not follow its ragdoll while it lies (only at the
