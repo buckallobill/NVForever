@@ -98,6 +98,14 @@ impl PhysWorld {
         self.npc_obstacles.iter().any(|o| o.no_step && o.enabled && Some(o.body) == body)
     }
 
+    /// The level normals of the [`Self::set_ref_no_step`] bodies' sides among `hits`.
+    pub(crate) fn no_step_sides(&self, hits: &[rapier3d::control::CharacterCollision], walkable: f32) -> Vec<Vector> {
+        hits.iter()
+            .filter(|h| h.hit.normal1.z.abs() < walkable && self.no_step_hit(h.handle))
+            .filter_map(|h| Vector::new(h.hit.normal1.x, h.hit.normal1.y, 0.0).try_normalize())
+            .collect()
+    }
+
     pub fn refresh_npc_obstacles(&mut self) {
         for o in &mut self.npc_obstacles {
             let pose = *self.w.bodies[o.body].position();
@@ -227,6 +235,20 @@ mod tests {
         }
         // From either side, slanting along it: it slides past its end and does not climb.
         for side in [-1.0, 1.0] {
+            // It never stands still there: every step takes it on.
+            let mut w = PhysWorld::new(PhysParams::default());
+            bike(&mut w);
+            let mut c = w.add_character(3, CharacterParams::default(), [150.0, 80.0 * side, 1.0]);
+            let mut held = Vec::new();
+            for step in 0..60 {
+                let x = c.feet[0];
+                w.move_character(&mut c, CharacterInput { velocity: [150.0, -150.0 * side], ..Default::default() });
+                w.step();
+                if c.feet[0] - x < 0.5 {
+                    held.push((step, c.feet));
+                }
+            }
+            assert!(held.len() < 6, "{side}: held in {} steps of 60: {held:?}", held.len());
             let mut w = PhysWorld::new(PhysParams::default());
             bike(&mut w);
             let (z, feet) = run(&mut w, [150.0, 80.0 * side, 1.0], [150.0, -150.0 * side]);
