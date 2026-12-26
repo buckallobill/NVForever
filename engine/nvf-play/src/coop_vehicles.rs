@@ -1321,7 +1321,7 @@ pub(crate) fn sync(
             .filter(|m| matches!(m.mode, Mode::Container(id) if Some(id) == view)) {
             m.refusal = Some(line.into());
         } else if let Some(mut corner) = corner {
-            corner.push(crate::corner_messages::Note { text: line.into(), ..default() });
+            corner.push(crate::script_events::Note { text: line.into(), ..default() });
         }
     }
 }
