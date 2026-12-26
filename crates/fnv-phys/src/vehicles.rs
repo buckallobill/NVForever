@@ -2939,6 +2939,19 @@ mod tests {
             }
             let back = w.vehicle_state(vid).expect("state").pos[1];
             assert!(back < y - 50., "{back} {y}");
+            // Standing, it is not shoved by one that comes up to it.
+            assert!(w.set_vehicle_controls(vid, VehicleControls { brake: 1.0, ..Default::default() }));
+            for _ in 0..240 {
+                w.step();
+            }
+            let stood = w.vehicle_state(vid).expect("state").pos[1];
+            let near = crate::rig_collision::Primitive { pos: [0., stood + 101., 50.], ..wall.clone() };
+            w.sync_local_rig_colliders([(1, [near].as_slice())]);
+            for _ in 0..60 {
+                w.step();
+            }
+            let y = w.vehicle_state(vid).expect("state").pos[1];
+            assert!((y - stood).abs() < 3., "{stood} {y}");
         }
     }
 

@@ -47,6 +47,8 @@ pub(crate) struct LocalPart {
 /// animal sways a few. Deeper (a dismount, a rig that walked over the player), the whole rig
 /// lets them out [design].
 const LEAN: f32 = 6.0;
+/// Such a rig's number among the rigs a sweep meets: the shared ones count from 1 too.
+const LOCAL: u32 = 1 << 31;
 
 // The low byte is outside Owner's tags. Index is local to this physics world.
 pub(crate) const TARGET: u128 = 1 << 127;
@@ -260,7 +262,8 @@ impl PhysWorld {
     }
 
     /// Vehicles simulated here stop at a local rig as the own player does: what of their speed
-    /// across the ground goes into it is taken away. The rig is not moved.
+    /// across the ground goes into it is taken away. The rig is not moved, and pushes none that
+    /// stands.
     pub(crate) fn hold_vehicles_off_local_rigs(&mut self) {
         use rapier3d::parry::query::{DefaultQueryDispatcher, QueryDispatcher};
         if self.local_rigs.is_empty() || self.vehicles.is_empty() {
@@ -270,6 +273,8 @@ impl PhysWorld {
         let skin = crate::CharacterParams::default().skin * k;
         // Deeper in than this it was never driven into: free to leave.
         let deep = 30. * k;
+        // Slower than this (m/s) it stands: an animal that walks up to it does not shove it.
+        let still = 0.05;
         let dt = self.params.dt.max(1e-4);
         for vehicle in self.vehicles.values().filter(|v| !v.proxy) {
             let Some(co) = self.w.colliders.get(vehicle.collider) else { continue };
@@ -286,11 +291,16 @@ impl PhysWorld {
                     continue;
                 };
                 let n = part.pose.rotation * t.normal1;
-                let Some(out) = Vector::new(n.x, n.y, 0.).try_normalize() else { continue };
+                let out = Vector::new(n.x, n.y, 0.);
+                // Over or under it: no wall.
+                if out.length() < 0.3 {
+                    continue;
+                }
+                let out = out / out.length();
                 // How fast it may still close the gap: the gap in one step, and back out when inside.
                 let allowed = ((t.dist - skin) / dt).max(-(1.0_f32));
                 let toward = -v.dot(out);
-                if t.dist > -deep && toward > allowed {
+                if t.dist > -deep && toward > allowed.max(still) {
                     v += out * (toward - allowed);
                     held = true;
                 }
@@ -484,8 +494,12 @@ impl PhysWorld {
 }
 
 /// The other queries leave rigs out. These are for what moves by its own sweeps: they see the
-/// rigs that are solid for the world.
+/// rigs that are solid for the world, and those only this machine meets.
 impl Queries<'_> {
+    fn meets_rigs(&self) -> bool {
+        self.world.has_rig_colliders() || self.world.has_local_rig_colliders()
+    }
+
     fn world_rigs(&self, but: RigFilter<'_>) -> Vec<(u32, &Pose, &dyn Part)> {
         self.world.rig_bodies.iter()
             .filter(|r| {
@@ -496,6 +510,9 @@ impl Queries<'_> {
                 let (at, part) = self.world.rig_part(r)?;
                 Some((r.sample.rig, at, part))
             })
+            .chain(self.world.local_rigs.iter().flat_map(|(id, rig)| rig.iter().map(move |p| (id | LOCAL, p)))
+                .filter(|(id, _)| !but.leaving.contains(id))
+                .map(|(id, p)| (id, &p.pose, p.shape.as_ref())))
             .collect()
     }
 
@@ -503,7 +520,7 @@ impl Queries<'_> {
     /// is not ahead. One that moved over it can touch it on both sides, and with every part a wall
     /// there would be no way out.
     pub fn rigs_to_leave(&self, shape: &Probe, at: &Iso, way: [f32; 3], actors: &[u32]) -> Result<Vec<u32>, ConvertError> {
-        if !self.world.has_rig_colliders() {
+        if !self.meets_rigs() {
             return Ok(Vec::new());
         }
         let k = self.world.k;
@@ -525,7 +542,7 @@ impl Queries<'_> {
 
     /// [`Self::sweep_walls`] against those rigs.
     pub fn sweep_rig_walls(&self, shape: &Probe, from: &Iso, motion: [f32; 3], but: RigFilter<'_>, walkable_z: f32) -> Result<Option<RigHit>, ConvertError> {
-        if !self.world.has_rig_colliders() {
+        if !self.meets_rigs() {
             return Ok(None);
         }
         let k = self.world.k;
@@ -559,7 +576,7 @@ impl Queries<'_> {
 
     /// [`Self::deeper_wall`] against those rigs.
     pub fn deeper_rig_wall(&self, shape: &Probe, before: &Iso, after: &Iso, but: RigFilter<'_>, walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
-        if !self.world.has_rig_colliders() {
+        if !self.meets_rigs() {
             return Ok(None);
         }
         let k = self.world.k;
@@ -601,6 +618,16 @@ mod tests {
         assert!((met.point[0] - 90.).abs() < 0.5, "{met:?}");
         assert_eq!(hit(&mut w, 0., 30., &[0]), None);
         assert_eq!(hit(&mut w, 0., 100., &[0, 7]), None, "one of its own riders");
+        // One only this machine meets, whatever else it says, beside a shared one of its number.
+        w.sync_rig_colliders([]);
+        w.sync_local_rig_colliders([(3, [wall()].as_slice())]);
+        assert!((hit(&mut w, 0., 100., &[0]).unwrap().fraction - 0.4).abs() < 0.01);
+        let local = w.queries_no_hitvol().rigs_to_leave(&boxed, &at(80.), [-1., 0., 0.], &[0]).unwrap();
+        assert_eq!(local, [3 | LOCAL]);
+        let leaving = RigFilter { actors: &[0], leaving: &local };
+        assert_eq!(w.queries_no_hitvol().sweep_rig_walls(&boxed, &at(0.), [100., 0., 0.], leaving, 0.7).unwrap(), None);
+        w.sync_local_rig_colliders([]);
+        w.sync_rig_colliders([Primitive { world: true, ..wall() }]);
         // Already in it: out again, not deeper.
         assert_eq!(hit(&mut w, 45., -20., &[0]), None);
         assert!(hit(&mut w, 45., 20., &[0]).unwrap().fraction < 1e-3);
