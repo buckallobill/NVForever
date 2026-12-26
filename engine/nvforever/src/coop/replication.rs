@@ -4041,6 +4041,7 @@ fn comp_name(c: u8) -> &'static str {
         comp::ITEM => "item",
         comp::DESTROYED => "destroyed",
         comp::HEALTH => "health",
+        comp::POSE => "pose",
         comp::DESTRUCTION => "destruction stage",
         comp::CRITICAL => "critical",
         comp::PILE => "pile",
