@@ -2578,9 +2578,13 @@ impl Phase2dHost for Phase2dBridge {
 
     fn remote_seat(&self, owner: &OwnerScope, token: HandleToken, peer: u8) -> Option<u8> {
         let st = self.lock();
-        if st.coop_guest_mode { return None; }
         let v = st.vehicles.get(&token).filter(|v| &v.owner == owner)?;
-        let actor = *v.remote_riders.get(&peer)?;
+        let actor = if st.coop_guest_mode {
+            if st.hidden(v) { return None; }
+            crate::coop_downed::PUPPET_BASE + u32::from(peer)
+        } else {
+            *v.remote_riders.get(&peer)?
+        };
         v.seats.iter().position(|s| *s == Some(actor)).map(|i| i as u8)
     }
 
@@ -5413,8 +5417,12 @@ mod tests {
         let under = transform_point(state.pos, state.rot, spec.mount);
         let below = Vec3::from_array(under).distance(Vec3::from_array(wheel.contact_pos));
         assert!((below - (spec.travel + spec.radius - wheel.travel)).abs() < 0.05, "{below}");
+        guest.sync_remote_seats(copy, &[Some(crate::coop_downed::PUPPET_BASE + 2)]);
+        assert_eq!(guest.remote_seat(&own, copy, 2), Some(0));
+        assert_eq!(guest.remote_seat(&own, copy, 1), None);
         // Nobody at the wheel: straight.
         guest.sync_remote_seats(copy, &[None]);
+        assert_eq!(guest.remote_seat(&own, copy, 2), None);
         assert_eq!(guest.steering(&own, copy), Ok(0.0));
     }
 
