@@ -771,7 +771,14 @@ pub fn not_now(world: &World) -> Option<String> {
         console: world.get_resource::<crate::console::Console>().is_some_and(|c| c.open),
         menu: !over_pipboy && world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
     };
-    refusal(facts, world.contains_resource::<LeaveSave>())
+    let leaving = world.contains_resource::<LeaveSave>();
+    refusal(facts, leaving).or_else(|| {
+        // A leaving guest is not held up: losing its save costs more than the deposit.
+        (!leaving
+            && world.get_resource::<crate::coop_vehicles::CoopVehicles>()
+                .is_some_and(crate::coop_vehicles::CoopVehicles::deposit_pending))
+        .then(|| "a vehicle trunk deposit is in progress".into())
+    })
 }
 
 fn write_saves(world: &mut World) {

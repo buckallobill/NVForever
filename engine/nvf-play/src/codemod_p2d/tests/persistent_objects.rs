@@ -227,6 +227,23 @@ fn collision_cell_removal_and_return_streams_the_same_handle_once() {
 }
 
 #[test]
+fn a_streamed_trunk_still_checks_reach_after_the_host_returns() {
+    let b = Phase2dBridge::new();
+    let own = owner("objects");
+    define(&b, &own, true);
+    let t = persistent(&b, &own, 1, "slot");
+    let outside = SavedObjectSpace::Exterior(5);
+    let spot = Some((5, [1., 100., 50.]));
+    b.lock().reconcile_objects(outside, |_| false);
+    assert!(b.can_view_trunk(t.get(), spot));
+    b.lock().reconcile_objects(outside, |_| true);
+    assert!(b.can_view_trunk(t.get(), spot));
+    assert!(!b.can_view_trunk(t.get(), Some((9, [1., 100., 50.]))));
+    b.test_set_vehicle_pose(t, [1000., 200., 50.], [0., 0., 0., 1.]);
+    assert!(!b.can_view_trunk(t.get(), spot));
+}
+
+#[test]
 fn parked_guest_keeps_one_copy_at_rest_only_in_its_own_space() {
     use crate::phys::{cells::Space, PhysState};
     let own = owner("objects");
@@ -293,6 +310,32 @@ fn parked_guest_keeps_one_copy_at_rest_only_in_its_own_space() {
     guest.set_remote_vehicle_pose(copy, [56.; 3], live.rot, 1.);
     guest.coop_apply_host_vehicle(&back);
     assert_eq!(guest.render_snapshot()[0].pos, [56.; 3], "no rewind on resend");
+}
+
+#[test]
+fn a_guest_away_for_the_last_motion_sample_returns_to_the_stop() {
+    let own = owner("objects");
+    let (host, guest) = (Phase2dBridge::new(), Phase2dBridge::new());
+    define(&host, &own, true);
+    define(&guest, &own, true);
+    persistent(&host, &own, 1, "slot");
+    let outside = SavedObjectSpace::Exterior(5);
+    host.lock().reconcile_objects(outside, |_| true);
+    let rec = heard_from(&host).remove(0);
+    guest.set_coop_guest_mode(true);
+    guest.lock().doors.here = Some(SavedObjectSpace::Interior(9));
+    guest.coop_apply_host_vehicle(&rec);
+    assert!(guest.vehicles_snapshot().is_empty());
+    let token = guest.hidden_moving_car(|net| net == rec.net).unwrap();
+    let stop = [800., 200., 50.];
+    guest.set_remote_vehicle_pose(token, stop, rec.rot, 0.);
+    guest.coop_apply_host_vehicle(&rec);
+    guest.lock().doors.here = Some(outside);
+    assert_eq!(guest.render_snapshot()[0].pos, stop);
+    assert!(guest.hidden_moving_car(|_| true).is_none());
+    guest.lock().doors.here = Some(SavedObjectSpace::Interior(9));
+    guest.coop_apply_host_vehicle(&CoopVehicle { parked: true, ..rec });
+    assert!(guest.hidden_moving_car(|_| true).is_none());
 }
 
 #[test]
@@ -366,6 +409,16 @@ fn parking_keeps_the_host_record_and_trunk_until_actual_despawn() {
 
     host.lock().reconcile_objects(SavedObjectSpace::Interior(9), |_| true);
     send(&mut world, &[]);
+    let put = send(&mut world, &[Msg::Put { net, req: 2, base: item.0, count: 1 }]);
+    assert!(put.contains(&(1, Msg::Granted { req: 2, count: 1 })));
+    host.lock().apply_command(own.clone(), Phase2dCommand::HoldObject { token: t, held: true });
+    assert!(host.coop_token(net).is_none());
+    let withdrawn = send(&mut world, &[Msg::Ack { req: 2 }]);
+    assert!(withdrawn.contains(&(game::EVERYONE, Msg::Gone { net })));
+    host.lock().apply_command(own.clone(), Phase2dCommand::HoldObject { token: t, held: false });
+    let reopened = send(&mut world, &[Msg::Open { net }]);
+    assert!(reopened.contains(&(1, Msg::Trunk { net, items: vec![(item.0, 3)] })));
+    assert_eq!(host.test_trunk_id(t), Some(trunk));
     host.lock().retire_vehicle(t);
     assert!(send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));
     assert!(!send(&mut world, &[]).contains(&(game::EVERYONE, Msg::Gone { net })));

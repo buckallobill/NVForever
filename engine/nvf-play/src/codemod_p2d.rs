@@ -1580,15 +1580,25 @@ impl Phase2dBridge {
         }
     }
 
+    /// Settle an accepted transfer even if the mod has since withdrawn the car.
+    /// Never open a view or allocate a new container for a withdrawn vehicle.
+    pub(crate) fn settlement_trunk(&self, net: u64, sim: &crate::sim::SimState) -> Option<FormId> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            return None;
+        }
+        let v = st.vehicles.get(&HandleToken::new(net)?)?;
+        existing_trunk(v, sim)
+    }
+
     /// A parked trunk can be far outside the host's loaded cells. Check the guest's
     /// last reported space and distance to the chassis before letting it use one.
     pub(crate) fn can_view_trunk(&self, net: u64, spot: Option<(u32, [f32; 3])>) -> bool {
         let st = self.lock();
         let Some(v) = HandleToken::new(net).and_then(|t| st.vehicles.get(&t)) else { return false };
-        if !v.parked {
-            return true;
-        }
-        let (Some((space, feet)), Some(home)) = (spot, st.home_space(v)) else { return false };
+        // Keep checking the same view when the host returns and drives away.
+        let Some(home) = st.home_space(v) else { return !v.parked };
+        let Some((space, feet)) = spot else { return false };
         let (SavedObjectSpace::Exterior(id) | SavedObjectSpace::Interior(id)) = home;
         let delta = Vec3::from_array(feet) - Vec3::from_array(v.last_state.pos);
         let local = Quat::from_array(v.last_state.rot).normalize().inverse() * delta;
@@ -2064,6 +2074,15 @@ impl Phase2dBridge {
                 spin_rad,
             };
         }
+    }
+
+    /// Hidden cars have no interpolation history. Keep the last sample for
+    /// re-entry, since an empty car at rest stops sending motion altogether.
+    pub fn hidden_moving_car(&self, matches: impl Fn(u64) -> bool) -> Option<HandleToken> {
+        let st = self.lock();
+        st.vehicles.values().find_map(|v| {
+            (!v.parked && st.hidden(v) && matches(v.coop_net?)).then_some(v.token)
+        })
     }
 
     pub fn set_remote_velocity(&self, token: HandleToken, velocity: [f32; 3]) {
@@ -3091,6 +3110,20 @@ pub fn place_dismounted_player(
     phys.prev_feet = spot;
 }
 
+fn existing_trunk(v: &LiveVehicle, sim: &crate::sim::SimState) -> Option<FormId> {
+    let fid = FormId(v.trunk_id?);
+    let base = FormId(v.trunk_base?);
+    if v.trunk_world != Some(sim.world.instance_id())
+        || !sim.world.is_transient_reference(fid)
+        || !sim.world.peek(fid).is_some_and(|r| r.base == base)
+        || sim.world.inspect_inventory(fid).is_err()
+    {
+        warn!("codemod vehicle trunk reference is unavailable");
+        return None;
+    }
+    Some(fid)
+}
+
 /// The trunk container of `token` in `sim`, placed with its saved contents the first time
 /// it is needed. With `owner`, only for that owner's vehicle. `None` when the vehicle is
 /// gone or has no trunk, its trunk cannot be placed, or this game is a co-op guest: a
@@ -3114,17 +3147,8 @@ pub fn ensure_vehicle_trunk(
         }).cloned()
     }?;
     let base = vehicle.trunk_base?;
-    if let Some(tid) = vehicle.trunk_id {
-        let fid = FormId(tid);
-        if vehicle.trunk_world != Some(sim.world.instance_id())
-            || !sim.world.is_transient_reference(fid)
-            || !sim.world.peek(fid).is_some_and(|r| r.base == FormId(base))
-            || sim.world.inspect_inventory(fid).is_err()
-        {
-            warn!("codemod vehicle trunk reference is unavailable");
-            return None;
-        }
-        return Some(fid);
+    if vehicle.trunk_id.is_some() {
+        return existing_trunk(&vehicle, sim);
     }
     let base_id = FormId(base);
     sim.forms.upsert_runtime_base(BaseForm {

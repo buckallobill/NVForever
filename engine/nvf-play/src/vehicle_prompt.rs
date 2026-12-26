@@ -147,7 +147,17 @@ pub fn added_lines(action: &str, pad: bool) -> Option<(String, Vec<(String, Stri
 
 fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted {
     let (name, verb) = match (&v.use_prompt, u) {
-        (VehicleUsePrompt::Label(label), _) => labelled(&v.name, label),
+        (VehicleUsePrompt::Label(label), _) => {
+            let (name, mut action) = labelled(&v.name, label);
+            // A mod can put its seat verb first and trunk access on an
+            // additional binding. Leave those bindings and the name intact.
+            if v.parked {
+                if let Some(start) = action.find(crate::hud_widget::MARK) {
+                    action.replace_range(..start, "");
+                }
+            }
+            (name, action)
+        }
         (_, VehicleUse::Trunk) => (trf("{name} Trunk", &[("name", &v.name)]), u.verb().into()),
         _ => (v.name.clone(), u.verb().into()),
     };
@@ -258,6 +268,22 @@ mod tests {
         v.parked = true;
         assert_eq!(choose_use(&v, Vec3::new(880., 2024., 0.)), None);
         assert_eq!(choose_use(&v, Vec3::new(1000., 1800., 0.)).unwrap().0, VehicleUse::Trunk);
+    }
+
+    #[test]
+    fn a_parked_car_keeps_the_actions_key_without_advertising_a_seat() {
+        let mut v = car();
+        let m = crate::hud_widget::MARK;
+        v.use_prompt = VehicleUsePrompt::Label(format!("Drive{m}Car{m}Actions{m}G{m}Up"));
+        v.parked = true;
+        let (u, d) = choose_use(&v, Vec3::new(1000., 1800., 0.)).unwrap();
+        let t = prompt_for(&v, u, d);
+        assert_eq!(t.name, "Car");
+        let Action::Custom(word) = t.action else { panic!("missing action") };
+        assert_eq!(added_lines(&word, false), Some((String::new(), vec![("G)".into(), "Actions".into())])));
+        v.parked = false;
+        let Action::Custom(word) = prompt_for(&v, u, d).action else { panic!("missing action") };
+        assert_eq!(added_lines(&word, false).unwrap().0, "Drive");
     }
 
     #[test]
