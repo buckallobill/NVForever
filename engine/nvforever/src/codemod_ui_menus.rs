@@ -4414,7 +4414,10 @@ impl Plugin for CodemodUiMenusPlugin {
                     sync_mod_text_focus,
                     sync_dialogue_v04_overlay,
                 )
-                    .chain(),
+                    .chain()
+                    // The press that closes a panel is the panel's alone: the pause menu, which
+                    // opens in this set, still finds it open.
+                    .after(nvf_play::PlaySet::Ui),
             );
     }
 }
@@ -5159,6 +5162,79 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<CodemodUiMenusState>().panels[&key].visible, "a click after it is");
         assert_eq!(bridge.drain_pending_events().len(), 1);
+    }
+
+    /// One press closes a mod's modal panel and nothing else; the next opens the pause menu.
+    #[test]
+    fn the_press_that_closes_a_panel_opens_no_pause_menu() {
+        use nvf_play::bindings::{Bindings, InputDevice};
+        use nvf_play::pause::Paused;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Press {
+            Esc,
+            Pad(GamepadButton),
+        }
+        /// A frame with the press, and one after its release.
+        fn press(app: &mut App, press: Press) {
+            let pad = match press {
+                Press::Esc => {
+                    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+                    None
+                }
+                Press::Pad(button) => {
+                    let mut pad = Gamepad::default();
+                    pad.digital_mut().press(button);
+                    Some(app.world_mut().spawn(pad).id())
+                }
+            };
+            app.update();
+            if let Some(pad) = pad {
+                app.world_mut().despawn(pad);
+            }
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release(KeyCode::Escape);
+            keys.clear();
+            app.update();
+        }
+        for how in [Press::Esc, Press::Pad(GamepadButton::Start), Press::Pad(GamepadButton::East)] {
+            for typing in [false, true] {
+                let mut state = CodemodUiMenusState::default();
+                state.focus_text_input_for_test();
+                state.panels.values_mut().next().unwrap().spec.modal = true;
+                if !typing {
+                    state.focused = None;
+                }
+                let bridge = Phase3fBridge::new();
+                let mut app = App::new();
+                app.add_plugins(MinimalPlugins)
+                    .init_resource::<Assets<Mesh>>()
+                    .init_resource::<Assets<StandardMaterial>>()
+                    .init_resource::<Assets<Image>>()
+                    .init_resource::<ButtonInput<KeyCode>>()
+                    .init_resource::<ButtonInput<MouseButton>>()
+                    .add_message::<KeyboardInput>()
+                    .add_message::<MouseMotion>()
+                    .add_message::<MouseWheel>()
+                    .insert_resource(bridge.clone());
+                nvf_play::pause::use_open_fixture(&mut app);
+                app.add_plugins(CodemodUiMenusPlugin).insert_resource(state);
+                if how != Press::Esc {
+                    app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
+                }
+                app.update();
+                assert!(bridge.has_modal_open());
+
+                press(&mut app, how);
+                assert!(!bridge.has_modal_open(), "{how:?}, typing {typing}: the panel closes");
+                assert!(!app.world().resource::<Paused>().0, "{how:?}, typing {typing}: and only that");
+                let closed = bridge.drain_pending_events();
+                assert_eq!(closed.iter().filter(|e| e.kind == UiMenuEventKind::PanelClosed).count(), 1);
+
+                // In the world B is no Esc: it is the game's own button there.
+                press(&mut app, how);
+                assert_eq!(app.world().resource::<Paused>().0, how != Press::Pad(GamepadButton::East), "{how:?}, typing {typing}");
+            }
+        }
     }
 
     #[test]

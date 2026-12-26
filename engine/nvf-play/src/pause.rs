@@ -2600,6 +2600,25 @@ pub fn use_touch_fixture(app: &mut App, tab: &'static str) {
     app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Tab(tab);
 }
 
+/// The pause menu's opening alone, where [`PausePlugin`] has it, with a controller's Start as
+/// Esc: for tests of screens that close on the same press.
+#[cfg(feature = "test-fixtures")]
+pub fn use_open_fixture(app: &mut App) {
+    app.init_resource::<PlayClock>()
+        .init_resource::<PauseAid>()
+        .init_resource::<Paused>()
+        .init_resource::<Page>()
+        .init_resource::<PauseView>()
+        .init_resource::<PauseStatus>()
+        .init_resource::<PageRequest>()
+        .init_resource::<NextState<PlayState>>()
+        .insert_resource(State::new(PlayState::Playing))
+        .init_resource::<crate::pad::MenuKeys>()
+        .init_resource::<crate::bindings::Bindings>()
+        .add_systems(PreUpdate, crate::pad::menu_keys.after(bevy::input::InputSystems))
+        .add_systems(Update, open.in_set(PlaySet::Ui));
+}
+
 #[cfg(feature = "test-fixtures")]
 pub fn fixture_row(world: &mut World, row: RowId) -> (Entity, Rect) {
     let density = world.query_filtered::<&bevy::window::Window, With<bevy::window::PrimaryWindow>>()
