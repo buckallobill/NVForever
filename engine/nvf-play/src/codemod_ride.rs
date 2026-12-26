@@ -10545,6 +10545,35 @@ mod tests {
     }
 
     #[test]
+    fn getting_off_passes_over_a_side_with_a_solid_rig() {
+        use fnv_phys::rig_collision::{Geometry, Primitive};
+        let side = |parts: &[Primitive]| {
+            let mut phys = PhysState::default();
+            assert!(phys.world.add_static_box(500, [0.0, 0.0, -10.0], [500.0, 500.0, 10.0]));
+            phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0; 3]));
+            phys.world.sync_rig_colliders(parts.iter().cloned());
+            find_safe_dismount_spot(&mut phys, [0.0; 3], [0.0, 0.0, 0.0, 1.0], [100.0, 0.0, 24.0])
+        };
+        let horse = Primitive {
+            rig: 1,
+            geometry: Geometry::Capsule(24.0, 30.0),
+            pos: [100.0, 0.0, 60.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            actors: true,
+            world: true,
+            ignore: std::sync::Arc::from([0u32; 0]),
+        };
+        assert_eq!(side(&[])[0], 100.0);
+        assert_eq!(side(&[horse.clone()])[0], -100.0);
+        let other = Primitive { rig: 2, pos: [-100.0, 0.0, 60.0], ..horse.clone() };
+        assert_eq!(side(&[horse.clone(), other])[..2], [0.0, -140.0], "behind it");
+        assert_eq!(side(&[Primitive { ignore: std::sync::Arc::from([0]), ..horse.clone() }])[0], 100.0);
+        assert_eq!(side(&[Primitive { actors: false, ..horse.clone() }])[0], 100.0);
+        // Everywhere: the first spot, as without it.
+        assert_eq!(side(&[Primitive { geometry: Geometry::Box([400.0; 3]), ..horse }])[0], 100.0);
+    }
+
+    #[test]
     fn a_bike_on_its_side_stops_at_a_solid_rig() {
         use fnv_phys::rig_collision::{Geometry, Primitive};
         let mut phys = PhysState::default();

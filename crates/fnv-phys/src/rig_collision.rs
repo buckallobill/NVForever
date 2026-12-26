@@ -424,6 +424,19 @@ impl PhysWorld {
         Some((body.position(), part.shape()))
     }
 
+    /// `c` standing with its feet at `feet` would be in a rig that stops it.
+    pub fn in_a_rig(&self, c: &crate::Character, feet: [f32; 3]) -> bool {
+        let k = self.k;
+        let stance = Pose::from_translation((vec3(feet) + Vector::Z * (c.params.height / 2.0)) * k);
+        let meets = |at: &Pose, part: &dyn Part| {
+            query::intersection_test(at, part, &stance, c.shape.as_ref()).is_ok_and(|i| i.intersecting)
+        };
+        self.rig_bodies.iter()
+            .filter(|r| r.sample.actors && !r.sample.ignore.contains(&c.id))
+            .filter_map(|r| self.rig_part(r))
+            .any(|(at, part)| meets(at, part))
+            || c.id == 0 && self.local_rigs.iter().flat_map(|(_, rig)| rig).any(|p| meets(&p.pose, p.shape.as_ref()))
+    }
 }
 
 /// The other queries leave rigs out. These are for what moves by its own sweeps: they see the

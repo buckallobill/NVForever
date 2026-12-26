@@ -3148,15 +3148,27 @@ pub fn find_safe_dismount_spot(
     veh_rot: [f32; 4],
     exit_offset: [f32; 3],
 ) -> [f32; 3] {
-    let candidates = dismount_candidates(veh_pos, veh_rot, exit_offset);
-    if let Some(ch) = phys.player.as_ref() {
-        for cand in candidates {
-            if let Ok(spot) = phys.world.character_spot(ch, cand) {
-                return spot;
-            }
+    first_exit_spot(phys, veh_pos, veh_rot, exit_offset)
+        .unwrap_or_else(|| transform_point(veh_pos, veh_rot, exit_offset))
+}
+
+/// The first usual spot with ground and room, and no mod's rig in it unless they all have one.
+fn first_exit_spot(
+    phys: &mut crate::phys::PhysState,
+    veh_pos: [f32; 3],
+    veh_rot: [f32; 4],
+    exit_offset: [f32; 3],
+) -> Option<[f32; 3]> {
+    let ch = phys.player.as_ref()?;
+    let mut in_rig = None;
+    for cand in dismount_candidates(veh_pos, veh_rot, exit_offset) {
+        let Ok(spot) = phys.world.character_spot(ch, cand) else { continue };
+        if !phys.world.in_a_rig(ch, spot) {
+            return Some(spot);
         }
+        in_rig = in_rig.or(Some(spot));
     }
-    candidates[0]
+    in_rig
 }
 
 /// [`find_safe_dismount_spot`] for a seat a mod gave its own `exits`: the first with ground, room
@@ -3178,6 +3190,9 @@ pub fn find_seat_exit_spot(
     let solid = fnv_phys::world::Filter { no_dynamic: true, no_actors: true, ..Default::default() };
     for exit in exits {
         let Ok(spot) = phys.world.character_spot(ch, transform_point(veh_pos, veh_rot, exit.pos)) else { continue };
+        if phys.world.in_a_rig(ch, spot) {
+            continue;
+        }
         let open = exit.through.is_none_or(|p| {
             let (a, b) = (transform_point(veh_pos, veh_rot, p), [spot[0], spot[1], spot[2] + CHEST]);
             let d: [f32; 3] = std::array::from_fn(|i| b[i] - a[i]);
@@ -3190,12 +3205,8 @@ pub fn find_seat_exit_spot(
             return spot;
         }
     }
-    for cand in dismount_candidates(veh_pos, veh_rot, exit_offset) {
-        if let Ok(spot) = phys.world.character_spot(ch, cand) {
-            return spot;
-        }
-    }
-    [veh_pos[0], veh_pos[1], veh_pos[2] + ON_TOP]
+    first_exit_spot(phys, veh_pos, veh_rot, exit_offset)
+        .unwrap_or([veh_pos[0], veh_pos[1], veh_pos[2] + ON_TOP])
 }
 
 pub fn place_dismounted_player(
