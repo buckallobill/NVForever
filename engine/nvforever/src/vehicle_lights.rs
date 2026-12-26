@@ -391,25 +391,6 @@ impl VehicleLightsState {
         out
     }
 
-    // Preserve the original relay when the local game has no code mod bridge.
-    pub(crate) fn merge_unseated_lights(&mut self, reports: &[&[VehicleLightSync]]) {
-        for &slice in reports {
-            for entry in slice {
-                let id = entry.vehicle_id;
-                if id == 0 || Some(id) == self.active_driver_vehicle {
-                    continue;
-                }
-                let mask = entry.mask & vehicle_light_mask::KNOWN;
-                if mask == 0 {
-                    self.host_authoritative.remove(&id);
-                } else {
-                    self.host_authoritative.insert(id, mask);
-                }
-                self.local_headlights.insert(id, HeadlightMode::from_mask(mask));
-            }
-        }
-    }
-
     /// Replace lamp reports for vehicles with a host-confirmed remote driver.
     pub fn host_merge_peer_lights(&mut self, peer_entries: &[VehicleLightSync]) {
         let local_driven = self.active_driver_vehicle;
@@ -1417,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_switch_persists_and_stock_relay_keeps_its_last_report() {
+    fn a_guests_switch_persists() {
         let mut host = VehicleLightsState::default();
         host.toggle_headlights(7);
         host.update_local_vehicle(7, false, false, false, false, 0);
@@ -1428,12 +1409,6 @@ mod tests {
         assert_eq!(host.effective_mask(7), 0);
         host.host_merge_peer_lights(&[]);
         assert_eq!(host.effective_mask(7), 0);
-
-        let mut stock = VehicleLightsState::default();
-        stock.set_coop_role::<false>(true, true);
-        stock.merge_unseated_lights(&[&[VehicleLightSync { vehicle_id: 7, mask: parked }]]);
-        stock.merge_unseated_lights(&[]);
-        assert_eq!(stock.effective_mask(7), parked);
     }
 
     #[test]

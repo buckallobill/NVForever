@@ -664,6 +664,20 @@ pub(super) fn pump(
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
+        if g == game::VEHICLE_SEATS && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&action.blob),
+            Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. })) {
+            if host {
+                for &id in coop.peers.keys().filter(|&&id| id != 0 && link.supports_peer(id, nvf_coop::net::SHOVE_FEATURE)) {
+                    if !link.send_reliable(Some(id), item.clone()) {
+                        warn!("co-op actions: player {}'s stream refused the push of a fall (full)", id + 1);
+                    }
+                }
+                continue;
+            }
+            if !link.supports_peer(0, nvf_coop::net::SHOVE_FEATURE) {
+                continue;
+            }
+        }
         if !link.send_reliable(to, item) {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
             retry_trunk_transfer(&mut tables, action);
@@ -679,6 +693,10 @@ pub(super) fn pump(
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
+        if a.game == game::VEHICLE_SEATS && !link.supports_peer(if host { id } else { 0 }, nvf_coop::net::SHOVE_FEATURE)
+            && matches!(nvf_play::coop_vehicle_seats::Msg::decode(&a.blob), Some(nvf_play::coop_vehicle_seats::Msg::Shove { .. })) {
+            continue;
+        }
         if a.game == game::CHAT {
             let sender = if host { id } else { 0 };
             if !link.supports_peer(sender, nvf_coop::net::CHAT_FEATURE) {

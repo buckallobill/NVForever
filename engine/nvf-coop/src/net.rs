@@ -128,6 +128,8 @@ pub const FAMILY: u32 = 256;
 
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
+/// Negotiated optional push that threw a player down (`engine/nvf-coop/features/shove.wire`).
+pub const SHOVE_FEATURE: u32 = features::SHOVE;
 /// Negotiated optional word of which character and which run a guest is
 /// (`engine/nvf-coop/features/peer-character.wire`): on every new stream of a guest that has
 /// it, an [`Event::Run`] comes once that guest's game is loaded.
@@ -1647,9 +1649,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// Select the optional pose extension before the first handshake only.
-    pub fn with_pose_sharing(mut self, enabled: bool) -> Self {
-        if enabled { self.offer.enable_pose(); }
+    /// What the code mods of this game need, before the first handshake only: `None` in a
+    /// game without any, else whether a mod gives riders poses.
+    pub fn with_game_mods(mut self, poses: Option<bool>) -> Self {
+        self.offer.game_mods(poses);
         self
     }
 
@@ -2827,12 +2830,14 @@ impl Session {
                     return;
                 }
                 // The blows its block took are the host's count, not the guest's.
-                let state = PlayerState { blocks: block_hits, ..*state };
-                let relay = Msg::State { id, seq, state: Box::new(state) };
+                let mut state = state;
+                state.blocks = block_hits;
+                let relay = Msg::State { id, seq, state };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
                 }
-                self.push_event(Event::State { id, state: Box::new(state) });
+                let Msg::State { state, .. } = relay else { unreachable!() };
+                self.push_event(Event::State { id, state });
             }
             Msg::Ping => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
@@ -6023,8 +6028,8 @@ mod tests {
         let (mut host, mut guests, _addr) = host_and(1);
         let mut guest = guests.remove(0);
         assert!(!host.offer.has(features::RIDER_POSE));
-        host = host.with_pose_sharing(true);
-        guest = guest.with_pose_sharing(true);
+        host = host.with_game_mods(Some(true));
+        guest = guest.with_game_mods(Some(true));
         let mut clock = Instant::now();
         host.set_state(riding(3.0));
         // The host has been sending for a while with nobody there to take it.
@@ -6048,7 +6053,7 @@ mod tests {
         let mut host = Session::host_on(Box::new(h), Box::new(secret()));
         let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "A", 1);
         // This guest offers no pose lane: the host's agreement with it drops the feature.
-        host = host.with_pose_sharing(true);
+        host = host.with_game_mods(Some(true));
         assert!(!a.offer.has(features::RIDER_POSE));
         let mut clock = Instant::now();
         run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]));

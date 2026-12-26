@@ -409,7 +409,8 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
-    share_poses: bool,
+    /// `None` without code mods, else whether a mod gives riders poses ([`Session::with_game_mods`]).
+    share_poses: Option<bool>,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
@@ -631,7 +632,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
-            share_poses: false,
+            share_poses: None,
             uses_heard: Vec::new(),
             local: None,
             name,
@@ -753,7 +754,7 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
-    pub(crate) fn pose_linked(&self) -> bool { self.share_poses && self.link.is_some() }
+    pub(crate) fn pose_linked(&self) -> bool { self.share_poses == Some(true) && self.link.is_some() }
 
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
@@ -781,9 +782,9 @@ impl Plugin for CoopPlugin {
         let offline = if modded { vehicle_lights_offline::<true> } else { vehicle_lights_offline::<false> };
         let c = &self.0;
         let mut coop = Coop::new(c.name.clone());
-        coop.share_poses = app.world().get_resource::<nvf_play::codemods::Launch>()
-            .is_some_and(nvf_play::codemods::Launch::has_pose_provider);
-        if coop.share_poses {
+        coop.share_poses = modded.then(|| app.world().get_resource::<nvf_play::codemods::Launch>()
+            .is_some_and(nvf_play::codemods::Launch::has_pose_provider));
+        if coop.share_poses == Some(true) {
             if !app.is_plugin_added::<nvf_assets::bone_overrides::BoneOverridePlugin>() {
                 app.add_plugins(nvf_assets::bone_overrides::BoneOverridePlugin);
             }
@@ -1427,7 +1428,7 @@ impl Coop {
         let port = transport.local_addr().map_err(|e| e.to_string())?.port();
         // Together: the network's side can be opened beside it later ([`Coop::open_online`]).
         let session = Session::host_on(Box::new(nvf_coop::seam::Together::new(Box::new(transport))), Box::new(nvf_coop::seam::TogetherAdmission::new(Box::new(secret))));
-        let link = Link::new(session.with_pose_sharing(self.share_poses)).map_err(|e| format!("no network thread: {e}"))?;
+        let link = Link::new(session.with_game_mods(self.share_poses)).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
         self.link = Some(link);
@@ -1538,7 +1539,7 @@ impl Coop {
                 self.fail("No loopback port to join from.");
                 return;
             };
-            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token).with_pose_sharing(self.share_poses)) {
+            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token).with_game_mods(self.share_poses)) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
@@ -2621,18 +2622,20 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
         flags |= flag::LIGHT;
         s.light = doing.flashlight_look.as_deref().copied().unwrap_or_default().wire(nvf_play::interface::pipboy_rgb());
     }
-    if let Some(vl) = vehicle_lights.as_deref() {
-        let entries = vl.wire_entries(coop.is_host());
-        s.set_vehicle_lights(&entries);
-    }
-    if coop.is_host() {
-        if let Some(vp) = vehicle_passengers.as_deref() {
-            let seats = vp.wire_seat_entries();
-            s.set_vehicle_seats(&seats);
+    if coop.share_poses.is_some() {
+        if let Some(vl) = vehicle_lights.as_deref() {
+            let entries = vl.wire_entries(coop.is_host());
+            s.set_vehicle_lights(&entries);
         }
-        if let Some(vpaint) = vehicle_paint.as_deref() {
-            let paints = vpaint.wire_paint_entries();
-            s.set_vehicle_paints(&paints);
+        if coop.is_host() {
+            if let Some(vp) = vehicle_passengers.as_deref() {
+                let seats = vp.wire_seat_entries();
+                s.set_vehicle_seats(&seats);
+            }
+            if let Some(vpaint) = vehicle_paint.as_deref() {
+                let paints = vpaint.wire_paint_entries();
+                s.set_vehicle_paints(&paints);
+            }
         }
     }
     // A mod holds a pose on this player: the others' copy takes it (sent every other state).
@@ -5717,7 +5720,7 @@ fn vehicle_lights_offline<const MODDED: bool>(
     mut vp: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
     mut vpaint: Option<ResMut<crate::vehicle_paint::VehiclePaintState>>,
 ) {
-    if coop.link.is_none() {
+    if MODDED && coop.link.is_none() {
         if let Some(vl) = vl.as_deref_mut() {
             vl.set_coop_role::<MODDED>(false, false);
         }
@@ -5772,19 +5775,12 @@ fn peer_lights<const MODDED: bool>(
         .and_then(|p| p.samples.back())
         .map(|(_, state)| state)
         .filter(|state| !MODDED || (Some(state.place) == here && !state.loading()));
-    if let Some(vl) = vehicle_lights.as_deref_mut() {
+    if let Some(vl) = vehicle_lights.as_deref_mut().filter(|_| MODDED) {
         let connected = coop.link.is_some();
         let is_host = coop.is_host();
         vl.set_coop_role::<MODDED>(connected, is_host);
         if connected {
-            if is_host && !MODDED {
-                let peer_slices: Vec<_> = coop.peers.values()
-                    .filter(|p| !p.lost)
-                    .filter_map(|p| p.samples.back().map(|(_, s)| s.vehicle_lights()))
-                    .filter(|slice| !slice.is_empty())
-                    .collect();
-                vl.merge_unseated_lights(&peer_slices);
-            } else if is_host {
+            if is_host {
                 let mut driver_lights = Vec::new();
                 if let Some(seats) = vehicle_passengers.as_deref() {
                     for (&peer, player) in coop.peers.iter().filter(|(_, p)| !p.lost) {
@@ -5802,7 +5798,7 @@ fn peer_lights<const MODDED: bool>(
             }
         }
     }
-    if let Some(vp) = vehicle_passengers.as_deref_mut() {
+    if let Some(vp) = vehicle_passengers.as_deref_mut().filter(|_| MODDED) {
         let connected = coop.link.is_some();
         let is_host = coop.is_host();
         let local_id = coop.link.as_ref().and_then(Link::id).unwrap_or(0);
@@ -5831,7 +5827,7 @@ fn peer_lights<const MODDED: bool>(
             }
         }
     }
-    if let Some(vpaint) = vehicle_paint.as_deref_mut() {
+    if let Some(vpaint) = vehicle_paint.as_deref_mut().filter(|_| MODDED) {
         let connected = coop.link.is_some();
         let is_host = coop.is_host();
         vpaint.set_coop_role(connected, is_host);

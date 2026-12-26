@@ -1072,3 +1072,20 @@ fn a_restart_is_told_only_to_a_guest_with_the_feature() {
         assert_eq!(guest.take_events().contains(&Event::HostRestarting), guest_has);
     }
 }
+
+/// A game without code mods offers nothing that only they use, and plays with one that has them.
+#[test]
+fn only_code_mods_offer_what_they_need() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret())).with_game_mods(Some(true));
+    let mut plain = guest(&hub, 2).with_game_mods(None);
+    let of_mods = [features::PEER_CHARACTER, features::SHOVE, features::RIDER_POSE];
+    assert!(of_mods.iter().all(|&f| host.offer.has(f) && !plain.offer.has(f)));
+    assert!(!guest(&hub, 3).with_game_mods(Some(false)).offer.has(features::RIDER_POSE), "no mod with poses");
+    let now = Instant::now();
+    plain.tick(now);
+    host.tick(now);
+    plain.tick(now);
+    assert_eq!(plain.id(), Some(1), "it joins");
+    assert!(of_mods.iter().all(|&f| !host.supports(addr(2), f) && !plain.supports(addr(1), f)));
+}

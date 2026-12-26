@@ -18,6 +18,8 @@ pub(super) const ACTS: u32 = 6398;
 /// The claimed pose block on `Msg::State` (a rider's bones), and the riding bit with it.
 pub(super) const RIDER_POSE: u32 = 8201;
 pub(super) const PEER_CHARACTER: u32 = 10037;
+/// The push that threw a player down, for the others' picture of the fall.
+pub(super) const SHOVE: u32 = 10038;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -55,6 +57,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         RIDER_POSE => Some("Riding Poses"),
         PEER_CHARACTER => Some("Guest Character"),
+        SHOVE => Some("Ragdoll Shove"),
         _ => None,
     }
 }
@@ -75,7 +78,7 @@ pub struct Offer {
 
 impl Default for Offer {
     fn default() -> Self {
-        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| f.id != RIDER_POSE).collect() }
+        Self { cores: 1, features: LOCAL.iter().copied().filter(|f| !matches!(f.id, RIDER_POSE | SHOVE)).collect() }
     }
 }
 
@@ -86,8 +89,14 @@ pub enum Mismatch {
 }
 
 impl Offer {
-    pub(super) fn enable_pose(&mut self) {
-        self.features = LOCAL.to_vec();
+    /// What only code mods need is not offered by a game without them (`poses` None), and
+    /// riders' poses only by one with a mod that has some.
+    pub(super) fn game_mods(&mut self, poses: Option<bool>) {
+        self.features = LOCAL.iter().copied().filter(|f| match f.id {
+            RIDER_POSE => poses == Some(true),
+            SHOVE | PEER_CHARACTER => poses.is_some(),
+            _ => true,
+        }).collect();
     }
 
     pub(super) fn select(&self, guest: &Self) -> Result<Self, Mismatch> {

@@ -288,7 +288,7 @@ pub(super) fn progress(
     p.present = coop.peers.keys().copied().collect();
     p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).map(|(id, _)| *id).collect();
     p.peer_characters.clear();
-    if role == Role::Host {
+    if role == Role::Host && coop.share_poses.is_some() {
         for &id in p.connected.iter().filter(|&id| !coop.progress.awaiting_run.contains(id)) {
             if let Some(character) = coop.progress.checks.character(id) {
                 p.peer_characters.insert(id, character);
@@ -312,7 +312,7 @@ pub(super) fn progress(
     // Who this guest is goes before its join choice, and not while the player is deciding.
     let decided = !main_menu.as_deref().is_some_and(|m| m.open) || p.outbox.iter().any(|o| matches!(o, Out::JointChoice { .. }));
     if let (Role::Guest, true, Some(link), Some(rt)) =
-        (role, decided, coop.link.as_ref(), script.as_deref_mut().and_then(|s| s.rt.as_mut()))
+        (role, decided && coop.share_poses.is_some(), coop.link.as_ref(), script.as_deref_mut().and_then(|s| s.rt.as_mut()))
     {
         link.announce_character(|| rt.game.ensure_character_id());
     }
