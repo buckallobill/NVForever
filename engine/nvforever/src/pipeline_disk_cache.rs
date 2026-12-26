@@ -112,7 +112,8 @@
 //! menu open for [`MENU_SETTLE_SECS`], once every pipeline asked for has been ready for
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
 //! save (`pipeline_gate::PipelineGate`). A crash loses what was built since the last save,
-//! which costs only the next run's compiles [design]. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
+//! which costs only the next run's compiles [design]. An unattended run saves in play too:
+//! nobody watches its frames, and it saves nothing on exit. On AppExit we share SAVE_LIMIT across joining any worker and flushing dirty
 //! caches without waiting for quiet or a minimum interval. A dedicated worker normally serializes and writes each cache to a
 //! temporary file of this
 //! process's own (its PID and a count in the name, so two instances on one home never write
@@ -693,9 +694,9 @@ fn composed_save_due(changed: bool, pending_new: u32, since_composed: Option<f64
 const MENU_SETTLE_SECS: f64 = 1.0;
 
 /// Whether the frames now may carry a save: a loading screen is up, or a menu has been open
-/// for [`MENU_SETTLE_SECS`]. Never in play (module notes).
-fn may_save(loading_screen: bool, menu_for: Option<f64>) -> bool {
-    loading_screen || menu_for.is_some_and(|s| s >= MENU_SETTLE_SECS)
+/// for [`MENU_SETTLE_SECS`]. In play only in an unattended run (module notes).
+fn may_save(unattended: bool, loading_screen: bool, menu_for: Option<f64>) -> bool {
+    unattended || loading_screen || menu_for.is_some_and(|s| s >= MENU_SETTLE_SECS)
 }
 
 fn save_when_quiet(
@@ -724,7 +725,7 @@ fn save_when_quiet(
         let quiet_since = *disk.quiet_since.get_or_insert(now);
         let menu_for = disk.menu_since.map(|t| now.duration_since(t).as_secs_f64());
         let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-        if !may_save(disk.screen_up, menu_for) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+        if !may_save(disk.unattended, disk.screen_up, menu_for) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
             return;
         }
     }
@@ -1243,10 +1244,11 @@ mod tests {
 
     #[test]
     fn nothing_is_saved_while_the_game_is_played() {
-        assert!(!may_save(false, None), "in play");
-        assert!(!may_save(false, Some(0.1)), "a menu just opened");
-        assert!(may_save(false, Some(MENU_SETTLE_SECS)));
-        assert!(may_save(true, None), "behind a loading screen");
+        assert!(!may_save(false, false, None), "in play");
+        assert!(!may_save(false, false, Some(0.1)), "a menu just opened");
+        assert!(may_save(false, false, Some(MENU_SETTLE_SECS)));
+        assert!(may_save(false, true, None), "behind a loading screen");
+        assert!(may_save(true, false, None), "nobody watches an unattended run");
 
         let dir = scratch("not-in-play");
         let file = dir.join(COMPOSED_FILE);
