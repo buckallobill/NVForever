@@ -6,16 +6,17 @@ use std::time::Duration;
 
 /// How old a guest's list of what it carries may be.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// How long an exchange waits for the guest's answer, and the guest's next one with it. The
-/// guest has paid by the time it answers, so giving up early takes its payment for nothing.
-/// An answer later than this still does.
+/// How long an exchange without an answer holds back the guest's next one. The exchange itself
+/// stays open while the guest is there: it has paid by the time it answers, so giving up early
+/// takes its payment for nothing. An answer nobody asked for is kept this long and [`TIMEOUT`].
 const RECEIPT_WAIT: Duration = Duration::from_secs(60);
 
 struct Ticket {
     owner: String,
     peer: u32,
     session: u64,
-    started: Instant,
+    /// When it was asked for; once it has a result, when that came.
+    since: Instant,
     result: Option<Result<(), String>>,
 }
 
@@ -34,11 +35,22 @@ pub(super) struct Transactions {
 }
 
 impl Transactions {
+    /// A mod gone: nobody asks for its exchanges any more.
+    pub(super) fn retire(&mut self, owner: &str) {
+        self.tickets.retain(|ticket, t| {
+            if t.owner == owner && t.result.is_none() {
+                warn!("inventory ticket {ticket} mod={owner} gone before the answer, outcome unknown");
+            }
+            t.owner != owner
+        });
+    }
+
     pub(super) fn leave(&mut self, peer: u32) {
         self.guests.remove(&peer);
         for (ticket, t) in &mut self.tickets {
             if t.peer == peer && t.result.is_none() {
                 warn!("inventory ticket {ticket} peer {peer} disconnected, outcome unknown");
+                t.since = Instant::now();
                 t.result = Some(Err("disconnected, outcome unknown".into()));
             }
         }
@@ -67,10 +79,6 @@ impl Transactions {
             .ok_or("unknown inventory ticket")?;
         let result = match &t.result {
             Some(r) => r.clone().map(|()| true),
-            None if t.started.elapsed() >= RECEIPT_WAIT => {
-                warn!("inventory timeout mod={owner} peer={} ticket={ticket}, outcome unknown", t.peer);
-                Err("timeout, outcome unknown".into())
-            }
             None => return Ok(false),
         };
         self.tickets.remove(&ticket);
@@ -110,9 +118,9 @@ impl Phase3aInner {
         let session = self.guest(owner, peer)?.0;
         let to = u8::try_from(peer).map_err(|_| "invalid peer")?;
         let tx = &mut self.transactions;
-        tx.tickets.retain(|_, t| t.started.elapsed() < RECEIPT_WAIT + TIMEOUT);
+        tx.tickets.retain(|_, t| t.result.is_none() || t.since.elapsed() < RECEIPT_WAIT + TIMEOUT);
         if tx.tickets.len() >= 256 || tx.tickets.values().any(|t|
-            t.peer == peer && t.result.is_none() && t.started.elapsed() < RECEIPT_WAIT)
+            t.peer == peer && t.result.is_none() && t.since.elapsed() < RECEIPT_WAIT)
         {
             return Err("guest inventory busy".into());
         }
@@ -121,7 +129,7 @@ impl Phase3aInner {
         info!("inventory request mod={owner} peer={peer} ticket={ticket} {exchange:?}");
         self.inventory_packet(Some(to), Msg::Apply { session, ticket, owner: owner.into(), exchange })?;
         self.transactions.tickets.insert(ticket, Ticket {
-            owner: owner.into(), peer, session, started: Instant::now(), result: None,
+            owner: owner.into(), peer, session, since: Instant::now(), result: None,
         });
         Ok(ticket)
     }
@@ -186,9 +194,15 @@ impl Phase3aBridge {
                 tx.guests.insert(peer, (session, Instant::now(), counts.into_iter().collect()));
             }
             Some(Msg::Apply { session, ticket, owner, exchange }) if inner.is_client() => {
+                if !inner.transactions.accept(session, ticket) { return; }
+                // Refused is answered too: the host waits for as long as this guest is there.
                 if !inner.peer_matches_local_mod(0, &owner)
                     || !inner.transactions.permissions.get(&owner).is_some_and(|p| p.1)
-                    || !inner.transactions.accept(session, ticket) { return; }
+                {
+                    let result = Err("guest inventory write denied".into());
+                    let _ = inner.inventory_packet(None, Msg::Receipt { session, ticket, result });
+                    return;
+                }
                 let result = exchange.apply(&mut sim.world);
                 info!("inventory commit mod={owner} ticket={ticket} {exchange:?} result={result:?}");
                 inner.snapshot(sim, true);
@@ -199,6 +213,7 @@ impl Phase3aBridge {
                     .filter(|t| t.peer == peer && t.session == session && t.result.is_none())
                 {
                     info!("inventory receipt mod={} peer={peer} ticket={ticket} result={result:?}", t.owner);
+                    t.since = Instant::now();
                     t.result = Some(result);
                 }
             }
@@ -314,7 +329,7 @@ mod tests {
             let mut inner = host.lock();
             inner.transactions.tickets.insert(1, Ticket {
                 owner: "test".into(), peer: 2, session: 7,
-                started: Instant::now(), result: None,
+                since: Instant::now(), result: None,
             });
             assert!(inner.check_inbound_rate(2, "__inventory__", 65_536));
         }
@@ -324,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_after_twenty_seconds_still_counts_and_no_second_payment_is_asked_for() {
+    fn a_late_answer_still_counts_and_a_lost_one_does_not_block_the_guest() {
         let host = Phase3aBridge::new();
         let peer = PeerInfo { peer_id: 2, name: String::new(), is_host: false, ping_ms: 0 };
         host.update_lobby_meta(true, true, 0, vec![peer]);
@@ -339,7 +354,7 @@ mod tests {
         let age = |ticket: u32, by: u64| {
             let mut inner = host.lock();
             let t = inner.transactions.tickets.get_mut(&ticket).unwrap();
-            t.started = t.started.checked_sub(Duration::from_secs(by)).expect("the clock runs that long");
+            t.since = t.since.checked_sub(Duration::from_secs(by)).expect("the clock runs that long");
         };
         let ticket = buy().unwrap();
         age(ticket, 20);
@@ -350,11 +365,56 @@ mod tests {
         host.receive_inventory(2, &reply.encode().unwrap(), &mut world);
         assert_eq!(host.exchange_status("test", ticket), Ok(true));
 
-        // One that never comes ends the wait.
+        // Later than a minute: the next exchange goes ahead, and the answer still counts.
         let ticket = buy().unwrap();
         age(ticket, 60);
-        assert!(host.exchange_status("test", ticket).unwrap_err().contains("unknown"));
+        assert_eq!(host.exchange_status("test", ticket), Ok(false));
+        let next = buy().unwrap();
+        age(ticket, 16);
+        assert!(buy().unwrap_err().contains("busy"));
+        let reply = Msg::Receipt { session: 7, ticket, result: Ok(()) };
+        for _ in 0..2 {
+            host.receive_inventory(2, &reply.encode().unwrap(), &mut world);
+        }
+        // A new request between the answer and the question does not lose the answer.
+        assert!(buy().unwrap_err().contains("busy"));
+        assert_eq!(host.exchange_status("test", ticket), Ok(true));
+        assert!(host.exchange_status("test", ticket).is_err());
+        // The wait ends with the guest, and with the mod.
+        host.lock().transactions.leave(2);
+        assert!(host.exchange_status("test", next).unwrap_err().contains("unknown"));
+        host.lock().transactions.guests.insert(2, (8, Instant::now(), BTreeMap::new()));
+        let ticket = buy().unwrap();
+        host.lock().transactions.retire("other");
+        assert_eq!(host.exchange_status("test", ticket), Ok(false));
+        host.lock().transactions.retire("test");
+        assert!(host.exchange_status("test", ticket).is_err());
         assert!(buy().is_ok());
+    }
+
+    #[test]
+    fn a_guest_without_the_mod_answers_that_it_refuses() {
+        use crate::sim::test_world::{item_base, sim};
+        use fnv_sim::FormId;
+        let guest = Phase3aBridge::new();
+        let peer = PeerInfo { peer_id: 0, name: String::new(), is_host: true, ping_ms: 0 };
+        guest.update_lobby_meta(true, false, 2, vec![peer]);
+        guest.lock().transactions.session = Some(7);
+        guest.drain_outbound();
+        let mut world = sim(vec![item_base(0x801), item_base(0x802)], vec![]);
+        world.world.add_item(FormId::PLAYER_REF, FormId(0x801), 1).unwrap();
+        let exchange = Exchange { take: vec![(0x801, 1)], give: vec![(0x802, 1)] };
+        let ask = Msg::Apply { session: 7, ticket: 4, owner: "test".into(), exchange };
+        for _ in 0..2 {
+            guest.receive_inventory(0, &ask.encode().unwrap(), &mut world);
+        }
+        let answers: Vec<_> = guest.drain_outbound().into_iter().filter_map(|p| match p.wire {
+            CodemodWireMsg::Inventory(data) => Msg::decode(&data),
+            _ => None,
+        }).collect();
+        assert!(matches!(answers.as_slice(), [Msg::Receipt { session: 7, ticket: 4, result: Err(_) }]));
+        let inv = world.world.inspect_inventory(FormId::PLAYER_REF).unwrap();
+        assert_eq!((inv.count(FormId(0x801)), inv.count(FormId(0x802))), (1, 0));
     }
 
     #[test]
@@ -363,7 +423,7 @@ mod tests {
         assert!(tx.accept(7, 1));
         assert!(!tx.accept(7, 1));
         tx.tickets.insert(1, Ticket { owner: "test".into(), peer: 2, session: 7,
-            started: Instant::now(), result: None });
+            since: Instant::now(), result: None });
         assert_eq!(tx.status("test", 1), Ok(false));
         tx.leave(2);
         assert!(tx.status("test", 1).is_err());

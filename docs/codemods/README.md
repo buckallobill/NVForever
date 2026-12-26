@@ -95,6 +95,9 @@ end
 
 Submit once. Only a successful receipt authorizes a separate service. One
 exchange per guest can be in flight. A terminal poll consumes its ticket.
+While the guest stays connected, keep polling even after a long delay:
+silence neither cancels nor repeats an exchange. After 60 seconds without an
+answer another exchange may start. A late answer still counts.
 An interruption after commit can lose the receipt. On an unknown outcome,
 reconcile before taking further action. Never automatically repeat or refund.
 Session IDs reject delayed requests after reconnect and sequence numbers
